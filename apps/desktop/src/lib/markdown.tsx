@@ -1616,6 +1616,8 @@ const markdownParseCache = new Map<string, { entry: ParsedRichMarkdownEntry; byt
 let markdownParseCacheBytes = 0;
 let markdownParseCacheHits = 0;
 let markdownParseCacheMisses = 0;
+/** Single-slot memo for the active >120KB Markdown document so re-renders never re-parse synchronously. */
+let largeMarkdownDocMemo: { key: string; entry: ParsedRichMarkdownEntry } | null = null;
 
 let activeMarkdownNonce = "";
 let activeMarkdownFences: Array<{ lang: string; code: string }> = [];
@@ -1639,7 +1641,7 @@ const sharedDocumentMarked = createSharedRichMarked(false);
 
 function parseRichMarkdownCached(text: string, variant: "chat" | "document"): ParsedRichMarkdownEntry {
   const canCache = text.length <= MARKDOWN_PARSE_CACHE_MAX_CHARS;
-  const cacheKey = canCache ? `${variant}\u0000${text}` : "";
+  const cacheKey = `${variant}\u0000${text}`;
   if (canCache) {
     const hit = markdownParseCache.get(cacheKey);
     if (hit) {
@@ -1649,6 +1651,9 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
       markdownParseCache.set(cacheKey, hit);
       return hit.entry;
     }
+  } else if (largeMarkdownDocMemo && largeMarkdownDocMemo.key === cacheKey) {
+    markdownParseCacheHits += 1;
+    return largeMarkdownDocMemo.entry;
   }
   markdownParseCacheMisses += 1;
 
@@ -1688,6 +1693,8 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
       markdownParseCacheBytes += bytes;
       trimMarkdownParseCache(MARKDOWN_PARSE_CACHE_MAX);
     }
+  } else {
+    largeMarkdownDocMemo = { key: cacheKey, entry };
   }
   return entry;
 }
@@ -1707,6 +1714,7 @@ export function trimMarkdownParseCache(maxEntries: number): number {
     const removed = markdownParseCache.size;
     markdownParseCache.clear();
     markdownParseCacheBytes = 0;
+    largeMarkdownDocMemo = null;
     return removed;
   }
   let removed = 0;

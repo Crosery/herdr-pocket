@@ -140,6 +140,10 @@ export const THUMB_MIN_PX = 64;
 export const THUMB_MAX_PX = 1024;
 /** Raster images <= 24 KiB are already tiny; pass through raw bytes without spawning an encoder. */
 export const THUMB_PASSTHROUGH_MAX_BYTES = 24 * 1024;
+/** Max source image byte size (256 MiB) eligible for server-side downscaled thumbnail generation. */
+export const THUMB_SOURCE_MAX_BYTES = 256 * 1024 * 1024;
+/** Max raw image size (1 MiB) allowed to fall back inline when thumbnail encoding fails; larger files return truncated instead of flooding Relay WS. */
+export const THUMB_FALLBACK_RAW_MAX_BYTES = 1024 * 1024;
 /** Maximum thumbnail entries held in hostd LRU memory cache. */
 export const THUMB_CACHE_MAX_ENTRIES = 256;
 /** Maximum aggregate raw-byte size of cached thumbnails in hostd memory (16 MiB). */
@@ -1288,9 +1292,8 @@ export async function readFileSlice(
   try {
     const mime = Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : undefined;
     if (mime) {
-      if (size > FILES_LIMITS.image) return { ...base, binary: true, kind: "image", truncated: true, offset: 0, bytes: 0, mime };
       if (p.thumbnail === true) {
-        if (mime !== "image/svg+xml" && size > THUMB_PASSTHROUGH_MAX_BYTES) {
+        if (mime !== "image/svg+xml" && size > THUMB_PASSTHROUGH_MAX_BYTES && size <= THUMB_SOURCE_MAX_BYTES) {
           const maxPx = clampThumbMaxPx(p.thumbMaxPx);
           const thumb = await getOrGenerateThumbnail(real, size, mtime, maxPx);
           if (thumb) {
@@ -1307,6 +1310,18 @@ export async function readFileSlice(
             };
           }
         }
+        if (size > THUMB_FALLBACK_RAW_MAX_BYTES) {
+          return {
+            ...base,
+            binary: true,
+            kind: "image",
+            truncated: true,
+            offset: 0,
+            bytes: 0,
+            mime,
+            thumbnail: false,
+          };
+        }
         const buf = Buffer.alloc(size);
         const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
         return {
@@ -1321,6 +1336,7 @@ export async function readFileSlice(
           thumbnail: false,
         };
       }
+      if (size > FILES_LIMITS.image) return { ...base, binary: true, kind: "image", truncated: true, offset: 0, bytes: 0, mime };
       const buf = Buffer.alloc(size);
       const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
       return { ...base, binary: true, kind: "image", truncated: false, offset: 0, bytes: bytesRead, mime, base64: buf.subarray(0, bytesRead).toString("base64") };

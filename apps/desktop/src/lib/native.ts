@@ -1312,7 +1312,7 @@ export const native = {
         })
       : Promise.reject(new Error("仅桌面端支持本地文件操作")),
   /** Zero-copy local asset URL backed by Tauri's `pocket-local` custom URI scheme (Range streaming, main webview only). */
-  localFileStreamUrl: (path: string, cwd?: string): string | null => {
+  localFileStreamUrl: (path: string, cwd?: string, opts?: { thumbMaxPx?: number }): string | null => {
     const clean = normalizeFileUriPath(path);
     if (!inTauri() || !clean) return null;
     const origin =
@@ -1321,6 +1321,9 @@ export const native = {
         : "pocket-local://localhost";
     const qs = new URLSearchParams({ path: clean });
     if (cwd?.trim()) qs.set("cwd", cwd.trim());
+    if (typeof opts?.thumbMaxPx === "number" && Number.isFinite(opts.thumbMaxPx) && opts.thumbMaxPx > 0) {
+      qs.set("thumb", String(Math.max(64, Math.min(1024, Math.round(opts.thumbMaxPx)))));
+    }
     return `${origin}/file?${qs.toString()}`;
   },
   /**

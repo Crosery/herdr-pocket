@@ -1,4 +1,6 @@
 import {
+  useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -59,8 +61,31 @@ export function PocketDataGrid({
   const [selectedCell, setSelectedCell] = useState<{ row: number; col: number; text: string } | null>(null);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const rafScrollRef = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(480);
+  const deferredQuery = useDeferredValue(query);
+
+  useEffect(() => {
+    return () => {
+      if (rafScrollRef.current !== null) {
+        cancelAnimationFrame(rafScrollRef.current);
+        rafScrollRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleGridScroll = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el || rafScrollRef.current !== null) return;
+    rafScrollRef.current = requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      const cur = scrollerRef.current;
+      if (!cur) return;
+      const nextTop = Math.max(0, cur.scrollTop);
+      setScrollTop((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
+    });
+  }, []);
 
   const safeIdx = sheetIdx < data.sheets.length ? sheetIdx : 0;
   const sheet = data.sheets[safeIdx] ?? { name: "Sheet1", columns: ["列 1"], rows: [] };
@@ -103,7 +128,7 @@ export function PocketDataGrid({
   );
 
   const filteredRows = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     const base = !q
       ? sheet.rows
       : sheet.rows.filter((r) => r.some((cell) => cell.toLowerCase().includes(q)));
@@ -121,7 +146,7 @@ export function PocketDataGrid({
       if (Number.isFinite(an) && Number.isFinite(bn)) return (an - bn) * mult;
       return av.localeCompare(bv, "zh-CN", { numeric: true, sensitivity: "base" }) * mult;
     });
-  }, [query, sheet.rows, sortState]);
+  }, [deferredQuery, sheet.rows, sortState]);
 
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
   const visibleCount = Math.ceil(viewHeight / ROW_HEIGHT) + OVERSCAN * 2;
@@ -184,7 +209,7 @@ export function PocketDataGrid({
       <div
         ref={scrollerRef}
         className="pk-grid-scroll"
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onScroll={handleGridScroll}
       >
         <table className="pk-grid-table" style={{ width: totalWidth }}>
           <colgroup>

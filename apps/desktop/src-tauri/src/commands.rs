@@ -1865,6 +1865,109 @@ fn join_candidate_path(
     }
 }
 
+const LOCAL_RESOLVE_CACHE_MAX_ENTRIES: usize = 1024;
+const LOCAL_RESOLVE_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+enum LocalBfsCacheEntry {
+    Hit(PathBuf),
+    Miss {
+        recorded_at: std::time::Instant,
+        cwd_mtime_ns: Option<u128>,
+    },
+}
+
+struct LocalBfsCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, LocalBfsCacheEntry>,
+}
+
+impl LocalBfsCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: String, entry: LocalBfsCacheEntry) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.entries.len() >= LOCAL_RESOLVE_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+}
+
+type LocalResolveInflightCell =
+    std::sync::Arc<(Mutex<Option<Option<PathBuf>>>, std::sync::Condvar)>;
+
+static LOCAL_BFS_RESOLVE_CACHE: OnceLock<Mutex<LocalBfsCache>> = OnceLock::new();
+static LOCAL_BFS_RESOLVE_INFLIGHT: OnceLock<Mutex<HashMap<String, LocalResolveInflightCell>>> =
+    OnceLock::new();
+
+fn local_bfs_cache() -> &'static Mutex<LocalBfsCache> {
+    LOCAL_BFS_RESOLVE_CACHE.get_or_init(|| Mutex::new(LocalBfsCache::new()))
+}
+
+fn local_bfs_inflight() -> &'static Mutex<HashMap<String, LocalResolveInflightCell>> {
+    LOCAL_BFS_RESOLVE_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dir_mtime_nanos(path: Option<&Path>) -> Option<u128> {
+    let p = path?;
+    fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+struct LocalResolveInflightGuard {
+    key: String,
+    cell: LocalResolveInflightCell,
+    completed: bool,
+}
+
+impl LocalResolveInflightGuard {
+    fn finish(mut self, result: Option<PathBuf>) {
+        self.completed = true;
+        if let Ok(mut map) = local_bfs_inflight().lock() {
+            map.remove(&self.key);
+        }
+        if let Ok(mut slot) = self.cell.0.lock() {
+            *slot = Some(result);
+            self.cell.1.notify_all();
+        }
+    }
+}
+
+impl Drop for LocalResolveInflightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut map) = local_bfs_inflight().lock() {
+            map.remove(&self.key);
+        }
+        if let Ok(mut slot) = self.cell.0.lock() {
+            if slot.is_none() {
+                *slot = Some(None);
+                self.cell.1.notify_all();
+            }
+        }
+    }
+}
+
 fn resolve_safe_local_target_inner(
     cwd: Option<&str>,
     path: &str,
@@ -1912,107 +2015,213 @@ fn resolve_safe_local_target_inner(
             let real_cwd = cwd_expanded
                 .as_deref()
                 .and_then(|base| fs::canonicalize(base).ok());
-            let mut suffixes = build_trailing_suffix_cascade(
-                decoded_alt_target.as_deref().unwrap_or(&raw_target),
-                cwd_expanded.as_deref(),
-                real_cwd.as_deref(),
+            let cur_cwd_mtime = dir_mtime_nanos(real_cwd.as_deref());
+            let cache_key = format!(
+                "{}\0{}\0{}",
+                real_cwd
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default(),
+                path,
+                real_cfg
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default()
             );
-            if decoded_alt_target.is_some() {
-                for sfx in build_trailing_suffix_cascade(
-                    &raw_target,
-                    cwd_expanded.as_deref(),
-                    real_cwd.as_deref(),
-                ) {
-                    if !suffixes.contains(&sfx) {
-                        suffixes.push(sfx);
-                    }
-                }
-            }
-            let sibling_worktrees = real_cwd
-                .as_deref()
-                .map(discover_sibling_git_worktrees)
-                .unwrap_or_default();
 
-            let mut found: Option<std::path::PathBuf> = None;
-
-            // 3A. O(1) direct join of trailing suffixes in cwd and sibling git worktrees.
-            if found.is_none() {
-                let mut search_roots: Vec<&std::path::Path> = Vec::new();
-                if let Some(ref rcwd) = real_cwd {
-                    search_roots.push(rcwd.as_path());
-                }
-                for wt in &sibling_worktrees {
-                    search_roots.push(wt.as_path());
-                }
-                'direct: for root_dir in &search_roots {
-                    for sfx in &suffixes {
-                        if sfx.split('/').any(|seg| seg == ".." || is_private_local_component(seg)) {
-                            continue;
-                        }
-                        let probe = root_dir.join(sfx);
-                        if let Ok(c) = fs::canonicalize(&probe) {
-                            if c.starts_with(root_dir)
-                                && is_path_blocked_by_security(&c, real_cfg.as_deref()).is_ok()
-                                && fs::metadata(&c).is_ok_and(|m| m.is_file())
+            // Consult bounded positive + negative BFS cache before triggering expensive multi-worktree scans.
+            let cached_outcome: Option<Option<PathBuf>> = {
+                if let Ok(cache) = local_bfs_cache().lock() {
+                    match cache.entries.get(&cache_key) {
+                        Some(LocalBfsCacheEntry::Hit(cached_path)) => {
+                            if fs::metadata(cached_path).is_ok_and(|m| m.is_file())
+                                && is_path_blocked_by_security(cached_path, real_cfg.as_deref()).is_ok()
                             {
-                                found = Some(c);
-                                break 'direct;
+                                Some(Some(cached_path.clone()))
+                            } else {
+                                None
                             }
                         }
-                    }
-                }
-            }
-
-            // 3B. Fast primary BFS in cwd across suffix cascade (skipping heavy ignored dirs).
-            if found.is_none() {
-                if let Some(ref rcwd) = real_cwd {
-                    for sfx in &suffixes {
-                        if let Some(hit) = find_workspace_file_by_suffix(rcwd, sfx, cfg_dir, false) {
-                            found = Some(hit);
-                            break;
+                        Some(LocalBfsCacheEntry::Miss {
+                            recorded_at,
+                            cwd_mtime_ns,
+                        }) => {
+                            if recorded_at.elapsed() < LOCAL_RESOLVE_MISS_TTL
+                                && *cwd_mtime_ns == cur_cwd_mtime
+                            {
+                                Some(None)
+                            } else {
+                                None
+                            }
                         }
+                        None => None,
                     }
+                } else {
+                    None
                 }
-            }
+            };
 
-            // 3C. Fast primary BFS in sibling git worktrees across suffix cascade.
-            if found.is_none() {
-                'wt_primary: for wt in &sibling_worktrees {
-                    for sfx in &suffixes {
-                        if let Some(hit) = find_workspace_file_by_suffix(wt, sfx, cfg_dir, false) {
-                            found = Some(hit);
-                            break 'wt_primary;
+            let resolved_via_bfs = if let Some(cached) = cached_outcome {
+                cached
+            } else {
+                // Single-flight deduplication so concurrent image/video loads for the same
+                // unresolved path share one BFS instead of saturating the blocking thread pool.
+                enum FlightRole {
+                    Leader(LocalResolveInflightGuard),
+                    Follower(LocalResolveInflightCell),
+                }
+                let role = {
+                    let mut map = local_bfs_inflight()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = map.get(&cache_key) {
+                        FlightRole::Follower(std::sync::Arc::clone(existing))
+                    } else {
+                        let cell = std::sync::Arc::new((
+                            Mutex::new(None),
+                            std::sync::Condvar::new(),
+                        ));
+                        map.insert(cache_key.clone(), std::sync::Arc::clone(&cell));
+                        FlightRole::Leader(LocalResolveInflightGuard {
+                            key: cache_key.clone(),
+                            cell,
+                            completed: false,
+                        })
+                    }
+                };
+
+                match role {
+                    FlightRole::Follower(cell) => {
+                        let mut guard = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() {
+                            guard = cell.1.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
+                        guard.clone().flatten()
                     }
-                }
-            }
-
-            // 3D. Artifact / brain/ search (depth-6, mtime DESC top 64 subdirs first).
-            if found.is_none() {
-                found = find_artifact_file_by_suffix(&raw_target, cfg_dir);
-            }
-
-            // 3E. Bounded secondary pass allowing `.works`, `dist`, `build`, `out` inside cwd and sibling worktrees.
-            if found.is_none() {
-                let mut secondary_roots: Vec<&std::path::Path> = Vec::new();
-                if let Some(ref rcwd) = real_cwd {
-                    secondary_roots.push(rcwd.as_path());
-                }
-                for wt in &sibling_worktrees {
-                    secondary_roots.push(wt.as_path());
-                }
-                'secondary: for root_dir in secondary_roots {
-                    for sfx in &suffixes {
-                        if let Some(hit) = find_workspace_file_by_suffix(root_dir, sfx, cfg_dir, true)
-                        {
-                            found = Some(hit);
-                            break 'secondary;
+                    FlightRole::Leader(flight_guard) => {
+                        let mut suffixes = build_trailing_suffix_cascade(
+                            decoded_alt_target.as_deref().unwrap_or(&raw_target),
+                            cwd_expanded.as_deref(),
+                            real_cwd.as_deref(),
+                        );
+                        if decoded_alt_target.is_some() {
+                            for sfx in build_trailing_suffix_cascade(
+                                &raw_target,
+                                cwd_expanded.as_deref(),
+                                real_cwd.as_deref(),
+                            ) {
+                                if !suffixes.contains(&sfx) {
+                                    suffixes.push(sfx);
+                                }
+                            }
                         }
+                        let sibling_worktrees = real_cwd
+                            .as_deref()
+                            .map(discover_sibling_git_worktrees)
+                            .unwrap_or_default();
+
+                        let mut found: Option<std::path::PathBuf> = None;
+
+                        // 3A. O(1) direct join of trailing suffixes in cwd and sibling git worktrees.
+                        if found.is_none() {
+                            let mut search_roots: Vec<&std::path::Path> = Vec::new();
+                            if let Some(ref rcwd) = real_cwd {
+                                search_roots.push(rcwd.as_path());
+                            }
+                            for wt in &sibling_worktrees {
+                                search_roots.push(wt.as_path());
+                            }
+                            'direct: for root_dir in &search_roots {
+                                for sfx in &suffixes {
+                                    if sfx.split('/').any(|seg| seg == ".." || is_private_local_component(seg)) {
+                                        continue;
+                                    }
+                                    let probe = root_dir.join(sfx);
+                                    if let Ok(c) = fs::canonicalize(&probe) {
+                                        if c.starts_with(root_dir)
+                                            && is_path_blocked_by_security(&c, real_cfg.as_deref()).is_ok()
+                                            && fs::metadata(&c).is_ok_and(|m| m.is_file())
+                                        {
+                                            found = Some(c);
+                                            break 'direct;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3B. Fast primary BFS in cwd across suffix cascade (skipping heavy ignored dirs).
+                        if found.is_none() {
+                            if let Some(ref rcwd) = real_cwd {
+                                for sfx in &suffixes {
+                                    if let Some(hit) = find_workspace_file_by_suffix(rcwd, sfx, cfg_dir, false) {
+                                        found = Some(hit);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3C. Fast primary BFS in sibling git worktrees across suffix cascade.
+                        if found.is_none() {
+                            'wt_primary: for wt in &sibling_worktrees {
+                                for sfx in &suffixes {
+                                    if let Some(hit) = find_workspace_file_by_suffix(wt, sfx, cfg_dir, false) {
+                                        found = Some(hit);
+                                        break 'wt_primary;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3D. Artifact / brain/ search (depth-6, mtime DESC top 64 subdirs first).
+                        if found.is_none() {
+                            found = find_artifact_file_by_suffix(&raw_target, cfg_dir);
+                        }
+
+                        // 3E. Bounded secondary pass allowing `.works`, `dist`, `build`, `out` inside cwd and sibling worktrees.
+                        if found.is_none() {
+                            let mut secondary_roots: Vec<&std::path::Path> = Vec::new();
+                            if let Some(ref rcwd) = real_cwd {
+                                secondary_roots.push(rcwd.as_path());
+                            }
+                            for wt in &sibling_worktrees {
+                                secondary_roots.push(wt.as_path());
+                            }
+                            'secondary: for root_dir in secondary_roots {
+                                for sfx in &suffixes {
+                                    if let Some(hit) = find_workspace_file_by_suffix(root_dir, sfx, cfg_dir, true)
+                                    {
+                                        found = Some(hit);
+                                        break 'secondary;
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Ok(mut cache) = local_bfs_cache().lock() {
+                            match &found {
+                                Some(hit) => {
+                                    cache.insert(cache_key.clone(), LocalBfsCacheEntry::Hit(hit.clone()));
+                                }
+                                None => {
+                                    cache.insert(
+                                        cache_key.clone(),
+                                        LocalBfsCacheEntry::Miss {
+                                            recorded_at: std::time::Instant::now(),
+                                            cwd_mtime_ns: cur_cwd_mtime,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        flight_guard.finish(found.clone());
+                        found
                     }
                 }
-            }
+            };
 
-            found.ok_or_else(|| "没有这个文件或目录".to_string())?
+            resolved_via_bfs.ok_or_else(|| "没有这个文件或目录".to_string())?
         }
     };
 

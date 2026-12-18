@@ -111,13 +111,35 @@ const DEFAULT_RANGE_STEP_MINUTES = 60;
  * - Spacious slide-over Task Detail Drawer with editable title, structured goal, Markdown notes,
  *   custom mini date picker, auto-wake assistant controls, and full chronological AI execution timeline.
  */
+/**
+ * Builds a deterministic structural signature of dispatchable online non-shell agents so
+ * `TaskBoardView` ignores unrelated liveStore heartbeats, token usage ticks, and terminal pulses.
+ */
+export function selectTaskBoardOnlineAgentSig(state: {
+  agents: Record<string, Agent[]>;
+  devices: Record<string, { online?: boolean; name?: string }>;
+}): string {
+  const parts: string[] = [];
+  for (const arr of Object.values(state.agents)) {
+    for (const a of arr) {
+      if (a.isShell || a.exitedToShell) continue;
+      const dev = state.devices[a.deviceId];
+      if (dev?.online === false) continue;
+      parts.push(
+        `${a.key}\u0001${a.status}\u0001${a.title ?? ""}\u0001${a.localId}\u0001${a.deviceId}\u0001${dev?.name ?? ""}`,
+      );
+    }
+  }
+  parts.sort();
+  return parts.join("\u0002");
+}
+
 export const TaskBoardView = memo(function TaskBoardView() {
   const toast = useToast();
   const tasks = taskBoardStore.use((s) => s.tasks);
   const sources = taskBoardStore.use((s) => s.sources);
   const sync = taskBoardStore.use((s) => s.sync);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const devicesMap = liveStore.use((s) => s.devices);
+  const onlineAgentSig = liveStore.use(selectTaskBoardOnlineAgentSig);
   const linkStatus = liveStore.use((s) => s.link);
   const serverUrl = settingsStore.use((s) => s.server);
   const isDemo = isMockServer(serverUrl);
@@ -255,17 +277,20 @@ export const TaskBoardView = memo(function TaskBoardView() {
     if (detailTask.scheduledTime?.trim()) setDetailRangeEnabled(true);
   }, [detailTask?.scheduledTime]);
 
-  const onlineAgents = useMemo<Agent[]>(() => {
+  const { onlineAgents, devicesMap } = useMemo(() => {
+    void onlineAgentSig;
+    const snap = liveStore.get();
     const list: Agent[] = [];
-    for (const arr of Object.values(agentsMap)) {
+    for (const arr of Object.values(snap.agents)) {
       for (const a of arr) {
-        if (!a.isShell && !a.exitedToShell && devicesMap[a.deviceId]?.online !== false) {
+        if (!a.isShell && !a.exitedToShell && snap.devices[a.deviceId]?.online !== false) {
           list.push(a);
         }
       }
     }
-    return list.sort((a, b) => (a.status === "working" ? -1 : 1) - (b.status === "working" ? -1 : 1));
-  }, [agentsMap, devicesMap]);
+    list.sort((a, b) => (a.status === "working" ? -1 : 1) - (b.status === "working" ? -1 : 1));
+    return { onlineAgents: list, devicesMap: snap.devices };
+  }, [onlineAgentSig]);
 
   const agentByKey = useMemo(() => new Map(onlineAgents.map((a) => [a.key, a])), [onlineAgents]);
 

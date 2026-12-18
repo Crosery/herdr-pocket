@@ -43,6 +43,7 @@ import {
   loadCachedMobileThumbnail,
   markMobileThumbnailMissing,
 } from "../lib/mediaReadQueue";
+import { classifyMobileThumbnailFailure } from "../lib/chunkedBinaryFetch";
 import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { classifyMobileAttachmentLines, isPseudoMediaPath } from "../lib/videoAttachments";
@@ -495,27 +496,33 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   const [gone, setGone] = useState<boolean>(() =>
     deviceId ? isMobileThumbnailKnownMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX) : false,
   );
+  const [transientErr, setTransientErr] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
     if (!deviceId) {
       setUri(null);
       setGone(false);
+      setTransientErr(false);
       return;
     }
     const cached = getCachedMobileThumbnailUri(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
     if (cached) {
       setUri(cached);
       setGone(false);
+      setTransientErr(false);
       return;
     }
     if (isMobileThumbnailKnownMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX)) {
       setUri(null);
       setGone(true);
+      setTransientErr(false);
       return;
     }
     if (!agentKey) return;
     setUri(null);
     setGone(false);
+    setTransientErr(false);
     let cancelled = false;
     const req = loadCachedMobileThumbnail({
       deviceId,
@@ -541,28 +548,35 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
           setUri(dataUri);
           return;
         }
-        markMobileThumbnailMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
-        setGone(true);
+        // Empty payload without explicit not_found/forbidden: keep clickable retry instead of hiding forever.
+        setTransientErr(true);
       })
-      .catch(() => {
-        if (!cancelled) {
+      .catch((err) => {
+        if (cancelled) return;
+        if (classifyMobileThumbnailFailure(err) === "permanent") {
           markMobileThumbnailMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
           setGone(true);
+        } else {
+          setTransientErr(true);
         }
       });
     return () => {
       cancelled = true;
       req.cancel();
     };
-  }, [agentKey, deviceId, path]);
+  }, [agentKey, deviceId, path, retryNonce]);
 
   if (gone) return null;
   const name = path.split(/[\\/]/).filter(Boolean).pop() || path;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`查看图片 ${name}`}
+      accessibilityLabel={transientErr ? `重试加载图片 ${name}` : `查看图片 ${name}`}
       onPress={() => {
+        if (transientErr && !uri) {
+          setRetryNonce((n) => n + 1);
+          return;
+        }
         const siblingImages =
           galleryPaths && galleryPaths.length > 1 ? galleryPaths.map((gp) => toParsedFileTarget(gp)) : undefined;
         subs?.onOpenFile?.(toParsedFileTarget(path), siblingImages ? { siblingImages } : undefined);

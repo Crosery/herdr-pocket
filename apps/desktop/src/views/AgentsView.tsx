@@ -113,6 +113,7 @@ import {
   type ChatRuntimePinBarState,
 } from "../components/ChatRuntimePinBar";
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
+import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import {
   clearClientFallbackTodoList,
   publishClientFallbackTodoList,
@@ -5021,7 +5022,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const wasFocused = prevFocusedRef.current;
     prevFocusedRef.current = focused;
     if (embedded && focused && !wasFocused && activeMode === "chat") {
-      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        const ta = composer.textareaRef.current;
+        if (ta && canAutoFocusDomTarget(ta, overlayStore.get().open)) {
+          ta.focus({ preventScroll: true });
+        }
+      });
     }
   }, [activeMode, composer.textareaRef, embedded, focused]);
 
@@ -5031,7 +5037,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const prevMode = prevModeForFocusRef.current;
     prevModeForFocusRef.current = activeMode;
     if (prevMode === "term" && activeMode === "chat" && focused && visible && !activeSub) {
-      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        const ta = composer.textareaRef.current;
+        if (ta && canAutoFocusDomTarget(ta, overlayStore.get().open)) {
+          ta.focus({ preventScroll: true });
+        }
+      });
     }
   }, [activeMode, activeSub, composer.textareaRef, focused, visible]);
 

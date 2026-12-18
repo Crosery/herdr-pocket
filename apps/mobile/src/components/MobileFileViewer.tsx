@@ -22,6 +22,7 @@ import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
+import { fetchMobileFileChunksConcurrent } from "../lib/chunkedBinaryFetch";
 import type { ParsedFileTarget } from "../lib/fileLinks";
 import {
   MOBILE_BINARY_CHUNK_REQUEST_BYTES,
@@ -1685,53 +1686,34 @@ export function MobileFileViewerModal({
             .catch(() => {});
         }
 
-        // Hydrate complete binary bytes via `files.readChunk` when `files.read` truncated Office/PDF/large images.
+        // Hydrate complete binary bytes via concurrent `files.readChunk` when `files.read` truncated Office/PDF/large images.
         if (
           shouldChunkFetchBinaryPreview(res.slice, targetPath, {
             mime: res.slice.mime,
             kind: res.slice.kind,
           })
         ) {
-          const chunks: Uint8Array[] = [];
-          let chunkOff = 0;
-          let totalGot = 0;
-          let chunksLoaded = 0;
-          let eof = false;
           const totalSize = Math.max(0, res.slice.size);
           setProgress({ loadedBytes: 0, totalBytes: totalSize, chunksLoaded: 0 });
-          while (!eof && chunkOff < totalSize && totalGot < MOBILE_BINARY_PREVIEW_MAX_BYTES) {
-            if (ctrl.signal.aborted) return;
-            const c = await call(agent.deviceId, "files.readChunk", {
-              agent: agent.key,
-              path: targetPath,
-              offset: chunkOff,
-              length: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
-            });
-            if (ctrl.signal.aborted) return;
-            if (!c.bytes || !c.base64) break;
-            const part = decodeBase64ToBytes(c.base64);
-            chunks.push(part);
-            totalGot += part.byteLength;
-            chunkOff = c.offset + c.bytes;
-            chunksLoaded += 1;
-            eof = c.eof;
-            setProgress({
-              loadedBytes: chunkOff,
-              totalBytes: Math.max(totalSize, c.size ?? chunkOff),
-              chunksLoaded,
-            });
-            if (!eof && chunkOff <= c.offset) break;
-          }
+          const downloaded = await fetchMobileFileChunksConcurrent({
+            totalSize,
+            maxTotalBytes: MOBILE_BINARY_PREVIEW_MAX_BYTES,
+            initialChunkBytes: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
+            signal: ctrl.signal,
+            decodeBase64: decodeBase64ToBytes,
+            onProgress: (prog) => setProgress(prog),
+            readChunk: (offset, length) =>
+              call(agent.deviceId, "files.readChunk", {
+                agent: agent.key,
+                path: targetPath,
+                offset,
+                length,
+              }),
+          });
           if (ctrl.signal.aborted) return;
-          if (totalGot !== totalSize) throw new Error("文件未完整加载，请重试");
-          if (chunks.length > 0) {
-            const merged = new Uint8Array(totalGot);
-            let pos = 0;
-            for (const ch of chunks) {
-              merged.set(ch, pos);
-              pos += ch.byteLength;
-            }
-            setBinaryBytes(merged);
+          if (downloaded.loadedBytes !== totalSize) throw new Error("文件未完整加载，请重试");
+          if (downloaded.bytes.byteLength > 0) {
+            setBinaryBytes(downloaded.bytes);
           }
         } else if (res.slice.base64 && !res.slice.truncated) {
           try {

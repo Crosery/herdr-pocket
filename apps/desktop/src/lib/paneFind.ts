@@ -236,6 +236,9 @@ const focusRestoreStack: FocusRestoreEntry[] = [];
 
 function focusElementSafely(el: Element | null): boolean {
   if (!el || !el.isConnected) return false;
+  if (typeof el.closest === "function" && el.closest("[inert], .is-hidden, [aria-hidden='true']")) {
+    return false;
+  }
   const focusable = el as HTMLElement;
   if (typeof focusable.focus !== "function") return false;
   try {

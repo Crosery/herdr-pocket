@@ -224,13 +224,13 @@ export function PocketVideoPlayer({
     if (v) v.playbackRate = Number(rate) || 1;
   }, [rate]);
 
-  // Release hardware video decoder and Range stream cleanly on unmount.
+  // Release hardware video decoder and Range stream cleanly on unmount or source/retry remount.
   useEffect(() => {
     const v = videoRef.current;
     return () => {
       releaseMediaElement(v);
     };
-  }, []);
+  }, [resolvedSrc, reloadNonce]);
 
   // 60/120fps direct CSS variable sync with strict single active frame-loop invariant.
   useEffect(() => {
@@ -342,7 +342,7 @@ export function PocketVideoPlayer({
       v.removeEventListener("canplay", onCanPlay);
       v.removeEventListener("volumechange", onVolumeChange);
     };
-  }, [paintScrub, pokeHud]);
+  }, [paintScrub, pokeHud, resolvedSrc, reloadNonce]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(document.fullscreenElement === shellRef.current);
