@@ -16,19 +16,112 @@ const USER_REQUEST_CLOSE_TAG = "</USER_REQUEST>";
 const ANTIGRAVITY_TRAILING_META_TAG_RE =
   /^<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|PLAN|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|ENVIRONMENT_CONTEXT|CONTEXT)\b/i;
 
-/** Trailing `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` block stripped by Uniflo when indexing compact logs. */
-const TRAILING_USER_SETTINGS_CHANGE_RE =
-  /(?:\r?\n)*<USER_SETTINGS_CHANGE\b[^>]*>[\s\S]*?<\/USER_SETTINGS_CHANGE>\s*$/i;
-
-/** Trailing outer `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` or `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` blocks. */
-const TRAILING_OUTER_META_BLOCK_RE =
-  /(?:\r?\n|^)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>[\s\S]*?<\/\1>\s*$/i;
+/** Uppercase ASCII tag names stripped from the trailing edge when matching/sanitizing Antigravity wrappers. */
+const TRAILING_USER_SETTINGS_TAGS = ["USER_SETTINGS_CHANGE"] as const;
+const TRAILING_OUTER_META_TAGS = ["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"] as const;
 
 /** Minimum normalized prefix length required for deterministic truncated-echo matching (zero time windows). */
 export const MIN_TRUNCATED_ECHO_PREFIX_NORM_CHARS = 48;
 
 /** Minimum trimmed tail length when verifying a metadata-region tail substring during hydration. */
 const MIN_HYDRATION_META_TAIL_MATCH_CHARS = 16;
+
+function equalsAsciiIgnoreCase(s: string, offset: number, upperAscii: string): boolean {
+  if (offset < 0 || offset + upperAscii.length > s.length) return false;
+  for (let i = 0; i < upperAscii.length; i += 1) {
+    let c = s.charCodeAt(offset + i);
+    if (c >= 97 && c <= 122) c -= 32; // a-z -> A-Z
+    if (c !== upperAscii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isTagNameBoundaryChar(ch: number): boolean {
+  // '>' (62), space (32), tab (9), LF (10), CR (13), '/' (47)
+  return ch === 62 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 47;
+}
+
+/**
+ * Strips consecutive rightmost trailing `<TAG ...>...</TAG>` blocks in O(N) time by matching
+ * each trailing closing tag ONLY to the last opening tag before it with no intervening closing
+ * tag. Never deletes middle user prose between two blocks and avoids regex backtracking.
+ */
+function stripTrailingTagBlocks(
+  input: string,
+  tags: readonly string[],
+  requireLineStart: boolean,
+): { text: string; stripped: boolean } {
+  let cur = input;
+  let stripped = false;
+  for (;;) {
+    const trimmedEnd = cur.trimEnd();
+    if (!trimmedEnd.endsWith(">")) break;
+    let matchedTag: string | null = null;
+    for (const tag of tags) {
+      const closeTag = `</${tag}>`;
+      if (
+        trimmedEnd.length >= closeTag.length &&
+        equalsAsciiIgnoreCase(trimmedEnd, trimmedEnd.length - closeTag.length, closeTag)
+      ) {
+        matchedTag = tag;
+        break;
+      }
+    }
+    if (!matchedTag) break;
+    const closeTag = `</${matchedTag}>`;
+    const openPrefix = `<${matchedTag}`;
+    const closeIdx = trimmedEnd.length - closeTag.length;
+    let cutIdx = -1;
+    for (let i = closeIdx - 1; i >= 0; i -= 1) {
+      if (trimmedEnd.charCodeAt(i) !== 60 /* '<' */) continue;
+      if (equalsAsciiIgnoreCase(trimmedEnd, i, closeTag)) {
+        // Intervening closing tag: trailing closeTag cannot pair past an already-closed block.
+        break;
+      }
+      if (
+        equalsAsciiIgnoreCase(trimmedEnd, i, openPrefix) &&
+        i + openPrefix.length < closeIdx &&
+        isTagNameBoundaryChar(trimmedEnd.charCodeAt(i + openPrefix.length))
+      ) {
+        const openEnd = trimmedEnd.indexOf(">", i + openPrefix.length);
+        if (openEnd < 0 || openEnd >= closeIdx) break;
+        if (requireLineStart) {
+          let lineStart = i;
+          while (
+            lineStart > 0 &&
+            (trimmedEnd.charCodeAt(lineStart - 1) === 32 || trimmedEnd.charCodeAt(lineStart - 1) === 9)
+          ) {
+            lineStart -= 1;
+          }
+          if (
+            lineStart > 0 &&
+            trimmedEnd.charCodeAt(lineStart - 1) !== 10 &&
+            trimmedEnd.charCodeAt(lineStart - 1) !== 13
+          ) {
+            break;
+          }
+          cutIdx = lineStart;
+        } else {
+          cutIdx = i;
+        }
+        break;
+      }
+    }
+    if (cutIdx < 0) break;
+    let next = trimmedEnd.slice(0, cutIdx);
+    if (requireLineStart) {
+      next = next.trimEnd();
+    } else {
+      while (next.endsWith("\r\n") || next.endsWith("\n")) {
+        next = next.endsWith("\r\n") ? next.slice(0, -2) : next.slice(0, -1);
+      }
+    }
+    if (next === cur) break;
+    cur = next;
+    stripped = true;
+  }
+  return { text: cur, stripped };
+}
 
 function stripOneEdgeNewline(s: string): string {
   let out = s;
@@ -52,13 +145,7 @@ function stripLeadingUserRequestTag(s: string): string {
 }
 
 function stripTrailingUserSettingsChanges(s: string): string {
-  let cur = s;
-  while (TRAILING_USER_SETTINGS_CHANGE_RE.test(cur)) {
-    const next = cur.replace(TRAILING_USER_SETTINGS_CHANGE_RE, "");
-    if (next === cur) break;
-    cur = next;
-  }
-  return cur;
+  return stripTrailingTagBlocks(s, TRAILING_USER_SETTINGS_TAGS, false).text;
 }
 
 function findOuterUserRequestCloseIndex(trimmedStart: string): number {
@@ -257,14 +344,9 @@ export function sanitizeAntigravityUserMessageText(raw: string): SanitizedAntigr
   }
 
   // 3. Trailing outer `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` or `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` blocks.
-  let cur = raw;
-  let stripped = false;
-  while (TRAILING_OUTER_META_BLOCK_RE.test(cur)) {
-    const next = cur.replace(TRAILING_OUTER_META_BLOCK_RE, "").trimEnd();
-    if (next === cur) break;
-    cur = next;
-    stripped = true;
-  }
+  const trailingStripped = stripTrailingTagBlocks(raw, TRAILING_OUTER_META_TAGS, true);
+  let cur = trailingStripped.text;
+  const stripped = trailingStripped.stripped;
   if (stripped && cur.endsWith(USER_REQUEST_CLOSE_TAG) && cur.trimStart().startsWith(USER_REQUEST_OPEN_TAG)) {
     const inner = unwrapAntigravityUserRequest(cur);
     if (inner !== null) cur = inner;

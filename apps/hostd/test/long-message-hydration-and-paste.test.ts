@@ -693,3 +693,89 @@ test("BUG-7-ADVERSARIAL-07: chunkPastePayloadUtf8 boundary sweep (2/3/4-byte UTF
     rmSync(hRoot, { recursive: true, force: true });
   }
 });
+
+test("BUG-7-CLEAN-08: trailing metadata stripping never deletes middle user prose and stays O(N) against ReDoS", () => {
+  // 1. Two <ADDITIONAL_METADATA> blocks with important user prose in between:
+  //    only the rightmost trailing block may be stripped; middle prose MUST survive intact.
+  const twoAdditional = [
+    "Please inspect:",
+    "<ADDITIONAL_METADATA>example 1</ADDITIONAL_METADATA>",
+    "",
+    "IMPORTANT USER TEXT",
+    "",
+    "<ADDITIONAL_METADATA>example 2</ADDITIONAL_METADATA>",
+  ].join("\n");
+  const resAdditional = sanitizeAntigravityUserMessageText(twoAdditional);
+  assert.equal(resAdditional.stripped, true);
+  assert.ok(resAdditional.text.includes("IMPORTANT USER TEXT"), "middle prose must not be wiped");
+  assert.ok(
+    resAdditional.text.includes("<ADDITIONAL_METADATA>example 1</ADDITIONAL_METADATA>"),
+    "earlier inline/quoted example block before middle prose must remain intact",
+  );
+  assert.ok(!resAdditional.text.includes("example 2"), "rightmost trailing metadata block should be stripped");
+
+  // 2. Same invariant for <USER_SETTINGS_CHANGE> blocks separated by user prose
+  const twoSettings = [
+    "Compare these two:",
+    "<USER_SETTINGS_CHANGE>first sample</USER_SETTINGS_CHANGE>",
+    "",
+    "CRITICAL MIDDLE NOTE",
+    "",
+    "<USER_SETTINGS_CHANGE>second sample</USER_SETTINGS_CHANGE>",
+  ].join("\n");
+  const resSettings = sanitizeAntigravityUserMessageText(twoSettings);
+  assert.equal(resSettings.stripped, true);
+  assert.ok(resSettings.text.includes("CRITICAL MIDDLE NOTE"), "middle prose between USER_SETTINGS_CHANGE blocks must survive");
+  assert.ok(resSettings.text.includes("first sample"));
+  assert.ok(!resSettings.text.includes("second sample"));
+
+  // 3. Real stacked Antigravity trailing blocks (<ADDITIONAL_METADATA> + <USER_SETTINGS_CHANGE>) still strip cleanly
+  const stacked = [
+    "User prompt body line 1",
+    "User prompt body line 2",
+    "<ADDITIONAL_METADATA>",
+    "Context block",
+    "</ADDITIONAL_METADATA>",
+    "<USER_SETTINGS_CHANGE>",
+    "Model switched",
+    "</USER_SETTINGS_CHANGE>",
+  ].join("\n");
+  const resStacked = sanitizeAntigravityUserMessageText(stacked);
+  assert.equal(resStacked.stripped, true);
+  assert.equal(resStacked.text, "User prompt body line 1\nUser prompt body line 2");
+
+  // 4. Orphaned trailing closing tag after an already-closed block must NOT swallow prose between them
+  const orphanClose =
+    "Start\n<ADDITIONAL_METADATA>ok</ADDITIONAL_METADATA>\nKEEP ME\n</ADDITIONAL_METADATA>";
+  const resOrphan = sanitizeAntigravityUserMessageText(orphanClose);
+  assert.equal(resOrphan.stripped, false);
+  assert.equal(resOrphan.text, orphanClose);
+
+  // 5. Adversarial ReDoS probe: 50,000 repeated unclosed opening tags must finish in well under 200ms
+  const t0 = performance.now();
+  const unclosedStorm = `${"<ADDITIONAL_METADATA>".repeat(50_000)}tail`;
+  assert.equal(sanitizeAntigravityUserMessageText(unclosedStorm).text, unclosedStorm);
+  const unclosedThenClose = `${"<ADDITIONAL_METADATA>".repeat(50_000)}</ADDITIONAL_METADATA>`;
+  const resStorm = sanitizeAntigravityUserMessageText(unclosedThenClose);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `expected linear-time sanitization (<500ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(resStorm.stripped, false, "mid-line unclosed storm without line-start tag must not strip wildly");
+});
+
+test("BUG-7-PASTE-09: HcScreens.paste delegates to instance-overridden send() when child is not spawned", async () => {
+  const screens = new HcScreens("/nonexistent/hc-stub");
+  const sAny = screens as any;
+  const sentFrames: Array<{ ch: number; kind: number; text: string }> = [];
+  sAny.activeRaw.set(
+    "t-stub-send",
+    new Set([{ channel: 7, cols: 120, rows: 40, bracketedPaste: true, automaticInput: false }]),
+  );
+  sAny.knownBracketedPaste.set("t-stub-send", true);
+  sAny.send = (ch: number, kind: number, payload: Buffer) => {
+    sentFrames.push({ ch, kind, text: payload.toString("utf8") });
+    return true;
+  };
+  await screens.paste("t-stub-send", "line 1\nline 2", 120, 40, true, { harness: "antigravity" });
+  const joined = sentFrames.map((f) => f.text).join("");
+  assert.equal(joined, "\x1b[200~line 1\rline 2\x1b[201~\r");
+});

@@ -627,6 +627,9 @@ export class HcScreens {
 
   /** Backpressure-aware framed write: awaits `stdin`'s `drain` when the OS pipe buffer fills. */
   private async sendAsync(channel: number, kind: number, payload: Buffer): Promise<boolean> {
+    if (this.send !== HcScreens.prototype.send) {
+      return this.send(channel, kind, payload);
+    }
     const child = this.child;
     const stdin = child?.stdin;
     if (!child || !stdin || stdin.destroyed || !stdin.writable) return false;

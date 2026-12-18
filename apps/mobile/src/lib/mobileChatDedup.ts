@@ -223,16 +223,29 @@ export function matchMobilePendingUserText(
   const hasPics = Boolean(x.pictures?.length || x.uploadedPaths?.length);
   const unescapedSaid = unescapeShellPath(said);
   if (sameMessage(said, x.text, hasPics) || sameMessage(unescapedSaid, x.text, hasPics)) return true;
-  if (matchesTruncatedOrExpandedUserEcho(said, x.text)) return true;
+  if (matchesTruncatedOrExpandedUserEcho(said, x.text) || matchesTruncatedOrExpandedUserEcho(unescapedSaid, x.text)) {
+    return true;
+  }
   if (x.deliveredText) {
     if (sameMessage(said, x.deliveredText, hasPics) || sameMessage(unescapedSaid, x.deliveredText, hasPics)) {
       return true;
     }
-    if (matchesTruncatedOrExpandedUserEcho(said, x.deliveredText)) return true;
+    if (
+      matchesTruncatedOrExpandedUserEcho(said, x.deliveredText) ||
+      matchesTruncatedOrExpandedUserEcho(unescapedSaid, x.deliveredText)
+    ) {
+      return true;
+    }
   }
   if (x.uploadedPaths?.length) {
     const composed = textWithFiles(x.text, x.uploadedPaths);
     if (sameMessage(said, composed, true) || sameMessage(unescapedSaid, composed, true)) return true;
+    if (
+      matchesTruncatedOrExpandedUserEcho(said, composed) ||
+      matchesTruncatedOrExpandedUserEcho(unescapedSaid, composed)
+    ) {
+      return true;
+    }
     if (hayContainsUploadedPath(said, x.uploadedPaths)) {
       if (
         !x.text.trim() ||
@@ -253,7 +266,8 @@ export function matchMobilePendingUserText(
       (strippedSaid.text === strippedSent.text ||
         normalizeFuzzyText(strippedSaid.text) === normalizeFuzzyText(strippedSent.text) ||
         sameMessage(strippedSaid.text, strippedSent.text, hasPics) ||
-        approxSameLongText(strippedSaid.text, strippedSent.text))
+        approxSameLongText(strippedSaid.text, strippedSent.text) ||
+        matchesTruncatedOrExpandedUserEcho(strippedSaid.text, strippedSent.text))
     ) {
       return true;
     }

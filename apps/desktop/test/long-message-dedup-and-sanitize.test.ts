@@ -189,3 +189,63 @@ test("BUG-7-DESKTOP-03: truncated-echo matching preserves strict 1:1 repeat safe
     "intentional repeat of long prompt must not be swallowed by first row",
   );
 });
+
+test("BUG-7-DESKTOP-04: attachment placeholder + truncated long /swarm echo reconciles without splitting into 2 bubbles", () => {
+  const longBody = `/swarm ${"请排查长消息分裂与截断泄露问题并补齐端到端回归测试与边界压测。".repeat(25)}结束标记。`;
+  const hostTs = 1_797_598_500_000;
+
+  // Case A: English `[Image #1]` placeholder in send.text, persisted row only echoes truncated body with `\n…`
+  const foldedEllipsis = foldConvEvents(
+    [
+      {
+        id: "s-att-1",
+        session: "antigravity:conv-att",
+        ts: hostTs,
+        pos: "10",
+        kind: "user_message",
+        text: `${longBody.slice(0, 120)}\n…`,
+      },
+    ],
+    "compact",
+  );
+  const sendImgEn = makeOutgoing("out-att-en", `[Image #1]\n${longBody}`, hostTs, {
+    hostTs,
+    attachedCount: 1,
+    deliveredText: `/tmp/img1.png\n${longBody}`,
+    baselinePos: 5,
+    baselineRowIds: [],
+  });
+  const recEn = reconcileOutgoingSends([sendImgEn], foldedEllipsis, "working", hostTs + 1000);
+  assert.deepEqual(recEn.matchedIds, ["out-att-en"], "[Image #1] + truncated echo must reconcile cleanly");
+  assert.equal(recEn.unmatched.length, 0);
+
+  // Case B: Chinese `[图片 #1]` placeholder + uploadedPaths, persisted row echoes truncated path+body or body-only
+  const sendImgZh = makeOutgoing("out-att-zh", `[图片 #1]\n${longBody}`, hostTs, {
+    hostTs,
+    attachedCount: 1,
+    uploadedPaths: ["/tmp/img1.png"],
+    attachmentPlaceholders: ["[图片 #1]"],
+    baselinePos: 5,
+    baselineRowIds: [],
+  });
+  const recZhBodyOnly = reconcileOutgoingSends([sendImgZh], foldedEllipsis, "working", hostTs + 1000);
+  assert.deepEqual(recZhBodyOnly.matchedIds, ["out-att-zh"], "[图片 #1] + truncated body-only echo must reconcile");
+  assert.equal(recZhBodyOnly.unmatched.length, 0);
+
+  const foldedPathTrunc = foldConvEvents(
+    [
+      {
+        id: "s-att-2",
+        session: "antigravity:conv-att",
+        ts: hostTs,
+        pos: "11",
+        kind: "user_message",
+        text: `/tmp/img1.png\n${longBody.slice(0, 120)}\n<truncated 21946 bytes>\nchatter in \`main\`\n</SKILL>\n</ADDITIONAL_METADATA>`,
+      },
+    ],
+    "compact",
+  );
+  const recZhWithPath = reconcileOutgoingSends([sendImgZh], foldedPathTrunc, "working", hostTs + 1000);
+  assert.deepEqual(recZhWithPath.matchedIds, ["out-att-zh"], "composed uploadedPath + truncated skill-leaked echo must reconcile");
+  assert.equal(recZhWithPath.unmatched.length, 0);
+});

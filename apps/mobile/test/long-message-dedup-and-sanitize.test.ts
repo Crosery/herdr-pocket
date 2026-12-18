@@ -234,3 +234,84 @@ test("BUG-7-MOBILE-03: preserves strict 1:1 repeat safety and rejects distinct l
     "intentional repeat of long prompt must keep second send visible until second persisted row arrives",
   );
 });
+
+test("BUG-7-MOBILE-04: attachment placeholder + truncated long /swarm echo reconciles cleanly on mobile", async () => {
+  await ensureMobileHooks();
+  const { foldEvents } = await import("../src/lib/chatFold.ts");
+  const { reconcileMobilePendingSends } = await import("../src/lib/mobileChatDedup.ts");
+
+  const longBody = `/swarm ${"移动端附件加上超长消息截断回显去重验证，确保绝不分裂成两条用户气泡。".repeat(25)}收尾标记。`;
+  const hostTs = 1_797_598_500_000;
+
+  // Case A: `[Image #1]` + `deliveredText` vs persisted truncated body-only echo (`\n…`)
+  const foldedEllipsis = foldEvents(
+    [
+      {
+        id: "s-mob-att-1",
+        session: "antigravity:mob-att",
+        ts: hostTs,
+        pos: "10",
+        kind: "user_message",
+        text: `${longBody.slice(0, 120)}\n…`,
+      },
+    ],
+    "compact",
+  );
+  const resEn = reconcileMobilePendingSends(
+    [
+      {
+        id: "p-att-en",
+        text: `[Image #1]\n${longBody}`,
+        pictures: ["file:///local/pic1.png"],
+        deliveredText: `/tmp/img1.png\n${longBody}`,
+        ts: hostTs,
+        sentAt: hostTs + 50,
+        hostTs,
+        baselinePos: 5,
+        baselineIds: [],
+        state: "sent",
+      },
+    ],
+    foldedEllipsis,
+    { status: "working", harness: "antigravity" },
+    hostTs + 1000,
+  );
+  assert.equal(resEn.shown.length, 0, "[Image #1] + truncated echo must reconcile on mobile");
+  assert.ok(resEn.echoes.has("s-mob-att-1"));
+
+  // Case B: `uploadedPaths` composed + persisted path-prefixed truncated skill-leaked echo
+  const foldedPathTrunc = foldEvents(
+    [
+      {
+        id: "s-mob-att-2",
+        session: "antigravity:mob-att",
+        ts: hostTs,
+        pos: "11",
+        kind: "user_message",
+        text: `/tmp/img1.png\n${longBody.slice(0, 120)}\n<truncated 21946 bytes>\nchatter in \`main\`\n</SKILL>\n</ADDITIONAL_METADATA>`,
+      },
+    ],
+    "compact",
+  );
+  const resComposed = reconcileMobilePendingSends(
+    [
+      {
+        id: "p-att-zh",
+        text: `[图片 #1]\n${longBody}`,
+        pictures: ["file:///local/pic1.png"],
+        uploadedPaths: ["/tmp/img1.png"],
+        ts: hostTs,
+        sentAt: hostTs + 50,
+        hostTs,
+        baselinePos: 5,
+        baselineIds: [],
+        state: "sent",
+      },
+    ],
+    foldedPathTrunc,
+    { status: "working", harness: "antigravity" },
+    hostTs + 1000,
+  );
+  assert.equal(resComposed.shown.length, 0, "composed uploadedPaths + truncated skill-leaked echo must reconcile on mobile");
+  assert.ok(resComposed.echoes.has("s-mob-att-2"));
+});
