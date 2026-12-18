@@ -135,6 +135,7 @@ import {
   withPriorityFolderRead,
 } from "../lib/mediaReadQueue";
 import {
+  buildScopedThumbnailCachePath,
   fetchFileChunksConcurrent,
   resolveMediaBlobUrlFromBytes,
 } from "../lib/chunkedMediaFetch";
@@ -2235,9 +2236,11 @@ function fetchCachedMarkdownAsset(
 ): Promise<string | null> {
   // Route through the concurrency-capped, single-flight bounded LRU blob-URL thumbnail queue so
   // Markdown docs with many remote images never flood Relay or permanently cache transient misses.
+  // Scope relative paths by workspace `cwd` so identical relative assets in different repos never collide.
+  const scopedPath = buildScopedThumbnailCachePath(relPath, cwd);
   const req = loadCachedChatThumbnail({
     deviceId,
-    path: relPath,
+    path: scopedPath,
     maxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
     fetcher: () =>
       rpcCall(
@@ -2844,12 +2847,17 @@ export function FileViewer({
       return;
     }
     const targetPath = tab.absPath || tab.path;
-    const cachedHi =
-      getCachedChatThumbnailUrl(agentDeviceId, targetPath, MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX) ||
-      getCachedChatThumbnailUrl(agentDeviceId, tab.path, MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX);
+    const scopedTargetPath = buildScopedThumbnailCachePath(targetPath, agentCwd);
+    const cachedHi = getCachedChatThumbnailUrl(
+      agentDeviceId,
+      scopedTargetPath,
+      MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
+    );
     const cachedChat =
-      getCachedChatThumbnailUrl(agentDeviceId, targetPath, DESKTOP_THUMB_DEFAULT_MAX_PX) ||
-      getCachedChatThumbnailUrl(agentDeviceId, tab.path, DESKTOP_THUMB_DEFAULT_MAX_PX);
+      getCachedChatThumbnailUrl(agentDeviceId, scopedTargetPath, DESKTOP_THUMB_DEFAULT_MAX_PX) ||
+      (scopedTargetPath !== targetPath
+        ? getCachedChatThumbnailUrl(agentDeviceId, targetPath, DESKTOP_THUMB_DEFAULT_MAX_PX)
+        : null);
     if (cachedHi) {
       setProgressiveImageSrc(cachedHi);
       return;
@@ -2862,7 +2870,7 @@ export function FileViewer({
     let alive = true;
     const req = loadCachedChatThumbnail({
       deviceId: agentDeviceId,
-      path: tab.path,
+      path: scopedTargetPath,
       maxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
       fetcher: () =>
         rpcCall(
@@ -2871,6 +2879,7 @@ export function FileViewer({
           {
             agent: agentKey,
             path: tab.path,
+            ...(agentCwd ? { cwd: agentCwd } : {}),
             thumbnail: true,
             thumbMaxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
           },
@@ -2886,7 +2895,7 @@ export function FileViewer({
       alive = false;
       req.cancel();
     };
-  }, [agentDeviceId, agentKey, isImageExt, isLocalOwner, tab.absPath, tab.path]);
+  }, [agentCwd, agentDeviceId, agentKey, isImageExt, isLocalOwner, tab.absPath, tab.path]);
 
   const blobUrl = useMemo(
     () =>

@@ -227,11 +227,16 @@ test("5. WorkbenchView FileViewer builds blobUrl from chunked rawBinaryBytes for
     "WorkbenchView must bound and deduplicate JSON pretty/table parsing on large files",
   );
 
-  // 5e: fetchCachedMarkdownAsset must use thumbnail queue (not raw full-res files.read caching null forever).
+  // 5e: fetchCachedMarkdownAsset & progressiveImageSrc must scope relative thumbnail cache keys by workspace cwd.
   assert.match(
     src,
-    /fetchCachedMarkdownAsset[\s\S]{0,600}loadCachedChatThumbnail/,
-    "fetchCachedMarkdownAsset must route through bounded thumbnail queue with retryable failures",
+    /fetchCachedMarkdownAsset[\s\S]{0,600}buildScopedThumbnailCachePath[\s\S]{0,600}loadCachedChatThumbnail/,
+    "fetchCachedMarkdownAsset must scope relative paths by cwd before hitting thumbnail queue",
+  );
+  assert.match(
+    src,
+    /const scopedTargetPath = buildScopedThumbnailCachePath\(targetPath,\s*agentCwd\);[\s\S]{0,900}path:\s*scopedTargetPath/,
+    "progressiveImageSrc must read and write mediaReadQueue using the same cwd-scoped targetPath key",
   );
 });
 
@@ -482,6 +487,33 @@ test("13. 100,000-line soft-wrap virtualization window & O(1) logical copy stres
     }
   }
 
+  // Oversized viewport + overscan exceeding maxWindowLines (e.g. 8000px tall viewport + 100-line
+  // overscan = 600 unclamped rows) MUST strictly clamp to maxWindowLines (kills endIdx-startIdx>maxWindow mutant).
+  for (const scrollTop of [0, 50_000 * 20, 99_950 * 20]) {
+    const clampedWin = computeSoftWrapVirtualWindow({
+      totalLines,
+      scrollTop,
+      viewportHeight: 8_000,
+      estimatedLineHeight: 20,
+      overscan: 100,
+      maxWindowLines: 240,
+    });
+    assert.equal(
+      clampedWin.endIdx - clampedWin.startIdx,
+      240,
+      `oversized viewport at scrollTop=${scrollTop} must strictly clamp rendered rows to 240`,
+    );
+  }
+  const tightCapWin = computeSoftWrapVirtualWindow({
+    totalLines: 10_000,
+    scrollTop: 5_000 * 20,
+    viewportHeight: 4_000,
+    estimatedLineHeight: 20,
+    overscan: 80,
+    maxWindowLines: 80,
+  });
+  assert.equal(tightCapWin.endIdx - tightCapWin.startIdx, 80);
+
   // O(1) logical copy plan over 100,000 lines (~5.4 MB) completes rapidly without DOM traversal.
   const hugeLines = Array.from({ length: totalLines }, (_, idx) => `const line_${idx} = "payload_${idx.toString(16)}";`);
   const t0 = performance.now();
@@ -719,4 +751,40 @@ test("15. selectTaskBoardOnlineAgentSig remains stable across 500 unrelated agen
 
   const changed = selectTaskBoardOnlineAgentSig(makeState(501, "idle") as never);
   assert.notEqual(changed, baseline, "actual online agent status change must update TaskBoardView selector");
+});
+
+test("16. Cross-workspace relative thumbnail cache isolation: identical ./cover.png across repoA vs repoB never collides on same deviceId", async () => {
+  const { buildScopedThumbnailCachePath } = await import("../src/lib/chunkedMediaFetch.ts");
+  const { createMediaReadQueue } = await import("../src/lib/mediaReadQueue.ts");
+
+  const keyA = buildScopedThumbnailCachePath("./cover.png", "/workspace/repo-a/");
+  const keyB = buildScopedThumbnailCachePath("./cover.png", "/workspace/repo-b");
+  const absKey1 = buildScopedThumbnailCachePath("/shared/snap.png", "/workspace/repo-a");
+  const absKey2 = buildScopedThumbnailCachePath("/shared/snap.png", "/workspace/repo-b");
+
+  assert.notEqual(keyA, keyB, "same relative path under different cwds must produce distinct cache keys");
+  assert.equal(absKey1, absKey2, "absolute paths stay canonical so chat thumbs and FileViewer share 0ms cache hits");
+
+  const queue = createMediaReadQueue({
+    decodeToUrl: (res) => (res.base64 ? `blob:${res.base64}` : null),
+    revokeObjectUrl: () => {},
+  });
+
+  const urlA = await queue.load({
+    deviceId: "dev-1",
+    path: keyA,
+    maxPx: 1024,
+    fetcher: async () => ({ base64: "REPO_A_BYTES", mime: "image/png", thumbnail: true }),
+  }).promise;
+  const urlB = await queue.load({
+    deviceId: "dev-1",
+    path: keyB,
+    maxPx: 1024,
+    fetcher: async () => ({ base64: "REPO_B_BYTES", mime: "image/png", thumbnail: true }),
+  }).promise;
+
+  assert.equal(urlA, "blob:REPO_A_BYTES");
+  assert.equal(urlB, "blob:REPO_B_BYTES");
+  assert.equal(queue.getCachedUrl("dev-1", keyA, 1024), "blob:REPO_A_BYTES");
+  assert.equal(queue.getCachedUrl("dev-1", keyB, 1024), "blob:REPO_B_BYTES");
 });

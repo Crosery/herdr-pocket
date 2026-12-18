@@ -19,6 +19,22 @@ export const CHUNK_FETCH_MAX_RETRY_DELAY_MS = 1_500;
 
 export type ThumbnailFailureKind = "permanent" | "transient";
 
+const ABS_OR_URI_PATH_RE = /^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i;
+
+/**
+ * Produces a collision-free thumbnail cache path key scoped by workspace `cwd` for relative
+ * paths (e.g. `./cover.png` in `/repoA` vs `/repoB` on the same device), while preserving
+ * absolute/URI paths unchanged so cross-view cache hits remain 0 ms.
+ */
+export function buildScopedThumbnailCachePath(path: string, cwd?: string): string {
+  const cleanPath = path.trim();
+  const cleanCwd = cwd?.trim().replace(/[\\/]+$/, "");
+  if (!cleanCwd || ABS_OR_URI_PATH_RE.test(cleanPath)) {
+    return cleanPath;
+  }
+  return `${cleanCwd}\u0001${cleanPath}`;
+}
+
 const PERMANENT_FILE_ERROR_CODES = new Set(["not_found", "forbidden", "bad_request"]);
 
 /**
