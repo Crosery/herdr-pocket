@@ -11,6 +11,7 @@ import {
   type StatusIndicatorSkin,
   type TutorialStatus,
   type UpdateChannel,
+  type UserLifecycleState,
 } from "@herdr-pocket/protocol";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import type { TermKeyLayout } from "./termkeys";
@@ -219,6 +220,14 @@ interface LiveState {
   tutorialServerSynced: boolean;
   /** Manual replay trigger from Settings. */
   tutorialReplayOpen: boolean;
+  /** Server-persisted assistant onboarding & announcements lifecycle state. */
+  lifecycle: UserLifecycleState | null;
+  /** True once the relay has delivered welcome.lifecycle (or legacy fallback settled). */
+  lifecycleServerSynced: boolean;
+  /** True only when paired to an older relay that lacks /v1/lifecycle. */
+  lifecycleLegacyFallback: boolean;
+  /** Manual reopen trigger for the 3-step assistant onboarding modal. */
+  assistantOnboardingOpen: boolean;
   reset: () => void;
 }
 
@@ -233,6 +242,10 @@ export const useLive = create<LiveState>()((set) => ({
   direct: {},
   tutorialServerSynced: false,
   tutorialReplayOpen: false,
+  lifecycle: null,
+  lifecycleServerSynced: false,
+  lifecycleLegacyFallback: false,
+  assistantOnboardingOpen: false,
   reset: () =>
     set({
       link: "idle",
@@ -245,6 +258,10 @@ export const useLive = create<LiveState>()((set) => ({
       direct: {},
       tutorialServerSynced: false,
       tutorialReplayOpen: false,
+      lifecycle: null,
+      lifecycleServerSynced: false,
+      lifecycleLegacyFallback: false,
+      assistantOnboardingOpen: false,
     }),
 }));
 

@@ -999,6 +999,35 @@ export class Assistant {
     return { created, existing };
   }
 
+  /**
+   * Emits a single idempotent opening greeting when onboarding finishes on an empty thread.
+   * Never inserts duplicates or interrupts an existing conversation.
+   */
+  ensureOnboardingGreeting(opts: {
+    name: string;
+    engineLabel: string;
+    onlineHosts: number;
+    activeAgents: number;
+  }): AssistantItem | null {
+    if (this.items.length > 0) return null;
+    const safeName = opts.name.trim() || this.name || "小羊";
+    const engine = opts.engineLabel.trim();
+    const envPart =
+      opts.onlineHosts > 0
+        ? opts.activeAgents > 0
+          ? `已接入 ${opts.onlineHosts} 台在线电脑，当前有 ${opts.activeAgents} 个运行中的会话。`
+          : `已接入 ${opts.onlineHosts} 台在线电脑，当前暂未发现运行中的会话。`
+        : "目前还没有在线电脑，连上电脑后我就能帮你盯住任务进度。";
+    const text = `你好，我是${safeName}${engine ? `，现在由 ${engine} 驱动` : ""}。${envPart}有什么需要跟进的事情，直接告诉我就好。`;
+    const item: AssistantItem = {
+      id: "onboarding-greeting-v1",
+      ts: this.now(),
+      role: "assistant",
+      text,
+    };
+    return this.put(item, true);
+  }
+
   close(): void {
     this.closed = true;
     for (const fn of this.foregroundIdleWaiters.splice(0)) {

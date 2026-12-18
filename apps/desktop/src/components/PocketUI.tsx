@@ -433,6 +433,7 @@ export function PocketModal({
   overlayClassName = "",
   hideHeader = false,
   dataTour,
+  onOpenAutoFocus,
   children,
 }: {
   open: boolean;
@@ -445,6 +446,7 @@ export function PocketModal({
   overlayClassName?: string;
   hideHeader?: boolean;
   dataTour?: string;
+  onOpenAutoFocus?: (event: Event) => void;
   children: ReactNode;
 }) {
   useEffect(() => {
@@ -476,6 +478,7 @@ export function PocketModal({
           className={`pk-dialog${className ? ` ${className}` : ""}`}
           style={{ maxWidth: width }}
           data-tour={dataTour}
+          onOpenAutoFocus={onOpenAutoFocus}
           onPointerDownOutside={preventTourOutside}
           onInteractOutside={preventTourOutside}
           onFocusOutside={preventTourOutside}

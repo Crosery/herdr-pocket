@@ -3820,6 +3820,10 @@ export interface AcpHarnessInfoView {
   supportsSessionResume: boolean;
   version?: string;
   models?: AcpModelOptionView[];
+  /** True when the local CLI binary exists but requires interactive login before answering. */
+  authRequired?: boolean;
+  /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`). */
+  probeError?: string;
 }
 
 export interface AcpFallbackCandidate {
@@ -3924,6 +3928,323 @@ export interface SideAssistantAuditEntry {
   rejectedOps?: Array<{ kind: string; reason: string }>;
 }
 
+/** Current assistant onboarding flow version. Bump only when a new mandatory onboarding revision is intentionally introduced. */
+export const ASSISTANT_ONBOARDING_FLOW_VERSION = 1;
+
+/** Hard upper bound on persisted feature announcement receipts per relay. */
+export const MAX_FEATURE_ANNOUNCEMENT_RECEIPTS = 64;
+
+export const ASSISTANT_ONBOARDING_STATUSES = ["pending", "in_progress", "completed", "skipped"] as const;
+export type AssistantOnboardingStatus = (typeof ASSISTANT_ONBOARDING_STATUSES)[number];
+
+export const ASSISTANT_ONBOARDING_STEPS = ["identity", "engine", "ready"] as const;
+export type AssistantOnboardingStepId = (typeof ASSISTANT_ONBOARDING_STEPS)[number];
+
+export const FEATURE_ANNOUNCEMENT_OUTCOMES = ["seen", "dismissed", "acted"] as const;
+export type FeatureAnnouncementOutcome = (typeof FEATURE_ANNOUNCEMENT_OUTCOMES)[number];
+
+export interface AssistantOnboardingState {
+  /** Schema & flow revision; if stored `completedVersion < ASSISTANT_ONBOARDING_FLOW_VERSION`, user enters onboarding once. */
+  flowVersion: number;
+  /** Highest flow version the user completed or explicitly skipped. `0` means never finished current onboarding. */
+  completedVersion: number;
+  status: AssistantOnboardingStatus;
+  /** Last visited step for seamless resume across Desktop & Mobile. */
+  lastStep?: AssistantOnboardingStepId;
+  /** Chosen mode during onboarding (`"acp"` | `"model"`). */
+  chosenMode?: AssistantExecutionMode;
+  updatedAt?: number;
+  updatedBy?: string;
+}
+
+/**
+ * Extensible ledger for future feature-announcement modals / release highlights.
+ * Persisted on relay now; UI rendering of announcements is intentionally out of scope for this milestone.
+ */
+export interface FeatureAnnouncementReceipt {
+  /** Announcement campaign id, e.g. `"2026-q4-social-beta"`. */
+  id: string;
+  /** Revision number of that announcement. */
+  version: number;
+  outcome: FeatureAnnouncementOutcome;
+  updatedAt: number;
+  updatedBy?: string;
+}
+
+export interface UserLifecycleState {
+  onboarding: AssistantOnboardingState;
+  /** Keyed by announcement id. Empty object `{}` by default; strictly bounded (max 64 entries). */
+  announcements: Record<string, FeatureAnnouncementReceipt>;
+}
+
+export interface AssistantOnboardingPatch {
+  status?: AssistantOnboardingStatus;
+  lastStep?: AssistantOnboardingStepId;
+  chosenMode?: AssistantExecutionMode;
+  reset?: boolean;
+}
+
+export interface AssistantOnboardingApplyRequest {
+  name?: string;
+  avatarId?: string;
+  executionMode?: AssistantExecutionMode;
+  acp?: Partial<AssistantAcpConfig>;
+  subAssistant?: Partial<AssistantSubAssistantConfig>;
+  connectors?: AssistantConnectorConfig[];
+  presets?: string[];
+  triggerGreeting?: boolean;
+}
+
+const VALID_ONBOARDING_STATUS_SET = new Set<string>(ASSISTANT_ONBOARDING_STATUSES);
+const VALID_ONBOARDING_STEP_SET = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
+const VALID_ANNOUNCEMENT_OUTCOME_SET = new Set<string>(FEATURE_ANNOUNCEMENT_OUTCOMES);
+const FEATURE_ANNOUNCEMENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const MAX_LIFECYCLE_ACTOR_LEN = 64;
+const MAX_ANNOUNCEMENT_VERSION = 100_000;
+
+export function isValidFeatureAnnouncementId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    FEATURE_ANNOUNCEMENT_ID_RE.test(id) &&
+    !FORBIDDEN_RECORD_KEYS.has(id)
+  );
+}
+
+export function createDefaultUserLifecycleState(): UserLifecycleState {
+  return {
+    onboarding: {
+      flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+      completedVersion: 0,
+      status: "pending",
+    },
+    announcements: {},
+  };
+}
+
+/**
+ * Deterministic check (zero time windows) for whether a user should automatically
+ * enter the Assistant onboarding flow for `currentVersion`.
+ *
+ * - Brand-new users (`null` / `undefined`) -> `true`
+ * - Existing users upgrading from older relays (`completedVersion: 0`) -> `true`
+ * - Users who completed or explicitly skipped `currentVersion` -> `false`
+ */
+export function shouldEnterAssistantOnboarding(
+  state: Pick<AssistantOnboardingState, "completedVersion" | "status"> | null | undefined,
+  currentVersion = ASSISTANT_ONBOARDING_FLOW_VERSION,
+): boolean {
+  if (!state) return true;
+  if (
+    typeof state.completedVersion === "number" &&
+    Number.isSafeInteger(state.completedVersion) &&
+    state.completedVersion >= currentVersion &&
+    (state.status === "completed" || state.status === "skipped")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function sanitizeFeatureAnnouncementReceipt(
+  id: string,
+  raw: unknown,
+): FeatureAnnouncementReceipt | null {
+  if (!isValidFeatureAnnouncementId(id)) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const version = obj.version;
+  if (
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    version < 1 ||
+    version > MAX_ANNOUNCEMENT_VERSION
+  ) {
+    return null;
+  }
+  const outcome = obj.outcome;
+  if (typeof outcome !== "string" || !VALID_ANNOUNCEMENT_OUTCOME_SET.has(outcome)) {
+    return null;
+  }
+  const updatedAt = obj.updatedAt;
+  if (typeof updatedAt !== "number" || !Number.isSafeInteger(updatedAt) || updatedAt < 0) {
+    return null;
+  }
+  const updatedBy =
+    typeof obj.updatedBy === "string" && obj.updatedBy.trim()
+      ? obj.updatedBy.trim().slice(0, MAX_LIFECYCLE_ACTOR_LEN)
+      : undefined;
+  return {
+    id,
+    version,
+    outcome: outcome as FeatureAnnouncementOutcome,
+    updatedAt,
+    ...(updatedBy ? { updatedBy } : {}),
+  };
+}
+
+export function sanitizeUserLifecycleState(raw: unknown): UserLifecycleState {
+  const base = createDefaultUserLifecycleState();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const root = raw as Record<string, unknown>;
+  const rawOnb = root.onboarding;
+  if (rawOnb && typeof rawOnb === "object" && !Array.isArray(rawOnb)) {
+    const o = rawOnb as Record<string, unknown>;
+    const rawFlow = o.flowVersion;
+    const flowVersion =
+      typeof rawFlow === "number" && Number.isSafeInteger(rawFlow) && rawFlow >= ASSISTANT_ONBOARDING_FLOW_VERSION
+        ? rawFlow
+        : ASSISTANT_ONBOARDING_FLOW_VERSION;
+    const rawCompleted = o.completedVersion;
+    const completedVersion =
+      typeof rawCompleted === "number" && Number.isSafeInteger(rawCompleted) && rawCompleted >= 0
+        ? Math.min(rawCompleted, flowVersion)
+        : 0;
+    const status: AssistantOnboardingStatus =
+      typeof o.status === "string" && VALID_ONBOARDING_STATUS_SET.has(o.status)
+        ? (o.status as AssistantOnboardingStatus)
+        : "pending";
+    const lastStep =
+      typeof o.lastStep === "string" && VALID_ONBOARDING_STEP_SET.has(o.lastStep)
+        ? (o.lastStep as AssistantOnboardingStepId)
+        : undefined;
+    const chosenMode: AssistantExecutionMode | undefined =
+      o.chosenMode === "acp" || o.chosenMode === "model" ? o.chosenMode : undefined;
+    const updatedAt =
+      typeof o.updatedAt === "number" && Number.isSafeInteger(o.updatedAt) && o.updatedAt >= 0
+        ? o.updatedAt
+        : undefined;
+    const updatedBy =
+      typeof o.updatedBy === "string" && o.updatedBy.trim()
+        ? o.updatedBy.trim().slice(0, MAX_LIFECYCLE_ACTOR_LEN)
+        : undefined;
+    base.onboarding = {
+      flowVersion,
+      completedVersion,
+      status,
+      ...(lastStep ? { lastStep } : {}),
+      ...(chosenMode ? { chosenMode } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(updatedBy ? { updatedBy } : {}),
+    };
+  }
+
+  const rawAnn = root.announcements;
+  if (rawAnn && typeof rawAnn === "object" && !Array.isArray(rawAnn)) {
+    const validEntries: FeatureAnnouncementReceipt[] = [];
+    for (const [key, val] of Object.entries(rawAnn as Record<string, unknown>)) {
+      const receipt = sanitizeFeatureAnnouncementReceipt(key, val);
+      if (receipt) validEntries.push(receipt);
+    }
+    if (validEntries.length > MAX_FEATURE_ANNOUNCEMENT_RECEIPTS) {
+      validEntries.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+      validEntries.length = MAX_FEATURE_ANNOUNCEMENT_RECEIPTS;
+    }
+    const bounded: Record<string, FeatureAnnouncementReceipt> = Object.create(null);
+    for (const entry of validEntries) {
+      bounded[entry.id] = entry;
+    }
+    base.announcements = { ...bounded };
+  }
+
+  return base;
+}
+
+/**
+ * Pure monotonic state transition for `AssistantOnboardingState`.
+ * Without `reset: true`, a settled version (`completed` or `skipped` at `>= currentVersion`)
+ * cannot regress back to `pending` / `in_progress` due to an out-of-order request.
+ */
+export function applyAssistantOnboardingPatch(
+  current: UserLifecycleState,
+  patch: AssistantOnboardingPatch,
+  meta: { by: string; now: number; currentVersion?: number },
+): UserLifecycleState {
+  const safe = sanitizeUserLifecycleState(current);
+  const currentVersion = meta.currentVersion ?? ASSISTANT_ONBOARDING_FLOW_VERSION;
+  const actor = meta.by.trim().slice(0, MAX_LIFECYCLE_ACTOR_LEN) || "unknown";
+  const prev = safe.onboarding;
+
+  if (patch.reset === true) {
+    return {
+      ...safe,
+      onboarding: {
+        flowVersion: currentVersion,
+        completedVersion: 0,
+        status: "pending",
+        lastStep: "identity",
+        ...(patch.chosenMode ? { chosenMode: patch.chosenMode } : {}),
+        updatedAt: meta.now,
+        updatedBy: actor,
+      },
+    };
+  }
+
+  const alreadySettled = !shouldEnterAssistantOnboarding(prev, currentVersion);
+  let nextStatus: AssistantOnboardingStatus = prev.status;
+  if (patch.status !== undefined) {
+    if (alreadySettled && (patch.status === "pending" || patch.status === "in_progress")) {
+      // Never regress a completed/skipped user back into onboarding without explicit reset.
+      nextStatus = prev.status;
+    } else {
+      nextStatus = patch.status;
+    }
+  }
+
+  const nextCompletedVersion =
+    nextStatus === "completed" || nextStatus === "skipped"
+      ? Math.max(prev.completedVersion, currentVersion)
+      : prev.completedVersion;
+
+  const nextLastStep = patch.lastStep ?? prev.lastStep;
+  const nextChosenMode = patch.chosenMode ?? prev.chosenMode;
+
+  return {
+    ...safe,
+    onboarding: {
+      flowVersion: Math.max(prev.flowVersion, currentVersion),
+      completedVersion: nextCompletedVersion,
+      status: nextStatus,
+      ...(nextLastStep ? { lastStep: nextLastStep } : {}),
+      ...(nextChosenMode ? { chosenMode: nextChosenMode } : {}),
+      updatedAt: meta.now,
+      updatedBy: actor,
+    },
+  };
+}
+
+/**
+ * Pure bounded upsert for `FeatureAnnouncementReceipt` into `UserLifecycleState.announcements`.
+ * Keeps strictly at most `MAX_FEATURE_ANNOUNCEMENT_RECEIPTS` (64) newest entries.
+ */
+export function recordFeatureAnnouncementReceipt(
+  current: UserLifecycleState,
+  input: { id: string; version: number; outcome: FeatureAnnouncementOutcome },
+  meta: { by: string; now: number },
+): UserLifecycleState | null {
+  const receipt = sanitizeFeatureAnnouncementReceipt(input.id, {
+    version: input.version,
+    outcome: input.outcome,
+    updatedAt: meta.now,
+    updatedBy: meta.by,
+  });
+  if (!receipt) return null;
+  const safe = sanitizeUserLifecycleState(current);
+  const nextMap: Record<string, FeatureAnnouncementReceipt> = {
+    ...safe.announcements,
+    [receipt.id]: receipt,
+  };
+  const entries = Object.values(nextMap);
+  if (entries.length > MAX_FEATURE_ANNOUNCEMENT_RECEIPTS) {
+    entries.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    entries.length = MAX_FEATURE_ANNOUNCEMENT_RECEIPTS;
+    const pruned: Record<string, FeatureAnnouncementReceipt> = {};
+    for (const item of entries) pruned[item.id] = item;
+    return { ...safe, announcements: pruned };
+  }
+  return { ...safe, announcements: nextMap };
+}
+
 export interface AssistantConfigView {
   /** Goes up with every change; a change sent with an older `rev` is refused (someone else changed it first). */
   rev: number;
@@ -3941,7 +4262,7 @@ export interface AssistantConfigView {
   subAssistant?: AssistantSubAssistantConfig;
   /** External IM & RSS connectors feeding the assistant / sub-assistant pipeline. */
   connectors?: AssistantConnectorConfig[];
-  /** Whether the user has completed the opt-in inline Assistant initialization guide. */
+  /** Backward-compatible mirror of `UserLifecycleState.onboarding.status === "completed"`. */
   onboardingCompleted?: boolean;
   /** Whether a phone has changed anything (reset goes back to the server's settings). */
   edited: boolean;
@@ -4769,8 +5090,18 @@ export type ClientFrame =
 
 /** Relay -> client. */
 export type ServerFrame =
-  | { type: "welcome"; version: number; serverVersion?: string; latestRelease?: string; tutorialStatus?: TutorialStatus; device: Device; seq: number }
+  | {
+      type: "welcome";
+      version: number;
+      serverVersion?: string;
+      latestRelease?: string;
+      tutorialStatus?: TutorialStatus;
+      lifecycle?: UserLifecycleState;
+      device: Device;
+      seq: number;
+    }
   | { type: "tutorial_state"; status: TutorialStatus }
+  | { type: "lifecycle_state"; lifecycle: UserLifecycleState }
   | { type: "release_update"; version: string; ts: number }
   /** Full state snapshot, sent after welcome to every client. */
   | { type: "snapshot"; seq: number; devices: Device[]; agents: Agent[] }
@@ -5035,6 +5366,7 @@ export interface PairResponse {
   device: Device;
   token: string;
   tutorialStatus?: TutorialStatus;
+  lifecycle?: UserLifecycleState;
 }
 
 /** A device asking to join; a paired device scans its QR and approves it. */

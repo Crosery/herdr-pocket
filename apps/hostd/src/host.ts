@@ -8002,11 +8002,15 @@ export class Host {
         throw new RpcFailure("bad_request", "harness is required");
       }
       try {
-        const models = await this.acpRunner.listModels(harness, {
+        const probed = await this.acpRunner.probeHarness(harness, {
           cwd: homedir(),
           refresh: p?.refresh === true,
         });
-        return { harness, models };
+        return {
+          harness,
+          models: probed?.models ?? [],
+          ...(probed?.probeError ? { error: probed.probeError } : {}),
+        };
       } catch (err) {
         return { harness, models: [], error: (err as Error).message };
       }

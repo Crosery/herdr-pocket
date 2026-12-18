@@ -329,6 +329,13 @@ export default function SettingsScreen() {
           />
           <Divider />
           <Row
+            icon="auto-fix"
+            title="助理使用引导"
+            sub="重新设置助理名称、头像、本机智能体或云端模型"
+            onPress={() => useLive.setState({ assistantOnboardingOpen: true })}
+          />
+          <Divider />
+          <Row
             icon="compass-outline"
             title="重温新手引导"
             sub="直接在真实页面走一遍添加电脑、扫码配对、新建空间与小羊助理"

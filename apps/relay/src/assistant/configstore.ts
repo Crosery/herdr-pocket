@@ -11,7 +11,16 @@
  */
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { ASSISTANT_CONNECTOR_KINDS } from "@herdr-pocket/protocol";
+import {
+  ASSISTANT_CONNECTOR_KINDS,
+  ASSISTANT_ONBOARDING_STATUSES,
+  ASSISTANT_ONBOARDING_STEPS,
+  FEATURE_ANNOUNCEMENT_OUTCOMES,
+  applyAssistantOnboardingPatch,
+  isValidFeatureAnnouncementId,
+  recordFeatureAnnouncementReceipt,
+  sanitizeUserLifecycleState,
+} from "@herdr-pocket/protocol";
 import type {
   AcpFallbackCandidate,
   AssistantAcpConfig,
@@ -19,8 +28,12 @@ import type {
   AssistantConfigView,
   AssistantConnectorConfig,
   AssistantExecutionMode,
+  AssistantOnboardingPatch,
+  AssistantOnboardingStatus,
+  AssistantOnboardingStepId,
   AssistantSubAssistantConfig,
   ConfigSource,
+  FeatureAnnouncementOutcome,
   KeyView,
   ModelAuth,
   ModelProtocol,
@@ -29,6 +42,7 @@ import type {
   ProviderPatch,
   ProviderView,
   RpcErrorCode,
+  UserLifecycleState,
   VoicePatch,
   VoiceProviderId,
   VoiceView,
@@ -260,6 +274,10 @@ const CONFIG_KEY = "assistant.config";
 const PROMPTS_KEY = "assistant.prompts";
 const WEB_SEARCH_KEY = "assistant.webSearch";
 const CONNECTOR_SECRETS_KEY = "assistant.connectorSecrets";
+const LIFECYCLE_KEY = "assistant.lifecycle";
+const VALID_ONBOARDING_STATUSES = new Set<string>(ASSISTANT_ONBOARDING_STATUSES);
+const VALID_ONBOARDING_STEPS = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
+const VALID_ANNOUNCEMENT_OUTCOMES = new Set<string>(FEATURE_ANNOUNCEMENT_OUTCOMES);
 
 export interface FeishuConnectorSecret {
   kind: "feishu";
@@ -408,7 +426,9 @@ export class ConfigStore {
     const acp = sanitizeAcpConfig(s.acp, DEFAULT_ACP_CONFIG);
     const subAssistant = sanitizeSubAssistantConfig(s.subAssistant, DEFAULT_SUB_ASSISTANT_CONFIG);
     const connectors = sanitizeConnectors(s.connectors);
-    const onboardingCompleted = Boolean(s.onboardingCompleted);
+    const lifecycleState = this.lifecycle();
+    const onboardingCompleted =
+      Boolean(s.onboardingCompleted) || lifecycleState.onboarding.status === "completed";
 
     const subTargets: LlmTarget[] = [];
     if (subAssistant.model) {
@@ -989,5 +1009,85 @@ export class ConfigStore {
       else changed = true;
     }
     if (changed) this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Versioned Assistant Onboarding & Extensible Feature Announcement Lifecycle
+  // (decoupled from assistant.config so resetting models never resets onboarding)
+  // ---------------------------------------------------------------------------
+
+  lifecycle(): UserLifecycleState {
+    const raw = this.store.getSetting<unknown>(LIFECYCLE_KEY);
+    return sanitizeUserLifecycleState(raw);
+  }
+
+  patchOnboarding(raw: Record<string, unknown>, by: string): UserLifecycleState {
+    const patch: AssistantOnboardingPatch = {};
+    if (Object.hasOwn(raw, "reset")) {
+      if (typeof raw.reset !== "boolean") {
+        throw new ConfigError(400, "bad_request", "reset 需要是布尔值");
+      }
+      patch.reset = raw.reset;
+    }
+    if (Object.hasOwn(raw, "status") && raw.status !== undefined) {
+      if (typeof raw.status !== "string" || !VALID_ONBOARDING_STATUSES.has(raw.status)) {
+        throw new ConfigError(400, "bad_request", "status 必须是 pending、in_progress、completed 或 skipped");
+      }
+      patch.status = raw.status as AssistantOnboardingStatus;
+    }
+    if (Object.hasOwn(raw, "lastStep") && raw.lastStep !== undefined) {
+      if (typeof raw.lastStep !== "string" || !VALID_ONBOARDING_STEPS.has(raw.lastStep)) {
+        throw new ConfigError(400, "bad_request", "lastStep 必须是 identity、engine 或 ready");
+      }
+      patch.lastStep = raw.lastStep as AssistantOnboardingStepId;
+    }
+    if (Object.hasOwn(raw, "chosenMode") && raw.chosenMode !== undefined) {
+      if (raw.chosenMode !== "acp" && raw.chosenMode !== "model") {
+        throw new ConfigError(400, "bad_request", "chosenMode 仅支持 acp 或 model");
+      }
+      patch.chosenMode = raw.chosenMode;
+    }
+    if (
+      patch.reset === undefined &&
+      patch.status === undefined &&
+      patch.lastStep === undefined &&
+      patch.chosenMode === undefined
+    ) {
+      throw new ConfigError(400, "bad_request", "至少需要传入 status、lastStep、chosenMode 或 reset");
+    }
+    const next = applyAssistantOnboardingPatch(this.lifecycle(), patch, {
+      by,
+      now: Date.now(),
+    });
+    this.store.putSetting(LIFECYCLE_KEY, next);
+    return next;
+  }
+
+  recordAnnouncement(
+    id: string,
+    raw: Record<string, unknown>,
+    by: string,
+  ): UserLifecycleState {
+    if (!isValidFeatureAnnouncementId(id)) {
+      throw new ConfigError(400, "bad_request", "无效的公告标识");
+    }
+    const version = raw.version;
+    if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || version > 100_000) {
+      throw new ConfigError(400, "bad_request", "version 必须是正整数");
+    }
+    const outcome = raw.outcome;
+    if (typeof outcome !== "string" || !VALID_ANNOUNCEMENT_OUTCOMES.has(outcome)) {
+      throw new ConfigError(400, "bad_request", "outcome 必须是 seen、dismissed 或 acted");
+    }
+    const next = recordFeatureAnnouncementReceipt(
+      this.lifecycle(),
+      { id, version, outcome: outcome as FeatureAnnouncementOutcome },
+      { by, now: Date.now() },
+    );
+    if (!next) {
+      throw new ConfigError(400, "bad_request", "公告回执格式无效");
+    }
+    this.store.putSetting(LIFECYCLE_KEY, next);
+    return next;
   }
 }

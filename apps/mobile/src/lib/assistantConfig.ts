@@ -12,7 +12,10 @@ import { useCallback } from "react";
 import { useFocusEffect } from "expo-router";
 import { create } from "zustand";
 import {
+  sanitizeUserLifecycleState,
   voiceCatalogFor,
+  type AcpHarnessInfoView,
+  type AcpModelOptionView,
   type AssistantConfigChange,
   type AssistantConfigView,
   type AssistantMemoryCreateInput,
@@ -25,6 +28,8 @@ import {
   type AssistantMemorySearchResponse,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
+  type AssistantOnboardingApplyRequest,
+  type AssistantOnboardingPatch,
   type KeyView,
   type ModelProtocol,
   type ModelRef,
@@ -34,6 +39,7 @@ import {
   type ProviderPatch,
   type ProviderView,
   type ServerFrame,
+  type UserLifecycleState,
   type VoiceCatalogResponse,
   type VoiceProviderId,
 } from "@herdr-pocket/protocol";
@@ -277,6 +283,143 @@ export async function loadVoices(provider: VoiceProviderId): Promise<VoiceCatalo
     return await request<VoiceCatalogResponse>(`/v1/assistant/config/voices?provider=${encodeURIComponent(provider)}`, { timeoutMs: 8_000 });
   } catch {
     return voiceCatalogFor(provider);
+  }
+}
+
+export async function fetchAcpHarnesses(
+  deviceId?: string,
+  refresh = false,
+): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
+  const empty = { deviceId: deviceId ?? null, harnesses: [] as AcpHarnessInfoView[] };
+  if (!useSettings.getState().server) return empty;
+  if (demo()) return mockConfig.acpHarnesses(deviceId);
+  try {
+    const qs = new URLSearchParams();
+    if (deviceId) qs.set("deviceId", deviceId);
+    if (refresh) qs.set("refresh", "1");
+    const r = await request<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
+      `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`,
+      { timeoutMs: 25_000 },
+    );
+    return Array.isArray(r?.harnesses) ? r : empty;
+  } catch {
+    return empty;
+  }
+}
+
+export async function fetchAcpModels(
+  harness: string,
+  deviceId?: string,
+  refresh = false,
+): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }> {
+  const empty = { deviceId: deviceId ?? null, harness, models: [] as AcpModelOptionView[] };
+  if (!useSettings.getState().server) return empty;
+  if (demo()) return mockConfig.acpModels(harness, deviceId);
+  try {
+    const qs = new URLSearchParams({ harness });
+    if (deviceId) qs.set("deviceId", deviceId);
+    if (refresh) qs.set("refresh", "1");
+    const r = await request<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
+      `/v1/assistant/acp/models?${qs}`,
+      { timeoutMs: 25_000 },
+    );
+    return Array.isArray(r?.models) ? r : empty;
+  } catch {
+    return empty;
+  }
+}
+
+export async function patchOnboardingLifecycle(
+  patch: AssistantOnboardingPatch,
+): Promise<UserLifecycleState | null> {
+  if (!useSettings.getState().server) return null;
+  if (demo()) {
+    const lc = mockConfig.patchOnboardingLifecycle(patch);
+    useLive.setState({ lifecycle: lc, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+    return lc;
+  }
+  try {
+    const r = await request<{ lifecycle?: UserLifecycleState }>("/v1/lifecycle/onboarding", {
+      method: "PATCH",
+      body: patch,
+    });
+    if (r?.lifecycle) {
+      const clean = sanitizeUserLifecycleState(r.lifecycle);
+      useLive.setState({ lifecycle: clean, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+      return clean;
+    }
+    return null;
+  } catch (e) {
+    const err = asRequestError(e);
+    if (err.status === 404) {
+      if (patch.status === "completed" || patch.status === "skipped") {
+        await changeConfig({ onboardingCompleted: true }).catch(() => {});
+      }
+      useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function applyAssistantOnboarding(
+  payload: AssistantOnboardingApplyRequest,
+): Promise<{
+  config: AssistantConfigView | null;
+  lifecycle?: UserLifecycleState;
+  seededTasks: number;
+  existingPresets: string[];
+}> {
+  const gen = generation;
+  if (demo()) {
+    const res = await mockConfig.applyOnboarding(payload);
+    if (gen === generation) {
+      useAssistantConfig.setState({ config: res.config, configError: null, configStale: false });
+      useLive.setState({ lifecycle: res.lifecycle, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+      useSettings.getState().set({
+        ...(payload.avatarId ? { companionId: payload.avatarId } : {}),
+        ...(payload.name ? { assistantCustomName: payload.name } : {}),
+      });
+    }
+    return res;
+  }
+  try {
+    const res = await request<{
+      config: AssistantConfigView;
+      lifecycle?: UserLifecycleState;
+      seededTasks: number;
+      existingPresets: string[];
+    }>("/v1/assistant/onboarding/apply", { body: payload, timeoutMs: 20_000 });
+    if (gen === generation) {
+      useAssistantConfig.setState({ config: res.config, configError: null, configStale: false });
+      if (res.lifecycle) {
+        useLive.setState({
+          lifecycle: sanitizeUserLifecycleState(res.lifecycle),
+          lifecycleServerSynced: true,
+          lifecycleLegacyFallback: false,
+        });
+      }
+      useSettings.getState().set({
+        ...(payload.avatarId ? { companionId: payload.avatarId } : {}),
+        ...(payload.name ? { assistantCustomName: payload.name } : {}),
+      });
+    }
+    return res;
+  } catch (e) {
+    const err = asRequestError(e);
+    if (err.status === 404) {
+      const { avatarId, triggerGreeting: _tg, presets: _p, ...cfgPatch } = payload;
+      const savedCfg = await changeConfig({ ...cfgPatch, onboardingCompleted: true });
+      if (avatarId || payload.name) {
+        useSettings.getState().set({
+          ...(avatarId ? { companionId: avatarId } : {}),
+          ...(payload.name ? { assistantCustomName: payload.name } : {}),
+        });
+      }
+      useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      return { config: savedCfg, seededTasks: 0, existingPresets: [] };
+    }
+    throw err;
   }
 }
 

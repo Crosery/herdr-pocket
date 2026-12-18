@@ -6,7 +6,9 @@ import {
   PROTOCOL_VERSION,
   portalFrameAckBudgetMs,
   SAFE_IDEMPOTENT_READ_RPCS,
+  sanitizeUserLifecycleState,
   type Agent,
+  type AssistantOnboardingPatch,
   type ClientFrame,
   type Device,
   type DeviceKind,
@@ -21,6 +23,7 @@ import {
   type ServerFrame,
   type StreamKind,
   type TutorialStatus,
+  type UserLifecycleState,
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
 import { isMockServer, mockLink, mockApi } from "./mock";
@@ -371,6 +374,63 @@ export async function persistTutorialStatus(server: string | null, token: string
   }
 }
 
+export function applyMobileLifecycleState(raw?: UserLifecycleState | null): void {
+  if (!raw) return;
+  useLive.setState({
+    lifecycle: sanitizeUserLifecycleState(raw),
+    lifecycleServerSynced: true,
+    lifecycleLegacyFallback: false,
+  });
+}
+
+async function hydrateMobileLifecycleFallback(server: string, token: string): Promise<void> {
+  if (!server || !token || isMockServer(server)) return;
+  try {
+    const r = await rest<{ lifecycle?: UserLifecycleState }>(server, "/v1/lifecycle", {
+      method: "GET",
+      token,
+    });
+    if (useSettings.getState().server !== server) return;
+    if (r?.lifecycle) {
+      applyMobileLifecycleState(r.lifecycle);
+      return;
+    }
+    useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+  } catch (err) {
+    if (useSettings.getState().server !== server) return;
+    if (err instanceof RelayError && err.code === "not_found") {
+      useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+    }
+  }
+}
+
+export async function patchMobileOnboardingLifecycle(
+  server: string | null,
+  token: string | null,
+  patch: AssistantOnboardingPatch,
+): Promise<UserLifecycleState | null> {
+  if (!server || !token || isMockServer(server)) return null;
+  try {
+    const r = await rest<{ lifecycle?: UserLifecycleState }>(server, "/v1/lifecycle/onboarding", {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    });
+    if (r?.lifecycle) {
+      const clean = sanitizeUserLifecycleState(r.lifecycle);
+      applyMobileLifecycleState(clean);
+      return clean;
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof RelayError && err.code === "not_found") {
+      useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      return null;
+    }
+    throw err;
+  }
+}
+
 /** False only when the relay positively says this token is no longer valid. */
 export async function tokenStillValid(server: string, token: string): Promise<boolean> {
   try {
@@ -682,6 +742,11 @@ class SocketLink implements Link {
           useSettings.getState().set({ tutorialStatus: mergedTutorial });
         }
         useLive.setState({ self: f.device, link: "online", lastError: null, tutorialServerSynced: true });
+        if (f.lifecycle) {
+          applyMobileLifecycleState(f.lifecycle);
+        } else {
+          void hydrateMobileLifecycleFallback(this.server, this.token);
+        }
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         // Catch up on anything the assistant said, or another phone changed, while this socket was down.
         void loadAssistant();
@@ -695,6 +760,10 @@ class SocketLink implements Link {
           useSettings.getState().set({ tutorialStatus: mergedTutorial });
         }
         useLive.setState({ tutorialServerSynced: true });
+        break;
+      }
+      case "lifecycle_state": {
+        applyMobileLifecycleState(f.lifecycle);
         break;
       }
       case "release_update":
@@ -1200,7 +1269,12 @@ export function currentLinkLifetime() {
 export function startLink(server: string, token: string) {
   stopLink();
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
-  if (isMockServer(server)) void loadAssistant();
+  if (isMockServer(server)) {
+    void loadAssistant();
+    void import("./mockConfig")
+      .then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle()))
+      .catch(() => {});
+  }
 }
 
 export function stopLink() {

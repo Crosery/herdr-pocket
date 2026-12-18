@@ -9,6 +9,7 @@ import { MobileAppShell } from "./mobile/MobileAppShell";
 import "./styles/mobile-parity.css";
 import { PairPhoneModal } from "./components/PairPhoneModal";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "./components/ConnectRelayPanel";
+import { AssistantOnboardingModal } from "./components/AssistantOnboardingModal";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
 import {
   TutorialSandboxStage,
@@ -19,7 +20,13 @@ import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
 import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
 import type { SettingsSection } from "./views/SettingsView";
-import { assistantStore } from "./lib/assistant";
+import {
+  assistantConfigStore,
+  assistantOnboardingModalStore,
+  assistantStore,
+  closeAssistantOnboardingModal,
+  shouldAutoOpenDesktopAssistantOnboarding,
+} from "./lib/assistant";
 import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession } from "./lib/bridge";
 import { initH5Pwa } from "./lib/pwa";
 import {
@@ -69,7 +76,7 @@ import {
   isBlankEphemeralSpace,
 } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
-import { openAgentTab, shellStore, tabLeaves } from "./shell/shellStore";
+import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import {
@@ -230,6 +237,12 @@ function PocketAppShell() {
   const onboarding = settingsStore.use((s) => s.onboarding);
   const tutorialStatus = settingsStore.use((s) => s.tutorialStatus);
   const tutorialServerSynced = liveStore.use((s) => s.tutorialServerSynced);
+  const lifecycle = liveStore.use((s) => s.lifecycle);
+  const lifecycleServerSynced = liveStore.use((s) => s.lifecycleServerSynced);
+  const lifecycleLegacyFallback = liveStore.use((s) => s.lifecycleLegacyFallback);
+  const assistantCfg = assistantConfigStore.use((s) => s.config);
+  const assistantCfgLoaded = assistantConfigStore.use((s) => s.loaded);
+  const manualAssistantOnboardingOpen = assistantOnboardingModalStore.use((s) => s.manualOpen);
   const tutorialReplayOpen = tutorialReplayStore.use((s) => s.open);
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
@@ -282,11 +295,28 @@ function PocketAppShell() {
     return () => window.clearTimeout(t);
   }, [boot, server, tutorialServerSynced, tutorialStatus]);
 
+  const showAutoAssistantOnboarding = shouldAutoOpenDesktopAssistantOnboarding({
+    bootReady: boot === "ready",
+    hasServer: Boolean(server),
+    guideOpen: Boolean(guide),
+    lifecycleServerSynced,
+    lifecycle,
+    lifecycleLegacyFallback,
+    configLoaded: assistantCfgLoaded,
+    legacyOnboardingCompleted: assistantCfg?.onboardingCompleted,
+  });
+  const activeAssistantOnboardingMode: "auto" | "manual" | null = manualAssistantOnboardingOpen
+    ? "manual"
+    : showAutoAssistantOnboarding
+      ? "auto"
+      : null;
+
   const showAutoTutorial = Boolean(
     boot === "ready" &&
       server &&
       !guide &&
       !tutorialReplayOpen &&
+      !activeAssistantOnboardingMode &&
       tutorialStatus === 0 &&
       (tutorialServerSynced || tutorialGraceElapsed),
   );
@@ -1096,6 +1126,18 @@ function PocketAppShell() {
           </div>
         ) : null}
       </PocketModal>
+      <AssistantOnboardingModal
+        open={Boolean(activeAssistantOnboardingMode)}
+        mode={activeAssistantOnboardingMode ?? "manual"}
+        onClose={closeAssistantOnboardingModal}
+        onEnterAssistant={() => {
+          if (mobileRef.current) {
+            setTab("assistant");
+          } else {
+            setWorkbenchMode("assistant");
+          }
+        }}
+      />
       {activeTutorialMode ? (
         <TutorialSandboxStage
           mode={activeTutorialMode}

@@ -9,6 +9,8 @@ import {
   HOST_TASKS_PATH,
   WORKSPACE_LIMITS,
   type HostTasksWriteResponse,
+  formatAcpHarnessLabel,
+  formatUserModelDisplayName,
   isJoinId,
   isPairCode,
   joinLink,
@@ -1000,7 +1002,7 @@ export class Relay {
         });
         this.setAnchorCookie(req, res, rotated.device.id);
         this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(rotated.device) });
-        sendJson(res, 200, { device: this.decorate(rotated.device), token: rotated.token, tutorialStatus: this.getTutorialStatus() } satisfies PairResponse);
+        sendJson(res, 200, { device: this.decorate(rotated.device), token: rotated.token, tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle() } satisfies PairResponse);
         return;
       }
 
@@ -1033,7 +1035,7 @@ export class Relay {
       });
       this.setAnchorCookie(req, res, rotated.device.id);
       this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(rotated.device) });
-      sendJson(res, 200, { device: this.decorate(rotated.device), token: rotated.token, tutorialStatus: this.getTutorialStatus() } satisfies PairResponse);
+      sendJson(res, 200, { device: this.decorate(rotated.device), token: rotated.token, tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle() } satisfies PairResponse);
       return;
     }
 
@@ -1110,7 +1112,7 @@ export class Relay {
       });
       if (kind === "viewer") this.setAnchorCookie(req, res, device.id);
       this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(device) });
-      const out: PairResponse = { device: this.decorate(device), token, tutorialStatus: this.getTutorialStatus() };
+      const out: PairResponse = { device: this.decorate(device), token, tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle() };
       sendJson(res, 200, out);
       return;
     }
@@ -1160,7 +1162,7 @@ export class Relay {
       let out: JoinClaim = { status: "pending" };
       if (join.state === "denied") out = { status: "denied" };
       else if (join.state === "approved" && join.granted) {
-        out = { status: "approved", ...join.granted, tutorialStatus: this.getTutorialStatus() };
+        out = { status: "approved", ...join.granted, tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle() };
         if (join.granted.device.kind === "viewer") this.setAnchorCookie(req, res, join.granted.device.id);
       }
       // Answered requests are handed over exactly once.
@@ -1412,6 +1414,72 @@ export class Relay {
           this.toViewers({ type: "tutorial_state", status: next });
         }
         sendJson(res, 200, { status: next, updatedAt });
+        return;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
+      return;
+    }
+
+    if (path === "/v1/lifecycle") {
+      if (!auth) {
+        sendError(res, 401, "unauthorized", "需要有效的设备令牌");
+        return;
+      }
+      if (req.method === "GET") {
+        sendJson(res, 200, { lifecycle: this.config.lifecycle() });
+        return;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
+      return;
+    }
+
+    if (path === "/v1/lifecycle/onboarding") {
+      if (!auth) {
+        sendError(res, 401, "unauthorized", "需要有效的设备令牌");
+        return;
+      }
+      if (req.method === "PATCH" || req.method === "PUT" || req.method === "POST") {
+        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const by = auth === "admin" ? "admin" : auth.name;
+        try {
+          const lifecycle = this.config.patchOnboarding(body, by);
+          this.eff = this.config.effective();
+          this.toViewers({ type: "lifecycle_state", lifecycle });
+          sendJson(res, 200, { lifecycle });
+        } catch (e) {
+          if (e instanceof ConfigError) sendError(res, e.status, e.code, e.message);
+          else throw e;
+        }
+        return;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
+      return;
+    }
+
+    const annMatch = /^\/v1\/lifecycle\/announcements\/([^/]+)$/.exec(path);
+    if (annMatch) {
+      if (!auth) {
+        sendError(res, 401, "unauthorized", "需要有效的设备令牌");
+        return;
+      }
+      if (req.method === "PUT") {
+        let annId = "";
+        try {
+          annId = decodeURIComponent(annMatch[1]!);
+        } catch {
+          sendError(res, 400, "bad_request", "无效的公告标识");
+          return;
+        }
+        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const by = auth === "admin" ? "admin" : auth.name;
+        try {
+          const lifecycle = this.config.recordAnnouncement(annId, body, by);
+          this.toViewers({ type: "lifecycle_state", lifecycle });
+          sendJson(res, 200, { lifecycle });
+        } catch (e) {
+          if (e instanceof ConfigError) sendError(res, e.status, e.code, e.message);
+          else throw e;
+        }
         return;
       }
       sendError(res, 405, "bad_request", "method not allowed");
@@ -1983,9 +2051,24 @@ export class Relay {
       const body = (await readJson(req, 64 * 1024)) ?? {};
       const by = auth === "admin" ? "admin" : auth.name;
       const presetIds = Array.isArray(body.presets) ? body.presets.filter((x): x is string => typeof x === "string") : [];
+      const hasName = Object.hasOwn(body, "name");
+      const hasAvatarId = Object.hasOwn(body, "avatarId");
+      const normalizedName = hasName ? normalizeSyncedAssistantCustomName(body.name) : undefined;
+      if (hasName && normalizedName === undefined) {
+        sendError(res, 400, "bad_request", "name 需要是字符串");
+        return;
+      }
+      const normalizedAvatarId = hasAvatarId ? normalizeSyncedAvatarId(body.avatarId) : undefined;
+      if (hasAvatarId && normalizedAvatarId === undefined) {
+        sendError(res, 400, "bad_request", "avatarId 格式无效");
+        return;
+      }
+      // Keep read-rev -> apply -> lifecycle -> settings -> presets synchronous (zero awaits)
+      // so concurrent requests are atomic and never trigger 409 conflicts or duplicate presets.
       const patch: AssistantConfigChange = {
         rev: this.eff.view.rev,
         onboardingCompleted: true,
+        ...(hasName && normalizedName ? { name: normalizedName } : {}),
         ...(body.executionMode === "model" || body.executionMode === "acp" ? { executionMode: body.executionMode } : {}),
         ...(body.acp && typeof body.acp === "object" ? { acp: body.acp as AssistantConfigChange["acp"] } : {}),
         ...(body.subAssistant && typeof body.subAssistant === "object"
@@ -1995,9 +2078,58 @@ export class Relay {
       };
       try {
         const said = this.config.apply(patch, by);
+        const lifecycle = this.config.patchOnboarding(
+          {
+            status: "completed",
+            lastStep: "ready",
+            chosenMode:
+              body.executionMode === "acp" || body.executionMode === "model"
+                ? body.executionMode
+                : this.config.effective().executionMode,
+          },
+          by,
+        );
         this.reconfigure("config", by, `onboarding: ${said}`);
+        const settings =
+          hasAvatarId || hasName
+            ? this.assistant.updateSettings(
+                {
+                  ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
+                  ...(hasName ? { customName: normalizedName } : {}),
+                },
+                by,
+              )
+            : this.assistant.settings();
+        this.toViewers({ type: "lifecycle_state", lifecycle });
         const seeded = this.assistant.applyOnboardingPresets(presetIds);
-        sendJson(res, 200, { config: this.eff.view, seededTasks: seeded.created.length, existingPresets: seeded.existing });
+        let greetingCreated = false;
+        if (body.triggerGreeting === true) {
+          const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online).length;
+          const activeAgents = this.allAgents().filter((a) => !a.isShell).length;
+          const engineLabel =
+            this.eff.executionMode === "acp"
+              ? this.eff.acp.model
+                ? `${formatAcpHarnessLabel(this.eff.acp.harness)} · ${formatUserModelDisplayName(this.eff.acp.model, { harnessId: this.eff.acp.harness })}`
+                : formatAcpHarnessLabel(this.eff.acp.harness)
+              : this.eff.view.models[0]?.model
+                ? formatUserModelDisplayName(this.eff.view.models[0].model)
+                : "";
+          const greeting = this.assistant.ensureOnboardingGreeting({
+            name: normalizedName || this.eff.name || "小羊",
+            engineLabel,
+            onlineHosts,
+            activeAgents,
+          });
+          greetingCreated = Boolean(greeting);
+        }
+        sendJson(res, 200, {
+          config: this.eff.view,
+          lifecycle,
+          settings,
+          seededTasks: seeded.created.length,
+          existingPresets: seeded.existing,
+          greetingCreated,
+        });
       } catch (e) {
         if (e instanceof ConfigError) sendError(res, e.status, e.code, e.message);
         else throw e;
@@ -2703,6 +2835,7 @@ export class Relay {
       serverVersion: VERSION,
       ...(latestRel ? { latestRelease: latestRel } : {}),
       tutorialStatus: this.getTutorialStatus(),
+      lifecycle: this.config.lifecycle(),
       device: this.decorate(conn.device),
       seq: this.seq,
     });

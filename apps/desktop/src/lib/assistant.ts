@@ -1,9 +1,12 @@
 import {
+  ASSISTANT_ONBOARDING_FLOW_VERSION,
   STATUS_INDICATOR_SKINS,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   sanitizeAssistantBusyLabel,
+  sanitizeUserLifecycleState,
+  shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type AssistantAcpConfig,
@@ -12,8 +15,10 @@ import {
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantOnboardingPatch,
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
+  type UserLifecycleState,
 
   type AssistantMemoryConsolidationResult,
   type AssistantMemoryCreateInput,
@@ -38,7 +43,7 @@ import {
   type ServerFrame,
   type VoiceCatalogResponse,
 } from "@herdr-pocket/protocol";
-import { createStore, settingsStore, updateSettings } from "./store";
+import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import {
   registerGlobalAppearanceSyncPublisher,
   type GlobalAppearanceSyncEmitOptions,
@@ -1222,17 +1227,124 @@ export function assistantActionError(error: unknown, fallback: string): string {
   return message && !message.includes("/v1/") ? message : fallback;
 }
 
+export interface AssistantOnboardingModalState {
+  manualOpen: boolean;
+}
+
+export const assistantOnboardingModalStore = createStore<AssistantOnboardingModalState>({
+  manualOpen: false,
+});
+
+export function openAssistantOnboardingModal(): void {
+  assistantOnboardingModalStore.set({ manualOpen: true });
+}
+
+export function closeAssistantOnboardingModal(): void {
+  assistantOnboardingModalStore.set({ manualOpen: false });
+}
+
+/**
+ * Pure deterministic gate (zero magic timers) for auto-opening the 3-step Assistant onboarding modal.
+ * Never flashes before the relay sends `welcome.lifecycle` (or legacy fallback resolves).
+ */
+export function shouldAutoOpenDesktopAssistantOnboarding(params: {
+  bootReady: boolean;
+  hasServer: boolean;
+  guideOpen: boolean;
+  lifecycleServerSynced: boolean;
+  lifecycle: UserLifecycleState | null;
+  lifecycleLegacyFallback: boolean;
+  configLoaded: boolean;
+  legacyOnboardingCompleted?: boolean;
+}): boolean {
+  if (!params.bootReady || !params.hasServer || params.guideOpen) return false;
+  if (!params.lifecycleServerSynced) return false;
+  if (params.lifecycle) {
+    return shouldEnterAssistantOnboarding(params.lifecycle.onboarding, ASSISTANT_ONBOARDING_FLOW_VERSION);
+  }
+  if (params.lifecycleLegacyFallback) {
+    if (!params.configLoaded) return false;
+    return params.legacyOnboardingCompleted !== true;
+  }
+  return false;
+}
+
+export async function fetchLifecycle(): Promise<UserLifecycleState | null> {
+  const server = settingsStore.get().server;
+  if (!server) return null;
+  if (isMockServer(server)) {
+    const lc = mockApi.getLifecycle();
+    liveStore.set({ lifecycle: lc, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+    return lc;
+  }
+  try {
+    const res = await assistantApi<{ lifecycle?: UserLifecycleState }>("/v1/lifecycle");
+    if (res?.lifecycle) {
+      const clean = sanitizeUserLifecycleState(res.lifecycle);
+      liveStore.set({ lifecycle: clean, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+      return clean;
+    }
+    return null;
+  } catch (err) {
+    if (missingAssistantRoute(err)) {
+      liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+    }
+    return null;
+  }
+}
+
+export async function patchOnboardingLifecycle(
+  patch: AssistantOnboardingPatch,
+): Promise<UserLifecycleState | null> {
+  const server = settingsStore.get().server;
+  if (!server) return null;
+  if (isMockServer(server)) {
+    return mockApi.patchOnboardingLifecycle(patch);
+  }
+  try {
+    const res = await assistantApi<{ lifecycle?: UserLifecycleState }>("/v1/lifecycle/onboarding", {
+      method: "PATCH",
+      body: patch,
+    });
+    if (res?.lifecycle) {
+      const clean = sanitizeUserLifecycleState(res.lifecycle);
+      liveStore.set({ lifecycle: clean, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+      return clean;
+    }
+    return null;
+  } catch (err) {
+    if (missingAssistantRoute(err)) {
+      // Legacy relay fallback: mark completed/skipped locally via config if possible.
+      if (patch.status === "completed" || patch.status === "skipped") {
+        const cfg = assistantConfigStore.get().config;
+        if (cfg) {
+          await saveAssistantConfig({ rev: cfg.rev, onboardingCompleted: true }).catch(() => {});
+        }
+      }
+      liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      return null;
+    }
+    throw err;
+  }
+}
+
 type OnboardingInput = {
+  name?: string;
+  avatarId?: string;
   executionMode?: AssistantExecutionMode;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
   presets?: string[];
+  triggerGreeting?: boolean;
 };
 type OnboardingResult = {
   config: AssistantConfigView | null;
+  lifecycle?: UserLifecycleState;
+  settings?: AssistantSettings;
   seededTasks: number;
   existingPresets: string[];
+  greetingCreated?: boolean;
   settingsUnavailable?: boolean;
 };
 const pendingOnboarding = new Map<string, Promise<OnboardingResult>>();
@@ -1264,6 +1376,15 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
       checkPair();
       if (!result?.config || !Number.isInteger(result.seededTasks)) throw new Error("中继未确认预设，请查看任务日历");
       publishConfig(result.config);
+      if (result.lifecycle) {
+        const cleanLc = sanitizeUserLifecycleState(result.lifecycle);
+        liveStore.set({ lifecycle: cleanLc, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+      }
+      if (result.settings) {
+        const cleanSettings = normalizeAssistantSettings(result.settings);
+        assistantStore.set({ settings: cleanSettings });
+        applySyncedAppearanceSettings(cleanSettings, { fromWs: true });
+      }
       // An existing preset need not have generated a workspace notification.
       if (presets.length) await syncTaskBoard();
       checkPair();
@@ -1273,22 +1394,48 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
     }
   }
 
-  // Legacy relays have no combined endpoint. Never replay an ambiguous write.
+  // Legacy relays or demo mode: persist locally and advance demo lifecycle.
   checkPair();
   let settingsUnavailable = false;
-  if (Object.keys(settings).length || demo) {
+  const { avatarId, triggerGreeting, ...configPatch } = settings;
+  if (Object.keys(configPatch).length || demo) {
     if (!assistantConfigStore.get().config) await loadAssistantConfig();
     checkPair();
     const config = assistantConfigStore.get().config;
     if (config) {
       try {
-        const saved = await saveAssistantConfig({ rev: config.rev, ...settings, onboardingCompleted: true });
+        const saved = await saveAssistantConfig({ rev: config.rev, ...configPatch, onboardingCompleted: true });
         settingsUnavailable = saved.onboardingCompleted !== true;
       } catch (error) {
         if (!missingAssistantRoute(error)) throw error;
         settingsUnavailable = true;
       }
     } else settingsUnavailable = true;
+  }
+  if (avatarId || settings.name) {
+    if (avatarId) setAssistantAvatarId(avatarId);
+    if (settings.name) setAssistantCustomName(settings.name);
+    await pushGlobalAppearanceSettings({
+      ...(avatarId ? { avatarId } : {}),
+      ...(settings.name ? { customName: settings.name } : {}),
+    });
+  }
+  let lifecycle: UserLifecycleState | undefined;
+  if (demo) {
+    lifecycle = mockApi.patchOnboardingLifecycle({
+      status: "completed",
+      lastStep: "ready",
+      ...(settings.executionMode ? { chosenMode: settings.executionMode } : {}),
+    });
+    if (triggerGreeting && assistantStore.get().items.length === 0) {
+      const displayName = settings.name?.trim() || "小羊";
+      upsertAssistantItem({
+        id: "onboarding-greeting-v1",
+        ts: Date.now(),
+        role: "assistant",
+        text: `你好，我是${displayName}，已经准备好了。随时告诉我今天要跟进什么任务。`,
+      });
+    }
   }
   checkPair();
   let seededTasks = 0;
@@ -1308,7 +1455,7 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
       priority: "p2", dateKey, scheduledTime: spec.schedule, triggerAssistant: true });
     seededTasks++;
   }
-  return { config: assistantConfigStore.get().config, seededTasks, existingPresets: existing, settingsUnavailable };
+  return { config: assistantConfigStore.get().config, lifecycle, seededTasks, existingPresets: existing, settingsUnavailable };
 }
 
 export type SocialQrPlatform = "wechat" | "feishu" | "wecom" | "dingtalk";

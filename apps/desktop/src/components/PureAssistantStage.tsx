@@ -47,6 +47,7 @@ import {
   clearAssistantThread,
   loadAssistantSettings,
   loadAssistantWebSearch,
+  openAssistantOnboardingModal,
   resolveAssistantPlugins,
   saveAssistantWebSearch,
   updateAssistantSettings,
@@ -313,7 +314,7 @@ export const AssistantHeader = memo(function AssistantHeader({
             }
           }}>
             <PocketButton variant="ghost" role="menuitem" data-testid="assistant-onboarding-trigger-btn"
-              onClick={() => choose(() => selectSpace("onboarding"))}><Sparkles size={14} />使用引导</PocketButton>
+              onClick={() => choose(() => openAssistantOnboardingModal())}><Sparkles size={14} />使用引导</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openBrowserHub)}><Globe size={14} />AI 浏览器</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(onClear)}><Trash2 size={14} />清空对话</PocketButton>
           </div>
@@ -877,7 +878,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             onOpenSources={openSources}
             onOpenMemories={openMemories}
             onOpenConfig={openConfig}
-            onOpenOnboarding={() => selectSpace("onboarding")}
+            onOpenOnboarding={() => openAssistantOnboardingModal()}
             onToggleProfile={toggleCard}
             profileOpen={showCard}
           />

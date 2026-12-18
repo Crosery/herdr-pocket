@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus } from "@herdr-pocket/protocol";
+import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus, UserLifecycleState } from "@herdr-pocket/protocol";
 import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER, unwrapEnvelopeTitle } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
@@ -119,6 +119,9 @@ export interface LiveState {
   relayConnectMs?: number | null;
   lastPongAt?: number | null;
   tutorialServerSynced: boolean;
+  lifecycle: UserLifecycleState | null;
+  lifecycleServerSynced: boolean;
+  lifecycleLegacyFallback: boolean;
   rev: number;
 }
 
@@ -506,6 +509,9 @@ export const liveStore = createStore<LiveState>({
   relayConnectMs: null,
   lastPongAt: null,
   tutorialServerSynced: false,
+  lifecycle: null,
+  lifecycleServerSynced: false,
+  lifecycleLegacyFallback: false,
   rev: 0,
 });
 

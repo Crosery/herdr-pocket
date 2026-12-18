@@ -6,26 +6,43 @@
  * A model row shows its place in the order on a numbered rail and keeps one
  * visible action ("设为主"); reordering and removing live in the "调整顺序" mode.
  */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, Stack } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
-  COMMON_ACP_HARNESS_CATALOG,
+  ACP_EFFORT_STOPS,
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
+  getCommonAcpHarnessEntry,
+  mergeAcpHarnessModelChoices,
+  type AcpHarnessInfoView,
+  type AcpModelOptionView,
   type ModelRef,
   type ModelTestResult,
   type ProviderView,
 } from "@herdr-pocket/protocol";
-import { Card, PageBackground, SectionHeader } from "../../components/ui";
+import { Card, HarnessAvatar, PageBackground, SectionHeader } from "../../components/ui";
 import { Row, RowDivider } from "../../components/rows";
 import { ConfigSnackbar, ConfirmDialog, LoadState, Note, Pill, WarningCard } from "../../components/configParts";
 import { PocketButton, PocketSpinner, RowAction } from "../../components/pocket";
 import { AddModelSheet } from "../../components/AddModelSheet";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
-import { changeConfig, loadConfig, modelKey, PROTOCOL_LABEL, providerName, testModel, useAssistantConfig, useConfigWatch, type ModelTest } from "../../lib/assistantConfig";
+import {
+  changeConfig,
+  fetchAcpHarnesses,
+  fetchAcpModels,
+  loadConfig,
+  modelKey,
+  PROTOCOL_LABEL,
+  providerName,
+  testModel,
+  useAssistantConfig,
+  useConfigWatch,
+  type ModelTest,
+} from "../../lib/assistantConfig";
+import { mergeMobileAcpHarnesses } from "../../lib/mobileAssistantOnboarding";
 import { modelErrorText } from "../../lib/modelErrors";
 import { relTime } from "../../lib/format";
 import { usePalette } from "../../theme/theme";
@@ -50,6 +67,77 @@ export default function ModelsScreen() {
   const [askReset, setAskReset] = useState(false);
   const [round, setRound] = useState<{ at: number; total: number } | null>(null);
   const running = useRef<{ stop: boolean } | null>(null);
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
+  const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>([]);
+  const [scanningAcp, setScanningAcp] = useState(false);
+  const [loadingAcpModels, setLoadingAcpModels] = useState(false);
+  const [showAllHarnesses, setShowAllHarnesses] = useState(false);
+
+  const activeAcpHarness = config?.acp?.harness || "claude";
+  const activeAcpDeviceId = config?.acp?.deviceId;
+  const activeAcpModel = config?.acp?.model || "";
+  const activeAcpEffort = config?.acp?.effort || "";
+
+  const scanAcpHarnesses = useCallback(
+    async (refresh = false) => {
+      setScanningAcp(true);
+      try {
+        const res = await fetchAcpHarnesses(activeAcpDeviceId, refresh);
+        setAcpHarnesses(res.harnesses);
+        if (refresh) {
+          const count = res.harnesses.filter((h) => h.available).length;
+          setToast({ text: count > 0 ? `已检测到 ${count} 款就绪智能体` : "暂未检测到已安装的本地智能体" });
+        }
+      } finally {
+        setScanningAcp(false);
+      }
+    },
+    [activeAcpDeviceId],
+  );
+
+  useEffect(() => {
+    if (config?.executionMode !== "acp") return;
+    void scanAcpHarnesses(false);
+  }, [config?.executionMode, scanAcpHarnesses]);
+
+  useEffect(() => {
+    if (config?.executionMode !== "acp" || !activeAcpHarness) return;
+    let cancelled = false;
+    setLoadingAcpModels(true);
+    void fetchAcpModels(activeAcpHarness, activeAcpDeviceId, false)
+      .then((res) => {
+        if (!cancelled) setAcpLiveModels(res.models ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setAcpLiveModels([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAcpModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAcpDeviceId, activeAcpHarness, config?.executionMode]);
+
+  const mergedAcpHarnesses = useMemo(() => mergeMobileAcpHarnesses(acpHarnesses), [acpHarnesses]);
+  const readyAcpHarnesses = useMemo(() => mergedAcpHarnesses.filter((h) => h.available), [mergedAcpHarnesses]);
+  const visibleAcpHarnesses = useMemo(() => {
+    if (showAllHarnesses) return mergedAcpHarnesses;
+    if (readyAcpHarnesses.length > 0) {
+      return mergedAcpHarnesses.filter((h) => h.available || h.id === activeAcpHarness);
+    }
+    return mergedAcpHarnesses.filter((h) => h.featured || h.id === activeAcpHarness);
+  }, [activeAcpHarness, mergedAcpHarnesses, readyAcpHarnesses.length, showAllHarnesses]);
+  const hiddenAcpCount = Math.max(0, mergedAcpHarnesses.length - visibleAcpHarnesses.length);
+  const acpModelChoices = useMemo(
+    () => mergeAcpHarnessModelChoices(activeAcpHarness, acpLiveModels, activeAcpModel),
+    [activeAcpHarness, activeAcpModel, acpLiveModels],
+  );
+  const acpSupportsEffort = useMemo(
+    () => getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
+    [activeAcpHarness],
+  );
+
   useEffect(
     () => () => {
       if (running.current) running.current.stop = true;
@@ -183,24 +271,34 @@ export default function ModelsScreen() {
             </PocketButton>
           </View>
           {config.executionMode === "acp" ? (
-            <View style={{ gap: space.xs }}>
-              <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
-                当前模型：
-                {formatUserModelDisplayName(config.acp?.model, {
-                  harnessId: config.acp?.harness || "omp",
-                  fallback: formatAcpHarnessLabel(config.acp?.harness || "omp"),
-                })}
-                {config.acp?.fallbackToModel !== false ? " · 电脑离线时自动改用备用模型" : ""}
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
-                {COMMON_ACP_HARNESS_CATALOG.filter((h) => h.featured || h.id === config.acp?.harness).map((item) => {
-                  const active = (config.acp?.harness || "omp") === item.id;
+            <View style={{ gap: space.sm }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18, flex: 1 }}>
+                  {scanningAcp
+                    ? "正在检测电脑上的智能体…"
+                    : readyAcpHarnesses.length > 0
+                      ? `已检测到 ${readyAcpHarnesses.length} 款本机智能体 · 当前：${formatAcpHarnessLabel(activeAcpHarness)}`
+                      : `当前：${formatAcpHarnessLabel(activeAcpHarness)}`}
+                  {activeAcpModel
+                    ? ` · ${formatUserModelDisplayName(activeAcpModel, { harnessId: activeAcpHarness })}`
+                    : ""}
+                </Text>
+                <Pressable onPress={() => void scanAcpHarnesses(true)} hitSlop={8}>
+                  <Text style={{ color: p.accentText, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+                    {scanningAcp ? "检测中…" : "重新检测"}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                {visibleAcpHarnesses.map((item) => {
+                  const active = activeAcpHarness === item.id;
                   return (
-                    <PocketButton
+                    <Pressable
                       key={item.id}
-                      size="sm"
-                      variant={active ? "primary" : "soft"}
                       disabled={busy}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active }}
                       onPress={() =>
                         void (async () => {
                           setBusy(true);
@@ -210,6 +308,7 @@ export default function ModelsScreen() {
                               acp: {
                                 ...config.acp,
                                 harness: item.id,
+                                model: "",
                                 fallbackToModel: config.acp?.fallbackToModel !== false,
                               },
                             });
@@ -221,12 +320,175 @@ export default function ModelsScreen() {
                           }
                         })()
                       }
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        borderRadius: radius.pill,
+                        borderWidth: active ? 1.5 : 1,
+                        borderColor: active ? p.primary : p.divider,
+                        backgroundColor: active ? p.accentContainer : p.surface2,
+                        opacity: item.probed && !item.available && !active ? 0.55 : 1,
+                      }}
                     >
-                      {item.shortLabel}
-                    </PocketButton>
+                      <HarnessAvatar harness={item.id} isShell={false} size={16} />
+                      <Text style={{ fontSize: 12.5, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, color: p.ink }}>
+                        {item.shortLabel}
+                      </Text>
+                      {item.available ? (
+                        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColors("done", p).fg }} />
+                      ) : null}
+                    </Pressable>
                   );
                 })}
+                {hiddenAcpCount > 0 ? (
+                  <Pressable
+                    onPress={() => setShowAllHarnesses(true)}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: radius.pill,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      backgroundColor: p.surface2,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, color: p.muted }}>其余 {hiddenAcpCount} 款</Text>
+                  </Pressable>
+                ) : null}
+              </ScrollView>
+
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
+                    本机智能体模型
+                  </Text>
+                  {loadingAcpModels ? <PocketSpinner size={12} /> : null}
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <Pressable
+                    disabled={busy}
+                    onPress={() =>
+                      void (async () => {
+                        setBusy(true);
+                        try {
+                          await changeConfig({
+                            executionMode: "acp",
+                            acp: { ...config.acp, harness: activeAcpHarness, model: "" },
+                          });
+                          setToast({ text: "已切换为默认模型" });
+                        } catch (e) {
+                          setToast({ text: (e as Error).message });
+                        } finally {
+                          setBusy(false);
+                        }
+                      })()
+                    }
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: radius.pill,
+                      borderWidth: 1,
+                      borderColor: !activeAcpModel ? p.primary : p.divider,
+                      backgroundColor: !activeAcpModel ? p.accentContainer : p.surface2,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontFamily: !activeAcpModel ? fonts.bodyBold : fonts.body, color: !activeAcpModel ? p.accentText : p.ink }}>
+                      默认模型
+                    </Text>
+                  </Pressable>
+                  {acpModelChoices.slice(0, 8).map((m) => {
+                    const selected = activeAcpModel === m.id;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        disabled={busy}
+                        onPress={() =>
+                          void (async () => {
+                            setBusy(true);
+                            try {
+                              await changeConfig({
+                                executionMode: "acp",
+                                acp: { ...config.acp, harness: activeAcpHarness, model: m.id },
+                              });
+                              setToast({
+                                text: `已选择 ${formatUserModelDisplayName(m.label || m.id, { harnessId: activeAcpHarness })}`,
+                              });
+                            } catch (e) {
+                              setToast({ text: (e as Error).message });
+                            } finally {
+                              setBusy(false);
+                            }
+                          })()
+                        }
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: radius.pill,
+                          borderWidth: 1,
+                          borderColor: selected ? p.primary : p.divider,
+                          backgroundColor: selected ? p.accentContainer : p.surface2,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.accentText : p.ink }}>
+                          {formatUserModelDisplayName(m.label || m.id, { harnessId: activeAcpHarness })}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
               </View>
+
+              {acpSupportsEffort ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
+                    思考深度
+                  </Text>
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    {ACP_EFFORT_STOPS.map((stop) => {
+                      const selected = activeAcpEffort === stop.value;
+                      return (
+                        <Pressable
+                          key={stop.value || "default"}
+                          disabled={busy}
+                          onPress={() =>
+                            void (async () => {
+                              setBusy(true);
+                              try {
+                                await changeConfig({
+                                  executionMode: "acp",
+                                  acp: { ...config.acp, harness: activeAcpHarness, effort: stop.value },
+                                });
+                                setToast({ text: `思考深度已设为${stop.label}` });
+                              } catch (e) {
+                                setToast({ text: (e as Error).message });
+                              } finally {
+                                setBusy(false);
+                              }
+                            })()
+                          }
+                          style={{
+                            flex: 1,
+                            paddingVertical: 7,
+                            borderRadius: radius.sm,
+                            alignItems: "center",
+                            borderWidth: 1,
+                            borderColor: selected ? p.primary : p.divider,
+                            backgroundColor: selected ? p.accentContainer : p.surface2,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.accentText : p.ink }}>
+                            {stop.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
             </View>
           ) : null}
           <RowDivider />

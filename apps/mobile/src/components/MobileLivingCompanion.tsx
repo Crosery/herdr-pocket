@@ -101,9 +101,16 @@ const MOTION_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
   "motion/panda-ops/happy.webp": require("../../assets/companions/motion/panda-ops/happy.webp"),
 };
 
-function resolveStaticPoster(characterId: MobileCompanionCharacterId, mood: MobileCompanionMood): ImageSourcePropType {
+export function resolveMobileCompanionStaticPoster(
+  characterId: MobileCompanionCharacterId,
+  mood: MobileCompanionMood = "idle",
+): ImageSourcePropType {
   const path = resolveMobileCompanionPosterPath(characterId, mood);
   return POSTER_BY_PATH[path] ?? POSTER_BY_PATH["posters/xiaoyang-ink.webp"]!;
+}
+
+function resolveStaticPoster(characterId: MobileCompanionCharacterId, mood: MobileCompanionMood): ImageSourcePropType {
+  return resolveMobileCompanionStaticPoster(characterId, mood);
 }
 
 function resolveMotionClip(characterId: MobileCompanionCharacterId, mood: MobileCompanionMood): ImageSourcePropType | null {
