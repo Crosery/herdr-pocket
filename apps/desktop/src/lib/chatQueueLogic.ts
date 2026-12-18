@@ -3,6 +3,7 @@ import {
   isStaleWorkingAfterTurnEnd,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  matchesTruncatedOrExpandedUserEcho,
   parseConvPos,
   sameMessage,
   textWithFiles,
@@ -476,9 +477,11 @@ function hayContainsUniqueUpload(said: string, path: string): boolean {
 function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean {
   const hasFiles = send.attachedCount > 0 || Boolean(send.uploadedPaths?.length);
   if (sameMessage(said, send.text, hasFiles)) return true;
+  if (matchesTruncatedOrExpandedUserEcho(said, send.text)) return true;
   if (send.deliveredText) {
     if (sameMessage(said, send.deliveredText, hasFiles)) return true;
     if (sameMessage(unescapeShellPath(said), send.deliveredText, hasFiles)) return true;
+    if (matchesTruncatedOrExpandedUserEcho(said, send.deliveredText)) return true;
   }
   const stripped = stripAttachmentPlaceholders(send.text);
   if (stripped !== send.text && sameMessage(said, stripped, hasFiles)) return true;

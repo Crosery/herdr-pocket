@@ -20,6 +20,78 @@ const CREDIT_REPLENISH_THRESHOLD = 4 * 1024 * 1024;
 
 const BRACKETED_PASTE_ON_BUF = Buffer.from("\x1b[?2004h", "ascii");
 const BRACKETED_PASTE_OFF_BUF = Buffer.from("\x1b[?2004l", "ascii");
+const BRACKETED_PASTE_END_BUF = Buffer.from("\x1b[201~", "ascii");
+/** Overlap tail bytes kept across adjacent DATA frames so split `\x1b[?2004h` / `\x1b[?2004l` sequences are never missed. */
+const BRACKETED_PASTE_TAIL_BYTES = 8;
+/** Maximum UTF-8 bytes per `DATA` frame written during `HcScreens.paste()` so huge pastes never overflow OS pipe/PTY buffers. */
+export const PASTE_CHUNK_MAX_BYTES = 4096;
+/** Brief event-loop / PTY pacing yield (ms) between chunks only when a paste spans multiple chunks. */
+const PASTE_CHUNK_YIELD_MS = 4;
+/** Base settle delay (ms) between paste payload and trailing Enter (`\r`) for single-chunk pastes. */
+const PASTE_ENTER_BASE_SETTLE_MS = 140;
+/** Extra settle delay (ms) per additional 4 KiB paste chunk so TUIs finish absorbing `\x1b[201~` before Enter. */
+const PASTE_ENTER_PER_CHUNK_SETTLE_MS = 12;
+/** Upper bound on post-paste Enter settle delay (ms) for very large payloads. */
+const PASTE_ENTER_MAX_SETTLE_MS = 600;
+/** Short quiet wait (ms) when frame 1 of a fresh `openInputEntry` lacks an explicit `?2004h`/`?2004l` mode token. */
+const FIRST_PAINT_BP_QUIET_MS = 15;
+
+/**
+ * Splits a UTF-8 paste buffer into chunks of at most `maxChunkBytes` without ever cutting
+ * inside a multi-byte UTF-8 sequence or splitting the trailing bracketed-paste end sentinel (`\x1b[201~`).
+ * Preserves a zero-copy single-chunk fast path for payloads <= `maxChunkBytes`.
+ */
+export function chunkPastePayloadUtf8(
+  payload: Buffer,
+  maxChunkBytes = PASTE_CHUNK_MAX_BYTES,
+): Buffer[] {
+  const cap = Math.max(8, Math.floor(maxChunkBytes));
+  if (payload.length <= cap) return [payload];
+
+  const hasEndSentinel =
+    payload.length >= BRACKETED_PASTE_END_BUF.length &&
+    payload.subarray(payload.length - BRACKETED_PASTE_END_BUF.length).equals(BRACKETED_PASTE_END_BUF);
+  const sentinelStart = hasEndSentinel ? payload.length - BRACKETED_PASTE_END_BUF.length : -1;
+
+  const chunks: Buffer[] = [];
+  let off = 0;
+  while (off < payload.length) {
+    let end = Math.min(off + cap, payload.length);
+    if (end < payload.length) {
+      // Never cut inside the trailing `\x1b[201~` bracketed-paste end sentinel.
+      if (sentinelStart >= 0 && end > sentinelStart && sentinelStart > off) {
+        end = sentinelStart;
+      }
+      // Never cut inside a UTF-8 multi-byte sequence (continuation bytes are 10xxxxxx = 0x80..0xbf).
+      while (end > off && (payload[end]! & 0xc0) === 0x80) {
+        end -= 1;
+      }
+      if (end <= off) {
+        // Safety fallback if a single sequence exceeds cap: advance past its continuation bytes.
+        end = off + 1;
+        while (end < payload.length && (payload[end]! & 0xc0) === 0x80) end += 1;
+      }
+    }
+    chunks.push(payload.subarray(off, end));
+    off = end;
+  }
+  return chunks;
+}
+
+/** Computes post-paste settle delay before Enter (`\r`) scaled cleanly by chunk count. */
+export function computePasteEnterSettleMs(payloadBytes: number): number {
+  if (payloadBytes <= PASTE_CHUNK_MAX_BYTES) return PASTE_ENTER_BASE_SETTLE_MS;
+  const extraChunks = Math.ceil((payloadBytes - PASTE_CHUNK_MAX_BYTES) / PASTE_CHUNK_MAX_BYTES);
+  return Math.min(
+    PASTE_ENTER_MAX_SETTLE_MS,
+    PASTE_ENTER_BASE_SETTLE_MS + extraChunks * PASTE_ENTER_PER_CHUNK_SETTLE_MS,
+  );
+}
+
+/** Checks whether `chunk` explicitly mentions `?2004h` or `?2004l`. */
+function hasBracketedPasteModeToken(chunk: Buffer): boolean {
+  return chunk.indexOf(BRACKETED_PASTE_ON_BUF) >= 0 || chunk.indexOf(BRACKETED_PASTE_OFF_BUF) >= 0;
+}
 
 /** Decodes whether the terminal most recently enabled (`?2004h`) or disabled (`?2004l`) bracketed paste. */
 export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boolean {
@@ -388,6 +460,7 @@ export class HcScreens {
       clearTimeout(entry.timer);
     }
     this.inputs.clear();
+    this.pasteQueues.clear();
     this.activeRaw.clear();
     try {
       child.kill();
@@ -552,6 +625,42 @@ export class HcScreens {
     }
   }
 
+  /** Backpressure-aware framed write: awaits `stdin`'s `drain` when the OS pipe buffer fills. */
+  private async sendAsync(channel: number, kind: number, payload: Buffer): Promise<boolean> {
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (!child || !stdin || stdin.destroyed || !stdin.writable) return false;
+    let ok = false;
+    try {
+      ok = stdin.write(encode(channel, kind, payload), (err) => {
+        if (err) this.lost(child, `hc stdin write failed: ${err.message}`);
+      });
+    } catch (err) {
+      this.lost(child, `hc stdin write failed: ${(err as Error).message}`);
+      return false;
+    }
+    if (ok) return true;
+    if (stdin.destroyed || !stdin.writable) return false;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (res: boolean) => {
+        if (settled) return;
+        settled = true;
+        stdin.off("drain", onDrain);
+        stdin.off("error", onFail);
+        stdin.off("close", onFail);
+        stdin.off("finish", onFail);
+        resolve(res);
+      };
+      const onDrain = () => done(!stdin.destroyed && stdin.writable && this.child === child);
+      const onFail = () => done(false);
+      stdin.once("drain", onDrain);
+      stdin.once("error", onFail);
+      stdin.once("close", onFail);
+      stdin.once("finish", onFail);
+    });
+  }
+
   private async call(method: string, params: unknown, timeoutMs = 8000): Promise<any> {
     await this.connect();
     const id = this.nextId++;
@@ -593,6 +702,9 @@ export class HcScreens {
     const screen = new Screen(cols, rows, history);
     const decoder = new TextDecoder("utf-8");
 
+    let sawExplicitBpToken = false;
+    let snapBpTail: Buffer = Buffer.alloc(0);
+
     await new Promise<void>((resolve) => {
       let quiet: NodeJS.Timeout | undefined;
       let settled = false;
@@ -616,6 +728,14 @@ export class HcScreens {
           return;
         }
         if (kind !== DATA) return;
+        if (payload.length) {
+          const scanBuf = snapBpTail.length ? Buffer.concat([snapBpTail, payload]) : payload;
+          if (hasBracketedPasteModeToken(scanBuf)) sawExplicitBpToken = true;
+          snapBpTail =
+            scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
+              ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
+              : Buffer.from(scanBuf);
+        }
         screen.write(decoder.decode(payload, { stream: true }));
         clearTimeout(quiet);
         quiet = setTimeout(done, quietMs);
@@ -630,7 +750,10 @@ export class HcScreens {
       }
     });
     this.send(channel, CLOSE, Buffer.alloc(0));
-    this.knownBracketedPaste.set(terminal, Boolean(screen.bracketedPaste));
+    // Never let an observe-only snapshot lacking mode sequences clobber an already-known `true` bracketed-paste state.
+    if (screen.bracketedPaste || sawExplicitBpToken || !this.knownBracketedPaste.has(terminal)) {
+      this.knownBracketedPaste.set(terminal, Boolean(screen.bracketedPaste));
+    }
     return {
       ansi: screen.toAnsi(history),
       text: screen.toText(history),
@@ -751,6 +874,7 @@ export class HcScreens {
   private readonly knownBracketedPaste = new Map<string, boolean>();
   private readonly knownSizes = new Map<string, { cols: number; rows: number }>();
   private inputs = new Map<string, InputEntry>();
+  private pasteQueues = new Map<string, Promise<void>>();
   private activeRaw = new Map<
     string,
     Set<{ channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean }>
@@ -784,7 +908,14 @@ export class HcScreens {
     let curCols: number = clampInt(r.terminal?.cols, 20, 500, reqCols);
     let curRows: number = clampInt(r.terminal?.rows, 5, 200, reqRows);
     this.knownSizes.set(terminal, { cols: curCols, rows: curRows });
-    const rawEntry = { channel, cols: curCols, rows: curRows, bracketedPaste: false, automaticInput };
+    const rawEntry = {
+      channel,
+      cols: curCols,
+      rows: curRows,
+      bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
+      automaticInput,
+    };
+    let rawBpTail: Buffer = Buffer.alloc(0);
     let set = this.activeRaw.get(terminal);
     if (!set) {
       set = new Set();
@@ -875,8 +1006,16 @@ export class HcScreens {
           }
         }
         if (processed.outBytes.length) {
-          rawEntry.bracketedPaste = scanBracketedPaste(processed.outBytes, rawEntry.bracketedPaste);
+          const scanBuf = rawBpTail.length
+            ? Buffer.concat([rawBpTail, processed.outBytes])
+            : processed.outBytes;
+          const prevBp = this.knownBracketedPaste.get(terminal) ?? rawEntry.bracketedPaste;
+          rawEntry.bracketedPaste = scanBracketedPaste(scanBuf, prevBp);
           this.knownBracketedPaste.set(terminal, rawEntry.bracketedPaste);
+          rawBpTail =
+            scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
+              ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
+              : Buffer.from(scanBuf);
           pending.push(processed.outBytes);
           pendingBytes += processed.outBytes.length;
         }
@@ -1005,6 +1144,7 @@ export class HcScreens {
     };
 
     let consumedBytes = 0;
+    let inputBpTail: Buffer = Buffer.alloc(0);
     const channel = this.call("terminal.attach", {
       terminal,
       cols: attachCols,
@@ -1026,6 +1166,7 @@ export class HcScreens {
           return;
         }
         if (kind === DATA) {
+          let sawExplicitBpToken = false;
           if (payload.length) {
             consumedBytes += payload.length;
             if (consumedBytes >= CREDIT_REPLENISH_THRESHOLD) {
@@ -1034,10 +1175,24 @@ export class HcScreens {
               consumedBytes = 0;
               this.send(ch, CREDIT, ack);
             }
-            entry.bracketedPaste = scanBracketedPaste(payload, entry.bracketedPaste);
+            const scanBuf = inputBpTail.length ? Buffer.concat([inputBpTail, payload]) : payload;
+            sawExplicitBpToken = hasBracketedPasteModeToken(scanBuf);
+            const prevBp = this.knownBracketedPaste.get(terminal) ?? entry.bracketedPaste;
+            entry.bracketedPaste = scanBracketedPaste(scanBuf, prevBp);
             this.knownBracketedPaste.set(terminal, entry.bracketedPaste);
+            inputBpTail =
+              scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
+                ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
+                : Buffer.from(scanBuf);
           }
-          donePaint();
+          if (entry.bracketedPaste || sawExplicitBpToken) {
+            donePaint();
+          } else if (!paintDone) {
+            // Allow multi-frame initial paints (or split `\x1b[?2004h` across two chunks) to settle briefly.
+            if (paintTimer) clearTimeout(paintTimer);
+            paintTimer = setTimeout(donePaint, FIRST_PAINT_BP_QUIET_MS);
+            paintTimer.unref?.();
+          }
           return;
         }
         if (kind !== CLOSE) return;
@@ -1068,10 +1223,33 @@ export class HcScreens {
 
   /**
    * Pastes structured chat text (optionally wrapped in bracketed paste when the terminal
-   * opted into `?2004h`) and presses Enter directly on the human input stream, so delivery
-   * never blocks on draft quiet timers or `"blocked"` (`需要你`) refusals.
+   * opted into `?2004h`) and presses Enter directly on the human input stream, serialized
+   * per terminal so concurrent multi-chunk pastes never interleave or split into multiple turns.
    */
   async paste(
+    terminal: string,
+    text: string,
+    cols?: number,
+    rows?: number,
+    enter = true,
+    opts?: PasteOptions,
+  ): Promise<void> {
+    const prev = this.pasteQueues.get(terminal) ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(() => this.pasteSerialized(terminal, text, cols, rows, enter, opts));
+    const tail = run.catch(() => {});
+    this.pasteQueues.set(terminal, tail);
+    try {
+      await run;
+    } finally {
+      if (this.pasteQueues.get(terminal) === tail) {
+        this.pasteQueues.delete(terminal);
+      }
+    }
+  }
+
+  private async pasteSerialized(
     terminal: string,
     text: string,
     cols?: number,
@@ -1090,28 +1268,33 @@ export class HcScreens {
     }
     if (latest) {
       ch = latest.channel;
-      bracketedPaste = latest.bracketedPaste;
+      bracketedPaste = this.knownBracketedPaste.get(terminal) ?? latest.bracketedPaste;
     } else {
       sharedEntry = this.openInputEntry(terminal, cols, rows);
       [ch] = await Promise.all([sharedEntry.channel, sharedEntry.firstPaint]);
       if (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry) {
         throw new Error("terminal input channel closed");
       }
-      bracketedPaste = sharedEntry.bracketedPaste;
+      bracketedPaste = this.knownBracketedPaste.get(terminal) ?? sharedEntry.bracketedPaste;
       // A rejected target check must not leave a newly attached input open forever.
       this.refreshInputIdleTimer(terminal, sharedEntry, ch);
     }
 
-    const write = async (payload: Buffer) => {
-      if (opts?.verifyForeground) await opts.verifyForeground();
+    const assertOpen = () => {
       if (
         (latest && !this.activeRaw.get(terminal)?.has(latest)) ||
         (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry))
       ) {
         throw new Error("terminal input channel closed");
       }
+    };
+
+    const writeFrame = async (payload: Buffer, verify: boolean) => {
+      if (verify && opts?.verifyForeground) await opts.verifyForeground();
+      assertOpen();
       opts?.checkTarget?.();
-      if (!this.send(ch, DATA, payload)) {
+      const ok = await this.sendAsync(ch, DATA, payload);
+      if (!ok) {
         if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
         throw new Error("terminal paste pipe is closed or not writable");
       }
@@ -1122,6 +1305,7 @@ export class HcScreens {
     const clean = text
       .replace(/\x1b\[20[01]~/g, "")
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    let payloadBytes = 0;
     if (clean.length > 0) {
       // Single-line slash commands (`/model ...`, `/effort ...`, `/switch ...`) must be typed
       // literally without bracketed-paste framing so TUI harnesses (Claude Code/Ink, Codex, OMP)
@@ -1131,7 +1315,7 @@ export class HcScreens {
       if (isSingleLineSlashCmd && opts?.clearPrompt) {
         // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) when idle so stale
         // terminal residue never prefixes `/clear`, `/status`, `/model`, etc. (matching models.ts:1909-1922).
-        await write(Buffer.from("\x05\x15", "utf8"));
+        await writeFrame(Buffer.from("\x05\x15", "utf8"), true);
         await new Promise((r) => setTimeout(r, 35));
       }
       const useBracketedPaste =
@@ -1142,14 +1326,22 @@ export class HcScreens {
       const payload = useBracketedPaste
         ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
         : clean.replace(/\r\n/g, "\n");
-      await write(Buffer.from(payload, "utf8"));
+      const payloadBuf = Buffer.from(payload, "utf8");
+      payloadBytes = payloadBuf.length;
+      const chunks = chunkPastePayloadUtf8(payloadBuf, PASTE_CHUNK_MAX_BYTES);
+      for (let i = 0; i < chunks.length; i += 1) {
+        await writeFrame(chunks[i]!, i === 0);
+        if (i + 1 < chunks.length) {
+          await new Promise((r) => setTimeout(r, PASTE_CHUNK_YIELD_MS));
+        }
+      }
     }
     if (enter) {
       if (clean.length > 0) {
-        await new Promise((r) => setTimeout(r, 140));
+        await new Promise((r) => setTimeout(r, computePasteEnterSettleMs(payloadBytes)));
       }
       await opts?.beforeEnter?.();
-      await write(Buffer.from("\r", "utf8"));
+      await writeFrame(Buffer.from("\r", "utf8"), true);
     }
   }
 
@@ -1204,6 +1396,7 @@ export class HcScreens {
       clearTimeout(s.timer);
     }
     this.inputs.clear();
+    this.pasteQueues.clear();
     this.activeRaw.clear();
     for (const r of replies) r({ error: { message: "hc screens stopped" } });
     if (rejectConnect) rejectConnect(new Error("hc screens stopped"));

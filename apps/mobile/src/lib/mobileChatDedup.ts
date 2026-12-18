@@ -10,6 +10,7 @@ import {
   isPathLikeSlashToken,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  matchesTruncatedOrExpandedUserEcho,
   parseConvPos,
   sameMessage,
   textWithFiles,
@@ -222,10 +223,12 @@ export function matchMobilePendingUserText(
   const hasPics = Boolean(x.pictures?.length || x.uploadedPaths?.length);
   const unescapedSaid = unescapeShellPath(said);
   if (sameMessage(said, x.text, hasPics) || sameMessage(unescapedSaid, x.text, hasPics)) return true;
+  if (matchesTruncatedOrExpandedUserEcho(said, x.text)) return true;
   if (x.deliveredText) {
     if (sameMessage(said, x.deliveredText, hasPics) || sameMessage(unescapedSaid, x.deliveredText, hasPics)) {
       return true;
     }
+    if (matchesTruncatedOrExpandedUserEcho(said, x.deliveredText)) return true;
   }
   if (x.uploadedPaths?.length) {
     const composed = textWithFiles(x.text, x.uploadedPaths);

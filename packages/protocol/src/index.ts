@@ -8350,3 +8350,4 @@ export * from "./assistantWorkspace.ts";
 export * from "./restoreSettings.ts";
 export * from "./toolUpdateClient.ts";
 export * from "./toolUpdateMock.ts";
+export * from "./antigravityUserText.ts";
