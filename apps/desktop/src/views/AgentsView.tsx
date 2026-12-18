@@ -3398,8 +3398,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   // Only callbacks from the current page may start a read. An auto-fill burst
   // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursor;
-    if (!startCursor || startCursor !== olderCursorRef.current || inFlightCursorRef.current !== null) return;
+    const startCursor = olderCursorRef.current;
+    if (!startCursor || inFlightCursorRef.current !== null) return;
     inFlightCursorRef.current = startCursor;
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
@@ -3451,23 +3451,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           accumulated = accumulated.length
             ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
             : res.events;
-          // Flush each page incrementally so dense autoFill bursts eliminate bottom white space
-          // as soon as page 1 arrives instead of blocking behind up to 4 sequential RPCs.
+          // Flush each page incrementally so autoFill fills the viewport immediately.
           const pageEvents = res.events;
           const committedSessionKey = latestOwner.sessionKey;
           setEventsState((prev) => {
             const base = prev.sessionKey === committedSessionKey ? prev.events : [];
-            return {
-              sessionKey: committedSessionKey,
-              events: mergeConvEvents(base, pageEvents, { maxEvents: Math.max(4000, base.length + pageEvents.length) }),
-            };
+            const nextEvents = mergeConvEvents(base, pageEvents, { maxEvents: Math.max(4000, base.length + pageEvents.length) });
+            return prev.sessionKey === committedSessionKey && nextEvents === base ? prev : { sessionKey: committedSessionKey, events: nextEvents };
           });
         }
-        // Retire the cursor before the same wheel's scroll callback can reuse it.
         olderCursorRef.current = curCursor;
         setOlderCursor(curCursor);
-        // Stop on the first page for normal conversations; only burst extra pages inside autoFill
-        // when an ultra-dense tool streak folds 300 raw events into < 10 compact rows.
+        if (res.events.length === 0) break;
         if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) {
           break;
         }
@@ -3487,7 +3482,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setLoadingOlder(false);
       }
     }
-  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, syncReadingPosition, toast]);
   const loadOlderEventsRef = useRef(loadOlderEvents);
   loadOlderEventsRef.current = loadOlderEvents;
 

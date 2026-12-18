@@ -552,6 +552,7 @@ const MODEL_FOOTER_LINES = 6; // status footer, never the terminal scrollback
 const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
 const TODO_HISTORY_FETCH_LIMIT = 300; // largest events page accepted by the adapter
 const TODO_HISTORY_BACKFILL_MAX_PAGES = 8; // bound recovery of plans older than the current page
+const TODO_BACKFILL_MAX_CONCURRENT = 2; // cap background history crawls so scroll-up stays fast
 /** Interactive `agent.runtime` RPC caps history backfill to 1 extra page so zero-todo sessions return promptly. */
 const TODO_INTERACTIVE_BACKFILL_MAX_PAGES = 1;
 const READ_RPC_WARN_THRESHOLD_MS = 1_000;
@@ -817,6 +818,23 @@ export class Host {
   private snapshotBudget = new RuntimeSnapshotBudget();
   private runtimeDemand = new Set<string>(); // one entry per active binding, pruned when it disappears
   private backgroundRuntimeBusy = false;
+  private todoBackfillActive = 0;
+  private todoBackfillWaiters: Array<() => void> = [];
+  private async runWithTodoBackfillSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.todoBackfillActive >= TODO_BACKFILL_MAX_CONCURRENT) {
+      await new Promise<void>((resolve) => {
+        this.todoBackfillWaiters.push(resolve);
+      });
+    }
+    this.todoBackfillActive += 1;
+    try {
+      return await fn();
+    } finally {
+      this.todoBackfillActive -= 1;
+      const next = this.todoBackfillWaiters.shift();
+      if (next) next();
+    }
+  }
   private readProcessTable = () => this.processReads.get("processes", defaultListProcessParents);
   private async refreshProcessViews() {
     const agents = this.agents;
@@ -857,38 +875,41 @@ export class Host {
     const visited = new Set<string>();
     let reusable = head.length > 0 && !head.some(ev => ev.partial || ev.session !== session);
     let best: TodoProjection | undefined;
-    for (let step = 0; step < maxPages; ++step) {
-      visited.add(cursor);
-      const older = await this.uniflo.events(session, TODO_HISTORY_FETCH_LIMIT, cursor).catch(() => undefined);
-      // A live update, a turn boundary or a replacement session owns the newer state.
-      if (this.stopped || this.todos.get(session) !== todo || todo.generation !== generation || todo.hasTurnBoundary()) return;
-      if (!older?.events.length) {
-        reusable = false;
-        break;
-      }
-      const candidates = older.events.filter(relevant);
-      if (candidates.length) pages.push(candidates);
-      const addsState = candidates.some(ev => ev.kind !== "tool_result");
-      if (addsState || older.events.some(ev => ev.partial || ev.session !== session)) reusable = false;
-      if (addsState || (!best && (tail.length || native))) {
-        const probe = new TodoProjection(session, harness);
-        for (let i = pages.length - 1; i >= 0; --i) {
-          for (const ev of pages[i]!) probe.observe(ev);
+    await this.runWithTodoBackfillSlot(async () => {
+      for (let step = 0; step < maxPages; ++step) {
+        if (this.stopped || this.todos.get(session) !== todo || todo.generation !== generation || todo.hasTurnBoundary()) return;
+        visited.add(cursor);
+        const older = await this.uniflo.events(session, TODO_HISTORY_FETCH_LIMIT, cursor, { priority: "background" }).catch(() => undefined);
+        // A live update, a turn boundary or a replacement session owns the newer state.
+        if (this.stopped || this.todos.get(session) !== todo || todo.generation !== generation || todo.hasTurnBoundary()) return;
+        if (!older?.events.length) {
+          reusable = false;
+          break;
         }
-        for (const ev of tail) probe.observe(ev);
-        if (native) probe.observe(native);
-        best = probe;
-        if (probe.hasFullSnapshot() || probe.hasTurnBoundary()) break;
+        const candidates = older.events.filter(relevant);
+        if (candidates.length) pages.push(candidates);
+        const addsState = candidates.some(ev => ev.kind !== "tool_result");
+        if (addsState || older.events.some(ev => ev.partial || ev.session !== session)) reusable = false;
+        if (addsState || (!best && (tail.length || native))) {
+          const probe = new TodoProjection(session, harness);
+          for (let i = pages.length - 1; i >= 0; --i) {
+            for (const ev of pages[i]!) probe.observe(ev);
+          }
+          for (const ev of tail) probe.observe(ev);
+          if (native) probe.observe(native);
+          best = probe;
+          if (probe.hasFullSnapshot() || probe.hasTurnBoundary()) break;
+        }
+        if (!older.more) break;
+        if (!older.nextBefore || visited.has(older.nextBefore)) {
+          reusable = false;
+          break;
+        }
+        cursor = older.nextBefore;
       }
-      if (!older.more) break;
-      if (!older.nextBefore || visited.has(older.nextBefore)) {
-        reusable = false;
-        break;
-      }
-      cursor = older.nextBefore;
-    }
-    if (reusable && token) this.emptyTodoHistory.set(todo, token);
-    if (best && (best.list || best.hasTurnBoundary())) todo.adoptFrom(best);
+      if (reusable && token) this.emptyTodoHistory.set(todo, token);
+      if (best && (best.list || best.hasTurnBoundary())) todo.adoptFrom(best);
+    });
   }
   private readTodos(a: Agent, opts?: { interactive?: boolean }) {
     const interactive = Boolean(opts?.interactive);
@@ -898,7 +919,9 @@ export class Host {
       if (!todo || !a.sessionKey) return;
       const canUseUniflo = this.sources.includes("uniflo");
       const [page, native] = await Promise.all([
-        canUseUniflo ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT).catch(() => undefined) : undefined,
+        canUseUniflo
+          ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT, undefined, { priority: "background" }).catch(() => undefined)
+          : undefined,
         /^(?:omp|pi):/.test(a.sessionKey)
           ? this.uniflo.sessionSourcePath(a.sessionKey).then((path) => readOmpPlan(a.sessionKey!, path)).catch(() => undefined)
           : nativeTodoEvent(a.sessionKey),
@@ -5066,17 +5089,25 @@ export class Host {
     if (!a.sessionKey && !a.isShell && !isExitedToShell(a) && !this.stopped && this.sources.includes("uniflo")) {
       const rawPid =
         (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
-      if (rawPid) this.sessionHints.invalidatePid(rawPid);
       if (!this.sessionBindInflight) {
+        if (rawPid) this.sessionHints.invalidatePid(rawPid);
         this.sessionBindInflight = (async () => {
-          const fdTargets = this.collectDarwinFdTargets(this.agents);
-          if (rawPid && !fdTargets.some((t) => t.pid === rawPid)) {
-            const h = harnessId(a.harness);
-            if (isFdSupportedHarness(h)) fdTargets.push({ pid: rawPid, harness: h });
-          }
+          const h = harnessId(a.harness);
+          const forcedTargets: DarwinFdProbeTarget[] =
+            rawPid && isFdSupportedHarness(h) ? [{ pid: rawPid, harness: h }] : [];
+          const unboundTargets = this.collectDarwinFdTargets(
+            this.agents.filter((x) => !x.sessionKey && x.key !== a.key),
+          );
           await Promise.all([
-            fdTargets.length
-              ? this.sessionHints.refreshDarwinFds(fdTargets, { force: true }).catch(() => false)
+            forcedTargets.length || unboundTargets.length
+              ? (async () => {
+                  if (forcedTargets.length) {
+                    await this.sessionHints.refreshDarwinFds(forcedTargets, { force: true }).catch(() => false);
+                  }
+                  if (unboundTargets.length) {
+                    await this.sessionHints.refreshDarwinFds(unboundTargets, { force: false }).catch(() => false);
+                  }
+                })()
               : Promise.resolve(false),
             this.uniflo.refresh().catch(() => {
               // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.

@@ -1024,7 +1024,10 @@ export class SessionHints {
   private codexRolloutPathCache = new Map<string, string>();
   private darwinLsofInFlight: Promise<boolean> | null = null;
   private darwinLsofActive: Map<number, FdSupportedHarness> | null = null;
+  private darwinLsofActiveForced = new Set<number>();
   private darwinLsofQueued = new Map<number, FdSupportedHarness>();
+  private darwinLsofQueuedForced = new Set<number>();
+  private darwinLsofInvalidated = new Set<number>();
   private ignoredArgvByAgent = new Map<string, IgnoredArgvPin>();
   private ignoredArgvByPid = new Map<number, string | undefined>();
   private home: string;
@@ -1062,6 +1065,9 @@ export class SessionHints {
     if (pid) {
       this.cache.delete(pid);
       this.fdCache.delete(pid);
+      if (this.darwinLsofActive?.has(pid)) {
+        this.darwinLsofInvalidated.add(pid);
+      }
     }
   }
 
@@ -1233,9 +1239,23 @@ export class SessionHints {
         if (cached && cached.harness === canon && nowMs < cached.expiresAt) continue;
         // Only an active probe for the same owner can cover a due PID. An
         // expired cache entry or a reused PID still needs a follow-up.
-        if (this.darwinLsofActive?.get(t.pid) === canon && !this.darwinLsofQueued.has(t.pid)) continue;
+        if (
+          this.darwinLsofActive?.get(t.pid) === canon &&
+          !this.darwinLsofQueued.has(t.pid) &&
+          !this.darwinLsofInvalidated.has(t.pid)
+        ) {
+          continue;
+        }
+      } else if (
+        this.darwinLsofActive?.get(t.pid) === canon &&
+        this.darwinLsofActiveForced.has(t.pid) &&
+        !this.darwinLsofInvalidated.has(t.pid)
+      ) {
+        // Coalesce duplicate forced bursts onto the active forced probe instead of livelocking.
+        continue;
       }
       this.darwinLsofQueued.set(t.pid, canon);
+      if (force) this.darwinLsofQueuedForced.add(t.pid);
     }
     if (this.darwinLsofInFlight) return this.darwinLsofInFlight;
     if (!this.darwinLsofQueued.size) return false;
@@ -1252,8 +1272,12 @@ export class SessionHints {
       let changed = false;
       while (this.darwinLsofQueued.size) {
         const batch = this.darwinLsofQueued;
+        const batchForced = this.darwinLsofQueuedForced;
         this.darwinLsofActive = batch;
+        this.darwinLsofActiveForced = batchForced;
         this.darwinLsofQueued = new Map();
+        this.darwinLsofQueuedForced = new Set();
+        for (const pid of batch.keys()) this.darwinLsofInvalidated.delete(pid);
         if (await this.probeDarwinFds(batch)) changed = true;
       }
       complete(changed);
@@ -1263,6 +1287,9 @@ export class SessionHints {
       // The empty-queue check and release must be in the same turn. A separate
       // Promise.finally would leave a gap where a new request could be stranded.
       this.darwinLsofActive = null;
+      this.darwinLsofActiveForced = new Set();
+      this.darwinLsofQueuedForced = new Set();
+      this.darwinLsofInvalidated.clear();
       this.darwinLsofInFlight = null;
     }
     return flight;

@@ -263,6 +263,35 @@ export function mergeConvEvents(
     }
   }
 
+  // Fast O(N) disjoint monotonic prepend path (used by upward history pagination):
+  // avoids O(N log N) Map + sort on every 200-event scroll-up page and preserves `prev` element refs.
+  if (prev.length > 0 && add.length > 0 && compareConvEventsSafe(add[add.length - 1]!, prev[0]!) < 0) {
+    let addSorted = true;
+    const addIds = new Set<string>();
+    addIds.add(add[0]!.id);
+    for (let i = 1; i < add.length; i += 1) {
+      const cur = add[i]!;
+      if (addIds.has(cur.id) || compareConvEventsSafe(add[i - 1]!, cur) > 0) {
+        addSorted = false;
+        break;
+      }
+      addIds.add(cur.id);
+    }
+    if (addSorted) {
+      let disjoint = true;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (addIds.has(prev[i]!.id)) {
+          disjoint = false;
+          break;
+        }
+      }
+      if (disjoint) {
+        const combined = [...add, ...prev];
+        return combined.length > effectiveCap ? combined.slice(combined.length - effectiveCap) : combined;
+      }
+    }
+  }
+
   const byId = new Map<string, ConvEvent>();
   for (const e of prev) byId.set(e.id, e);
   let changed = false;
@@ -1060,6 +1089,10 @@ export interface IncrementalFoldCache {
   prefixRows: ChatRow[];
   prefixCallIds: Set<string>;
   prefixResultIds: Set<string>;
+  allEvents?: ConvEvent[];
+  allRows?: ChatRow[];
+  allResultIds?: Set<string>;
+  hasAssistantRow?: boolean;
 }
 
 export interface IncrementalFoldResult {
@@ -1074,6 +1107,8 @@ interface InternalFoldResult {
   lastBarrierRowCount: number;
   barrierCallIds: Set<string>;
   barrierResultIds: Set<string>;
+  allResultIds: Set<string>;
+  hasAssistantRow: boolean;
   mutatedPriorAssistant?: boolean;
 }
 
@@ -1543,8 +1578,8 @@ export function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
   return out;
 }
 
-function finalizeRowsPass(rows: ChatRow[]): void {
-  let sawAssistantAfter = false;
+function finalizeRowsPass(rows: ChatRow[], initialSawAssistantAfter = false): boolean {
+  let sawAssistantAfter = initialSawAssistantAfter;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const r = rows[i]!;
     if (r.kind === "assistant") {
@@ -1559,6 +1594,7 @@ function finalizeRowsPass(rows: ChatRow[]): void {
       r.hasFollowingAssistant = sawAssistantAfter && !r.running;
     }
   }
+  return sawAssistantAfter;
 }
 
 function foldConvEventsInternal(
@@ -1567,6 +1603,7 @@ function foldConvEventsInternal(
   hasPriorNonTurnEndRow: boolean,
   collectBarrierCallIds = true,
   priorAssistant?: Extract<ChatRow, { kind: "assistant" }>,
+  initialSawAssistantAfter = false,
 ): InternalFoldResult {
   const rows: ChatRow[] = [];
   const openByCallId = new Map<string, ToolStep[]>();
@@ -2267,7 +2304,7 @@ function foldConvEventsInternal(
   }
 
   flushPending();
-  finalizeRowsPass(rows);
+  const hasAssistantRow = finalizeRowsPass(rows, initialSawAssistantAfter);
   const barrierCallIds =
     collectBarrierCallIds && lastBarrierEventIdx >= 0
       ? new Set(seenCallIdsList.slice(0, lastBarrierCallIdCount))
@@ -2276,6 +2313,7 @@ function foldConvEventsInternal(
     collectBarrierCallIds && lastBarrierEventIdx >= 0
       ? new Set(seenResultIdsList.slice(0, lastBarrierResultIdCount))
       : new Set<string>();
+  const allResultIds = collectBarrierCallIds && seenResultIdsList.length > 0 ? new Set(seenResultIdsList) : new Set<string>();
   // Because `finalizeOpenSteps()` closes all open calls before an assistant barrier, a later turn
   // reusing `call_0` (common on DeepSeek) can NEVER mutate a finalized prefix ToolStep; ONLY a
   // tail `tool_result` sharing an already-completed prefix `result.id` can mutate a prefix row.
@@ -2288,6 +2326,8 @@ function foldConvEventsInternal(
     lastBarrierRowCount,
     barrierCallIds,
     barrierResultIds,
+    allResultIds,
+    hasAssistantRow,
     ...(mutatedPriorAssistant ? { mutatedPriorAssistant: true } : {}),
   };
 }
@@ -2373,15 +2413,120 @@ export function foldConvEventsIncremental(
             prefixRows: newPrefixRows,
             prefixCallIds: mergedCallIds,
             prefixResultIds: mergedResultIds,
+            allEvents: events.slice(),
+            allRows: combinedRows,
+            allResultIds: prevCache.allResultIds && tailRes.allResultIds.size > 0
+              ? new Set([...prevCache.allResultIds, ...tailRes.allResultIds])
+              : (prevCache.allResultIds ?? tailRes.allResultIds),
+            hasAssistantRow: Boolean(prevCache.hasAssistantRow) || tailRes.hasAssistantRow,
           };
         } else {
-          nextCache = prevCache;
+          nextCache = {
+            ...prevCache,
+            allEvents: events.slice(),
+            allRows: combinedRows,
+            allResultIds: prevCache.allResultIds && tailRes.allResultIds.size > 0
+              ? new Set([...prevCache.allResultIds, ...tailRes.allResultIds])
+              : (prevCache.allResultIds ?? tailRes.allResultIds),
+            hasAssistantRow: Boolean(prevCache.hasAssistantRow) || tailRes.hasAssistantRow,
+          };
         }
         return {
           rows: combinedRows,
           cache: nextCache,
           reusedPrefixRows: prevCache.prefixRows.length,
         };
+      }
+    }
+  }
+
+  // O(K) prepend-suffix reuse path: when older history pages are prepended strictly before an
+  // unchanged suffix starting at a clean user turn, fold only the prepended head and keep every
+  // previously rendered suffix `ChatRow` reference (`===`) intact for React.memo.
+  if (
+    prevCache &&
+    prevCache.mode === mode &&
+    prevCache.allEvents &&
+    prevCache.allRows &&
+    prevCache.allEvents.length > 0 &&
+    prevCache.allRows.length > 0 &&
+    events.length > prevCache.allEvents.length
+  ) {
+    const shift = events.length - prevCache.allEvents.length;
+    const prevFirstEv = prevCache.allEvents[0]!;
+    const prevFirstRow = prevCache.allRows[0]!;
+    let suffixMatches =
+      prevFirstEv.kind === "user_message" &&
+      !prevFirstEv.synthetic &&
+      prevFirstRow.kind === "user";
+    if (suffixMatches) {
+      for (let k = 0; k < prevCache.allEvents.length; k += 1) {
+        if (events[shift + k] !== prevCache.allEvents[k]) {
+          suffixMatches = false;
+          break;
+        }
+      }
+    }
+    if (suffixMatches) {
+      const headEvents = events.slice(0, shift);
+      const headLastEv = headEvents[headEvents.length - 1]!;
+      const headEndsCleanEvent =
+        (headLastEv.kind === "assistant_message" && !headLastEv.partial) || headLastEv.kind === "turn_end";
+      if (headEndsCleanEvent) {
+        const headRes = foldConvEventsInternal(headEvents, mode, false, true, undefined, Boolean(prevCache.hasAssistantRow));
+        const hLen = headRes.rows.length;
+        const headLastRow = hLen > 0 ? headRes.rows[hLen - 1] : undefined;
+        const headPrevRow = hLen > 1 ? headRes.rows[hLen - 2] : undefined;
+        const headEndsCleanRow =
+          (headLastRow?.kind === "assistant" && !headLastRow.partial && !headLastRow.streaming) ||
+          (headLastRow?.kind === "turn_end" &&
+            headPrevRow?.kind === "assistant" &&
+            !headPrevRow.partial &&
+            !headPrevRow.streaming);
+        let resultIdsDisjoint = true;
+        if (headEndsCleanRow && prevCache.allResultIds && prevCache.allResultIds.size > 0 && headRes.allResultIds.size > 0) {
+          for (const rid of headRes.allResultIds) {
+            if (prevCache.allResultIds.has(rid)) {
+              resultIdsDisjoint = false;
+              break;
+            }
+          }
+        }
+        if (headEndsCleanRow && resultIdsDisjoint) {
+          const combinedRows = [...headRes.rows, ...prevCache.allRows];
+          const nextPrefixEventCount = prevCache.prefixEventCount > 0 ? shift + prevCache.prefixEventCount : 0;
+          const nextPrefixEvents =
+            nextPrefixEventCount > 0 ? [...headEvents, ...prevCache.prefixEvents] : [];
+          const nextPrefixRows =
+            nextPrefixEventCount > 0 ? [...headRes.rows, ...prevCache.prefixRows] : [];
+          const mergedResultIds =
+            prevCache.allResultIds && headRes.allResultIds.size > 0
+              ? new Set([...headRes.allResultIds, ...prevCache.allResultIds])
+              : (prevCache.allResultIds ?? headRes.allResultIds);
+          const mergedPrefixResultIds =
+            nextPrefixEventCount > 0
+              ? headRes.allResultIds.size > 0
+                ? new Set([...headRes.allResultIds, ...prevCache.prefixResultIds])
+                : prevCache.prefixResultIds
+              : new Set<string>();
+          const nextCache: IncrementalFoldCache = {
+            mode,
+            prefixEventCount: nextPrefixEventCount,
+            prefixEvents: nextPrefixEvents,
+            prefixRows: nextPrefixRows,
+            prefixCallIds: prevCache.prefixCallIds,
+            prefixResultIds: mergedPrefixResultIds,
+            allEvents: events.slice(),
+            allRows: combinedRows,
+            allResultIds: mergedResultIds,
+            hasAssistantRow: Boolean(prevCache.hasAssistantRow) || headRes.hasAssistantRow,
+          };
+          return {
+            rows: combinedRows,
+            cache: nextCache,
+            reusedPrefixRows: prevCache.allRows.length,
+          };
+        }
       }
     }
   }
@@ -2395,6 +2540,10 @@ export function foldConvEventsIncremental(
     prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierRowCount) : [],
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
     prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
+    allEvents: events.slice(),
+    allRows: full.rows,
+    allResultIds: full.allResultIds,
+    hasAssistantRow: full.hasAssistantRow,
   };
   return {
     rows: full.rows,
