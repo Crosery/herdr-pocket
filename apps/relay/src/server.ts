@@ -3,11 +3,13 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
+  ACP_DISCOVERY_HTTP_TIMEOUT_MS,
   PROTOCOL_VERSION,
   STATUS_INDICATOR_SKINS,
   WORKSPACE_PATH,
   HOST_TASKS_PATH,
   WORKSPACE_LIMITS,
+  type AcpHarnessInfoView,
   type HostTasksWriteResponse,
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
@@ -292,6 +294,7 @@ export class Relay {
   private wss: WebSocketServer;
   private readonly connectorTester = new ConnectorTester();
   private feishuBridge!: FeishuBridgeManager;
+  private lastAcpHarnessesByDevice = new Map<string, { deviceId: string; deviceName: string; harnesses: AcpHarnessInfoView[] }>();
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
       const existing = this.eff.view.connectors ?? [];
@@ -2039,10 +2042,21 @@ export class Relay {
         return;
       }
       try {
-        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, 25_000);
-        sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses });
+        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
+        const payload = { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses };
+        if (result.harnesses.length > 0) {
+          this.lastAcpHarnessesByDevice.set(target.id, payload);
+        }
+        sendJson(res, 200, payload);
       } catch (e) {
-        sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: [], error: (e as Error).message });
+        const cached = this.lastAcpHarnessesByDevice.get(target.id);
+        sendJson(res, 200, {
+          deviceId: target.id,
+          deviceName: target.name,
+          harnesses: cached?.harnesses ?? [],
+          ...(cached ? { stale: true } : {}),
+          error: (e as Error).message,
+        });
       }
       return;
     }
@@ -2058,7 +2072,7 @@ export class Relay {
         return;
       }
       try {
-        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, 25_000);
+        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
         sendJson(res, 200, { deviceId: target.id, ...result });
       } catch (e) {
         sendJson(res, 200, { deviceId: target.id, harness, models: [], error: (e as Error).message });

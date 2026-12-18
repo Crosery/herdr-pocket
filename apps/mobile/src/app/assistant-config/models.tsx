@@ -14,6 +14,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ACP_EFFORT_STOPS,
   formatAcpHarnessLabel,
+  formatAcpProbeStatus,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
@@ -293,6 +294,7 @@ export default function ModelsScreen() {
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
                 {visibleAcpHarnesses.map((item) => {
                   const active = activeAcpHarness === item.id;
+                  const status = formatAcpProbeStatus(item);
                   return (
                     <Pressable
                       key={item.id}
@@ -330,7 +332,7 @@ export default function ModelsScreen() {
                         borderWidth: active ? 1.5 : 1,
                         borderColor: active ? p.primary : p.divider,
                         backgroundColor: active ? p.accentContainer : p.surface2,
-                        opacity: item.probed && !item.available && !active ? 0.55 : 1,
+                        opacity: item.probed && !item.available && status.isMissing && !active ? 0.55 : 1,
                       }}
                     >
                       <HarnessAvatar harness={item.id} isShell={false} size={16} />
@@ -339,6 +341,8 @@ export default function ModelsScreen() {
                       </Text>
                       {item.available ? (
                         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColors("done", p).fg }} />
+                      ) : item.probed && !status.isMissing ? (
+                        <Text style={{ fontSize: 10.5, color: p.muted }}>{status.label}</Text>
                       ) : null}
                     </Pressable>
                   );

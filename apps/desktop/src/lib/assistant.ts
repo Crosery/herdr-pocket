@@ -1,4 +1,5 @@
 import {
+  ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   STATUS_INDICATOR_SKINS,
   normalizeStatusIndicatorSkin,
@@ -1190,8 +1191,8 @@ export async function fetchAcpHarnesses(
   const qs = new URLSearchParams();
   if (deviceId) qs.set("deviceId", deviceId);
   if (refresh) qs.set("refresh", "1");
-  const result = await assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[] }>(
-    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: 30_000 },
+  const result = await assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
+    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
   ).catch(() => null);
   return Array.isArray(result?.harnesses) && result ? result : empty;
 }
@@ -1206,8 +1207,8 @@ export async function fetchAcpModels(
   const qs = new URLSearchParams({ harness });
   if (deviceId) qs.set("deviceId", deviceId);
   if (refresh) qs.set("refresh", "1");
-  const result = await assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[] }>(
-    `/v1/assistant/acp/models?${qs}`, { timeoutMs: 25_000 },
+  const result = await assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
+    `/v1/assistant/acp/models?${qs}`, { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
   ).catch(() => null);
   return Array.isArray(result?.models) && result ? result : empty;
 }

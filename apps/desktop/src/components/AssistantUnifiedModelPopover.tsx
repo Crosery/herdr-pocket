@@ -13,6 +13,7 @@ import {
   COMMON_ACP_HARNESS_CATALOG,
   clampThinkingLevel,
   formatAcpHarnessLabel,
+  formatAcpProbeStatus,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
@@ -131,7 +132,8 @@ export function AssistantUnifiedModelPopover({
   const loadHarnessModels = useCallback(
     async (harnessId: string, force = false) => {
       const target = mergedHarnesses.find((h) => h.id === harnessId);
-      if (target && target.probed && !target.available && !force) return;
+      const targetStatus = target ? formatAcpProbeStatus(target) : null;
+      if (target && target.probed && !target.available && targetStatus?.isMissing && !force) return;
       const seq = ++reqSeq.current;
       setLoadingModelsFor(harnessId);
       try {
@@ -187,11 +189,12 @@ export function AssistantUnifiedModelPopover({
         h.id.toLowerCase().includes(trimmedQuery) ||
         h.shortLabel.toLowerCase().includes(trimmedQuery);
       if (harnessMatched) {
+        const status = formatAcpProbeStatus(h);
         acpHits.push({
           harness: h,
           modelId: "",
           modelLabel: `${h.label} · 默认模型`,
-          detail: h.available ? "本机已就绪" : h.probed ? "未安装" : h.tagline,
+          detail: h.available ? "本机已就绪" : h.probed ? status.label : h.tagline,
         });
       }
       for (const m of models) {
@@ -308,7 +311,8 @@ export function AssistantUnifiedModelPopover({
             {railHarnesses.map((h) => {
               const selectedPane = pane === `acp:${h.id}`;
               const activeInUse = isAcpActive && currentAcpHarness === h.id;
-              const dimmed = h.probed && !h.available && !selectedPane && !activeInUse;
+              const status = formatAcpProbeStatus(h);
+              const dimmed = h.probed && !h.available && status.isMissing && !selectedPane && !activeInUse;
               return (
                 <button
                   key={h.id}
@@ -316,7 +320,7 @@ export function AssistantUnifiedModelPopover({
                   data-testid={`assistant-driver-acp-${h.id}`}
                   data-ready={h.available ? "1" : "0"}
                   aria-pressed={selectedPane}
-                  title={`${h.label}${h.available ? "（本机已就绪）" : h.probed ? "（未安装）" : ""}`}
+                  title={`${h.label}${h.available ? "（本机已就绪）" : h.probed ? `（${status.label}）` : ""}`}
                   className={`v3-ump-rail-btn${selectedPane ? " is-selected" : ""}${activeInUse ? " is-in-use" : ""}${dimmed ? " is-dimmed" : ""}`}
                   onClick={() => {
                     setPane(`acp:${h.id}`);
@@ -486,36 +490,60 @@ export function AssistantUnifiedModelPopover({
                 </div>
               ) : null}
             </>
-          ) : activePaneHarness ? (
+          ) : activePaneHarness ? (() => {
+            const paneStatus = formatAcpProbeStatus(activePaneHarness);
+            return (
             <>
               <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
                 <span className="v3-ump-pane-title">{activePaneHarness.label}</span>
                 <span className={`v3-ump-pane-status${activePaneHarness.available && !activePaneHarness.authRequired ? " is-ready" : ""}`}>
                   {activePaneHarness.authRequired
-                    ? "需先在终端登录"
+                    ? paneStatus.detailLabel
                     : activePaneHarness.available
                       ? activePaneHarness.version
                         ? `已就绪 · ${activePaneHarness.version}`
-                        : "本机已就绪"
+                        : paneStatus.detailLabel
                       : activePaneHarness.probed
-                        ? "这台电脑未安装"
+                        ? paneStatus.detailLabel
                         : scanningHarnesses
                           ? "正在检测…"
-                          : "本机模型"}
+                          : paneStatus.detailLabel}
                 </span>
               </div>
 
               {activePaneHarness.probed && !activePaneHarness.available ? (
                 <div className="v3-ump-install-hint">
-                  <strong>这台电脑尚未检测到 {activePaneHarness.label}</strong>
+                  <strong>
+                    {paneStatus.isMissing
+                      ? `这台电脑尚未检测到 ${activePaneHarness.label}`
+                      : `${activePaneHarness.label}：${paneStatus.label}`}
+                  </strong>
                   <p>
-                    在终端安装{" "}
-                    <code className="mono">
-                      {COMMON_ACP_HARNESS_CATALOG.find((c) => c.id === activePaneHarness.id)?.cmdHint ||
-                        activePaneHarness.id}
-                    </code>{" "}
-                    并完成一次账号登录后，点击右上角刷新即可免填密钥直接对话。
+                    {paneStatus.isMissing ? (
+                      <>
+                        在终端安装{" "}
+                        <code className="mono">
+                          {COMMON_ACP_HARNESS_CATALOG.find((c) => c.id === activePaneHarness.id)?.cmdHint ||
+                            activePaneHarness.id}
+                        </code>{" "}
+                        并完成一次账号登录后，点击右上角刷新即可免填密钥直接对话。
+                      </>
+                    ) : (
+                      paneStatus.hint
+                    )}
                   </p>
+                  {paneStatus.retryable && onRefreshHarnesses ? (
+                    <button
+                      type="button"
+                      className="v3-ump-inline-action"
+                      onClick={() => {
+                        onRefreshHarnesses();
+                        void loadHarnessModels(activePaneHarness.id, true);
+                      }}
+                    >
+                      重新检测 {activePaneHarness.label}
+                    </button>
+                  ) : null}
                   {readyHarnesses.length > 0 ? (
                     <button
                       type="button"
@@ -585,7 +613,8 @@ export function AssistantUnifiedModelPopover({
                 </>
               )}
             </>
-          ) : pane === "api-models" ? (
+            );
+          })() : pane === "api-models" ? (
             <>
               <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
                 <span className="v3-ump-pane-title">API 服务商模型</span>

@@ -1,4 +1,10 @@
-import { AcpAssistantRunner } from "./acpAssistantRunner.ts";
+import {
+  AcpAssistantRunner,
+  loadAcpSavedSessions,
+  persistAcpSavedSessions,
+  resolveAssistantHome,
+  type AcpSavedSession,
+} from "./acpAssistantRunner.ts";
 import { analyzeShellCommandForTrust, ensureWorkspaceTrustForCommand, prepareShellCommandTrust } from "./codexTrust.ts";
 
 /**
@@ -26,12 +32,15 @@ export function shouldRescanStartupIdleAgent(opts: {
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
-import { statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { WebSocket } from "ws";
 import {
+  ACP_MAX_IMAGE_BASE64_CHARS,
+  ACP_MAX_PROMPT_IMAGES,
   isModelSelectionCurrent,
+  type AcpPromptImageBlock,
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
@@ -684,7 +693,29 @@ export class Host {
   private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
   // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
-  private acpRunner = new AcpAssistantRunner();
+  private acpRunner = new AcpAssistantRunner({
+    onSessionsChange: (sessions) => this.persistAcpSessions(sessions),
+  });
+  private acpSessionsFilePath(): string {
+    return join(stateDir(), "acp-sessions.json");
+  }
+  private persistAcpSessions(sessions: readonly AcpSavedSession[] = this.acpRunner.snapshotSessions()): void {
+    if (process.env.NODE_TEST_CONTEXT) return;
+    try {
+      persistAcpSavedSessions(this.acpSessionsFilePath(), sessions);
+    } catch {
+      // Best-effort persistence must never crash the host daemon.
+    }
+  }
+  private ensureAssistantHome(): string {
+    const dir = resolveAssistantHome();
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    } catch {
+      return homedir();
+    }
+  }
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
@@ -1435,6 +1466,13 @@ export class Host {
 
   async start(): Promise<void> {
     await this.peerTimeline.load(join(stateDir(), "peer-timeline.json"));
+    if (!process.env.NODE_TEST_CONTEXT) {
+      const savedAcp = loadAcpSavedSessions(this.acpSessionsFilePath());
+      if (savedAcp.length > 0) {
+        this.acpRunner.restoreSessions(savedAcp);
+        this.note("info", "acp", `restored ${savedAcp.length} saved ACP session(s)`);
+      }
+    }
     const cfg = this.settings;
     const set = cfg.raw ? Object.entries(cfg.raw).filter(([k]) => k !== "version").length : 0;
     this.note("info", "config", `config.json ${cfg.exists ? `read (${set} section(s) set)` : "not created, defaults"}: ${clientConfigPath()}`, {
@@ -1653,6 +1691,7 @@ export class Host {
     this.failAllCalls("offline: host stopped");
     this.flushLogs();
     this.sessionRestorer.stop();
+    this.persistAcpSessions();
     void this.acpRunner.close().catch(() => undefined);
     this.unifloSupervisor.stop();
     this.hc.stop();
@@ -8014,7 +8053,7 @@ export class Host {
     },
     "acp.harnesses": async (p) => {
       const harnesses = await this.acpRunner.discoverAcpHarnesses({
-        cwd: homedir(),
+        cwd: this.ensureAssistantHome(),
         refresh: p?.refresh === true,
       });
       return { harnesses };
@@ -8026,7 +8065,7 @@ export class Host {
       }
       try {
         const probed = await this.acpRunner.probeHarness(harness, {
-          cwd: homedir(),
+          cwd: this.ensureAssistantHome(),
           refresh: p?.refresh === true,
         });
         return {
@@ -8046,18 +8085,30 @@ export class Host {
       if (!prompt.trim()) {
         throw new RpcFailure("bad_request", "prompt is required");
       }
+      const images: AcpPromptImageBlock[] = [];
+      if (Array.isArray(p?.images)) {
+        for (const raw of p.images) {
+          if (images.length >= ACP_MAX_PROMPT_IMAGES) break;
+          if (!raw || typeof raw !== "object") continue;
+          const mimeType = typeof raw.mimeType === "string" ? raw.mimeType.trim().toLowerCase() : "";
+          const data = typeof raw.data === "string" ? raw.data.trim() : "";
+          if (!/^image\/[a-z0-9.+-]+$/.test(mimeType) || !data || data.length > ACP_MAX_IMAGE_BASE64_CHARS) continue;
+          images.push({ mimeType, data });
+        }
+      }
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
+        ...(images.length > 0 ? { images } : {}),
         system: typeof p?.system === "string" ? p.system : undefined,
         harness,
         model: typeof p?.model === "string" && p.model.trim() ? p.model.trim() : undefined,
         effort: typeof p?.effort === "string" && p.effort.trim() ? p.effort.trim() : undefined,
         fallbacks: Array.isArray(p?.fallbacks) ? p.fallbacks : undefined,
-        fallbackToRelayModel: true,
+        fallbackToRelayModel: p?.fallbackToRelayModel === true,
         permissionMode: p?.permissionMode === "ask" ? "ask" : "auto",
-        cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : homedir(),
+        cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : this.ensureAssistantHome(),
         timeoutMs: typeof p?.timeoutMs === "number" && Number.isFinite(p.timeoutMs) ? p.timeoutMs : undefined,
         ...(streamId
           ? {
@@ -8099,7 +8150,7 @@ export class Host {
         fallbackReason: res.fallbackReason,
         fallbackToModelMode: res.ok ? false : res.fallbackToModelMode,
         steps: res.steps,
-        ...(!res.ok ? { error: res.error } : {}),
+        ...(!res.ok ? { error: res.error, reason: res.reason, ...(res.permission ? { permission: res.permission } : {}) } : {}),
       };
     },
     "acp.cancel": async (p) => {

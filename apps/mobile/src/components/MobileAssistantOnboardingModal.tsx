@@ -18,6 +18,7 @@ import {
   ACP_EFFORT_STOPS,
   PROVIDER_PRESETS,
   formatAcpHarnessLabel,
+  formatAcpProbeStatus,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
@@ -942,7 +943,7 @@ export function MobileAssistantOnboardingModal() {
                                   borderWidth: selected ? 1.5 : 1,
                                   borderColor: selected ? p.primary : p.divider,
                                   backgroundColor: selected ? p.accentContainer : p.surface,
-                                  opacity: h.probed && !h.available && !selected ? 0.55 : 1,
+                                  opacity: h.probed && !h.available && formatAcpProbeStatus(h).isMissing && !selected ? 0.55 : 1,
                                 }}
                               >
                                 <HarnessAvatar harness={h.id} isShell={false} size={18} />
@@ -964,6 +965,10 @@ export function MobileAssistantOnboardingModal() {
                                       backgroundColor: statusColors("done", p).fg,
                                     }}
                                   />
+                                ) : h.probed && !formatAcpProbeStatus(h).isMissing ? (
+                                  <Text style={{ fontSize: 10.5, color: p.muted }}>
+                                    {formatAcpProbeStatus(h).label}
+                                  </Text>
                                 ) : null}
                               </Pressable>
                             );
