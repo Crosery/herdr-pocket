@@ -1,7 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { ACP_PROBE_TIMEOUT_MS, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
+import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
@@ -52,6 +54,7 @@ export interface AcpHarnessInfo {
   version?: string;
   models?: AcpModelOption[];
   authRequired?: boolean;
+  probeStatus?: AcpProbeStatus;
   probeError?: AcpFailureReason;
 }
 
@@ -100,10 +103,10 @@ export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
     command: "pi-acp",
     builtinBridge: { kind: "pi-cli", cliCandidates: ["pi"] },
   },
-  { id: "dsh", label: "DSH", command: "dsh", args: ["acp"] },
+  { id: "dsh", label: "DSH", command: "dsh", args: ["--profile", "acp"], alternates: [{ command: "dsh", args: ["acp"] }] },
   { id: "qwen", label: "Qwen Code", command: "qwen", args: ["--acp"] },
   { id: "goose", label: "Goose", command: "goose", args: ["acp"] },
-  { id: "antigravity", label: "Antigravity", command: "antigravity-acp" },
+  { id: "antigravity", label: "Antigravity", command: "agy", args: ["acp"], alternates: [{ command: "antigravity-acp" }] },
 ];
 
 const PROTOCOL_VERSION = 1;
@@ -113,12 +116,64 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
-  rpcTimeoutMs: 10_000, probeTimeoutMs: 18_000, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
-  idleMs: 5 * 60_000, cooldownMs: 5 * 60_000, catalogTtlMs: 5 * 60_000, failedProbeTtlMs: 60_000,
-  maxSessions: 4, maxQueue: 128, maxCandidates: 16, maxCacheEntries: 512,
+  rpcTimeoutMs: 10_000, probeTimeoutMs: ACP_PROBE_TIMEOUT_MS, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
+  idleMs: 5 * 60_000, cooldownMs: 5 * 60_000, catalogTtlMs: 5 * 60_000, failedProbeTtlMs: 60_000, transientProbeTtlMs: 0,
+  maxSessions: 4, maxProbeConcurrency: 6, maxProbeQueue: 64, maxQueue: 128, maxCandidates: 16, maxCacheEntries: 512,
   maxFrameBytes: 4 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024, maxSteps: 256, maxModels: 2048,
 };
 type Limits = typeof ACP_DEFAULT_LIMITS;
+
+/** Dedicated isolated working directory for assistant ACP runs instead of raw homedir(). */
+export function resolveAssistantHome(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.HERDR_POCKET_ASSISTANT_HOME?.trim();
+  if (override && isAbsolute(override)) return override;
+  return join(stateDir(env), "assistant-home");
+}
+
+export function loadAcpSavedSessions(filePath: string): AcpSavedSession[] {
+  try {
+    if (!existsSync(filePath)) return [];
+    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    const out: AcpSavedSession[] = [];
+    for (const raw of parsed) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      const sessionKey = string(item.sessionKey);
+      const cwd = string(item.cwd);
+      const harness = string(item.harness);
+      const sessionId = string(item.sessionId);
+      if (!sessionKey || !cwd || !isAbsolute(cwd) || !harness || !sessionId) continue;
+      out.push({ sessionKey, cwd, harness, sessionId });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function persistAcpSavedSessions(filePath: string, sessions: readonly AcpSavedSession[]): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(sessions, null, 2), { encoding: "utf8", mode: 0o600 });
+  renameSync(tmpPath, filePath);
+}
+
+export interface AcpPermissionOption {
+  optionId: string;
+  kind?: string;
+  name?: string;
+}
+export type AcpPermissionDecision =
+  | { outcome: "selected"; optionId: string }
+  | { outcome: "cancelled" };
+export interface AcpPermissionRequestEvent {
+  tool: AcpToolStep;
+  options: readonly AcpPermissionOption[];
+  sessionId: string;
+  signal: AbortSignal;
+}
 
 export interface AcpFallbackCandidate { harness?: AcpHarnessId; model?: string; effort?: string }
 export interface AcpSavedSession { sessionKey: string; cwd: string; harness: AcpHarnessId; sessionId: string }
@@ -131,6 +186,7 @@ export interface AcpRunnerDeps {
   now?: () => number;
   limits?: Partial<Limits>;
   sessions?: readonly AcpSavedSession[];
+  onSessionsChange?: (sessions: AcpSavedSession[]) => void;
 }
 export interface AcpToolStep { toolCallId: string; title?: string; kind?: string; status?: string }
 export interface AcpStatus {
@@ -155,9 +211,11 @@ export interface AcpSessionRequest {
 }
 export interface AcpPromptRequest extends AcpSessionRequest {
   prompt: string;
+  images?: readonly AcpPromptImageBlock[];
   fallbacks?: readonly AcpFallbackCandidate[];
   fallbackToRelayModel?: boolean;
   permissionMode?: "auto" | "ask";
+  onPermissionRequest?: (req: AcpPermissionRequestEvent) => Promise<AcpPermissionDecision>;
   timeoutMs?: number;
   firstTokenTimeoutMs?: number;
   onDelta?: (text: string) => void;
@@ -651,6 +709,7 @@ function safeTool(tool: Json, cwd: string): boolean {
 interface Turn {
   id: string;
   request: AcpPromptRequest;
+  signal: AbortSignal;
   notify: (event: Pick<AcpStatus, "type" | "tool" | "update">) => void;
   text: string;
   bytes: number;
@@ -699,6 +758,7 @@ class AcpSession {
   }
   get catalog() { return modelList(this.models, this.option("model"), this.wire.limits.maxModels); }
   get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
+  get supportsImages() { return object(this.capabilities.promptCapabilities).image === true; }
   supports(name: string) {
     const value = object(this.capabilities.sessionCapabilities)[name];
     return value === true || (value !== null && typeof value === "object" && !Array.isArray(value));
@@ -824,13 +884,58 @@ class AcpSession {
         return;
       }
       const tool = object(params.toolCall);
-      const option = list(params.options).map(object).find((v) => v.kind === "allow_once");
-      const optionId = turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd) ? string(option?.optionId) : undefined;
-      const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
-      this.wire.send({ id, result: { outcome } });
-      if (turn && !optionId) {
-        turn.permission = toolStep(tool);
-        turn.notify({ type: "permission_required", tool: turn.permission });
+      const rawOptions = list(params.options).map(object);
+      const allowOnce = rawOptions.find((v) => v.kind === "allow_once");
+      const autoOptionId = turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd) ? string(allowOnce?.optionId) : undefined;
+      if (autoOptionId) {
+        this.wire.send({ id, result: { outcome: { outcome: "selected", optionId: autoOptionId } } });
+        return;
+      }
+      const step = toolStep(tool);
+      const handler = turn?.request.onPermissionRequest;
+      if (turn && handler && this.sessionId) {
+        const permOptions: AcpPermissionOption[] = rawOptions.flatMap((v) => {
+          const optId = string(v.optionId);
+          if (!optId) return [];
+          return [{ optionId: optId, kind: string(v.kind), name: string(v.name) }];
+        });
+        const validIds = new Set(permOptions.map((o) => o.optionId));
+        turn.permission = step;
+        turn.notify({ type: "permission_required", tool: step });
+        clearTimeout(turn.firstToken);
+        const turnSignal = turn.signal;
+        const onAbort = () => {
+          if (!this.wire.dead) this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+        };
+        turnSignal.addEventListener("abort", onAbort, { once: true });
+        void Promise.resolve()
+          .then(() => handler({ tool: step, options: permOptions, sessionId: this.sessionId!, signal: turnSignal }))
+          .then(
+            (decision) => {
+              if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
+              if (decision.outcome === "selected" && validIds.has(decision.optionId)) {
+                turn.permission = undefined;
+                this.wire.send({ id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } });
+                return;
+              }
+              this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+              this.wire.interrupt("permission_required", this.sessionId);
+            },
+            () => {
+              if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
+              this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+              this.wire.interrupt("permission_required", this.sessionId);
+            },
+          )
+          .finally(() => {
+            turnSignal.removeEventListener("abort", onAbort);
+          });
+        return;
+      }
+      this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+      if (turn) {
+        turn.permission = step;
+        turn.notify({ type: "permission_required", tool: step });
         this.wire.interrupt("permission_required", this.sessionId);
       }
       return;
@@ -878,10 +983,22 @@ class AcpSession {
   async prompt(turn: Turn, signal: AbortSignal) {
     const { request } = turn;
     await this.wire.fence(this.sessionId!, signal);
+    turn.signal = signal;
     this.turn = turn;
     const { limits } = this.wire;
-    const prompt = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
-    prompt.push({ type: "text", text: request.prompt });
+    const prompt: Json[] = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
+    const validImages = (request.images ?? []).filter(
+      (img) => img && typeof img.mimeType === "string" && /^image\/[a-z0-9.+-]+$/i.test(img.mimeType.trim()) && typeof img.data === "string" && img.data.trim().length > 0,
+    );
+    if (validImages.length > 0 && this.supportsImages) {
+      for (const img of validImages) {
+        prompt.push({ type: "image", mimeType: img.mimeType.trim().toLowerCase(), data: img.data.trim() });
+      }
+    }
+    const imageNote = validImages.length > 0 && !this.supportsImages
+      ? `\n[当前本地智能体未声明原生图片输入能力，已忽略 ${validImages.length} 张附件截图]`
+      : "";
+    prompt.push({ type: "text", text: `${request.prompt}${imageNote}` });
     turn.firstToken = setTimeout(() => this.wire.interrupt("first_token_timeout", this.sessionId),
       timerMs(request.firstTokenTimeoutMs, limits.firstTokenTimeoutMs));
     try {
@@ -903,10 +1020,16 @@ interface Slot {
   controller?: AbortController;
   key?: string;
   timer?: NodeJS.Timeout;
+  lastUsedSeq: number;
 }
 interface Job {
   key: string;
+  sessionKey?: string;
   launch: (slot: Slot, evicted?: Slot) => void;
+  cancel: () => void;
+}
+interface ProbeJob {
+  launch: () => void;
   cancel: () => void;
 }
 interface ProbeOptions { cwd?: string; refresh?: boolean }
@@ -936,6 +1059,11 @@ export class AcpAssistantRunner {
   private readonly slots = new Map<string, Slot>();
   private readonly waiting: Job[] = [];
   private readonly running = new Set<Promise<void>>();
+  private slotSeq = 0;
+  private probeActive = 0;
+  private readonly probeWaiting: ProbeJob[] = [];
+  private readonly probeRunning = new Set<Promise<void>>();
+  private readonly probeControllers = new Set<AbortController>();
   private readonly sessions = new Map<string, AcpSavedSession>();
   private readonly cooling = new Map<string, { reason: AcpFailureReason; cooldownUntil: number }>();
   private readonly probes = new Map<string, Promise<AcpHarnessInfo>>();
@@ -947,16 +1075,24 @@ export class AcpAssistantRunner {
     this.now = deps.now ?? Date.now;
     this.limits = { ...ACP_DEFAULT_LIMITS, ...deps.limits };
     for (const [key, value] of Object.entries(this.limits)) {
-      const min = ["maxQueue", "cooldownMs", "catalogTtlMs", "idleMs", "failedProbeTtlMs"].includes(key) ? 0 : 1;
+      const min = ["maxQueue", "maxProbeQueue", "cooldownMs", "catalogTtlMs", "idleMs", "failedProbeTtlMs", "transientProbeTtlMs"].includes(key) ? 0 : 1;
       if (!Number.isSafeInteger(value) || value < min || value > MAX_TIMER_MS) throw new Failure("invalid_request");
     }
     for (const config of [...(deps.harnesses ?? ACP_HARNESSES), ...(deps.customHarnesses ?? [])]) {
       this.adapters.set(config.id, { ...config, args: [...(config.args ?? [])] });
     }
-    for (const saved of deps.sessions ?? []) {
+    if (deps.sessions?.length) this.restoreSessions(deps.sessions);
+  }
+
+  /** Restores previously persisted session IDs into the runner lookup map without spawning processes. */
+  restoreSessions(sessions: readonly AcpSavedSession[]): number {
+    let count = 0;
+    for (const saved of sessions) {
       if (!string(saved.sessionId) || !string(saved.sessionKey) || !isAbsolute(saved.cwd)) throw new Failure("invalid_request");
       remember(this.sessions, savedKey(saved), { ...saved }, this.limits.maxCacheEntries);
+      count += 1;
     }
+    return count;
   }
 
   /** Persist the returned mapping in host-owned storage, never the process or its environment. */
@@ -969,6 +1105,7 @@ export class AcpAssistantRunner {
     return new Promise((done, reject) => {
       const job: Job = {
         key,
+        sessionKey,
         cancel: () => {
           const index = this.waiting.indexOf(job);
           if (index >= 0) this.waiting.splice(index, 1);
@@ -980,6 +1117,7 @@ export class AcpAssistantRunner {
           const controller = new AbortController();
           slot.controller = controller;
           slot.key = sessionKey;
+          slot.lastUsedSeq = ++this.slotSeq;
           const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
           const task = Promise.resolve().then(async () => {
             await evicted?.session?.close();
@@ -989,6 +1127,7 @@ export class AcpAssistantRunner {
             this.running.delete(task);
             delete slot.controller;
             delete slot.key;
+            slot.lastUsedSeq = ++this.slotSeq;
             if (this.closing) return;
             if (!slot.session) this.slots.delete(key);
             else {
@@ -1023,23 +1162,100 @@ export class AcpAssistantRunner {
       const index = this.waiting.findIndex((job) => this.available(job.key));
       if (index < 0) return;
       const job = this.waiting.splice(index, 1)[0]!;
-      const slot = this.slots.get(job.key) ?? {};
+      const slot = this.slots.get(job.key) ?? { lastUsedSeq: 0 };
       let evicted: Slot | undefined;
       this.slots.delete(job.key);
       if (this.slots.size >= this.limits.maxSessions) {
-        const [key, idle] = [...this.slots].find(([, entry]) => !entry.controller)!;
-        this.slots.delete(key);
-        clearTimeout(idle.timer);
-        evicted = idle;
+        let lruKey: string | undefined;
+        let lruSlot: Slot | undefined;
+        for (const [candidateKey, entry] of this.slots) {
+          if (entry.controller) continue;
+          if (!lruSlot || entry.lastUsedSeq < lruSlot.lastUsedSeq) {
+            lruKey = candidateKey;
+            lruSlot = entry;
+          }
+        }
+        if (lruKey && lruSlot) {
+          this.slots.delete(lruKey);
+          clearTimeout(lruSlot.timer);
+          evicted = lruSlot;
+        }
       }
       clearTimeout(slot.timer);
+      slot.lastUsedSeq = ++this.slotSeq;
       this.slots.set(job.key, slot);
       job.launch(slot, evicted);
     }
   }
 
+  /**
+   * Dedicated bounded probe pool isolated from warm conversation slots.
+   * Starts the per-probe timeout at spawn time (when a probe worker acquires a slot),
+   * never while waiting in the queue.
+   */
+  private scheduleProbe<T>(timeoutMs: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.closing) return Promise.reject(new Failure("closed"));
+    if (this.probeWaiting.length >= this.limits.maxProbeQueue && this.probeActive >= this.limits.maxProbeConcurrency) {
+      return Promise.reject(new Failure("queue_full"));
+    }
+    return new Promise((done, reject) => {
+      const job: ProbeJob = {
+        cancel: () => {
+          const index = this.probeWaiting.indexOf(job);
+          if (index >= 0) this.probeWaiting.splice(index, 1);
+          reject(new Failure(this.closing ? "closed" : "cancelled"));
+        },
+        launch: () => {
+          this.probeActive += 1;
+          const controller = new AbortController();
+          this.probeControllers.add(controller);
+          const timer = setTimeout(() => {
+            controller.abort(new Failure("timeout"));
+          }, timeoutMs);
+          timer.unref?.();
+          const task = Promise.resolve()
+            .then(async () => {
+              if (controller.signal.aborted) {
+                throw controller.signal.reason instanceof Failure ? controller.signal.reason : new Failure("cancelled");
+              }
+              return work(controller.signal);
+            })
+            .catch((err) => {
+              if (controller.signal.aborted && controller.signal.reason instanceof Failure) {
+                throw controller.signal.reason;
+              }
+              throw err;
+            })
+            .then(done, reject)
+            .finally(() => {
+              clearTimeout(timer);
+              this.probeControllers.delete(controller);
+              this.probeRunning.delete(task);
+              this.probeActive -= 1;
+              this.drainProbes();
+            });
+          this.probeRunning.add(task);
+        },
+      };
+      this.probeWaiting.push(job);
+      this.drainProbes();
+    });
+  }
+
+  private drainProbes() {
+    while (!this.closing && this.probeWaiting.length && this.probeActive < this.limits.maxProbeConcurrency) {
+      const job = this.probeWaiting.shift()!;
+      job.launch();
+    }
+  }
+
   cancel(sessionKey: string): boolean {
     let found = false;
+    for (const job of [...this.waiting]) {
+      if (job.sessionKey !== sessionKey) continue;
+      job.cancel();
+      found = true;
+    }
     for (const slot of this.slots.values()) {
       if (slot.key !== sessionKey || !slot.controller) continue;
       slot.controller.abort();
@@ -1052,11 +1268,13 @@ export class AcpAssistantRunner {
     if (this.closing) return this.closing;
     this.closing = Promise.resolve().then(async () => {
       for (const job of [...this.waiting]) job.cancel();
+      for (const pjob of [...this.probeWaiting]) pjob.cancel();
       for (const slot of this.slots.values()) {
         clearTimeout(slot.timer);
         slot.controller?.abort();
       }
-      await Promise.all(this.running);
+      for (const ac of this.probeControllers) ac.abort(new Failure("closed"));
+      await Promise.all([...this.running, ...this.probeRunning]);
       await Promise.all([...this.slots.values()].map((slot) => slot.session?.close()));
       this.slots.clear();
       this.catalog.clear();
@@ -1081,6 +1299,8 @@ export class AcpAssistantRunner {
       const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
       const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
       if (!resolved) {
+        info.probeStatus = "missing_binary";
+        info.probeError = "harness_unavailable";
         if (!this.closing) remember(this.catalog, key, { info, expires: this.now() + this.limits.failedProbeTtlMs }, this.limits.maxCacheEntries);
         return structuredClone(info);
       }
@@ -1088,12 +1308,13 @@ export class AcpAssistantRunner {
       info.args = resolved.displayArgs;
     }
     const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
-    const probe = this.schedule(key, AbortSignal.timeout(probeBudgetMs), async (_, signal) => {
+    const probe = this.scheduleProbe(probeBudgetMs, async (signal) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true);
       const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
       try {
         await session.initialize(signal, probeBudgetMs);
         info.available = true;
+        info.probeStatus = "installed";
         info.version = session.version;
         info.supportsSessionResume = session.canLoad || session.canResume;
         if (!session.catalog.length) {
@@ -1102,6 +1323,7 @@ export class AcpAssistantRunner {
             const reason = reasonOf(err);
             if (reason === "auth_required") {
               info.authRequired = true;
+              info.probeStatus = "auth_required";
               info.probeError = "auth_required";
             }
           });
@@ -1116,16 +1338,29 @@ export class AcpAssistantRunner {
       } finally { await session.close(); }
     }).catch((err) => {
       const reason = reasonOf(err);
+      info.probeError = reason;
       if (reason === "auth_required") {
         info.authRequired = true;
-        info.probeError = "auth_required";
-      } else if (reason === "timeout") {
-        info.probeError = "timeout";
+        info.probeStatus = "auth_required";
+      } else if (reason === "timeout" || reason === "first_token_timeout") {
+        info.probeStatus = "timeout";
+      } else if (reason === "cancelled" || reason === "closed") {
+        info.probeStatus = "cancelled";
+      } else if (reason === "harness_unavailable" && !this.deps.spawn) {
+        info.probeStatus = "missing_binary";
+      } else {
+        info.probeStatus = "error";
       }
       return info;
     }).then((result) => {
-      const ttl = result.available ? this.limits.catalogTtlMs : this.limits.failedProbeTtlMs;
-      if (!this.closing) remember(this.catalog, key, { info: result, expires: this.now() + ttl }, this.limits.maxCacheEntries);
+      const ttl = result.available
+        ? this.limits.catalogTtlMs
+        : result.probeStatus === "missing_binary" || result.probeStatus === "auth_required"
+          ? this.limits.failedProbeTtlMs
+          : this.limits.transientProbeTtlMs;
+      if (!this.closing && ttl > 0) {
+        remember(this.catalog, key, { info: result, expires: this.now() + ttl }, this.limits.maxCacheEntries);
+      }
       this.probes.delete(key);
       return result;
     });
@@ -1171,6 +1406,7 @@ export class AcpAssistantRunner {
       await session.open(signal, sessionId, request.system);
       if (session.canLoad || session.canResume) {
         remember(this.sessions, key, { cwd, harness, sessionKey, sessionId: session.sessionId! }, this.limits.maxCacheEntries);
+        this.deps.onSessionsChange?.(this.snapshotSessions());
       }
     }
     await session.configure(request, signal);
@@ -1221,7 +1457,7 @@ export class AcpAssistantRunner {
           }
           this.cooling.delete(key);
           notify({ type: attempted.length ? "fallback" : "attempt", reason: fallbackReason });
-          const turn: Turn = { id: randomUUID(), request, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
+          const turn: Turn = { id: randomUUID(), request, signal, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
           try {
             const session = await this.attach(slot, {
               ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,

@@ -12,6 +12,7 @@ import { useCallback } from "react";
 import { useFocusEffect } from "expo-router";
 import { create } from "zustand";
 import {
+  ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   sanitizeUserLifecycleState,
   voiceCatalogFor,
   type AcpHarnessInfoView,
@@ -299,7 +300,7 @@ export async function fetchAcpHarnesses(
     if (refresh) qs.set("refresh", "1");
     const r = await request<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
       `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`,
-      { timeoutMs: 25_000 },
+      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
     );
     return Array.isArray(r?.harnesses) ? r : empty;
   } catch {
@@ -321,7 +322,7 @@ export async function fetchAcpModels(
     if (refresh) qs.set("refresh", "1");
     const r = await request<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
       `/v1/assistant/acp/models?${qs}`,
-      { timeoutMs: 25_000 },
+      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
     );
     return Array.isArray(r?.models) ? r : empty;
   } catch {

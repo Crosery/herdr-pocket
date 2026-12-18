@@ -4,6 +4,132 @@
  * live-probe catalog merging so switchers open instantaneously without empty states.
  */
 
+export type AcpProbeStatus =
+  | "installed"
+  | "missing_binary"
+  | "auth_required"
+  | "timeout"
+  | "error"
+  | "cancelled";
+
+export interface AcpPromptImageBlock {
+  mimeType: string;
+  data: string;
+}
+
+/** Per-harness spawn-time probe budget for cold-start ACP servers. */
+export const ACP_PROBE_TIMEOUT_MS = 18_000;
+/** Relay zero-state auto-discovery RPC budget (must exceed cold host single-wave probe). */
+export const ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS = 20_000;
+/** Relay zero-state discovery cache TTL for successful results. */
+export const ACP_ZERO_STATE_CACHE_TTL_MS = 15_000;
+/** Relay HTTP discovery RPC budget sent to hostd. */
+export const ACP_DISCOVERY_HTTP_TIMEOUT_MS = 28_000;
+/** Desktop and mobile HTTP client timeout (must exceed Relay HTTP discovery budget). */
+export const ACP_DISCOVERY_CLIENT_TIMEOUT_MS = 32_000;
+/** Fast best-effort timeout for `acp.cancel` RPCs fired on caller abort. */
+export const ACP_CANCEL_RPC_TIMEOUT_MS = 5_000;
+/** Upper bounds for image blocks forwarded through `acp.prompt`. */
+export const ACP_MAX_PROMPT_IMAGES = 4;
+export const ACP_MAX_IMAGE_BASE64_CHARS = 1_500_000;
+
+export interface AcpProbeStatusPresentation {
+  readonly label: string;
+  readonly detailLabel: string;
+  readonly tone: "ready" | "auth" | "timeout" | "error" | "cancelled" | "missing" | "pending";
+  readonly isMissing: boolean;
+  readonly retryable: boolean;
+  readonly hint: string;
+}
+
+export function formatAcpProbeStatus(info: {
+  available: boolean;
+  probed?: boolean;
+  authRequired?: boolean;
+  probeStatus?: AcpProbeStatus;
+  probeError?: string;
+}): AcpProbeStatusPresentation {
+  if (info.authRequired || info.probeStatus === "auth_required" || info.probeError === "auth_required") {
+    return {
+      label: "需先在终端登录",
+      detailLabel: "需先在终端登录",
+      tone: "auth",
+      isMissing: false,
+      retryable: true,
+      hint: "已检测到本地程序，请先在终端完成一次账号登录后点击重新检测。",
+    };
+  }
+  if (info.available) {
+    return {
+      label: "已就绪",
+      detailLabel: "本机已就绪",
+      tone: "ready",
+      isMissing: false,
+      retryable: false,
+      hint: "",
+    };
+  }
+  if (!info.probed) {
+    return {
+      label: "",
+      detailLabel: "本机模型",
+      tone: "pending",
+      isMissing: false,
+      retryable: false,
+      hint: "",
+    };
+  }
+  if (
+    info.probeStatus === "timeout" ||
+    info.probeError === "timeout" ||
+    info.probeError === "first_token_timeout"
+  ) {
+    return {
+      label: "探测超时",
+      detailLabel: "探测超时",
+      tone: "timeout",
+      isMissing: false,
+      retryable: true,
+      hint: "探测进程响应超时，不代表未安装，请点击右上角重新检测。",
+    };
+  }
+  if (
+    info.probeStatus === "cancelled" ||
+    info.probeError === "cancelled" ||
+    info.probeError === "closed"
+  ) {
+    return {
+      label: "探测已取消",
+      detailLabel: "探测已取消",
+      tone: "cancelled",
+      isMissing: false,
+      retryable: true,
+      hint: "上次探测被中断，不代表未安装，请点击右上角重新检测。",
+    };
+  }
+  if (
+    info.probeStatus === "error" ||
+    (info.probeError && info.probeError !== "harness_unavailable")
+  ) {
+    return {
+      label: "检测异常",
+      detailLabel: "检测异常",
+      tone: "error",
+      isMissing: false,
+      retryable: true,
+      hint: "探测过程返回异常，不代表未安装，请点击重新检测或检查终端环境。",
+    };
+  }
+  return {
+    label: "未安装",
+    detailLabel: "这台电脑未安装",
+    tone: "missing",
+    isMissing: true,
+    retryable: false,
+    hint: "",
+  };
+}
+
 export interface AcpSeedModelOption {
   readonly id: string;
   readonly label: string;

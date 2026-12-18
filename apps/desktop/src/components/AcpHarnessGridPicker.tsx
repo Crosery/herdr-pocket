@@ -20,8 +20,10 @@ import {
 import {
   COMMON_ACP_HARNESS_CATALOG,
   formatAcpHarnessLabel,
+  formatAcpProbeStatus,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
+  type AcpProbeStatus,
   type AssistantAcpConfig,
   type AssistantConfigView,
   type AssistantExecutionMode,
@@ -63,6 +65,7 @@ export interface MergedAcpHarnessOption {
   available: boolean;
   version?: string;
   authRequired?: boolean;
+  probeStatus?: AcpProbeStatus;
   probeError?: string;
 }
 
@@ -82,6 +85,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
       available: Boolean(live?.available),
       version: live?.version,
       ...(live?.authRequired ? { authRequired: true } : {}),
+      ...(live?.probeStatus ? { probeStatus: live.probeStatus } : {}),
       ...(live?.probeError ? { probeError: live.probeError } : {}),
     };
   });
@@ -98,6 +102,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
         available: live.available,
         version: live.version,
         ...(live.authRequired ? { authRequired: true } : {}),
+        ...(live.probeStatus ? { probeStatus: live.probeStatus } : {}),
         ...(live.probeError ? { probeError: live.probeError } : {}),
       });
     }
@@ -145,7 +150,8 @@ export function AcpHarnessGridPicker({
 
   const renderCard = (item: MergedAcpHarnessOption) => {
     const selected = value === item.id;
-    const dimmed = item.probed && !item.available && !selected;
+    const status = formatAcpProbeStatus(item);
+    const dimmed = item.probed && !item.available && status.isMissing && !selected;
     return (
       <button
         key={item.id}
@@ -168,7 +174,7 @@ export function AcpHarnessGridPicker({
                 ? `${item.cmdHint} · ${item.version}`
                 : `${item.cmdHint} · 已就绪`
               : item.probed
-                ? `${item.cmdHint} · 未安装`
+                ? `${item.cmdHint} · ${status.label}`
                 : loading
                   ? "正在检测…"
                   : item.cmdHint}
@@ -213,7 +219,7 @@ export function AcpHarnessGridPicker({
               {showMore
                 ? "收起其它智能体"
                 : hasReadyScan
-                  ? `查看其余 ${extraList.length} 款未安装的智能体 →`
+                  ? `查看其余 ${extraList.length} 款智能体 →`
                   : `展开其余 ${extraList.length} 款支持的智能体 →`}
             </span>
           </button>
@@ -320,11 +326,14 @@ export function AssistantReplyEnginePanel({
 
   const harnessSelectOptions = useMemo(() => {
     const merged = mergeAcpHarnessCatalog(harnesses);
-    return merged.map((h) => ({
-      value: h.id,
-      label: h.label,
-      badge: h.available ? "已就绪" : h.probed ? "未安装" : undefined,
-    }));
+    return merged.map((h) => {
+      const status = formatAcpProbeStatus(h);
+      return {
+        value: h.id,
+        label: h.label,
+        badge: h.available || h.probed ? status.label || undefined : undefined,
+      };
+    });
   }, [harnesses]);
 
   const subModelOptions = useMemo(() => {

@@ -63,8 +63,8 @@ export function resolveBridgeCliSpawnSpec(
 export const BUILTIN_CLI_ACP_BRIDGE_JS = String.raw`
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { existsSync, readFileSync } = require("node:fs");
-const { homedir } = require("node:os");
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve: resolvePath } = require("node:path");
 const { createInterface } = require("node:readline");
 
@@ -111,6 +111,8 @@ function resolveCliSpawnSpec(bin, cliArgs) {
 }
 
 const TURN_META = "herdr-pocket/turn";
+const MAX_BRIDGE_IMAGES = 4;
+const MAX_BRIDGE_IMAGE_BASE64_CHARS = 1500000;
 const sessions = new Map();
 let activeTurn = null;
 
@@ -249,6 +251,51 @@ function extractSystemText(systemPrompt) {
   return "";
 }
 
+function extractPromptImages(promptBlocks) {
+  if (!Array.isArray(promptBlocks)) return [];
+  const out = [];
+  for (const b of promptBlocks) {
+    if (out.length >= MAX_BRIDGE_IMAGES) break;
+    if (!b || b.type !== "image" || typeof b.mimeType !== "string" || typeof b.data !== "string") continue;
+    const mime = b.mimeType.trim().toLowerCase();
+    if (!/^image\/[a-z0-9.+-]+$/.test(mime)) continue;
+    const data = b.data.trim();
+    if (!data || data.length > MAX_BRIDGE_IMAGE_BASE64_CHARS) continue;
+    out.push({ mimeType: mime, data });
+  }
+  return out;
+}
+
+function imageExt(mimeType) {
+  if (mimeType === "image/jpeg" || mimeType === "image/jpg") return ".jpg";
+  if (mimeType === "image/webp") return ".webp";
+  if (mimeType === "image/gif") return ".gif";
+  return ".png";
+}
+
+function writeTempImages(images) {
+  if (!images.length) return { dir: null, files: [] };
+  const dir = mkdtempSync(join(tmpdir(), "hp-acp-img-"));
+  const files = [];
+  try {
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      const file = join(dir, "img-" + (i + 1) + imageExt(img.mimeType));
+      writeFileSync(file, Buffer.from(img.data, "base64"), { mode: 0o600 });
+      files.push(file);
+    }
+    return { dir, files };
+  } catch (err) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
+}
+
+function cleanupTempDir(dir) {
+  if (!dir) return;
+  try { rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
 function runPromptTurn(reqId, params) {
   const sessionId = params && typeof params.sessionId === "string" ? params.sessionId : "";
   const session = sessions.get(sessionId);
@@ -257,13 +304,15 @@ function runPromptTurn(reqId, params) {
 
   const turnMeta = params && params._meta && typeof params._meta === "object" ? params._meta[TURN_META] : undefined;
   const userText = extractPromptText(params.prompt);
-  if (!userText.trim()) {
+  const promptImages = extractPromptImages(params.prompt);
+  if (!userText.trim() && promptImages.length === 0) {
     return ok(reqId, { stopReason: "end_turn" });
   }
 
+  let tempImages = { dir: null, files: [] };
   let cliArgs = [];
   if (kind === "claude-cli") {
-    cliArgs = ["-p", "--output-format", "stream-json", "--verbose"];
+    cliArgs = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
     if (session.model && session.model !== "default") cliArgs.push("--model", session.model);
     if (session.effort) cliArgs.push("--effort", session.effort);
     if (session.systemPrompt && !session.hasTurn) cliArgs.push("--append-system-prompt", session.systemPrompt);
@@ -283,14 +332,30 @@ function runPromptTurn(reqId, params) {
     }
     if (session.model && session.model !== "default") cliArgs.push("-m", session.model);
     if (session.effort) cliArgs.push("-c", "model_reasoning_effort=" + JSON.stringify(session.effort));
+    if (promptImages.length > 0) {
+      try {
+        tempImages = writeTempImages(promptImages);
+      } catch (err) {
+        return fail(reqId, -32000, String(err && err.message ? err.message : err));
+      }
+      for (const file of tempImages.files) {
+        cliArgs.push("-i", file);
+      }
+    }
     cliArgs.push(fullPrompt);
   } else {
     const fullPrompt = session.systemPrompt && !session.hasTurn
       ? session.systemPrompt + "\n\n" + userText
       : userText;
+    const piSessionDir = process.env.HERDR_POCKET_PI_SESSION_DIR || join(session.cwd, ".pi-sessions");
+    try {
+      mkdirSync(piSessionDir, { recursive: true, mode: 0o700 });
+    } catch {}
+    const piSessionId = session.upstreamId || session.sessionId;
+    session.upstreamId = piSessionId;
     cliArgs = ["-p", "--mode", "json"];
     if (session.model && session.model !== "default") cliArgs.push("--model", session.model);
-    if (session.hasTurn) cliArgs.push("--continue");
+    cliArgs.push("--session-dir", piSessionDir, "--session-id", piSessionId);
     cliArgs.push(fullPrompt);
   }
 
@@ -307,6 +372,7 @@ function runPromptTurn(reqId, params) {
       detached: process.platform !== "win32",
     });
   } catch (err) {
+    cleanupTempDir(tempImages.dir);
     return fail(reqId, -32000, String(err && err.message ? err.message : err));
   }
 
@@ -317,6 +383,10 @@ function runPromptTurn(reqId, params) {
     child,
     cancelled: false,
     emittedText: false,
+    emittedThought: false,
+    msgStreamedText: false,
+    msgStreamedThought: false,
+    activeStreamMsgId: null,
     stderrTail: "",
     stdoutBuf: "",
   };
@@ -329,6 +399,7 @@ function runPromptTurn(reqId, params) {
   }
   function emitThought(chunk) {
     if (!chunk) return;
+    state.emittedThought = true;
     emitUpdate(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: chunk } }, turnMeta);
   }
   function emitTool(id, title, status = "completed", toolKind = "read") {
@@ -348,16 +419,34 @@ function runPromptTurn(reqId, params) {
 
     if (kind === "claude-cli") {
       if (typeof ev.session_id === "string" && ev.session_id) session.upstreamId = ev.session_id;
-      if (ev.type === "stream_event" && ev.event && ev.event.type === "content_block_delta") {
-        const delta = ev.event.delta || {};
-        if (delta.type === "text_delta" && typeof delta.text === "string") emitText(delta.text);
-        else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") emitThought(delta.thinking);
+      if (ev.type === "stream_event" && ev.event && typeof ev.event === "object") {
+        if (ev.event.type === "message_start") {
+          state.msgStreamedText = false;
+          state.msgStreamedThought = false;
+          state.activeStreamMsgId =
+            ev.event.message && typeof ev.event.message.id === "string" && ev.event.message.id
+              ? ev.event.message.id
+              : null;
+        } else if (ev.event.type === "content_block_delta") {
+          const delta = ev.event.delta || {};
+          if (delta.type === "text_delta" && typeof delta.text === "string") {
+            state.msgStreamedText = true;
+            emitText(delta.text);
+          } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            state.msgStreamedThought = true;
+            emitThought(delta.thinking);
+          }
+        }
       } else if (ev.type === "assistant" && ev.message && Array.isArray(ev.message.content)) {
+        const msgId = typeof ev.message.id === "string" && ev.message.id ? ev.message.id : null;
+        const sameStreamMsg = !msgId || !state.activeStreamMsgId || msgId === state.activeStreamMsgId;
+        const skipThought = sameStreamMsg && state.msgStreamedThought;
+        const skipText = sameStreamMsg && state.msgStreamedText;
         for (const block of ev.message.content) {
           if (!block || typeof block !== "object") continue;
-          if (block.type === "thinking" && typeof block.thinking === "string") emitThought(block.thinking);
+          if (block.type === "thinking" && typeof block.thinking === "string" && !skipThought) emitThought(block.thinking);
           else if (block.type === "tool_use" && typeof block.name === "string") emitTool(block.id, block.name, "pending");
-          else if (block.type === "text" && typeof block.text === "string" && !state.emittedText) emitText(block.text);
+          else if (block.type === "text" && typeof block.text === "string" && !skipText) emitText(block.text);
         }
       } else if (ev.type === "result" && typeof ev.result === "string" && !state.emittedText) {
         emitText(ev.result);
@@ -420,12 +509,14 @@ function runPromptTurn(reqId, params) {
   });
 
   child.once("error", (err) => {
+    cleanupTempDir(tempImages.dir);
     if (activeTurn !== state) return;
     activeTurn = null;
     fail(reqId, -32000, String(err && err.message ? err.message : err));
   });
 
   child.once("close", (code) => {
+    cleanupTempDir(tempImages.dir);
     if (state.stdoutBuf.trim()) handleJsonLine(state.stdoutBuf);
     if (activeTurn !== state) return;
     activeTurn = null;
@@ -461,6 +552,9 @@ rl.on("line", (line) => {
       agentCapabilities: {
         loadSession: true,
         modelSelection: true,
+        promptCapabilities: {
+          image: kind === "codex-cli",
+        },
         sessionCapabilities: {
           resume: {},
           close: {},

@@ -1,5 +1,6 @@
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
+import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
 /**
  * herdr-pocket wire protocol, v1.
@@ -2356,6 +2357,10 @@ export interface RpcMethods {
       model?: string;
       effort?: string;
       fallbacks?: AcpFallbackCandidate[];
+      /** Explicitly allow Relay Model Mode fallback when all local ACP candidates fail for retryable reasons. */
+      fallbackToRelayModel?: boolean;
+      /** Optional screenshot/image blocks forwarded natively when supported by the target harness. */
+      images?: AcpPromptImageBlock[];
       permissionMode?: "auto" | "ask";
       cwd?: string;
       timeoutMs?: number;
@@ -2365,6 +2370,8 @@ export interface RpcMethods {
     result: {
       ok: boolean;
       text: string;
+      reason?: string;
+      permission?: { toolCallId: string; kind?: string; title?: string; status?: string };
       usedHarness?: string;
       usedModel?: string;
       fellBack?: boolean;
@@ -3830,7 +3837,9 @@ export interface AcpHarnessInfoView {
   models?: AcpModelOptionView[];
   /** True when the local CLI binary exists but requires interactive login before answering. */
   authRequired?: boolean;
-  /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`). */
+  /** Structured availability status distinguishing missing binaries from transient probe failures. */
+  probeStatus?: AcpProbeStatus;
+  /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`, `"cancelled"`). */
   probeError?: string;
 }
 

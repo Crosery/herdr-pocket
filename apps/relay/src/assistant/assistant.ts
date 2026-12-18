@@ -12,6 +12,9 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
+  ACP_CANCEL_RPC_TIMEOUT_MS,
+  ACP_ZERO_STATE_CACHE_TTL_MS,
+  ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
   ASSISTANT_MEMORY_LIMITS,
   HERDR_COMMANDS,
   STATUS_INDICATOR_SKINS,
@@ -2055,10 +2058,10 @@ export class Assistant {
     const hostDevice = this.resolveAcpHostDevice();
     if (!hostDevice) return null;
     const now = this.now();
-    if (this.zeroStateAcpCache && Math.abs(now - this.zeroStateAcpCache.at) < 15_000 && this.zeroStateAcpCache.config) {
+    if (this.zeroStateAcpCache && Math.abs(now - this.zeroStateAcpCache.at) < ACP_ZERO_STATE_CACHE_TTL_MS && this.zeroStateAcpCache.config) {
       return this.zeroStateAcpCache.config;
     }
-    const discovered = await this.ask(hostDevice.id, "acp.harnesses", {}, 6_000).catch(() => null);
+    const discovered = await this.ask(hostDevice.id, "acp.harnesses", {}, ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS).catch(() => null);
     const rawList = discovered && typeof discovered === "object" && Array.isArray((discovered as { harnesses?: unknown }).harnesses)
       ? ((discovered as { harnesses: Array<{ id?: string; available?: boolean }> }).harnesses)
       : [];
@@ -2671,6 +2674,8 @@ export class Assistant {
           getAcpConfig: () => (explicitAcpEngine ? this.acpConfig : effectiveAcpConfig),
           resolveHostDevice: () => this.resolveAcpHostDevice(),
           callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
+          callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
+            this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
           registerStream: (streamId, deviceId, onEvent) => {
             this.acpStreams.set(streamId, { deviceId, onEvent });
             return () => {
