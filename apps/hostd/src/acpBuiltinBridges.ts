@@ -11,6 +11,275 @@ import { dirname, resolve as resolvePath } from "node:path";
 
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
 
+/** Per-CLI timeout for live model enumeration inside built-in bridges. */
+export const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8_000;
+/** Page size for paginated `codex app-server` `model/list` queries. */
+export const CODEX_MODEL_LIST_PAGE_SIZE = 100;
+/** Hard page cap preventing infinite cursor loops on malformed upstream responses. */
+export const CODEX_MODEL_LIST_MAX_PAGES = 20;
+/** Upper bound on models emitted by a single built-in bridge process. */
+export const BRIDGE_MAX_DISCOVERED_MODELS = 2048;
+
+export interface BridgeDiscoveredModel {
+  value: string;
+  name: string;
+  description?: string;
+  isDefault?: boolean;
+  thinkingLevels?: string[];
+}
+
+const PI_ORDERED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function cleanEffortList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    const val =
+      typeof item === "string"
+        ? item.trim().toLowerCase()
+        : item && typeof item === "object"
+          ? String(
+              (item as Record<string, unknown>).reasoningEffort ??
+                (item as Record<string, unknown>).effort ??
+                (item as Record<string, unknown>).value ??
+                (item as Record<string, unknown>).id ??
+                "",
+            )
+              .trim()
+              .toLowerCase()
+          : "";
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function disambiguateAliasLabel(alias: string, baseLabel: string, usedLabels: Set<string>): string {
+  if (!usedLabels.has(baseLabel)) return baseLabel;
+  const tagged = `${baseLabel} (${alias})`;
+  if (!usedLabels.has(tagged)) return tagged;
+  return alias;
+}
+
+/**
+ * Parses NDJSON output from `claude -p --input-format stream-json --output-format stream-json --verbose`
+ * answering a `control_request` with `subtype: "list_models"`.
+ */
+export function parseClaudeControlListModelsOutput(raw: string): BridgeDiscoveredModel[] {
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{") || !trimmed.includes("control_response")) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (parsed.type !== "control_response") continue;
+    const outerResp =
+      parsed.response && typeof parsed.response === "object" && !Array.isArray(parsed.response)
+        ? (parsed.response as Record<string, unknown>)
+        : null;
+    if (!outerResp || outerResp.subtype !== "success") continue;
+    const innerResp =
+      outerResp.response && typeof outerResp.response === "object" && !Array.isArray(outerResp.response)
+        ? (outerResp.response as Record<string, unknown>)
+        : null;
+    const models = Array.isArray(innerResp?.models) ? innerResp.models : null;
+    if (!models) continue;
+
+    const entries = models.filter(
+      (m): m is Record<string, unknown> =>
+        Boolean(m && typeof m === "object" && !Array.isArray(m) && (m as Record<string, unknown>).disabled !== true),
+    );
+    const defaultEntry = entries.find((m) => typeof m.value === "string" && m.value.trim() === "default");
+    const defaultResolved =
+      typeof defaultEntry?.resolvedModel === "string" && defaultEntry.resolvedModel.trim()
+        ? defaultEntry.resolvedModel.trim()
+        : null;
+
+    const out: BridgeDiscoveredModel[] = [];
+    const seenIds = new Set<string>();
+    const usedLabels = new Set<string>();
+
+    const nonDefault = entries.filter((m) => String(m.value ?? "").trim() !== "default");
+    // Pass 1: emit unique concrete resolved models (falling back to entry.value when no resolvedModel).
+    for (const entry of [...nonDefault, ...(defaultEntry ? [defaultEntry] : [])]) {
+      if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      const val = typeof entry.value === "string" ? entry.value.trim() : "";
+      const resolved =
+        typeof entry.resolvedModel === "string" && entry.resolvedModel.trim() ? entry.resolvedModel.trim() : null;
+      const id = resolved ?? val;
+      if (!id || id === "default" || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const displayName =
+        typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : id;
+      const label = resolved && resolved !== val && val === "default" ? resolved : displayName;
+      usedLabels.add(label);
+      const description =
+        typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
+      const thinkingLevels =
+        entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+      out.push({
+        value: id,
+        name: label,
+        ...(description ? { description } : {}),
+        ...(defaultResolved && id === defaultResolved ? { isDefault: true } : {}),
+        ...(thinkingLevels ? { thinkingLevels } : {}),
+      });
+    }
+
+    // Pass 2: emit distinct family/tier aliases (opus, sonnet, haiku, fable, etc.) so explicit aliases remain selectable.
+    for (const entry of nonDefault) {
+      if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      const val = typeof entry.value === "string" ? entry.value.trim() : "";
+      if (!val || val === "default" || seenIds.has(val)) continue;
+      seenIds.add(val);
+      const rawLabel =
+        typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : val;
+      const label = disambiguateAliasLabel(val, rawLabel, usedLabels);
+      usedLabels.add(label);
+      const description =
+        typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
+      const thinkingLevels =
+        entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+      out.push({
+        value: val,
+        name: label,
+        ...(description ? { description } : {}),
+        ...(thinkingLevels ? { thinkingLevels } : {}),
+      });
+    }
+
+    if (out.length > 0) return out;
+  }
+  return [];
+}
+
+/**
+ * Parses paginated `codex app-server` `model/list` result pages into bridge model entries.
+ */
+export function parseCodexAppServerModelPages(
+  pages: readonly unknown[],
+  configuredModel?: string | null,
+): BridgeDiscoveredModel[] {
+  const out: BridgeDiscoveredModel[] = [];
+  const seen = new Set<string>();
+  const cleanConfigured = (configuredModel ?? "").trim() || null;
+
+  for (const page of pages) {
+    const rec = page && typeof page === "object" && !Array.isArray(page) ? (page as Record<string, unknown>) : null;
+    const data = Array.isArray(rec?.data) ? rec.data : [];
+    for (const raw of data) {
+      if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      if (item.hidden === true) continue;
+      const id = String(item.model ?? item.id ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = String(item.displayName ?? item.name ?? "").trim() || id;
+      const description = typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined;
+      const thinkingLevels = cleanEffortList(item.supportedReasoningEfforts);
+      const isDefault = cleanConfigured ? id === cleanConfigured : item.isDefault === true;
+      out.push({
+        value: id,
+        name,
+        ...(description ? { description } : {}),
+        ...(isDefault ? { isDefault: true } : {}),
+        ...(thinkingLevels ? { thinkingLevels } : {}),
+      });
+    }
+  }
+
+  if (cleanConfigured) {
+    const existingIdx = out.findIndex((m) => m.value === cleanConfigured);
+    if (existingIdx > 0) {
+      const [hit] = out.splice(existingIdx, 1);
+      if (hit) out.unshift({ ...hit, isDefault: true });
+    } else if (existingIdx === -1 && out.length < BRIDGE_MAX_DISCOVERED_MODELS) {
+      out.unshift({ value: cleanConfigured, name: cleanConfigured, isDefault: true });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Parses `pi --mode rpc` `get_available_models` response frames into bridge model entries.
+ */
+export function parsePiRpcAvailableModels(frame: unknown): BridgeDiscoveredModel[] {
+  const rec = frame && typeof frame === "object" && !Array.isArray(frame) ? (frame as Record<string, unknown>) : null;
+  if (!rec) return [];
+  const dataRec = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data) ? (rec.data as Record<string, unknown>) : null;
+  const models = Array.isArray(dataRec?.models) ? dataRec.models : Array.isArray(rec.models) ? rec.models : [];
+  const out: BridgeDiscoveredModel[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of models) {
+    if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const provider = typeof item.provider === "string" ? item.provider.trim() : "";
+    const rawId = typeof item.id === "string" ? item.id.trim() : "";
+    if (!rawId) continue;
+    const id = provider ? `${provider}/${rawId}` : rawId;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+    let thinkingLevels: string[] | undefined;
+    if (item.reasoning === true) {
+      const tMap =
+        item.thinkingLevelMap && typeof item.thinkingLevelMap === "object" && !Array.isArray(item.thinkingLevelMap)
+          ? (item.thinkingLevelMap as Record<string, unknown>)
+          : null;
+      if (tMap) {
+        thinkingLevels = PI_ORDERED_THINKING_LEVELS.filter((lvl) => {
+          const mapped = tMap[lvl];
+          return mapped !== null && (lvl !== "xhigh" && lvl !== "max" ? true : mapped !== undefined);
+        });
+      } else {
+        thinkingLevels = ["low", "medium", "high", "xhigh"];
+      }
+    }
+    out.push({
+      value: id,
+      name,
+      ...(provider ? { description: provider } : {}),
+      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Parses `pi --list-models` tabular CLI output (`provider  model  context  max-out  thinking  images`).
+ */
+export function parsePiListModelsTable(raw: string): BridgeDiscoveredModel[] {
+  const out: BridgeDiscoveredModel[] = [];
+  const seen = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+    const trimmed = line.trim();
+    if (!trimmed || /^provider\s+model\b/i.test(trimmed) || /^[-─]+$/.test(trimmed)) continue;
+    const cols = trimmed.split(/\s+/);
+    if (cols.length < 2) continue;
+    const [provider, model, _ctx, _maxOut, thinking] = cols;
+    if (!provider || !model) continue;
+    const id = `${provider}/${model}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const reasoning = thinking?.toLowerCase() === "yes";
+    out.push({
+      value: id,
+      name: model,
+      description: provider,
+      ...(reasoning ? { thinkingLevels: ["low", "medium", "high", "xhigh"] } : {}),
+    });
+  }
+  return out;
+}
+
 export interface CliSpawnSpec {
   command: string;
   args: string[];
@@ -113,8 +382,44 @@ function resolveCliSpawnSpec(bin, cliArgs) {
 const TURN_META = "herdr-pocket/turn";
 const MAX_BRIDGE_IMAGES = 4;
 const MAX_BRIDGE_IMAGE_BASE64_CHARS = 1500000;
+const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8000;
+const CODEX_MODEL_LIST_PAGE_SIZE = 100;
+const CODEX_MODEL_LIST_MAX_PAGES = 20;
+const BRIDGE_MAX_DISCOVERED_MODELS = 2048;
+const PI_ORDERED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const sessions = new Map();
 let activeTurn = null;
+
+function killChildTree(child) {
+  if (!child) return;
+  try {
+    if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+  } catch {}
+  try {
+    child.kill("SIGKILL");
+  } catch {}
+}
+
+function cleanEffortList(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const out = [];
+  for (const item of raw) {
+    const val = typeof item === "string"
+      ? item.trim().toLowerCase()
+      : item && typeof item === "object"
+        ? String(item.reasoningEffort || item.effort || item.value || item.id || "").trim().toLowerCase()
+        : "";
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function disambiguateAliasLabel(alias, baseLabel, usedLabels) {
+  if (!usedLabels.has(baseLabel)) return baseLabel;
+  const tagged = baseLabel + " (" + alias + ")";
+  if (!usedLabels.has(tagged)) return tagged;
+  return alias;
+}
 
 function writeFrame(packet) {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n");
@@ -133,7 +438,7 @@ function emitUpdate(sessionId, update, turnId) {
 
 function detectVersion() {
   try {
-    const flag = kind === "codex-cli" ? "--version" : "--version";
+    const flag = "--version";
     const spec = resolveCliSpawnSpec(targetBin, [flag]);
     const res = spawnSync(spec.command, spec.args, {
       encoding: "utf8",
@@ -150,21 +455,441 @@ function detectVersion() {
   }
 }
 
-function readCodexConfiguredModel() {
+function readCodexConfigInfo() {
   try {
     const home = process.env.CODEX_HOME || join(process.env.HOME || homedir(), ".codex");
     const cfgPath = join(home, "config.toml");
-    if (!existsSync(cfgPath)) return null;
+    if (!existsSync(cfgPath)) return { home, model: null, catalogPath: null };
     const raw = readFileSync(cfgPath, "utf8");
     const m = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(raw);
-    return m && m[1].trim() ? m[1].trim() : null;
+    const cat = /^\s*model_catalog_json\s*=\s*["']([^"'\r\n]+)["']/m.exec(raw);
+    const userHome = process.env.HOME || homedir();
+    const rawCat = cat && cat[1].trim() ? cat[1].trim() : null;
+    const catalogPath = rawCat ? (rawCat.startsWith("~/") ? join(userHome, rawCat.slice(2)) : rawCat) : null;
+    return {
+      home,
+      model: m && m[1].trim() ? m[1].trim() : null,
+      catalogPath,
+    };
   } catch {
-    return null;
+    return { home: null, model: null, catalogPath: null };
   }
 }
 
-function defaultModelCatalog() {
+function readCodexLocalCatalogFiles(cfgInfo) {
+  const files = [];
+  if (cfgInfo.catalogPath) files.push(cfgInfo.catalogPath);
+  if (cfgInfo.home) files.push(join(cfgInfo.home, "models_cache.json"));
+  const out = [];
+  const seen = new Set();
+  for (const file of files) {
+    try {
+      if (!existsSync(file)) continue;
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      const models = Array.isArray(parsed && parsed.models) ? parsed.models : [];
+      for (const entry of models) {
+        if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+        if (!entry || typeof entry !== "object") continue;
+        const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        const name = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : slug;
+        const thinkingLevels = cleanEffortList(entry.supported_reasoning_levels);
+        out.push({
+          value: slug,
+          name,
+          ...(thinkingLevels ? { thinkingLevels } : {}),
+        });
+      }
+    } catch {}
+  }
+  return out;
+}
+
+function readClaudeSettingsModels() {
+  const out = [];
+  const seen = new Set();
+  try {
+    const cfgPath = join(process.env.HOME || homedir(), ".claude", "settings.json");
+    if (!existsSync(cfgPath)) return out;
+    const json = JSON.parse(readFileSync(cfgPath, "utf8"));
+    const envObj = json && typeof json.env === "object" && json.env ? json.env : {};
+    const push = (rawId, rawLabel) => {
+      if (typeof rawId !== "string") return;
+      const id = rawId.trim();
+      if (!id || id === "default" || /^sk-|^https?:\/\//i.test(id) || seen.has(id)) return;
+      seen.add(id);
+      const name = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : id;
+      out.push({ value: id, name });
+    };
+    push(json.model);
+    push(envObj.ANTHROPIC_MODEL);
+    const picker = json.modelPicker && typeof json.modelPicker === "object" ? json.modelPicker : null;
+    if (picker && Array.isArray(picker.options)) {
+      for (const item of picker.options) {
+        if (typeof item === "string") push(item);
+        else if (item && typeof item === "object") push(item.model || item.id, item.label);
+      }
+    }
+  } catch {}
+  return out;
+}
+
+function parseClaudeControlModels(models) {
+  const entries = models.filter((m) => m && typeof m === "object" && !Array.isArray(m) && m.disabled !== true);
+  const defaultEntry = entries.find((m) => typeof m.value === "string" && m.value.trim() === "default");
+  const defaultResolved = defaultEntry && typeof defaultEntry.resolvedModel === "string" && defaultEntry.resolvedModel.trim()
+    ? defaultEntry.resolvedModel.trim()
+    : null;
+  const out = [];
+  const seenIds = new Set();
+  const usedLabels = new Set();
+  const nonDefault = entries.filter((m) => String(m.value || "").trim() !== "default");
+
+  for (const entry of [...nonDefault, ...(defaultEntry ? [defaultEntry] : [])]) {
+    if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+    const val = typeof entry.value === "string" ? entry.value.trim() : "";
+    const resolved = typeof entry.resolvedModel === "string" && entry.resolvedModel.trim() ? entry.resolvedModel.trim() : null;
+    const id = resolved || val;
+    if (!id || id === "default" || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const displayName = typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : id;
+    const label = resolved && resolved !== val && val === "default" ? resolved : displayName;
+    usedLabels.add(label);
+    const description = typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
+    const thinkingLevels = entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+    out.push({
+      value: id,
+      name: label,
+      ...(description ? { description } : {}),
+      ...(defaultResolved && id === defaultResolved ? { isDefault: true } : {}),
+      ...(thinkingLevels ? { thinkingLevels } : {}),
+    });
+  }
+
+  for (const entry of nonDefault) {
+    if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+    const val = typeof entry.value === "string" ? entry.value.trim() : "";
+    if (!val || val === "default" || seenIds.has(val)) continue;
+    seenIds.add(val);
+    const rawLabel = typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : val;
+    const label = disambiguateAliasLabel(val, rawLabel, usedLabels);
+    usedLabels.add(label);
+    const description = typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
+    const thinkingLevels = entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+    out.push({
+      value: val,
+      name: label,
+      ...(description ? { description } : {}),
+      ...(thinkingLevels ? { thinkingLevels } : {}),
+    });
+  }
+  return out;
+}
+
+function probeClaudeLiveModels() {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const spec = resolveCliSpawnSpec(targetBin, [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+      ]);
+      child = spawn(spec.command, spec.args, {
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        detached: process.platform !== "win32",
+      });
+    } catch {
+      return resolve([]);
+    }
+    let settled = false;
+    let buf = "";
+    const finish = (models) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killChildTree(child);
+      resolve(models);
+    };
+    const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stderr.resume();
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{") || !line.includes("control_response")) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (
+            msg.type === "control_response" &&
+            msg.response &&
+            msg.response.subtype === "success" &&
+            msg.response.response &&
+            Array.isArray(msg.response.response.models)
+          ) {
+            return finish(parseClaudeControlModels(msg.response.response.models));
+          }
+        } catch {}
+      }
+    });
+    child.once("error", () => finish([]));
+    child.once("close", () => finish([]));
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          type: "control_request",
+          request_id: "hp-list-models",
+          request: { subtype: "list_models" },
+        }) + "\n",
+      );
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+function probeCodexAppServerModels() {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const spec = resolveCliSpawnSpec(targetBin, ["app-server"]);
+      child = spawn(spec.command, spec.args, {
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        detached: process.platform !== "win32",
+      });
+    } catch {
+      return resolve([]);
+    }
+    let settled = false;
+    let buf = "";
+    let nextId = 1;
+    const waiters = new Map();
+    const finish = (pages) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const w of waiters.values()) w.rej(new Error("closed"));
+      waiters.clear();
+      killChildTree(child);
+      resolve(pages);
+    };
+    const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
+    const callRpc = (method, params) =>
+      new Promise((res, rej) => {
+        if (settled) return rej(new Error("closed"));
+        const id = nextId++;
+        waiters.set(id, { res, rej });
+        try {
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        } catch (err) {
+          waiters.delete(id);
+          rej(err);
+        }
+      });
+    child.stdout.setEncoding("utf8");
+    child.stderr.resume();
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id !== undefined && waiters.has(msg.id)) {
+            const w = waiters.get(msg.id);
+            waiters.delete(msg.id);
+            if (msg.error) w.rej(msg.error);
+            else w.res(msg.result);
+          }
+        } catch {}
+      }
+    });
+    child.once("error", () => finish([]));
+    child.once("close", () => finish([]));
+
+    (async () => {
+      try {
+        await callRpc("initialize", { clientInfo: { name: "herdr-pocket", version: "1.0.0" } });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n");
+        const pages = [];
+        let cursor = null;
+        for (let page = 0; page < CODEX_MODEL_LIST_MAX_PAGES; page++) {
+          const res = await callRpc("model/list", {
+            limit: CODEX_MODEL_LIST_PAGE_SIZE,
+            includeHidden: false,
+            ...(cursor ? { cursor } : {}),
+          });
+          pages.push(res);
+          const next = res && typeof res.nextCursor === "string" && res.nextCursor.trim() ? res.nextCursor.trim() : null;
+          if (!next) break;
+          cursor = next;
+        }
+        finish(pages);
+      } catch {
+        finish([]);
+      }
+    })();
+  });
+}
+
+function probePiRpcModels() {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const spec = resolveCliSpawnSpec(targetBin, ["--mode", "rpc", "--no-session"]);
+      child = spawn(spec.command, spec.args, {
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        detached: process.platform !== "win32",
+      });
+    } catch {
+      return resolve([]);
+    }
+    let settled = false;
+    let buf = "";
+    const finish = (models) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killChildTree(child);
+      resolve(models);
+    };
+    const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stderr.resume();
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.type === "response" && msg.command === "get_available_models") {
+            const rawModels = (msg.data && Array.isArray(msg.data.models) ? msg.data.models : Array.isArray(msg.models) ? msg.models : []);
+            const out = [];
+            const seen = new Set();
+            for (const item of rawModels) {
+              if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+              if (!item || typeof item !== "object") continue;
+              const provider = typeof item.provider === "string" ? item.provider.trim() : "";
+              const rawId = typeof item.id === "string" ? item.id.trim() : "";
+              if (!rawId) continue;
+              const id = provider ? provider + "/" + rawId : rawId;
+              if (!id || seen.has(id)) continue;
+              seen.add(id);
+              const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+              let thinkingLevels;
+              if (item.reasoning === true) {
+                const tMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === "object" ? item.thinkingLevelMap : null;
+                thinkingLevels = tMap
+                  ? PI_ORDERED_THINKING_LEVELS.filter((lvl) => {
+                      const mapped = tMap[lvl];
+                      return mapped !== null && (lvl !== "xhigh" && lvl !== "max" ? true : mapped !== undefined);
+                    })
+                  : ["low", "medium", "high", "xhigh"];
+              }
+              out.push({
+                value: id,
+                name,
+                ...(provider ? { description: provider } : {}),
+                ...(thinkingLevels && thinkingLevels.length ? { thinkingLevels } : {}),
+              });
+            }
+            return finish(out);
+          }
+        } catch {}
+      }
+    });
+    child.once("error", () => finish([]));
+    child.once("close", () => finish([]));
+    try {
+      child.stdin.write(JSON.stringify({ id: "hp-models", type: "get_available_models" }) + "\n");
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+function probePiListModelsFallback() {
+  try {
+    const spec = resolveCliSpawnSpec(targetBin, ["--list-models"]);
+    const res = spawnSync(spec.command, spec.args, {
+      encoding: "utf8",
+      timeout: BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      shell: false,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+    const raw = String(res.stdout || "");
+    const out = [];
+    const seen = new Set();
+    for (const line of raw.split(/\r?\n/)) {
+      if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      const trimmed = line.trim();
+      if (!trimmed || /^provider\s+model\b/i.test(trimmed) || /^[-─]+$/.test(trimmed)) continue;
+      const cols = trimmed.split(/\s+/);
+      if (cols.length < 2) continue;
+      const [provider, model, _ctx, _maxOut, thinking] = cols;
+      if (!provider || !model) continue;
+      const id = provider + "/" + model;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const reasoning = thinking && thinking.toLowerCase() === "yes";
+      out.push({
+        value: id,
+        name: model,
+        description: provider,
+        ...(reasoning ? { thinkingLevels: ["low", "medium", "high", "xhigh"] } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function discoverModelCatalog() {
+  const probeLive = process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS === "1";
+
   if (kind === "claude-cli") {
+    const live = probeLive ? await probeClaudeLiveModels() : [];
+    const extra = readClaudeSettingsModels();
+    const merged = [...live];
+    const seen = new Set(merged.map((m) => m.value));
+    for (const item of extra) {
+      if (merged.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      if (!seen.has(item.value)) {
+        seen.add(item.value);
+        merged.push(item);
+      }
+    }
+    if (merged.length > 0) {
+      const def = merged.find((m) => m.isDefault) || merged[0];
+      return { defaultModel: def.value, options: merged };
+    }
     return {
       defaultModel: "claude-sonnet-4-6",
       options: [
@@ -174,26 +899,86 @@ function defaultModelCatalog() {
       ],
     };
   }
+
   if (kind === "codex-cli") {
-    const configured = readCodexConfiguredModel();
-    const list = [];
-    if (configured) list.push({ value: configured, name: configured });
-    for (const preset of [
-      { value: "gpt-5.4", name: "GPT-5.4" },
-      { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
-      { value: "o3", name: "o3" },
-    ]) {
-      if (!list.some((x) => x.value === preset.value)) list.push(preset);
+    const cfgInfo = readCodexConfigInfo();
+    const pages = probeLive ? await probeCodexAppServerModels() : [];
+    const out = [];
+    const seen = new Set();
+    for (const page of pages) {
+      const data = page && Array.isArray(page.data) ? page.data : [];
+      for (const item of data) {
+        if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+        if (!item || typeof item !== "object" || item.hidden === true) continue;
+        const id = String(item.model || item.id || "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const name = String(item.displayName || item.name || "").trim() || id;
+        const description = typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined;
+        const thinkingLevels = cleanEffortList(item.supportedReasoningEfforts);
+        out.push({
+          value: id,
+          name,
+          ...(description ? { description } : {}),
+          ...(item.isDefault === true ? { isDefault: true } : {}),
+          ...(thinkingLevels ? { thinkingLevels } : {}),
+        });
+      }
     }
-    return {
-      defaultModel: configured || list[0].value,
-      options: list,
-    };
+    if (out.length === 0) {
+      for (const localItem of readCodexLocalCatalogFiles(cfgInfo)) {
+        if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+        if (!seen.has(localItem.value)) {
+          seen.add(localItem.value);
+          out.push(localItem);
+        }
+      }
+    }
+    if (cfgInfo.model) {
+      const idx = out.findIndex((m) => m.value === cfgInfo.model);
+      if (idx > 0) {
+        const hit = out.splice(idx, 1)[0];
+        out.unshift({ ...hit, isDefault: true });
+      } else if (idx === -1) {
+        out.unshift({ value: cfgInfo.model, name: cfgInfo.model, isDefault: true });
+      } else if (idx === 0) {
+        out[0] = { ...out[0], isDefault: true };
+      }
+    }
+    if (out.length === 0 || (out.length === 1 && cfgInfo.model)) {
+      for (const preset of [
+        { value: "gpt-5.4", name: "GPT-5.4" },
+        { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+        { value: "o3", name: "o3" },
+      ]) {
+        if (!seen.has(preset.value)) {
+          seen.add(preset.value);
+          out.push(preset);
+        }
+      }
+    }
+    const def = cfgInfo.model || (out.find((m) => m.isDefault) || out[0]).value;
+    return { defaultModel: def, options: out };
+  }
+
+  // pi-cli
+  let piModels = probeLive ? await probePiRpcModels() : [];
+  if (probeLive && piModels.length === 0) piModels = probePiListModelsFallback();
+  if (piModels.length > 0) {
+    return { defaultModel: piModels[0].value, options: piModels };
   }
   return {
     defaultModel: "default",
     options: [{ value: "default", name: "Default Model" }],
   };
+}
+
+let cachedCatalogPromise = null;
+function getDiscoveredCatalog() {
+  if (!cachedCatalogPromise) {
+    cachedCatalogPromise = discoverModelCatalog();
+  }
+  return cachedCatalogPromise;
 }
 
 function buildConfigOptions(session) {
@@ -204,7 +989,12 @@ function buildConfigOptions(session) {
       name: "Model",
       type: "select",
       currentValue: session.model,
-      options: session.catalogOptions,
+      options: session.catalogOptions.map((o) => ({
+        value: o.value,
+        name: o.name,
+        ...(o.description ? { description: o.description } : {}),
+        ...(o.thinkingLevels && o.thinkingLevels.length ? { _meta: { thinkingLevels: o.thinkingLevels } } : {}),
+      })),
     },
     {
       id: "reasoning_effort",
@@ -219,6 +1009,18 @@ function buildConfigOptions(session) {
       ],
     },
   ];
+}
+
+function buildModelsPayload(session) {
+  return {
+    currentModelId: session.model,
+    availableModels: session.catalogOptions.map((o) => ({
+      modelId: o.value,
+      name: o.name,
+      ...(o.description ? { description: o.description } : {}),
+      ...(o.thinkingLevels && o.thinkingLevels.length ? { _meta: { thinkingLevels: o.thinkingLevels } } : {}),
+    })),
+  };
 }
 
 function killActiveChild() {
@@ -532,15 +1334,9 @@ function runPromptTurn(reqId, params) {
 }
 
 let cachedVersion = null;
-const rl = createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let frame;
-  try {
-    frame = JSON.parse(line);
-  } catch {
-    return;
-  }
+let frameQueue = Promise.resolve();
+
+async function handleFrame(frame) {
   const { id, method, params = {} } = frame;
   if (!method) return;
 
@@ -566,7 +1362,7 @@ rl.on("line", (line) => {
   }
 
   if (method === "session/new" || method === "session/load" || method === "session/resume") {
-    const cat = defaultModelCatalog();
+    const cat = await getDiscoveredCatalog();
     const requestedId = typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : "";
     const sessionId = method === "session/new" ? randomUUID() : (requestedId || randomUUID());
     const existing = sessions.get(sessionId);
@@ -586,6 +1382,7 @@ rl.on("line", (line) => {
     return ok(id, {
       sessionId,
       configOptions: buildConfigOptions(session),
+      models: buildModelsPayload(session),
     });
   }
 
@@ -626,19 +1423,32 @@ rl.on("line", (line) => {
     return ok(id);
   }
 
-  if (method === "session/cancel") {
+  if (method === "session/prompt") {
+    return runPromptTurn(id, params);
+  }
+
+  if (id !== undefined) fail(id, -32601, "Method not found");
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  // Never queue cancellation behind an in-flight async frame.
+  if (frame && frame.method === "session/cancel") {
+    const params = frame.params || {};
     if (activeTurn && (!params.sessionId || activeTurn.sessionId === params.sessionId)) {
       activeTurn.cancelled = true;
       killActiveChild();
     }
     return;
   }
-
-  if (method === "session/prompt") {
-    return runPromptTurn(id, params);
-  }
-
-  if (id !== undefined) fail(id, -32601, "Method not found");
+  frameQueue = frameQueue.then(() => handleFrame(frame)).catch(() => {});
 });
 
 process.stdin.on("close", () => {

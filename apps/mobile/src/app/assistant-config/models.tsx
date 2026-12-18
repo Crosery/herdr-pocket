@@ -7,12 +7,16 @@
  * visible action ("设为主"); reordering and removing live in the "调整顺序" mode.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, Stack } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ACP_EFFORT_STOPS,
+  ACP_INLINE_INITIAL_VISIBLE_MODELS,
+  ACP_INLINE_SEARCH_THRESHOLD,
+  ACP_PICKER_PAGE_INCREMENT,
+  filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
   formatUserModelDisplayName,
@@ -70,6 +74,8 @@ export default function ModelsScreen() {
   const running = useRef<{ stop: boolean } | null>(null);
   const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
   const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>([]);
+  const [acpModelSearch, setAcpModelSearch] = useState("");
+  const [acpModelVisibleLimit, setAcpModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
   const [scanningAcp, setScanningAcp] = useState(false);
   const [loadingAcpModels, setLoadingAcpModels] = useState(false);
   const [showAllHarnesses, setShowAllHarnesses] = useState(false);
@@ -102,8 +108,19 @@ export default function ModelsScreen() {
   }, [config?.executionMode, scanAcpHarnesses]);
 
   useEffect(() => {
+    setAcpModelSearch("");
+    setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS);
+  }, [activeAcpHarness]);
+
+  useEffect(() => {
     if (config?.executionMode !== "acp" || !activeAcpHarness) return;
     let cancelled = false;
+    const fromScan = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models;
+    if (fromScan && fromScan.length > 0) {
+      setAcpLiveModels(fromScan);
+      setLoadingAcpModels(false);
+      return;
+    }
     setLoadingAcpModels(true);
     void fetchAcpModels(activeAcpHarness, activeAcpDeviceId, false)
       .then((res) => {
@@ -118,7 +135,7 @@ export default function ModelsScreen() {
     return () => {
       cancelled = true;
     };
-  }, [activeAcpDeviceId, activeAcpHarness, config?.executionMode]);
+  }, [acpHarnesses, activeAcpDeviceId, activeAcpHarness, config?.executionMode]);
 
   const mergedAcpHarnesses = useMemo(() => mergeMobileAcpHarnesses(acpHarnesses), [acpHarnesses]);
   const readyAcpHarnesses = useMemo(() => mergedAcpHarnesses.filter((h) => h.available), [mergedAcpHarnesses]);
@@ -133,6 +150,15 @@ export default function ModelsScreen() {
   const acpModelChoices = useMemo(
     () => mergeAcpHarnessModelChoices(activeAcpHarness, acpLiveModels, activeAcpModel),
     [activeAcpHarness, activeAcpModel, acpLiveModels],
+  );
+  const windowedAcpModels = useMemo(
+    () =>
+      filterAndWindowAcpModels(acpModelChoices, {
+        query: acpModelSearch,
+        limit: acpModelVisibleLimit,
+        selectedId: activeAcpModel,
+      }),
+    [acpModelChoices, acpModelSearch, acpModelVisibleLimit, activeAcpModel],
   );
   const acpSupportsEffort = useMemo(
     () => getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
@@ -368,10 +394,29 @@ export default function ModelsScreen() {
               <View style={{ gap: 6 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                   <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
-                    本机智能体模型
+                    本机智能体模型{acpModelChoices.length > 0 ? `（${acpModelChoices.length}）` : ""}
                   </Text>
                   {loadingAcpModels ? <PocketSpinner size={12} /> : null}
                 </View>
+                {acpModelChoices.length > ACP_INLINE_SEARCH_THRESHOLD ? (
+                  <TextInput
+                    value={acpModelSearch}
+                    onChangeText={setAcpModelSearch}
+                    placeholder={`搜索 ${acpModelChoices.length} 个模型…`}
+                    placeholderTextColor={p.faint}
+                    style={{
+                      fontFamily: fonts.body,
+                      fontSize: 13,
+                      color: p.ink,
+                      backgroundColor: p.surface2,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                    }}
+                  />
+                ) : null}
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   <Pressable
                     disabled={busy}
@@ -404,8 +449,9 @@ export default function ModelsScreen() {
                       默认模型
                     </Text>
                   </Pressable>
-                  {acpModelChoices.slice(0, 8).map((m) => {
+                  {windowedAcpModels.items.map((m) => {
                     const selected = activeAcpModel === m.id;
+                    const displayLabel = m.label || formatUserModelDisplayName(m.id, { harnessId: activeAcpHarness });
                     return (
                       <Pressable
                         key={m.id}
@@ -419,7 +465,7 @@ export default function ModelsScreen() {
                                 acp: { ...config.acp, harness: activeAcpHarness, model: m.id },
                               });
                               setToast({
-                                text: `已选择 ${formatUserModelDisplayName(m.label || m.id, { harnessId: activeAcpHarness })}`,
+                                text: `已选择 ${displayLabel}`,
                               });
                             } catch (e) {
                               setToast({ text: (e as Error).message });
@@ -438,11 +484,28 @@ export default function ModelsScreen() {
                         }}
                       >
                         <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.accentText : p.ink }}>
-                          {formatUserModelDisplayName(m.label || m.id, { harnessId: activeAcpHarness })}
+                          {m.detail ? `${displayLabel} · ${m.detail}` : displayLabel}
                         </Text>
                       </Pressable>
                     );
                   })}
+                  {windowedAcpModels.truncated ? (
+                    <Pressable
+                      onPress={() => setAcpModelVisibleLimit((prev) => prev + ACP_PICKER_PAGE_INCREMENT)}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: radius.pill,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        backgroundColor: p.surface2,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>
+                        展开更多（剩余 {windowedAcpModels.remainingCount}）
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               </View>
 

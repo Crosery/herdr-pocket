@@ -2073,9 +2073,23 @@ export class Relay {
       }
       try {
         const result = await this.callHost(target.id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
+        const cached = this.lastAcpHarnessesByDevice.get(target.id);
+        if (result.models.length > 0 && cached) {
+          const hit = cached.harnesses.find((h) => h.id === harness);
+          if (hit) hit.models = result.models;
+        }
         sendJson(res, 200, { deviceId: target.id, ...result });
       } catch (e) {
-        sendJson(res, 200, { deviceId: target.id, harness, models: [], error: (e as Error).message });
+        const cachedModels = this.lastAcpHarnessesByDevice
+          .get(target.id)
+          ?.harnesses.find((h) => h.id === harness)?.models;
+        sendJson(res, 200, {
+          deviceId: target.id,
+          harness,
+          models: cachedModels ?? [],
+          ...(cachedModels?.length ? { stale: true } : {}),
+          error: (e as Error).message,
+        });
       }
       return;
     }

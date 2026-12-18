@@ -10,8 +10,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  ACP_PICKER_INITIAL_VISIBLE_MODELS,
+  ACP_PICKER_PAGE_INCREMENT,
+  ACP_PICKER_SEARCH_MAX_RESULTS,
   COMMON_ACP_HARNESS_CATALOG,
   clampThinkingLevel,
+  filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
   formatUserModelDisplayName,
@@ -109,8 +113,35 @@ export function AssistantUnifiedModelPopover({
   const [showUninstalledRail, setShowUninstalledRail] = useState(false);
   const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>({});
   const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState<number>(ACP_PICKER_INITIAL_VISIBLE_MODELS);
+  const [showAllSearchHits, setShowAllSearchHits] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const reqSeq = useRef(0);
+
+  useEffect(() => {
+    setVisibleLimit(ACP_PICKER_INITIAL_VISIBLE_MODELS);
+  }, [pane]);
+
+  useEffect(() => {
+    setShowAllSearchHits(false);
+  }, [query]);
+
+  // Combine models already returned by `fetchAcpHarnesses` with on-demand `fetchAcpModels` overrides
+  // so every harness's live models are immediately browsable and searchable without extra round-trips.
+  const effectiveLiveModelsByHarness = useMemo(() => {
+    const map: Record<string, readonly AcpModelOptionView[]> = {};
+    for (const h of harnesses) {
+      if (h.models && h.models.length > 0) {
+        map[h.id] = h.models;
+      }
+    }
+    for (const [id, models] of Object.entries(probedModelsByHarness)) {
+      if (models.length > 0 || !(map[id] && map[id]!.length > 0)) {
+        map[id] = models;
+      }
+    }
+    return map;
+  }, [harnesses, probedModelsByHarness]);
 
   useEffect(() => {
     if (!embedded) {
@@ -152,8 +183,9 @@ export function AssistantUnifiedModelPopover({
   useEffect(() => {
     if (!activePaneHarnessId) return;
     if (probedModelsByHarness[activePaneHarnessId] !== undefined) return;
+    if (activePaneHarness?.models && activePaneHarness.models.length > 0) return;
     void loadHarnessModels(activePaneHarnessId, false);
-  }, [activePaneHarnessId, loadHarnessModels, probedModelsByHarness]);
+  }, [activePaneHarness?.models, activePaneHarnessId, loadHarnessModels, probedModelsByHarness]);
 
   const railHarnesses = useMemo(() => {
     if (showUninstalledRail) return mergedHarnesses;
@@ -167,10 +199,19 @@ export function AssistantUnifiedModelPopover({
 
   const activeModelChoices = useMemo(() => {
     if (!activePaneHarnessId) return [];
-    const live = probedModelsByHarness[activePaneHarnessId] ?? [];
+    const live = effectiveLiveModelsByHarness[activePaneHarnessId] ?? [];
     const cur = currentAcpHarness === activePaneHarnessId ? currentAcpModel : undefined;
     return mergeAcpHarnessModelChoices(activePaneHarnessId, live, cur);
-  }, [activePaneHarnessId, currentAcpHarness, currentAcpModel, probedModelsByHarness]);
+  }, [activePaneHarnessId, currentAcpHarness, currentAcpModel, effectiveLiveModelsByHarness]);
+
+  const windowedActiveModels = useMemo(
+    () =>
+      filterAndWindowAcpModels(activeModelChoices, {
+        limit: visibleLimit,
+        selectedId: currentAcpHarness === activePaneHarnessId ? currentAcpModel : undefined,
+      }),
+    [activeModelChoices, activePaneHarnessId, currentAcpHarness, currentAcpModel, visibleLimit],
+  );
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -183,7 +224,7 @@ export function AssistantUnifiedModelPopover({
       detail: string;
     }> = [];
     for (const h of mergedHarnesses) {
-      const models = mergeAcpHarnessModelChoices(h.id, probedModelsByHarness[h.id] ?? []);
+      const models = mergeAcpHarnessModelChoices(h.id, effectiveLiveModelsByHarness[h.id] ?? []);
       const harnessMatched =
         h.label.toLowerCase().includes(trimmedQuery) ||
         h.id.toLowerCase().includes(trimmedQuery) ||
@@ -201,7 +242,8 @@ export function AssistantUnifiedModelPopover({
         if (
           harnessMatched ||
           m.label.toLowerCase().includes(trimmedQuery) ||
-          m.id.toLowerCase().includes(trimmedQuery)
+          m.id.toLowerCase().includes(trimmedQuery) ||
+          (m.detail?.toLowerCase().includes(trimmedQuery) ?? false)
         ) {
           acpHits.push({
             harness: h,
@@ -222,8 +264,14 @@ export function AssistantUnifiedModelPopover({
       const where = (a.where || "").toLowerCase();
       return title.includes(trimmedQuery) || where.includes(trimmedQuery) || (a.harness || "").toLowerCase().includes(trimmedQuery);
     });
-    return { acpHits: acpHits.slice(0, 18), apiHits, sessionHits: sessionHits.slice(0, 8) };
-  }, [cfg?.models, mergedHarnesses, onlineAgents, probedModelsByHarness, trimmedQuery]);
+    const visibleAcpHits = showAllSearchHits ? acpHits : acpHits.slice(0, ACP_PICKER_SEARCH_MAX_RESULTS);
+    return {
+      acpHits: visibleAcpHits,
+      totalAcpHits: acpHits.length,
+      apiHits,
+      sessionHits: sessionHits.slice(0, 8),
+    };
+  }, [cfg?.models, effectiveLiveModelsByHarness, mergedHarnesses, onlineAgents, showAllSearchHits, trimmedQuery]);
 
   const supportsEffort = useMemo(() => {
     if (pane === "api-models" || pane === "live-sessions") return false;
@@ -295,6 +343,7 @@ export function AssistantUnifiedModelPopover({
             title="重新检测这台电脑已安装的智能体"
             aria-label="重新检测智能体"
             onClick={() => {
+              setProbedModelsByHarness({});
               onRefreshHarnesses();
               if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
             }}
@@ -412,6 +461,16 @@ export function AssistantUnifiedModelPopover({
                       </button>
                     );
                   })}
+                  {searchResults.totalAcpHits > searchResults.acpHits.length ? (
+                    <button
+                      type="button"
+                      className="v3-ump-inline-action"
+                      data-testid="ump-search-show-all-btn"
+                      onClick={() => setShowAllSearchHits(true)}
+                    >
+                      显示全部 {searchResults.totalAcpHits} 个匹配模型
+                    </button>
+                  ) : null}
                 </>
               ) : null}
 
@@ -500,9 +559,14 @@ export function AssistantUnifiedModelPopover({
                   {activePaneHarness.authRequired
                     ? paneStatus.detailLabel
                     : activePaneHarness.available
-                      ? activePaneHarness.version
-                        ? `已就绪 · ${activePaneHarness.version}`
-                        : paneStatus.detailLabel
+                      ? [
+                          activePaneHarness.version ? `已就绪 · ${activePaneHarness.version}` : paneStatus.detailLabel,
+                          (effectiveLiveModelsByHarness[activePaneHarness.id]?.length ?? 0) > 0
+                            ? `${activeModelChoices.length} 个模型`
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
                       : activePaneHarness.probed
                         ? paneStatus.detailLabel
                         : scanningHarnesses
@@ -584,7 +648,7 @@ export function AssistantUnifiedModelPopover({
                     );
                   })()}
 
-                  {activeModelChoices.map((m) => {
+                  {windowedActiveModels.items.map((m) => {
                     const checked =
                       isAcpActive &&
                       currentAcpHarness === activePaneHarness.id &&
@@ -601,7 +665,7 @@ export function AssistantUnifiedModelPopover({
                       >
                         <ModelBrandIcon model={m.id} provider={activePaneHarness.id} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.label || m.id)}</span>
+                          <span className="v3-ump-row-title truncate">{m.label || m.id}</span>
                           {m.detail ? <span className="v3-ump-row-detail truncate">{m.detail}</span> : null}
                         </span>
                         <span className="v3-ump-row-check">
@@ -610,6 +674,27 @@ export function AssistantUnifiedModelPopover({
                       </button>
                     );
                   })}
+
+                  {windowedActiveModels.truncated ? (
+                    <div className="row wrap" style={{ gap: 6, padding: "6px 8px" }}>
+                      <button
+                        type="button"
+                        className="v3-ump-inline-action"
+                        data-testid="ump-models-load-more-btn"
+                        onClick={() => setVisibleLimit((prev) => prev + ACP_PICKER_PAGE_INCREMENT)}
+                      >
+                        展开更多（还有 {windowedActiveModels.remainingCount} 个）
+                      </button>
+                      <button
+                        type="button"
+                        className="v3-ump-inline-action"
+                        data-testid="ump-models-show-all-btn"
+                        onClick={() => setVisibleLimit(activeModelChoices.length)}
+                      >
+                        显示全部 {activeModelChoices.length} 个
+                      </button>
+                    </div>
+                  ) : null}
                 </>
               )}
             </>

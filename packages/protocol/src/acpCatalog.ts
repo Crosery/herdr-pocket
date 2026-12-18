@@ -32,6 +32,12 @@ export const ACP_CANCEL_RPC_TIMEOUT_MS = 5_000;
 /** Upper bounds for image blocks forwarded through `acp.prompt`. */
 export const ACP_MAX_PROMPT_IMAGES = 4;
 export const ACP_MAX_IMAGE_BASE64_CHARS = 1_500_000;
+/** Progressive-disclosure bounds for large (>500 model) ACP pickers so UI stays responsive while keeping 100% of models reachable. */
+export const ACP_PICKER_INITIAL_VISIBLE_MODELS = 60;
+export const ACP_PICKER_PAGE_INCREMENT = 120;
+export const ACP_PICKER_SEARCH_MAX_RESULTS = 60;
+export const ACP_INLINE_INITIAL_VISIBLE_MODELS = 24;
+export const ACP_INLINE_SEARCH_THRESHOLD = 12;
 
 export interface AcpProbeStatusPresentation {
   readonly label: string;
@@ -540,14 +546,74 @@ export function sanitizeAssistantBusyLabel(
   return cleaned;
 }
 
+function extractModelProviderDetail(id: string, rawLabel: string): { displayLabel: string; providerDetail?: string } {
+  // Handle JSON tuple IDs such as `["google","gemini-2.5-flash"]` (e.g. Prime ACP).
+  if (id.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(id);
+      if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+        const provider = parsed[0].trim();
+        const modelLeaf = parsed[1].trim();
+        if (rawLabel && rawLabel !== id && !rawLabel.includes("/")) {
+          const alreadyTagged = provider && rawLabel.toLowerCase().includes(`(${provider.toLowerCase()})`);
+          return { displayLabel: rawLabel, ...(provider && !alreadyTagged ? { providerDetail: provider } : {}) };
+        }
+        return {
+          displayLabel: formatUserModelDisplayName(modelLeaf, { fallback: modelLeaf }),
+          ...(provider ? { providerDetail: provider } : {}),
+        };
+      }
+    } catch {
+      // Not a JSON tuple; fall through to path parsing.
+    }
+  }
+
+  // Handle adapter labels formatted as `"Provider/Human Name"` (e.g. OpenCode/MiMo `"Google/Gemini 4 Neon"`).
+  if (rawLabel && rawLabel !== id && rawLabel.includes("/")) {
+    const firstSlash = rawLabel.indexOf("/");
+    const left = rawLabel.slice(0, firstSlash).trim();
+    const right = rawLabel.slice(firstSlash + 1).trim();
+    if (left && right) {
+      const displayLabel = right.includes("/")
+        ? formatUserModelDisplayName(right, { fallback: right })
+        : right;
+      return { displayLabel, providerDetail: left };
+    }
+  }
+
+  // Derive provider prefix from slash-delimited IDs (e.g. `openrouter/anthropic/claude-opus-5-5` -> `openrouter/anthropic`).
+  const lastSlash = id.lastIndexOf("/");
+  const idProvider = lastSlash > 0 ? id.slice(0, lastSlash).trim() : undefined;
+
+  if (rawLabel && rawLabel !== id && !rawLabel.includes("/")) {
+    return {
+      displayLabel: rawLabel,
+      ...(idProvider ? { providerDetail: idProvider } : {}),
+    };
+  }
+
+  return {
+    displayLabel: formatUserModelDisplayName(rawLabel || id, { fallback: id }),
+    ...(idProvider ? { providerDetail: idProvider } : {}),
+  };
+}
+
 /**
  * Merges live probed models over static seed models without duplicates.
- * Always keeps live-discovered models first (since they reflect the user's real account/config.toml),
- * followed by remaining seed models, plus any explicit `currentModel` not yet listed.
+ * When live models are returned from the host, they are authoritative for the user's account
+ * (seed fallbacks only populate the picker before a live scan completes or when offline).
+ * Preserves provider prefixes as `detail`, keeps `isDefault` & `thinkingLevels`, and always
+ * ensures any explicit `currentModel` remains selectable.
  */
 export function mergeAcpHarnessModelChoices(
   harnessId: string,
-  liveModels: ReadonlyArray<{ id: string; label?: string; description?: string; thinkingLevels?: readonly string[] }> = [],
+  liveModels: ReadonlyArray<{
+    id: string;
+    label?: string;
+    description?: string;
+    isDefault?: boolean;
+    thinkingLevels?: readonly string[];
+  }> = [],
   currentModel?: string | null,
 ): AcpSeedModelOption[] {
   const out: AcpSeedModelOption[] = [];
@@ -560,32 +626,94 @@ export function mergeAcpHarnessModelChoices(
     seen.add(id);
     const seedMatch = entry?.seedModels.find((s) => s.id.toLowerCase() === id.toLowerCase());
     const rawLabel = (m.label ?? "").trim();
-    const label =
-      rawLabel && rawLabel !== id && !rawLabel.includes("/")
-        ? rawLabel
-        : formatUserModelDisplayName(rawLabel || id, { harnessId, fallback: id });
+    const { displayLabel, providerDetail } = extractModelProviderDetail(id, rawLabel);
+    const label = displayLabel || formatUserModelDisplayName(rawLabel || id, { harnessId, fallback: id });
+    const desc = (m.description ?? "").trim();
+    const detail = desc
+      ? providerDetail && !desc.toLowerCase().includes(providerDetail.toLowerCase())
+        ? `${providerDetail} · ${desc}`
+        : desc
+      : providerDetail;
     const levels = m.thinkingLevels?.length ? m.thinkingLevels : seedMatch?.thinkingLevels;
     out.push({
       id,
       label,
-      ...(m.description ? { detail: m.description } : {}),
+      ...(detail ? { detail } : {}),
+      ...(m.isDefault ? { isDefault: true } : {}),
       ...(levels?.length ? { thinkingLevels: levels } : {}),
     });
   }
 
-  for (const seed of entry?.seedModels ?? []) {
-    if (seen.has(seed.id)) continue;
-    seen.add(seed.id);
-    out.push(seed);
+  // Only append static catalog seeds when no live models have been discovered yet,
+  // so accounts never see phantom unsupported models mixed into their real probed list.
+  if (out.length === 0) {
+    for (const seed of entry?.seedModels ?? []) {
+      if (seen.has(seed.id)) continue;
+      seen.add(seed.id);
+      out.push(seed);
+    }
   }
 
   const cur = (currentModel ?? "").trim();
   if (cur && cur !== "default" && !seen.has(cur)) {
+    const { displayLabel, providerDetail } = extractModelProviderDetail(cur, "");
     out.unshift({
       id: cur,
-      label: formatUserModelDisplayName(cur, { harnessId, fallback: cur }),
-      detail: "当前指定",
+      label: displayLabel || formatUserModelDisplayName(cur, { harnessId, fallback: cur }),
+      detail: providerDetail ? `${providerDetail} · 当前指定` : "当前指定",
     });
   }
   return out;
+}
+
+export interface AcpModelWindowResult<T extends AcpSeedModelOption = AcpSeedModelOption> {
+  readonly items: readonly T[];
+  readonly totalMatches: number;
+  readonly remainingCount: number;
+  readonly truncated: boolean;
+}
+
+/**
+ * Deterministic filter + progressive windowing for large ACP model lists (500+ models).
+ * Always matches against both `id`, `label`, and `detail` (so provider prefixes remain searchable),
+ * and ensures any currently selected model stays visible inside the active window.
+ */
+export function filterAndWindowAcpModels<T extends AcpSeedModelOption>(
+  models: readonly T[],
+  opts: { query?: string; limit?: number; selectedId?: string | null } = {},
+): AcpModelWindowResult<T> {
+  const q = (opts.query ?? "").trim().toLowerCase();
+  const matched = q
+    ? models.filter(
+        (m) =>
+          m.label.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          (m.detail?.toLowerCase().includes(q) ?? false),
+      )
+    : models;
+
+  const limit = opts.limit !== undefined && opts.limit > 0 ? opts.limit : matched.length;
+  if (matched.length <= limit) {
+    return {
+      items: matched,
+      totalMatches: matched.length,
+      remainingCount: 0,
+      truncated: false,
+    };
+  }
+
+  const slice = matched.slice(0, limit);
+  const selectedId = (opts.selectedId ?? "").trim();
+  if (selectedId && !slice.some((m) => m.id === selectedId)) {
+    const hit = matched.find((m) => m.id === selectedId);
+    if (hit) {
+      slice[slice.length - 1] = hit;
+    }
+  }
+  return {
+    items: slice,
+    totalMatches: matched.length,
+    remainingCount: Math.max(0, matched.length - slice.length),
+    truncated: true,
+  };
 }
