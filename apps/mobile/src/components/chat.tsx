@@ -69,6 +69,8 @@ import {
   markMobileTailStreaming,
   mergeEvents,
   prependOlderEvents,
+  resolveMobileOlderPageNext,
+  shouldTriggerMobileLoadOlder,
   prettyMaybeJson,
   pushModelSwitch,
   reconcileMobileSessionPage,
@@ -2564,6 +2566,7 @@ function SessionChatView({
   const [olderCursor, setOlderCursor] = useState<string | null | undefined>(() =>
     initialSwrEntry ? (initialSwrEntry.more ? initialSwrEntry.olderCursor : null) : undefined,
   );
+  const failedOlderCursorRef = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sessionEnded, setSessionEnded] = useState(() => initialSessionTrack.sessionEnded);
   const [sessionCleared, setSessionCleared] = useState(() => initialSessionTrack.sessionCleared);
@@ -2663,6 +2666,7 @@ function SessionChatView({
       next = swrHit && swrHit.events.length > 0 ? swrHit.events : liveEvents.length ? [] : liveEvents;
       setOlder([]);
       setOlderCursor(swrHit ? (swrHit.more ? swrHit.olderCursor : null) : undefined);
+      failedOlderCursorRef.current = null;
       setStreamState("connecting");
     }
     const page = qSync.pageEvents;
@@ -2674,6 +2678,7 @@ function SessionChatView({
       if (verdict.resetOlder) {
         setOlder([]);
         setOlderCursor(undefined);
+        failedOlderCursorRef.current = null;
       }
       next = verdict.events;
     }
@@ -3411,7 +3416,14 @@ function SessionChatView({
     }
     // CLI-P1-07: deduplicate overlapping older pages before prepending to avoid duplicate FlashList keys.
     setOlder((o) => prependOlderEvents(o, res.events));
-    const next = res.more ? res.nextBefore ?? res.events[0]?.pos ?? null : null;
+    const next = resolveMobileOlderPageNext({
+      more: res.more,
+      nextBefore: res.nextBefore,
+      beforeCursor: before,
+      eventCount: res.events.length,
+      fallbackPos: res.events[0]?.pos ?? null,
+    });
+    failedOlderCursorRef.current = null;
     setOlderCursor(next);
     return { next, count: res.events.length };
   }
@@ -3443,13 +3455,17 @@ function SessionChatView({
 
   async function loadOlder() {
     const first = events[0];
-    if (!more || !first?.pos || busyRef.current) return;
+    const cursor = olderCursor ?? q.data?.nextBefore ?? first?.pos ?? null;
+    if (!cursor || !shouldTriggerMobileLoadOlder({ more, busy: busyRef.current, cursor, failedCursor: failedOlderCursorRef.current })) {
+      return;
+    }
     busyRef.current = true;
     setLoadingOlder(true);
     try {
-      await fetchOlder(olderCursor ?? q.data?.nextBefore ?? first.pos, 120);
+      await fetchOlder(cursor, 120);
     } catch {
-      /* next scroll retries */
+      // Stop spinning on every onEndReached tick for the same failing cursor until cursor/session changes.
+      failedOlderCursorRef.current = cursor;
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setLoadingOlder(false);

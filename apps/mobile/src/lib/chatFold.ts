@@ -1675,9 +1675,65 @@ export function combineOlderAndLiveEvents(older: ConvEvent[], liveEvents: ConvEv
   return isMonotonicConvEvents(combined) ? combined : combined.sort(compareConvEvents);
 }
 
+/** Determines the next older pagination cursor and stops cleanly on empty or non-advancing pages. */
+export function resolveMobileOlderPageNext(input: {
+  more?: boolean;
+  nextBefore?: string | null;
+  beforeCursor?: string | null;
+  eventCount: number;
+  fallbackPos?: string | null;
+}): string | null {
+  if (!input.more || input.eventCount <= 0) return null;
+  const rawNext = typeof input.nextBefore === "string" && input.nextBefore.trim() ? input.nextBefore.trim() : null;
+  const rawFallback = typeof input.fallbackPos === "string" && input.fallbackPos.trim() ? input.fallbackPos.trim() : null;
+  const candidate = rawNext ?? rawFallback;
+  if (!candidate) return null;
+  if (typeof input.beforeCursor === "string" && candidate === input.beforeCursor.trim()) return null;
+  return candidate;
+}
+
+/** Guards Mobile `onEndReached` history paging against duplicate requests and failed-cursor retry storms. */
+export function shouldTriggerMobileLoadOlder(input: {
+  more?: boolean;
+  busy: boolean;
+  cursor: string | null | undefined;
+  failedCursor: string | null | undefined;
+}): boolean {
+  if (!input.more || input.busy) return false;
+  const cursor = typeof input.cursor === "string" ? input.cursor.trim() : "";
+  if (!cursor) return false;
+  if (typeof input.failedCursor === "string" && input.failedCursor.trim() === cursor) return false;
+  return true;
+}
+
 /** Deduplicates overlapping/retried older pagination batches before prepending (CLI-P1-07). */
 export function prependOlderEvents(prevOlder: ConvEvent[], incoming: ConvEvent[]): ConvEvent[] {
   if (incoming.length === 0) return prevOlder;
+  if (prevOlder.length > 0 && isMonotonicConvEvents(incoming) && compareConvEvents(incoming[incoming.length - 1]!, prevOlder[0]!) < 0) {
+    // Fast O(N) disjoint monotonic prepend: avoids re-sorting all loaded history and keeps prevOlder refs intact.
+    const prevIds = new Set<string>();
+    const prevSem = new Set<string>();
+    for (let i = 0; i < prevOlder.length; i += 1) {
+      const e = prevOlder[i]!;
+      prevIds.add(e.id);
+      const sk = convEventSemanticKey(e);
+      if (sk) prevSem.add(sk);
+    }
+    let clean = true;
+    const incomingIds = new Set<string>();
+    const incomingSem = new Set<string>();
+    for (let i = 0; i < incoming.length; i += 1) {
+      const e = incoming[i]!;
+      const sk = convEventSemanticKey(e);
+      if (prevIds.has(e.id) || incomingIds.has(e.id) || (sk && (prevSem.has(sk) || incomingSem.has(sk)))) {
+        clean = false;
+        break;
+      }
+      incomingIds.add(e.id);
+      if (sk) incomingSem.add(sk);
+    }
+    if (clean) return [...incoming, ...prevOlder];
+  }
   const seenIds = new Set<string>();
   const seenSem = new Set<string>();
   const out: ConvEvent[] = [];

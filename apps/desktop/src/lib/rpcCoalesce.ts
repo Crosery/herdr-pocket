@@ -94,8 +94,18 @@ export function createReadCoalescer(now: () => number = Date.now) {
     }
   }
 
+  function shouldCoalesce(method: string, params: unknown): boolean {
+    if (COALESCED_READ_METHODS.has(method)) return true;
+    // Paginated `session.events` pages with an explicit `before` cursor are immutable history reads.
+    if (method === "session.events" && params && typeof params === "object") {
+      const before = (params as { before?: unknown }).before;
+      return typeof before === "string" && before.trim().length > 0;
+    }
+    return false;
+  }
+
   function run<T>(to: string, method: string, params: unknown, exec: () => Promise<T>): Promise<T> {
-    if (!COALESCED_READ_METHODS.has(method)) return exec();
+    if (!shouldCoalesce(method, params)) return exec();
     const key = stableKey(to, method, params);
     const pending = inflight.get(key);
     if (pending) return pending as Promise<T>;

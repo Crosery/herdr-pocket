@@ -507,6 +507,31 @@ export function shouldSkipWsStallPenaltyForLongRpc(input: DirectWsLongRpcTimeout
   return freshPong || freshBidirectionalSinceStart;
 }
 
+export interface DirectLocalLongRpcDeferInput {
+  transportKind: "ws" | "webrtc";
+  linkKind: DirectLinkKind;
+  method: RpcMethod;
+  wsOpen: boolean;
+  missedPongs: number;
+  bufferedBytes: number;
+}
+
+/**
+ * On an open `127.0.0.1` loopback WS link with a low send buffer, slow backend read/scan RPC
+ * timeouts (`session.events`, `session.children`, etc.) must NOT evict the loopback socket before
+ * the dedicated ping/pong watchdog hits `MISSED_PONG_LIMIT`. Prevents local history scrolls from
+ * falsely tearing down `127.0.0.1` and looping through reconnect + full stream resync storms.
+ */
+export function shouldDeferLocalLongRpcEvictionToPing(input: DirectLocalLongRpcDeferInput): boolean {
+  if (input.transportKind !== "ws") return false;
+  if (input.linkKind !== "local") return false;
+  if (!WEBRTC_LONG_SERVER_METHODS.has(input.method)) return false;
+  if (!input.wsOpen) return false;
+  if (input.missedPongs >= MISSED_PONG_LIMIT) return false;
+  if (input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
+  return true;
+}
+
 export interface DirectRelayFailoverInput {
   linkKind: DirectLinkKind;
   linkOpen: boolean;
@@ -2734,7 +2759,26 @@ export class DirectLink {
             `long backend RPC ${method} timed out on healthy ${this.displayAddr} (${this.linkKind}, appRtt=${this.rttMs ?? "n/a"}ms, buf=${buffered}B); keeping direct link open and probing liveness`,
           );
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
-          this.sendPing(true);
+          // On local loopback, use a non-urgent ping so repeated slow reads never keep resetting an in-flight pongTimer.
+          this.sendPing(this.linkKind !== "local");
+          return;
+        }
+        if (
+          shouldDeferLocalLongRpcEvictionToPing({
+            transportKind: this.transportKind,
+            linkKind: this.linkKind,
+            method,
+            wsOpen: this.open,
+            missedPongs: this.missedPongs,
+            bufferedBytes: buffered,
+          })
+        ) {
+          logger.info(
+            "link.direct",
+            `long backend RPC ${method} timed out on open ${this.displayAddr} (local, missedPongs=${this.missedPongs}, buf=${buffered}B); deferring teardown to ping/pong watchdog`,
+          );
+          reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
+          this.sendPing(false);
           return;
         }
         this.consecutiveTimeouts += 1;

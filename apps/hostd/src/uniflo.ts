@@ -109,6 +109,19 @@ const LOOPBACK_HTTP_AGENT = new http.Agent({
 LOOPBACK_HTTP_AGENT.on("free", (socket) => {
   socket.unref?.();
 });
+/** Separate bounded keep-alive pool so background scans never starve interactive history scroll-up. */
+const LOOPBACK_BACKGROUND_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  maxSockets: 6,
+  keepAliveMsecs: 30_000,
+});
+LOOPBACK_BACKGROUND_HTTP_AGENT.on("free", (socket) => {
+  socket.unref?.();
+});
+/** Yield point during multi-step Antigravity full-transcript hydration so WS heartbeats keep firing. */
+const HYDRATION_YIELD_LINE_BYTES = 128 * 1024;
+/** Maximum cached immutable `before` pagination pages retained independently of live head SSE ticks. */
+const HISTORY_EVENTS_CACHE_MAX = 64;
 
 function shouldUseKeepAliveHttp(url: string): boolean {
   return url.startsWith("http://") && globalThis.fetch === NATIVE_FETCH;
@@ -137,9 +150,10 @@ function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: string):
 
 function httpGetText(
   url: string,
-  opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
+  opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; priority?: "interactive" | "background" },
   retried = false,
 ): Promise<{ ok: boolean; status: number; body: string }> {
+  const agent = opts.priority === "background" ? LOOPBACK_BACKGROUND_HTTP_AGENT : LOOPBACK_HTTP_AGENT;
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
       const err = new Error("This operation was aborted");
@@ -174,7 +188,7 @@ function httpGetText(
       url,
       {
         method: "GET",
-        agent: LOOPBACK_HTTP_AGENT,
+        agent,
         headers: opts.headers,
       },
       (res) => {
@@ -1281,6 +1295,9 @@ export async function hydrateAntigravityEventsAsync(
             const raw = slot === "r" ? obj.thinking : obj.content;
             if (typeof raw === "string") fullText = raw;
           }
+          if (loc.length >= HYDRATION_YIELD_LINE_BYTES) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
         } catch {
           fullText = null;
         }
@@ -1911,6 +1928,9 @@ export class UnifloAdapter {
     }
   >();
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
+  /** Separate LRU cache & single-flight map for immutable `before` history pages (survives live SSE head ticks). */
+  private historyEventsCache = new Map<string, { events: ConvEvent[]; more: boolean; nextBefore: string | null }>();
+  private historyEventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
   private nextEventsEpoch = 0;
   private evictedEventsEpochFloor = 0;
@@ -2029,6 +2049,8 @@ export class UnifloAdapter {
     this.workerIdentities.clear();
     this.eventsCache.clear();
     this.eventsInflight.clear();
+    this.historyEventsCache.clear();
+    this.historyEventsInflight.clear();
     this.globalEventsEpoch = ++this.nextEventsEpoch;
     this.eventsEpoch.clear();
     this.sourcePathCache.clear();
@@ -2036,6 +2058,7 @@ export class UnifloAdapter {
     this.seenWatermarkEventIds.clear();
     this.partialWatermarkFirstPos.clear();
     destroyLoopbackAgentSocketsForBase(LOOPBACK_HTTP_AGENT, this.base);
+    destroyLoopbackAgentSocketsForBase(LOOPBACK_BACKGROUND_HTTP_AGENT, this.base);
   }
 
   private getOrCreateSeenWatermarkSet(sessionKey: string): Set<string> {
@@ -2352,6 +2375,8 @@ export class UnifloAdapter {
       this.globalEventsEpoch = ++this.nextEventsEpoch;
       this.eventsCache.clear();
       this.eventsInflight.clear();
+      this.historyEventsCache.clear();
+      this.historyEventsInflight.clear();
       this.lastSubRefreshAt = 0;
       this.subSessionsLoaded = false;
       this.subSessionsTruncated = false;
@@ -2787,7 +2812,7 @@ export class UnifloAdapter {
 
   private async requestText(
     url: string,
-    opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal } = {},
+    opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; priority?: "interactive" | "background" } = {},
   ): Promise<{ ok: boolean; status: number; body: string }> {
     if (shouldUseKeepAliveHttp(url)) {
       return httpGetText(url, opts);
@@ -2802,10 +2827,11 @@ export class UnifloAdapter {
     return { ok: res.ok, status: res.status, body };
   }
 
-  private async get(path: string): Promise<any> {
+  private async get(path: string, priority: "interactive" | "background" = "interactive"): Promise<any> {
     const res = await this.requestText(this.base + path, {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
       timeoutMs: UNIFLO_GET_TIMEOUT_MS,
+      priority,
     });
     if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
     return JSON.parse(res.body);
@@ -4043,12 +4069,28 @@ export class UnifloAdapter {
     sessionKey: string,
     limit = 80,
     before?: string,
-    opts?: { bypassCache?: boolean },
+    opts?: { bypassCache?: boolean; priority?: "interactive" | "background" },
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
     const clampedLimit = Math.min(Math.max(limit, 1), 300);
     const cacheable = !before;
     const bypassCache = Boolean(opts?.bypassCache);
+    const priority = opts?.priority ?? "interactive";
     const cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
+    const useHistoryCache = !cacheable && priority === "interactive";
+    if (!cacheable) {
+      if (useHistoryCache && !bypassCache) {
+        const cachedHistory = this.historyEventsCache.get(cacheKey);
+        if (cachedHistory) {
+          this.historyEventsCache.delete(cacheKey);
+          this.historyEventsCache.set(cacheKey, cachedHistory);
+          return cachedHistory;
+        }
+      }
+      if (useHistoryCache) {
+        const inflightHistory = this.historyEventsInflight.get(cacheKey);
+        if (inflightHistory) return inflightHistory;
+      }
+    }
     // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
     // on every new chat event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
     // across `term <-> chat` flips and hover prefetches.
@@ -4111,14 +4153,16 @@ export class UnifloAdapter {
         }
       }
     }
-    const inflight = this.eventsInflight.get(cacheKey);
-    if (inflight) return inflight;
+    if (cacheable) {
+      const inflight = this.eventsInflight.get(cacheKey);
+      if (inflight) return inflight;
+    }
 
     const startEpoch = this.nextEventsEpoch;
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
-      const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`);
+      const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
       let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
       if (
         sessionKey.startsWith("antigravity:") &&
@@ -4132,6 +4176,18 @@ export class UnifloAdapter {
         more: r.next_before !== null && r.next_before !== undefined,
         nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
       };
+      if (!cacheable) {
+        if (useHistoryCache && result.events.length > 0 && result.nextBefore !== before) {
+          this.historyEventsCache.delete(cacheKey);
+          this.historyEventsCache.set(cacheKey, result);
+          while (this.historyEventsCache.size > HISTORY_EVENTS_CACHE_MAX) {
+            const oldest = this.historyEventsCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.historyEventsCache.delete(oldest);
+          }
+        }
+        return result;
+      }
       // Missing keys include evicted sessions. Never let their old reads seed shared state.
       const invalidatedAt = this.eventsEpoch.get(sessionKey) ?? this.evictedEventsEpochFloor;
       if (cacheable && startEpoch >= Math.max(this.globalEventsEpoch, invalidatedAt)) {
@@ -4174,6 +4230,19 @@ export class UnifloAdapter {
       }
       return result;
     };
+
+    if (!cacheable) {
+      if (!useHistoryCache) {
+        return fetchPage();
+      }
+      const p = fetchPage().finally(() => {
+        if (this.historyEventsInflight.get(cacheKey) === p) {
+          this.historyEventsInflight.delete(cacheKey);
+        }
+      });
+      this.historyEventsInflight.set(cacheKey, p);
+      return p;
+    }
 
     const p = fetchPage().finally(() => {
       if (this.eventsInflight.get(cacheKey) === p) {
