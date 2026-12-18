@@ -418,6 +418,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
 
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
+    let res: RpcResult<"acp.prompt">;
     try {
       const promptPromise = deps.callAcpPrompt(
         hostDev.id,
@@ -437,7 +438,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         },
         deps.timeoutMs + 5_000,
       );
-      const res = await (req.signal
+      res = await (req.signal
         ? new Promise<RpcResult<"acp.prompt">>((resolve, reject) => {
             onAbort = () => {
               if (!cancelSent) {
@@ -456,88 +457,94 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
             promptPromise.then(resolve, reject);
           })
         : promptPromise);
-
-      if (res.ok && res.text.trim()) {
-        const effectiveHarness = res.usedHarness ?? cfg.harness;
-        deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
-
-        const acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
-        if (res.fellBack && res.usedHarness) {
-          const friendlyFallback = formatUserModelDisplayName(res.usedModel, {
-            harnessId: res.usedHarness,
-            fallback: res.usedHarness,
-          });
-          acpSteps.unshift(`自动切换至 ${friendlyFallback}`);
-        }
-        const usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}`;
-        deps.onEvent?.(
-          "info",
-          `acp.prompt ok on ${hostDev.name} via ${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}${res.fellBack ? ` (fallback: ${res.fallbackReason ?? "yes"})` : ""}`,
-        );
-        if (acpSteps.length > 0) {
-          deps.onAcpSteps?.(acpSteps);
-        }
-
-        const parsed =
-          req.toolChoice === "none"
-            ? { calls: [], cleanText: res.text }
-            : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
-
-        if (parsed.calls.length > 0) {
-          const content: ContentBlock[] = [];
-          if (parsed.cleanText.trim()) {
-            content.push({ type: "text", text: parsed.cleanText.trim() });
-          }
-          content.push(...parsed.calls);
-          return {
-            model: usedModelLabel,
-            stopReason: "tool_use",
-            ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-            content,
-          };
-        }
-
-        if (emittedSafeLen === 0) {
-          req.onText?.(res.text);
-        } else if (res.text.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && res.text.length > emittedSafeLen) {
-          req.onText?.(res.text.slice(emittedSafeLen));
-        }
-        return {
-          model: usedModelLabel,
-          stopReason: "end_turn",
-          ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-          content: [{ type: "text", text: res.text }],
-        };
-      }
-
-      if (res.fallbackToModelMode === true && cfg.fallbackToModel !== false && deps.fallbackLlm) {
-        deps.onEvent?.(
-          "warn",
-          `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
-        );
-        fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
-      }
-
-      throw new Error(formatAcpFailureMessage(res, cfg.harness));
-    } catch (err) {
+    } catch (rpcErr) {
       if (req.signal?.aborted) {
-        throw err instanceof Error ? err : new Error("cancelled");
+        throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
       }
-      if (cfg.fallbackToModel !== false && deps.fallbackLlm && !(err instanceof Error && /permission_required|auth_required|cancelled/.test(err.message))) {
+      if (
+        cfg.fallbackToModel !== false &&
+        deps.fallbackLlm &&
+        !(rpcErr instanceof Error && /permission_required|auth_required|cancelled/.test(rpcErr.message))
+      ) {
         deps.onEvent?.(
           "warn",
-          `ACP prompt failed (${clip((err as Error).message, 160)}); falling back to relay model mode`,
+          `ACP prompt failed (${clip((rpcErr as Error).message, 160)}); falling back to relay model mode`,
         );
         fellBackToHttpLlm = true;
         return deps.fallbackLlm(req);
       }
-      throw err;
+      throw rpcErr;
     } finally {
       if (onAbort && req.signal) {
         req.signal.removeEventListener("abort", onAbort);
       }
       unregister?.();
     }
+
+    if (res.ok && res.text.trim()) {
+      const effectiveHarness = res.usedHarness ?? cfg.harness;
+      deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
+
+      const acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
+      if (res.fellBack && res.usedHarness) {
+        const friendlyFallback = formatUserModelDisplayName(res.usedModel, {
+          harnessId: res.usedHarness,
+          fallback: res.usedHarness,
+        });
+        acpSteps.unshift(`自动切换至 ${friendlyFallback}`);
+      }
+      const usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}`;
+      deps.onEvent?.(
+        "info",
+        `acp.prompt ok on ${hostDev.name} via ${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}${res.fellBack ? ` (fallback: ${res.fallbackReason ?? "yes"})` : ""}`,
+      );
+      if (acpSteps.length > 0) {
+        deps.onAcpSteps?.(acpSteps);
+      }
+
+      const parsed =
+        req.toolChoice === "none"
+          ? { calls: [], cleanText: res.text }
+          : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
+
+      if (parsed.calls.length > 0) {
+        const content: ContentBlock[] = [];
+        if (parsed.cleanText.trim()) {
+          content.push({ type: "text", text: parsed.cleanText.trim() });
+        }
+        content.push(...parsed.calls);
+        return {
+          model: usedModelLabel,
+          stopReason: "tool_use",
+          ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
+          content,
+        };
+      }
+
+      if (emittedSafeLen === 0) {
+        req.onText?.(res.text);
+      } else if (res.text.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && res.text.length > emittedSafeLen) {
+        req.onText?.(res.text.slice(emittedSafeLen));
+      }
+      return {
+        model: usedModelLabel,
+        stopReason: "end_turn",
+        ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
+        content: [{ type: "text", text: res.text }],
+      };
+    }
+
+    if (res.fallbackToModelMode === true && cfg.fallbackToModel !== false && deps.fallbackLlm) {
+      deps.onEvent?.(
+        "warn",
+        `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
+      );
+      fellBackToHttpLlm = true;
+      return deps.fallbackLlm(req);
+    }
+
+    // Thrown outside the RPC transport try/catch so explicit non-retryable responses
+    // (fallbackToModelMode !== true) never fall back silently to the Relay model.
+    throw new Error(formatAcpFailureMessage(res, cfg.harness));
   };
 }

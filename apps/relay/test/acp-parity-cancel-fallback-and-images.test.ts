@@ -146,6 +146,41 @@ describe("ACP relay parity: acp.cancel wiring, explicit fallbackToRelayModel, pe
     );
     assert.deepEqual(seenFallbackFlags, [false, true]);
     assert.equal(fallbackInvoked, false, "non-retryable permission_required must NOT silently fall back to cloud model");
+
+    // Regression: protocol_error / harness_unavailable / output_limit with fallbackToModelMode=false
+    // must NEVER be caught by the RPC transport catch block and silently replayed on cloud LLM.
+    for (const nonRetryableReason of ["protocol_error", "harness_unavailable", "output_limit"]) {
+      let fallbackCalls = 0;
+      const llmExplicitNoFallback = createAcpBackedLlm({
+        sessionKey: "assistant:main",
+        timeoutMs: 5_000,
+        getAcpConfig: () => ({ harness: "claude", fallbackToModel: true }),
+        resolveHostDevice: () => hostDevice,
+        callAcpPrompt: async () => ({
+          ok: false,
+          text: "",
+          reason: nonRetryableReason,
+          error: nonRetryableReason === "protocol_error" ? "failed after side effect" : nonRetryableReason,
+          fallbackToModelMode: false,
+        }),
+        fallbackLlm: async () => {
+          fallbackCalls += 1;
+          return { model: "cloud", stopReason: "end_turn", content: [{ type: "text", text: "cloud" }] };
+        },
+      });
+      await assert.rejects(() =>
+        llmExplicitNoFallback({
+          system: "sys",
+          messages: [{ role: "user", content: "run once" }],
+          tools: [],
+        }),
+      );
+      assert.equal(
+        fallbackCalls,
+        0,
+        `fallbackToModelMode=false with reason=${nonRetryableReason} must NEVER silently replay on cloud LLM`,
+      );
+    }
   });
 
   test("forwards real validated image blocks in acp.prompt params instead of only text stubs", async () => {

@@ -517,6 +517,75 @@ describe("ACP parity: isolated probe pool, spawn-time timeout, true LRU, status 
     }
   });
 
+  test("claude-cli bridge never duplicates streamed thinking or text across stream_event -> assistant -> result and preserves subsequent message_start text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-acp-claude-dedup-"));
+    writeFakeCli(
+      dir,
+      "claude",
+      `
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("2.1.330"); process.exit(0); }
+      const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+      // Message 1: streamed thinking + streamed text + finalized assistant block + result
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "message_start", message: { id: "msg_1" } } });
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 1 " } } });
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "plan." } } });
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hello " } } });
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "content_block_delta", delta: { type: "text_delta", text: "world." } } });
+      emit({
+        type: "assistant",
+        session_id: "c-dedup-1",
+        message: {
+          id: "msg_1",
+          content: [
+            { type: "thinking", thinking: "Step 1 plan." },
+            { type: "tool_use", id: "tu_1", name: "Read" },
+            { type: "text", text: "Hello world." },
+          ],
+        },
+      });
+      // Message 2 after tool_use: message_start resets per-message flags so non-delta assistant text still emits once
+      emit({ type: "stream_event", session_id: "c-dedup-1", event: { type: "message_start", message: { id: "msg_2" } } });
+      emit({
+        type: "assistant",
+        session_id: "c-dedup-1",
+        message: {
+          id: "msg_2",
+          content: [
+            { type: "thinking", thinking: "Step 2 check." },
+            { type: "text", text: " Done!" },
+          ],
+        },
+      });
+      emit({ type: "result", subtype: "success", session_id: "c-dedup-1", result: "Hello world. Done!" });
+      `,
+    );
+
+    const runner = new AcpAssistantRunner({
+      env: { PATH: dir, HOME: dir },
+      harnesses: ACP_HARNESSES.filter((h) => h.id === "claude"),
+    });
+    try {
+      const thoughts: string[] = [];
+      const deltas: string[] = [];
+      const res = await runner.runPromptWithFallback({
+        harness: "claude",
+        sessionKey: "c-dedup",
+        cwd: dir,
+        prompt: "dedup check",
+        onReasoning: (t) => thoughts.push(t),
+        onDelta: (d) => deltas.push(d),
+      });
+      assert.equal(res.ok, true);
+      assert.equal(thoughts.join(""), "Step 1 plan.Step 2 check.", "thinking must not be duplicated between stream_event and assistant");
+      assert.equal(deltas.join(""), "Hello world. Done!", "text must not be duplicated and msg_2 non-delta text must still emit");
+      assert.equal(res.text, "Hello world. Done!");
+    } finally {
+      await runner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("interactive onPermissionRequest approves execute request without killing the turn, and vision peer receives native image blocks", async () => {
     const f = makeFixture([makeHarness("vision", "vision")]);
     try {

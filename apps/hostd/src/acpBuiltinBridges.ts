@@ -383,6 +383,10 @@ function runPromptTurn(reqId, params) {
     child,
     cancelled: false,
     emittedText: false,
+    emittedThought: false,
+    msgStreamedText: false,
+    msgStreamedThought: false,
+    activeStreamMsgId: null,
     stderrTail: "",
     stdoutBuf: "",
   };
@@ -395,6 +399,7 @@ function runPromptTurn(reqId, params) {
   }
   function emitThought(chunk) {
     if (!chunk) return;
+    state.emittedThought = true;
     emitUpdate(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: chunk } }, turnMeta);
   }
   function emitTool(id, title, status = "completed", toolKind = "read") {
@@ -414,16 +419,34 @@ function runPromptTurn(reqId, params) {
 
     if (kind === "claude-cli") {
       if (typeof ev.session_id === "string" && ev.session_id) session.upstreamId = ev.session_id;
-      if (ev.type === "stream_event" && ev.event && ev.event.type === "content_block_delta") {
-        const delta = ev.event.delta || {};
-        if (delta.type === "text_delta" && typeof delta.text === "string") emitText(delta.text);
-        else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") emitThought(delta.thinking);
+      if (ev.type === "stream_event" && ev.event && typeof ev.event === "object") {
+        if (ev.event.type === "message_start") {
+          state.msgStreamedText = false;
+          state.msgStreamedThought = false;
+          state.activeStreamMsgId =
+            ev.event.message && typeof ev.event.message.id === "string" && ev.event.message.id
+              ? ev.event.message.id
+              : null;
+        } else if (ev.event.type === "content_block_delta") {
+          const delta = ev.event.delta || {};
+          if (delta.type === "text_delta" && typeof delta.text === "string") {
+            state.msgStreamedText = true;
+            emitText(delta.text);
+          } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            state.msgStreamedThought = true;
+            emitThought(delta.thinking);
+          }
+        }
       } else if (ev.type === "assistant" && ev.message && Array.isArray(ev.message.content)) {
+        const msgId = typeof ev.message.id === "string" && ev.message.id ? ev.message.id : null;
+        const sameStreamMsg = !msgId || !state.activeStreamMsgId || msgId === state.activeStreamMsgId;
+        const skipThought = sameStreamMsg && state.msgStreamedThought;
+        const skipText = sameStreamMsg && state.msgStreamedText;
         for (const block of ev.message.content) {
           if (!block || typeof block !== "object") continue;
-          if (block.type === "thinking" && typeof block.thinking === "string") emitThought(block.thinking);
+          if (block.type === "thinking" && typeof block.thinking === "string" && !skipThought) emitThought(block.thinking);
           else if (block.type === "tool_use" && typeof block.name === "string") emitTool(block.id, block.name, "pending");
-          else if (block.type === "text" && typeof block.text === "string" && !state.emittedText) emitText(block.text);
+          else if (block.type === "text" && typeof block.text === "string" && !skipText) emitText(block.text);
         }
       } else if (ev.type === "result" && typeof ev.result === "string" && !state.emittedText) {
         emitText(ev.result);
