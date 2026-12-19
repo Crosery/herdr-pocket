@@ -85,7 +85,8 @@ describe("Track 7 Desktop: Multi-Account Switch, Primary Quota Focus & Folded Cr
     assert.equal(EMOJI_RE.test(paneSrc), false, "QuotasPane.tsx must contain zero emoji");
     assert.equal(/<select\b|<option\b|type=["']checkbox["']|window\.confirm\s*\(/.test(paneSrc), false);
     assert.equal(quotasCssSlice.includes(":has("), false, "QuotasPane CSS section must never use :has(");
-    assert.ok(paneSrc.includes("PocketModal"), "remove confirmation must use PocketModal");
+    assert.equal(paneSrc.includes("<PocketModal"), false, "QuotasPane must use inline row confirmation (zero modal-on-modal)");
+    assert.ok(paneSrc.includes('data-testid="quotas-inline-remove-confirm"'), "remove confirmation must render inline inside the account row");
     assert.ok(paneSrc.includes("partitionQuotaAccounts"), "QuotasPane must partition expired/no-quota accounts via partitionQuotaAccounts");
     assert.ok(paneSrc.includes('data-testid="quotas-folded-accounts-toggle"'));
     assert.ok(paneSrc.includes('data-testid="quotas-secondary-toggle"'));

@@ -152,6 +152,86 @@ describe("Track 7 Protocol: Primary Quota Focus (Google/Antigravity Gemini vs Se
     assert.equal(multi.alerts[0]!.providerKey, "google");
     assert.equal(multi.alerts[0]!.providerTitle, "Antigravity");
   });
+
+  test("legacy hostd snapshots without focusTier still classify Antigravity Claude/GPT as secondary and NEVER fire alerts or pollute primary bars", () => {
+    const legacyClaudeGptBar = {
+      provider: "claude",
+      source: "agy",
+      account: "al***@example.com",
+      label: "7d · Claude/GPT",
+      usedPct: 100,
+      windowMinutes: 10_080,
+      resetAt: BASE_NOW_MS + 5 * DAY_MS,
+    } as AgentQuotaBar;
+    const legacySourceIdBar = {
+      provider: "claude",
+      sourceId: "agy",
+      label: "7d · Claude/GPT",
+      usedPct: 100,
+    };
+    const legacy5hClaudeGptBar = {
+      provider: "anthropic",
+      source: "agy",
+      label: "5h · Claude/GPT",
+      usedPct: 100,
+      windowMinutes: 300,
+      resetAt: BASE_NOW_MS + 4 * HOUR_MS,
+    } as AgentQuotaBar;
+    const legacyGeminiBar: AgentQuotaBar = {
+      provider: "google",
+      source: "agy",
+      account: "al***@example.com",
+      label: "7d · Gemini",
+      usedPct: 8,
+      windowMinutes: 10_080,
+      resetAt: BASE_NOW_MS + 6 * DAY_MS,
+    };
+
+    assert.equal(isPrimaryQuotaBar(legacyClaudeGptBar), false, "legacy Claude/GPT bar without focusTier must be secondary");
+    assert.equal(isPrimaryQuotaBar(legacySourceIdBar as unknown as AgentQuotaBar), false, "legacy sourceId=agy Claude/GPT bar must be secondary");
+    assert.equal(isPrimaryQuotaBar(legacy5hClaudeGptBar), false, "legacy 5h Claude/GPT bar must be secondary");
+    assert.equal(isPrimaryQuotaBar(legacyGeminiBar), true, "legacy Gemini bar on agy stays primary");
+
+    assert.equal(
+      evaluateQuotaAlerts([legacyClaudeGptBar, legacy5hClaudeGptBar, legacyGeminiBar], {
+        nowMs: BASE_NOW_MS,
+        warnRemainingPct: 20,
+      }).length,
+      0,
+      "exhausted legacy hostd Claude/GPT bars must emit 0 default alerts",
+    );
+
+    const summary = aggregateMultiHostQuotas(
+      [
+        {
+          hostId: "legacy-home-mac",
+          hostName: "Home Mac",
+          quotas: [legacyGeminiBar, legacyClaudeGptBar, legacy5hClaudeGptBar],
+          updatedAt: BASE_NOW_MS,
+        },
+      ],
+      { nowMs: BASE_NOW_MS, warnRemainingPct: 20 },
+    );
+
+    assert.equal(summary.alerts.length, 0, "multi-host summary must emit 0 alerts for legacy Claude/GPT bars");
+    const agy = summary.groups.find((g) => g.id === "agy");
+    assert.ok(agy, "Antigravity group must exist");
+    assert.deepEqual(
+      agy.bars.map((b) => b.label),
+      ["7d · Gemini"],
+      "primary Antigravity bars must keep ONLY Gemini",
+    );
+    assert.equal(agy.secondaryBars?.length, 2, "both legacy Claude/GPT bars must fold into secondaryBars");
+    assert.ok(
+      agy.secondaryBars?.every((b) => b.focusTier === "secondary" && b.originProvider === "antigravity"),
+      "folded legacy bars must be tagged focusTier='secondary' and originProvider='antigravity'",
+    );
+    assert.equal(
+      summary.groups.some((g) => g.id === "claude"),
+      false,
+      "legacy Antigravity Claude/GPT must never fabricate a native Claude group",
+    );
+  });
 });
 
 describe("Track 7 Protocol: partitionQuotaAccounts (folding expired & no-live-quota API keys)", () => {

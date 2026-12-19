@@ -88,6 +88,7 @@ import {
 } from "../../lib/extensions";
 import { localHostIdStore } from "../../lib/fonts";
 import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config";
+import { isMockServer } from "../../lib/mock";
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, settingsStore } from "../../lib/store";
@@ -212,6 +213,37 @@ const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
 const CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
 const CU_DOCTOR_RPC_TIMEOUT_MS = 30_000;
 const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
+/** Bounded module-level SWR cache capacity for per-host OpenCU status (zero mount twitch). */
+const MAX_CACHED_CU_STATUS_HOSTS = 32;
+let cachedCefStatus: CefRuntimeInstallStatus | null = null;
+const cachedCuStatusByHost = new Map<string, RpcResult<"cu.status">>();
+
+function readCachedCuStatus(hostId: string): RpcResult<"cu.status"> | null {
+  return hostId ? cachedCuStatusByHost.get(hostId) ?? null : null;
+}
+
+function writeCachedCuStatus(hostId: string, next: RpcResult<"cu.status"> | null): void {
+  if (!hostId) return;
+  if (!next) {
+    cachedCuStatusByHost.delete(hostId);
+    return;
+  }
+  if (!cachedCuStatusByHost.has(hostId) && cachedCuStatusByHost.size >= MAX_CACHED_CU_STATUS_HOSTS) {
+    const oldest = cachedCuStatusByHost.keys().next().value;
+    if (oldest !== undefined) cachedCuStatusByHost.delete(oldest);
+  }
+  cachedCuStatusByHost.set(hostId, next);
+}
+
+function isSameSerializedStatus<T>(a: T | null, b: T | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
 const CU_SETUP_CHECK_IDS = new Set([
   "macos_permissions",
   "macos_codesign",
@@ -258,10 +290,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyIdsRef = useRef<Set<string>>(new Set());
-  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
+  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(() => cachedCefStatus);
   const [cefBusy, setCefBusy] = useState(false);
   const [selectedCuHostId, setSelectedCuHostId] = useState<string>("");
-  const [cuStatus, setCuStatus] = useState<RpcResult<"cu.status"> | null>(null);
+  const initialCuHostId = useMemo(() => {
+    const hosts = Object.values(devices).filter((d) => d.kind === "host");
+    const onlineLocal = hosts.find((d) => d.online && d.id === localHostId);
+    return onlineLocal?.id ?? hosts.find((d) => d.online)?.id ?? hosts[0]?.id ?? "";
+  }, [devices, localHostId]);
+  const [cuStatus, setCuStatus] = useState<RpcResult<"cu.status"> | null>(() =>
+    readCachedCuStatus(initialCuHostId),
+  );
   const [cuStatusError, setCuStatusError] = useState<string | null>(null);
   const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
   const [cuSetupNote, setCuSetupNote] = useState<string | null>(null);
@@ -337,11 +376,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           setCuStatusError("当前主机尚未升级到支持 OpenCU 的版本");
           return;
         }
-        setCuStatus({
+        const normalized: RpcResult<"cu.status"> = {
           ...res,
           sessions: Array.isArray(res.sessions) ? res.sessions : [],
           devices: Array.isArray(res.devices) ? res.devices : undefined,
-        });
+        };
+        writeCachedCuStatus(hostId, normalized);
+        setCuStatus((prev) => (isSameSerializedStatus(prev, normalized) ? prev : normalized));
         setCuStatusError(null);
       } catch (e) {
         if (cuStatusSeqRef.current !== seq) return;
@@ -364,15 +405,20 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   }, [server]);
 
   useEffect(() => {
+    if (isMockServer(server)) return;
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
-  }, []);
+  }, [server]);
 
   useEffect(() => {
     if (!targetCuHostId || !targetCuHostOnline) {
       setCuStatus(null);
       setCuStatusError(null);
       return;
+    }
+    const cached = readCachedCuStatus(targetCuHostId);
+    if (cached) {
+      setCuStatus((prev) => (isSameSerializedStatus(prev, cached) ? prev : cached));
     }
     void refreshCuStatus(targetCuHostId, true);
   }, [refreshCuStatus, targetCuHostId, targetCuHostOnline]);
@@ -382,14 +428,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     let alive = true;
     const refresh = () => {
       void native.cefEngineStatus().then((st) => {
-        if (alive && st) setCefStatus(st);
+        if (alive && st) {
+          cachedCefStatus = st;
+          setCefStatus((prev) => (isSameSerializedStatus(prev, st) ? prev : st));
+        }
       });
     };
     refresh();
     const off = native.onCefProgress((ev) => {
       if (!alive) return;
-      setCefStatus((prev) =>
-        prev
+      setCefStatus((prev) => {
+        const next = prev
           ? {
               ...prev,
               downloading: ev.downloading,
@@ -397,8 +446,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               stage: ev.stage,
               error: ev.error,
             }
-          : prev,
-      );
+          : prev;
+        if (next) cachedCefStatus = next;
+        return next;
+      });
       if (!ev.downloading) refresh();
     });
     return () => {
@@ -1016,11 +1067,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
-  const activeDetail: "computer-use" | "ai-browser" | null = cuModalOpen
-    ? "computer-use"
-    : cliModalOpen
-      ? "ai-browser"
-      : null;
+  const activeDetail: "computer-use" | "ai-browser" | "action-chain" | null = actionChainModalOpen
+    ? "action-chain"
+    : cuModalOpen
+      ? "computer-use"
+      : cliModalOpen
+        ? "ai-browser"
+        : null;
 
   useEffect(() => {
     if (!activeDetail) return;
@@ -1036,6 +1089,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       e.preventDefault();
       setCuModalOpen(false);
       setCliModalOpen(false);
+      setActionChainModalOpen(false);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -1044,11 +1098,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const closeDetailView = () => {
     setCuModalOpen(false);
     setCliModalOpen(false);
+    setActionChainModalOpen(false);
   };
 
   const renderDetailBar = () => (
     <div className="ext-detail-bar">
-      <button type="button" className="ext-detail-back" onClick={closeDetailView}>
+      <button
+        type="button"
+        className="ext-detail-back"
+        data-testid="ext-detail-back-btn"
+        onClick={closeDetailView}
+      >
         <ArrowLeft size={13} aria-hidden />
         <span>返回扩展市场</span>
       </button>
@@ -1060,6 +1120,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           className={`ext-detail-tab${activeDetail === "computer-use" ? " active" : ""}`}
           onClick={() => {
             setCliModalOpen(false);
+            setActionChainModalOpen(false);
             setCuModalOpen(true);
           }}
         >
@@ -1073,11 +1134,26 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           className={`ext-detail-tab${activeDetail === "ai-browser" ? " active" : ""}`}
           onClick={() => {
             setCuModalOpen(false);
+            setActionChainModalOpen(false);
             setCliModalOpen(true);
           }}
         >
           <Globe size={13} aria-hidden />
           <span>AI 浏览器引擎</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeDetail === "action-chain"}
+          className={`ext-detail-tab${activeDetail === "action-chain" ? " active" : ""}`}
+          onClick={() => {
+            setCuModalOpen(false);
+            setCliModalOpen(false);
+            setActionChainModalOpen(true);
+          }}
+        >
+          <Zap size={13} aria-hidden />
+          <span>行动链快决策</span>
         </button>
       </div>
     </div>
@@ -2251,34 +2327,40 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </div>
       ) : null}
 
-      <ActionChainPluginModal
-        open={actionChainModalOpen}
-        onOpenChange={setActionChainModalOpen}
-        installed={actionChainState.installed}
-        enabled={actionChainState.enabled}
-        busy={busyIds.has(ACTION_CHAIN_PLUGIN_ID)}
-        savedBackend={assistantSettings.actionChainBackend ?? null}
-        onInstall={async () => {
-          const item =
-            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-            buildActionChainMarketplaceItem({ installed: false, enabled: false });
-          await handleInstallPlugin(item);
-        }}
-        onToggleEnabled={async (next) => {
-          const item =
-            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-            buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
-          await handleTogglePlugin(item, next);
-        }}
-        onUninstall={async () => {
-          const item =
-            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-            buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
-          await handleUninstallPlugin(item);
-          setActionChainModalOpen(false);
-        }}
-        onSaveBackend={handleSaveActionChainBackend}
-      />
+      {activeDetail === "action-chain" ? (
+        <div key="action-chain" className="ext-detail-stage" data-testid="ext-detail-action-chain">
+          {renderDetailBar()}
+          <ActionChainPluginModal
+            inline
+            open={actionChainModalOpen}
+            onOpenChange={setActionChainModalOpen}
+            installed={actionChainState.installed}
+            enabled={actionChainState.enabled}
+            busy={busyIds.has(ACTION_CHAIN_PLUGIN_ID)}
+            savedBackend={assistantSettings.actionChainBackend ?? null}
+            onInstall={async () => {
+              const item =
+                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+                buildActionChainMarketplaceItem({ installed: false, enabled: false });
+              await handleInstallPlugin(item);
+            }}
+            onToggleEnabled={async (next) => {
+              const item =
+                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+                buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
+              await handleTogglePlugin(item, next);
+            }}
+            onUninstall={async () => {
+              const item =
+                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+                buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
+              await handleUninstallPlugin(item);
+              setActionChainModalOpen(false);
+            }}
+            onSaveBackend={handleSaveActionChainBackend}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

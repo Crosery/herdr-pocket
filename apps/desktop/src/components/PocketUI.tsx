@@ -4,7 +4,10 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type ComponentPropsWithRef,
@@ -27,6 +30,58 @@ import { createStore } from "../lib/store";
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
 export const overlayStore = createStore<{ open: number }>({ open: 0 });
 
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+/**
+ * Global exclusive single-modal stack: tracks all open modals (`PocketModal` + `SettingsFrame`)
+ * so at most ONE modal backdrop and ONE modal card can ever be visible at the same time.
+ * Underlying modals stay mounted (zero state loss) with `.pk-modal-suspended` / `data-modal-suspended="true"`
+ * and seamlessly reappear when the top modal closes.
+ */
+export interface ModalStackState {
+  stack: string[];
+}
+
+export const modalStackStore = createStore<ModalStackState>({ stack: [] });
+
+export function registerOpenModal(id: string): void {
+  if (!id) return;
+  modalStackStore.set((prev) => {
+    if (prev.stack.length > 0 && prev.stack[prev.stack.length - 1] === id) return prev;
+    const filtered = prev.stack.filter((entry) => entry !== id);
+    return { stack: [...filtered, id] };
+  });
+}
+
+export function unregisterOpenModal(id: string): void {
+  if (!id) return;
+  modalStackStore.set((prev) => {
+    if (!prev.stack.includes(id)) return prev;
+    return { stack: prev.stack.filter((entry) => entry !== id) };
+  });
+}
+
+export function isTopModalId(stack: readonly string[], id: string): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === id;
+}
+
+export function isModalSuspended(
+  id: string,
+  stack: readonly string[] = modalStackStore.get().stack,
+): boolean {
+  return stack.length > 1 && stack.includes(id) && stack[stack.length - 1] !== id;
+}
+
+export function useIsTopModal(id: string): boolean {
+  return modalStackStore.use((s) => s.stack.length === 0 || isTopModalId(s.stack, id));
+}
+
+/** Coordinates `.toast-viewport` with the top-center quota banner without CSS `:has()`. */
+export const topBannerVisibilityStore = createStore<{ active: boolean; assistantMode: boolean }>({
+  active: false,
+  assistantMode: false,
+});
+
 interface ToastEntry {
   id: number;
   message: string;
@@ -37,6 +92,17 @@ const ToastCtx = createContext<(msg: string, opts?: { tone?: "info" | "error" | 
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<ToastEntry[]>([]);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const topBanner = topBannerVisibilityStore.use((s) => s);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   const push = useCallback(
     (message: string, opts?: { tone?: "info" | "error" | "hangup" | "warning"; duration?: number } | boolean) => {
@@ -44,19 +110,26 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         typeof opts === "boolean" ? (opts ? "error" : "info") : (opts?.tone ?? "info");
       const ms = typeof opts === "object" && opts?.duration ? opts.duration : tone === "hangup" ? 1100 : tone === "error" ? 2800 : 2100;
       const id = Date.now() + Math.random();
-      setList((prev) => [...prev.slice(-1), { id, message, tone }]);
-      setTimeout(() => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+      // Strictly cap generic toasts to 1 at a time (never stack multiple cards).
+      setList([{ id, message, tone }]);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
         setList((prev) => prev.filter((t) => t.id !== id));
       }, ms);
     },
     [],
   );
 
+  const viewportCls = `toast-viewport${topBanner.active ? " has-top-banner" : ""}${topBanner.active && topBanner.assistantMode ? " is-assistant-banner" : ""}`;
+
   return (
     <Tooltip.Provider delayDuration={240}>
       <ToastCtx.Provider value={push}>
         {children}
-        <div className="toast-viewport" aria-live="polite">
+        <div className={viewportCls} aria-live="polite">
           {list.map((t) => (
             <div
               key={t.id}
@@ -449,6 +522,20 @@ export function PocketModal({
   onOpenAutoFocus?: (event: Event) => void;
   children: ReactNode;
 }) {
+  const reactId = useId();
+  const modalId = `pk-modal:${reactId}`;
+  const isTopModal = useIsTopModal(modalId);
+  const isInStack = modalStackStore.use((s) => s.stack.includes(modalId));
+  const suspended = open && isInStack && !isTopModal;
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open) return;
+    registerOpenModal(modalId);
+    return () => {
+      unregisterOpenModal(modalId);
+    };
+  }, [open, modalId]);
+
   useEffect(() => {
     if (!open) return;
     if (typeof window !== "undefined") {
@@ -465,23 +552,42 @@ export function PocketModal({
       popL3Surface(surface);
     };
   }, [open, title, dataTour]);
-  const preventTourOutside = (e: { target: EventTarget | null; preventDefault: () => void }) => {
+  const preventTourOrSuspendedOutside = (e: { target: EventTarget | null; preventDefault: () => void }) => {
+    if (isModalSuspended(modalId)) {
+      e.preventDefault();
+      return;
+    }
     if ((e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
       e.preventDefault();
     }
   };
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && isModalSuspended(modalId)) {
+      return;
+    }
+    onOpenChange(nextOpen);
+  };
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}`} />
+        <Dialog.Overlay
+          className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}${suspended ? " pk-modal-suspended" : ""}`}
+          data-modal-suspended={suspended ? "true" : undefined}
+        />
         <Dialog.Content
-          className={`pk-dialog${className ? ` ${className}` : ""}`}
+          className={`pk-dialog${className ? ` ${className}` : ""}${suspended ? " pk-modal-suspended" : ""}`}
           style={{ maxWidth: width }}
           data-tour={dataTour}
+          data-modal-suspended={suspended ? "true" : undefined}
           onOpenAutoFocus={onOpenAutoFocus}
-          onPointerDownOutside={preventTourOutside}
-          onInteractOutside={preventTourOutside}
-          onFocusOutside={preventTourOutside}
+          onPointerDownOutside={preventTourOrSuspendedOutside}
+          onInteractOutside={preventTourOrSuspendedOutside}
+          onFocusOutside={preventTourOrSuspendedOutside}
+          onEscapeKeyDown={(e) => {
+            if (isModalSuspended(modalId)) {
+              e.preventDefault();
+            }
+          }}
         >
           {hideHeader ? (
             <>

@@ -267,7 +267,7 @@ describe("Desktop Coalesced Quota Alert Card & Deterministic Seen-Once Suppressi
           updatedAt: baseNow,
           sources: ["claude", "codex", "agy"],
           quotas: [
-            { provider: "anthropic", source: "agy", label: "7d · Claude/GPT", usedPct: 100, windowMinutes: 10080, resetAt: rClaude },
+            { provider: "anthropic", source: "claude", label: "周额度", usedPct: 100, windowMinutes: 10080, resetAt: rClaude },
             { provider: "openai", source: "codex", label: "周额度", usedPct: 100, windowMinutes: 10080, resetAt: rOpenAi },
             { provider: "google", source: "agy", label: "7d · Gemini", usedPct: 83, windowMinutes: 10080, resetAt: rGemini },
           ],
@@ -279,22 +279,22 @@ describe("Desktop Coalesced Quota Alert Card & Deterministic Seen-Once Suppressi
     const activeAlerts = quotaAlertCenterStore.get().alerts;
     assert.equal(activeAlerts.length, 3, "duplicate alerts across 2 Macs must coalesce into 3 unique windows");
 
-    // Verify 1 single coalesced card renders (never 3 stacked popups!) with crisp buttons and 0 emojis.
+    // Verify 1 single coalesced top-center capsule renders (never 3 stacked popups!) with zero `知道了` button and 0 emojis.
     const summary = buildCoalescedQuotaAlertSummary(activeAlerts)!;
     assert.equal(summary.severity, "exhausted");
-    assert.equal(summary.title, "3 项订阅额度预警");
+    assert.equal(summary.title, "3 项额度预警");
     assert.equal(summary.previewItems.length, 2);
     assert.equal(summary.overflowCount, 1);
 
     const html = renderToStaticMarkup(createElement(QuotaAlertDock, { variant: "desktop" }));
-    assert.equal((html.match(/data-testid="quota-alert-card"/g) ?? []).length, 1, "must render exactly ONE coalesced card");
-    assert.ok(html.includes("3 项订阅额度预警"));
-    assert.ok(html.includes("查看额度"));
-    assert.ok(html.includes("知道了"));
+    assert.equal((html.match(/data-testid="quota-alert-card"/g) ?? []).length, 1, "must render exactly ONE coalesced pill");
+    assert.ok(html.includes("3 项额度预警"));
+    assert.ok(html.includes("查看"));
+    assert.equal(html.includes("知道了"), false, "must NEVER force user to click 知道了");
     assert.ok(html.includes('role="status"'), "must use polite status role, never error alert");
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(html), false, "zero emojis allowed");
 
-    // Clicking `知道了` acknowledges all 3 alert windows -> card disappears immediately
+    // Passive auto-dismiss or closing acknowledges all 3 alert windows -> pill disappears immediately
     assert.equal(acknowledgeVisibleQuotaAlerts({ flush: false }), true);
     assert.equal(quotaAlertCenterStore.get().alerts.length, 0);
     assert.equal(renderToStaticMarkup(createElement(QuotaAlertDock, { variant: "desktop" })), "");
@@ -306,7 +306,7 @@ describe("Desktop Coalesced Quota Alert Card & Deterministic Seen-Once Suppressi
         updatedAt: baseNow + 60_000,
         sources: ["claude", "codex", "agy"],
         quotas: [
-          { provider: "anthropic", source: "agy", label: "7d · Claude/GPT", usedPct: 100, windowMinutes: 10080, resetAt: rClaude },
+          { provider: "anthropic", source: "claude", label: "周额度", usedPct: 100, windowMinutes: 10080, resetAt: rClaude },
           { provider: "openai", source: "codex", label: "周额度", usedPct: 100, windowMinutes: 10080, resetAt: rOpenAi },
           { provider: "google", source: "agy", label: "7d · Gemini", usedPct: 83, windowMinutes: 10080, resetAt: rGemini },
         ],

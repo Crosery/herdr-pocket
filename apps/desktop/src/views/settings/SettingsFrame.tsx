@@ -1,5 +1,5 @@
 import { lookSettings, nextSetting } from "../../lib/interactionScope";
-import { Suspense, lazy, useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
+import { Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   AppWindow,
@@ -22,7 +22,15 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { overlayStore, useToast } from "../../components/PocketUI";
+import {
+  isModalSuspended,
+  modalStackStore,
+  overlayStore,
+  registerOpenModal,
+  unregisterOpenModal,
+  useIsTopModal,
+  useToast,
+} from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 import { VoiceInputSetup } from "../../components/VoiceInput";
 import { appVersion, detectPlatform, isH5Web } from "../../lib/bridge";
@@ -98,6 +106,11 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const subTab = shellStore.use((s) => s.settingsSubTab);
   const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
   const open = section !== null;
+  const reactId = useId();
+  const modalId = `settings-frame:${reactId}`;
+  const isTopModal = useIsTopModal(modalId);
+  const isInStack = modalStackStore.use((s) => s.stack.includes(modalId));
+  const suspended = open && isInStack && !isTopModal;
   const bodyRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -112,6 +125,15 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
       setAssistantTab(subTab);
     }
   }, [section, subTab]);
+
+  const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+  useIsomorphicLayoutEffect(() => {
+    if (!open) return;
+    registerOpenModal(modalId);
+    return () => {
+      unregisterOpenModal(modalId);
+    };
+  }, [open, modalId]);
 
   // The built-in browser is a native view drawn above the page: it hides while this is open.
   useEffect(() => {
@@ -231,7 +253,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
       case "voice":
         return (
           <div className="pane">
-            <PaneTitle title="语音唤醒与声纹" about="全局快捷键一键发起或挂断小羊实时语音通话，并设置本地降噪与声纹识别" />
+            <PaneTitle title="语音唤醒与声纹" />
             <VoiceInputSetup />
           </div>
         );
@@ -273,7 +295,6 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
 
   const currentItem = SETTINGS_ITEMS.find((s) => s.id === section);
   const title = currentItem?.title ?? "设置";
-  const subtitle = currentItem?.subtitle ?? "";
   const q = navQuery.trim().toLowerCase();
   const filteredGroups = NAV_GROUPS.map((g) => ({
     label: g.label,
@@ -289,29 +310,43 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const tabStop = results.find(item => item.id === section)?.id ?? results[0]?.id;
 
   return (
-    <Dialog.Root open={open} onOpenChange={(v) => !v && closeSettingsFrame()}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(v) => {
+        if (!v && isModalSuspended(modalId)) return;
+        if (!v) closeSettingsFrame();
+      }}
+    >
       <Dialog.Portal>
-        <Dialog.Overlay className="sf-backdrop" />
+        <Dialog.Overlay
+          className={`sf-backdrop${suspended ? " pk-modal-suspended" : ""}`}
+          data-modal-suspended={suspended ? "true" : undefined}
+        />
         <Dialog.Content
-          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}`}
+          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${suspended ? " pk-modal-suspended" : ""}`}
           data-tour="settings-frame"
+          data-modal-suspended={suspended ? "true" : undefined}
           aria-describedby={undefined}
           onPointerDownOutside={(e) => {
-            if ((e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
+            if (isModalSuspended(modalId) || (e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
               e.preventDefault();
             }
           }}
           onInteractOutside={(e) => {
-            if ((e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
+            if (isModalSuspended(modalId) || (e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
               e.preventDefault();
             }
           }}
           onFocusOutside={(e) => {
-            if ((e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
+            if (isModalSuspended(modalId) || (e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
               e.preventDefault();
             }
           }}
           onEscapeKeyDown={(e) => {
+            if (isModalSuspended(modalId)) {
+              e.preventDefault();
+              return;
+            }
             const target = e.target as HTMLElement | null;
             if (target?.dataset?.escapeLocal === "true") {
               e.preventDefault();
@@ -386,7 +421,6 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
             <div className="sf-main-head">
               <div className="sf-main-head-left">
                 <span className="sf-main-head-title">{title}</span>
-                {subtitle ? <span className="sf-main-head-sub truncate">{subtitle}</span> : null}
               </div>
               <Dialog.Close className="sf-close" aria-label="关闭设置" style={{ position: "static" }}>
                 <X size={15} />

@@ -813,11 +813,63 @@ function isAntigravityGroupBar(bar: AgentQuotaBar): boolean {
   return labelLow.includes("gemini models") || /·\s*gemini\b/i.test(labelLow);
 }
 
-/** Returns true when a quota bar belongs to the provider's primary focus tier (omitted `focusTier` defaults to `"primary"`). */
-export function isPrimaryQuotaBar(
-  bar: Pick<AgentQuotaBar, "focusTier"> | Pick<HostQuotaGroupBar, "focusTier"> | null | undefined,
+const CLAUDE_GPT_SECONDARY_LABEL_RE = /claude\s*(?:\/|&|\band\b)\s*gpt/i;
+const ANTIGRAVITY_SOURCE_RE = /^(?:agy|antigravity)(?:$|[/:_-])/i;
+const GEMINI_LABEL_RE = /\bgemini\b/i;
+
+function isLegacySecondaryAntigravityBar(
+  bar:
+    | {
+        label?: string;
+        source?: string;
+        sourceId?: string;
+        originProvider?: string;
+        provider?: string;
+      }
+    | null
+    | undefined,
 ): boolean {
-  return bar?.focusTier !== "secondary";
+  if (!bar) return false;
+  const label = typeof bar.label === "string" ? bar.label.trim() : "";
+  if (label && CLAUDE_GPT_SECONDARY_LABEL_RE.test(label)) {
+    return true;
+  }
+  const originLow = normalizeSourceKey(bar.originProvider);
+  const sourceRaw = normalizeSourceKey(bar.source ?? bar.sourceId);
+  const isAgyOrigin =
+    originLow === "antigravity" ||
+    originLow === "agy" ||
+    ANTIGRAVITY_SOURCE_RE.test(sourceRaw);
+  if (isAgyOrigin && !GEMINI_LABEL_RE.test(label)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a quota bar belongs to the provider's primary focus tier.
+ * Legacy hostd snapshots without `focusTier` are still deterministically classified so
+ * Antigravity non-Gemini buckets (e.g. `Claude/GPT`) never pollute primary bars or alerts.
+ */
+export function isPrimaryQuotaBar(
+  bar:
+    | (Pick<AgentQuotaBar, "focusTier"> &
+        Partial<Pick<AgentQuotaBar, "label" | "source" | "originProvider" | "provider">> & {
+          sourceId?: string;
+        })
+    | (Pick<HostQuotaGroupBar, "focusTier"> &
+        Partial<Pick<HostQuotaGroupBar, "label" | "originProvider">> & {
+          source?: string;
+          sourceId?: string;
+          provider?: string;
+        })
+    | null
+    | undefined,
+): boolean {
+  if (!bar) return true;
+  if (bar.focusTier === "secondary") return false;
+  if (bar.focusTier === "primary") return true;
+  return !isLegacySecondaryAntigravityBar(bar);
 }
 
 export interface QuotaAccountPartitionCounts {
@@ -1555,7 +1607,10 @@ export function evaluateQuotaAlerts(
     const severity = classifyQuotaAlertSeverity(remainPct, thresholds);
     if (!severity) continue;
 
-    const isAntigravityOrigin = normalizeSourceKey(bar.originProvider) === "antigravity";
+    const isAntigravityOrigin =
+      normalizeSourceKey(bar.originProvider) === "antigravity" ||
+      isExplicitAntigravityBar(bar) ||
+      isLegacySecondaryAntigravityBar(bar);
     const providerKey = isAntigravityOrigin
       ? "google"
       : normalizeQuotaProviderKey(bar.provider) || bar.provider.trim().toLowerCase();
@@ -1868,9 +1923,15 @@ export function groupHostQuotasForStatusBar(
 
     if (dedupedBars.length === 0) continue;
 
-    const primaryBars = dedupedBars.filter(isPrimaryQuotaBar);
-    const secondaryBars = dedupedBars.filter((b) => !isPrimaryQuotaBar(b));
+    const hasExplicitFocusTier = dedupedBars.some(
+      (b) => b.focusTier === "primary" || b.focusTier === "secondary",
+    );
+    const primaryBars = hasExplicitFocusTier ? dedupedBars.filter(isPrimaryQuotaBar) : dedupedBars;
+    const secondaryBars = hasExplicitFocusTier
+      ? dedupedBars.filter((b) => !isPrimaryQuotaBar(b))
+      : [];
     const visibleBars = includeSecondary ? dedupedBars : primaryBars;
+    if (visibleBars.length === 0) continue;
 
     let minRemainPct = PCT_MAX;
     let maxUsedPct = PCT_MIN;
@@ -2148,7 +2209,9 @@ export function aggregateMultiHostQuotas(
         const usedPct = roundTenths(clampPct(rawBar.usedPct));
         const account = sanitizeAccountLabel(rawBar.account);
         const note = sanitizeQuotaText(rawBar.note);
-        const source = normalizeHostField(rawBar.source);
+        const source =
+          normalizeHostField(rawBar.source) ??
+          normalizeHostField((rawBar as { sourceId?: string }).sourceId);
         const resetAt =
           typeof rawBar.resetAt === "number" &&
           Number.isFinite(rawBar.resetAt) &&
@@ -2173,6 +2236,10 @@ export function aggregateMultiHostQuotas(
             ? rawBar.focusTier
             : undefined;
         const rawOriginProvider = normalizeHostField(rawBar.originProvider);
+        const legacySecondaryAgy = !rawFocusTier && isLegacySecondaryAntigravityBar({ ...rawBar, source });
+        const effectiveFocusTier = rawFocusTier ?? (legacySecondaryAgy ? "secondary" : undefined);
+        const effectiveOriginProvider =
+          rawOriginProvider ?? (legacySecondaryAgy ? "antigravity" : undefined);
         hostEntry.quotas.push({
           provider: rawBar.provider.trim(),
           label: typeof rawBar.label === "string" ? rawBar.label.trim() : "",
@@ -2182,8 +2249,8 @@ export function aggregateMultiHostQuotas(
           ...(note ? { note } : {}),
           ...(windowMinutes !== undefined ? { windowMinutes } : {}),
           ...(source ? { source } : {}),
-          ...(rawFocusTier ? { focusTier: rawFocusTier } : {}),
-          ...(rawOriginProvider ? { originProvider: rawOriginProvider } : {}),
+          ...(effectiveFocusTier ? { focusTier: effectiveFocusTier } : {}),
+          ...(effectiveOriginProvider ? { originProvider: effectiveOriginProvider } : {}),
           ...(rawBarStale ? { stale: true } : {}),
           hostId: hostEntry.hostId,
           hostName: hostEntry.hostName,
@@ -2445,11 +2512,14 @@ export function aggregateMultiHostQuotas(
         );
 
         const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale);
-        const focusTier =
+        const rawFocusTier =
           rec.bar.focusTier === "primary" || rec.bar.focusTier === "secondary"
             ? rec.bar.focusTier
             : undefined;
-        const originProvider = normalizeHostField(rec.bar.originProvider);
+        const rawOriginProvider = normalizeHostField(rec.bar.originProvider);
+        const legacySecondaryAgy = !rawFocusTier && isLegacySecondaryAntigravityBar(rec.bar);
+        const focusTier = rawFocusTier ?? (legacySecondaryAgy ? "secondary" : undefined);
+        const originProvider = rawOriginProvider ?? (legacySecondaryAgy ? "antigravity" : undefined);
         const groupBar: HostQuotaGroupBar = {
           label: cleanLabel,
           windowShort,
@@ -2483,6 +2553,7 @@ export function aggregateMultiHostQuotas(
       const primaryGroupBars = allGroupBars.filter(isPrimaryQuotaBar);
       const secondaryGroupBars = allGroupBars.filter((b) => !isPrimaryQuotaBar(b));
       const groupBars = includeSecondary ? allGroupBars : primaryGroupBars;
+      if (groupBars.length === 0) continue;
 
       let minRemainPct = PCT_MAX;
       let maxUsedPct = PCT_MIN;
@@ -2559,7 +2630,10 @@ export function aggregateMultiHostQuotas(
     const severity = classifyQuotaAlertSeverity(rec.remainPct, thresholds);
     if (!severity) continue;
 
-    const isAntigravityOrigin = normalizeSourceKey(rec.bar.originProvider) === "antigravity";
+    const isAntigravityOrigin =
+      normalizeSourceKey(rec.bar.originProvider) === "antigravity" ||
+      isExplicitAntigravityBar(rec.bar) ||
+      isLegacySecondaryAntigravityBar(rec.bar);
     const providerKey = isAntigravityOrigin ? "google" : rec.barProviderKey;
     const providerTitle = isAntigravityOrigin
       ? "Antigravity"
