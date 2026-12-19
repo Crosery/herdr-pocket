@@ -127,6 +127,10 @@ export {
   shouldSkipTabStripFlip,
 };
 import {
+  resolveSyncedAgentPaneMode,
+  syncedUiStateStore,
+} from "../lib/uiStateSync";
+import {
   activeTabIdForSpace,
   closeBrowserSpaceTabs,
   closeTab,
@@ -2185,8 +2189,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
 
 // Panes ----------------------------------------------------------------------------
 
-function resolveAgentMode(tabMode: AgentPaneMode | undefined, _agent: Agent | undefined): AgentPaneMode {
-  return tabMode ?? "term";
+function resolveAgentMode(tabMode: AgentPaneMode | undefined, agent: Agent | undefined): AgentPaneMode {
+  return resolveSyncedAgentPaneMode(agent?.key, agent ? canUseChatUi(agent) : true, tabMode, "term");
 }
 
 function ModeSwitchIcons({
@@ -3151,6 +3155,12 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
           : content.title
         : content.title;
 
+  const syncedDefaultMode = syncedUiStateStore.use((s) => s.state.defaultAgentViewMode);
+  const syncedAgentMode = syncedUiStateStore.use((s) =>
+    agentKey ? s.state.agentViewModes?.[agentKey] : undefined,
+  );
+  void syncedDefaultMode;
+  void syncedAgentMode;
   const mode = content.kind === "agent" ? resolveAgentMode(content.mode, agent) : undefined;
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";

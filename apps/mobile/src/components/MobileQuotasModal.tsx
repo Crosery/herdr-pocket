@@ -17,6 +17,7 @@ import {
 import { call } from "../lib/relay";
 import { useLive } from "../lib/store";
 import { useMobileQuotaPrefs, type MobileQuotaAlertWarnPct } from "../lib/mobileQuotaPrefs";
+import { acknowledgeMobileQuotaAlerts } from "../lib/uiStateSync";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -386,6 +387,12 @@ export function MobileQuotasModal({
   useEffect(() => {
     if (visible) void refresh(false);
   }, [refresh, visible]);
+
+  // Viewing the quotas modal marks all visible alert windows as acknowledged across devices.
+  useEffect(() => {
+    if (!visible || aggregated.alerts.length === 0) return;
+    acknowledgeMobileQuotaAlerts(aggregated.alerts);
+  }, [aggregated.alerts, visible]);
 
   return (
     <PocketSheet

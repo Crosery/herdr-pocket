@@ -25,6 +25,7 @@ import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { PocketBadge, PocketButton, PocketSelect, PocketSwitch, type SelectOption } from "../../components/PocketUI";
 import {
   HOST_QUOTAS_POLL_MS,
+  acknowledgeQuotaAlerts,
   fetchMultiHostQuotas,
   getHostQuotasSnapshot,
   quotaAlertPrefsStore,
@@ -186,6 +187,13 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
   const { aggregated, loading, anyLoaded, updatedAt } = useMultiHostQuotas(onlineHosts, {
     warnRemainingPct,
   });
+
+  // Viewing `设置 → 订阅与额度` deterministically marks all visible alert windows as seen
+  // across reloads and connected devices until severity worsens or a new reset window starts.
+  useEffect(() => {
+    if (aggregated.alerts.length === 0) return;
+    acknowledgeQuotaAlerts(aggregated.alerts);
+  }, [aggregated.alerts]);
 
   const [selectedHost, setSelectedHost] = useState<string>(ALL_HOSTS_FILTER);
   const [usageWindow, setUsageWindow] = useState<HostUsageWindow>("7d");

@@ -127,9 +127,17 @@ import { Palette, type PaletteItem } from "./Palette";
 import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
+import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import {
+  clearPendingRemoteFocus,
+  resolveSyncedAgentPaneMode,
+  syncedUiStateStore,
+} from "../lib/uiStateSync";
+import {
   activeTabIdForSpace,
+  applyRemoteFocusPositionToShell,
+  applySyncedAgentViewModes,
   closeBrowserHub,
   closeSettingsFrame,
   closeTab,
@@ -580,16 +588,49 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   }, [agentsMap, hosts, spacesMap]);
 
   const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
+  const hasSnapshot = liveStore.use((s) => s.hasSnapshot);
+  const remoteHydrationSeq = syncedUiStateStore.use((s) => s.remoteHydrationSeq);
+  const pendingRemoteFocus = syncedUiStateStore.use((s) => s.pendingRemoteFocus);
+
+  useEffect(() => {
+    if (remoteHydrationSeq === 0) return;
+    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+  }, [remoteHydrationSeq]);
+
   // The first time agents arrive with nothing open, open the most urgent one, so the work
   // area shows something useful. Closing every tab afterwards leaves it empty.
   const autoOpened = useRef(shellStore.get().tabs.length > 0);
+
+  useEffect(() => {
+    if (!pendingRemoteFocus || !hasSnapshot) return;
+    const { localLastInteractionAt } = syncedUiStateStore.get();
+    if (localLastInteractionAt > 0 && typeof document !== "undefined" && document.hasFocus?.()) {
+      const el = document.activeElement as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)
+      ) {
+        return;
+      }
+    }
+    const agentsByKey = getAgentByKeyIndex(agentsMap);
+    applyRemoteFocusPositionToShell(pendingRemoteFocus, { agentsByKey, spacesMap });
+    if (shellStore.get().tabs.length > 0) {
+      autoOpened.current = true;
+    }
+    clearPendingRemoteFocus();
+  }, [agentsMap, hasSnapshot, pendingRemoteFocus, spacesMap]);
+
   useEffect(() => {
     if (autoOpened.current || !agents.length) return;
     autoOpened.current = true;
     const pick = [...agents].sort(
       (x, y) => GROUP_RANK[listGroup(x, devices)] - GROUP_RANK[listGroup(y, devices)] || lastChange(y) - lastChange(x),
     )[0];
-    if (pick && shellStore.get().tabs.length === 0) openAgentTab(pick.key, "term", { trigger: "auto" });
+    if (pick && shellStore.get().tabs.length === 0) {
+      const initialMode = resolveSyncedAgentPaneMode(pick.key, canUseChatUi(pick), undefined, "term");
+      openAgentTab(pick.key, initialMode, { trigger: "auto" });
+    }
   }, [agents, devices]);
 
   return null;
@@ -2471,6 +2512,7 @@ export const DesktopShell = memo(function DesktopShell({
       ) : null}
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
+      <QuotaAlertDock variant="desktop" />
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />

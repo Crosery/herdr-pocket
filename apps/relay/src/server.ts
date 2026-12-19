@@ -61,6 +61,8 @@ import {
   type LogLevel,
   type PasskeyAssertionPayload,
   type StatusIndicatorSkin,
+  mergeSyncedUiState,
+  type SyncedUiStateV1,
   type TutorialStatus,
   type VoiceProviderId,
   TRANSCRIBE_LIMITS,
@@ -697,11 +699,35 @@ export class Relay {
     this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by, what });
   }
 
+  private cachedUiState: SyncedUiStateV1 | null = null;
+
   private getTutorialStatus(): TutorialStatus {
     const saved = this.store.getSetting<{ status?: number }>("tutorial");
     if (saved?.status === 2) return 2;
     if (saved?.status === 1) return 1;
     return 0;
+  }
+
+  private getUiState(): SyncedUiStateV1 {
+    if (!this.cachedUiState) {
+      this.cachedUiState = this.store.getUiState();
+    }
+    return this.cachedUiState;
+  }
+
+  private patchUiState(patch: Record<string, unknown>, sourceDeviceId?: string): SyncedUiStateV1 {
+    const prev = this.getUiState();
+    const next = mergeSyncedUiState(prev, patch, {
+      nowMs: Date.now(),
+      ...(sourceDeviceId ? { sourceDeviceId } : {}),
+      bumpRev: true,
+    });
+    if (next.rev !== prev.rev) {
+      this.cachedUiState = this.store.putUiState(next);
+      this.toViewers({ type: "ui_state", uiState: this.cachedUiState });
+      return this.cachedUiState;
+    }
+    return prev;
   }
 
   /**
@@ -1431,6 +1457,31 @@ export class Relay {
           this.toViewers({ type: "tutorial_state", status: next });
         }
         sendJson(res, 200, { status: next, updatedAt });
+        return;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
+      return;
+    }
+
+    if (path === "/v1/ui-state") {
+      if (!auth) {
+        sendError(res, 401, "unauthorized", "需要有效的设备令牌");
+        return;
+      }
+      if (req.method === "GET") {
+        sendJson(res, 200, { uiState: this.getUiState() });
+        return;
+      }
+      if (req.method === "PATCH" || req.method === "PUT") {
+        const UI_STATE_PATCH_MAX_BYTES = 64 * 1024;
+        const body = await readJson(req, UI_STATE_PATCH_MAX_BYTES);
+        if (!body) {
+          sendError(res, 400, "bad_request", "无效的 UI 状态补丁");
+          return;
+        }
+        const sourceDeviceId = auth === "admin" ? "admin" : auth.id;
+        const uiState = this.patchUiState(body, sourceDeviceId);
+        sendJson(res, 200, { uiState });
         return;
       }
       sendError(res, 405, "bad_request", "method not allowed");
@@ -3213,6 +3264,7 @@ export class Relay {
       ...(latestRel ? { latestRelease: latestRel } : {}),
       tutorialStatus: this.getTutorialStatus(),
       lifecycle: this.config.lifecycle(),
+      uiState: this.getUiState(),
       device: this.decorate(conn.device),
       seq: this.seq,
     });

@@ -44,7 +44,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         typeof opts === "boolean" ? (opts ? "error" : "info") : (opts?.tone ?? "info");
       const ms = typeof opts === "object" && opts?.duration ? opts.duration : tone === "hangup" ? 1100 : tone === "error" ? 2800 : 2100;
       const id = Date.now() + Math.random();
-      setList((prev) => [...prev.slice(-2), { id, message, tone }]);
+      setList((prev) => [...prev.slice(-1), { id, message, tone }]);
       setTimeout(() => {
         setList((prev) => prev.filter((t) => t.id !== id));
       }, ms);

@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Gauge, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
 import {
   evaluateQuotaAlerts,
+  filterEligibleQuotaAlerts,
   normalizeQuotaProviderKey,
   sanitizePlausibleModelId,
   sortQuotasForAgent,
@@ -17,6 +18,12 @@ import { parseSubagentDisplay } from "../components/SubagentNav";
 import { copyToClipboard } from "../lib/bridge";
 import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { quotaAlertPrefsStore } from "../lib/hostQuotasStore";
+import {
+  recordLocalAgentViewMode,
+  recordLocalFocusPosition,
+  resolveSyncedAgentPaneMode,
+  syncedUiStateStore,
+} from "../lib/uiStateSync";
 import { dispatchPaneFind, extractSingleLineSelection } from "../lib/paneFind";
 import { openPortalSurface } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
@@ -81,7 +88,13 @@ export function MobileAgentDetail({
   const online = device?.online ?? false;
 
   const chatAllowed = canUseChatUi(agent);
-  const [seg, setSeg] = useState<DetailSeg>(chatAllowed ? initialTab : "term");
+  const syncedMode = syncedUiStateStore.use((s) =>
+    s.state.agentViewModes?.[agent.key] ?? s.state.defaultAgentViewMode,
+  );
+  const ackedQuotaAlerts = syncedUiStateStore.use((s) => s.state.acknowledgedQuotaAlerts);
+  const [seg, setSeg] = useState<DetailSeg>(() =>
+    resolveSyncedAgentPaneMode(agent.key, chatAllowed, initialTab, "chat"),
+  );
   const [padOpen, setPadOpen] = useState(false);
   const [subs, setSubs] = useState<SubSession[]>([]);
   const [subsLoading, setSubsLoading] = useState(false);
@@ -99,10 +112,17 @@ export function MobileAgentDetail({
   const chatAllowedRef = useRef(chatAllowed);
   chatAllowedRef.current = chatAllowed;
   useEffect(() => {
-    setSeg(chatAllowedRef.current ? initialTab : "term");
+    setSeg(resolveSyncedAgentPaneMode(agent.key, chatAllowedRef.current, initialTab, "chat"));
     setLivePorts(null);
     setLiveRuntime(null);
+    recordLocalFocusPosition({ workbenchMode: "work", selectedAgentKey: agent.key });
   }, [agent.key, initialTab]);
+
+  useEffect(() => {
+    if (!syncedMode) return;
+    const desired = resolveSyncedAgentPaneMode(agent.key, chatAllowedRef.current, undefined, "chat");
+    setSeg((prev) => (prev === "chat" || prev === "term" ? desired : prev));
+  }, [agent.key, syncedMode]);
 
   useEffect(() => {
     if (seg !== "subs" || !online) return;
@@ -195,8 +215,9 @@ export function MobileAgentDetail({
       matchingProviders.size > 0
         ? usageReport.quotas.filter((q) => matchingProviders.has(normalizeQuotaProviderKey(q.provider)))
         : sortQuotasForAgent(usageReport.quotas, agent.harness, agent.model || usageReport.model);
-    return evaluateQuotaAlerts(scopedBars, { warnRemainingPct });
-  }, [agent.harness, agent.isShell, agent.model, inlineQuota, usageReport, warnRemainingPct]);
+    const rawAlerts = evaluateQuotaAlerts(scopedBars, { warnRemainingPct });
+    return filterEligibleQuotaAlerts(rawAlerts, ackedQuotaAlerts);
+  }, [ackedQuotaAlerts, agent.harness, agent.isShell, agent.model, inlineQuota, usageReport, warnRemainingPct]);
   const topQuotaAlert = activeQuotaAlerts[0] ?? null;
 
   const openUsageCardFromElement = (el: HTMLElement) => {
@@ -322,7 +343,12 @@ export function MobileAgentDetail({
               role="tab"
               aria-selected={seg === t.id}
               className={`mp-seg-btn${seg === t.id ? " active" : ""}`}
-              onClick={() => setSeg(t.id)}
+              onClick={() => {
+                setSeg(t.id);
+                if (t.id === "chat" || t.id === "term") {
+                  recordLocalAgentViewMode(agent.key, t.id, { isShell: agent.isShell });
+                }
+              }}
             >
               {t.label}
             </button>
@@ -365,7 +391,11 @@ export function MobileAgentDetail({
               mobile
               visible={seg === "chat" || seg === "term"}
               mode={seg === "term" || !chatAllowed ? "term" : "chat"}
-              onModeChange={(m) => setSeg(m === "chat" && !chatAllowed ? "term" : m)}
+              onModeChange={(m) => {
+                const next = m === "chat" && !chatAllowed ? "term" : m;
+                setSeg(next);
+                recordLocalAgentViewMode(agent.key, next, { isShell: agent.isShell });
+              }}
               onBack={onBack}
               onOpenWorkbench={onOpenWorkbench}
             />

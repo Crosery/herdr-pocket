@@ -24,6 +24,12 @@ import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentSpace, agentTitle, basename, canUseMobileChatUi, money, relTime } from "../../lib/format";
+import {
+  recordMobileAgentViewMode,
+  recordMobileFocusPosition,
+  resolveMobileAgentSurfaceMode,
+  useSyncedUiState,
+} from "../../lib/uiStateSync";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
@@ -162,11 +168,32 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
   const switcherAgents = useMemo(() => ({ length: switcherCount }), [switcherCount]);
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
-  const [tab, setTab] = useState<Tab>(
-    !chatAllowed ? (initialTab && initialTab !== "chat" ? initialTab : "terminal") : (initialTab ?? "chat"),
+  const syncedAgentMode = useSyncedUiState(
+    (s) => s.state.agentViewModes?.[agent.key] ?? s.state.defaultAgentViewMode,
+  );
+  const [tab, setTabState] = useState<Tab>(() =>
+    resolveMobileAgentSurfaceMode(agent.key, chatAllowed, initialTab),
+  );
+  const setTab = useCallback(
+    (next: Tab) => {
+      const effective: Tab = !chatAllowed && next === "chat" ? "terminal" : next;
+      setTabState(effective);
+      if (effective === "chat" || effective === "terminal") {
+        recordMobileAgentViewMode(agent.key, effective, { isShell: agent.isShell });
+      }
+    },
+    [agent.isShell, agent.key, chatAllowed],
   );
   useEffect(() => {
-    if (!chatAllowed && tab === "chat") setTab("terminal");
+    recordMobileFocusPosition({ workbenchMode: "work", selectedAgentKey: agent.key });
+  }, [agent.key]);
+  useEffect(() => {
+    if (!syncedAgentMode) return;
+    const desired: Tab = !chatAllowed && syncedAgentMode === "chat" ? "terminal" : syncedAgentMode;
+    setTabState((prev) => (prev === "chat" || prev === "terminal" ? desired : prev));
+  }, [chatAllowed, syncedAgentMode]);
+  useEffect(() => {
+    if (!chatAllowed && tab === "chat") setTabState("terminal");
   }, [chatAllowed, tab]);
   const [chatVisited, setChatVisited] = useState(tab === "chat");
   const [termVisited, setTermVisited] = useState(tab === "terminal");

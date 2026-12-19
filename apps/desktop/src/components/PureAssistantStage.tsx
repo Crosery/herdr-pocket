@@ -99,6 +99,11 @@ import type { AssistantTab } from "../views/settings/AssistantSettings";
 import { assistantDriverStore, clearAgentDriverThread } from "../lib/assistantDriver";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
+import {
+  isOutboundUiStateSyncSuppressed,
+  recordLocalFocusPosition,
+  syncedUiStateStore,
+} from "../lib/uiStateSync";
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
   closeAssistantInlineBrowser,
@@ -770,6 +775,15 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     if (target === "config") setSubTab("reply");
     setActiveSpace(next);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      const section =
+        next === "memories"
+          ? "memory"
+          : next === "chat" || next === "config" || next === "onboarding"
+            ? "chat"
+            : "capabilities";
+      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: section });
+    }
   }, [activeSpace, fit.profileExclusive, inlineBrowser, pushCurrentFrame]);
   const toggleTeaHouseStage = useCallback(() => {
     if (!teaHouseEnabled) return;
@@ -777,7 +791,16 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setProfileOpen(false);
     setNavStack([]);
     setActiveSpace("chat");
-    setTeaStageOpen((prev) => !prev);
+    setTeaStageOpen((prev) => {
+      const next = !prev;
+      if (!isOutboundUiStateSyncSuppressed()) {
+        recordLocalFocusPosition({
+          workbenchMode: "assistant",
+          assistantSection: next ? "teahouse" : "chat",
+        });
+      }
+      return next;
+    });
   }, [inlineBrowser, teaHouseEnabled]);
   const expandTeaToFull = useCallback(() => {
     if (!teaHouseEnabled) return;
@@ -786,7 +809,32 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setNavStack([]);
     setActiveSpace("chat");
     setTeaStageOpen(true);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: "teahouse" });
+    }
   }, [inlineBrowser, teaHouseEnabled]);
+  const remoteHydrationSeq = syncedUiStateStore.use((s) => s.remoteHydrationSeq);
+  useEffect(() => {
+    const { state, localLastInteractionAt } = syncedUiStateStore.get();
+    const section = state.lastFocus?.assistantSection;
+    if (!section) return;
+    if (localLastInteractionAt > 0 && (state.lastFocus?.updatedAt ?? 0) <= localLastInteractionAt) return;
+    if (section === "teahouse") {
+      if (teaHouseEnabled) {
+        setActiveSpace("chat");
+        setTeaStageOpen(true);
+      }
+    } else if (section === "memory") {
+      setTeaStageOpen(false);
+      setActiveSpace("memories");
+    } else if (section === "capabilities") {
+      setTeaStageOpen(false);
+      setActiveSpace("abilities");
+    } else {
+      setTeaStageOpen(false);
+      setActiveSpace("chat");
+    }
+  }, [remoteHydrationSeq, teaHouseEnabled]);
   const shrinkTeaToFloat = useCallback(() => {
     setTeaStageOpen(false);
     setTeaFloatOpen(true);

@@ -4,6 +4,8 @@ import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
 import type { ActionChainRunParams, ActionChainRunResult, DecisionBackendConfig } from "./actionChain.ts";
 export * from "./actionChain.ts";
+import type { SyncedUiStateV1 } from "./uiState.ts";
+export * from "./uiState.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -5144,11 +5146,13 @@ export type ServerFrame =
       latestRelease?: string;
       tutorialStatus?: TutorialStatus;
       lifecycle?: UserLifecycleState;
+      uiState?: SyncedUiStateV1;
       device: Device;
       seq: number;
     }
   | { type: "tutorial_state"; status: TutorialStatus }
   | { type: "lifecycle_state"; lifecycle: UserLifecycleState }
+  | { type: "ui_state"; uiState: SyncedUiStateV1 }
   | { type: "release_update"; version: string; ts: number }
   /** Full state snapshot, sent after welcome to every client. */
   | { type: "snapshot"; seq: number; devices: Device[]; agents: Agent[] }

@@ -8,6 +8,7 @@ import {
   BUILTIN_AGENT_ICON_THEMES,
   DEFAULT_AGENT_ICON_PREVIEW_HARNESSES,
   PROTOCOL_VERSION,
+  filterEligibleQuotaAlerts,
   isPrereleaseVersion,
   normalizeAgentIconThemeId,
   normalizeStatusIndicatorSkin,
@@ -24,6 +25,7 @@ import { MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
 import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
+import { useSyncedUiState } from "../../lib/uiStateSync";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
@@ -105,9 +107,12 @@ export default function SettingsScreen() {
 
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const scrollBottomPad = mobileUiV3 ? v3Bar.scrollBottomPadding + space.lg : space.xxxl;
+  const ackedQuotaAlerts = useSyncedUiState((s) => s.state.acknowledgedQuotaAlerts);
   const quotaGroupCount = quotasState.aggregated.groups.length;
   const quotaAccountCount = quotasState.aggregated.accounts.length;
-  const quotaAlertCount = quotaAlertsEnabled ? quotasState.aggregated.alerts.length : 0;
+  const quotaAlertCount = quotaAlertsEnabled
+    ? filterEligibleQuotaAlerts(quotasState.aggregated.alerts, ackedQuotaAlerts).length
+    : 0;
   const quotaSummaryParts = [
     quotaGroupCount > 0
       ? `${quotaGroupCount} 组实时额度`

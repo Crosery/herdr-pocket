@@ -20,6 +20,8 @@ import {
   type RpcResult,
   type ServerFrame,
   type StreamKind,
+  type SyncedUiStatePatchV1,
+  type SyncedUiStateV1,
   type TutorialStatus,
   type UserLifecycleState,
   type WebRtcAnswerResult,
@@ -43,6 +45,12 @@ import {
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
+import {
+  applyRemoteUiState,
+  hydrateServerUiStateFallback,
+  resetUiStateSyncSession,
+  setUiStateSyncTransport,
+} from "./uiStateSync";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
 import {
   appVersion,
@@ -1206,6 +1214,11 @@ class SocketClient {
         } else {
           void hydrateServerLifecycleFallback();
         }
+        if (f.uiState) {
+          applyRemoteUiState(f.uiState, { selfDeviceId: f.device.id });
+        } else {
+          void hydrateServerUiStateFallback();
+        }
         void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
         void loadAssistant();
         for (const s of this.subs.values()) {
@@ -1229,6 +1242,9 @@ class SocketClient {
         break;
       case "lifecycle_state":
         applyServerLifecycleState(f.lifecycle);
+        break;
+      case "ui_state":
+        applyRemoteUiState(f.uiState);
         break;
       case "release_update":
         notifyReleaseAvailable(f.version);
@@ -2990,9 +3006,36 @@ export async function signOut(): Promise<void> {
   const deviceId = settingsStore.get().deviceId;
   const token = currentToken;
   stopRelayLink();
+  resetUiStateSyncSession();
   if (server && !isMockServer(server) && token && deviceId) {
     void revokeDevice(server, token, deviceId).catch(() => {});
   }
   await clearSession();
   updateSettings({ server: null, deviceId: null, hostFilter: null });
 }
+
+setUiStateSyncTransport({
+  isMockServer,
+  getAuth: () => ({
+    server: settingsStore.get().server,
+    token: currentToken,
+    deviceId: settingsStore.get().deviceId,
+  }),
+  fetchUiState: async (server, token, timeoutMs) => {
+    const res = await restRequest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
+      method: "GET",
+      token,
+      timeoutMs,
+    });
+    return res?.uiState ?? null;
+  },
+  patchUiState: async (server, token, patch: SyncedUiStatePatchV1, timeoutMs) => {
+    const res = await restRequest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+      timeoutMs,
+    });
+    return res?.uiState ?? null;
+  },
+});

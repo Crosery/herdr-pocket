@@ -38,7 +38,6 @@ import {
   PocketSelect,
   PocketSwitch,
   overlayStore,
-  useToast,
 } from "./PocketUI";
 import {
   HOST_QUOTAS_POLL_MS,
@@ -48,7 +47,6 @@ import {
   quotaAlertPrefsStore,
   setQuotaAlertWarnPct,
   setQuotaAlertsEnabled,
-  subscribeQuotaAlertToast,
   useMultiHostQuotas,
   type HostQuotaTarget,
   type QuotaAlertWarnPct,
@@ -1365,7 +1363,6 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   hosts,
   focusedAgent,
 }: StatusQuotaStripProps) {
-  const toast = useToast();
   const effectiveHostsKey = useMemo(() => {
     if (hosts && hosts.length > 0) {
       const seen = new Map<string, string>();
@@ -1454,12 +1451,6 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
     window.addEventListener(QUOTA_OVERLAY_OPEN_EVENT, onOtherQuotaOverlayOpen);
     return () => window.removeEventListener(QUOTA_OVERLAY_OPEN_EVENT, onOtherQuotaOverlayOpen);
   }, []);
-
-  useEffect(() => {
-    return subscribeQuotaAlertToast((alert) => {
-      toast(alert.headline, { tone: alert.severity === "exhausted" ? "error" : "warning" });
-    });
-  }, [toast]);
 
   useEffect(() => {
     if (effectiveHosts.length === 0) return;

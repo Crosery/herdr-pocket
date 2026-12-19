@@ -1,9 +1,15 @@
-import { Redirect, Tabs } from "expo-router";
+import { useEffect } from "react";
+import { Redirect, Tabs, useRouter } from "expo-router";
 import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
-import { useSettings, useLive } from "../../lib/store";
+import { allAgents, useSettings, useLive } from "../../lib/store";
+import {
+  clearMobilePendingRemoteFocus,
+  recordMobileFocusPosition,
+  useSyncedUiState,
+} from "../../lib/uiStateSync";
 import { useAssistant } from "../../lib/assistant";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useKeyboardState } from "../../lib/useKeyboardState";
@@ -167,14 +173,36 @@ function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protoc
 }
 
 export default function TabsLayout() {
+  const router = useRouter();
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const needsYou = useLive((s) => countBlockedAgents(s.agents));
   const onlineHostsCount = useLive((s) => countOnlineHosts(s.devices));
+  const hasSnapshot = useLive((s) => s.hasSnapshot);
+  const pendingRemoteFocus = useSyncedUiState((s) => s.pendingRemoteFocus);
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
   const pendingActions = useAssistant((s) => countPendingAssistantBadge(s.items, s.unread));
+
+  useEffect(() => {
+    if (!server || !hasSnapshot || !pendingRemoteFocus) return;
+    if (pendingRemoteFocus.workbenchMode === "assistant") {
+      router.navigate("/(tabs)");
+    } else if (pendingRemoteFocus.selectedAgentKey) {
+      const liveList = allAgents(useLive.getState().agents);
+      const exists = liveList.some((a) => a.key === pendingRemoteFocus.selectedAgentKey);
+      if (exists) {
+        router.push({ pathname: "/agent/[key]", params: { key: pendingRemoteFocus.selectedAgentKey } });
+      } else {
+        router.navigate("/(tabs)/agents");
+      }
+    } else if (pendingRemoteFocus.workbenchMode === "work") {
+      router.navigate("/(tabs)/agents");
+    }
+    clearMobilePendingRemoteFocus();
+  }, [hasSnapshot, pendingRemoteFocus, router, server]);
+
   if (!server) return <Redirect href="/connect" />;
 
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
@@ -219,6 +247,11 @@ export default function TabsLayout() {
       >
         <Tabs.Screen
           name="index"
+          listeners={{
+            tabPress: () => {
+              recordMobileFocusPosition({ workbenchMode: "assistant", assistantSection: "chat" });
+            },
+          }}
           options={{
             title: "助理",
             tabBarIcon: ({ color, focused }) => (
@@ -228,6 +261,11 @@ export default function TabsLayout() {
         />
         <Tabs.Screen
           name="agents"
+          listeners={{
+            tabPress: () => {
+              recordMobileFocusPosition({ workbenchMode: "work" });
+            },
+          }}
           options={{
             title: "Agents",
             tabBarIcon: ({ color, focused }) => (
