@@ -2558,6 +2558,11 @@ html[data-app-focused="false"] .pk-dialog,
   }
 }
 
+html[data-app-focused="false"] .pk-quota-alert-card,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-quota-alert-card {
+  animation: none !important;
+}
+
 .empty-state {
   display: flex;
   flex-direction: column;

@@ -570,10 +570,14 @@ export function PocketModal({
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay
-          className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}${suspended ? " pk-modal-suspended" : ""}`}
-          data-modal-suspended={suspended ? "true" : undefined}
-        />
+        {suspended ? (
+          <Dialog.Overlay
+            className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""} pk-modal-suspended`}
+            data-modal-suspended="true"
+          />
+        ) : (
+          <Dialog.Overlay className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}`} />
+        )}
         <Dialog.Content
           className={`pk-dialog${className ? ` ${className}` : ""}${suspended ? " pk-modal-suspended" : ""}`}
           style={{ maxWidth: width }}
