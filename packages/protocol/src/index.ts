@@ -21,6 +21,12 @@ import type { TerminalChoiceOption } from "./askQuestion.ts";
 import { getWasmChaChaKernel } from "./chachaWasm.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { isPathLikeSlashToken, type SlashCommandEffect, type SlashCommandItem } from "./slash.ts";
+import type {
+  TeaEncryptedMessageEnvelope,
+  TeaRelayEvent,
+  TeaRoomSummary,
+  TeaRoomUpdateReason,
+} from "./teaProtocol.ts";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -3707,6 +3713,8 @@ export interface AssistantSettings {
   liveAvatarDiyEnabled?: boolean;
   /** Globally synced 2.5D dynamic avatar rig descriptor (active when `liveAvatarDiyEnabled === true`). */
   liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
+  /** Experimental Tea House E2EE social network toggle (default `false`; zero footprint when OFF). */
+  teaHouseEnabled?: boolean;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
@@ -5164,7 +5172,13 @@ export type ServerFrame =
   /** Cloud associative memory mesh changed (new memory, edit, link, or delete): viewers refetch memory view. */
   | { type: "assistant_memories"; revision: number; by?: string }
   /** Globally synced assistant settings (avatar, custom name, status indicator skin, confirm/plugins) pushed immediately to all viewers. */
-  | { type: "assistant_settings"; settings: AssistantSettings; by?: string };
+  | { type: "assistant_settings"; settings: AssistantSettings; by?: string }
+  /** Zero-knowledge Tea House E2EE message push to online viewer devices of room members. */
+  | { type: "tea_message"; roomId: string; message: TeaEncryptedMessageEnvelope }
+  /** Tea House room membership / sender-key / peer-accept update push. */
+  | { type: "tea_room_update"; roomId: string; reason: TeaRoomUpdateReason; room?: TeaRoomSummary }
+  /** Tea House lightweight event push (vault sync, invite consumed, peer pin update). */
+  | { type: "tea_event"; event: TeaRelayEvent };
 
 /**
  * GET /v1/notify?token=...&since=<ms> (WebSocket, viewers only): a light push
@@ -8709,3 +8723,6 @@ export * from "./toolUpdateClient.ts";
 export * from "./toolUpdateMock.ts";
 export * from "./antigravityUserText.ts";
 export * from "./liveAvatar.ts";
+export * from "./teaCrypto.ts";
+export * from "./teaProtocol.ts";
+export * from "./teaEngine.ts";

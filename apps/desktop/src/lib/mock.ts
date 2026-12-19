@@ -4084,6 +4084,7 @@ export const mockApi = {
       ...(cur.agentIconTheme !== undefined ? { agentIconTheme: cur.agentIconTheme } : {}),
       ...(cur.liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: cur.liveAvatarDiyEnabled } : {}),
       ...(cur.liveAvatarRig !== undefined ? { liveAvatarRig: cur.liveAvatarRig } : {}),
+      ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4125,6 +4126,8 @@ export const mockApi = {
       patch.liveAvatarRig !== undefined
         ? (normalizeLiveAvatarRigConfig(patch.liveAvatarRig) ?? cur.liveAvatarRig)
         : cur.liveAvatarRig;
+    const nextTeaHouseEnabled =
+      typeof patch.teaHouseEnabled === "boolean" ? patch.teaHouseEnabled : cur.teaHouseEnabled;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4137,6 +4140,7 @@ export const mockApi = {
         ...(nextAgentIconTheme !== undefined ? { agentIconTheme: nextAgentIconTheme } : {}),
         ...(nextLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: nextLiveAvatarDiyEnabled } : {}),
         ...(nextLiveAvatarRig !== undefined ? { liveAvatarRig: nextLiveAvatarRig } : {}),
+        ...(nextTeaHouseEnabled !== undefined ? { teaHouseEnabled: nextTeaHouseEnabled } : {}),
       },
     };
     return mockApi.assistantSettings();

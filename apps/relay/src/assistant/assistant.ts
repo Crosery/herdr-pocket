@@ -25,6 +25,7 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  normalizeTeaHouseEnabled,
   noticeIdentity,
   sanitizeAssistantBusyLabel,
   type LiveAvatarRigConfigV1,
@@ -358,6 +359,7 @@ const VALID_STATUS_INDICATOR_SKINS = new Set<string>(STATUS_INDICATOR_SKINS);
 const SETTING_AGENT_ICON_THEME = "agent_icon_theme";
 const SETTING_LIVE_AVATAR_DIY_ENABLED = "live_avatar_diy_enabled";
 const SETTING_LIVE_AVATAR_RIG = "live_avatar_rig";
+const SETTING_TEA_HOUSE_ENABLED = "assistant.tea_house_enabled";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -1647,6 +1649,7 @@ export class Assistant {
     const liveAvatarDiyEnabled = typeof rawLiveDiy === "boolean" ? rawLiveDiy : undefined;
     const rawLiveRig = this.store.getSetting(SETTING_LIVE_AVATAR_RIG);
     const liveAvatarRig = rawLiveRig !== undefined ? normalizeLiveAvatarRigConfig(rawLiveRig) : undefined;
+    const teaHouseEnabled = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1657,6 +1660,7 @@ export class Assistant {
       ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
       ...(liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled } : {}),
       ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
+      ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
     };
   }
 
@@ -1680,6 +1684,7 @@ export class Assistant {
       agentIconTheme?: string;
       liveAvatarDiyEnabled?: boolean;
       liveAvatarRig?: LiveAvatarRigConfigV1 | null;
+      teaHouseEnabled?: boolean;
     },
     by: string,
   ): AssistantSettings {
@@ -1783,6 +1788,17 @@ export class Assistant {
             kind: "settings",
             msg: `liveAvatarRig updated -> ${nextRig ? nextRig.id : "null"} (by ${by})`,
           });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (patch.teaHouseEnabled !== undefined) {
+      const nextTea = normalizeTeaHouseEnabled(patch.teaHouseEnabled);
+      if (nextTea !== undefined) {
+        const before = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
+        this.store.putSetting(SETTING_TEA_HOUSE_ENABLED, nextTea);
+        if (before !== nextTea) {
+          this.event({ kind: "settings", msg: `teaHouseEnabled changed ${before ?? false} -> ${nextTea} (by ${by})` });
           appearanceChanged = true;
         }
       }

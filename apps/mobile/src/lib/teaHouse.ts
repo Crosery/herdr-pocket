@@ -1,0 +1,693 @@
+/**
+ * Mobile Tea House E2EE Zustand store wrapping `TeaHouseEngine` from `@herdr-pocket/protocol`.
+ *
+ * Strict Zero Footprint Guarantee:
+ * - When `useAssistant.getState().teaHouseEnabled !== true`:
+ *   NEVER initializes crypto keys, NEVER calls `/v1/tea/*`, NEVER polls, and ignores all `tea_*` frames.
+ * - When `teaHouseEnabled === true`:
+ *   Uses real Relay HTTP + WS push OR `createDemoTeaTransport` on `mock://` servers,
+ *   persists identity keys and a client-only 256-bit vault sync key via SecureStore/AsyncStorage
+ *   (NEVER derived from `serverUrl` and NEVER sent to the Relay), seals/opens `tea_device_vault`
+ *   with PBKDF2-HMAC-SHA256 (100,000 iterations) + AES-256-GCM, and triggers deterministic
+ *   monotonic `sinceSeq` catch-up (`syncAll()`) on WS reconnect.
+ */
+import * as SecureStore from "expo-secure-store";
+import { create } from "zustand";
+import {
+  TEA_INVITE_TTL_MS,
+  TeaHouseEngine,
+  createDemoTeaTransport,
+  generateTeaVaultSyncKey,
+  normalizeTeaTitle,
+  parseTeaInviteLink,
+  type DemoTeaTransportHandle,
+  type ServerFrame,
+  type TeaDecryptedMessage,
+  type TeaEngineSnapshot,
+  type TeaIncomingServerFrame,
+  type TeaInviteCreated,
+  type TeaInviteKind,
+  type TeaInvitePreview,
+  type TeaKeyStorage,
+  type TeaPeerView,
+  type TeaPublicIdentity,
+  type TeaRoomSummary,
+  type TeaTransport,
+  type TeaTransportRequestOptions,
+} from "@herdr-pocket/protocol";
+import {
+  registerTeaFrameListener,
+  registerTeaReconnectListener,
+  useAssistant,
+} from "./assistant";
+import { loadToken } from "./auth";
+import { isMockServer } from "./mock";
+import { resolveAssistantDisplayName } from "./mobileCompanion";
+import { safeAsyncStorage, useLive, useSettings } from "./store";
+import {
+  normalizeMobileTeaInviteUrl,
+  sumTeaUnreadCount,
+  toSafeSecureStoreKey,
+} from "./teaHouseHelpers";
+
+const TEA_API_TIMEOUT_MS = 15_000;
+const VAULT_SYNC_KEY_PREFIX = "herdr.tea.vault_sync_key.v1.";
+let ephemeralDemoVaultSecret: string | null = null;
+
+export interface TeaActiveInvite {
+  invite: TeaInviteCreated;
+  url: string;
+  handshakeKey: string;
+}
+
+export interface TeaPendingInvitePreview {
+  rawLink: string;
+  preview: TeaInvitePreview;
+  pairwiseFingerprint: string;
+  handshakeKey?: string;
+}
+
+export interface TeaHouseStoreState {
+  ready: boolean;
+  initializing: boolean;
+  vaultLocked: boolean;
+  error: string | null;
+  isDemo: boolean;
+  identity: TeaPublicIdentity | null;
+  peers: TeaPeerView[];
+  rooms: TeaRoomSummary[];
+  messagesByRoom: Record<string, TeaDecryptedMessage[]>;
+  unreadByRoom: Record<string, number>;
+  totalUnread: number;
+  activeRoomId: string | null;
+  activeInvite: TeaActiveInvite | null;
+  pendingInvitePreview: TeaPendingInvitePreview | null;
+  queuedInviteLink: string | null;
+  vaultSyncKey: string | null;
+  hasCustomPairSecret: boolean;
+  ensureInitialized: () => Promise<boolean>;
+  syncAll: () => Promise<void>;
+  setActiveRoom: (roomId: string | null) => void;
+  sendMessage: (roomId: string, text: string) => Promise<TeaDecryptedMessage>;
+  createGroup: (title: string, memberIdentityIds: string[]) => Promise<TeaRoomSummary>;
+  leaveRoom: (roomId: string) => Promise<void>;
+  setPeerPinned: (peerIdentityId: string, pinned: boolean) => Promise<void>;
+  createInvite: (kind: TeaInviteKind, roomId?: string, ttlMs?: number) => Promise<TeaActiveInvite>;
+  revokeActiveInvite: () => Promise<void>;
+  previewInvite: (linkOrToken: string) => Promise<TeaPendingInvitePreview>;
+  acceptPendingInvite: () => Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>;
+  dismissPendingInvite: () => void;
+  queueInviteLink: (linkOrToken: string) => void;
+  consumeQueuedInviteLink: () => Promise<TeaPendingInvitePreview | null>;
+  previewDemoIncomingInvite: () => Promise<TeaPendingInvitePreview>;
+  computePeerFingerprint: (peer: { signPublicKey: string; dhPublicKey: string }) => string;
+  setCustomPairSecret: (secret: string) => Promise<boolean>;
+  clearCustomPairSecret: () => Promise<boolean>;
+  regenerateVaultSyncKey: () => Promise<string>;
+  reset: () => void;
+}
+
+function emptyStoreData() {
+  return {
+    ready: false,
+    initializing: false,
+    vaultLocked: false,
+    error: null as string | null,
+    isDemo: false,
+    identity: null as TeaPublicIdentity | null,
+    peers: [] as TeaPeerView[],
+    rooms: [] as TeaRoomSummary[],
+    messagesByRoom: {} as Record<string, TeaDecryptedMessage[]>,
+    unreadByRoom: {} as Record<string, number>,
+    totalUnread: 0,
+    activeRoomId: null as string | null,
+    activeInvite: null as TeaActiveInvite | null,
+    pendingInvitePreview: null as TeaPendingInvitePreview | null,
+    queuedInviteLink: null as string | null,
+    vaultSyncKey: null as string | null,
+    hasCustomPairSecret: false,
+  };
+}
+
+let activeEngine: TeaHouseEngine | null = null;
+let activeScopeKey: string | null = null;
+let activeDemoHandle: DemoTeaTransportHandle | null = null;
+let activeDemoUnsub: (() => void) | null = null;
+let initInFlight: Promise<boolean> | null = null;
+let engineGeneration = 0;
+
+function vaultSyncKeyStorageKey(server: string): string {
+  return toSafeSecureStoreKey(`${VAULT_SYNC_KEY_PREFIX}${server.trim().replace(/\/+$/, "").toLowerCase()}`);
+}
+
+async function getOrCreateLocalVaultSyncKey(server: string, isDemo: boolean): Promise<string> {
+  if (isDemo) {
+    if (!ephemeralDemoVaultSecret) {
+      ephemeralDemoVaultSecret = generateTeaVaultSyncKey();
+    }
+    return ephemeralDemoVaultSecret;
+  }
+  const keyName = vaultSyncKeyStorageKey(server);
+  const existing = (await readSecretWithFallback(keyName))?.trim();
+  if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) {
+    return existing;
+  }
+  const generated = generateTeaVaultSyncKey();
+  await writeSecretWithFallback(keyName, generated);
+  return generated;
+}
+
+async function readSecretWithFallback(key: string): Promise<string | null> {
+  const safeKey = toSafeSecureStoreKey(key);
+  try {
+    const val = await SecureStore.getItemAsync(safeKey);
+    if (typeof val === "string" && val.length > 0) return val;
+  } catch {
+    // Fallback to AsyncStorage when SecureStore is unavailable.
+  }
+  try {
+    const fallback = await safeAsyncStorage.getItem(safeKey);
+    return typeof fallback === "string" && fallback.length > 0 ? fallback : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSecretWithFallback(key: string, value: string): Promise<void> {
+  const safeKey = toSafeSecureStoreKey(key);
+  let storedInSecure = false;
+  try {
+    await SecureStore.setItemAsync(safeKey, value);
+    storedInSecure = true;
+  } catch {
+    // Fallback to AsyncStorage below.
+  }
+  if (!storedInSecure) {
+    try {
+      await safeAsyncStorage.setItem(safeKey, value);
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  } else {
+    try {
+      await safeAsyncStorage.removeItem(safeKey);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+}
+
+async function removeSecretWithFallback(key: string): Promise<void> {
+  const safeKey = toSafeSecureStoreKey(key);
+  try {
+    await SecureStore.deleteItemAsync(safeKey);
+  } catch {
+    // Ignore.
+  }
+  try {
+    await safeAsyncStorage.removeItem(safeKey);
+  } catch {
+    // Ignore.
+  }
+}
+
+function createServerScopedKeyStorage(server: string): TeaKeyStorage {
+  const serverTag = server.trim().replace(/\/+$/, "").toLowerCase();
+  return {
+    getItem: (key) => readSecretWithFallback(`${serverTag}::${key}`),
+    setItem: (key, value) => writeSecretWithFallback(`${serverTag}::${key}`, value),
+    removeItem: (key) => removeSecretWithFallback(`${serverTag}::${key}`),
+  };
+}
+
+function createRelayTeaTransport(expectedServer: string, expectedDeviceId: string): TeaTransport {
+  return {
+    async request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T> {
+      if (useAssistant.getState().teaHouseEnabled !== true) {
+        throw new Error("茶会功能未开启");
+      }
+      const { server, deviceId } = useSettings.getState();
+      if (!server || server !== expectedServer) {
+        throw new Error("服务器连接已切换");
+      }
+      if (expectedDeviceId && deviceId && deviceId !== expectedDeviceId) {
+        throw new Error("设备配对状态已变化");
+      }
+      const token = await loadToken();
+      if (!token) {
+        throw new Error("缺少设备授权凭证，请重新配对");
+      }
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), TEA_API_TIMEOUT_MS);
+      const method = opts?.method ?? (opts?.body !== undefined ? "POST" : "GET");
+      let res: Response;
+      try {
+        res = await fetch(`${server}${path}`, {
+          method,
+          signal: abort.signal,
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+      } catch {
+        throw new Error("无法连接茶会中继服务，请检查网络");
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string };
+      } & T;
+
+      if (!res.ok) {
+        const message =
+          body.error?.message ??
+          (res.status === 404
+            ? "当前中继版本暂未启用茶会接口，请先升级中继服务"
+            : `茶会请求失败（${res.status}）`);
+        const err = new Error(message) as Error & { status?: number; code?: string };
+        err.status = res.status;
+        err.code = body.error?.code;
+        throw err;
+      }
+      return body;
+    },
+  };
+}
+
+function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
+  if (gen !== engineGeneration) return;
+  if (useAssistant.getState().teaHouseEnabled !== true) return;
+  useTeaHouse.setState({
+    ready: snap.ready,
+    initializing: snap.initializing,
+    vaultLocked: snap.vaultLocked,
+    error: snap.error,
+    identity: snap.identity,
+    peers: snap.peers,
+    rooms: snap.rooms,
+    messagesByRoom: snap.messagesByRoom,
+    unreadByRoom: snap.unreadByRoom,
+    totalUnread: sumTeaUnreadCount(snap.unreadByRoom),
+    activeRoomId: snap.activeRoomId,
+  });
+}
+
+function teardownEngine(preserveQueuedInvite = false): void {
+  engineGeneration += 1;
+  initInFlight = null;
+  if (activeDemoUnsub) {
+    try {
+      activeDemoUnsub();
+    } catch {
+      // Ignore listener teardown errors.
+    }
+    activeDemoUnsub = null;
+  }
+  activeDemoHandle = null;
+  activeEngine = null;
+  activeScopeKey = null;
+  const queued = preserveQueuedInvite ? useTeaHouse.getState().queuedInviteLink : null;
+  useTeaHouse.setState({
+    ...emptyStoreData(),
+    queuedInviteLink: queued,
+  });
+}
+
+function resolveCurrentDisplayName(): string {
+  const s = useSettings.getState();
+  const custom = s.assistantCustomName.trim();
+  if (custom) return normalizeTeaTitle(custom, "小羊") || "小羊";
+  const devName = s.deviceName?.trim();
+  if (devName) return normalizeTeaTitle(devName, "小羊") || "小羊";
+  return resolveAssistantDisplayName("");
+}
+
+function isTeaIncomingFrame(frame: ServerFrame): frame is ServerFrame & TeaIncomingServerFrame {
+  return frame.type === "tea_message" || frame.type === "tea_room_update" || frame.type === "tea_event";
+}
+
+export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
+  ...emptyStoreData(),
+
+  async ensureInitialized(): Promise<boolean> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      return false;
+    }
+    const { server, deviceId, companionId } = useSettings.getState();
+    if (!server) return false;
+    const isDemo = isMockServer(server);
+    const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
+    const scopeKey = `${server}::${effectiveDeviceId}`;
+
+    if (activeEngine && activeScopeKey === scopeKey && get().ready) {
+      return true;
+    }
+    if (initInFlight && activeScopeKey === scopeKey) {
+      return initInFlight;
+    }
+
+    if (activeScopeKey !== scopeKey) {
+      teardownEngine(true);
+    }
+
+    const gen = ++engineGeneration;
+    activeScopeKey = scopeKey;
+    set({ initializing: true, error: null, isDemo });
+
+    const run = (async (): Promise<boolean> => {
+      try {
+        if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
+          return false;
+        }
+        const pairSecret = await getOrCreateLocalVaultSyncKey(server, isDemo);
+        if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
+          return false;
+        }
+        set({ vaultSyncKey: pairSecret, hasCustomPairSecret: !isDemo });
+
+        let transport: TeaTransport;
+        let demoHandle: DemoTeaTransportHandle | null = null;
+        if (isDemo) {
+          demoHandle = createDemoTeaTransport(effectiveDeviceId);
+          transport = demoHandle.transport;
+        } else {
+          transport = createRelayTeaTransport(server, effectiveDeviceId);
+        }
+
+        const engine = new TeaHouseEngine({
+          transport,
+          deviceId: effectiveDeviceId,
+          pairSecret,
+          displayName: resolveCurrentDisplayName(),
+          avatarId: companionId,
+          storage: isDemo ? undefined : createServerScopedKeyStorage(server),
+          onChange: (snap) => applyEngineSnapshot(gen, snap),
+        });
+
+        activeEngine = engine;
+        activeDemoHandle = demoHandle;
+        if (demoHandle) {
+          activeDemoUnsub = demoHandle.onFrame((frame) => {
+            if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
+            void engine.handleServerFrame(frame).catch(() => {});
+          });
+        }
+
+        await engine.init();
+        if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) {
+          return false;
+        }
+        applyEngineSnapshot(gen, engine.getSnapshot());
+        return true;
+      } catch (err) {
+        if (gen === engineGeneration) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set({ initializing: false, ready: false, error: msg });
+        }
+        return false;
+      } finally {
+        if (gen === engineGeneration) {
+          initInFlight = null;
+        }
+      }
+    })();
+
+    initInFlight = run;
+    return run;
+  },
+
+  async syncAll(): Promise<void> {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    if (!activeEngine || !get().ready) {
+      await get().ensureInitialized();
+      return;
+    }
+    try {
+      await activeEngine.syncAll();
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  setActiveRoom(roomId: string | null): void {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    if (activeEngine) {
+      activeEngine.setActiveRoom(roomId);
+    } else {
+      set({ activeRoomId: roomId });
+    }
+  },
+
+  async sendMessage(roomId: string, text: string): Promise<TeaDecryptedMessage> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    return activeEngine.sendMessage(roomId, text);
+  },
+
+  async createGroup(title: string, memberIdentityIds: string[]): Promise<TeaRoomSummary> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const room = await activeEngine.createGroup(title, memberIdentityIds);
+    activeEngine.setActiveRoom(room.id);
+    return room;
+  },
+
+  async leaveRoom(roomId: string): Promise<void> {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    await activeEngine.leaveRoom(roomId);
+  },
+
+  async setPeerPinned(peerIdentityId: string, pinned: boolean): Promise<void> {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    await activeEngine.setPeerPinned(peerIdentityId, pinned);
+  },
+
+  async createInvite(
+    kind: TeaInviteKind,
+    roomId?: string,
+    ttlMs: number = TEA_INVITE_TTL_MS,
+  ): Promise<TeaActiveInvite> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const created = await activeEngine.createInvite(kind, roomId, ttlMs);
+    set({ activeInvite: created });
+    return created;
+  },
+
+  async revokeActiveInvite(): Promise<void> {
+    const cur = get().activeInvite;
+    set({ activeInvite: null });
+    if (!cur || !activeEngine || useAssistant.getState().teaHouseEnabled !== true) return;
+    try {
+      await activeEngine.revokeInvite(cur.invite.token);
+    } catch {
+      // Best-effort revoke.
+    }
+  },
+
+  async previewInvite(linkOrToken: string): Promise<TeaPendingInvitePreview> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const normalized = normalizeMobileTeaInviteUrl(linkOrToken);
+    const result = await activeEngine.previewInvite(normalized);
+    const pending: TeaPendingInvitePreview = {
+      rawLink: normalized,
+      preview: result.preview,
+      pairwiseFingerprint: result.pairwiseFingerprint,
+      ...(result.handshakeKey ? { handshakeKey: result.handshakeKey } : {}),
+    };
+    set({ pendingInvitePreview: pending });
+    return pending;
+  },
+
+  async acceptPendingInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const pending = get().pendingInvitePreview;
+    if (!pending) {
+      throw new Error("没有待确认的邀请");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const accepted = await activeEngine.acceptInvite(pending.rawLink);
+    set({ pendingInvitePreview: null });
+    activeEngine.setActiveRoom(accepted.room.id);
+    return accepted;
+  },
+
+  dismissPendingInvite(): void {
+    set({ pendingInvitePreview: null });
+  },
+
+  queueInviteLink(linkOrToken: string): void {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    const normalized = normalizeMobileTeaInviteUrl(linkOrToken);
+    if (!parseTeaInviteLink(normalized)) return;
+    set({ queuedInviteLink: normalized });
+  },
+
+  async consumeQueuedInviteLink(): Promise<TeaPendingInvitePreview | null> {
+    if (useAssistant.getState().teaHouseEnabled !== true) return null;
+    const link = get().queuedInviteLink;
+    if (!link) return null;
+    set({ queuedInviteLink: null });
+    return get().previewInvite(link);
+  },
+
+  async previewDemoIncomingInvite(): Promise<TeaPendingInvitePreview> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine || !activeDemoHandle) {
+      throw new Error("演示邀请仅在演示模式下可用");
+    }
+    const incoming = await activeDemoHandle.createIncomingDemoInvite();
+    return get().previewInvite(incoming.url);
+  },
+
+  computePeerFingerprint(peer: { signPublicKey: string; dhPublicKey: string }): string {
+    if (!activeEngine || useAssistant.getState().teaHouseEnabled !== true) return "";
+    return activeEngine.computePeerFingerprint(peer);
+  },
+
+  async setCustomPairSecret(secret: string): Promise<boolean> {
+    const server = useSettings.getState().server;
+    const clean = secret.trim();
+    if (!server || clean.length < 8) {
+      throw new Error("同步密钥或口令至少需要 8 个字符");
+    }
+    if (/^herdr-tea-vault-default::/i.test(clean)) {
+      throw new Error("禁止使用服务器地址派生的公开默认口令");
+    }
+    const isDemo = isMockServer(server);
+    if (isDemo) {
+      ephemeralDemoVaultSecret = clean;
+    } else {
+      await writeSecretWithFallback(vaultSyncKeyStorageKey(server), clean);
+    }
+    set({ vaultSyncKey: clean, hasCustomPairSecret: true });
+    if (useAssistant.getState().teaHouseEnabled !== true) return false;
+    if (activeEngine) {
+      await activeEngine.rekeyVault(clean);
+      applyEngineSnapshot(engineGeneration, activeEngine.getSnapshot());
+      return true;
+    }
+    teardownEngine(true);
+    set({ vaultSyncKey: clean, hasCustomPairSecret: true });
+    return get().ensureInitialized();
+  },
+
+  async regenerateVaultSyncKey(): Promise<string> {
+    const fresh = generateTeaVaultSyncKey();
+    await get().setCustomPairSecret(fresh);
+    return fresh;
+  },
+
+  async clearCustomPairSecret(): Promise<boolean> {
+    const server = useSettings.getState().server;
+    if (!server) return false;
+    const fresh = generateTeaVaultSyncKey();
+    await get().setCustomPairSecret(fresh);
+    return get().ready;
+  },
+
+  reset(): void {
+    teardownEngine(false);
+  },
+}));
+
+// ---------------------------------------------------------------------------
+// Zero-Footprint Reactive Wiring (strictly dormant while teaHouseEnabled !== true)
+// ---------------------------------------------------------------------------
+
+registerTeaFrameListener((frame) => {
+  if (useAssistant.getState().teaHouseEnabled !== true) return;
+  if (!isTeaIncomingFrame(frame)) return;
+  if (activeEngine && useTeaHouse.getState().ready) {
+    void activeEngine.handleServerFrame(frame).catch(() => {});
+    return;
+  }
+  void useTeaHouse
+    .getState()
+    .ensureInitialized()
+    .then((ok) => {
+      if (ok && activeEngine && useAssistant.getState().teaHouseEnabled === true) {
+        return activeEngine.handleServerFrame(frame);
+      }
+      return false;
+    })
+    .catch(() => {});
+});
+
+registerTeaReconnectListener(() => {
+  if (useAssistant.getState().teaHouseEnabled !== true) return;
+  void useTeaHouse.getState().syncAll().catch(() => {});
+});
+
+let lastTeaEnabled = useAssistant.getState().teaHouseEnabled;
+useAssistant.subscribe((state) => {
+  const next = state.teaHouseEnabled === true;
+  if (next === lastTeaEnabled) return;
+  lastTeaEnabled = next;
+  if (!next) {
+    teardownEngine(false);
+  }
+});
+
+let lastTeaServer = useSettings.getState().server;
+let lastTeaDeviceId = useSettings.getState().deviceId;
+useSettings.subscribe((state) => {
+  if (state.server !== lastTeaServer || state.deviceId !== lastTeaDeviceId) {
+    lastTeaServer = state.server;
+    lastTeaDeviceId = state.deviceId;
+    if (activeEngine || activeScopeKey) {
+      teardownEngine(false);
+    }
+  }
+});
+
+let lastLiveLink = useLive.getState().link;
+useLive.subscribe((state) => {
+  const prev = lastLiveLink;
+  lastLiveLink = state.link;
+  if (prev !== "online" && state.link === "online" && useAssistant.getState().teaHouseEnabled === true) {
+    if (activeEngine && useTeaHouse.getState().ready) {
+      void useTeaHouse.getState().syncAll().catch(() => {});
+    }
+  }
+});

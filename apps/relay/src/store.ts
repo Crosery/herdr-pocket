@@ -1,6 +1,7 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
 import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
 import { Sealer } from "./assistant/configstore.ts";
+import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import type { Device, DeviceKind } from "@herdr-pocket/protocol";
@@ -159,6 +160,10 @@ export class Store {
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new MemoryMeshStore(this.db, activeSealer, opts);
+  }
+
+  tea(): TeaStore {
+    return new TeaStore(this.db);
   }
 
   // Settings changed at run time (e.g. from the app): one JSON value per key.
@@ -526,6 +531,11 @@ export class Store {
 
   deleteDevice(id: string): boolean {
     const r = this.db.prepare("DELETE FROM devices WHERE id = ?").run(id);
+    try {
+      this.db.prepare("DELETE FROM tea_device_bindings WHERE device_id = ?").run(id);
+    } catch {
+      // tea_device_bindings table may not yet be created in unit tests without TeaStore
+    }
     return Number(r.changes) > 0;
   }
 

@@ -51,8 +51,16 @@ import {
   resolveAssistantPlugins,
   saveAssistantWebSearch,
   updateAssistantSettings,
+  useTeaHouseEnabled,
   type AssistantWebSearchView,
 } from "../lib/assistant";
+import {
+  getTotalTeaUnread,
+  setTeaFloatOpen,
+  stopTeaHouse,
+  teaHouseStore,
+} from "../lib/teaHouse";
+import { TeaHouseFloatOverlay, TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import { ASSISTANT_CU_AGENT_KEY, isAssistantPortalAgentKey } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
@@ -192,6 +200,7 @@ const ASSISTANT_SECTIONS = [
 export const AssistantHeader = memo(function AssistantHeader({
   working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall, onClear,
   tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
+  teaHouseEnabled, teaStageOpen, teaUnread, onSelectTeaHouse,
 }: {
   working: number;
   blocked: number;
@@ -206,6 +215,10 @@ export const AssistantHeader = memo(function AssistantHeader({
   tuckedBrowserLabel?: string | null;
   tuckedBrowserUrgent?: boolean;
   onRestoreTuckedBrowser?: () => void;
+  teaHouseEnabled?: boolean;
+  teaStageOpen?: boolean;
+  teaUnread?: number;
+  onSelectTeaHouse?: () => void;
 }) {
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
@@ -213,13 +226,21 @@ export const AssistantHeader = memo(function AssistantHeader({
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const active =
-    drawer === "connectors" ||
-    drawer === "automation" ||
-    drawer === "subscriptions" ||
-    drawer === "social" ||
-    drawer === "tools"
-      ? "abilities"
-      : drawer ?? "chat";
+    teaHouseEnabled && teaStageOpen
+      ? "teahouse"
+      : drawer === "connectors" ||
+          drawer === "automation" ||
+          drawer === "subscriptions" ||
+          drawer === "social" ||
+          drawer === "tools"
+        ? "abilities"
+        : drawer ?? "chat";
+  const switcherIdx =
+    active === "teahouse"
+      ? 3
+      : Math.max(0, ASSISTANT_SECTIONS.findIndex((s) => s.id === active));
+  const dropletVisible =
+    active === "teahouse" || ASSISTANT_SECTIONS.some((s) => s.id === active);
   useEffect(() => {
     if (!menuOpen) return;
     const dismiss = (event: Event) => {
@@ -252,22 +273,33 @@ export const AssistantHeader = memo(function AssistantHeader({
         </PocketButton>
       </div>
       <nav
-        className="v3-asst-switcher"
+        className={teaHouseEnabled ? "v3-asst-switcher has-4-tabs" : "v3-asst-switcher"}
         data-liquid-glass="1"
         aria-label="助理栏目"
         data-active-section={active}
-        style={{ "--switcher-idx": String(Math.max(0, ASSISTANT_SECTIONS.findIndex((s) => s.id === active))) } as import("react").CSSProperties}
+        style={{ "--switcher-idx": String(switcherIdx) } as import("react").CSSProperties}
       >
         <span className="v3-asst-switcher-sheen" aria-hidden="true" />
         <span
           className="v3-asst-switcher-droplet"
-          data-visible={ASSISTANT_SECTIONS.some((s) => s.id === active) ? "1" : "0"}
+          data-visible={dropletVisible ? "1" : "0"}
           aria-hidden="true"
         />
         {ASSISTANT_SECTIONS.map(({ id, label, testId }) => (
           <PocketButton key={id} variant="ghost" data-testid={testId} aria-pressed={active === id}
             onClick={() => selectSpace(active === id ? "chat" : id)}>{label}</PocketButton>
         ))}
+        {teaHouseEnabled ? (
+          <PocketButton
+            variant="ghost"
+            data-testid="assistant-teahouse-btn"
+            aria-pressed={active === "teahouse"}
+            onClick={() => onSelectTeaHouse?.()}
+          >
+            <span>茶会</span>
+            {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
+          </PocketButton>
+        ) : null}
       </nav>
       <div className="v3-asst-topbar-right">
         {tuckedBrowserLabel && onRestoreTuckedBrowser ? (
@@ -571,6 +603,10 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const fleet = useFleet();
   const server = settingsStore.use(s => s.server);
   const deviceId = settingsStore.use(s => s.deviceId);
+  const teaHouseEnabled = useTeaHouseEnabled();
+  const teaFloatOpen = teaHouseStore.use((s) => s.floatOpen);
+  const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
+  const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
   const [confirmClear, setConfirmClear] = useState(false);
@@ -716,7 +752,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       return [...prev.slice(-11), { space: activeSpace, profileOpen, subTab }];
     });
   }, [activeSpace, profileOpen, subTab]);
+  useEffect(() => {
+    if (!teaHouseEnabled) {
+      setTeaStageOpen(false);
+      stopTeaHouse();
+    }
+  }, [teaHouseEnabled]);
   const selectSpace = useCallback((target: AssistantSpaceId) => {
+    setTeaStageOpen(false);
     if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();
     const next = toggleAssistantSpace(activeSpace, target);
     if (next === "chat") {
@@ -728,6 +771,26 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (target === "config") setSubTab("reply");
     setActiveSpace(next);
   }, [activeSpace, fit.profileExclusive, inlineBrowser, pushCurrentFrame]);
+  const toggleTeaHouseStage = useCallback(() => {
+    if (!teaHouseEnabled) return;
+    if (inlineBrowser) closeAssistantInlineBrowser();
+    setProfileOpen(false);
+    setNavStack([]);
+    setActiveSpace("chat");
+    setTeaStageOpen((prev) => !prev);
+  }, [inlineBrowser, teaHouseEnabled]);
+  const expandTeaToFull = useCallback(() => {
+    if (!teaHouseEnabled) return;
+    if (inlineBrowser) closeAssistantInlineBrowser();
+    setProfileOpen(false);
+    setNavStack([]);
+    setActiveSpace("chat");
+    setTeaStageOpen(true);
+  }, [inlineBrowser, teaHouseEnabled]);
+  const shrinkTeaToFloat = useCallback(() => {
+    setTeaStageOpen(false);
+    setTeaFloatOpen(true);
+  }, []);
   const navStackRef = useRef(navStack);
   navStackRef.current = navStack;
   const profileOpenRef = useRef(profileOpen);
@@ -767,6 +830,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       return;
     }
     setNavStack([]);
+    setTeaStageOpen(false);
     setActiveSpace("chat");
     const next = drawer ? true : !profileOpenRef.current;
     setProfileOpen(next);
@@ -852,7 +916,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return () => { observer.disconnect(); pip.disconnect(); };
   }, []);
 
-  const railMode = exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? "card" : "none";
+  const showTeaFullStage = teaHouseEnabled && teaStageOpen;
+  const railMode = showTeaFullStage || exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? "card" : "none";
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser
@@ -861,15 +926,21 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         : "展开浮窗"
       : null;
   const tuckedBrowserUrgent = Boolean(tuckedBrowserLabel && assistantPortalOwnership === "agentHandoff");
+  const showTeaFloat =
+    teaHouseEnabled && !teaStageOpen && !drawer && !showCard && !inlineBrowser && !effectivePipVisible;
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage" onMouseDownCapture={(e) => clearResidualStageSelection(e.target)}>
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear}
-        tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip} />
+        tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip}
+        teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
-        <main className="v3-asst-center">
+        <main
+          className={showTeaFloat && teaFloatOpen ? "v3-asst-center has-tea-float" : "v3-asst-center"}
+          style={showTeaFullStage ? { display: "none" } : undefined}
+        >
           <AssistantView
             fullStage
             blockedCount={fleet.blocked.length}
@@ -883,6 +954,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             profileOpen={showCard}
           />
         </main>
+        {showTeaFullStage ? <TeaHouseFullStage onShrinkToFloat={shrinkTeaToFloat} /> : null}
+        {showTeaFloat ? <TeaHouseFloatOverlay onExpandFull={expandTeaToFull} /> : null}
         {renderedBrowser ? (
           <aside
             className="v3-asst-inline-browser"
@@ -985,6 +1058,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
 
       </div>
       </AssistantInlineBrowserContext.Provider>
+      {teaHouseEnabled ? <TeaHouseModals /> : null}
       <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
         <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>

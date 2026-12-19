@@ -30,7 +30,7 @@ import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/re
 import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
-import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, useAssistant } from "../../lib/assistant";
+import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
@@ -78,6 +78,7 @@ export default function SettingsScreen() {
   const [askError, setAskError] = useState<string | null>(null);
   useEffect(() => {
     if (!useAssistant.getState().loaded) void loadAssistant();
+    else void loadAssistantSettings().catch(() => {});
   }, []);
   useEffect(() => {
     refreshAlertState();
@@ -358,6 +359,8 @@ export default function SettingsScreen() {
           <MobileUiV3Row />
           <Divider />
           <LiveAvatarDiyRow />
+          <Divider />
+          <TeaHouseExperimentalRow />
         </Card>
 
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
@@ -477,6 +480,41 @@ function LiveAvatarDiyRow() {
           onChange={(v) => {
             set({ liveAvatarDiyEnabled: v });
             void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v });
+          }}
+        />
+      }
+    />
+  );
+}
+
+function TeaHouseExperimentalRow() {
+  const teaHouseEnabled = useAssistant((x) => x.teaHouseEnabled);
+  const [saving, setSaving] = useState(false);
+  const [teaError, setTeaError] = useState<string | null>(null);
+  return (
+    <Row
+      icon="tea-outline"
+      title="茶会（实验性）"
+      sub={
+        teaError
+          ? `切换失败：${teaError}`
+          : "多端同步的端到端加密好友私聊与茶桌群聊（默认关闭，开启后在助理顶部显示茶会栏目）"
+      }
+      right={
+        <Toggle
+          label="茶会（实验性）"
+          value={teaHouseEnabled}
+          disabled={saving}
+          onChange={async (next) => {
+            setTeaError(null);
+            setSaving(true);
+            try {
+              await setTeaHouseEnabled(next);
+            } catch (e) {
+              setTeaError((e as Error).message);
+            } finally {
+              setSaving(false);
+            }
           }}
         />
       }
