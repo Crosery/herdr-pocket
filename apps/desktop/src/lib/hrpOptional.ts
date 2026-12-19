@@ -34,15 +34,15 @@ export const AI_BROWSER_HRP_SNIPPETS: readonly HrpCommandSnippet[] = [
   },
   {
     id: "skill-install",
-    label: "按需安装动态索引 Skill",
+    label: "按需安装命令行技能",
     command: "hrp skill install",
-    note: "极简路由入口（<= 40 行）+ 按需 reference/*.md，仅在显式调用 hrp 或已启用插件时触发",
+    note: "安装技能入口，仅在使用 hrp 或已启用插件时触发",
   },
   {
     id: "skill-sync",
-    label: "同步动态索引 Skill",
+    label: "同步命令行技能",
     command: "hrp skill sync",
-    note: "插件开关变更后，仅刷新已安装目录的 SKILL.md 与 reference/*.md（绝不自动安装）",
+    note: "插件开关变更后，刷新已安装的技能文件（不会自动安装）",
   },
   {
     id: "browser-status",

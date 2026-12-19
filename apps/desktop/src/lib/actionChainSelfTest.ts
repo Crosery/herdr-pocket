@@ -50,7 +50,7 @@ async function defaultProbeEndpoint(
   timeoutMs: number,
 ): Promise<{ reachable: boolean; status?: number; note: string }> {
   if (typeof fetch !== "function") {
-    return { reachable: false, note: "当前运行环境不支持网络探测，已通过 URL 契约校验" };
+    return { reachable: false, note: "当前环境暂不支持网络探测，地址格式有效" };
   }
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
@@ -71,7 +71,7 @@ async function defaultProbeEndpoint(
     }
     return {
       reachable: false,
-      note: "浏览器端直连受 CORS 限制或服务暂未监听（实际执行由宿主机发起）；URL 契约有效",
+      note: "浏览器暂无法直连（执行时由电脑发起），地址格式有效",
     };
   } finally {
     if (timer) clearTimeout(timer);
@@ -101,30 +101,30 @@ export async function runActionChainLiveSelfTest(
   if (!server) {
     items.push({
       id: "relay-hostd-rpc",
-      label: "中继与主机 RPC 就绪度",
+      label: "电脑连接状态",
       tone: "warn",
-      detail: "尚未连接中继服务器，连接后即可下发桌面行动链指令",
+      detail: "尚未连接中继服务器，连接后即可执行桌面操作",
     });
   } else if (isMockServer(server)) {
     items.push({
       id: "relay-hostd-rpc",
-      label: "中继与主机 RPC 就绪度",
+      label: "电脑连接状态",
       tone: "warn",
-      detail: "当前处于本地演示模式（Mock），切换到真实中继与在线电脑后可执行桌面操控",
+      detail: "当前为演示模式，连接真实中继与在线电脑后可用",
     });
   } else if (link !== "online") {
     items.push({
       id: "relay-hostd-rpc",
-      label: "中继与主机 RPC 就绪度",
+      label: "电脑连接状态",
       tone: "warn",
       detail: `中继当前未在线（状态：${link}），待重连后自动恢复`,
     });
   } else if (!host || !host.online) {
     items.push({
       id: "relay-hostd-rpc",
-      label: "中继与主机 RPC 就绪度",
+      label: "电脑连接状态",
       tone: "warn",
-      detail: host ? `主机「${host.name || host.id}」当前离线` : "尚未检测到在线电脑主机（hostd）",
+      detail: host ? `电脑「${host.name || host.id}」当前离线` : "暂无在线电脑",
     });
   } else {
     const t0 = performance.now();
@@ -134,16 +134,16 @@ export async function runActionChainLiveSelfTest(
       const ms = Math.max(1, Math.round(performance.now() - t0));
       items.push({
         id: "relay-hostd-rpc",
-        label: "中继与主机 RPC 就绪度",
+        label: "电脑连接状态",
         tone: "pass",
-        detail: `主机「${info.name || host.name || host.id}」（${info.platform} · v${info.version}）RPC 响应正常（${ms}ms）`,
+        detail: `电脑「${info.name || host.name || host.id}」（${info.platform} · v${info.version}）电脑连接正常（${ms}ms）`,
       });
     } catch (err) {
       items.push({
         id: "relay-hostd-rpc",
-        label: "中继与主机 RPC 就绪度",
+        label: "电脑连接状态",
         tone: "warn",
-        detail: `主机「${host.name || host.id}」RPC 探测未完成：${(err as Error).message || "超时"}`,
+        detail: `电脑「${host.name || host.id}」连接探测未完成：${(err as Error).message || "超时"}`,
       });
     }
   }
@@ -168,7 +168,7 @@ export async function runActionChainLiveSelfTest(
       id: "backend-schema",
       label: "决策模型与协议校验",
       tone: "pass",
-      detail: `参数契约有效（${summaryParts.join(" · ")}）`,
+      detail: `参数格式有效（${summaryParts.join(" · ")}）`,
     });
 
     if (b.baseUrl) {
@@ -195,11 +195,11 @@ export async function runActionChainLiveSelfTest(
   const passedCount = builtIn.filter((c) => c.ok).length;
   items.push({
     id: "builtin-safety-schema",
-    label: "安全硬闸门与两参数契约自检",
+    label: "安全拦截与参数自检",
     tone: passedCount === builtIn.length ? "pass" : "fail",
     detail:
       passedCount === builtIn.length
-        ? `${passedCount}/${builtIn.length} 项通过：默认拦截删除/支付/密码/外发、人工动鼠即刻让权、拒绝凭据泄漏`
+        ? `${passedCount}/${builtIn.length} 项通过：默认拦截删除/支付/密码/外发、移动鼠标即刻让权、拒绝凭据泄漏`
         : `${passedCount}/${builtIn.length} 项通过：${builtIn
             .filter((c) => !c.ok)
             .map((c) => c.label)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   Bot,
@@ -17,7 +17,14 @@ import {
   Wrench,
 } from "lucide-react";
 import "../styles/palette-search.css";
-import { overlayStore } from "../components/PocketUI";
+import {
+  isModalSuspended,
+  modalStackStore,
+  overlayStore,
+  registerOpenModal,
+  unregisterOpenModal,
+  useIsTopModal,
+} from "../components/PocketUI";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { shortAgo } from "./agentInfo";
@@ -752,6 +759,21 @@ export function Palette({
   onDeepSearch,
 }: PaletteProps) {
   const open = mode !== false;
+  const reactId = useId();
+  const modalId = `v3-palette:${reactId}`;
+  const isTopModal = useIsTopModal(modalId);
+  const isInStack = modalStackStore.use((s) => s.stack.includes(modalId));
+  const suspended = open && isInStack && !isTopModal;
+  const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open) return;
+    registerOpenModal(modalId);
+    return () => {
+      unregisterOpenModal(modalId);
+    };
+  }, [open, modalId]);
+
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<PaletteSearchScope>("all");
   const [recent, setRecent] = useState<string[]>(readRecent);
@@ -847,14 +869,38 @@ export function Palette({
   const activeMode = mode === false ? "command" : mode;
   const isJumpExpanded = mode === "jump" && query.trim().length > 0;
 
+  const preventSuspendedOutside = (e: { preventDefault: () => void }) => {
+    if (isModalSuspended(modalId)) {
+      e.preventDefault();
+    }
+  };
+
   return (
-    <Dialog.Root open={open} onOpenChange={(v) => !v && onClose()}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(v) => {
+        if (!v && isModalSuspended(modalId)) return;
+        if (!v) onClose();
+      }}
+    >
       <Dialog.Portal>
-        <Dialog.Overlay className="v3-palette-backdrop" />
+        <Dialog.Overlay
+          className={`v3-palette-backdrop${suspended ? " pk-modal-suspended" : ""}`}
+          data-modal-suspended={suspended ? "true" : undefined}
+        />
         <Dialog.Content
-          className={`v3-palette${isJumpExpanded ? " is-jump-search" : ""}`}
+          className={`v3-palette${isJumpExpanded ? " is-jump-search" : ""}${suspended ? " pk-modal-suspended" : ""}`}
+          data-modal-suspended={suspended ? "true" : undefined}
           aria-describedby={undefined}
           onOpenAutoFocus={(e) => e.preventDefault()}
+          onPointerDownOutside={preventSuspendedOutside}
+          onInteractOutside={preventSuspendedOutside}
+          onFocusOutside={preventSuspendedOutside}
+          onEscapeKeyDown={(e) => {
+            if (isModalSuspended(modalId)) {
+              e.preventDefault();
+            }
+          }}
         >
           <Dialog.Title className="sr-only">
             {mode === "jump" ? "跳到 Agent、会话内容或文件" : "命令面板"}

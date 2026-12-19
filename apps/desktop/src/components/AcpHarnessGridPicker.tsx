@@ -37,7 +37,6 @@ import {
   assistantConfigStore,
   fetchAcpHarnesses,
   getCachedAcpHarnesses,
-  saveAssistantConfig,
   saveAssistantConfigWithRevRetry,
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
@@ -278,33 +277,41 @@ export function AssistantReplyEnginePanel({
   const [fallbacksOpen, setFallbacksOpen] = useState(false);
   const [fbHarness, setFbHarness] = useState("codex");
   const [fbModel, setFbModel] = useState("");
+  const saveSeqRef = useRef(0);
+  const pendingSaveSeqRef = useRef(0);
 
-  useEffect(() => {
-    if (!cfg) return;
-    setMode(cfg.executionMode ?? "model");
+  const syncLocalFromConfig = useCallback((nextCfg: AssistantConfigView) => {
+    setMode(nextCfg.executionMode ?? "model");
     setAcp({
-      harness: cfg.acp?.harness || "claude",
-      deviceId: cfg.acp?.deviceId,
-      model: cfg.acp?.model,
-      effort: cfg.acp?.effort,
-      fallbacks: [...(cfg.acp?.fallbacks ?? [])],
-      fallbackToModel: cfg.acp?.fallbackToModel !== false,
+      harness: nextCfg.acp?.harness || "claude",
+      deviceId: nextCfg.acp?.deviceId,
+      model: nextCfg.acp?.model,
+      effort: nextCfg.acp?.effort,
+      fallbacks: [...(nextCfg.acp?.fallbacks ?? [])],
+      fallbackToModel: nextCfg.acp?.fallbackToModel !== false,
       permissionMode:
-        cfg.acp?.permissionMode === "ask"
+        nextCfg.acp?.permissionMode === "ask"
           ? "ask"
-          : cfg.acp?.permissionMode === "full"
+          : nextCfg.acp?.permissionMode === "full"
             ? "full"
             : "auto",
     });
     setSubCfg({
-      enabled: cfg.subAssistant?.enabled !== false,
-      model: cfg.subAssistant?.model ?? null,
-      autoMemory: cfg.subAssistant?.autoMemory !== false,
-      autoCalendar: cfg.subAssistant?.autoCalendar !== false,
-      autoWake: cfg.subAssistant?.autoWake !== false,
-      debounceMs: cfg.subAssistant?.debounceMs,
+      enabled: nextCfg.subAssistant?.enabled !== false,
+      model: nextCfg.subAssistant?.model ?? null,
+      autoMemory: nextCfg.subAssistant?.autoMemory !== false,
+      autoCalendar: nextCfg.subAssistant?.autoCalendar !== false,
+      autoWake: nextCfg.subAssistant?.autoWake !== false,
+      debounceMs: nextCfg.subAssistant?.debounceMs,
     });
-  }, [cfg]);
+  }, []);
+
+  useEffect(() => {
+    if (!cfg) return;
+    // Never let an earlier in-flight save resolving snap local UI back to a stale harness/mode.
+    if (pendingSaveSeqRef.current !== 0) return;
+    syncLocalFromConfig(cfg);
+  }, [cfg, syncLocalFromConfig]);
 
   const onlineHosts = useMemo(
     () => Object.values(devicesMap).filter((d): d is Device => d.kind === "host" && d.online),
@@ -376,10 +383,12 @@ export function AssistantReplyEnginePanel({
       nextSub: AssistantSubAssistantConfig,
       quietToast?: string,
     ) => {
+      const seq = ++saveSeqRef.current;
+      pendingSaveSeqRef.current = seq;
       setSavingEngine(true);
       try {
         if (driverMode === "agent") setAssistantDriverMode("model");
-        await saveAssistantConfigWithRevRetry((latest) => ({
+        const saved = await saveAssistantConfigWithRevRetry((latest) => ({
           rev: latest.rev,
           executionMode: nextMode,
           acp: {
@@ -389,14 +398,24 @@ export function AssistantReplyEnginePanel({
           },
           subAssistant: nextSub,
         }));
+        if (seq !== saveSeqRef.current) return;
+        pendingSaveSeqRef.current = 0;
+        syncLocalFromConfig(saved);
         if (quietToast) toast(quietToast);
       } catch (e) {
+        if (seq !== saveSeqRef.current) return;
+        pendingSaveSeqRef.current = 0;
+        const latest = assistantConfigStore.get().config;
+        if (latest) syncLocalFromConfig(latest);
         toast(assistantActionError(e, "保存失败"), true);
       } finally {
-        setSavingEngine(false);
+        if (seq === saveSeqRef.current) {
+          pendingSaveSeqRef.current = 0;
+          setSavingEngine(false);
+        }
       }
     },
-    [driverMode, toast],
+    [driverMode, syncLocalFromConfig, toast],
   );
 
   const handleSelectMode = (nextMode: AssistantExecutionMode) => {
@@ -501,18 +520,41 @@ export function AssistantReplyEnginePanel({
               }}
               onSelectHttpModel={(ref) => {
                 if (!cfg) return;
+                const seq = ++saveSeqRef.current;
+                pendingSaveSeqRef.current = seq;
                 setMode("model");
-                const reordered = ref
-                  ? [ref, ...cfg.models.filter((m) => !(m.provider === ref.provider && m.model === ref.model))]
-                  : cfg.models;
-                void saveAssistantConfig({
-                  rev: cfg.rev,
-                  executionMode: "model",
-                  ...(ref ? { models: reordered } : {}),
-                }).then(
-                  () => toast(`已切换至 ${ref ? ref.model : "API 模型"}`),
-                  (e) => toast(assistantActionError(e, "切换失败"), true),
-                );
+                setSavingEngine(true);
+                void saveAssistantConfigWithRevRetry((latest) => {
+                  const reordered = ref
+                    ? [ref, ...latest.models.filter((m) => !(m.provider === ref.provider && m.model === ref.model))]
+                    : latest.models;
+                  return {
+                    rev: latest.rev,
+                    executionMode: "model",
+                    ...(ref ? { models: reordered } : {}),
+                  };
+                })
+                  .then(
+                    (saved) => {
+                      if (seq !== saveSeqRef.current) return;
+                      pendingSaveSeqRef.current = 0;
+                      syncLocalFromConfig(saved);
+                      toast(`已切换至 ${ref ? ref.model : "API 模型"}`);
+                    },
+                    (e) => {
+                      if (seq !== saveSeqRef.current) return;
+                      pendingSaveSeqRef.current = 0;
+                      const latest = assistantConfigStore.get().config;
+                      if (latest) syncLocalFromConfig(latest);
+                      toast(assistantActionError(e, "切换失败"), true);
+                    },
+                  )
+                  .finally(() => {
+                    if (seq === saveSeqRef.current) {
+                      pendingSaveSeqRef.current = 0;
+                      setSavingEngine(false);
+                    }
+                  });
               }}
               onOpenProviderSettings={onOpenModelsTab}
               testId="drawer-acp-harness-grid"
@@ -876,7 +918,7 @@ export function AssistantDrawerModelsQuickPanel({
     if (switchingMode) return;
     setSwitchingMode(true);
     try {
-      await saveAssistantConfig({ rev: cfg.rev, executionMode: "model" });
+      await saveAssistantConfigWithRevRetry((latest) => ({ rev: latest.rev, executionMode: "model" }));
       toast("已切换为直接用下方 API 模型回复");
     } catch (e) {
       toast(assistantActionError(e, "切换失败"), true);
@@ -913,7 +955,7 @@ export function AssistantDrawerModelsQuickPanel({
         />
 
         <div className="v3-inset-foot">
-          <span className="faint" style={{ fontSize: 12 }}>单栏完整编辑 · 多端实时同步</span>
+          <span className="faint" style={{ fontSize: 12 }}>修改后多端实时同步</span>
           <PocketButton
             size="sm"
             variant="ghost"
@@ -1032,14 +1074,14 @@ export function AssistantDrawerModelsQuickPanel({
             })
           ) : (
             <div className="v3-inset-empty">
-              <span>尚未添加 API 接口服务商。点右上角「添加服务商」即可单栏填写地址与密钥。</span>
+              <span>尚未添加 API 服务商，点右上角「添加服务商」即可填写。</span>
             </div>
           )}
         </div>
       </section>
 
       <div className="v3-inset-foot">
-        <span className="faint" style={{ fontSize: 12 }}>点击任意服务商即可在抽屉内单栏编辑</span>
+        <span className="faint" style={{ fontSize: 12 }}>点选服务商即可编辑</span>
         <PocketButton
           size="sm"
           variant="ghost"

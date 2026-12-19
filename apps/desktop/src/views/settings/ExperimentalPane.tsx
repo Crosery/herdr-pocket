@@ -307,7 +307,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              多端同步的端到端加密私聊与群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用。
+              多端同步的端到端加密私聊与群聊。
             </div>
           </div>
           <PocketSwitch
@@ -336,7 +336,7 @@ export function ExperimentalPane() {
                   <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>{hrpAutoCollab ? "已内置" : "已关闭"}</PocketBadge>
                 </div>
                 <div className="sf-net-card-meta">
-                  自动同步精简技能到各 AI CLI，不注入对话上下文噪音。
+                  自动同步协作技能到本机 AI 工具。
                   {targets.length > 0 ? ` 已检测 ${targets.filter((t) => t.installed).length}/${targets.length} 个工具。` : ""}
                 </div>
               </div>

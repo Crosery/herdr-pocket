@@ -2069,9 +2069,16 @@ export const DesktopShell = memo(function DesktopShell({
       if (id === "interruptAgent" && (s.settings || s.palette || document.querySelector(
         '[role="dialog"]:not([data-state="closed"]):not([hidden]), [role="alertdialog"], [role="menu"][data-state="open"]',
       ))) return;
-      // Another dialog on top (pairing, a confirm): only the palette, help, and settings toggles pass.
-      const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !s.settings && !s.palette;
-      if (dialogUp && id !== "palette" && id !== "settings" && id !== "shortcutHelp") return;
+      // Another dialog on top (pairing, a confirm, avatar picker): only palette, jump, help, and settings toggles pass.
+      const dialogUp =
+        Boolean(
+          document.querySelector(
+            '[role="dialog"]:not([data-state="closed"]):not([data-modal-suspended="true"]):not([hidden])',
+          ),
+        ) &&
+        !s.settings &&
+        !s.palette;
+      if (dialogUp && id !== "palette" && id !== "jumpAgent" && id !== "settings" && id !== "shortcutHelp") return;
       e.preventDefault();
       logAction("ui", "ui.shortcut", { id });
       switch (id) {

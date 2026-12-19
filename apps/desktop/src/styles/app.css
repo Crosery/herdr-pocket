@@ -2388,22 +2388,33 @@ html[data-app-focused="false"] .pk-dialog,
 /* ---------- Top-Center Auto-Dismiss Quota Alert Pill ---------- */
 .pk-quota-alert-dock {
   position: fixed;
-  top: 12px;
-  left: 50%;
+  top: 48px;
+  left: calc(var(--v3-sidebar-effective, 248px) + (100vw - var(--v3-sidebar-effective, 248px)) / 2);
   transform: translateX(-50%);
-  z-index: 360;
+  z-index: 140;
   pointer-events: none;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(560px, calc(100vw - var(--v3-sidebar-effective, 248px) - 32px));
   width: max-content;
 }
 
+.pk-quota-alert-dock.is-work {
+  top: 48px;
+}
+
 .pk-quota-alert-dock.is-assistant {
-  top: 52px;
+  top: 156px;
 }
 
 .pk-quota-alert-dock.is-mobile {
   top: calc(10px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
   max-width: calc(100vw - 24px);
+}
+
+.toast-viewport.is-assistant-banner {
+  top: 202px;
+  max-width: min(320px, calc(100vw - 32px));
 }
 
 .pk-quota-alert-card {

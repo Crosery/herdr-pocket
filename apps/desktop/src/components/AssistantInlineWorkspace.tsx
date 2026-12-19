@@ -653,7 +653,7 @@ export function AssistantInlineOnboarding({
         <h2>{step === 1 ? "无需填写密钥，用本机智能体直接对话" : "让小羊在后台安静替你整理"}</h2>
         <p>
           {step === 1
-            ? "直接复用这台电脑里已安装登录的编程智能体与订阅模型，零门槛开箱即用；之后也能在输入框左下角一键切换。"
+            ? "直接复用本机已登录的智能体，后续可在输入框左下角随时切换。"
             : "对话结束后自动沉淀长期记忆、同步日历提醒并在网络闪断后自行续跑，重要进展才打扰你。"}
         </p>
       </div>
@@ -2049,11 +2049,48 @@ export function AssistantAutomationSpace() {
             </div>
           ) : (
             <div className="stack" style={{ gap: 8 }}>
-              {auditItems.slice(0, 12).map((item) => (
+              {auditItems.slice(0, 12).map((item) => {
+                const sourceLabelMap: Record<string, string> = {
+                  user_chat: "对话",
+                  voice_call: "语音通话",
+                  agent_notice: "智能体通知",
+                  calendar_trigger: "日历提醒",
+                  external_source: "外部信息",
+                };
+                const memOpLabelMap: Record<string, string> = {
+                  upsert: "新增",
+                  create: "新增",
+                  update: "更新",
+                  delete: "删除",
+                  remove: "删除",
+                };
+                const calOpLabelMap: Record<string, string> = {
+                  create: "新增",
+                  upsert: "新增",
+                  update: "更新",
+                  done: "完成",
+                  complete: "完成",
+                  delete: "删除",
+                  cancel: "取消",
+                };
+                const skippedReasonMap: Record<string, string> = {
+                  "wake-suppressed": "暂无需打扰",
+                  "review-error": "本次整理出错",
+                  closed: "已停止",
+                  disabled: "已关闭",
+                  empty: "无新内容",
+                  cooldown: "冷却中",
+                  noise: "无需记录",
+                };
+                const sourceLabel = sourceLabelMap[item.sourceKind] ?? "后台整理";
+                const skippedLabel = item.skippedReason
+                  ? (skippedReasonMap[item.skippedReason] ?? "暂无需提醒")
+                  : null;
+                return (
                 <div key={item.id} className="v3-asst-audit-row">
                   <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
                     <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      <PocketBadge tone={item.wokeMain ? "pink" : "neutral"}>{item.sourceKind}</PocketBadge>
+                      <PocketBadge tone={item.wokeMain ? "pink" : "neutral"}>{sourceLabel}</PocketBadge>
                       <strong>{item.summary}</strong>
                     </div>
                     <span className="faint mono" style={{ fontSize: 11 }}>
@@ -2063,21 +2100,22 @@ export function AssistantAutomationSpace() {
                   <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 4 }}>
                     {item.memoryOps?.map((m, idx) => (
                       <PocketBadge key={`m-${idx}`} tone="mint">
-                        记忆 {m.op}: {m.title}
+                        记忆{memOpLabelMap[m.op] ?? "更新"}：{m.title}
                       </PocketBadge>
                     ))}
                     {item.calendarOps?.map((c, idx) => (
                       <PocketBadge key={`c-${idx}`} tone="pink">
-                        日历 {c.op}: {c.title}
+                        日历{calOpLabelMap[c.op] ?? "更新"}：{c.title}
                       </PocketBadge>
                     ))}
                     {item.wokeMain ? (
                       <PocketBadge tone="warn">主动提醒：{item.wokeMain.topic}</PocketBadge>
                     ) : null}
-                    {item.skippedReason ? <span className="faint">未提醒：{item.skippedReason}</span> : null}
+                    {skippedLabel ? <span className="faint">未提醒：{skippedLabel}</span> : null}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

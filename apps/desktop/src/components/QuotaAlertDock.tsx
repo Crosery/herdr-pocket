@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ShieldAlert, X } from "lucide-react";
 import type { QuotaAlertItem } from "@herdr-pocket/protocol";
-import { topBannerVisibilityStore } from "./PocketUI";
+import { modalStackStore, topBannerVisibilityStore } from "./PocketUI";
 import {
   acknowledgeVisibleQuotaAlerts,
   quotaAlertCenterStore,
@@ -125,10 +125,13 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const settingsOpen = shellStore.use((s) => s.settings);
+  const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const [paused, setPaused] = useState(false);
 
   const summary = useMemo(() => buildCoalescedQuotaAlertSummary(alerts), [alerts]);
-  const visible = Boolean(summary) && !(variant === "desktop" && settingsOpen === "quotas");
+  const visible =
+    Boolean(summary) &&
+    !(variant === "desktop" && (settingsOpen === "quotas" || hasOpenModal));
   const alertBatchKey = useMemo(
     () => (visible ? alerts.map((a) => a.alertKey).join("\u0001") : ""),
     [alerts, visible],
