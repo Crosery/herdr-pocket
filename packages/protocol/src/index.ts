@@ -7,6 +7,18 @@ export * from "./actionChain.ts";
 export * from "./actionChainPlugin.ts";
 import type { SyncedUiStateV1 } from "./uiState.ts";
 export * from "./uiState.ts";
+import type {
+  AccountsCaptureParams,
+  AccountsCaptureResult,
+  AccountsListParams,
+  AccountsListResult,
+  AccountsRemoveParams,
+  AccountsRemoveResult,
+  AccountsSwitchParams,
+  AccountSwitchResult,
+  QuotaFocusTier,
+} from "./accountRegistry.ts";
+export * from "./accountRegistry.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -1511,6 +1523,26 @@ export interface RpcMethods {
   "host.usage": {
     params: { window?: HostUsageWindow; forceRefresh?: boolean };
     result: HostUsageResult;
+  };
+  /** Lists non-secret locally registered multi-account metadata on this host (zero tokens/secrets). */
+  "accounts.list": {
+    params: AccountsListParams;
+    result: AccountsListResult;
+  };
+  /** Captures the host's currently logged-in OAuth credential(s) into the local private account vault. */
+  "accounts.capture": {
+    params: AccountsCaptureParams;
+    result: AccountsCaptureResult;
+  };
+  /** Atomically switches a managed provider's active local credential slot with automatic rollback on failure. */
+  "accounts.switch": {
+    params: AccountsSwitchParams;
+    result: AccountSwitchResult;
+  };
+  /** Removes a registered account slot and its local vaulted snapshot from the host. */
+  "accounts.remove": {
+    params: AccountsRemoveParams;
+    result: AccountsRemoveResult;
   };
   /**
    * The person looked at this agent: a finished turn stops counting as "done"
@@ -3075,6 +3107,10 @@ export interface AgentQuotaBar {
   note?: string;
   windowMinutes?: number;
   source?: string; // e.g. "agy" | "codex" | "claude" | "omp" | "pi" | "gemini"
+  /** Focus tier separating primary provider buckets from optional secondary buckets (omitted = `"primary"`). */
+  focusTier?: QuotaFocusTier;
+  /** Originating multi-model platform (e.g. `"antigravity"`) so bundled secondary buckets never impersonate native providers. */
+  originProvider?: string;
   hostId?: string;
   hostName?: string;
 }
@@ -3093,6 +3129,14 @@ export interface HostSubscriptionAccount {
   provider: string;
   source: string;
   account?: string;
+  /** Deterministic non-secret account deduplication key when linked to the local account registry. */
+  accountKey?: string;
+  /** True when this account is the host's currently active login for its provider. */
+  isActive?: boolean;
+  /** True when a local vaulted credential exists for atomic fast switch. */
+  switchable?: boolean;
+  /** Epoch ms when this account was last observed active or refreshed. */
+  lastSeenAt?: number;
   plan?: string;
   status: HostSubscriptionAccountStatus;
   statusNote?: string;
@@ -3567,6 +3611,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "host.metrics",
   "host.quotas",
   "host.usage",
+  "accounts.list",
   "agents.list",
   "spaces.list",
   "terminal.read",

@@ -5,6 +5,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   aggregateMultiHostQuotas,
+  partitionQuotaAccounts,
   type AggregatedMultiHostQuotas,
   type AggregatedSubscriptionAccount,
   type HostQuotaGroupBar,
@@ -13,11 +14,18 @@ import {
   type HostSubscriptionAccountStatus,
   type MultiHostQuotaInput,
   type QuotaAlertSeverity,
+  type RegisteredAccountView,
 } from "@herdr-pocket/protocol";
 import { call } from "../lib/relay";
 import { useLive } from "../lib/store";
 import { useMobileQuotaPrefs, type MobileQuotaAlertWarnPct } from "../lib/mobileQuotaPrefs";
 import { acknowledgeMobileQuotaAlerts } from "../lib/uiStateSync";
+import {
+  formatMobileAccountQuotaMeta,
+  groupRegisteredAccountsForMobile,
+  resolveMobileManagedProvider,
+  useMobileAccountRegistry,
+} from "../lib/mobileAccountRegistry";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -213,10 +221,48 @@ export function useMobileMultiHostQuotas(active = true): MobileMultiHostQuotasSt
   };
 }
 
-function ProviderQuotaCard({ group }: { group: HostQuotaProviderGroup }) {
+function ProviderQuotaCard({
+  group,
+  registeredAccounts,
+  busyKey,
+  onSwitch,
+  onCapture,
+  onRequestRemove,
+}: {
+  group: HostQuotaProviderGroup;
+  registeredAccounts: readonly RegisteredAccountView[];
+  busyKey: string | null;
+  onSwitch: (acct: RegisteredAccountView) => void;
+  onCapture?: () => void;
+  onRequestRemove: (acct: RegisteredAccountView) => void;
+}) {
   const p = usePalette();
+  const [secondaryOpen, setSecondaryOpen] = useState(false);
   const groupTone = toneColors(group.tone, p);
   const hostNames = group.hostNames?.length ? group.hostNames : group.hostName ? [group.hostName] : [];
+  const secondaryBars = group.secondaryBars ?? [];
+
+  const renderBar = (bar: HostQuotaGroupBar, idx: number, prefix: string) => {
+    const bTone = toneColors(resolveBarTone(bar), p);
+    const remainPct = clampPct(bar.remainPct);
+    const fillPct = remainPct > 0 ? Math.max(MIN_VISIBLE_FILL_PCT, remainPct) : 0;
+    return (
+      <View key={`${prefix}-${bar.label}-${idx}`} style={{ gap: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, color: p.muted, fontFamily: fonts.bodySemi }}>
+            {bar.label || "窗口额度"}
+          </Text>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
+            {remainPct <= 0 ? "已用完" : `剩 ${formatPctLabel(remainPct)}`}
+            {bar.resetText ? ` · ${bar.resetText}` : ""}
+          </Text>
+        </View>
+        <View style={{ height: 5, borderRadius: 3, backgroundColor: p.surface3, overflow: "hidden" }}>
+          <View style={{ height: 5, width: `${fillPct}%`, borderRadius: 3, backgroundColor: bTone.fg }} />
+        </View>
+      </View>
+    );
+  };
 
   return (
     <View
@@ -254,6 +300,24 @@ function ProviderQuotaCard({ group }: { group: HostQuotaProviderGroup }) {
             </Text>
           ) : null}
         </View>
+        {onCapture ? (
+          <Pressable
+            disabled={busyKey !== null}
+            accessibilityRole="button"
+            accessibilityLabel={`登记当前 ${group.title} 账号`}
+            onPress={onCapture}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface,
+              borderWidth: 1,
+              borderColor: p.divider,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.muted }}>登记</Text>
+          </Pressable>
+        ) : null}
         <View
           style={{
             paddingHorizontal: 8,
@@ -265,34 +329,136 @@ function ProviderQuotaCard({ group }: { group: HostQuotaProviderGroup }) {
           }}
         >
           <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: groupTone.fg }}>
-            剩 {formatPctLabel(group.minRemainPct)}
+            {group.minRemainPct <= 0 ? "已用完" : `剩 ${formatPctLabel(group.minRemainPct)}`}
           </Text>
         </View>
       </View>
 
       <View style={{ gap: 8 }}>
-        {group.bars.map((bar, idx) => {
-          const bTone = toneColors(resolveBarTone(bar), p);
-          const remainPct = clampPct(bar.remainPct);
-          const fillPct = remainPct > 0 ? Math.max(MIN_VISIBLE_FILL_PCT, remainPct) : 0;
-          return (
-            <View key={`${group.id}-${bar.label}-${idx}`} style={{ gap: 4 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, color: p.muted, fontFamily: fonts.bodySemi }}>
-                  {bar.label || "窗口额度"}
-                </Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
-                  剩 {formatPctLabel(remainPct)}
-                  {bar.resetText ? ` · ${bar.resetText}` : ""}
-                </Text>
-              </View>
-              <View style={{ height: 5, borderRadius: 3, backgroundColor: p.surface3, overflow: "hidden" }}>
-                <View style={{ height: 5, width: `${fillPct}%`, borderRadius: 3, backgroundColor: bTone.fg }} />
-              </View>
-            </View>
-          );
-        })}
+        {group.bars.map((bar, idx) => renderBar(bar, idx, `${group.id}-p`))}
       </View>
+
+      {/* Reversible secondary model buckets (e.g. Antigravity Claude/GPT) */}
+      {secondaryBars.length > 0 ? (
+        <View style={{ gap: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: secondaryOpen }}
+            onPress={() => setSecondaryOpen((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 2 }}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+              次要模型额度（{secondaryBars.length} 项）
+            </Text>
+            <MaterialCommunityIcons
+              name={secondaryOpen ? "chevron-up" : "chevron-down"}
+              size={16}
+              color={p.muted}
+            />
+          </Pressable>
+          {secondaryOpen ? (
+            <View
+              style={{
+                gap: 8,
+                padding: space.sm,
+                borderRadius: radius.sm,
+                backgroundColor: p.surface,
+                borderWidth: 1,
+                borderColor: p.divider,
+              }}
+            >
+              {secondaryBars.map((bar, idx) => renderBar(bar, idx, `${group.id}-s`))}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Multi-account fast switch rows */}
+      {registeredAccounts.length > 0 ? (
+        <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.muted }}>
+            本机账号切换（{registeredAccounts.length}）
+          </Text>
+          {registeredAccounts.map((acct) => {
+            const { remainLabel, resetLabel } = formatMobileAccountQuotaMeta(acct);
+            const switching = busyKey === `switch:${acct.hostId ?? ""}:${acct.provider}:${acct.id}`;
+            const statusTone = toneColors(
+              acct.status === "expired" || (typeof acct.primaryRemainPct === "number" && acct.primaryRemainPct < BAR_TONE_BAD_BELOW_PCT)
+                ? "bad"
+                : typeof acct.primaryRemainPct === "number" && acct.primaryRemainPct < BAR_TONE_WARN_BELOW_PCT
+                  ? "warn"
+                  : acct.isActive
+                    ? "ok"
+                    : "neutral",
+              p,
+            );
+            return (
+              <View
+                key={`${acct.hostId ?? ""}:${acct.id}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.surface,
+                  borderWidth: 1,
+                  borderColor: acct.isActive ? p.mint : p.divider,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}
+                    >
+                      {acct.label}
+                    </Text>
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: acct.isActive ? p.mint : p.muted }}>
+                      {acct.isActive ? "当前" : "待命"}
+                    </Text>
+                  </View>
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
+                    {[acct.maskedEmail, remainLabel, resetLabel].filter(Boolean).join(" · ")}
+                  </Text>
+                </View>
+
+                {!acct.isActive ? (
+                  <Pressable
+                    disabled={!acct.switchable || busyKey !== null}
+                    accessibilityRole="button"
+                    accessibilityLabel={`切换到 ${acct.label}`}
+                    onPress={() => onSwitch(acct)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: radius.pill,
+                      backgroundColor: pressed ? p.surface3 : statusTone.bg,
+                      borderWidth: 1,
+                      borderColor: statusTone.border,
+                    })}
+                  >
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: statusTone.fg }}>
+                      {switching ? "切换中…" : "切换"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  disabled={busyKey !== null}
+                  accessibilityRole="button"
+                  accessibilityLabel={`移除 ${acct.label}`}
+                  onPress={() => onRequestRemove(acct)}
+                  style={{ padding: 4 }}
+                >
+                  <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -383,6 +549,18 @@ export function MobileQuotasModal({
   const setWarnRemainingPct = useMobileQuotaPrefs((s) => s.setWarnRemainingPct);
 
   const { onlineHosts, aggregated, loading, refreshing, refresh } = state;
+  const [foldedOpen, setFoldedOpen] = useState(false);
+  const [pendingRemove, setPendingRemove] = useState<RegisteredAccountView | null>(null);
+
+  const accountRegistry = useMobileAccountRegistry(onlineHosts, visible, () => refresh(true));
+  const accountsByProvider = useMemo(
+    () => groupRegisteredAccountsForMobile(accountRegistry.accounts),
+    [accountRegistry.accounts],
+  );
+  const partitionedAccounts = useMemo(
+    () => partitionQuotaAccounts(aggregated.accounts),
+    [aggregated.accounts],
+  );
 
   useEffect(() => {
     if (visible) void refresh(false);
@@ -393,6 +571,19 @@ export function MobileQuotasModal({
     if (!visible || aggregated.alerts.length === 0) return;
     acknowledgeMobileQuotaAlerts(aggregated.alerts);
   }, [aggregated.alerts, visible]);
+
+  const handleRefreshAll = useCallback(() => {
+    void Promise.all([refresh(true), accountRegistry.refresh(true)]);
+  }, [accountRegistry, refresh]);
+
+  const handleConfirmRemove = useCallback(() => {
+    if (!pendingRemove) return;
+    const hostId = pendingRemove.hostId || onlineHosts[0]?.id;
+    const target = pendingRemove;
+    setPendingRemove(null);
+    if (!hostId) return;
+    void accountRegistry.removeAccount(hostId, target.provider, target.id, target.isActive);
+  }, [accountRegistry, onlineHosts, pendingRemove]);
 
   return (
     <PocketSheet
@@ -407,7 +598,7 @@ export function MobileQuotasModal({
           block
           loading={refreshing}
           disabled={onlineHosts.length === 0 || refreshing}
-          onPress={() => void refresh(true)}
+          onPress={handleRefreshAll}
         >
           立即刷新所有电脑额度
         </PocketButton>
@@ -476,6 +667,88 @@ export function MobileQuotasModal({
             </View>
           </View>
         </View>
+
+        {/* Inline feedback / remove confirmation banner */}
+        {accountRegistry.feedback ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: space.md,
+              paddingVertical: 8,
+              borderRadius: radius.md,
+              backgroundColor:
+                accountRegistry.feedback.tone === "ok" ? p.mintContainer : p.errorContainer,
+              borderWidth: 1,
+              borderColor:
+                accountRegistry.feedback.tone === "ok" ? p.divider : p.errorBorder,
+            }}
+          >
+            <Text
+              style={{
+                flex: 1,
+                fontSize: 12,
+                fontFamily: fonts.bodySemi,
+                color: accountRegistry.feedback.tone === "ok" ? p.mint : p.error,
+              }}
+            >
+              {accountRegistry.feedback.text}
+            </Text>
+            <Pressable onPress={accountRegistry.clearFeedback} style={{ padding: 2 }}>
+              <MaterialCommunityIcons name="close" size={15} color={p.muted} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        {pendingRemove ? (
+          <View
+            style={{
+              backgroundColor: p.errorContainer,
+              borderRadius: radius.md,
+              borderWidth: 1,
+              borderColor: p.errorBorder,
+              padding: space.md,
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.error }}>
+              确认移除本地登记：{pendingRemove.label}？
+            </Text>
+            <Text style={{ fontSize: 12, color: p.muted }}>
+              仅删除电脑本地切换快照，不会退出当前 CLI 登录态。
+            </Text>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Pressable
+                onPress={() => setPendingRemove(null)}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: radius.pill,
+                  backgroundColor: p.surface,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>取消</Text>
+              </Pressable>
+              <Pressable
+                onPress={handleConfirmRemove}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: radius.pill,
+                  backgroundColor: p.error,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.onPrimary }}>
+                  确认移除
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
 
         {/* Active low-quota alerts */}
         {alertsEnabled && aggregated.alerts.length > 0 ? (
@@ -562,20 +835,82 @@ export function MobileQuotasModal({
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>
                   实时额度（{aggregated.groups.length}）
                 </Text>
-                {aggregated.groups.map((g) => (
-                  <ProviderQuotaCard key={g.id} group={g} />
-                ))}
+                {aggregated.groups.map((g) => {
+                  const managedProvider = resolveMobileManagedProvider(g.providerKey, g.source);
+                  const providerAccounts = managedProvider
+                    ? (accountsByProvider.get(managedProvider) ?? []).filter(
+                        (a) => !g.hostId || !a.hostId || a.hostId === g.hostId,
+                      )
+                    : [];
+                  const targetHostId = g.hostId || onlineHosts[0]?.id;
+                  return (
+                    <ProviderQuotaCard
+                      key={g.id}
+                      group={g}
+                      registeredAccounts={providerAccounts}
+                      busyKey={accountRegistry.busyKey}
+                      onCapture={
+                        managedProvider && targetHostId
+                          ? () => void accountRegistry.capture(targetHostId, managedProvider)
+                          : undefined
+                      }
+                      onSwitch={(acct) => {
+                        const hid = acct.hostId || targetHostId;
+                        if (hid) void accountRegistry.switchAccount(hid, acct.provider, acct.id);
+                      }}
+                      onRequestRemove={(acct) => setPendingRemove(acct)}
+                    />
+                  );
+                })}
               </View>
             ) : null}
 
             {aggregated.accounts.length > 0 ? (
               <View style={{ gap: space.sm }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>
-                  已检测账号（{aggregated.accounts.length}）
+                  已检测账号（{partitionedAccounts.primary.length}）
                 </Text>
-                {aggregated.accounts.map((acc) => (
+                {partitionedAccounts.primary.map((acc) => (
                   <AccountRow key={`${acc.id}-${acc.hostId ?? ""}`} account={acc} />
                 ))}
+                {partitionedAccounts.folded.length > 0 ? (
+                  <View style={{ gap: 8 }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: foldedOpen }}
+                      onPress={() => setFoldedOpen((v) => !v)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        paddingHorizontal: space.md,
+                        paddingVertical: 10,
+                        borderRadius: radius.md,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{ flex: 1, fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}
+                      >
+                        {partitionedAccounts.foldedSummaryLabel}
+                      </Text>
+                      <MaterialCommunityIcons
+                        name={foldedOpen ? "chevron-up" : "chevron-down"}
+                        size={16}
+                        color={p.muted}
+                      />
+                    </Pressable>
+                    {foldedOpen
+                      ? partitionedAccounts.folded.map((acc) => (
+                          <AccountRow key={`folded-${acc.id}-${acc.hostId ?? ""}`} account={acc} />
+                        ))
+                      : null}
+                  </View>
+                ) : null}
               </View>
             ) : null}
           </>
