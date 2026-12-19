@@ -78,6 +78,7 @@ import {
   buildAssistantActivityGroupRow,
   findLatestPendingAssistantItemId,
   formatLiveElapsedDuration,
+  hasInterleavedThinkingTraceSteps,
   normalizeLiveFooterLabel,
   resolveIsAssistantTurnActive,
 } from "../lib/assistantExecProgress";
@@ -2149,7 +2150,7 @@ export function AssistantTurnProgressPreview({
   onOpenFile?: (target: string) => void;
 }) {
   const effectiveActive = isTurnActive ?? resolveIsAssistantTurnActive(item);
-  const hasThinking = Boolean(item.thinking?.trim());
+  const hasThinking = Boolean(item.thinking?.trim() || hasInterleavedThinkingTraceSteps(item.traceSteps));
   const hasSteps = Boolean((item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
 
   // Anchor turn start timestamp across draft updates (Relay advances `item.ts` per draft)

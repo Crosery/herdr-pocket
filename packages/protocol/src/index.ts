@@ -4552,6 +4552,8 @@ export interface AssistantTraceStep {
   kind?: string;
   status: "running" | "done" | "error";
   detail?: string;
+  /** Full reasoning text for inline chronological thinking segments (`kind === "thinking"`). */
+  content?: string;
   startedAt?: number;
   durationMs?: number;
 }

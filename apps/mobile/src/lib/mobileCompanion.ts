@@ -196,6 +196,173 @@ export function formatMobileExecFooterPhase(opts: {
   return `已完成，共 ${Math.max(1, opts.totalCount)} 步`;
 }
 
+export const MOBILE_THINKING_PREVIEW_MAX_CHARS = 96;
+
+export interface MobileTraceStepInput {
+  id: string;
+  title: string;
+  kind?: string;
+  status: "running" | "done" | "error";
+  detail?: string;
+  content?: string;
+  startedAt?: number;
+  durationMs?: number;
+}
+
+export interface MobileTraceTimelineEntry {
+  id: string;
+  kind: "thinking" | "tool";
+  title: string;
+  preview: string;
+  fullText: string;
+  status: "running" | "done" | "error";
+  expandable: boolean;
+}
+
+export interface MobileTraceTimelineSummary {
+  entries: MobileTraceTimelineEntry[];
+  hasInterleavedThinking: boolean;
+  toolLabels: string[];
+  toolCount: number;
+  thinkingCount: number;
+  runningToolTitle: string | null;
+  hasRunningThinking: boolean;
+  showTailPlanning: boolean;
+}
+
+function clipMobilePreview(raw: string, maxChars = MOBILE_THINKING_PREVIEW_MAX_CHARS): string {
+  const singleLine = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  const compact = (singleLine ?? raw).replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
+}
+
+/**
+ * Returns true when `traceSteps` already includes chronological interleaved thinking segments.
+ */
+export function hasMobileInterleavedThinking(
+  traceSteps?: readonly MobileTraceStepInput[] | null,
+): boolean {
+  return Boolean(traceSteps?.some((s) => s.kind === "thinking"));
+}
+
+/**
+ * Builds the exact chronological interleaved thinking + tool timeline for Mobile's
+ * compact execution trace viewport, suppressing the legacy squashed top `thinking` block
+ * whenever `traceSteps` already carries interleaved `kind === "thinking"` segments.
+ */
+export function buildMobileInterleavedTraceTimeline(params: {
+  steps: readonly string[];
+  traceSteps?: readonly MobileTraceStepInput[];
+  thinking?: string;
+  isTurnActive?: boolean;
+  formatStep?: (raw: string) => string;
+}): MobileTraceTimelineSummary {
+  const formatStep = params.formatStep ?? ((raw: string) => raw.trim());
+  const traceSteps = params.traceSteps ?? [];
+  const hasStructured = traceSteps.length > 0;
+  const cleanThinking = (params.thinking ?? "").trim();
+  const hasInterleavedThinking = hasMobileInterleavedThinking(traceSteps);
+  const isTurnActive = Boolean(params.isTurnActive);
+
+  const entries: MobileTraceTimelineEntry[] = [];
+  const toolLabels: string[] = [];
+  let thinkingCount = 0;
+  let runningToolTitle: string | null = null;
+  let hasRunningThinking = false;
+
+  if (cleanThinking && !hasInterleavedThinking) {
+    const runningNonThinking = traceSteps.some((s) => s.kind !== "thinking" && s.status === "running");
+    const isThinkingRunning = Boolean(isTurnActive && !runningNonThinking && !hasStructured && params.steps.length === 0);
+    thinkingCount += 1;
+    if (isThinkingRunning) hasRunningThinking = true;
+    entries.push({
+      id: "legacy-thinking",
+      kind: "thinking",
+      title: isThinkingRunning ? "思考中…" : "思考过程",
+      preview: clipMobilePreview(cleanThinking),
+      fullText: cleanThinking,
+      status: isThinkingRunning ? "running" : "done",
+      expandable: true,
+    });
+  }
+
+  if (hasStructured) {
+    for (const st of traceSteps) {
+      if (st.kind === "thinking") {
+        const fullText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
+        const preview = clipMobilePreview((st.detail ?? "").trim() || fullText);
+        const isRunning = st.status === "running";
+        thinkingCount += 1;
+        if (isRunning) hasRunningThinking = true;
+        entries.push({
+          id: st.id,
+          kind: "thinking",
+          title: isRunning ? "思考中…" : "思考过程",
+          preview,
+          fullText,
+          status: st.status,
+          expandable: Boolean(fullText),
+        });
+      } else {
+        const label = formatStep(st.title);
+        const detail = (st.detail ?? "").trim();
+        toolLabels.push(label);
+        if (st.status === "running" && !runningToolTitle) {
+          runningToolTitle = label;
+        }
+        entries.push({
+          id: st.id,
+          kind: "tool",
+          title: label,
+          preview: detail ? clipMobilePreview(detail) : "",
+          fullText: detail,
+          status: st.status,
+          expandable: Boolean(detail),
+        });
+      }
+    }
+  } else {
+    const grouped: Array<{ label: string; count: number }> = [];
+    for (const raw of params.steps) {
+      const label = formatStep(raw);
+      toolLabels.push(label);
+      const prev = grouped[grouped.length - 1];
+      if (prev && prev.label === label) prev.count += 1;
+      else grouped.push({ label, count: 1 });
+    }
+    grouped.forEach((g, idx) => {
+      const title = g.count > 1 ? `${g.label} ×${g.count}` : g.label;
+      entries.push({
+        id: `legacy-${idx}:${g.label}`,
+        kind: "tool",
+        title,
+        preview: "",
+        fullText: "",
+        status: "done",
+        expandable: false,
+      });
+    });
+  }
+
+  const showTailPlanning = Boolean(isTurnActive && !runningToolTitle && !hasRunningThinking);
+
+  return {
+    entries,
+    hasInterleavedThinking,
+    toolLabels,
+    toolCount: toolLabels.length,
+    thinkingCount,
+    runningToolTitle,
+    hasRunningThinking,
+    showTailPlanning,
+  };
+}
+
 /**
  * Resolves the user-facing assistant display name: uses the trimmed custom nickname
  * when non-empty (grapheme/code-point bounded), otherwise defaults softly to `"小羊"`.

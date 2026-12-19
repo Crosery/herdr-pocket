@@ -8,6 +8,17 @@ export const DEFAULT_LIVE_FOOTER_LABEL = "正在思考并执行…";
 const TERSE_PLANNING_LABELS = new Set(["在想", "正在想", "正在思考", "正在思考…"]);
 
 /**
+ * Returns true when `traceSteps` already carries chronological inline thinking segments
+ * (`kind === "thinking"`). Callers suppress the legacy squashed top `item.thinking` block
+ * whenever interleaved segments are present.
+ */
+export function hasInterleavedThinkingTraceSteps(
+  traceSteps?: readonly AssistantTraceStep[] | null,
+): boolean {
+  return Boolean(traceSteps?.some((s) => s.kind === "thinking"));
+}
+
+/**
  * Finds the ID of the latest non-errored assistant message that can own an active busy turn.
  * Matches Desktop/Mobile pending-tail semantics so completed history bubbles never flip live.
  */
@@ -92,7 +103,7 @@ export function inferAssistantStepToolMeta(
   rawKind?: string,
 ): { name: string; category: ToolCategory } {
   const kind = (rawKind ?? "").toLowerCase();
-  if (kind === "browser" || /浏览器|网页|页面|标签页|打开网页|点击元素|滚动页面|截取画面|视觉地标|校验画面|web|fetch|http/i.test(rawTitle)) {
+  if (kind === "browser" || /浏览器|网页|页面|标签页|打开网页|点击元素|滚动页面|截取画面|视觉地标|校验画面|联网|web|fetch|http/i.test(rawTitle)) {
     return { name: "browser_act", category: "web" };
   }
   if (kind === "command" || /终端|命令|脚本|运行|执行|桌面操控|OpenCU|bash|exec|shell/i.test(rawTitle)) {
@@ -160,9 +171,12 @@ export function buildAssistantActivityGroupRow(
   const thoughts: string[] = [];
 
   const cleanThinking = item.thinking?.trim() ?? "";
+  const hasInterleavedThinking = hasInterleavedThinkingTraceSteps(traceSteps);
   const runningTraceStep = traceSteps.find((s) => s.status === "running") ?? null;
 
-  if (cleanThinking) {
+  // Keep the legacy top thinking entry ONLY when traceSteps does not already carry
+  // chronological interleaved thinking segments (e.g., historical turns or pure-thinking turns).
+  if (cleanThinking && !hasInterleavedThinking) {
     thoughts.push(cleanThinking);
     entries.push({
       kind: "thinking",
@@ -176,20 +190,41 @@ export function buildAssistantActivityGroupRow(
   }
 
   let runningStep: ToolStep | undefined;
+  let runningThinkingStep: AssistantTraceStep | undefined;
   let failedCount = 0;
 
   if (hasStructured) {
     let cursorTs = baseStartTs;
     for (let idx = 0; idx < traceSteps.length; idx += 1) {
       const st = traceSteps[idx]!;
+      const stepDuration = typeof st.durationMs === "number" && st.durationMs > 0 ? st.durationMs : 0;
+      const stepTs =
+        typeof st.startedAt === "number" && Number.isFinite(st.startedAt) && st.startedAt > 0
+          ? st.startedAt
+          : cursorTs;
+      cursorTs = Math.max(cursorTs, stepTs) + stepDuration;
+
+      if (st.kind === "thinking") {
+        const thinkingText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
+        const isRunningThinking = st.status === "running";
+        const stepId = st.id || `${item.id}-thinking-${idx}`;
+        thoughts.push(thinkingText);
+        entries.push({
+          kind: "thinking",
+          id: stepId,
+          text: thinkingText,
+          ts: stepTs,
+          streaming: isRunningThinking,
+        });
+        if (isRunningThinking) runningThinkingStep = st;
+        continue;
+      }
+
       const label = formatStep(st.title);
       const meta = inferAssistantStepToolMeta(label, st.kind);
       const isRunning = st.status === "running";
       const isError = st.status === "error";
       if (isError) failedCount += 1;
-      const stepDuration = typeof st.durationMs === "number" && st.durationMs > 0 ? st.durationMs : 0;
-      const stepTs = cursorTs;
-      cursorTs += stepDuration;
       const stepId = st.id || `${item.id}-step-${idx}`;
       const toolStep: ToolStep = {
         id: stepId,
@@ -251,7 +286,7 @@ export function buildAssistantActivityGroupRow(
   }
 
   const planningLabel = normalizeLivePlanningLabel(opts.busyLabel);
-  const isPlanningGap = Boolean(opts.isTurnActive && !runningStep && tools.length > 0);
+  const isPlanningGap = Boolean(opts.isTurnActive && !runningStep && !runningThinkingStep && tools.length > 0);
   if (isPlanningGap) {
     thoughts.push(planningLabel);
     entries.push({
@@ -298,10 +333,12 @@ export function buildAssistantActivityGroupRow(
   const detailLine = opts.isTurnActive
     ? runningStep
       ? runningStep.summary
-      : planningLabel
+      : runningThinkingStep
+        ? (runningThinkingStep.detail ?? runningThinkingStep.content ?? planningLabel).trim() || planningLabel
+        : planningLabel
     : tools.length > 0
       ? tools[tools.length - 1]!.summary
-      : cleanThinking;
+      : thoughts[thoughts.length - 1] ?? cleanThinking;
 
   const hasFollowingAssistant = !opts.isTurnActive && Boolean(item.text?.trim() || item.error);
 
@@ -315,14 +352,14 @@ export function buildAssistantActivityGroupRow(
     notes: [],
     entries,
     latestThought: thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined,
-    running: Boolean(opts.isTurnActive || runningStep),
-    streamingThinking: Boolean(item.thinkingStreaming || isPlanningGap),
+    running: Boolean(opts.isTurnActive || runningStep || runningThinkingStep),
+    streamingThinking: Boolean(item.thinkingStreaming || runningThinkingStep || isPlanningGap),
     failedCount,
     headline,
     detailLine,
     activeStep: runningStep,
     series: [...seriesMap.values()],
-    defaultOpen: Boolean(opts.isTurnActive || runningStep),
+    defaultOpen: Boolean(opts.isTurnActive || runningStep || runningThinkingStep),
     hasFollowingAssistant,
   };
 }

@@ -2839,6 +2839,12 @@ export class Assistant {
     let currentLiveText = "";
     let lastLiveDraftPush = -Infinity;
     const GENERIC_FALLBACK_STEP_TITLE = "执行操作步骤";
+    const THINKING_TRACE_STEP_TITLE = "思考过程";
+    const THINKING_TRACE_DETAIL_MAX_CHARS = 96;
+    let activeThinkingStepId: string | null = null;
+    let activeThinkingText = "";
+    let activeThinkingStartedAt = 0;
+    let thinkingSeq = 0;
     const upsertTraceStep = (step: AssistantTraceStep) => {
       const idx = traceSteps.findIndex((s) => s.id === step.id);
       if (idx >= 0) {
@@ -2854,12 +2860,32 @@ export class Assistant {
         merged.title = keepPrevTitle ? prev.title : (incomingTitle || prev.title);
         if (typeof step.kind === "string" && step.kind.trim()) merged.kind = step.kind;
         if (typeof step.detail === "string" && step.detail.trim()) merged.detail = step.detail;
+        if (typeof step.content === "string" && step.content) merged.content = step.content;
         if (typeof step.startedAt === "number") merged.startedAt = step.startedAt;
         if (typeof step.durationMs === "number") merged.durationMs = step.durationMs;
         traceSteps[idx] = merged;
       } else {
         traceSteps.push({ ...step });
       }
+    };
+    const closeActiveThinkingStep = () => {
+      if (!activeThinkingStepId) return;
+      const finalizedText = activeThinkingText.trim();
+      const durationMs = Math.max(0, this.now() - activeThinkingStartedAt);
+      upsertTraceStep({
+        id: activeThinkingStepId,
+        title: THINKING_TRACE_STEP_TITLE,
+        kind: "thinking",
+        status: "done",
+        detail: clip(oneLine(finalizedText), THINKING_TRACE_DETAIL_MAX_CHARS),
+        content: finalizedText || activeThinkingText,
+        startedAt: activeThinkingStartedAt,
+        durationMs,
+      });
+      activeThinkingStepId = null;
+      activeThinkingText = "";
+      activeThinkingStartedAt = 0;
+      thinkingStreaming = false;
     };
     const emitLiveDraft = (force = false) => {
       if (!opts.onDraft) return;
@@ -2974,6 +3000,7 @@ export class Assistant {
     }
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
+      closeActiveThinkingStep();
       thinkingStreaming = false;
       for (const ts of traceSteps) {
         if (ts.status === "running") ts.status = "done";
@@ -3034,6 +3061,10 @@ export class Assistant {
               }
             },
             onAcpToolStep: (step) => {
+              const isNewToolStep = !traceSteps.some((s) => s.id === step.id);
+              if (step.status === "running" || isNewToolStep) {
+                closeActiveThinkingStep();
+              }
               upsertTraceStep(step);
               if (step.status === "done" && step.title && !steps.includes(step.title)) {
                 steps.push(step.title);
@@ -3055,6 +3086,7 @@ export class Assistant {
       currentLiveText = "";
       let lastDraft = -Infinity;
       let notedReasoning = false;
+      let roundStreamedReasoning = false;
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
       const compacted = compactRes ? compactRes.messages : messages;
       if (compactRes && (compactRes.compactedImages > 0 || compactRes.compactedSnapshots > 0)) {
@@ -3101,33 +3133,83 @@ export class Assistant {
             }
             if (typeof delta === "string" && delta) {
               const wasEmpty = fullThinking.length === 0;
+              const wasOpen = activeThinkingStepId !== null;
               if (fullThinking && !thinkingStreaming) {
                 fullThinking += `\n${delta}`;
               } else {
                 fullThinking += delta;
               }
+              roundStreamedReasoning = true;
               thinkingStreaming = true;
-              emitLiveDraft(wasEmpty);
+              if (!activeThinkingStepId) {
+                if (delta.trim()) {
+                  const startedAt = this.now();
+                  activeThinkingStepId = `think_${++thinkingSeq}`;
+                  activeThinkingText = delta;
+                  activeThinkingStartedAt = startedAt;
+                  upsertTraceStep({
+                    id: activeThinkingStepId,
+                    title: THINKING_TRACE_STEP_TITLE,
+                    kind: "thinking",
+                    status: "running",
+                    detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
+                    content: activeThinkingText,
+                    startedAt,
+                  });
+                }
+              } else {
+                activeThinkingText += delta;
+                upsertTraceStep({
+                  id: activeThinkingStepId,
+                  title: THINKING_TRACE_STEP_TITLE,
+                  kind: "thinking",
+                  status: "running",
+                  detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
+                  content: activeThinkingText,
+                  startedAt: activeThinkingStartedAt,
+                });
+              }
+              emitLiveDraft(wasEmpty || (!wasOpen && activeThinkingStepId !== null));
             }
           },
           onText: (d) => {
+            const closedThinking = activeThinkingStepId !== null;
+            closeActiveThinkingStep();
             thinkingStreaming = false;
             live += d;
             currentLiveText = live;
             const t = this.now();
-            if (opts.onDraft && (t - lastDraft > 60 || live.length === d.length)) {
+            if (opts.onDraft && (closedThinking || t - lastDraft > 60 || live.length === d.length)) {
               lastDraft = t;
               emitLiveDraft(true);
             }
           },
         });
+        closeActiveThinkingStep();
         thinkingStreaming = false;
-        if (!fullThinking && out.reasoning) {
+        if (!roundStreamedReasoning && typeof out.reasoning === "string" && out.reasoning.trim()) {
+          const nonStreamReasoning = out.reasoning.trim();
+          fullThinking = fullThinking ? `${fullThinking}\n${nonStreamReasoning}` : nonStreamReasoning;
+          const nowTs = this.now();
+          upsertTraceStep({
+            id: `think_${++thinkingSeq}`,
+            title: THINKING_TRACE_STEP_TITLE,
+            kind: "thinking",
+            status: "done",
+            detail: clip(oneLine(nonStreamReasoning), THINKING_TRACE_DETAIL_MAX_CHARS),
+            content: nonStreamReasoning,
+            startedAt: nowTs,
+            durationMs: 0,
+          });
+          emitLiveDraft(true);
+        } else if (!fullThinking && out.reasoning) {
           fullThinking = out.reasoning;
         }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;
       } catch (err) {
+        closeActiveThinkingStep();
+        thinkingStreaming = false;
         modelSpan.end(opts.signal?.aborted ? "aborted" : "error", err);
         throw err;
       }
@@ -3209,6 +3291,7 @@ export class Assistant {
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
         const stepTraceId = `relay_${round}_${call.id}`;
         const runningTitle = this.describeRelayToolRunningTitle(call.name, input);
+        closeActiveThinkingStep();
         upsertTraceStep({
           id: stepTraceId,
           title: runningTitle,

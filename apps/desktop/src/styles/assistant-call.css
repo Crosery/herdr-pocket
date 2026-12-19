@@ -4563,6 +4563,26 @@ html[data-app-focused="false"] .asst-think-pill,
   max-height: 276px;
 }
 
+.asst-exec-chain.is-chatui .ctv-ds-row.is-thinking .ctv-ds-verb {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-detail.is-thinking {
+  margin: 2px 0 6px 22px;
+  padding: 7px 11px;
+  border-left: 2px solid color-mix(in srgb, var(--accent-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 54%, transparent);
+  border-radius: 0 8px 8px 0;
+}
+
+.ctv-ds-thinking-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.58;
+  color: var(--muted);
+}
+
 .asst-thinking-trace {
   display: flex;
   flex-direction: column;

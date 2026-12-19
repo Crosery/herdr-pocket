@@ -69,6 +69,7 @@ import {
   DEFAULT_MOBILE_LIVE_FOOTER_LABEL,
   DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
   MOBILE_COMPANION_MOOD_META,
+  buildMobileInterleavedTraceTimeline,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
   formatMobileExecFooterPhase,
@@ -1799,52 +1800,60 @@ const AssistantExecChain = memo(function AssistantExecChain({
 }) {
   const p = usePalette();
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
-  const hasStructured = Boolean(traceSteps && traceSteps.length > 0);
-  const totalCount = hasStructured ? traceSteps!.length : steps.length;
-  const cleanThinking = thinking?.trim() ?? "";
-  const runningStep = useMemo(
-    () => traceSteps?.find((s) => s.status === "running") ?? null,
-    [traceSteps],
+  const timeline = useMemo(
+    () =>
+      buildMobileInterleavedTraceTimeline({
+        steps,
+        traceSteps,
+        thinking,
+        isTurnActive,
+        formatStep: formatMobileExecStepLabel,
+      }),
+    [isTurnActive, steps, thinking, traceSteps],
   );
-  const isLive = Boolean(runningStep || isTurnActive);
-  const showTailPlanning = Boolean(isTurnActive && !runningStep);
+  const isLive = Boolean(timeline.runningToolTitle || timeline.hasRunningThinking || isTurnActive);
   const planningLabel = useMemo(
     () => normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL),
     [busyLabel],
   );
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
+  const [expandedEntryIds, setExpandedEntryIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleEntryExpanded = useCallback((entryId: string) => {
+    Haptics.selectionAsync().catch(() => undefined);
+    setExpandedEntryIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryId)) next.delete(entryId);
+      else next.add(entryId);
+      return next;
+    });
+  }, []);
   const open = userToggled !== null ? userToggled : isLive;
+
+  const latestThinkingPreview = useMemo(() => {
+    for (let i = timeline.entries.length - 1; i >= 0; i -= 1) {
+      const entry = timeline.entries[i]!;
+      if (entry.kind === "thinking" && entry.preview) return entry.preview;
+    }
+    return (thinking ?? "").trim().slice(0, 48);
+  }, [thinking, timeline.entries]);
 
   const summary = useMemo(
     () =>
-      totalCount > 0
-        ? formatMobileExecStepsSummary(
-            hasStructured ? traceSteps!.map((s) => formatMobileExecStepLabel(s.title)) : steps,
-            {
-              isTurnActive,
-              runningTitle: runningStep ? formatMobileExecStepLabel(runningStep.title) : null,
-              busyLabel,
-              totalCount,
-            },
-          )
+      timeline.toolCount > 0
+        ? formatMobileExecStepsSummary(timeline.toolLabels, {
+            isTurnActive,
+            runningTitle: timeline.runningToolTitle,
+            busyLabel,
+            totalCount: timeline.toolCount,
+          })
         : isTurnActive
-          ? `正在深度思考与规划 · ${cleanThinking.slice(0, 48)}`
-          : `已完成深度思考 · ${cleanThinking.slice(0, 48)}`,
-    [busyLabel, cleanThinking, hasStructured, isTurnActive, runningStep, steps, totalCount, traceSteps],
+          ? `正在深度思考与规划 · ${latestThinkingPreview.slice(0, 48)}`
+          : `已完成深度思考 · ${latestThinkingPreview.slice(0, 48)}`,
+    [busyLabel, isTurnActive, latestThinkingPreview, timeline.runningToolTitle, timeline.toolCount, timeline.toolLabels],
   );
-  const grouped = useMemo(() => {
-    if (hasStructured) return [];
-    const out: Array<{ label: string; count: number }> = [];
-    for (const raw of steps) {
-      const label = formatMobileExecStepLabel(raw);
-      const prev = out[out.length - 1];
-      if (prev && prev.label === label) prev.count += 1;
-      else out.push({ label, count: 1 });
-    }
-    return out;
-  }, [hasStructured, steps]);
-  if (totalCount === 0 && !cleanThinking) return null;
-  const totalDisplayedSteps = totalCount + (cleanThinking ? 1 : 0);
+
+  if (timeline.entries.length === 0) return null;
+  const totalDisplayedSteps = timeline.entries.length;
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
       <Pressable
@@ -1895,29 +1904,31 @@ const AssistantExecChain = memo(function AssistantExecChain({
             if (isLive) scrollRef.current?.scrollToEnd({ animated: false });
           }}
         >
-          {cleanThinking ? (
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
-              <MaterialCommunityIcons name="atom" size={13} color={p.faint} style={{ marginTop: 2 }} />
-              <Text
-                numberOfLines={2}
-                style={{ flex: 1, minWidth: 0, color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}
-              >
-                思考 · {cleanThinking}
-              </Text>
-            </View>
-          ) : null}
-          {hasStructured
-            ? traceSteps!.map((st) => {
-                const label = formatMobileExecStepLabel(st.title);
-                return (
-                  <View key={st.id} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    {st.status === "running" ? (
+          {timeline.entries.map((entry) => {
+            const isExpanded = expandedEntryIds.has(entry.id);
+            if (entry.kind === "thinking") {
+              const isRunningThinking = entry.status === "running";
+              return (
+                <View key={entry.id} style={{ gap: 3 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: isExpanded }}
+                    disabled={!entry.expandable}
+                    onPress={() => toggleEntryExpanded(entry.id)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      opacity: pressed ? 0.65 : 1,
+                    })}
+                  >
+                    {isRunningThinking ? (
                       <ActivityIndicator size={11} color={p.accentText} />
                     ) : (
                       <MaterialCommunityIcons
-                        name={st.status === "error" ? "alert-circle-outline" : "check-circle-outline"}
-                        size={12.5}
-                        color={st.status === "error" ? p.error : p.faint}
+                        name={isExpanded ? "chevron-down" : "atom"}
+                        size={13}
+                        color={isExpanded ? p.ink : p.faint}
                       />
                     )}
                     <Text
@@ -1925,23 +1936,91 @@ const AssistantExecChain = memo(function AssistantExecChain({
                       style={{
                         flex: 1,
                         minWidth: 0,
-                        color: st.status === "running" ? p.ink : p.muted,
+                        color: isRunningThinking || isExpanded ? p.ink : p.muted,
                         fontSize: 12,
                         lineHeight: 17,
-                        fontFamily: st.status === "running" ? fonts.bodySemi : fonts.body,
+                        fontFamily: isRunningThinking ? fonts.bodySemi : fonts.body,
                       }}
                     >
-                      {label}
+                      {entry.preview ? `${entry.title} · ${entry.preview}` : entry.title}
+                    </Text>
+                  </Pressable>
+                  {isExpanded && entry.fullText ? (
+                    <View
+                      style={{
+                        marginLeft: 18,
+                        paddingLeft: 8,
+                        paddingVertical: 4,
+                        borderLeftWidth: 1.5,
+                        borderLeftColor: p.divider,
+                      }}
+                    >
+                      <Text style={{ color: p.muted, fontSize: 11.5, lineHeight: 17, fontFamily: fonts.body }}>
+                        {entry.fullText}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              );
+            }
+            return (
+              <View key={entry.id} style={{ gap: 3 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: isExpanded }}
+                  disabled={!entry.expandable}
+                  onPress={() => {
+                    if (entry.expandable) toggleEntryExpanded(entry.id);
+                  }}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    opacity: entry.expandable && pressed ? 0.65 : 1,
+                  })}
+                >
+                  {entry.status === "running" ? (
+                    <ActivityIndicator size={11} color={p.accentText} />
+                  ) : (
+                    <MaterialCommunityIcons
+                      name={entry.status === "error" ? "alert-circle-outline" : "check-circle-outline"}
+                      size={12.5}
+                      color={entry.status === "error" ? p.error : p.faint}
+                    />
+                  )}
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      color: entry.status === "running" ? p.ink : p.muted,
+                      fontSize: 12,
+                      lineHeight: 17,
+                      fontFamily: entry.status === "running" ? fonts.bodySemi : fonts.body,
+                    }}
+                  >
+                    {entry.title}
+                  </Text>
+                </Pressable>
+                {isExpanded && entry.fullText ? (
+                  <View
+                    style={{
+                      marginLeft: 18,
+                      paddingLeft: 8,
+                      paddingVertical: 3,
+                      borderLeftWidth: 1.5,
+                      borderLeftColor: p.divider,
+                    }}
+                  >
+                    <Text style={{ color: p.faint, fontSize: 11.5, lineHeight: 16, fontFamily: fonts.body }}>
+                      {entry.fullText}
                     </Text>
                   </View>
-                );
-              })
-            : grouped.map((g, idx) => (
-                <Text key={`${idx}:${g.label}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
-                  {g.count > 1 ? `${g.label} ×${g.count}` : g.label}
-                </Text>
-              ))}
-          {showTailPlanning ? (
+                ) : null}
+              </View>
+            );
+          })}
+          {timeline.showTailPlanning ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 1 }}>
               <ActivityIndicator size={11} color={p.accentText} />
               <Text
@@ -1967,7 +2046,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
           <AssistantLiveElapsed
             active={isLive}
             startedAt={startedAt}
-            prefix={runningStep ? "调用工具中，用时 " : "深度推演中，用时 "}
+            prefix={timeline.runningToolTitle ? "调用工具中，用时 " : "深度推演中，用时 "}
             suffix=" …"
             color={p.accentText}
           />

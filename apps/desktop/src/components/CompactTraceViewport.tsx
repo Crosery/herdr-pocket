@@ -245,11 +245,11 @@ function InlineEntryDetail({
 }) {
   if (entry.kind === "thinking") {
     return (
-      <div className="ctv-ds-detail" data-testid="compact-trace-expanded-detail">
+      <div className="ctv-ds-detail is-thinking" data-testid="compact-trace-expanded-detail">
         {renderThinkingBody ? (
           renderThinkingBody(entry.text, Boolean(entry.streaming))
         ) : (
-          <div style={{ whiteSpace: "pre-wrap" }}>{entry.text}</div>
+          <div className="ctv-ds-thinking-body">{entry.text}</div>
         )}
       </div>
     );
@@ -570,7 +570,9 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                     <span className="ctv-ds-ic" aria-hidden="true">
                       <TraceActionIcon kind={item.iconKind} size={13} />
                     </span>
-                    <span className="ctv-ds-verb">{isLiveThinking ? "思考中…" : item.verb}</span>
+                    <span className="ctv-ds-verb">
+                      {isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb}
+                    </span>
                     <span className="ctv-ds-sep" aria-hidden="true">·</span>
                     <span className="ctv-ds-summary">{item.summary}</span>
                     {item.running || isLiveThinking ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
@@ -660,18 +662,21 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                   key={item.id}
                   className={`ctv-ds-item${item.kind === "thinking" ? " t3-inline-think-block" : ""}`}
                   data-testid="compact-trace-row"
+                  data-trace-kind={item.kind}
                   data-thinking-streaming={isLiveThinking ? "true" : undefined}
                 >
                   <button
                     type="button"
-                    className={`ctv-ds-row${isItemOpen ? " is-open" : ""}${item.running || isLiveThinking ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
+                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${item.running || isLiveThinking ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
                     aria-expanded={isItemOpen}
                     onClick={() => toggleEntry(item.id)}
                   >
                     <span className="ctv-ds-ic" aria-hidden="true">
                       {isItemOpen ? <ChevronDown size={13} /> : <TraceActionIcon kind={item.iconKind} size={13} />}
                     </span>
-                    <span className="ctv-ds-verb">{isLiveThinking ? "思考中…" : item.verb}</span>
+                    <span className="ctv-ds-verb">
+                      {isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb}
+                    </span>
                     {item.summary ? (
                       <>
                         <span className="ctv-ds-sep" aria-hidden="true">·</span>
