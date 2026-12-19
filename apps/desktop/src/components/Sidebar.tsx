@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { PanelLeftClose, PanelLeftOpen, Plus, QrCode, RefreshCw, Search, Server, Settings } from "lucide-react";
+import { ProductBrandAvatar } from "./ProductBrandAvatar";
 import { XiaoyangOrb } from "./MascotAndVendor";
 import { appVersion, assetUrl, detectPlatform } from "../lib/bridge";
 import { isMockServer } from "../lib/mock";
@@ -86,7 +87,7 @@ export function Sidebar<T extends string>({
     <aside className={`sidebar${rail ? " rail" : ""}${mac ? " mac" : ""}`} aria-label="侧栏">
       <div className="sidebar-panel">
         <div className="brand-header">
-          <img className="brand-logo" src={assetUrl("brand/logo-160.webp")} alt="Herdr Pocket" />
+          <ProductBrandAvatar className="brand-logo" size={28} radius={7} alt="Herdr Pocket" testId="legacy-sidebar-product-brand-avatar" />
           {!rail ? (
             <div className="grow">
               <div className="brand-title">Herdr Pocket</div>

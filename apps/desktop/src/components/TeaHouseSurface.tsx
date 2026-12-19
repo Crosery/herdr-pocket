@@ -77,8 +77,7 @@ import {
 
 const AVATAR_LABELS: Readonly<Record<string, string>> = {
   "xiaoyang-color": "彩色小羊",
-  "xiaoyang-ink": "星夜小羊",
-  xiaoyang: "漫绘小羊",
+  "xiaoyang-night": "星夜小羊",
   "kuro-cat": "黑猫",
   "shiba-dev": "柴犬",
   "fox-architect": "小狐",
@@ -219,7 +218,7 @@ function TeaAccountEditor({
         statusText: statusDraft.trim(),
         avatarId: avatarDraft,
       });
-      toast("个人资料已更新并同步至全部设备");
+      toast("资料已保存并同步");
       onDone();
     } catch {
       toast("保存资料失败，请稍后重试", true);
@@ -231,19 +230,19 @@ function TeaAccountEditor({
   return (
     <form className="tea-account-editor" data-testid="tea-account-editor" onSubmit={(e) => void handleSave(e)}>
       <div className="tea-field">
-        <label className="tea-field-label" htmlFor="tea-profile-name-field">我的显示名称</label>
+        <label className="tea-field-label" htmlFor="tea-profile-name-field">显示名称</label>
         <PocketInput
           id="tea-profile-name-field"
           data-testid="tea-profile-name-input"
           value={nameDraft}
           maxLength={TEA_MAX_TITLE_LEN}
           onChange={(e) => setNameDraft(e.target.value)}
-          placeholder="输入你在茶会中的昵称"
+          placeholder="输入茶会昵称"
         />
       </div>
 
       <div className="tea-field">
-        <label className="tea-field-label" htmlFor="tea-profile-status-field">我的个人状态 / 签名</label>
+        <label className="tea-field-label" htmlFor="tea-profile-status-field">个人状态</label>
         <PocketInput
           id="tea-profile-status-field"
           data-testid="tea-profile-status-input"
@@ -268,7 +267,7 @@ function TeaAccountEditor({
       </div>
 
       <div className="tea-field">
-        <span className="tea-field-label">我的头像</span>
+        <span className="tea-field-label">头像</span>
         <div className="tea-avatar-grid" data-testid="tea-profile-avatar-grid" role="radiogroup" aria-label="选择茶会头像">
           {TEA_PROFILE_AVATAR_IDS.map((id) => {
             const active = avatarDraft === id;

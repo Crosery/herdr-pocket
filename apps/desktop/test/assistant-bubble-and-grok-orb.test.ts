@@ -141,8 +141,8 @@ test("FEAT-AVATAR-REEL-01: companion big-head portrait catalog has real WebP ass
   assert.equal(picked.id, "kuro-cat");
   assert.equal(getAssistantAvatarOption().id, "kuro-cat");
   assert.equal(resolveAssistantAvatarAsset("kuro-cat", true), "avatars/kuro-cat.webp");
-  assert.equal(resolveAssistantAvatarAsset("xiaoyang", true), "call/thinking.webp");
-  assert.equal(resolveAssistantAvatarAsset("xiaoyang", false), "mascot/default.webp");
+  assert.equal(resolveAssistantAvatarAsset("xiaoyang", true), "companions/color-xiaoyang/working.webp");
+  assert.equal(resolveAssistantAvatarAsset("xiaoyang", false), "companions/color-xiaoyang/default.webp");
   const fallback = setAssistantAvatarId("nonexistent-id");
   assert.equal(fallback.id, DEFAULT_ASSISTANT_AVATAR_ID);
 

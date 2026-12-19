@@ -7,6 +7,11 @@ import type {
   SafeSvgShapeV1,
 } from "@herdr-pocket/protocol";
 import { agentIconThemeStore, resolveActiveAgentIcon } from "../lib/agentIconThemes";
+import {
+  DEFAULT_ASSISTANT_AVATAR_ID,
+  assistantAvatarStore,
+  resolveProductBrandAvatar,
+} from "../lib/assistantAvatarStore";
 import { settingsStore } from "../lib/store";
 import { resolveThemeMode, themeStore } from "../lib/themes";
 import { resolveVendor, type VendorLook } from "../lib/vendorLook";
@@ -276,6 +281,15 @@ function monogramFontSize(text: string, boxSize: number): number {
   return Math.max(9, Math.round(boxSize * 0.56));
 }
 
+const CALL_MOODS = new Set<MascotMood>([
+  "connecting",
+  "thinking",
+  "muted",
+  "speaking",
+  "listening",
+  "idle",
+]);
+
 export function XiaoyangOrb({
   mood = "hello",
   size = 76,
@@ -289,6 +303,33 @@ export function XiaoyangOrb({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [bounced, setBounced] = useState(false);
+  const avatarId = assistantAvatarStore.use((s) => s.avatarId);
+  const lastBuiltInAvatarId = assistantAvatarStore.use((s) => s.lastBuiltInAvatarId);
+  const customAvatars = assistantAvatarStore.use((s) => s.customAvatars);
+  const liveAvatarDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
+  const liveAvatarRig = assistantAvatarStore.use((s) => s.liveAvatarRig);
+  const liveAvatarSnapshotDataUrl = assistantAvatarStore.use((s) => s.liveAvatarSnapshotDataUrl);
+  const liveAvatarCustomSourceDataUrl = assistantAvatarStore.use((s) => s.liveAvatarCustomSourceDataUrl);
+
+  const brandResolved = resolveProductBrandAvatar(assetUrl, {
+    avatarId,
+    lastBuiltInAvatarId,
+    customAvatars,
+    liveAvatarDiyEnabled,
+    liveAvatarRig,
+    liveAvatarSnapshotDataUrl,
+    liveAvatarCustomSourceDataUrl,
+    customName: "",
+    customMotionPacks: {},
+  });
+
+  const followsActiveAvatar =
+    brandResolved.sourceKind === "live-diy" ||
+    brandResolved.sourceKind === "custom" ||
+    (brandResolved.avatarId !== DEFAULT_ASSISTANT_AVATAR_ID && !CALL_MOODS.has(mood));
+
+  const imgSrc = followsActiveAvatar ? brandResolved.src : assetUrl(MOOD_PATH[mood]);
+  const isPortrait = followsActiveAvatar || PORTRAIT_MOODS.has(mood);
 
   const handleClick = () => {
     ref.current?.animate?.(
@@ -306,15 +347,26 @@ export function XiaoyangOrb({
   return (
     <div
       ref={ref}
-      className={PORTRAIT_MOODS.has(mood) ? "xiaoyang-orb portrait" : "xiaoyang-orb"}
-      style={{ width: size, height: size, ["--orb-img" as string]: size < 44 ? "58%" : "62%" }}
+      className={isPortrait ? "xiaoyang-orb portrait" : "xiaoyang-orb"}
+      data-avatar-kind={brandResolved.sourceKind}
+      data-avatar-id={brandResolved.avatarId}
+      style={{
+        width: size,
+        height: size,
+        backgroundColor: "#FFFFFF",
+        ["--orb-img" as string]: size < 44 ? "58%" : "62%",
+      }}
       onClick={handleClick}
       role={onClick ? "button" : undefined}
       title={bounced ? "小羊：我在认真盯着呢" : "点一下和小羊打招呼"}
     >
       <div className="ring-outer" />
       <div className="ring-inner" />
-      <img src={assetUrl(MOOD_PATH[mood])} alt={alt} />
+      <img
+        src={imgSrc}
+        alt={alt}
+        style={followsActiveAvatar ? { backgroundColor: "#FFFFFF", borderRadius: "50%", objectFit: "cover" } : undefined}
+      />
     </div>
   );
 }

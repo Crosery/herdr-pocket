@@ -19,6 +19,7 @@ import {
   type UserLifecycleState,
 } from "@herdr-pocket/protocol";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
+import { normalizeMobileCompanionId } from "./mobileCompanion";
 import type { TermKeyLayout } from "./termkeys";
 
 export const safeAsyncStorage: StateStorage = {
@@ -194,11 +195,13 @@ export const useSettings = create<SettingsState>()(
       set: (patch) =>
         set({
           ...patch,
-          ...("companionId" in patch &&
-          typeof patch.companionId === "string" &&
-          patch.companionId &&
-          !isLiveAvatarId(patch.companionId)
-            ? { lastBuiltInCompanionId: patch.companionId }
+          ...("companionId" in patch && typeof patch.companionId === "string" && patch.companionId
+            ? isLiveAvatarId(patch.companionId)
+              ? { companionId: patch.companionId }
+              : {
+                  companionId: normalizeMobileCompanionId(patch.companionId),
+                  lastBuiltInCompanionId: normalizeMobileCompanionId(patch.companionId),
+                }
             : {}),
           ...("liveAvatarRig" in patch
             ? {
@@ -229,8 +232,15 @@ export const useSettings = create<SettingsState>()(
       storage: createJSONStorage(() => safeAsyncStorage),
       partialize: ({ hydrated: _h, set: _s, signOut: _o, ...rest }) => rest,
       onRehydrateStorage: () => (rehydrated) => {
+        const rawCompanion = rehydrated?.companionId;
+        const normalizedCompanion =
+          typeof rawCompanion === "string" && isLiveAvatarId(rawCompanion)
+            ? rawCompanion
+            : normalizeMobileCompanionId(rawCompanion);
         useSettings.setState({
           hydrated: true,
+          companionId: normalizedCompanion,
+          lastBuiltInCompanionId: normalizeMobileCompanionId(rehydrated?.lastBuiltInCompanionId),
           liveAvatarDiyEnabled: rehydrated?.liveAvatarDiyEnabled === true,
           liveAvatarRig:
             rehydrated?.liveAvatarRig !== undefined

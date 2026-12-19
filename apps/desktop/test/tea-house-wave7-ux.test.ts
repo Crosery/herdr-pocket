@@ -18,7 +18,7 @@ registerHooks({
   },
 });
 
-test("Wave 7 Track 2: clean assistant topbar (zero clutter), unified side-card 助理|茶会 tabs, 4 TYPE cards & real user profile", async () => {
+test("Wave 7 Track 2: clean assistant topbar (zero clutter), native side-card 茶会 row below 小羊的浏览器, 4 TYPE cards & real user profile", async () => {
   const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
   const { AssistantDotCompanionCard } = await import("../src/components/AssistantInlineWorkspace.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
@@ -84,7 +84,7 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), unified side-card �
   assert.equal(cardOffHtml.includes("tea-type-card-account"), false);
   assert.equal(cardOffHtml.includes("茶会"), false);
 
-  // 3. Turn ON Tea House: right side card gains clean `助理 | 茶会` 2-tab pill header
+  // 3. Turn ON Tea House: right side card keeps native header (ZERO segmented top bar) and places native 茶会 row below 小羊的浏览器
   await updateAssistantSettings({ teaHouseEnabled: true });
   const eng = await ensureTeaHouseStarted();
   assert.ok(eng);
@@ -103,9 +103,14 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), unified side-card �
       }),
     ),
   );
-  assert.ok(cardOnAssistantHtml.includes("dot-card-mode-tabs"));
-  assert.ok(cardOnAssistantHtml.includes("dot-card-tab-assistant"));
-  assert.ok(cardOnAssistantHtml.includes("dot-card-tab-teahouse"));
+  assert.equal(cardOnAssistantHtml.includes("dot-card-mode-tabs"), false, "Must NOT render segmented 助理|茶会 top tab bar");
+  assert.equal(cardOnAssistantHtml.includes("dot-card-tab-assistant"), false);
+  assert.equal(cardOnAssistantHtml.includes("dot-card-tab-teahouse"), false);
+  assert.ok(cardOnAssistantHtml.includes("dot-teahouse-row"), "Must render native 茶会 row inside #assistant-profile");
+  const browserIdx = cardOnAssistantHtml.indexOf("dot-browser-row");
+  const teaRowIdx = cardOnAssistantHtml.indexOf("dot-teahouse-row");
+  const devicesIdx = cardOnAssistantHtml.indexOf("v3-dot-device-section");
+  assert.ok(browserIdx > 0 && teaRowIdx > browserIdx && devicesIdx > teaRowIdx, "茶会 row must sit directly below 小羊的浏览器 and above 设备");
 
   // 4. Switch side card to `茶会`: renders all 4 meaningful TYPE cards + real editable user profile
   setTeaSideTab("teahouse");
@@ -140,6 +145,7 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), unified side-card �
     ),
   );
   for (const marker of [
+    "dot-teahouse-back-btn",
     "tea-side-panel",
     "tea-type-card-account",
     "我的账号",

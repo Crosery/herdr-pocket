@@ -36,8 +36,7 @@ export const TEA_STATUS_PRESETS = ["在线 · 专注开发中", "空闲可聊", 
  */
 export const TEA_PROFILE_AVATAR_IDS = [
   "xiaoyang-color",
-  "xiaoyang-ink",
-  "xiaoyang",
+  "xiaoyang-night",
   "kuro-cat",
   "shiba-dev",
   "fox-architect",

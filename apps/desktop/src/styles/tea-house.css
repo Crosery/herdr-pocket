@@ -57,10 +57,15 @@
 }
 
 /* ==========================================================================
-   Unified Right Side-Card (`#assistant-profile`) 2-Tab Pill Header + TYPE Cards
+   Right Side-Card (`#assistant-profile`) Native Tea House Drill-Down Header
    ========================================================================== */
 
-.v3-dot-card-mode-bar {
+.v3-dot-card > .pk-btn.ghost .tea-tab-dot {
+  flex: none;
+  font-style: normal;
+}
+
+.v3-dot-tea-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -69,44 +74,35 @@
   border-bottom: 1px solid var(--line-soft);
 }
 
-.v3-dot-card-mode-tabs {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
-}
-
-.v3-dot-card-mode-tab {
+.v3-dot-tea-back-btn {
+  appearance: none;
   height: 26px;
-  padding: 0 10px;
+  padding: 0 8px 0 6px;
   border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: inherit;
   font-size: calc(12px * var(--ts, 1));
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
+  gap: 4px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease;
 }
 
-.v3-dot-card-mode-tab:hover {
-  color: var(--ink);
+.v3-dot-tea-back-btn:hover {
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface-2));
 }
 
-.v3-dot-card-mode-tab.is-active {
-  background: var(--surface);
-  color: var(--ink);
+.v3-dot-tea-title {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: calc(13.5px * var(--ts, 1));
   font-weight: 700;
-  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink);
 }
 
 .v3-dot-card.is-tea-side {

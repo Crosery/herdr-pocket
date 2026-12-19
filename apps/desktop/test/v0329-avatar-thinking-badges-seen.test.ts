@@ -47,10 +47,10 @@ const { AssistantThinkingOrb } = await import("../src/components/AssistantThinki
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 
-test("AVATAR-PARITY-0329-01 (image-53.png): all 8 companions have unique preview assets and strictly isolated posters & videos", () => {
-  assert.equal(COMPANION_CHARACTERS.length, 8);
+test("AVATAR-PARITY-0329-01 (image-53.png): all 6 full-color companions have unique preview assets and strictly isolated posters & videos", () => {
+  assert.equal(COMPANION_CHARACTERS.length, 6);
 
-  // 1) Every companion slot must have a distinct previewAsset (Slot 1 xiaoyang vs Slot 3 xiaoyang-ink no longer collide)
+  // 1) Every companion slot must have a distinct previewAsset on disk
   const seenPreviews = new Set<string>();
   for (const ch of COMPANION_CHARACTERS) {
     assert.ok(!seenPreviews.has(ch.previewAsset), `duplicate previewAsset ${ch.previewAsset} on ${ch.id}`);
@@ -61,73 +61,33 @@ test("AVATAR-PARITY-0329-01 (image-53.png): all 8 companions have unique preview
     );
   }
   assert.equal(
-    COMPANION_CHARACTERS.find((c) => c.id === "xiaoyang")?.previewAsset,
-    "avatars/xiaoyang-ink.webp",
+    COMPANION_CHARACTERS.find((c) => c.id === "xiaoyang-color")?.previewAsset,
+    "companions/color-xiaoyang/default.webp",
   );
   assert.equal(
-    COMPANION_CHARACTERS.find((c) => c.id === "xiaoyang-ink")?.previewAsset,
+    COMPANION_CHARACTERS.find((c) => c.id === "xiaoyang-night")?.previewAsset,
     "avatars/xiaoyang-night.webp",
   );
 
-  // Protected invariant preserved: default xiaoyang has null resolveAssistantMotionAsset
-  assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), null);
-
-  // 2) Slot 1 (xiaoyang): stays close-up ink sheep portrait on ALL 12 moods — NEVER jumps to pocket or full-body scenes
-  const allowedSlot1Posters = new Set([
-    "avatars/xiaoyang-ink.webp",
-    "call/listening.webp",
-    "call/thinking.webp",
-  ]);
-  const allowedSlot1Videos = new Set([
-    "motion/xiaoyang-ink/idle.mp4",
-    "motion/xiaoyang-ink/listening.mp4",
-    "motion/xiaoyang-ink/thinking.mp4",
-    "motion/xiaoyang-ink/happy.mp4",
-  ]);
-  for (const mood of COMPANION_MOODS) {
-    const poster = resolveCompanionMoodAsset("xiaoyang", mood);
-    assert.ok(allowedSlot1Posters.has(poster), `Slot 1 mood ${mood} leaked non-closeup poster: ${poster}`);
-    assert.equal(
-      resolveCompanionMoodAsset("xiaoyang", mood, { staticOnly: true }),
-      "avatars/xiaoyang-ink.webp",
-      `Slot 1 staticOnly poster on mood ${mood} must use single-frame static avatars/xiaoyang-ink.webp`,
-    );
-    const clip = resolveCompanionMoodMotionVideo("xiaoyang", mood);
-    assert.ok(clip && allowedSlot1Videos.has(clip), `Slot 1 mood ${mood} leaked non-closeup video: ${clip}`);
-    assert.equal(resolveCompanionMoodMotionVideo("xiaoyang", mood, { staticOnly: true }), null);
+  // 2) Legacy monochrome IDs migrate cleanly to Slot 1 (xiaoyang-color)
+  for (const legacyId of ["xiaoyang", "xiaoyang-ink", "xiaoyang-ink-pocket-wave"]) {
+    assert.equal(resolveCompanionMoodAsset(legacyId, "idle"), "companions/color-xiaoyang/default.webp");
+    assert.equal(resolveCompanionMoodMotionVideo(legacyId, "idle", { staticOnly: true }), null);
   }
 
-  // 3) Slot 3 (xiaoyang-ink): distinct Starry Night Xiaoyang with zero leakage to Slot 1 close-up ink assets
+  // 3) Slot 2 (xiaoyang-night): Starry Night Xiaoyang stays strictly inside motion/xiaoyang-night/*
   for (const mood of COMPANION_MOODS) {
-    assert.equal(resolveCompanionMoodAsset("xiaoyang-ink", mood), "avatars/xiaoyang-night.webp");
-    const clip = resolveCompanionMoodMotionVideo("xiaoyang-ink", mood);
-    assert.ok(clip?.startsWith("motion/xiaoyang-night/"), `Slot 3 mood ${mood} leaked video: ${clip}`);
+    assert.equal(resolveCompanionMoodAsset("xiaoyang-night", mood), "avatars/xiaoyang-night.webp");
+    const clip = resolveCompanionMoodMotionVideo("xiaoyang-night", mood);
+    assert.ok(clip?.startsWith("motion/xiaoyang-night/"), `Slot 2 mood ${mood} leaked video: ${clip}`);
     assert.ok(
       readFileSync(resolve(DESKTOP_ROOT, "public/assets", clip)).byteLength > 50_000,
-      `Slot 3 clip must exist as real non-empty Veo MP4: ${clip}`,
+      `Slot 2 clip must exist as real non-empty Veo MP4: ${clip}`,
     );
   }
 
-  // 4) Slot 4 (xiaoyang-ink-pocket-wave): strictly pocket-only posters & motion/xiaoyang-pocket/* videos on ALL 12 moods
-  for (const mood of COMPANION_MOODS) {
-    const poster = resolveCompanionMoodAsset("xiaoyang-ink-pocket-wave", mood);
-    assert.ok(
-      poster.startsWith("avatars/xiaoyang-ink-pocket-"),
-      `Slot 4 mood ${mood} escaped terminal pocket poster: ${poster}`,
-    );
-    const clip = resolveCompanionMoodMotionVideo("xiaoyang-ink-pocket-wave", mood);
-    assert.ok(
-      clip?.startsWith("motion/xiaoyang-pocket/"),
-      `Slot 4 mood ${mood} leaked non-pocket video: ${clip}`,
-    );
-    assert.ok(
-      readFileSync(resolve(DESKTOP_ROOT, "public/assets", clip)).byteLength > 50_000,
-      `Slot 4 clip must exist as real non-empty Veo MP4: ${clip}`,
-    );
-  }
-
-  // 5) Slots 2 & 5-8 stay strictly inside their own asset namespaces
-  for (const id of ["xiaoyang-color", "kuro-cat", "shiba-dev", "fox-architect", "panda-ops"] as const) {
+  // 4) All 6 official full-color companions stay strictly inside their own asset namespaces
+  for (const id of ["xiaoyang-color", "xiaoyang-night", "kuro-cat", "shiba-dev", "fox-architect", "panda-ops"] as const) {
     for (const mood of COMPANION_MOODS) {
       const clip = resolveCompanionMoodMotionVideo(id, mood);
       assert.ok(clip?.startsWith(`motion/${id}/`), `${id}/${mood} leaked video: ${clip}`);

@@ -58,13 +58,6 @@ export const MAX_ASSISTANT_CUSTOM_NAME_LEN = 20;
 
 export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
-    id: "xiaoyang",
-    label: "小羊",
-    tagline: "漫绘小羊",
-    asset: "mascot/default.webp",
-    thinkingAsset: "call/thinking.webp",
-  },
-  {
     id: "xiaoyang-color",
     label: "绵绵",
     tagline: "彩色小羊",
@@ -79,7 +72,7 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     },
   },
   {
-    id: "xiaoyang-ink",
+    id: "xiaoyang-night",
     label: "团子",
     tagline: "星夜小羊",
     asset: "avatars/xiaoyang-night.webp",
@@ -90,67 +83,6 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
       happy: "motion/xiaoyang-night/happy.mp4",
       alert: "motion/xiaoyang-night/thinking.mp4",
     },
-  },
-  {
-    id: "xiaoyang-ink-pocket-wave",
-    label: "云朵",
-    tagline: "口袋小羊",
-    asset: "avatars/xiaoyang-ink-pocket-wave.webp",
-    motionPack: {
-      idle: "motion/xiaoyang-pocket/idle.mp4",
-      listening: "motion/xiaoyang-pocket/idle.mp4",
-      thinking: "motion/xiaoyang-pocket/thinking.mp4",
-      happy: "motion/xiaoyang-pocket/happy.mp4",
-      alert: "motion/xiaoyang-pocket/thinking.mp4",
-    },
-  },
-  {
-    id: "xiaoyang-ink-pocket-peek",
-    label: "探头小羊",
-    tagline: "口袋值守",
-    asset: "avatars/xiaoyang-ink-pocket-peek.webp",
-  },
-  {
-    id: "xiaoyang-ink-pocket-cheer",
-    label: "欢呼小羊",
-    tagline: "构建通过",
-    asset: "avatars/xiaoyang-ink-pocket-cheer.webp",
-  },
-  {
-    id: "xiaoyang-ink-command",
-    label: "指挥小羊",
-    tagline: "多机指挥",
-    asset: "avatars/xiaoyang-ink-command.webp",
-  },
-  {
-    id: "xiaoyang-ink-workbench",
-    label: "编码小羊",
-    tagline: "双屏专注",
-    asset: "avatars/xiaoyang-ink-workbench.webp",
-  },
-  {
-    id: "xiaoyang-ink-browser",
-    label: "浏览小羊",
-    tagline: "AI 浏览器",
-    asset: "avatars/xiaoyang-ink-browser.webp",
-  },
-  {
-    id: "xiaoyang-ink-calendar",
-    label: "日程小羊",
-    tagline: "定时排期",
-    asset: "avatars/xiaoyang-ink-calendar.webp",
-  },
-  {
-    id: "xiaoyang-ink-telemetry",
-    label: "遥测小羊",
-    tagline: "主机巡检",
-    asset: "avatars/xiaoyang-ink-telemetry.webp",
-  },
-  {
-    id: "xiaoyang-ink-mobile",
-    label: "随行小羊",
-    tagline: "掌上连接",
-    asset: "avatars/xiaoyang-ink-mobile.webp",
   },
   {
     id: "kuro-cat",
@@ -216,42 +148,43 @@ export interface InkSceneArtEntry {
   asset: string;
 }
 
+/** Full-color pure-white scene & plugin avatars (legacy monochrome ink assets retired). */
 export const INK_SCENE_ART: Readonly<Record<InkSceneKey, InkSceneArtEntry>> = {
   command: {
     key: "command",
-    label: "多机指挥",
-    alt: "墨线小羊多机编排插画",
-    asset: "avatars/xiaoyang-ink-command.webp",
+    label: "跨端操控",
+    alt: "小羊跨端桌面操控头像",
+    asset: "plugins/opencu.webp",
   },
   workbench: {
     key: "workbench",
-    label: "双屏工作台",
-    alt: "墨线小羊双屏编码插画",
-    asset: "avatars/xiaoyang-ink-workbench.webp",
+    label: "行动链",
+    alt: "小羊行动链快决策头像",
+    asset: "plugins/action-chain.webp",
   },
   browser: {
     key: "browser",
-    label: "浏览器操控",
-    alt: "墨线小羊浏览器操控插画",
-    asset: "avatars/xiaoyang-ink-browser.webp",
+    label: "AI 浏览器",
+    alt: "小羊 AI 浏览器头像",
+    asset: "plugins/ai-browser.webp",
   },
   calendar: {
     key: "calendar",
     label: "日程排期",
-    alt: "墨线小羊任务日程插画",
-    asset: "avatars/xiaoyang-ink-calendar.webp",
+    alt: "小羊日程排期头像",
+    asset: "companions/color-xiaoyang/default.webp",
   },
   telemetry: {
     key: "telemetry",
-    label: "主机遥测",
-    alt: "墨线小羊主机遥测插画",
-    asset: "avatars/xiaoyang-ink-telemetry.webp",
+    label: "桌面端",
+    alt: "小羊桌面端头像",
+    asset: "companions/color-xiaoyang/working-still.webp",
   },
   mobile: {
     key: "mobile",
-    label: "移动随行",
-    alt: "墨线小羊移动随行插画",
-    asset: "avatars/xiaoyang-ink-mobile.webp",
+    label: "移动端",
+    alt: "小羊移动端头像",
+    asset: "companions/color-xiaoyang/hello.webp",
   },
 } as const;
 
@@ -264,27 +197,45 @@ export type PocketInkKey = "wave" | "peek" | "cheer";
 export const POCKET_INK_ART: Readonly<Record<PocketInkKey, { key: PocketInkKey; label: string; alt: string; asset: string }>> = {
   wave: {
     key: "wave",
-    label: "口袋小羊",
-    alt: "墨线小羊从终端口袋探出挥手插画",
-    asset: "avatars/xiaoyang-ink-pocket-wave.webp",
+    label: "打招呼小羊",
+    alt: "彩色小羊打招呼头像",
+    asset: "companions/color-xiaoyang/hello.webp",
   },
   peek: {
     key: "peek",
-    label: "探头小羊",
-    alt: "墨线小羊扒着终端口袋边沿探头观察插画",
-    asset: "avatars/xiaoyang-ink-pocket-peek.webp",
+    label: "值守小羊",
+    alt: "彩色小羊默认头像",
+    asset: "companions/color-xiaoyang/default.webp",
   },
   cheer: {
     key: "cheer",
     label: "欢呼小羊",
-    alt: "墨线小羊从终端口袋举手欢呼插画",
-    asset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+    alt: "彩色小羊欢呼头像",
+    asset: "companions/color-xiaoyang/yay.webp",
   },
 } as const;
 
 const OPTION_BY_ID = new Map(ASSISTANT_AVATAR_OPTIONS.map((o) => [o.id, o]));
 export const DEFAULT_ASSISTANT_AVATAR_ID = "xiaoyang-color";
 const DEFAULT_OPTION = OPTION_BY_ID.get(DEFAULT_ASSISTANT_AVATAR_ID) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
+
+/**
+ * Normalizes any retired retro/monochrome avatar ID (`xiaoyang`, `xiaoyang-ink`, `xiaoyang-ink-*`,
+ * `xiaoyang-pocket`) transparently to the 1st official full-color lamb (`xiaoyang-color`).
+ */
+export function normalizeLegacyAvatarId(raw?: string | null): string {
+  const id = (raw ?? "").trim();
+  if (!id) return DEFAULT_ASSISTANT_AVATAR_ID;
+  if (
+    id === "xiaoyang" ||
+    id === "xiaoyang-ink" ||
+    id === "xiaoyang-pocket" ||
+    id.startsWith("xiaoyang-ink-")
+  ) {
+    return DEFAULT_ASSISTANT_AVATAR_ID;
+  }
+  return id;
+}
 
 function isSafeImageDataUrl(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
@@ -349,7 +300,8 @@ function loadSafeDataUrlKey(key: string): string | null {
 function loadLastBuiltInAvatarId(): string {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(LAST_BUILTIN_STORAGE_KEY) : null;
-    if (raw && OPTION_BY_ID.has(raw)) return raw;
+    const normalized = raw ? normalizeLegacyAvatarId(raw) : "";
+    if (normalized && OPTION_BY_ID.has(normalized)) return normalized;
   } catch {
     // ignore storage errors
   }
@@ -362,13 +314,11 @@ function loadSavedAvatarId(
 ): string {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
-    if (
-      raw &&
-      (OPTION_BY_ID.has(raw) ||
-        customAvatars.some((c) => c.id === raw) ||
-        (isLiveAvatarId(raw) && liveRig !== null))
-    ) {
-      return raw;
+    if (raw) {
+      if (customAvatars.some((c) => c.id === raw)) return raw;
+      if (isLiveAvatarId(raw) && liveRig !== null) return raw;
+      const normalized = normalizeLegacyAvatarId(raw);
+      if (OPTION_BY_ID.has(normalized)) return normalized;
     }
   } catch {
     // ignore storage errors
@@ -480,7 +430,10 @@ export function resolveEffectiveAvatarId(
     if (isLiveAvatarActive(id, diyEnabled, rig)) return id;
     return OPTION_BY_ID.has(st.lastBuiltInAvatarId) ? st.lastBuiltInAvatarId : DEFAULT_ASSISTANT_AVATAR_ID;
   }
-  return id || DEFAULT_ASSISTANT_AVATAR_ID;
+  const rawId = String(id);
+  if (rawId.startsWith("custom:")) return rawId;
+  const normalized = normalizeLegacyAvatarId(rawId);
+  return OPTION_BY_ID.has(normalized) ? normalized : DEFAULT_ASSISTANT_AVATAR_ID;
 }
 
 export function setLiveAvatarDiyEnabled(
@@ -699,7 +652,8 @@ export function setAssistantAvatarId(
     const preset = rig && rig.presetId !== "custom-upload" ? rig.presetId : "cloud-lamb";
     return { id: nextId, label: "动态形象", tagline: "纯白底动态形象", asset: `live-rigs/${preset}/preview.webp` };
   }
-  const chosen = OPTION_BY_ID.get(nextId) ?? DEFAULT_OPTION;
+  const normalized = normalizeLegacyAvatarId(nextId);
+  const chosen = OPTION_BY_ID.get(normalized) ?? DEFAULT_OPTION;
   const changed = assistantAvatarStore.get().avatarId !== chosen.id;
   assistantAvatarStore.set((prev) =>
     prev.avatarId === chosen.id && prev.lastBuiltInAvatarId === chosen.id
@@ -761,25 +715,28 @@ export function clearCustomCompanionMotionPack(avatarId: string): void {
 }
 
 export function getAssistantAvatarOption(id?: string | null): AssistantAvatarOption {
-  if (id && OPTION_BY_ID.has(id)) return OPTION_BY_ID.get(id)!;
-  return OPTION_BY_ID.get(assistantAvatarStore.get().avatarId) ?? DEFAULT_OPTION;
+  if (id) {
+    const normalized = normalizeLegacyAvatarId(id);
+    if (OPTION_BY_ID.has(normalized)) return OPTION_BY_ID.get(normalized)!;
+  }
+  const stored = normalizeLegacyAvatarId(assistantAvatarStore.get().avatarId);
+  return OPTION_BY_ID.get(stored) ?? DEFAULT_OPTION;
 }
 
 export type CompanionAvatarPlate = "light" | "night" | "neutral";
 
 /**
- * Resolves the neutral circular frame backdrop behind a companion avatar so
- * transparent posters never flash dark-canvas -> white-plate when an opaque
- * H.264 motion clip finishes decoding, and never fall back to blue accent colors.
+ * Resolves the circular frame backdrop behind a companion avatar (pure `#FFFFFF` light plate by
+ * default across all official companions, deep night plate for Starry Night Xiaoyang).
  */
 export function resolveCompanionAvatarPlate(
   avatarId?: string | null,
-  hasMotionVideo = false,
+  _hasMotionVideo = false,
 ): CompanionAvatarPlate {
-  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
-  if (id.startsWith("custom:")) return "neutral";
-  if (id === "xiaoyang-ink") return "night";
-  if (id === "xiaoyang-color") return hasMotionVideo ? "light" : "neutral";
+  const raw = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  if (raw.startsWith("custom:")) return "light";
+  const id = normalizeLegacyAvatarId(raw);
+  if (id === "xiaoyang-night") return "night";
   return "light";
 }
 
@@ -787,6 +744,68 @@ export function resolveAssistantAvatarAsset(id?: string | null, busy = false): s
   const opt = getAssistantAvatarOption(id);
   if (busy && opt.thinkingAsset) return opt.thinkingAsset;
   return opt.asset;
+}
+
+export interface ProductBrandAvatarResolution {
+  src: string;
+  sourceKind: "live-diy" | "custom" | "official";
+  avatarId: string;
+}
+
+/**
+ * Resolves the unified product / brand avatar source following the active assistant avatar:
+ * 1. Live2D DIY active -> DIY composite snapshot / custom upload / pure-white preset preview;
+ * 2. Custom uploaded photo -> user's uploaded data URL;
+ * 3. Default official 1st lamb (`xiaoyang-color`) -> pure-white `#FFFFFF` full-color `brand/logo-160.webp`;
+ * 4. Any other official companion -> that companion's full-color portrait.
+ */
+export function resolveProductBrandAvatar(
+  resolveAssetUrl: (rel: string) => string,
+  snapshot = assistantAvatarStore.get(),
+): ProductBrandAvatarResolution {
+  const effectiveId = resolveEffectiveAvatarId(
+    snapshot.avatarId,
+    snapshot.liveAvatarDiyEnabled,
+    snapshot.liveAvatarRig,
+  );
+  if (
+    isLiveAvatarId(effectiveId) &&
+    snapshot.liveAvatarDiyEnabled &&
+    snapshot.liveAvatarRig
+  ) {
+    if (snapshot.liveAvatarSnapshotDataUrl) {
+      return { src: snapshot.liveAvatarSnapshotDataUrl, sourceKind: "live-diy", avatarId: effectiveId };
+    }
+    if (snapshot.liveAvatarRig.presetId === "custom-upload" && snapshot.liveAvatarCustomSourceDataUrl) {
+      return { src: snapshot.liveAvatarCustomSourceDataUrl, sourceKind: "live-diy", avatarId: effectiveId };
+    }
+    const preset =
+      snapshot.liveAvatarRig.presetId === "custom-upload" ? "cloud-lamb" : snapshot.liveAvatarRig.presetId;
+    return {
+      src: resolveAssetUrl(`live-rigs/${preset}/preview.webp`),
+      sourceKind: "live-diy",
+      avatarId: effectiveId,
+    };
+  }
+  if (effectiveId.startsWith("custom:")) {
+    const customUrl = snapshot.customAvatars.find((c) => c.id === effectiveId)?.dataUrl ?? null;
+    if (customUrl) {
+      return { src: customUrl, sourceKind: "custom", avatarId: effectiveId };
+    }
+  }
+  const normalized = normalizeLegacyAvatarId(effectiveId);
+  if (normalized === DEFAULT_ASSISTANT_AVATAR_ID) {
+    return {
+      src: resolveAssetUrl("brand/logo-160.webp"),
+      sourceKind: "official",
+      avatarId: DEFAULT_ASSISTANT_AVATAR_ID,
+    };
+  }
+  return {
+    src: resolveAssetUrl(resolveAssistantAvatarAsset(normalized)),
+    sourceKind: "official",
+    avatarId: normalized,
+  };
 }
 
 /** Resolves the sidebar assistant avatar image URL (honoring custom uploaded data URLs). */
@@ -875,30 +894,30 @@ export const COMPANION_MOOD_META: Readonly<Record<CompanionMood, CompanionMoodMe
   idle: {
     mood: "idle",
     label: "待机",
-    tagline: "轻柔呼吸值守",
+    tagline: "安静值守",
     expression: "idle",
-    inkAsset: "avatars/xiaoyang-ink.webp",
+    inkAsset: "companions/color-xiaoyang/default.webp",
   },
   greeting: {
     mood: "greeting",
     label: "打招呼",
     tagline: "挥手问好",
     expression: "happy",
-    inkAsset: "avatars/xiaoyang-ink-pocket-wave.webp",
+    inkAsset: "companions/color-xiaoyang/hello.webp",
   },
   happy: {
     mood: "happy",
     label: "开心",
     tagline: "欢呼点赞",
     expression: "happy",
-    inkAsset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+    inkAsset: "companions/color-xiaoyang/yay.webp",
   },
   curious: {
     mood: "curious",
     label: "好奇",
     tagline: "歪头探看",
     expression: "listening",
-    inkAsset: "avatars/xiaoyang-ink-pocket-peek.webp",
+    inkAsset: "companions/color-xiaoyang/hello.webp",
   },
   listening: {
     mood: "listening",
@@ -919,46 +938,46 @@ export const COMPANION_MOOD_META: Readonly<Record<CompanionMood, CompanionMoodMe
     label: "查阅",
     tagline: "翻找网页资料",
     expression: "thinking",
-    inkAsset: "avatars/xiaoyang-ink-browser.webp",
+    inkAsset: "plugins/ai-browser.webp",
   },
   coding: {
     mood: "coding",
     label: "编码",
-    tagline: "双屏专注写码",
+    tagline: "专注写码",
     expression: "thinking",
-    inkAsset: "avatars/xiaoyang-ink-workbench.webp",
+    inkAsset: "companions/color-xiaoyang/working-still.webp",
   },
   schedule: {
     mood: "schedule",
     label: "排期",
     tagline: "梳理日程任务",
     expression: "listening",
-    inkAsset: "avatars/xiaoyang-ink-calendar.webp",
+    inkAsset: "companions/color-xiaoyang/default.webp",
   },
   telemetry: {
     mood: "telemetry",
     label: "巡检",
     tagline: "紧盯主机状态",
     expression: "listening",
-    inkAsset: "avatars/xiaoyang-ink-telemetry.webp",
+    inkAsset: "plugins/opencu.webp",
   },
   alert: {
     mood: "alert",
     label: "提醒",
     tagline: "异常与待确认",
     expression: "alert",
-    inkAsset: "avatars/xiaoyang-ink-command.webp",
+    inkAsset: "companions/color-xiaoyang/waiting.webp",
   },
   sleepy: {
     mood: "sleepy",
     label: "犯困",
     tagline: "安静打盹值班",
     expression: "idle",
-    inkAsset: "mascot/sleepy.webp",
+    inkAsset: "companions/color-xiaoyang/sleepy.webp",
   },
 } as const;
 
-export const XIAOYANG_STYLE_IDS = ["xiaoyang", "xiaoyang-ink"] as const;
+export const XIAOYANG_STYLE_IDS = ["xiaoyang-color", "xiaoyang-night"] as const;
 export type XiaoyangStyleId = (typeof XIAOYANG_STYLE_IDS)[number];
 
 export interface XiaoyangStyleOption {
@@ -967,17 +986,15 @@ export interface XiaoyangStyleOption {
   tagline: string;
 }
 
-/** Legacy 2-style projection preserved for backwards compatibility. */
+/** Legacy 2-style projection mapped cleanly onto full-color Xiaoyang companions. */
 export const XIAOYANG_STYLE_OPTIONS: readonly XiaoyangStyleOption[] = [
-  { id: "xiaoyang", label: "小羊", tagline: "漫绘小羊" },
-  { id: "xiaoyang-ink", label: "团子", tagline: "灵动简笔" },
+  { id: "xiaoyang-color", label: "绵绵", tagline: "彩色小羊" },
+  { id: "xiaoyang-night", label: "团子", tagline: "星夜小羊" },
 ] as const;
 
 export const COMPANION_CHARACTER_IDS = [
-  "xiaoyang",
   "xiaoyang-color",
-  "xiaoyang-ink",
-  "xiaoyang-ink-pocket-wave",
+  "xiaoyang-night",
   "kuro-cat",
   "shiba-dev",
   "fox-architect",
@@ -990,60 +1007,37 @@ export interface CompanionCharacterEntry {
   name: string;
   tagline: string;
   previewAsset: string;
-  kind: "ink-poses" | "color-animated" | "living-svg" | "pocket-poses" | "kinetic-portrait";
+  kind: "color-animated" | "kinetic-portrait";
 }
 
-/** Curated 8-avatar dynamic companion roster: full-color companions promoted to Slots 1–6, legacy ink poses folded into Slots 7–8. */
+/** Official 6 full-color companion avatars (all retro monochrome ink avatars permanently removed). */
 export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
   { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
-  { id: "xiaoyang-ink", name: "团子", tagline: "星夜小羊", previewAsset: "avatars/xiaoyang-night.webp", kind: "kinetic-portrait" },
+  { id: "xiaoyang-night", name: "团子", tagline: "星夜小羊", previewAsset: "avatars/xiaoyang-night.webp", kind: "kinetic-portrait" },
   { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
   { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
   { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
   { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "avatars/panda-ops.webp", kind: "kinetic-portrait" },
-  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
-  { id: "xiaoyang-ink-pocket-wave", name: "云朵", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
 ] as const;
 
 const COMPANION_BY_ID = new Map<string, CompanionCharacterEntry>(COMPANION_CHARACTERS.map((c) => [c.id, c]));
 
-/** Resolves any stored avatarId onto one of the 8 curated living companion characters. */
+/** Resolves any stored or legacy avatarId onto one of the 6 full-color official companion characters. */
 export function resolveCompanionCharacter(avatarId?: string | null): CompanionCharacterEntry {
-  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
-  const direct = COMPANION_BY_ID.get(id);
-  if (direct) return direct;
-  if (id === "xiaoyang-ink-pocket-peek" || id === "xiaoyang-ink-pocket-cheer") {
-    return COMPANION_BY_ID.get("xiaoyang-ink-pocket-wave")!;
-  }
-  return COMPANION_CHARACTERS[0]!;
+  const normalized = normalizeLegacyAvatarId(avatarId ?? assistantAvatarStore.get().avatarId);
+  return COMPANION_BY_ID.get(normalized) ?? COMPANION_CHARACTERS[0]!;
 }
 
-/** Normalizes any legacy/pose avatar ID onto the unified single-character Xiaoyang style. */
+/** Normalizes any stored/legacy avatar ID onto a full-color Xiaoyang style. */
 export function resolveUnifiedXiaoyangStyle(avatarId?: string | null): XiaoyangStyleId {
-  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
-  if (id === "xiaoyang-ink") return "xiaoyang-ink";
-  return "xiaoyang";
+  const id = normalizeLegacyAvatarId(avatarId ?? assistantAvatarStore.get().avatarId);
+  if (id === "xiaoyang-night") return "xiaoyang-night";
+  return "xiaoyang-color";
 }
 
 export function resolveXiaoyangMoodAsset(mood: CompanionMood): string {
   return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).inkAsset;
 }
-
-/** Close-up ink sheep posters for Slot 1 (`xiaoyang`) — never jumps to pocket or full-body scenes. */
-const XIAOYANG_CLOSEUP_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
-  idle: "avatars/xiaoyang-ink.webp",
-  greeting: "avatars/xiaoyang-ink.webp",
-  happy: "avatars/xiaoyang-ink.webp",
-  curious: "call/listening.webp",
-  listening: "call/listening.webp",
-  thinking: "call/thinking.webp",
-  searching: "call/thinking.webp",
-  coding: "call/thinking.webp",
-  schedule: "call/listening.webp",
-  telemetry: "call/thinking.webp",
-  alert: "call/thinking.webp",
-  sleepy: "avatars/xiaoyang-ink.webp",
-};
 
 const COLOR_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
   idle: "companions/color-xiaoyang/default.webp",
@@ -1060,45 +1054,24 @@ const COLOR_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
   sleepy: "companions/color-xiaoyang/sleepy.webp",
 };
 
-/** Pocket-only posters for Slot 4 (`xiaoyang-ink-pocket-wave`) — always stays inside the `>_` terminal pocket. */
-const POCKET_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
-  idle: "avatars/xiaoyang-ink-pocket-peek.webp",
-  greeting: "avatars/xiaoyang-ink-pocket-wave.webp",
-  happy: "avatars/xiaoyang-ink-pocket-cheer.webp",
-  curious: "avatars/xiaoyang-ink-pocket-peek.webp",
-  listening: "avatars/xiaoyang-ink-pocket-peek.webp",
-  thinking: "avatars/xiaoyang-ink-pocket-peek.webp",
-  searching: "avatars/xiaoyang-ink-pocket-peek.webp",
-  coding: "avatars/xiaoyang-ink-pocket-cheer.webp",
-  schedule: "avatars/xiaoyang-ink-pocket-wave.webp",
-  telemetry: "avatars/xiaoyang-ink-pocket-peek.webp",
-  alert: "avatars/xiaoyang-ink-pocket-wave.webp",
-  sleepy: "avatars/xiaoyang-ink-pocket-peek.webp",
-};
-
 const ANIMATED_ASSET_STILL_FALLBACK: Readonly<Record<string, string>> = {
   "companions/color-xiaoyang/working.webp": "companions/color-xiaoyang/working-still.webp",
-  "call/listening.webp": "avatars/xiaoyang-ink.webp",
-  "call/thinking.webp": "avatars/xiaoyang-ink.webp",
+  "call/listening.webp": "companions/color-xiaoyang/default.webp",
+  "call/thinking.webp": "companions/color-xiaoyang/working-still.webp",
 };
 
-/** Resolves the live mood portrait asset for any of the 8 dynamic companions (zero cross-character leakage). */
+/** Resolves the live mood portrait asset for any of the 6 full-color dynamic companions (legacy IDs normalize safely to Slot 1). */
 export function resolveCompanionMoodAsset(
-  characterId: CompanionCharacterId,
+  characterId: CompanionCharacterId | string,
   mood: CompanionMood,
   opts?: { staticOnly?: boolean },
 ): string {
+  const normalized = normalizeLegacyAvatarId(characterId);
   let asset: string;
-  if (characterId === "xiaoyang") {
-    asset = XIAOYANG_CLOSEUP_MOOD_ASSET[mood] ?? XIAOYANG_CLOSEUP_MOOD_ASSET.idle;
-  } else if (characterId === "xiaoyang-color") {
+  if (normalized === "xiaoyang-color") {
     asset = COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
-  } else if (characterId === "xiaoyang-ink") {
-    asset = "avatars/xiaoyang-night.webp";
-  } else if (characterId === "xiaoyang-ink-pocket-wave") {
-    asset = POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
   } else {
-    asset = COMPANION_BY_ID.get(characterId)?.previewAsset ?? XIAOYANG_CLOSEUP_MOOD_ASSET.idle;
+    asset = COMPANION_BY_ID.get(normalized)?.previewAsset ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
   }
   if (opts?.staticOnly && ANIMATED_ASSET_STILL_FALLBACK[asset]) {
     return ANIMATED_ASSET_STILL_FALLBACK[asset]!;
@@ -1106,41 +1079,23 @@ export function resolveCompanionMoodAsset(
   return asset;
 }
 
-/** Close-up ink sheep motion clips for Slot 1 (`xiaoyang`) — never jumps to pocket or full-body scenes. */
-const XIAOYANG_CLOSEUP_MOOD_VIDEO: Readonly<Record<CompanionMood, string>> = {
-  idle: "motion/xiaoyang-ink/idle.mp4",
-  greeting: "motion/xiaoyang-ink/happy.mp4",
-  happy: "motion/xiaoyang-ink/happy.mp4",
-  curious: "motion/xiaoyang-ink/listening.mp4",
-  listening: "motion/xiaoyang-ink/listening.mp4",
-  thinking: "motion/xiaoyang-ink/thinking.mp4",
-  searching: "motion/xiaoyang-ink/thinking.mp4",
-  coding: "motion/xiaoyang-ink/thinking.mp4",
-  schedule: "motion/xiaoyang-ink/listening.mp4",
-  telemetry: "motion/xiaoyang-ink/thinking.mp4",
-  alert: "motion/xiaoyang-ink/thinking.mp4",
-  sleepy: "motion/xiaoyang-ink/idle.mp4",
-};
-
 /**
  * Resolves a real Veo/video motion clip for a companion + mood (checking user custom packs first,
  * then built-in character mood/expression packs). Strictly isolated per companion with zero
  * cross-character leakage. Returns `null` when `staticOnly` is true.
  */
 export function resolveCompanionMoodMotionVideo(
-  characterId: CompanionCharacterId,
+  characterId: CompanionCharacterId | string,
   mood: CompanionMood,
   opts?: { staticOnly?: boolean },
 ): string | null {
   if (opts?.staticOnly) return null;
+  const normalized = normalizeLegacyAvatarId(characterId);
   const expr = moodToCompanionExpression(mood);
-  const custom = assistantAvatarStore.get().customMotionPacks[characterId];
+  const custom = assistantAvatarStore.get().customMotionPacks[normalized];
   const fromCustom = custom?.[expr] ?? custom?.idle;
   if (fromCustom) return fromCustom;
-  if (characterId === "xiaoyang") {
-    return XIAOYANG_CLOSEUP_MOOD_VIDEO[mood] ?? XIAOYANG_CLOSEUP_MOOD_VIDEO.idle;
-  }
-  return resolveAssistantMotionAsset(characterId, expr);
+  return resolveAssistantMotionAsset(normalized, expr);
 }
 
 export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {

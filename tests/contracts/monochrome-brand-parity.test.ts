@@ -78,9 +78,9 @@ test("CONTRACT-BRAND-PARITY-02: docs/brand/logo.svg and apps/relay/src/logo.ts s
     assert.doesNotMatch(content, legacyPinkHexRe, `${rel} must not contain legacy pink/purple brand colors`);
   }
   for (const rel of [
-    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-wave.webp",
-    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-peek.webp",
-    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-cheer.webp",
+    "apps/desktop/public/assets/plugins/ai-browser.webp",
+    "apps/desktop/public/assets/plugins/opencu.webp",
+    "apps/desktop/public/assets/plugins/action-chain.webp",
     "apps/site/public/assets/ink/ink-pocket-wave.webp",
     "apps/site/public/assets/ink/ink-pocket-peek.webp",
     "apps/site/public/assets/ink/ink-pocket-cheer.webp",

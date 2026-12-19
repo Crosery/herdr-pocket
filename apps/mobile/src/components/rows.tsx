@@ -1,5 +1,5 @@
 import type { ComponentProps, ReactNode } from "react";
-import { Platform, Pressable, useWindowDimensions, View } from "react-native";
+import { Image, Platform, Pressable, useWindowDimensions, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import Animated, { interpolateColor, useAnimatedStyle, useDerivedValue, withTiming } from "react-native-reanimated";
@@ -20,6 +20,7 @@ export function RowDivider() {
  */
 export function Row({
   icon,
+  avatarSource,
   title,
   sub,
   right,
@@ -29,6 +30,7 @@ export function Row({
   children,
 }: {
   icon: RowIcon;
+  avatarSource?: ImageSourcePropType;
   title: string;
   sub?: string;
   right?: ReactNode;
@@ -43,8 +45,25 @@ export function Row({
   const body = (
     <View style={{ paddingHorizontal: space.lg, paddingVertical: space.md, opacity: dim ? 0.55 : 1 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, minHeight: 44 }}>
-        <View style={{ width: 40, height: 40, flexShrink: 0, borderRadius: radius.sm, backgroundColor: tone === "error" ? p.errorContainer : p.accentContainer, alignItems: "center", justifyContent: "center" }}>
-          <MaterialCommunityIcons name={icon} size={21} color={fg} />
+        <View
+          style={{
+            width: 40,
+            height: 40,
+            flexShrink: 0,
+            borderRadius: radius.sm,
+            backgroundColor: avatarSource ? "#FFFFFF" : tone === "error" ? p.errorContainer : p.accentContainer,
+            borderWidth: avatarSource ? 1 : 0,
+            borderColor: p.divider,
+            overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          {avatarSource ? (
+            <Image source={avatarSource} resizeMode="cover" style={{ width: 38, height: 38, borderRadius: radius.sm - 1 }} />
+          ) : (
+            <MaterialCommunityIcons name={icon} size={21} color={fg} />
+          )}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: tone === "error" ? p.error : p.ink }}>{title}</Text>

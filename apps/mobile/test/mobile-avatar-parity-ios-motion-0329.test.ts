@@ -201,21 +201,22 @@ const storeMod = await import("../src/lib/store.ts");
 // 1. 8-Avatar 100% Parity & Zero Cross-Character Leakage (96/96 pairs)
 // ---------------------------------------------------------------------------
 
-describe("0329-1: 8-Avatar strict uniqueness & zero cross-character leakage", () => {
-  test("all 8 companion slots have 8 unique previewAssets that exist on disk as valid WebP", () => {
-    assert.equal(companionMod.MOBILE_COMPANION_CHARACTERS.length, 8);
+describe("0329-1: 6-Avatar full-color strict uniqueness & zero cross-character leakage", () => {
+  test("all 6 full-color companion slots have 6 unique previewAssets that exist on disk as valid WebP", () => {
+    assert.equal(companionMod.MOBILE_COMPANION_CHARACTERS.length, 6);
     const ids = new Set(companionMod.MOBILE_COMPANION_CHARACTERS.map((c) => c.id));
     const previews = new Set(companionMod.MOBILE_COMPANION_CHARACTERS.map((c) => c.previewAsset));
-    assert.equal(ids.size, 8, "all 8 companion IDs must be unique");
-    assert.equal(previews.size, 8, "all 8 companion previewAssets must be unique (Slot 1 & Slot 3 must NEVER collide)");
+    assert.equal(ids.size, 6, "all 6 companion IDs must be unique");
+    assert.equal(previews.size, 6, "all 6 companion previewAssets must be unique");
 
-    const slot1 = companionMod.resolveMobileCompanionCharacter("xiaoyang");
-    const slot3 = companionMod.resolveMobileCompanionCharacter("xiaoyang-ink");
-    const slot4 = companionMod.resolveMobileCompanionCharacter("xiaoyang-pocket");
-    assert.equal(slot1.previewAsset, "posters/xiaoyang-ink.webp");
-    assert.equal(slot3.previewAsset, "posters/xiaoyang-night.webp");
-    assert.equal(slot4.previewAsset, "posters/xiaoyang-ink-pocket-wave.webp");
-    assert.equal(slot3.inkPlate, false, "Starry Night Xiaoyang must not get a stark white ink-plate halo");
+    const slot1 = companionMod.resolveMobileCompanionCharacter("xiaoyang-color");
+    const slot2 = companionMod.resolveMobileCompanionCharacter("xiaoyang-night");
+    assert.equal(slot1.previewAsset, "color-xiaoyang/default.webp");
+    assert.equal(slot2.previewAsset, "posters/xiaoyang-night.webp");
+    // Legacy monochrome IDs transparently normalize to Slot 1 full-color lamb
+    assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang").id, "xiaoyang-color");
+    assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang-ink").id, "xiaoyang-color");
+    assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang-pocket").id, "xiaoyang-color");
 
     for (const c of companionMod.MOBILE_COMPANION_CHARACTERS) {
       assertValidWebp(`assets/companions/${c.previewAsset}`);
@@ -224,18 +225,12 @@ describe("0329-1: 8-Avatar strict uniqueness & zero cross-character leakage", ()
       "assets/companions/motion/xiaoyang-night/idle.webp",
       "assets/companions/motion/xiaoyang-night/thinking.webp",
       "assets/companions/motion/xiaoyang-night/happy.webp",
-      "assets/companions/motion/xiaoyang-pocket/idle.webp",
-      "assets/companions/motion/xiaoyang-pocket/thinking.webp",
-      "assets/companions/motion/xiaoyang-pocket/happy.webp",
     ]) {
       assertValidWebp(rel);
     }
   });
 
-  test("all 8 × 12 = 96 (character, mood) poster & motion paths stay strictly inside each character namespace", () => {
-    const FORBIDDEN_SLOT1_MOTION = /(?:greeting|searching|coding|schedule|alert)\.webp$/;
-    const FORBIDDEN_SLOT1_POSTER = /(?:pocket|browser|workbench|calendar|telemetry|command|night|sleepy)/;
-
+  test("all 6 × 12 = 72 (character, mood) poster & motion paths stay strictly inside each character namespace", () => {
     let checkedPairs = 0;
     for (const char of companionMod.MOBILE_COMPANION_CHARACTERS) {
       for (const mood of companionMod.MOBILE_COMPANION_MOODS) {
@@ -245,36 +240,14 @@ describe("0329-1: 8-Avatar strict uniqueness & zero cross-character leakage", ()
         assertValidWebp(`assets/companions/${poster}`);
 
         switch (char.id) {
-          case "xiaoyang":
-            assert.equal(poster, "posters/xiaoyang-ink.webp", `Slot 1 (${mood}) must stay close-up xiaoyang-ink.webp`);
-            assert.equal(FORBIDDEN_SLOT1_POSTER.test(poster), false);
-            assert.match(motion, /^motion\/xiaoyang-ink\/(?:idle|listening|thinking|happy|sleepy)\.webp$/);
-            assert.equal(
-              FORBIDDEN_SLOT1_MOTION.test(motion),
-              false,
-              `Slot 1 (${mood}) must NEVER jump to pocket greeting or full-body scene clip (${motion})`,
-            );
-            assertValidWebp(`assets/companions/${motion}`);
-            break;
           case "xiaoyang-color":
             assert.match(poster, /^color-xiaoyang\/.+\.webp$/);
             assert.match(motion, /^motion\/xiaoyang-color\/(?:idle|thinking|happy)\.webp$/);
             assertValidWebp(`assets/companions/${motion}`);
             break;
-          case "xiaoyang-ink":
-            assert.equal(poster, "posters/xiaoyang-night.webp", `Slot 3 (${mood}) must stay Starry Night Xiaoyang`);
+          case "xiaoyang-night":
+            assert.equal(poster, "posters/xiaoyang-night.webp", `Slot 2 (${mood}) must stay Starry Night Xiaoyang`);
             assert.match(motion, /^motion\/xiaoyang-night\/(?:idle|thinking|happy)\.webp$/);
-            assert.equal(motion.includes("xiaoyang-ink"), false, "Slot 3 must NEVER leak Slot 1 xiaoyang-ink motion");
-            assertValidWebp(`assets/companions/${motion}`);
-            break;
-          case "xiaoyang-pocket":
-            assert.match(
-              poster,
-              /^posters\/xiaoyang-ink-pocket-(?:wave|peek|cheer)\.webp$/,
-              `Slot 4 (${mood}) must ALWAYS stay inside the >_ pocket`,
-            );
-            assert.match(motion, /^motion\/xiaoyang-pocket\/(?:idle|thinking|happy)\.webp$/);
-            assert.equal(motion.includes("xiaoyang-ink"), false, "Slot 4 must NEVER leak Slot 1 xiaoyang-ink motion");
             assertValidWebp(`assets/companions/${motion}`);
             break;
           default:
@@ -285,7 +258,7 @@ describe("0329-1: 8-Avatar strict uniqueness & zero cross-character leakage", ()
         }
       }
     }
-    assert.equal(checkedPairs, 96);
+    assert.equal(checkedPairs, 72);
   });
 
   test("shouldPlayCompanionMotion supports living idle hero (pauseWhenIdle: false) while strictly pausing on background/blur/scroll/typing/reducedMotion", () => {
@@ -619,12 +592,12 @@ describe("0329-4: Pure centered top avatar, minimal picker chrome & cobalt/emera
     assert.match(compSrc, /resolveMobileCompanionPosterPath/);
     assert.match(compSrc, /resolveMobileCompanionMotionPath/);
     for (const clipKey of [
+      "motion/xiaoyang-color/idle.webp",
+      "motion/xiaoyang-color/thinking.webp",
+      "motion/xiaoyang-color/happy.webp",
       "motion/xiaoyang-night/idle.webp",
       "motion/xiaoyang-night/thinking.webp",
       "motion/xiaoyang-night/happy.webp",
-      "motion/xiaoyang-pocket/idle.webp",
-      "motion/xiaoyang-pocket/thinking.webp",
-      "motion/xiaoyang-pocket/happy.webp",
     ]) {
       assert.equal(compSrc.includes(clipKey), true, `MobileLivingCompanion.tsx must statically bundle ${clipKey}`);
     }

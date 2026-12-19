@@ -132,13 +132,13 @@ test("UX-CRAFT-03: Calendar New/Edit Task modal uses generous width and optional
   assert.match(taskBoardSrc, /commitEmpty\?: boolean/);
 });
 
-test("UX-CRAFT-04: Message-reactive companion expressions, Flow monochrome ink MP4 pack, and safe swappable custom clips", () => {
-  const ink = ASSISTANT_AVATAR_OPTIONS.find((o) => o.id === "xiaoyang-ink");
-  assert.ok(ink, "xiaoyang-ink dynamic companion option must be registered");
-  assert.ok(ink.motionPack, "xiaoyang-ink must include looping expression motionPack");
+test("UX-CRAFT-04: Message-reactive companion expressions, full-color MP4 pack, and safe swappable custom clips", () => {
+  const colorLamb = ASSISTANT_AVATAR_OPTIONS.find((o) => o.id === "xiaoyang-color");
+  assert.ok(colorLamb, "xiaoyang-color dynamic companion option must be registered");
+  assert.ok(colorLamb.motionPack, "xiaoyang-color must include looping expression motionPack");
 
   for (const expr of ["idle", "listening", "thinking", "happy"] as const) {
-    const rel = resolveAssistantMotionAsset("xiaoyang-ink", expr);
+    const rel = resolveAssistantMotionAsset("xiaoyang-color", expr);
     assert.ok(rel, `missing motion clip for ${expr}`);
     const full = resolve(DESKTOP_ROOT, "public/assets", rel);
     assert.ok(existsSync(full), `missing Flow MP4 on disk: ${rel}`);
@@ -161,11 +161,11 @@ test("UX-CRAFT-04: Message-reactive companion expressions, Flow monochrome ink M
   assert.equal(deriveCompanionExpression({ busy: false, lastMessageRole: "user", lastMessageText: "完成" }), "idle");
 
   // Swappable user motion clips (not locked to built-in) + URL sanitization
-  assert.equal(setCustomCompanionMotionClip("xiaoyang", "happy", "javascript:alert(1)"), false);
-  assert.equal(setCustomCompanionMotionClip("xiaoyang", "happy", "https://example.com/custom-happy.mp4"), true);
-  assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), "https://example.com/custom-happy.mp4");
-  clearCustomCompanionMotionPack("xiaoyang");
-  assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), null);
+  assert.equal(setCustomCompanionMotionClip("xiaoyang-color", "happy", "javascript:alert(1)"), false);
+  assert.equal(setCustomCompanionMotionClip("xiaoyang-color", "happy", "https://example.com/custom-happy.mp4"), true);
+  assert.equal(resolveAssistantMotionAsset("xiaoyang-color", "happy"), "https://example.com/custom-happy.mp4");
+  clearCustomCompanionMotionPack("xiaoyang-color");
+  assert.equal(resolveAssistantMotionAsset("xiaoyang-color", "happy"), "motion/xiaoyang-color/happy.mp4");
 
   // Reduced-motion & focus-aware video pause guardrails (including live runtime matchMedia change subscription)
   assert.match(avatarChooserSrc, /visibilitychange/);

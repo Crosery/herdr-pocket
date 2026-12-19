@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Circle, Laptop, Link2, Sparkles, X } from "lucide-react";
 import { PocketButton, useToast } from "../components/PocketUI";
+import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "../components/ConnectRelayPanel";
 import { PairPhonePanel } from "../components/PairPhoneModal";
@@ -308,7 +309,7 @@ export function OnboardingView({
       <div className="wf-root" role="dialog" aria-modal="true" aria-label="新手引导">
         <div className="wf-card">
           <header className="wf-head" data-tauri-drag-region="deep">
-            <img src={assetUrl("brand/logo-160.webp")} alt="" width={18} height={18} />
+            <ProductBrandAvatar size={18} radius={4} testId="onboarding-product-brand-avatar" />
             <span className="wf-head-title">欢迎使用 Herdr Pocket</span>
             <span className="wf-beta">BETA</span>
             <span className="grow" />

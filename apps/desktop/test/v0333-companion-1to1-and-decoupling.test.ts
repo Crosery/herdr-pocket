@@ -42,14 +42,14 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
     assert.equal(assistantAvatarStore.get().avatarId, added.id);
     assert.equal(resolveCustomAvatarDataUrl(added.id), validPng);
 
-    setAssistantAvatarId("xiaoyang");
-    assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang");
+    setAssistantAvatarId("xiaoyang-color");
+    assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang-color");
     setAssistantAvatarId(added.id);
     assert.equal(assistantAvatarStore.get().avatarId, added.id);
 
     removeCustomAvatarImage(added.id);
     assert.equal(resolveCustomAvatarDataUrl(added.id), null);
-    assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang");
+    assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang-color");
   });
 
   it("eliminates nested PocketModal sheets from PureAssistantStage and decouples Subscriptions, Social Accounts, and Tools inside the right drawer", () => {

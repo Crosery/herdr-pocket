@@ -1,9 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, Pencil, Plus, Sparkles, X } from "lucide-react";
+import { ChevronRight, Pencil, Plus, Sparkles, X } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
 import {
-  ASSISTANT_AVATAR_OPTIONS,
   COMPANION_CHARACTERS,
   COMPANION_MOOD_META,
   DEFAULT_ASSISTANT_CUSTOM_NAME,
@@ -30,11 +29,7 @@ import {
 import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
 import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
 
-const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS.slice(0, 6);
-const LEGACY_INK_TILES = COMPANION_CHARACTERS.slice(6);
-const EXTRA_AVATAR_GALLERY = ASSISTANT_AVATAR_OPTIONS.filter(
-  (o) => !COMPANION_CHARACTERS.some((c) => c.id === o.id),
-);
+const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS;
 
 function resizeImageToAvatarDataUrl(file: File): Promise<string | null> {
   return new Promise((resolve) => {
@@ -68,7 +63,7 @@ function resizeImageToAvatarDataUrl(file: File): Promise<string | null> {
     reader.readAsDataURL(file);
   });
 }
-import { XiaoyangLivingSvg, useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
+import { useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
 export { computeAvatarTrayBounds };
@@ -116,11 +111,8 @@ function expressionToDefaultMood(expr?: CompanionExpression, busy = false): Comp
 }
 
 /**
- * Dynamic Companion Portrait + Effortless 1-Click Avatar, Nickname & Mood Picker.
- *
- * - Clean nameless 8-avatar visual grid (including monochrome manga & restored colorful Xiaoyang).
- * - Assistant display name defaults to `小羊` and supports persisted user-editable nickname.
- * - Every avatar animates dynamically and pauses automatically when unfocused, hidden, idle, or under reduced-motion.
+ * Dynamic Companion Portrait + 1-Click Avatar & Nickname Picker (6 full-color official
+ * companions + custom uploads + Live2D DIY, all on crisp pure `#FFFFFF` backgrounds).
  */
 export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   variant,
@@ -155,11 +147,9 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const liveRigActive = isLiveAvatarActive(avatarId, liveAvatarDiyEnabled, liveAvatarRig);
   const character = resolveCompanionCharacter(effectiveAvatarId);
   const customImageSrc = resolveCustomAvatarDataUrl(effectiveAvatarId);
-  const extraOption = EXTRA_AVATAR_GALLERY.find((o) => o.id === effectiveAvatarId) ?? null;
 
   const [open, setOpen] = useState(false);
   const [diyOpen, setDiyOpen] = useState(false);
-  const [inkDrawerOpen, setInkDrawerOpen] = useState(false);
   const [pickerMounted, setPickerMounted] = useState(false);
   const [pickerPhase, setPickerPhase] = useState<"entering" | "open" | "closing">("entering");
   const pickerMountedRef = useRef(false);
@@ -189,19 +179,15 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const reducedMotion = usePrefersReducedMotion();
   const motionPaused = useEnvironmentMotionPaused(reducedMotion);
 
-  // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait).
-  // Swap multi-frame animated WebPs to a static frame when inactive/blurred/idle/reduced-motion so
-  // Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
+  // Live mood-reactive portrait for the selected full-color companion or custom upload.
   const portraitSrc = customImageSrc
     ? customImageSrc
-    : extraOption
-      ? assetUrl(extraOption.asset)
-      : assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
+    : assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
 
   // Play real video motion clips whenever the selected companion ships a motionPack (or user custom pack),
   // automatically suspending to static poster when hidden or under reduced-motion.
-  const customPack = !customImageSrc && !extraOption ? (customMotionPacks[character.id] ?? customMotionPacks[avatarId]) : undefined;
-  const rawMotion = customImageSrc || extraOption
+  const customPack = !customImageSrc ? (customMotionPacks[character.id] ?? customMotionPacks[avatarId]) : undefined;
+  const rawMotion = customImageSrc
     ? null
     : customPack
       ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
@@ -457,9 +443,9 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         aria-expanded={onToggleProfile ? profileOpen : open}
         aria-controls={onToggleProfile ? "assistant-profile" : undefined}
         aria-haspopup={onToggleProfile ? undefined : "listbox"}
-        aria-label={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""}（点击切换头像与名称）`}
+        aria-label={onToggleProfile ? profileAction : `${displayName} · 更换头像与昵称`}
         data-testid={onToggleProfile ? "assistant-stage-profile" : "assistant-avatar-trigger"}
-        title={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
+        title={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · ${moodMeta.label}`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
@@ -470,6 +456,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         <span
           className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}${videoState.activeSlot !== null ? " is-video-ready" : ""}${liveRigActive ? " is-live-rig" : ""}`}
           data-plate={avatarPlate}
+          style={{ backgroundColor: "#FFFFFF" }}
         >
           {liveRigActive && liveAvatarRig ? (
             <LiveAvatarCanvas
@@ -482,14 +469,6 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               customSourceDataUrl={liveAvatarCustomSourceDataUrl}
               shape="circle"
               testId={`live-avatar-${variant}`}
-            />
-          ) : !customImageSrc && !extraOption && character.kind === "living-svg" && !playCustomMotion ? (
-            <XiaoyangLivingSvg
-              mood={effectiveMood}
-              size={portraitPx}
-              animated
-              reducedMotion={reducedMotion}
-              className="asst-bighead-svg"
             />
           ) : (
             <img
@@ -563,7 +542,10 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                 </button>
 
                 <div className="asst-avatar-picker-hero">
-                  <div className={`asst-avatar-picker-preview is-living-anim is-anim-${effectiveMood}${liveRigActive ? " is-live-rig" : ""}`}>
+                  <div
+                    className={`asst-avatar-picker-preview is-living-anim is-anim-${effectiveMood}${liveRigActive ? " is-live-rig" : ""}`}
+                    style={{ backgroundColor: "#FFFFFF" }}
+                  >
                     {liveRigActive && liveAvatarRig ? (
                       <LiveAvatarCanvas
                         rig={liveAvatarRig}
@@ -658,7 +640,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     className="asst-companion-tile is-upload"
                     data-testid="assistant-avatar-upload-btn"
                     aria-label="上传自定义头像"
-                    title="上传本地图片作为助理头像"
+                    title="上传本地图片"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <Plus size={22} />
@@ -676,6 +658,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         data-style-id={ch.id}
                         className={`asst-companion-tile${active ? " is-active" : ""}`}
                         style={{
+                          backgroundColor: "#FFFFFF",
                           ["--reel-x" as string]: `${Math.round(-colOffset * 10)}px`,
                           ["--reel-rot" as string]: `${Math.round(-colOffset * 3)}deg`,
                         }}
@@ -778,81 +761,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                   ) : null}
                 </div>
 
-                <button
-                  type="button"
-                  className="asst-avatar-ink-drawer-toggle"
-                  data-testid="assistant-ink-drawer-toggle"
-                  aria-expanded={inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption)}
-                  onClick={() => setInkDrawerOpen((v) => !v)}
-                >
-                  <span>复古墨线造型</span>
-                  {inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption) ? (
-                    <ChevronDown size={13} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={13} aria-hidden="true" />
-                  )}
-                </button>
-                {inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption) ? (
-                  <div className="asst-companion-grid is-square-tiles is-custom-gallery" role="listbox" aria-label="复古墨线造型">
-                    {LEGACY_INK_TILES.map((ch) => {
-                      const active = avatarId === ch.id;
-                      return (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          aria-label={`选择 ${ch.name}`}
-                          data-style-id={ch.id}
-                          className={`asst-companion-tile${active ? " is-active" : ""}`}
-                          onClick={() => handleCharacterPick(ch.id)}
-                        >
-                          <img
-                            src={assetUrl(ch.previewAsset)}
-                            alt={ch.name}
-                            width={64}
-                            height={64}
-                            className="asst-companion-tile-img"
-                          />
-                          {active ? (
-                            <span className="asst-companion-tile-badge" aria-hidden="true">
-                              <Pencil size={11} />
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                    {EXTRA_AVATAR_GALLERY.map((opt) => {
-                      const active = avatarId === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          aria-label={`选择 ${opt.label}`}
-                          data-style-id={opt.id}
-                          className={`asst-companion-tile${active ? " is-active" : ""}`}
-                          onClick={() => handleCharacterPick(opt.id)}
-                        >
-                          <img
-                            src={assetUrl(opt.asset)}
-                            alt={opt.label}
-                            width={64}
-                            height={64}
-                            className="asst-companion-tile-img"
-                          />
-                          {active ? (
-                            <span className="asst-companion-tile-badge" aria-hidden="true">
-                              <Pencil size={11} />
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-                {liveAvatarDiyEnabled ? (
+                  {liveAvatarDiyEnabled ? (
                   <button
                     type="button"
                     className="asst-live-avatar-diy-btn"
@@ -863,7 +772,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     }}
                   >
                     <Sparkles size={14} aria-hidden="true" />
-                    <span>{liveAvatarRig ? "编辑动态形象（实验性）" : "创建动态形象（实验性）"}</span>
+                    <span>{liveAvatarRig ? "编辑动态形象" : "创建动态形象"}</span>
                   </button>
                 ) : null}
               </div>

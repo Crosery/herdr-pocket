@@ -60,10 +60,8 @@ export const MOBILE_COMPANION_MOOD_META: Readonly<Record<MobileCompanionMood, Mo
 } as const;
 
 export const MOBILE_COMPANION_CHARACTER_IDS = [
-  "xiaoyang",
   "xiaoyang-color",
-  "xiaoyang-ink",
-  "xiaoyang-pocket",
+  "xiaoyang-night",
   "kuro-cat",
   "shiba-dev",
   "fox-architect",
@@ -76,9 +74,9 @@ export interface MobileCompanionCharacter {
   id: MobileCompanionCharacterId;
   name: string;
   tagline: string;
-  /** Unique static preview portrait path under `assets/companions/` (1-to-1 across all 8 slots). */
+  /** Unique static preview portrait path under `assets/companions/` (1-to-1 across all 6 full-color slots). */
   previewAsset: string;
-  /** True when this companion uses crisp white ink-plate framing in light/dark themes. */
+  /** True when this companion uses crisp white framing in light/dark themes. */
   inkPlate: boolean;
   /** True when dedicated animated WebP clips are bundled for this character. */
   hasMotionClips: boolean;
@@ -121,19 +119,16 @@ export function resolveAssistantDisplayName(customName?: string | null): string 
 }
 
 /**
- * Curated 8-portrait mobile companion roster (soft default `"小羊"`,
- * ZERO third-party brand names). Picker grid renders visual portraits without
- * forced character labels; users can optionally set a custom nickname.
+ * Curated 6-portrait full-color mobile companion roster (soft default `"小羊"`,
+ * ZERO retro monochrome ink avatars, ZERO third-party brand names).
  */
 export const MOBILE_COMPANION_CHARACTERS: readonly MobileCompanionCharacter[] = [
-  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "posters/xiaoyang-ink.webp", inkPlate: true, hasMotionClips: true },
-  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "color-xiaoyang/default.webp", inkPlate: false, hasMotionClips: true },
-  { id: "xiaoyang-ink", name: "团子", tagline: "星空小羊", previewAsset: "posters/xiaoyang-night.webp", inkPlate: false, hasMotionClips: true },
-  { id: "xiaoyang-pocket", name: "云朵", tagline: "口袋小羊", previewAsset: "posters/xiaoyang-ink-pocket-wave.webp", inkPlate: true, hasMotionClips: true },
-  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "posters/kuro-cat.webp", inkPlate: false, hasMotionClips: true },
-  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "posters/shiba-dev.webp", inkPlate: false, hasMotionClips: true },
-  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "posters/fox-architect.webp", inkPlate: false, hasMotionClips: true },
-  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "posters/panda-ops.webp", inkPlate: false, hasMotionClips: true },
+  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "color-xiaoyang/default.webp", inkPlate: true, hasMotionClips: true },
+  { id: "xiaoyang-night", name: "团子", tagline: "星夜小羊", previewAsset: "posters/xiaoyang-night.webp", inkPlate: true, hasMotionClips: true },
+  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "posters/kuro-cat.webp", inkPlate: true, hasMotionClips: true },
+  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "posters/shiba-dev.webp", inkPlate: true, hasMotionClips: true },
+  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "posters/fox-architect.webp", inkPlate: true, hasMotionClips: true },
+  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "posters/panda-ops.webp", inkPlate: true, hasMotionClips: true },
 ] as const;
 
 export const DEFAULT_MOBILE_COMPANION_ID: MobileCompanionCharacterId = "xiaoyang-color";
@@ -142,45 +137,38 @@ const CHARACTER_BY_ID = new Map<string, MobileCompanionCharacter>(
   MOBILE_COMPANION_CHARACTERS.map((c) => [c.id, c]),
 );
 
-const LEGACY_ID_ALIASES: Readonly<Record<string, MobileCompanionCharacterId>> = {
-  "xiaoyang-ink-pocket-wave": "xiaoyang-pocket",
-  "xiaoyang-ink-pocket-peek": "xiaoyang-pocket",
-  "xiaoyang-ink-pocket-cheer": "xiaoyang-pocket",
-};
+/**
+ * Normalizes any retired monochrome/retro avatar ID (`xiaoyang`, `xiaoyang-ink`, `xiaoyang-ink-*`,
+ * `xiaoyang-pocket`) transparently to the 1st official full-color lamb (`xiaoyang-color`).
+ */
+export function normalizeMobileCompanionId(id?: string | null): MobileCompanionCharacterId {
+  const clean = (id ?? "").trim();
+  if (CHARACTER_BY_ID.has(clean)) return clean as MobileCompanionCharacterId;
+  return DEFAULT_MOBILE_COMPANION_ID;
+}
+
+export function resolveMobileCompanionStaticPosterPath(id?: string | null): string {
+  return resolveMobileCompanionPosterPath(normalizeMobileCompanionId(id), "idle");
+}
 
 export function resolveMobileCompanionCharacter(id?: string | null): MobileCompanionCharacter {
-  const clean = (id ?? "").trim();
-  const direct = CHARACTER_BY_ID.get(clean);
-  if (direct) return direct;
-  const alias = LEGACY_ID_ALIASES[clean];
-  if (alias) return CHARACTER_BY_ID.get(alias)!;
-  return MOBILE_COMPANION_CHARACTERS[0]!;
+  const normalized = normalizeMobileCompanionId(id);
+  return CHARACTER_BY_ID.get(normalized) ?? MOBILE_COMPANION_CHARACTERS[0]!;
 }
 
 /**
  * Pure static poster path resolver under `assets/companions/`.
- * Enforces strict per-character isolation across all 8 × 12 = 96 `(character, mood)` pairs:
- * - Slot 1 (`xiaoyang`): close-up ink sheep ONLY (never pocket or full-body scene jumps).
- * - Slot 2 (`xiaoyang-color`): `color-xiaoyang/*` ONLY.
- * - Slot 3 (`xiaoyang-ink`): Starry Night Xiaoyang (`posters/xiaoyang-night.webp`) ONLY.
- * - Slot 4 (`xiaoyang-pocket`): `posters/xiaoyang-ink-pocket-{wave,peek,cheer}.webp` ONLY (always inside `>_` pocket).
- * - Slots 5–8 (`kuro-cat`, `shiba-dev`, `fox-architect`, `panda-ops`): strictly their own portraits.
+ * Enforces strict per-character isolation across all 6 full-color official companions:
+ * - Slot 1 (`xiaoyang-color`): `color-xiaoyang/*` ONLY.
+ * - Slot 2 (`xiaoyang-night`): `posters/xiaoyang-night.webp` ONLY.
+ * - Slots 3–6 (`kuro-cat`, `shiba-dev`, `fox-architect`, `panda-ops`): strictly their own portraits.
  */
 export function resolveMobileCompanionPosterPath(
-  characterId: MobileCompanionCharacterId,
+  characterId: MobileCompanionCharacterId | string,
   mood: MobileCompanionMood,
 ): string {
-  switch (characterId) {
-    case "xiaoyang":
-      return "posters/xiaoyang-ink.webp";
-    case "xiaoyang-ink":
-      return "posters/xiaoyang-night.webp";
-    case "xiaoyang-pocket":
-      if (mood === "happy" || mood === "coding") return "posters/xiaoyang-ink-pocket-cheer.webp";
-      if (mood === "greeting" || mood === "idle" || mood === "schedule" || mood === "alert") {
-        return "posters/xiaoyang-ink-pocket-wave.webp";
-      }
-      return "posters/xiaoyang-ink-pocket-peek.webp";
+  const normalized = normalizeMobileCompanionId(characterId);
+  switch (normalized) {
     case "xiaoyang-color":
       switch (mood) {
         case "greeting":
@@ -200,6 +188,8 @@ export function resolveMobileCompanionPosterPath(
         default:
           return "color-xiaoyang/default.webp";
       }
+    case "xiaoyang-night":
+      return "posters/xiaoyang-night.webp";
     case "kuro-cat":
       return "posters/kuro-cat.webp";
     case "shiba-dev":
@@ -213,41 +203,13 @@ export function resolveMobileCompanionPosterPath(
 
 /**
  * Pure animated WebP motion path resolver under `assets/companions/`.
- * Enforces strict per-character motion namespace with ZERO cross-character leakage:
- * - Slot 1 (`xiaoyang`): close-up `motion/xiaoyang-ink/{idle,listening,thinking,happy,sleepy}.webp` ONLY
- *   (NEVER pocket `greeting.webp` or full-body `searching/coding/schedule/alert.webp`).
- * - Slot 2 (`xiaoyang-color`): `motion/xiaoyang-color/{idle,thinking,happy}.webp` ONLY.
- * - Slot 3 (`xiaoyang-ink`): `motion/xiaoyang-night/{idle,thinking,happy}.webp` ONLY.
- * - Slot 4 (`xiaoyang-pocket`): `motion/xiaoyang-pocket/{idle,thinking,happy}.webp` ONLY.
- * - Slots 5–8: `motion/<id>/{idle,thinking,happy}.webp` ONLY.
+ * Enforces strict per-character motion namespace with ZERO cross-character leakage across all 6 official companions.
  */
 export function resolveMobileCompanionMotionPath(
-  characterId: MobileCompanionCharacterId,
+  characterId: MobileCompanionCharacterId | string,
   mood: MobileCompanionMood,
 ): string {
-  if (characterId === "xiaoyang") {
-    switch (mood) {
-      case "happy":
-        return "motion/xiaoyang-ink/happy.webp";
-      case "sleepy":
-        return "motion/xiaoyang-ink/sleepy.webp";
-      case "greeting":
-      case "curious":
-      case "listening":
-        return "motion/xiaoyang-ink/listening.webp";
-      case "thinking":
-      case "searching":
-      case "coding":
-      case "schedule":
-      case "telemetry":
-      case "alert":
-        return "motion/xiaoyang-ink/thinking.webp";
-      default:
-        return "motion/xiaoyang-ink/idle.webp";
-    }
-  }
-
-  const folder = characterId === "xiaoyang-ink" ? "xiaoyang-night" : characterId;
+  const folder = normalizeMobileCompanionId(characterId);
   switch (mood) {
     case "happy":
     case "greeting":

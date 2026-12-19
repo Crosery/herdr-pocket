@@ -13,6 +13,7 @@ import {
   Globe,
   Inbox,
   KeyRound,
+  Lock,
   Mail,
   MoreHorizontal,
   Phone,
@@ -399,45 +400,29 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-testid="assistant-dot-companion-card"
       aria-label={activeSideTab === "teahouse" ? "茶会侧栏卡片" : "助理资料与设备"}
     >
-      {teaHouseEnabled ? (
-        <div className="v3-dot-card-mode-bar" data-testid="dot-card-mode-tabs">
-          <div className="v3-dot-card-mode-tabs" role="tablist" aria-label="侧栏视图切换">
+      {activeSideTab === "teahouse" ? (
+        <>
+          <div className="v3-dot-tea-head" data-testid="dot-teahouse-head">
             <button
               type="button"
-              role="tab"
-              aria-selected={activeSideTab === "assistant"}
-              className={`v3-dot-card-mode-tab${activeSideTab === "assistant" ? " is-active" : ""}`}
-              data-testid="dot-card-tab-assistant"
+              className="v3-dot-tea-back-btn"
+              data-testid="dot-teahouse-back-btn"
               onClick={() => setTeaSideTab("assistant")}
             >
-              <span>助理</span>
+              <ArrowLeft size={14} aria-hidden="true" />
+              <span>返回</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSideTab === "teahouse"}
-              className={`v3-dot-card-mode-tab${activeSideTab === "teahouse" ? " is-active" : ""}`}
-              data-testid="dot-card-tab-teahouse"
-              onClick={() => setTeaSideTab("teahouse")}
-            >
-              <span>茶会</span>
-              {teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
-            </button>
+            <strong className="v3-dot-tea-title truncate">茶会</strong>
+            <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
           </div>
-          <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
-        </div>
-      ) : null}
-
-      {activeSideTab === "teahouse" ? (
-        <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
+          <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
+        </>
       ) : (
         <>
           <div className="v3-dot-card-head">
             <AssistantAvatarChooser variant="header" assistantName={name} busy={busy} />
             <div className="v3-dot-card-title"><strong title={name}>{name}</strong><span>{status}</span></div>
-            {!teaHouseEnabled ? (
-              <PocketIconButton size="sm" tooltip="收起资料卡片" onClick={onClose}><X size={14} /></PocketIconButton>
-            ) : null}
+            <PocketIconButton size="sm" tooltip="收起资料卡片" onClick={onClose}><X size={14} /></PocketIconButton>
           </div>
           <div className="v3-dot-quick-grid">
             <PocketButton size="sm" variant="soft" data-testid="dot-quick-call" onClick={onCall}>
@@ -468,6 +453,14 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
           <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
             <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
           </PocketButton>
+          {teaHouseEnabled ? (
+            <PocketButton variant="ghost" data-testid="dot-teahouse-row" onClick={() => setTeaSideTab("teahouse")}>
+              <Lock size={15} />
+              <span>茶会</span>
+              {teaUnread > 0 ? <em className="tea-tab-dot num">{teaUnread}</em> : null}
+              <ChevronRight size={14} />
+            </PocketButton>
+          ) : null}
           <DotDevices checks={checks} />
         </>
       )}

@@ -282,6 +282,23 @@ export function isActionChainPlugin(item: Pick<PluginMarketplaceItem, "id">): bo
   return item.id === ACTION_CHAIN_PLUGIN_ID;
 }
 
+/** Official full-color Xiaoyang avatars on pure `#FFFFFF` white backgrounds for the 3 capability plugins. */
+export const CAPABILITY_PLUGIN_AVATAR_ASSETS = {
+  "ai-browser": "plugins/ai-browser.webp",
+  "computer-use": "plugins/opencu.webp",
+  "action-chain": "plugins/action-chain.webp",
+} as const;
+
+/** Resolves the official full-color Xiaoyang avatar path (under `public/assets/`) for capability plugins, or `null` for generic plugins. */
+export function resolveCapabilityPluginAvatarAsset(
+  item: Pick<PluginMarketplaceItem, "id" | "capability">,
+): string | null {
+  if (isAiBrowserPlugin(item)) return CAPABILITY_PLUGIN_AVATAR_ASSETS["ai-browser"];
+  if (isComputerUsePlugin(item)) return CAPABILITY_PLUGIN_AVATAR_ASSETS["computer-use"];
+  if (isActionChainPlugin(item)) return CAPABILITY_PLUGIN_AVATAR_ASSETS["action-chain"];
+  return null;
+}
+
 /** Marketplace card for Action-Chain, listed even when no extension source is reachable. */
 export function buildActionChainMarketplaceItem(state: { installed: boolean; enabled: boolean }): PluginMarketplaceItem {
   const pack = ACTION_CHAIN_PLUGIN_PACK;

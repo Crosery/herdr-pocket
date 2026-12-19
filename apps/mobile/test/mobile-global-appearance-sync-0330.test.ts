@@ -237,12 +237,12 @@ describe("Mobile Global Instant Sync (Avatar, Custom Name & Status Indicator Ski
       unsub();
       assert.equal(settingsNotifications, 0, "Identical synced appearance settings must emit 0 store notifications");
 
-      // Unknown Desktop-only avatar ID falls back safely to default xiaoyang without crashing
+      // Unknown Desktop-only avatar ID falls back safely to 1st default full-color lamb without crashing
       assistantMod.applySyncedAppearanceSettings(
         { confirm: "always", avatarId: "desktop-only-v9" },
         { fromWs: true },
       );
-      assert.equal(storeMod.useSettings.getState().companionId, "xiaoyang");
+      assert.equal(storeMod.useSettings.getState().companionId, "xiaoyang-color");
     } finally {
       globalThis.fetch = origFetch;
     }
