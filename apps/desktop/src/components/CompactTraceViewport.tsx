@@ -272,6 +272,10 @@ export interface CompactTraceViewportProps {
   onOpenFile?: (target: string) => void;
   renderThinkingBody?: (text: string, streaming: boolean) => ReactNode;
   renderExtras?: ReactNode;
+  /** Optional compatibility class appended to the stream header button. */
+  headerBtnClassName?: string;
+  /** Optional compatibility class appended to the scrollable trace viewport. */
+  viewportClassName?: string;
 }
 
 /**
@@ -289,6 +293,8 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   onOpenFile,
   renderThinkingBody,
   renderExtras,
+  headerBtnClassName = "",
+  viewportClassName = "",
 }: CompactTraceViewportProps) {
   const entries = useMemo<TurnEntry[]>(() => {
     if (row.entries && row.entries.length > 0) return row.entries;
@@ -608,7 +614,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       <div className="ctv-ds-head-bar">
         <button
           type="button"
-          className="ctv-ds-head-btn"
+          className={`ctv-ds-head-btn${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
           data-testid="compact-trace-deepseek-header"
           aria-expanded={open}
           onClick={() => {
@@ -637,7 +643,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
         <div className="ctv-ds-stage">
           <div
             ref={viewportRef}
-            className={`ctv-ds-viewport${fadeCls}`}
+            className={`ctv-ds-viewport${fadeCls}${viewportClassName ? ` ${viewportClassName}` : ""}`}
             style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
             data-testid="compact-trace-deepseek-viewport"
             data-autofollow-paused={pausedUp ? "true" : "false"}

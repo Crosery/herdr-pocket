@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -25,7 +25,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { parseTeaInviteLink, type Agent, type AssistantAction, type AssistantItem, type Device } from "@herdr-pocket/protocol";
+import { parseTeaInviteLink, type Agent, type AssistantAction, type AssistantItem, type AssistantTraceStep, type Device } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
@@ -66,12 +66,18 @@ import { useTeaHouse } from "../../lib/teaHouse";
 import { normalizeMobileTeaInviteUrl } from "../../lib/teaHouseHelpers";
 import {
   ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC,
+  DEFAULT_MOBILE_LIVE_FOOTER_LABEL,
+  DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
   MOBILE_COMPANION_MOOD_META,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
+  formatMobileExecFooterPhase,
   formatMobileExecStepsSummary,
+  formatMobileLiveElapsed,
+  normalizeMobileLivePhaseLabel,
   normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
+  resolveMobileAssistantTurnActive,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -824,21 +830,39 @@ const AssistantChatBody = memo(function AssistantChatBody({
     [padLeft, padRight],
   );
   const renderItem = useCallback(
-    ({ item }: { item: AssistantItem }) => (
-      <Bubble
-        item={item}
-        streaming={Boolean(streamingTailId && item.id === streamingTailId)}
-        freshLive={Boolean(freshLiveIds?.has(item.id))}
-        streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
-        onError={onError}
-      />
-    ),
-    [freshLiveIds, onError, scopeKey, streamingTailId],
+    ({ item }: { item: AssistantItem }) => {
+      const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
+      const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
+      return (
+        <Bubble
+          item={item}
+          streaming={isTurnActive}
+          busyLabel={isTurnActive ? busyLabel : null}
+          freshLive={Boolean(freshLiveIds?.has(item.id))}
+          streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
+          onError={onError}
+        />
+      );
+    },
+    [busy, busyLabel, freshLiveIds, onError, scopeKey, streamingTailId],
   );
   const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
+  const latestOwnsLiveProgress = useMemo(() => {
+    if (!busy || items.length === 0) return false;
+    const tail = items[items.length - 1]!;
+    if (!resolveMobileAssistantTurnActive(tail, { busy, isLatestPending: true })) return false;
+    return Boolean(
+      tail.streaming ||
+      tail.thinkingStreaming ||
+      tail.thinking?.trim() ||
+      (tail.traceSteps?.length ?? 0) > 0 ||
+      (tail.steps?.length ?? 0) > 0 ||
+      tail.text.length === 0,
+    );
+  }, [busy, items]);
   const headerNode = useMemo(
-    () => (busy ? <Thinking label={busyLabel} name={companionName} /> : undefined),
-    [busy, busyLabel, companionName],
+    () => (busy && !latestOwnsLiveProgress ? <Thinking label={busyLabel} name={companionName} /> : undefined),
+    [busy, busyLabel, companionName, latestOwnsLiveProgress],
   );
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -1758,11 +1782,58 @@ function formatMobileExecStepLabel(raw: string): string {
   return trimmed;
 }
 
-const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: readonly string[] }) {
+const AssistantExecChain = memo(function AssistantExecChain({
+  steps,
+  traceSteps,
+  thinking,
+  isTurnActive = false,
+  busyLabel = null,
+  startedAt,
+}: {
+  steps: readonly string[];
+  traceSteps?: readonly AssistantTraceStep[];
+  thinking?: string;
+  isTurnActive?: boolean;
+  busyLabel?: string | null;
+  startedAt?: number;
+}) {
   const p = usePalette();
-  const [open, setOpen] = useState(false);
-  const summary = useMemo(() => formatMobileExecStepsSummary(steps), [steps]);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
+  const hasStructured = Boolean(traceSteps && traceSteps.length > 0);
+  const totalCount = hasStructured ? traceSteps!.length : steps.length;
+  const cleanThinking = thinking?.trim() ?? "";
+  const runningStep = useMemo(
+    () => traceSteps?.find((s) => s.status === "running") ?? null,
+    [traceSteps],
+  );
+  const isLive = Boolean(runningStep || isTurnActive);
+  const showTailPlanning = Boolean(isTurnActive && !runningStep);
+  const planningLabel = useMemo(
+    () => normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL),
+    [busyLabel],
+  );
+  const [userToggled, setUserToggled] = useState<boolean | null>(null);
+  const open = userToggled !== null ? userToggled : isLive;
+
+  const summary = useMemo(
+    () =>
+      totalCount > 0
+        ? formatMobileExecStepsSummary(
+            hasStructured ? traceSteps!.map((s) => formatMobileExecStepLabel(s.title)) : steps,
+            {
+              isTurnActive,
+              runningTitle: runningStep ? formatMobileExecStepLabel(runningStep.title) : null,
+              busyLabel,
+              totalCount,
+            },
+          )
+        : isTurnActive
+          ? `正在深度思考与规划 · ${cleanThinking.slice(0, 48)}`
+          : `已完成深度思考 · ${cleanThinking.slice(0, 48)}`,
+    [busyLabel, cleanThinking, hasStructured, isTurnActive, runningStep, steps, totalCount, traceSteps],
+  );
   const grouped = useMemo(() => {
+    if (hasStructured) return [];
     const out: Array<{ label: string; count: number }> = [];
     for (const raw of steps) {
       const label = formatMobileExecStepLabel(raw);
@@ -1771,17 +1842,18 @@ const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: 
       else out.push({ label, count: 1 });
     }
     return out;
-  }, [steps]);
-  if (steps.length === 0) return null;
+  }, [hasStructured, steps]);
+  if (totalCount === 0 && !cleanThinking) return null;
+  const totalDisplayedSteps = totalCount + (cleanThinking ? 1 : 0);
   return (
-    <View style={{ alignSelf: "stretch", gap: 4 }}>
+    <View style={{ alignSelf: "stretch", gap: 5 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={summary}
         onPress={() => {
           Haptics.selectionAsync().catch(() => undefined);
-          setOpen((v) => !v);
+          setUserToggled((prev) => !(prev !== null ? prev : isLive));
         }}
         hitSlop={6}
         style={({ pressed }) => ({
@@ -1793,43 +1865,191 @@ const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: 
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        <MaterialCommunityIcons name="wrench-outline" size={13} color={p.faint} />
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-          {summary}
-        </Text>
         <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={15} color={p.faint} />
-      </Pressable>
-      {open ? (
-        <View
+        <Text
+          numberOfLines={1}
           style={{
-            marginLeft: 8,
-            paddingLeft: 10,
-            paddingVertical: 2,
-            borderLeftWidth: 1.5,
-            borderLeftColor: p.divider,
-            gap: 4,
+            flex: 1,
+            minWidth: 0,
+            color: isLive ? p.ink : p.muted,
+            fontSize: 12.5,
+            fontFamily: fonts.bodySemi,
           }}
         >
-          {grouped.map((g, idx) => (
-            <Text key={`${idx}:${g.label}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
-              {g.count > 1 ? `${g.label} ×${g.count}` : g.label}
-            </Text>
-          ))}
-        </View>
+          {summary}
+        </Text>
+      </Pressable>
+      {open ? (
+        <ScrollView
+          ref={scrollRef}
+          nestedScrollEnabled
+          style={{ maxHeight: 240, marginLeft: 4 }}
+          contentContainerStyle={{
+            paddingLeft: 10,
+            paddingVertical: 3,
+            borderLeftWidth: 1.5,
+            borderLeftColor: p.divider,
+            gap: 5,
+          }}
+          onContentSizeChange={() => {
+            if (isLive) scrollRef.current?.scrollToEnd({ animated: false });
+          }}
+        >
+          {cleanThinking ? (
+            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+              <MaterialCommunityIcons name="atom" size={13} color={p.faint} style={{ marginTop: 2 }} />
+              <Text
+                numberOfLines={2}
+                style={{ flex: 1, minWidth: 0, color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}
+              >
+                思考 · {cleanThinking}
+              </Text>
+            </View>
+          ) : null}
+          {hasStructured
+            ? traceSteps!.map((st) => {
+                const label = formatMobileExecStepLabel(st.title);
+                return (
+                  <View key={st.id} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    {st.status === "running" ? (
+                      <ActivityIndicator size={11} color={p.accentText} />
+                    ) : (
+                      <MaterialCommunityIcons
+                        name={st.status === "error" ? "alert-circle-outline" : "check-circle-outline"}
+                        size={12.5}
+                        color={st.status === "error" ? p.error : p.faint}
+                      />
+                    )}
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        color: st.status === "running" ? p.ink : p.muted,
+                        fontSize: 12,
+                        lineHeight: 17,
+                        fontFamily: st.status === "running" ? fonts.bodySemi : fonts.body,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </View>
+                );
+              })
+            : grouped.map((g, idx) => (
+                <Text key={`${idx}:${g.label}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
+                  {g.count > 1 ? `${g.label} ×${g.count}` : g.label}
+                </Text>
+              ))}
+          {showTailPlanning ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 1 }}>
+              <ActivityIndicator size={11} color={p.accentText} />
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12, lineHeight: 17, fontFamily: fonts.bodySemi }}
+              >
+                思考中… · {planningLabel}
+              </Text>
+            </View>
+          ) : null}
+        </ScrollView>
       ) : null}
+      <View
+        accessibilityLiveRegion={isLive ? "polite" : "none"}
+        style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
+      >
+        <MaterialCommunityIcons
+          name={isLive ? "source-branch" : "check-circle-outline"}
+          size={13}
+          color={isLive ? p.accentText : p.faint}
+        />
+        {isLive ? (
+          <AssistantLiveElapsed
+            active={isLive}
+            startedAt={startedAt}
+            prefix={runningStep ? "调用工具中，用时 " : "深度推演中，用时 "}
+            suffix=" …"
+            color={p.accentText}
+          />
+        ) : (
+          <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.body }}>
+            {formatMobileExecFooterPhase({ isTurnActive: false, hasRunningStep: false, totalCount: totalDisplayedSteps })}
+          </Text>
+        )}
+      </View>
     </View>
+  );
+});
+
+/** Isolated 1s elapsed timer leaf for live assistant turns (0 parent re-renders, pauses when backgrounded). */
+const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
+  active,
+  startedAt,
+  prefix = "",
+  suffix = "",
+  color,
+}: {
+  active: boolean;
+  startedAt?: number;
+  prefix?: string;
+  suffix?: string;
+  color?: string;
+}) {
+  const p = usePalette();
+  const resolveAnchor = (raw?: number): number => {
+    const now = Date.now();
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= now ? raw : now;
+  };
+  const startedAtRef = useRef<number>(resolveAnchor(startedAt));
+  const wasActiveRef = useRef<boolean>(active);
+  if (active && !wasActiveRef.current) {
+    startedAtRef.current = resolveAnchor(startedAt);
+  }
+  wasActiveRef.current = active;
+  const [elapsedMs, setElapsedMs] = useState<number>(() => Math.max(0, Date.now() - startedAtRef.current));
+
+  useEffect(() => {
+    if (!active) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const tick = () => setElapsedMs(Math.max(0, Date.now() - startedAtRef.current));
+    const syncTimer = (state: string) => {
+      if (state === "active") {
+        tick();
+        if (!timer) timer = setInterval(tick, 1000);
+      } else if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    syncTimer(AppState.currentState ?? "active");
+    const sub = AppState.addEventListener("change", (nextState) => syncTimer(nextState ?? "active"));
+    return () => {
+      sub.remove();
+      if (timer) clearInterval(timer);
+    };
+  }, [active]);
+
+  if (!active) return null;
+  return (
+    <Text style={{ color: color ?? p.faint, fontSize: prefix ? 12 : 11, fontFamily: prefix ? fonts.bodySemi : fonts.mono }}>
+      {prefix}
+      {formatMobileLiveElapsed(elapsedMs)}
+      {suffix}
+    </Text>
   );
 });
 
 const Bubble = memo(function Bubble({
   item,
   streaming = false,
+  busyLabel = null,
   freshLive = false,
   streamKey,
   onError,
 }: {
   item: AssistantItem;
   streaming?: boolean;
+  busyLabel?: string | null;
   freshLive?: boolean;
   streamKey?: string;
   onError: (m: string) => void;
@@ -1914,11 +2134,27 @@ const Bubble = memo(function Bubble({
     );
   }
 
+  const isTurnActive = Boolean(streaming || resolveMobileAssistantTurnActive(item));
+  const hasSteps = Boolean(
+    item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0,
+  );
+  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || !hasSteps;
+  const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
+
   return (
     <View
       style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
-      {item.steps?.length ? <AssistantExecChain steps={item.steps} /> : null}
+      {hasSteps ? (
+        <AssistantExecChain
+          steps={item.steps ?? []}
+          traceSteps={item.traceSteps}
+          thinking={item.thinking}
+          isTurnActive={isTurnActive}
+          busyLabel={busyLabel}
+          startedAt={item.ts}
+        />
+      ) : null}
       {item.error ? (
         <View
           style={{
@@ -1933,7 +2169,7 @@ const Bubble = memo(function Bubble({
         >
           <Text style={{ color: p.error, fontSize: 14.5 * scale, lineHeight: 21 * scale }}>{item.text || "出错了"}</Text>
         </View>
-      ) : (
+      ) : hasVisibleBody ? (
         <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
           {item.via === "voice" ? (
             <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>{item.text}</Text>
@@ -1946,22 +2182,38 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
-      )}
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
-        <Meta item={item} />
-        {item.text?.trim() ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="复制回复内容"
-            hitSlop={6}
-            onPress={handleCopy}
-            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+      ) : null}
+      {isTurnActive ? (
+        hasSteps ? null : (
+          <View
+            accessibilityLiveRegion="polite"
+            style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
           >
-            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
-            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
-          </Pressable>
-        ) : null}
-      </View>
+            <ActivityIndicator size={11} color={p.muted} />
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
+              {liveFooterLabel}
+            </Text>
+            <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+            <AssistantLiveElapsed active={isTurnActive} startedAt={item.ts} />
+          </View>
+        )
+      ) : (
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
+          <Meta item={item} />
+          {item.text?.trim() ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="复制回复内容"
+              hitSlop={6}
+              onPress={handleCopy}
+              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+            >
+              <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
+              <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      )}
     </View>
   );
 });

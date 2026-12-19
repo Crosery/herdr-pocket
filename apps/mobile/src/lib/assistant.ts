@@ -254,8 +254,12 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     a.role === b.role &&
     a.text === b.text &&
     Boolean(a.error) === Boolean(b.error) &&
+    Boolean(a.streaming) === Boolean(b.streaming) &&
+    a.thinking === b.thinking &&
+    Boolean(a.thinkingStreaming) === Boolean(b.thinkingStreaming) &&
     a.via === b.via &&
     equalOptionalStringArray(a.steps, b.steps) &&
+    equalOptionalJson(a.traceSteps, b.traceSteps) &&
     equalOptionalJson(a.action, b.action) &&
     equalOptionalJson(a.notice, b.notice) &&
     equalOptionalJson(a.sourceDevice, b.sourceDevice)

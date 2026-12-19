@@ -2262,7 +2262,16 @@ export class Assistant {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         });
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: failReply, error: true, via: "text" });
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: failReply,
+          thinkingStreaming: false,
+          streaming: false,
+          error: true,
+          via: "text",
+        });
         return failReply;
       } finally {
         this.setBusy(false);
@@ -2458,6 +2467,8 @@ export class Assistant {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         }),
+        thinkingStreaming: false,
+        streaming: false,
         error: true,
       });
     } finally {
@@ -3011,6 +3022,9 @@ export class Assistant {
               if (step.status === "done" && step.title && !steps.includes(step.title)) {
                 steps.push(step.title);
               }
+              if (reportBusy && step.status !== "running" && !traceSteps.some((s) => s.status === "running")) {
+                this.setBusy(true, "正在分析结果，规划下一步…");
+              }
               emitLiveDraft(true);
             },
           })
@@ -3060,7 +3074,14 @@ export class Assistant {
           onReasoning: (delta) => {
             if (!live && !notedReasoning && reportBusy) {
               notedReasoning = true;
-              this.setBusy(true, currentRound > 0 ? "正在汇总结果…" : "正在思考…");
+              this.setBusy(
+                true,
+                currentRound > 0
+                  ? override?.toolChoice === "none"
+                    ? "正在汇总结果…"
+                    : "正在分析结果，规划下一步…"
+                  : "正在思考…",
+              );
             }
             if (typeof delta === "string" && delta) {
               const wasEmpty = fullThinking.length === 0;
@@ -3199,15 +3220,20 @@ export class Assistant {
           isError = true;
           toolSpan.end("error", e);
         }
+        const elapsedMs = Math.max(1, Date.now() - t0);
         upsertTraceStep({
           id: stepTraceId,
           title: step || runningTitle,
           kind: toolMod,
           status: isError ? "error" : "done",
+          durationMs: elapsedMs,
           ...(isError ? { detail: clip(oneLine(out), 120) } : {}),
         });
+        if (reportBusy && !traceSteps.some((s) => s.status === "running")) {
+          this.setBusy(true, "正在分析结果，规划下一步…");
+        }
         emitLiveDraft(true);
-        return { call, input, out, step, images, isError, ms: Date.now() - t0 };
+        return { call, input, out, step, images, isError, ms: elapsedMs };
       };
       const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
         if (READ_ONLY_TOOLS.has(c.name)) return true;
@@ -3375,7 +3401,9 @@ export class Assistant {
           rounds = round + 2;
         }
       }
-      if (reportBusy) this.setBusy(true, "在整理");
+      if (reportBusy) {
+        this.setBusy(true, round === rounds - 2 ? "正在汇总结果…" : "正在分析结果，规划下一步…");
+      }
       // The round after next does not exist: say so, so the answer comes instead of another look.
       if (round === rounds - 2) results.push({ type: "text", text: opts.occasion === "woken" ? "（这是最后一次查看，下一条直接按格式回。）" : "（这是最后一次查看。下一条就回答，别再调工具。）" });
       messages.push({ role: "user", content: results });

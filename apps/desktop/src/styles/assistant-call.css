@@ -1001,6 +1001,12 @@
   margin: 0 auto;
 }
 
+.assistant-pane-root[data-chatui-parity="1"] .bubble-row.assistant {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+}
+
 .assistant-pane-root[data-chatui-parity="1"] .bubble-row.assistant:not(.is-card) .bubble.assistant {
   background: transparent;
   border: 0;
@@ -4524,12 +4530,37 @@ html[data-app-focused="false"] .asst-think-pill,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  width: 100%;
   max-width: min(100%, 680px);
+  align-self: stretch;
+  min-width: 0;
   margin: 2px 0 6px;
 }
 
-.asst-turn-progress-stack .asst-exec-chain.is-chatui {
+.asst-turn-progress-stack .asst-exec-chain.is-chatui,
+.asst-turn-progress-stack .ctv-root {
   margin: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: min(100%, 680px);
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-head-btn.asst-exec-head {
+  width: 100%;
+  padding: 2px 0;
+  gap: 7px;
+  border-radius: 0;
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-head-btn.asst-exec-head:hover {
+  background: transparent;
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-viewport.asst-exec-steps {
+  margin: 0;
+  padding: 4px 10px 6px 2px;
+  border-left: 0;
+  max-height: 276px;
 }
 
 .asst-thinking-trace {
@@ -4576,6 +4607,9 @@ html[data-app-focused="false"] .asst-think-pill,
 
 .asst-thinking-lead-ic.is-streaming {
   color: var(--accent-text);
+}
+
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-thinking-lead-ic.is-streaming {
   animation: asst-think-pulse 1.5s ease-in-out infinite;
 }
 
@@ -4592,7 +4626,7 @@ html[data-app-focused="false"] .asst-think-pill,
 }
 
 .asst-thinking-trace.is-streaming .asst-thinking-title {
-  color: var(--accent-text);
+  color: var(--ink);
 }
 
 .asst-thinking-preview {
@@ -4615,19 +4649,60 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 11.5px;
   height: 11.5px;
   border-radius: 50%;
-  border: 1.7px solid color-mix(in srgb, var(--accent-text) 28%, transparent);
-  border-top-color: var(--accent-text);
+  border: 1.6px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  border-top-color: var(--ink);
   display: inline-block;
-  animation: asst-step-spin 0.78s linear infinite;
+  flex: none;
+}
+
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-step-spinner {
+  animation: asst-step-spin 0.82s linear infinite;
 }
 
 @keyframes asst-step-spin {
   to { transform: rotate(360deg); }
 }
 
+.asst-exec-chain.is-chatui.is-live .asst-exec-title {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.asst-exec-chain.is-chatui.is-live .asst-exec-preview {
+  color: var(--muted);
+}
+
 .asst-exec-step.is-running {
   color: var(--ink);
   font-weight: 560;
+}
+
+.asst-exec-step.is-planning {
+  color: var(--ink);
+  font-weight: 540;
+}
+
+.asst-exec-step.is-planning .asst-exec-text {
+  color: var(--ink);
+}
+
+.asst-exec-planning-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink);
+  opacity: 0.72;
+  display: inline-block;
+  flex: none;
+}
+
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-planning-dot {
+  animation: asst-planning-pulse 1.45s ease-in-out infinite;
+}
+
+@keyframes asst-planning-pulse {
+  0%, 100% { opacity: 0.32; transform: scale(0.84); }
+  50% { opacity: 0.96; transform: scale(1.12); }
 }
 
 .asst-exec-step.is-done .asst-exec-ic {
@@ -4643,13 +4718,101 @@ html[data-app-focused="false"] .asst-think-pill,
   padding: 0 6px;
   height: 17px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  color: var(--muted);
   font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 650;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   flex: none;
+}
+
+.asst-exec-live-badge.is-planning {
+  color: var(--ink);
+}
+
+/* Calm live execution footer replacing static timestamps while assistant turn is in-flight */
+.asst-live-turn-footer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(100%, 680px);
+  min-width: 0;
+  padding: 2px 2px 0;
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.4;
+}
+
+.asst-live-turn-indicator {
+  width: 10.5px;
+  height: 10.5px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  border-top-color: var(--ink);
+  display: inline-block;
+  flex: none;
+}
+
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-indicator {
+  animation: asst-step-spin 0.88s linear infinite;
+}
+
+.asst-live-turn-phase {
+  color: var(--muted);
+  font-weight: 520;
+  min-width: 0;
+}
+
+.asst-live-turn-elapsed {
+  color: var(--faint);
+  font-size: calc(11px * var(--ts, 1));
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* Calm monochrome shimmer sweep for active turn titles, tail planning cursor, and live footer */
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-chain.is-chatui.is-live .asst-exec-title,
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-step.is-planning .asst-exec-text,
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-thinking-trace.is-streaming .asst-thinking-title,
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-phase {
+  background: linear-gradient(
+    105deg,
+    color-mix(in srgb, var(--muted) 74%, transparent) 0%,
+    color-mix(in srgb, var(--muted) 74%, transparent) 38%,
+    var(--ink) 50%,
+    color-mix(in srgb, var(--muted) 74%, transparent) 62%,
+    color-mix(in srgb, var(--muted) 74%, transparent) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: asst-text-shimmer 2.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asst-thinking-lead-ic.is-streaming,
+  .asst-step-spinner,
+  .asst-exec-planning-dot,
+  .asst-live-turn-indicator,
+  .asst-exec-chain.is-chatui.is-live .asst-exec-title,
+  .asst-exec-step.is-planning .asst-exec-text,
+  .asst-thinking-trace.is-streaming .asst-thinking-title,
+  .asst-live-turn-phase {
+    animation: none !important;
+  }
+
+  .asst-exec-chain.is-chatui.is-live .asst-exec-title,
+  .asst-exec-step.is-planning .asst-exec-text,
+  .asst-thinking-trace.is-streaming .asst-thinking-title,
+  .asst-live-turn-phase {
+    background: none !important;
+    -webkit-background-clip: border-box !important;
+    background-clip: border-box !important;
+    color: var(--ink) !important;
+  }
 }
 
 /* -------------------------------------------------------------------------

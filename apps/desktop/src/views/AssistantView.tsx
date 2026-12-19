@@ -13,12 +13,10 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
-  Eye,
   FileCode2,
   FileText,
   Flag,
   Folder,
-  Globe,
   Hand,
   Image as ImageIcon,
   Mic,
@@ -29,14 +27,10 @@ import {
   Phone,
   PhoneOff,
   Plus,
-  Search,
-  Send,
   Settings,
   Sparkles,
-  Terminal,
   Trash2,
   Upload,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -55,7 +49,6 @@ import {
   type AssistantAcpConfig,
   type AssistantExecutionMode,
   type AssistantItem,
-  type AssistantTraceStep,
   type ModelRef,
   type Notice,
 } from "@herdr-pocket/protocol";
@@ -81,6 +74,14 @@ import {
   shouldRenderStandaloneThinkingOrb,
   type ScrollIntentSnapshot,
 } from "../lib/assistantScrollFocus";
+import {
+  buildAssistantActivityGroupRow,
+  findLatestPendingAssistantItemId,
+  formatLiveElapsedDuration,
+  normalizeLiveFooterLabel,
+  resolveIsAssistantTurnActive,
+} from "../lib/assistantExecProgress";
+import { CompactTraceViewport } from "../components/CompactTraceViewport";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl } from "../lib/bridge";
@@ -137,6 +138,7 @@ import { isMockServer } from "../lib/mock";
 import { allAgents, liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
 import "../styles/assistant-memory.css";
+import "../styles/compact-trace.css";
 
 const SUGGESTIONS = [
   "看看现在有哪些任务在跑",
@@ -1586,7 +1588,7 @@ export function AssistantView({
             </div>
           ) : (
             <>
-              <AssistantMessages items={items} onOpenAgent={onOpenAgent} />
+              <AssistantMessages items={items} busy={busy} busyLabel={busyLabel} onOpenAgent={onOpenAgent} />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
                 const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
                 return (
@@ -2039,7 +2041,7 @@ function formatCompactExecStep(raw: string): string {
   return trimmed;
 }
 
-function collapseConsecutiveExecSteps(steps: readonly string[]): Array<{ label: string; count: number; raw: string }> {
+export function collapseConsecutiveExecSteps(steps: readonly string[]): Array<{ label: string; count: number; raw: string }> {
   const out: Array<{ label: string; count: number; raw: string }> = [];
   for (const s of steps) {
     const label = formatCompactExecStep(s);
@@ -2053,7 +2055,7 @@ function collapseConsecutiveExecSteps(steps: readonly string[]): Array<{ label: 
   return out;
 }
 
-function summarizeExecStepsCompact(steps: readonly string[]): string {
+export function summarizeExecStepsCompact(steps: readonly string[]): string {
   const counts = new Map<string, number>();
   for (const s of steps) {
     const label = formatCompactExecStep(s);
@@ -2065,188 +2067,154 @@ function summarizeExecStepsCompact(steps: readonly string[]): string {
     .join(" · ");
 }
 
-function stepSemanticIcon(step: string): ReactElement {
-  if (/浏览器|网页|页面|标签页/.test(step)) return <Globe size={13} aria-hidden="true" />;
-  if (/搜|检索|查会话|查日志/.test(step)) return <Search size={13} aria-hidden="true" />;
-  if (/读|看|翻/.test(step)) return <Eye size={13} aria-hidden="true" />;
-  if (/发|投递|传话|通知/.test(step)) return <Send size={13} aria-hidden="true" />;
-  if (/任务|提醒/.test(step)) return <CalendarPlus size={13} aria-hidden="true" />;
-  if (/记下|记忆|偏好/.test(step)) return <Sparkles size={13} aria-hidden="true" />;
-  if (/终端|执行|运行|脚本|绑定|连接/.test(step)) return <Terminal size={13} aria-hidden="true" />;
-  return <Wrench size={13} aria-hidden="true" />;
-}
-
-function extractLatestThinkingPreview(thinking: string): string {
-  const lines = thinking
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const latest = lines.at(-1) || thinking.trim();
-  return latest.length > 72 ? `${latest.slice(0, 71)}…` : latest;
-}
-
-/** Collapsible borderless live thinking preview (ChatUI parity). */
-function AssistantThinkingTrace({
-  thinking,
-  streaming = false,
+/** Isolated 1s elapsed timer leaf (0 parent re-renders, pauses on hidden/occluded window, cleans up immediately). */
+const AssistantLiveElapsedClock = memo(function AssistantLiveElapsedClock({
+  active,
+  startedAt,
 }: {
-  thinking: string;
-  streaming?: boolean;
+  active: boolean;
+  startedAt?: number;
 }) {
-  const [open, setOpen] = useState(false);
-  const clean = thinking.trim();
-  const preview = useMemo(() => extractLatestThinkingPreview(clean), [clean]);
-  if (!clean) return null;
+  const resolveAnchor = (raw?: number): number => {
+    const now = Date.now();
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= now ? raw : now;
+  };
+  const startedAtRef = useRef<number>(resolveAnchor(startedAt));
+  const wasActiveRef = useRef<boolean>(active);
+  if (active && !wasActiveRef.current) {
+    startedAtRef.current = resolveAnchor(startedAt);
+  }
+  wasActiveRef.current = active;
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return;
+    setNowMs(Date.now());
+    return subscribeSecondTick((ts) => setNowMs(ts));
+  }, [active]);
+
+  if (!active) return null;
+  const elapsedLabel = formatLiveElapsedDuration(nowMs - startedAtRef.current);
+  return (
+    <span className="asst-live-turn-elapsed num" data-testid="assistant-live-elapsed">
+      {elapsedLabel}
+    </span>
+  );
+});
+
+/** Calm monochrome live footer replacing finished-looking timestamps while an assistant turn is in-flight. */
+export const AssistantLiveTurnFooter = memo(function AssistantLiveTurnFooter({
+  active,
+  busyLabel,
+  startedAt,
+}: {
+  active: boolean;
+  busyLabel?: string | null;
+  startedAt?: number;
+}) {
+  if (!active) return null;
+  const phaseLabel = normalizeLiveFooterLabel(busyLabel);
   return (
     <div
-      className={`asst-thinking-trace${streaming ? " is-streaming" : ""}${open ? " is-open" : ""}`}
-      data-testid="assistant-thinking-trace"
+      className="asst-live-turn-footer"
+      data-testid="assistant-live-turn-footer"
+      role="status"
+      aria-live="polite"
     >
-      <button
-        type="button"
-        className="asst-thinking-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className={`asst-thinking-lead-ic${streaming ? " is-streaming" : ""}`} aria-hidden="true">
-          <Brain size={13} />
-        </span>
-        <span className="asst-thinking-title">{streaming ? "正在思考" : "思考过程"}</span>
-        {preview ? <span className="asst-exec-dot-sep" aria-hidden="true">·</span> : null}
-        {preview ? <span className="asst-thinking-preview truncate">{preview}</span> : null}
-        <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
-          <ChevronRight size={13} />
-        </span>
-      </button>
-      {open ? (
-        <div className="asst-thinking-body">{clean}</div>
-      ) : null}
+      <span className="asst-live-turn-indicator" aria-hidden="true" />
+      <span className="asst-live-turn-phase truncate">{phaseLabel}</span>
+      <span className="asst-exec-dot-sep" aria-hidden="true">·</span>
+      <AssistantLiveElapsedClock active={active} startedAt={startedAt} />
     </div>
   );
-}
+});
 
-/** Borderless collapsible execution trace supporting live running/done/error traceSteps + legacy steps. */
-function AssistantExecChain({
-  steps,
-  traceSteps,
+/**
+ * Unified compact execution viewport (`CompactTraceViewport`) rendered
+ * inside AssistantBubble for live thinking + multi-step tool execution traces.
+ *
+ * Displays ONE unified collapsible header + 276px auto-following scrollable step stream +
+ * always-visible live bottom phase/elapsed footer (no duplicate thinking/step chrome).
+ */
+export function AssistantTurnProgressPreview({
+  item,
+  isTurnActive,
+  busyLabel,
+  onOpenFile,
 }: {
-  steps: readonly string[];
-  traceSteps?: readonly AssistantTraceStep[];
+  item: AssistantItem;
+  isTurnActive?: boolean;
+  busyLabel?: string | null;
+  onOpenFile?: (target: string) => void;
 }) {
-  const hasStructured = Boolean(traceSteps && traceSteps.length > 0);
-  const runningStep = useMemo(
-    () => traceSteps?.find((s) => s.status === "running") ?? null,
-    [traceSteps],
-  );
-  const [userToggled, setUserToggled] = useState<boolean | null>(null);
-  const open = userToggled !== null ? userToggled : Boolean(runningStep);
-
-  const normalizedLabels = useMemo(
-    () =>
-      hasStructured
-        ? traceSteps!.map((s) => formatCompactExecStep(s.title))
-        : steps,
-    [hasStructured, steps, traceSteps],
-  );
-  const grouped = useMemo(() => collapseConsecutiveExecSteps(normalizedLabels), [normalizedLabels]);
-  const preview = useMemo(() => {
-    if (runningStep) return formatCompactExecStep(runningStep.title);
-    return summarizeExecStepsCompact(normalizedLabels);
-  }, [normalizedLabels, runningStep]);
-
-  const totalCount = hasStructured ? traceSteps!.length : steps.length;
-  if (!totalCount) return null;
-
-  return (
-    <div
-      className={`asst-exec-chain is-chatui${runningStep ? " is-running" : ""}${open ? " is-open" : ""}`}
-      data-testid="assistant-exec-chain"
-    >
-      <button
-        type="button"
-        className="asst-exec-head"
-        aria-expanded={open}
-        onClick={() => setUserToggled((prev) => !(prev !== null ? prev : Boolean(runningStep)))}
-      >
-        <span className={`asst-exec-lead-ic${runningStep ? " is-running" : ""}`} aria-hidden="true">
-          {runningStep ? <span className="asst-step-spinner" /> : <Wrench size={13} />}
-        </span>
-        <span className="asst-exec-title">
-          {runningStep ? `正在执行 (${totalCount})` : `已执行 ${totalCount} 个步骤`}
-        </span>
-        {preview ? <span className="asst-exec-dot-sep" aria-hidden="true">·</span> : null}
-        {preview ? <span className="asst-exec-preview truncate">{preview}</span> : null}
-        <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
-          <ChevronRight size={13} />
-        </span>
-      </button>
-      {open ? (
-        <div className="asst-exec-steps">
-          {hasStructured
-            ? traceSteps!.map((st) => {
-                const label = formatCompactExecStep(st.title);
-                return (
-                  <div
-                    key={st.id}
-                    className={`asst-exec-step is-${st.status}`}
-                    data-step-status={st.status}
-                  >
-                    <span className="asst-exec-ic" aria-hidden="true">
-                      {st.status === "running" ? (
-                        <span className="asst-step-spinner" />
-                      ) : st.status === "error" ? (
-                        <AlertTriangle size={12.5} />
-                      ) : (
-                        <CheckCircle2 size={12.5} />
-                      )}
-                    </span>
-                    <span className="asst-exec-text">{label}</span>
-                    {st.status === "running" ? (
-                      <span className="asst-exec-live-badge">进行中</span>
-                    ) : st.durationMs ? (
-                      <span className="asst-exec-count num">{st.durationMs}ms</span>
-                    ) : null}
-                  </div>
-                );
-              })
-            : grouped.map((g, i) => (
-                <div key={`${i}:${g.label}`} className="asst-exec-step is-done">
-                  <span className="asst-exec-ic" aria-hidden="true">{stepSemanticIcon(g.label)}</span>
-                  <span className="asst-exec-text">{g.label}</span>
-                  {g.count > 1 ? <span className="asst-exec-count">×{g.count}</span> : null}
-                </div>
-              ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** Live turn progress stack (thinking preview + running/completed execution steps) rendered inside AssistantBubble. */
-export function AssistantTurnProgressPreview({ item }: { item: AssistantItem }) {
+  const effectiveActive = isTurnActive ?? resolveIsAssistantTurnActive(item);
   const hasThinking = Boolean(item.thinking?.trim());
   const hasSteps = Boolean((item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
+
+  // Anchor turn start timestamp across draft updates (Relay advances `item.ts` per draft)
+  const startedAtRef = useRef<number | undefined>(undefined);
+  const anchoredItemIdRef = useRef<string>(item.id);
+  if (anchoredItemIdRef.current !== item.id) {
+    anchoredItemIdRef.current = item.id;
+    startedAtRef.current = undefined;
+  }
+  if (startedAtRef.current === undefined) {
+    const totalTraceDurationMs = (item.traceSteps ?? []).reduce(
+      (acc, s) => acc + (typeof s.durationMs === "number" && Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0),
+      0,
+    );
+    const now = Date.now();
+    const itemTs = typeof item.ts === "number" && Number.isFinite(item.ts) && item.ts > 0 ? item.ts : now;
+    startedAtRef.current = totalTraceDurationMs > 0 ? Math.min(itemTs, now - totalTraceDurationMs) : itemTs;
+  }
+
+  const row = useMemo(
+    () =>
+      buildAssistantActivityGroupRow(item, {
+        isTurnActive: effectiveActive,
+        busyLabel,
+        startedAt: startedAtRef.current,
+        formatStep: formatCompactExecStep,
+      }),
+    [busyLabel, effectiveActive, item],
+  );
+
   if (!hasThinking && !hasSteps) return null;
+
   return (
-    <div className="asst-turn-progress-stack">
-      {hasThinking ? (
-        <AssistantThinkingTrace
-          thinking={item.thinking!}
-          streaming={Boolean(item.thinkingStreaming)}
+    <div
+      className="asst-turn-progress-stack"
+      data-testid={hasThinking ? "assistant-thinking-trace" : undefined}
+    >
+      <div
+        className={`asst-exec-chain is-chatui${effectiveActive ? " is-running is-live" : ""}`}
+        data-testid="assistant-exec-chain"
+        data-turn-active={effectiveActive ? "1" : "0"}
+      >
+        <CompactTraceViewport
+          mode="deepseek"
+          row={row}
+          groupActive={effectiveActive}
+          isVisible={true}
+          onOpenFile={onOpenFile}
+          headerBtnClassName="asst-exec-head"
+          viewportClassName="asst-exec-steps"
         />
-      ) : null}
-      {hasSteps ? (
-        <AssistantExecChain
-          steps={item.steps ?? []}
-          traceSteps={item.traceSteps}
-        />
-      ) : null}
+      </div>
     </div>
   );
 }
 
-const AssistantMessages = memo(function AssistantMessages({ items, onOpenAgent }: {
+const AssistantMessages = memo(function AssistantMessages({
+  items,
+  busy = false,
+  busyLabel = null,
+  onOpenAgent,
+}: {
   items: readonly AssistantItem[];
+  busy?: boolean;
+  busyLabel?: string | null;
   onOpenAgent: (key: string) => void;
 }) {
   const toast = useToast();
@@ -2255,18 +2223,41 @@ const AssistantMessages = memo(function AssistantMessages({ items, onOpenAgent }
     toast(`已添加任务：${title}`);
   }, [toast]);
   const reportError = useCallback((error: unknown) => toast(assistantActionError(error, "操作失败，请稍后再试"), true), [toast]);
-  return items.map(item => (
-    <AssistantBubble key={item.id} item={item} onOpenAgent={onOpenAgent} onSaveTask={saveTask} onError={reportError} />
-  ));
+  const latestPendingId = useMemo(
+    () => findLatestPendingAssistantItemId(items, busy),
+    [items, busy],
+  );
+  return items.map((item) => {
+    const isLatestPending = Boolean(latestPendingId && item.id === latestPendingId);
+    const isTurnActive = resolveIsAssistantTurnActive(item, {
+      busy,
+      isLatestPendingAssistantItem: isLatestPending,
+    });
+    return (
+      <AssistantBubble
+        key={item.id}
+        item={item}
+        isTurnActive={isTurnActive}
+        busyLabel={isTurnActive ? busyLabel : null}
+        onOpenAgent={onOpenAgent}
+        onSaveTask={saveTask}
+        onError={reportError}
+      />
+    );
+  });
 });
 
 const AssistantBubble = memo(function AssistantBubble({
   item,
+  isTurnActive = false,
+  busyLabel = null,
   onOpenAgent,
   onSaveTask,
   onError,
 }: {
   item: AssistantItem;
+  isTurnActive?: boolean;
+  busyLabel?: string | null;
   onOpenAgent: (key: string) => void;
   onSaveTask?: (title: string, notes?: string) => void;
   onError: (error: unknown) => void;
@@ -2379,33 +2370,51 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   const isUser = item.role === "user";
+  const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
   const hasProgress = Boolean(
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
   );
   const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
   return (
-    <div className={`bubble-row ${isUser ? "user" : "assistant"}`}>
-      {!isUser ? <AssistantTurnProgressPreview item={item} /> : null}
+    <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
+      {!isUser ? (
+        <AssistantTurnProgressPreview
+          item={item}
+          isTurnActive={activeTurn}
+          busyLabel={activeTurn ? busyLabel : null}
+          onOpenFile={handleOpenFile}
+        />
+      ) : null}
       {hasVisibleBody ? (
         <div className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}`}>
           {isUser ? <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div> : <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />}
         </div>
       ) : null}
-      <div className="asst-msg-meta">
-        <span className="faint num" style={{ fontSize: fs(11) }}>{fmtClock(item.ts)}</span>
-        {!isUser && item.text && onSaveTask ? (
-          <button
-            type="button"
-            className="asst-save-task-link"
-            title="转存为任务"
-            onClick={() => onSaveTask(item.text.split("\n")[0]!.slice(0, 64), item.text.slice(0, 200))}
-          >
-            <CalendarPlus size={11} />
-            <span>记为任务</span>
-          </button>
-        ) : null}
-      </div>
+      {activeTurn ? (
+        hasProgress ? null : (
+          <AssistantLiveTurnFooter
+            active={activeTurn}
+            busyLabel={busyLabel}
+            startedAt={item.ts}
+          />
+        )
+      ) : (
+        <div className="asst-msg-meta">
+          <span className="faint num" style={{ fontSize: fs(11) }}>{fmtClock(item.ts)}</span>
+          {!isUser && item.text && onSaveTask ? (
+            <button
+              type="button"
+              className="asst-save-task-link"
+              title="转存为任务"
+              onClick={() => onSaveTask(item.text.split("\n")[0]!.slice(0, 64), item.text.slice(0, 200))}
+            >
+              <CalendarPlus size={11} />
+              <span>记为任务</span>
+            </button>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 });

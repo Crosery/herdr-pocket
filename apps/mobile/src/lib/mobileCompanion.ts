@@ -99,13 +99,101 @@ export function normalizeMobileThinkingLabel(label?: string | null): string {
   return clean;
 }
 
+export const DEFAULT_MOBILE_LIVE_PLANNING_LABEL = "正在分析结果并规划下一步…";
+export const DEFAULT_MOBILE_LIVE_FOOTER_LABEL = "正在思考并执行…";
+
 /**
- * Formats the collapsible ChatUI-parity execution chain header shown ABOVE an assistant reply.
+ * Formats elapsed active-turn time on Mobile (`0s`, `12s`, `1m 05s`).
  */
-export function formatMobileExecStepsSummary(steps: readonly string[]): string {
-  if (steps.length === 0) return "";
+export function formatMobileLiveElapsed(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return `${mins}m ${secs}s`;
+}
+
+/**
+ * Normalizes the live planning / execution phase label shown on Mobile during active turns.
+ */
+export function normalizeMobileLivePhaseLabel(
+  label?: string | null,
+  fallback = DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
+): string {
+  const clean = (label ?? "").trim();
+  if (!clean || TERSE_THINKING_LABELS.has(clean.replace(/[…\.]+$/, ""))) {
+    return fallback;
+  }
+  return clean;
+}
+
+/**
+ * Determines whether a Mobile assistant chat item is actively in-flight (explicitly streaming
+ * or the latest pending assistant message while `busy` is true).
+ */
+export function resolveMobileAssistantTurnActive(
+  item: {
+    role?: string;
+    streaming?: boolean;
+    error?: boolean;
+    action?: unknown;
+    notice?: unknown;
+    via?: string;
+  },
+  opts?: { busy?: boolean; isLatestPending?: boolean },
+): boolean {
+  if (
+    item.role !== "assistant" ||
+    item.error ||
+    item.action ||
+    item.notice ||
+    item.via === "voice"
+  ) {
+    return false;
+  }
+  return Boolean(item.streaming) || Boolean(opts?.busy && opts?.isLatestPending);
+}
+
+/**
+ * Formats the collapsible compact execution stream header shown ABOVE an assistant reply.
+ * NEVER renders past-tense `已执行` while `opts.isTurnActive === true`.
+ */
+export function formatMobileExecStepsSummary(
+  steps: readonly string[],
+  opts?: {
+    isTurnActive?: boolean;
+    runningTitle?: string | null;
+    busyLabel?: string | null;
+    totalCount?: number;
+  },
+): string {
+  const count = opts?.totalCount ?? steps.length;
+  if (count === 0) return "";
+  if (opts?.runningTitle) {
+    return `正在调用工具 · ${opts.runningTitle.trim()}`;
+  }
+  if (opts?.isTurnActive) {
+    const planning = normalizeMobileLivePhaseLabel(opts.busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL);
+    return `已调用工具，正在思考下一步 · ${planning}`;
+  }
   const latest = (steps[steps.length - 1] ?? "").trim();
-  return latest ? `已执行 ${steps.length} 步 · ${latest}` : `已执行 ${steps.length} 步`;
+  return latest ? `已执行 ${count} 步 · ${latest}` : `已执行 ${count} 步`;
+}
+
+/**
+ * Formats the live bottom phase text for Mobile's compact execution stream viewport.
+ */
+export function formatMobileExecFooterPhase(opts: {
+  isTurnActive: boolean;
+  hasRunningStep: boolean;
+  totalCount: number;
+  elapsedMs?: number;
+}): string {
+  if (opts.isTurnActive) {
+    const dur = formatMobileLiveElapsed(Math.max(1000, opts.elapsedMs ?? 1000));
+    return opts.hasRunningStep ? `调用工具中，用时 ${dur} …` : `深度推演中，用时 ${dur} …`;
+  }
+  return `已完成，共 ${Math.max(1, opts.totalCount)} 步`;
 }
 
 /**
