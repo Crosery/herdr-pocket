@@ -4,7 +4,7 @@ import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } fr
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
-import { allAgents, useSettings, useLive } from "../../lib/store";
+import { useSettings, useLive } from "../../lib/store";
 import {
   clearMobilePendingRemoteFocus,
   recordMobileFocusPosition,
@@ -155,6 +155,20 @@ function countBlockedAgents(agentsByHost: Record<string, import("@herdr-pocket/p
   return n;
 }
 
+function hasAgentKey(
+  agentsByHost: Record<string, import("@herdr-pocket/protocol").Agent[]>,
+  targetKey: string,
+): boolean {
+  for (const hostId in agentsByHost) {
+    const list = agentsByHost[hostId];
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.key === targetKey) return true;
+    }
+  }
+  return false;
+}
+
 function countOnlineHosts(devices: Record<string, import("@herdr-pocket/protocol").Device>): number {
   let n = 0;
   for (const id in devices) {
@@ -190,8 +204,7 @@ export default function TabsLayout() {
     if (pendingRemoteFocus.workbenchMode === "assistant") {
       router.navigate("/(tabs)");
     } else if (pendingRemoteFocus.selectedAgentKey) {
-      const liveList = allAgents(useLive.getState().agents);
-      const exists = liveList.some((a) => a.key === pendingRemoteFocus.selectedAgentKey);
+      const exists = hasAgentKey(useLive.getState().agents, pendingRemoteFocus.selectedAgentKey);
       if (exists) {
         router.push({ pathname: "/agent/[key]", params: { key: pendingRemoteFocus.selectedAgentKey } });
       } else {

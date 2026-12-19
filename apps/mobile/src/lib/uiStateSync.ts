@@ -7,7 +7,7 @@
  */
 
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import {
   acknowledgeQuotaAlertMap,
   createEmptySyncedUiState,
@@ -24,7 +24,38 @@ import {
   type SyncedUiStateV1,
   type SyncedWorkbenchMode,
 } from "@herdr-pocket/protocol";
-import { safeAsyncStorage, useSettings } from "./store";
+import * as storeModule from "./store";
+
+const fallbackMemoryStorage: StateStorage = (() => {
+  const entries = new Map<string, string>();
+  return {
+    getItem: (name) => entries.get(name) ?? null,
+    setItem: (name, value) => {
+      entries.set(name, value);
+    },
+    removeItem: (name) => {
+      entries.delete(name);
+    },
+  };
+})();
+
+/**
+ * Resolve persisted storage without a hard named ESM binding to `./store`'s
+ * `safeAsyncStorage` so minimal store test mocks stay link-compatible while
+ * real builds use AsyncStorage directly.
+ */
+function resolveMobileSyncedUiStorage(): StateStorage {
+  const candidate = (storeModule as { safeAsyncStorage?: StateStorage }).safeAsyncStorage;
+  if (
+    candidate &&
+    typeof candidate.getItem === "function" &&
+    typeof candidate.setItem === "function" &&
+    typeof candidate.removeItem === "function"
+  ) {
+    return candidate;
+  }
+  return fallbackMemoryStorage;
+}
 
 /** Debounce delay (ms) coalescing rapid mobile view/focus changes into one `PATCH /v1/ui-state`. */
 export const MOBILE_UI_STATE_SYNC_DEBOUNCE_MS = 280;
@@ -62,7 +93,7 @@ export const useSyncedUiState = create<MobileSyncedUiStateStore>()(
     }),
     {
       name: "herdr-pocket.synced-ui-state",
-      storage: createJSONStorage(() => safeAsyncStorage),
+      storage: createJSONStorage(() => resolveMobileSyncedUiStorage()),
       partialize: ({ state }) => ({ state }),
       merge: (persisted, current) => {
         const rec = persisted as Partial<MobileSyncedUiStateStore> | undefined;
@@ -173,7 +204,12 @@ function scheduleOutboundPatch(patch: SyncedUiStatePatchV1, immediate = false): 
 }
 
 function currentDeviceId(): string | undefined {
-  return transport?.getAuth().deviceId ?? useSettings.getState().deviceId ?? undefined;
+  const fromTransport = transport?.getAuth().deviceId;
+  if (fromTransport) return fromTransport;
+  const settingsStore = (
+    storeModule as { useSettings?: { getState?: () => { deviceId?: string | null } } }
+  ).useSettings;
+  return settingsStore?.getState?.().deviceId ?? undefined;
 }
 
 export function resetMobileUiStateSyncSession(): void {
