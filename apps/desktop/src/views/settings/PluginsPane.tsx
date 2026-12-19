@@ -36,6 +36,7 @@ import {
   type AssistantPluginId,
   type AssistantWebhookTool,
   type DecisionBackendConfig,
+  type HrpSkillStatusReport,
   type PluginIconName,
   type RpcResult,
 } from "@herdr-pocket/protocol";
@@ -59,7 +60,12 @@ import { setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../li
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
 
 import { resolveInkSceneArt } from "../../lib/assistantAvatarStore";
-import { AI_BROWSER_HRP_SNIPPETS } from "../../lib/hrpOptional";
+import {
+  AI_BROWSER_HRP_SNIPPETS,
+  fetchHostHrpSkillStatus,
+  installHostHrpSkillOneClick,
+  summarizeHrpSkillReadiness,
+} from "../../lib/hrpOptional";
 import {
   assistantStore,
   loadAssistantSettings,
@@ -466,6 +472,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [hookUrl, setHookUrl] = useState("");
   const [hookSecret, setHookSecret] = useState("");
   const [cliModalOpen, setCliModalOpen] = useState(false);
+  const [hrpSkillStatus, setHrpSkillStatus] = useState<HrpSkillStatusReport | null>(null);
+  const [hrpSkillBusy, setHrpSkillBusy] = useState(false);
   const [actionChainModalOpen, setActionChainModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
   const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
@@ -547,6 +555,45 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     },
     [targetCuHostId, toast],
   );
+
+  const refreshHrpSkillStatus = useCallback(
+    async (hostId = targetCuHostId) => {
+      if (!hostId || !liveStore.get().devices[hostId]?.online || isMockServer(server)) return;
+      try {
+        const report = await fetchHostHrpSkillStatus(rpcCall, hostId);
+        setHrpSkillStatus(report);
+      } catch {
+        // Older hostd without skill.status RPC degrades gracefully.
+      }
+    },
+    [server, targetCuHostId],
+  );
+
+  const handleInstallHrpSkillOneClick = useCallback(
+    async (silent = false) => {
+      if (!targetCuHostId || !targetCuHostOnline || isMockServer(server) || hrpSkillBusy) return;
+      setHrpSkillBusy(true);
+      try {
+        const res = await installHostHrpSkillOneClick(rpcCall, targetCuHostId);
+        setHrpSkillStatus(res.status);
+        if (!silent) {
+          const summary = summarizeHrpSkillReadiness(res.status);
+          toast(summary.headline);
+        }
+      } catch (e) {
+        if (!silent) toast((e as Error).message || "同步 Agent 技能失败", true);
+      } finally {
+        setHrpSkillBusy(false);
+      }
+    },
+    [hrpSkillBusy, server, targetCuHostId, targetCuHostOnline, toast],
+  );
+
+  useEffect(() => {
+    if (cliModalOpen && targetCuHostId && targetCuHostOnline) {
+      void refreshHrpSkillStatus(targetCuHostId);
+    }
+  }, [cliModalOpen, refreshHrpSkillStatus, targetCuHostId, targetCuHostOnline]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -793,6 +840,11 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       }
       if (isAiBrowser) {
         await syncAiBrowserState(true);
+        if (targetCuHostId && targetCuHostOnline && !isMockServer(server)) {
+          void installHostHrpSkillOneClick(rpcCall, targetCuHostId)
+            .then((res) => setHrpSkillStatus(res.status))
+            .catch(() => undefined);
+        }
         // Installing the AI browser also downloads (or updates) the engine it runs on.
         if (native.cefSupported()) {
           const currentCefStatus =
@@ -813,6 +865,11 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       }
       if (isComputerUse) {
         await syncComputerUseState(true);
+        if (targetCuHostId && targetCuHostOnline && !isMockServer(server)) {
+          void installHostHrpSkillOneClick(rpcCall, targetCuHostId)
+            .then((res) => setHrpSkillStatus(res.status))
+            .catch(() => undefined);
+        }
         if (targetCuHostId && targetCuHostOnline) {
           setCuModalOpen(true);
           if (!cuStatus?.installed) {
@@ -2455,13 +2512,43 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             </PocketCard>
           ) : null}
 
+          <PocketCard>
+            {(() => {
+              const skillSummary = summarizeHrpSkillReadiness(hrpSkillStatus);
+              return (
+                <div
+                  data-testid="ai-browser-skill-oneclick-card"
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                      {skillSummary.headline}
+                    </span>
+                    <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
+                      {skillSummary.detail}
+                    </span>
+                  </div>
+                  <PocketButton
+                    size="sm"
+                    variant={skillSummary.ready ? "soft" : "primary"}
+                    disabled={hrpSkillBusy || !targetCuHostId || !targetCuHostOnline || isMockServer(server)}
+                    onClick={() => void handleInstallHrpSkillOneClick(false)}
+                    data-testid="ai-browser-skill-oneclick-btn"
+                  >
+                    {hrpSkillBusy ? "同步中…" : skillSummary.actionLabel}
+                  </PocketButton>
+                </div>
+              );
+            })()}
+          </PocketCard>
+
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                可选：命令行技能
+                手动命令行参考
               </span>
               <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
-                纯按需使用，不安装也不影响桌面端 AI 浏览器
+                普通用户直接点上方按钮即可自动同步，无需手动执行命令
               </span>
             </div>
             {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
