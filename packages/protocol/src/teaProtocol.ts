@@ -22,6 +22,20 @@ export const TEA_MAX_CATCHUP_LIMIT = 500;
 export const TEA_MAX_TITLE_LEN = 60;
 /** Maximum length of a user's personal Tea House status / signature line (`statusText`). */
 export const TEA_MAX_STATUS_LEN = 80;
+/** Maximum number of public capability / specialty tags advertised on a Tea House profile card. */
+export const TEA_MAX_SPECIALTIES = 6;
+/** Maximum length of a single specialty tag. */
+export const TEA_MAX_SPECIALTY_LEN = 24;
+/** Maximum length of a public Tea House bio / introduction line. */
+export const TEA_MAX_BIO_LEN = 120;
+/** Default specialty suggestions offered in the profile editor (free text is always allowed). */
+export const TEA_SPECIALTY_PRESETS = [
+  "前端与交互",
+  "后端与接口",
+  "部署与排障",
+  "设计评审",
+  "日常效率",
+] as const;
 /**
  * Display name assigned to a brand-new Tea House identity when the client did not supply one
  * and the Relay has no paired-device name to fall back to. The user edits it in「我的账号」.
@@ -67,6 +81,10 @@ export interface TeaPublicIdentity {
   avatarId?: string;
   /** User-authored personal status / signature line (empty or absent = none set). */
   statusText?: string;
+  /** Privacy-safe public capability / specialty tags so peer assistants know who is good at what. */
+  specialties?: string[];
+  /** Privacy-safe short public profile bio / introduction. */
+  bio?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -85,6 +103,10 @@ export interface TeaPeerView {
   avatarId?: string;
   /** The peer's own personal status / signature line, as authored on their device. */
   statusText?: string;
+  /** Privacy-safe public capability / specialty tags advertised by this peer. */
+  specialties?: string[];
+  /** Privacy-safe short public bio advertised by this peer. */
+  bio?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -98,6 +120,8 @@ export interface TeaRoomMemberView {
   identityId: string;
   displayName: string;
   avatarId?: string;
+  specialties?: string[];
+  bio?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -203,7 +227,27 @@ export type TeaRelayEvent =
   | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
   | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
   | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean }
-  | { kind: "profile_updated"; identityId: string };
+  | { kind: "profile_updated"; identityId: string }
+  | {
+      kind: "peer_consult_request";
+      consultId: string;
+      roomId: string;
+      requesterIdentityId: string;
+      requesterDisplayName: string;
+      targetIdentityId: string;
+      question: string;
+      createdAt: number;
+    }
+  | {
+      kind: "peer_consult_reply";
+      consultId: string;
+      roomId: string;
+      requesterIdentityId: string;
+      responderIdentityId: string;
+      responderDisplayName: string;
+      reply: string;
+      repliedAt: number;
+    };
 
 /**
  * Partial user profile update accepted by `PATCH /v1/tea/identity`. Omitted fields are kept;
@@ -213,11 +257,37 @@ export interface TeaProfilePatch {
   displayName?: string;
   statusText?: string;
   avatarId?: string;
+  specialties?: string[];
+  bio?: string;
 }
 
 export function normalizeTeaStatusText(raw: unknown): string {
   if (typeof raw !== "string") return "";
   return raw.trim().replace(/\s+/g, " ").slice(0, TEA_MAX_STATUS_LEN);
+}
+
+export function normalizeTeaBio(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/\s+/g, " ").slice(0, TEA_MAX_BIO_LEN);
+}
+
+export function normalizeTeaSpecialties(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const items: string[] = Array.isArray(raw)
+    ? raw.filter((x): x is string => typeof x === "string")
+    : typeof raw === "string"
+      ? raw.split(/[、,，·/|]+/)
+      : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const clean = item.trim().replace(/\s+/g, " ").slice(0, TEA_MAX_SPECIALTY_LEN);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= TEA_MAX_SPECIALTIES) break;
+  }
+  return out;
 }
 
 export function isTeaProfileAvatarId(raw: unknown): raw is TeaProfileAvatarId {
@@ -244,6 +314,14 @@ export function normalizeTeaProfilePatch(raw: unknown): TeaProfilePatch | null {
   if (src.avatarId !== undefined) {
     if (!isTeaProfileAvatarId(src.avatarId)) return null;
     out.avatarId = src.avatarId;
+  }
+  if (src.specialties !== undefined) {
+    if (!Array.isArray(src.specialties) && typeof src.specialties !== "string") return null;
+    out.specialties = normalizeTeaSpecialties(src.specialties) ?? [];
+  }
+  if (src.bio !== undefined) {
+    if (typeof src.bio !== "string") return null;
+    out.bio = normalizeTeaBio(src.bio);
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -285,9 +363,11 @@ export function buildTeaInviteUrl(token: string, handshakeKey: string, webOrigin
 
 /**
  * Parses any Tea House invite link or bare invite token:
- * - `herdr://tea/invite/<token>#k=<secret>`
+ * - `https://example.com/tea/invite/<token>#k=<secret>` (and sub-path prefixes)
  * - `https://example.com/?teaInvite=<token>#k=<secret>`
- * - `https://example.com/tea/<token>#k=<secret>`
+ * - `https://example.com/#tea=<token>&k=<secret>`
+ * - `herdrpocket://tea/invite/<token>#k=<secret>`
+ * - `herdr://tea/invite/<token>#k=<secret>`
  * - bare token `t_...`
  */
 export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
@@ -308,30 +388,39 @@ export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
   }
 
   let handshakeKey: string | undefined;
+  let hashToken: string | undefined;
   if (hashPart) {
     const hashParams = new URLSearchParams(hashPart);
     const k = hashParams.get("k")?.trim();
     if (k && /^[A-Za-z0-9_-]{8,128}$/.test(k)) {
       handshakeKey = k;
     }
+    const teaInHash = (hashParams.get("tea") ?? hashParams.get("teaInvite"))?.trim();
+    if (teaInHash && /^[A-Za-z0-9_-]{12,96}$/.test(teaInHash)) {
+      hashToken = teaInHash;
+    }
   }
 
-  // Custom scheme: herdr://tea/invite/<token>
-  const schemeMatch = /^herdr:\/\/tea\/invite\/([A-Za-z0-9_-]{12,96})\/?(?:\?.*)?$/i.exec(beforeHash);
+  // Custom schemes: herdrpocket://tea/invite/<token> or herdr://tea/invite/<token>
+  const schemeMatch = /^(?:herdrpocket|herdr):\/\/tea\/invite\/([A-Za-z0-9_-]{12,96})\/?(?:\?.*)?$/i.exec(beforeHash);
   if (schemeMatch) {
     return { token: schemeMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
   }
 
-  // HTTP/HTTPS URL with ?teaInvite=<token> or /tea/<token>
+  // HTTP/HTTPS URL with ?teaInvite=<token>, .../tea/invite/<token>, .../tea/<token>, or #tea=<token>
   try {
     const url = new URL(beforeHash);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     const queryToken = url.searchParams.get("teaInvite")?.trim();
     if (queryToken && /^[A-Za-z0-9_-]{12,96}$/.test(queryToken)) {
       return { token: queryToken, ...(handshakeKey ? { handshakeKey } : {}) };
     }
-    const pathMatch = /^\/tea(?:\/invite)?\/([A-Za-z0-9_-]{12,96})\/?$/i.exec(url.pathname);
+    const pathMatch = /(?:^|\/)tea(?:\/invite)?\/([A-Za-z0-9_-]{12,96})\/?$/i.exec(url.pathname);
     if (pathMatch) {
       return { token: pathMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
+    }
+    if (hashToken) {
+      return { token: hashToken, ...(handshakeKey ? { handshakeKey } : {}) };
     }
   } catch {
     return null;

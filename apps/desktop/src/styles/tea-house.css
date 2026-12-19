@@ -1159,6 +1159,159 @@
   color: var(--muted);
 }
 
+.tea-hd-sub {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--faint);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.tea-spec-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 12px 6px;
+}
+
+.tea-spec-chips.is-center {
+  justify-content: center;
+  padding: 0;
+}
+
+.tea-spec-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tea-rose-soft);
+  border: 1px solid var(--tea-rose-line);
+  color: var(--tea-rose);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.tea-friend-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 6px 4px 2px;
+}
+
+.tea-friend-card-name {
+  font-size: calc(16px * var(--ts, 1));
+  font-weight: 750;
+  color: var(--ink);
+}
+
+.tea-friend-card-sub {
+  font-size: calc(12.5px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.5;
+  max-width: 300px;
+}
+
+.tea-friend-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+/* First-class Tea House incoming message source alert toast */
+.tea-incoming-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 420;
+  width: min(336px, calc(100vw - 36px));
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow-md, 0 12px 32px rgba(15, 23, 42, 0.14));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tea-incoming-toast-main {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tea-incoming-toast-av {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  object-fit: cover;
+  border: 1px solid var(--line-soft);
+  flex: none;
+}
+
+.tea-incoming-toast-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tea-incoming-toast-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tea-incoming-toast-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--tea-rose);
+  background: var(--tea-rose-soft);
+  border-radius: 999px;
+  padding: 1px 6px;
+  flex: none;
+}
+
+.tea-incoming-toast-name {
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.tea-incoming-toast-msg {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.tea-incoming-toast-close {
+  border: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+}
+
+.tea-incoming-toast-close:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
 @media (max-width: 960px) {
   .tea-rail {
     width: 240px;

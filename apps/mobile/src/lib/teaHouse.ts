@@ -67,6 +67,15 @@ export interface TeaPendingInvitePreview {
   handshakeKey?: string;
 }
 
+export interface MobileTeaIncomingAlert {
+  id: string;
+  roomId: string;
+  roomTitle: string;
+  senderName: string;
+  preview: string;
+  createdAt: number;
+}
+
 export interface TeaHouseStoreState {
   ready: boolean;
   initializing: boolean;
@@ -85,6 +94,8 @@ export interface TeaHouseStoreState {
   queuedInviteLink: string | null;
   vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
+  latestIncomingAlert: MobileTeaIncomingAlert | null;
+  dismissIncomingAlert: () => void;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
   updateMobileTeaProfile: (patch: TeaProfilePatch) => Promise<TeaPublicIdentity>;
@@ -127,6 +138,7 @@ function emptyStoreData() {
     queuedInviteLink: null as string | null,
     vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
+    latestIncomingAlert: null as MobileTeaIncomingAlert | null,
   };
 }
 
@@ -369,12 +381,29 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           transport = createRelayTeaTransport(server, effectiveDeviceId);
         }
 
+        const universalInviteBaseUrl = !isDemo && /^https?:\/\//i.test(server) ? server : undefined;
         const engine = new TeaHouseEngine({
           transport,
           deviceId: effectiveDeviceId,
           pairSecret,
+          ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
           storage: isDemo ? undefined : createServerScopedKeyStorage(server),
           onChange: (snap) => applyEngineSnapshot(gen, snap),
+          onIncomingMessage: (msg, room) => {
+            if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
+            if (get().activeRoomId === msg.roomId) return;
+            const roomTitle = room?.title || msg.senderDisplayName || "茶会好友";
+            set({
+              latestIncomingAlert: {
+                id: msg.msgId,
+                roomId: msg.roomId,
+                roomTitle,
+                senderName: msg.senderDisplayName || roomTitle,
+                preview: msg.verified ? msg.text.replace(/\s+/g, " ").trim() || "新消息" : "收到一条新消息",
+                createdAt: msg.createdAt,
+              },
+            });
+          },
         });
 
         activeEngine = engine;
@@ -554,6 +583,10 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   dismissPendingInvite(): void {
     set({ pendingInvitePreview: null });
+  },
+
+  dismissIncomingAlert(): void {
+    set({ latestIncomingAlert: null });
   },
 
   queueInviteLink(linkOrToken: string): void {

@@ -13,6 +13,14 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
 import {
+  TEA_SOCIAL_READ_ONLY_TOOLS,
+  executeTeaSocialTool,
+  getActiveTeaToolsRuntime,
+  teaSocialPromptHint,
+  teaSocialToolDefs,
+  type TeaToolsRuntime,
+} from "./teaTools.ts";
+import {
   fetchWebpageSmart,
   formatWebSearchResponse,
   runWebSearch,
@@ -56,7 +64,12 @@ export const UNIFLO_PLUGIN_TOOLS = new Set([
   "usage",
 ]);
 
-export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "web_search", "fetch_webpage"]);
+export const PLUGIN_READ_ONLY_TOOLS = new Set([
+  "inspect_workspace",
+  "web_search",
+  "fetch_webpage",
+  ...TEA_SOCIAL_READ_ONLY_TOOLS,
+]);
 
 const MAX_WEBHOOKS = 16;
 const MAX_OUTPUT_CHARS = 8000;
@@ -527,7 +540,7 @@ export function htmlToPlainText(raw: string, contentType: string): string {
 export function pluginToolDefs(
   plugins: AssistantPluginMap,
   webhooks: AssistantWebhookTool[],
-  opts?: { actionChainEnabled?: boolean },
+  opts?: { actionChainEnabled?: boolean; teaToolsEnabled?: boolean },
 ): ToolDef[] {
   const defs: ToolDef[] = [];
 
@@ -844,12 +857,22 @@ export function pluginToolDefs(
     });
   }
 
+  const activeTeaRuntime =
+    opts?.teaToolsEnabled === false
+      ? null
+      : opts?.teaToolsEnabled === true
+        ? true
+        : Boolean(getActiveTeaToolsRuntime());
+  if (activeTeaRuntime) {
+    defs.push(...teaSocialToolDefs());
+  }
+
   return defs;
 }
 
 export function pluginPromptHints(
   plugins: AssistantPluginMap,
-  opts?: { actionChainEnabled?: boolean },
+  opts?: { actionChainEnabled?: boolean; teaToolsEnabled?: boolean },
 ): string {
   const parts: string[] = [];
   if (plugins.browser) {
@@ -862,6 +885,13 @@ export function pluginPromptHints(
   if (plugins.webhooks) parts.push("webhook_*（自定义 Webhook 工具）");
   if (opts?.actionChainEnabled) {
     parts.push("run_action_chain（实验性行动链快决策插件：两参数 goal + actions 快速执行多步原生桌面任务，遇高风险/密码/人工接管立即返回 [HANDOFF_RECOMMENDED]）");
+  }
+  const hasTeaCircle =
+    opts?.teaToolsEnabled === false
+      ? false
+      : opts?.teaToolsEnabled === true || Boolean(getActiveTeaToolsRuntime());
+  if (hasTeaCircle) {
+    parts.push(teaSocialPromptHint());
   }
   return parts.length ? `\n\n## 已启用的扩展工具包\n${parts.join("；")}。` : "";
 }
@@ -903,6 +933,7 @@ export interface PluginExecDeps {
   webSearchConfig?: WebSearchConfig;
   actionChainEnabled?: boolean;
   actionChainBackend?: DecisionBackendConfig | null;
+  teaTools?: TeaToolsRuntime | null;
 }
 
 const OWNER_BROWSER_DELEGATION_RE =
@@ -1485,6 +1516,11 @@ export async function executePluginTool(
       out: lines.join("\n").slice(0, MAX_OUTPUT_CHARS),
       step: res.status === "handoff_required" ? "行动链触发人工移交" : `执行行动链（${res.stepsExecuted} 步）`,
     };
+  }
+
+  if (name === "tea_list_peers" || name === "tea_ask_peer") {
+    const runtime = deps.teaTools !== undefined ? deps.teaTools : getActiveTeaToolsRuntime();
+    return executeTeaSocialTool(name, input, runtime);
   }
 
   return null;

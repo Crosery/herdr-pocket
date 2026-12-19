@@ -50,11 +50,23 @@ export interface TeaPendingConfirmInvite {
   handshakeKey?: string;
 }
 
+export interface TeaIncomingMessageAlert {
+  id: string;
+  roomId: string;
+  roomTitle: string;
+  senderName: string;
+  senderAvatarId?: string;
+  preview: string;
+  createdAt: number;
+}
+
 export interface TeaHouseStoreState extends TeaEngineSnapshot {
   /** Active tab inside the unified right-hand side card (`#assistant-profile`): `助理` | `茶会`. */
   sideTab: TeaSideCardTab;
   /** Currently open inline E2EE chat room inside `#assistant-profile`'s Tea House view (null = TYPE cards view). */
   sideThreadRoomId: string | null;
+  /** True while the user is actively viewing a Tea House surface (full-stage or side-thread). */
+  teaSurfaceActive: boolean;
   /** Active filter pill (`全部 / 茶友 / 茶桌群聊`) in full-stage Tea House. */
   filter: TeaRosterFilter;
   /** Active modals owned by Tea House. */
@@ -68,6 +80,10 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   isDemoMode: boolean;
   /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
   vaultSyncKey: string | null;
+  /** Most recent non-intrusive incoming message alert when a friend/assistant messages while user is elsewhere. */
+  latestIncomingAlert: TeaIncomingMessageAlert | null;
+  /** Set when clicking an incoming-message alert so the shell can switch to Tea House immediately. */
+  pendingOpenRoomId: string | null;
 }
 
 const INITIAL_TEA_STATE: TeaHouseStoreState = {
@@ -83,6 +99,7 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   activeRoomId: null,
   sideTab: "assistant",
   sideThreadRoomId: null,
+  teaSurfaceActive: false,
   filter: "all",
   inviteModalOpen: false,
   inviteModalKind: "dm",
@@ -93,6 +110,8 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   e2eeModalOpen: false,
   isDemoMode: false,
   vaultSyncKey: null,
+  latestIncomingAlert: null,
+  pendingOpenRoomId: null,
 };
 
 export const teaHouseStore = createStore<TeaHouseStoreState>({ ...INITIAL_TEA_STATE });
@@ -213,14 +232,19 @@ function applyEngineSnapshot(snap: TeaEngineSnapshot): void {
 function capturePendingLocationInvite(): string | null {
   if (typeof window === "undefined") return null;
   try {
-    const url = new URL(window.location.href);
-    const token = url.searchParams.get("teaInvite");
-    if (!token) return null;
-    const full = url.href;
+    const href = window.location.href;
+    const parsed = parseTeaInviteLink(href);
+    if (!parsed) return null;
+    const url = new URL(href);
+    const hasTeaParam = url.searchParams.has("teaInvite");
+    const hasTeaPath = /(?:^|\/)tea(?:\/invite)?\/[A-Za-z0-9_-]{12,96}\/?$/i.test(url.pathname);
+    const hasTeaHash = /(?:^|[#&])tea(?:Invite)?=/i.test(url.hash);
+    if (!hasTeaParam && !hasTeaPath && !hasTeaHash) return null;
     url.searchParams.delete("teaInvite");
-    if (url.hash.startsWith("#k=")) url.hash = "";
-    window.history.replaceState({}, "", url.pathname + url.search + url.hash);
-    return full;
+    if (hasTeaHash || url.hash.startsWith("#k=")) url.hash = "";
+    const nextPath = hasTeaPath ? "/" : url.pathname;
+    window.history.replaceState({}, "", nextPath + url.search + url.hash);
+    return href;
   } catch {
     return null;
   }
@@ -273,6 +297,10 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
     !demoMode && typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)
       ? window.location.origin
       : undefined;
+  const universalInviteBaseUrl =
+    !demoMode && /^https?:\/\//i.test(server)
+      ? server
+      : webOrigin;
 
   const pairSecret = getOrCreateLocalTeaVaultSyncKey(server, demoMode);
 
@@ -286,8 +314,32 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
     pairSecret,
     ...(demoMode ? { displayName: DEMO_DEFAULT_USER_NAME, avatarId: DEFAULT_TEA_AVATAR_ID } : {}),
     webOrigin,
+    ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
     storage: demoMode ? undefined : webKeyStorage,
     onChange: applyEngineSnapshot,
+    onIncomingMessage: (msg, room) => {
+      const cur = teaHouseStore.get();
+      const viewingThisRoom = cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId);
+      if (viewingThisRoom) return;
+      const roomTitle = room?.title || msg.senderDisplayName || "茶会好友";
+      const preview = msg.verified ? msg.text.replace(/\s+/g, " ").trim() : "收到一条新消息";
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        unreadByRoom: {
+          ...prev.unreadByRoom,
+          [msg.roomId]: Math.max(prev.unreadByRoom[msg.roomId] ?? 0, 1),
+        },
+        latestIncomingAlert: {
+          id: msg.msgId,
+          roomId: msg.roomId,
+          roomTitle,
+          senderName: msg.senderDisplayName || roomTitle,
+          ...(msg.senderAvatarId ? { senderAvatarId: msg.senderAvatarId } : {}),
+          preview: preview || "发来一条新消息",
+          createdAt: msg.createdAt,
+        },
+      }));
+    },
   });
   activeEngine = engine;
   teaHouseStore.set((prev) => ({
@@ -524,6 +576,58 @@ export async function acceptPendingTeaInvite(): Promise<{ room: TeaRoomSummary; 
 
 export function dismissPendingTeaInvite(): void {
   teaHouseStore.set((prev) => ({ ...prev, confirmInvite: null }));
+}
+
+export function setTeaSurfaceActive(active: boolean): void {
+  teaHouseStore.set((prev) => (prev.teaSurfaceActive === active ? prev : { ...prev, teaSurfaceActive: active }));
+}
+
+export function dismissTeaIncomingAlert(): void {
+  teaHouseStore.set((prev) => (prev.latestIncomingAlert ? { ...prev, latestIncomingAlert: null } : prev));
+}
+
+export function openTeaRoomFromAlert(roomId: string): void {
+  activeEngine?.setActiveRoom(roomId);
+  teaHouseStore.set((prev) => {
+    const nextUnread = { ...prev.unreadByRoom };
+    delete nextUnread[roomId];
+    return {
+      ...prev,
+      activeRoomId: roomId,
+      sideTab: "teahouse",
+      sideThreadRoomId: roomId,
+      unreadByRoom: nextUnread,
+      latestIncomingAlert: null,
+      pendingOpenRoomId: roomId,
+    };
+  });
+}
+
+export function consumePendingTeaOpenRoom(): string | null {
+  const roomId = teaHouseStore.get().pendingOpenRoomId;
+  if (!roomId) return null;
+  teaHouseStore.set((prev) => ({ ...prev, pendingOpenRoomId: null }));
+  return roomId;
+}
+
+/**
+ * Handles any incoming Tea House universal invite link (`https://.../tea/invite/...#k=...`,
+ * `?teaInvite=...#k=...`, `#tea=...&k=...`, `herdrpocket://tea/invite/...#k=...`, or `herdr://...`)
+ * from any screen, opening the compact Friend Invite Confirmation Card immediately.
+ */
+export async function handleIncomingTeaInviteUrl(rawUrl: string): Promise<boolean> {
+  const parsed = parseTeaInviteLink(rawUrl);
+  if (!parsed) return false;
+  if (assistantStore.get().settings.teaHouseEnabled !== true) return false;
+  await previewTeaInviteLink(rawUrl);
+  return true;
+}
+
+/** Checks current browser location for an invite link (`?teaInvite=`, `/tea/invite/`, `#tea=`) and opens the compact card. */
+export async function checkLocationForTeaInvite(): Promise<boolean> {
+  const pending = capturePendingLocationInvite();
+  if (!pending) return false;
+  return handleIncomingTeaInviteUrl(pending);
 }
 
 export function setTeaCreateGroupOpen(open: boolean): void {

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun } from "lucide-react";
-import { parsePairLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
+import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
+import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
@@ -77,6 +77,15 @@ import {
 } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
 import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
+import { TeaHouseFriendConfirmModal } from "./components/TeaHouseSurface";
+import {
+  checkLocationForTeaInvite,
+  dismissTeaIncomingAlert,
+  handleIncomingTeaInviteUrl,
+  openTeaRoomFromAlert,
+  resolveTeaAvatarSrc,
+  teaHouseStore,
+} from "./lib/teaHouse";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import {
@@ -246,6 +255,8 @@ function PocketAppShell() {
   const tutorialReplayOpen = tutorialReplayStore.use((s) => s.open);
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
+  const teaIncomingAlert = teaHouseStore.use((s) => s.latestIncomingAlert);
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
 
   useEnergyAttributes();
   const tier = useViewportTier();
@@ -501,6 +512,12 @@ function PocketAppShell() {
       }
     }
     const handleOpenUrl = (url: string) => {
+      if (parseTeaInviteLink(url)) {
+        void handleIncomingTeaInviteUrl(url).catch((e) => {
+          toast((e as Error).message || "邀请链接已失效或过期", true);
+        });
+        return;
+      }
       const hit = parsePairLink(url);
       if (hit) {
         void completePairing(hit.server, hit.code, undefined, "link").then(
@@ -518,6 +535,12 @@ function PocketAppShell() {
       window.__POCKET_PENDING_OPEN_URL__ = undefined;
       handleOpenUrl(pendingUrl);
     }
+    void checkLocationForTeaInvite().catch(() => {});
+    const onHashInvite = () => {
+      void checkLocationForTeaInvite().catch(() => {});
+    };
+    window.addEventListener("hashchange", onHashInvite);
+    return () => window.removeEventListener("hashchange", onHashInvite);
   }, [maybePromptH5Passkey, toast]);
 
   // Startup never waits on the network: a saved session connects in the background, and a
@@ -937,6 +960,46 @@ function PocketAppShell() {
 
   const overlays = (
     <>
+      {!mobileLayout && workbenchMode !== "assistant" ? <TeaHouseFriendConfirmModal /> : null}
+      {teaIncomingAlert ? (
+        <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
+          <button
+            type="button"
+            className="tea-incoming-toast-main"
+            data-testid="tea-incoming-alert-open-btn"
+            onClick={() => {
+              openTeaRoomFromAlert(teaIncomingAlert.roomId);
+              if (mobileRef.current) {
+                setTab("assistant");
+              } else {
+                setWorkbenchMode("assistant");
+              }
+            }}
+          >
+            <img
+              className="tea-incoming-toast-av"
+              src={resolveTeaAvatarSrc(teaIncomingAlert.senderAvatarId)}
+              alt={teaIncomingAlert.senderName}
+            />
+            <div className="tea-incoming-toast-body">
+              <div className="tea-incoming-toast-top">
+                <span className="tea-incoming-toast-tag">茶会消息</span>
+                <span className="tea-incoming-toast-name truncate">{teaIncomingAlert.senderName}</span>
+              </div>
+              <div className="tea-incoming-toast-msg truncate">{teaIncomingAlert.preview}</div>
+            </div>
+          </button>
+          <button
+            type="button"
+            className="tea-incoming-toast-close"
+            data-testid="tea-incoming-alert-close-btn"
+            aria-label="关闭茶会新消息提醒"
+            onClick={dismissTeaIncomingAlert}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
       <PairPhoneModal
         open={pairOpen}
         onOpenChange={setPairOpen}
