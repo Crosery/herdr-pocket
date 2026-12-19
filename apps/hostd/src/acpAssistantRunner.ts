@@ -144,6 +144,13 @@ const POSIX_PRIVATE_FILE_MODE = 0o600;
 const POSIX_GROUP_OTHER_WRITE_MASK = 0o022;
 /** Lower bound on default probe concurrency so a single hanging probe cannot stall discovery. */
 const ACP_MIN_PROBE_CONCURRENCY = 2;
+/**
+ * Grace window before emitting `permission_required` and pausing `firstToken` when an
+ * `onPermissionRequest` policy handler is attached: synchronous/microtask local policy approvals
+ * (e.g. `evaluateAssistantToolPermission`) settle well before this threshold with zero spurious
+ * `permission_required` status events, while genuine interactive human prompts surface promptly.
+ */
+const ACP_INTERACTIVE_PERMISSION_NOTIFY_DELAY_MS = 50;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
 const ACP_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
@@ -207,6 +214,8 @@ export interface AcpPermissionRequestEvent {
   options: readonly AcpPermissionOption[];
   sessionId: string;
   signal: AbortSignal;
+  /** Working directory of the active ACP session for symlink and path-boundary policy checks. */
+  cwd: string;
   /** Raw tool call arguments provided by the ACP harness (for permission policy checks). */
   rawInput?: unknown;
   /** File paths referenced in the ACP toolCall `locations` array. */
@@ -253,7 +262,9 @@ export interface AcpPromptRequest extends AcpSessionRequest {
   fallbacks?: readonly AcpFallbackCandidate[];
   fallbackToRelayModel?: boolean;
   permissionMode?: AcpPermissionMode;
-  onPermissionRequest?: (req: AcpPermissionRequestEvent) => Promise<AcpPermissionDecision>;
+  onPermissionRequest?: (
+    req: AcpPermissionRequestEvent,
+  ) => AcpPermissionDecision | Promise<AcpPermissionDecision>;
   timeoutMs?: number;
   firstTokenTimeoutMs?: number;
   onDelta?: (text: string) => void;
@@ -1670,12 +1681,16 @@ class AcpSession {
         turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd)
           ? string(allowOnce?.optionId)
           : turn?.request.permissionMode === "full" &&
-              !isDangerousToolForFullAuto({
-                kind: string(tool.kind),
-                title: string(tool.title),
-                rawInput: tool.rawInput,
-                locations,
-              }).dangerous
+              !isDangerousToolForFullAuto(
+                {
+                  kind: string(tool.kind),
+                  title: string(tool.title),
+                  rawInput: tool.rawInput,
+                  locations,
+                  cwd: this.cwd,
+                },
+                { cwd: this.cwd },
+              ).dangerous
             ? pickAutoAllowOptionId(permOptions)
             : undefined;
       if (autoOptionId) {
@@ -1686,43 +1701,91 @@ class AcpSession {
       const handler = turn?.request.onPermissionRequest;
       if (turn && handler && this.sessionId) {
         const validIds = new Set(permOptions.map((o) => o.optionId));
-        turn.permission = step;
-        turn.notify({ type: "permission_required", tool: step });
-        clearTimeout(turn.firstToken);
         const turnSignal = turn.signal;
+        const reqEvent: AcpPermissionRequestEvent = {
+          tool: step,
+          options: permOptions,
+          sessionId: this.sessionId,
+          signal: turnSignal,
+          cwd: this.cwd,
+          ...(tool.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
+          ...(locations.length > 0 ? { locations } : {}),
+        };
+        let notifiedPermissionRequired = false;
+        let clearedFirstTokenForInteractiveWait = false;
+        const markPermissionRequired = () => {
+          if (notifiedPermissionRequired || turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
+          notifiedPermissionRequired = true;
+          turn.permission = step;
+          turn.notify({ type: "permission_required", tool: step });
+          clearTimeout(turn.firstToken);
+          clearedFirstTokenForInteractiveWait = true;
+        };
+        const applyDecision = (decision: AcpPermissionDecision) => {
+          if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
+          if (decision.outcome === "selected" && validIds.has(decision.optionId)) {
+            if (turn.permission === step) turn.permission = undefined;
+            if (clearedFirstTokenForInteractiveWait && turn.bytes === 0 && turn.steps.length === 0) {
+              turn.firstToken = setTimeout(
+                () => this.wire.interrupt("first_token_timeout", this.sessionId),
+                timerMs(turn.request.firstTokenTimeoutMs, this.wire.limits.firstTokenTimeoutMs),
+              );
+            }
+            this.wire.send({ id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } });
+            return;
+          }
+          markPermissionRequired();
+          this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+          this.wire.interrupt("permission_required", this.sessionId);
+        };
+        const rejectDecision = () => {
+          if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
+          markPermissionRequired();
+          this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
+          this.wire.interrupt("permission_required", this.sessionId);
+        };
+
+        let resultOrPromise: AcpPermissionDecision | Promise<AcpPermissionDecision>;
+        try {
+          resultOrPromise = handler(reqEvent);
+        } catch {
+          rejectDecision();
+          return;
+        }
+        // Fast synchronous policy evaluation (e.g. hostd's evaluateAssistantToolPermission)
+        // resolves immediately with zero spurious `permission_required` events and keeps `firstToken` armed.
+        if (resultOrPromise && typeof (resultOrPromise as Promise<AcpPermissionDecision>).then !== "function") {
+          applyDecision(resultOrPromise as AcpPermissionDecision);
+          return;
+        }
+
+        let settled = false;
+        const interactiveNotifyTimer = setTimeout(() => {
+          if (!settled) markPermissionRequired();
+        }, ACP_INTERACTIVE_PERMISSION_NOTIFY_DELAY_MS);
+        interactiveNotifyTimer.unref();
+
         const onAbort = () => {
+          settled = true;
+          clearTimeout(interactiveNotifyTimer);
           if (!this.wire.dead) this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
         };
         turnSignal.addEventListener("abort", onAbort, { once: true });
-        void Promise.resolve()
-          .then(() =>
-            handler({
-              tool: step,
-              options: permOptions,
-              sessionId: this.sessionId!,
-              signal: turnSignal,
-              ...(tool.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
-              ...(locations.length > 0 ? { locations } : {}),
-            }),
-          )
+        void Promise.resolve(resultOrPromise)
           .then(
             (decision) => {
-              if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
-              if (decision.outcome === "selected" && validIds.has(decision.optionId)) {
-                turn.permission = undefined;
-                this.wire.send({ id, result: { outcome: { outcome: "selected", optionId: decision.optionId } } });
-                return;
-              }
-              this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
-              this.wire.interrupt("permission_required", this.sessionId);
+              settled = true;
+              clearTimeout(interactiveNotifyTimer);
+              applyDecision(decision);
             },
             () => {
-              if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
-              this.wire.send({ id, result: { outcome: { outcome: "cancelled" } } });
-              this.wire.interrupt("permission_required", this.sessionId);
+              settled = true;
+              clearTimeout(interactiveNotifyTimer);
+              rejectDecision();
             },
           )
           .finally(() => {
+            clearTimeout(interactiveNotifyTimer);
             turnSignal.removeEventListener("abort", onAbort);
           });
         return;

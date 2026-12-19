@@ -247,7 +247,7 @@ export default function ModelsScreen() {
       >
         <WarningCard lines={config.warnings} />
 
-        <SectionHeader title="驱动模式与后台从助理" />
+        <SectionHeader title="驱动模式与后台自动整理" />
         <Card style={{ padding: space.md, gap: space.sm }}>
           <View style={{ flexDirection: "row", gap: space.sm }}>
             <PocketButton
@@ -337,6 +337,7 @@ export default function ModelsScreen() {
                                 ...config.acp,
                                 harness: item.id,
                                 model: "",
+                                effort: "",
                                 fallbackToModel: config.acp?.fallbackToModel !== false,
                               },
                             });
@@ -561,7 +562,7 @@ export default function ModelsScreen() {
           <RowDivider />
           <Row
             icon="auto-fix"
-            title="后台从助理自动记忆与日历复盘"
+            title="后台自动整理记忆与日历复盘"
             sub={
               config.subAssistant?.enabled !== false
                 ? `${
@@ -571,7 +572,7 @@ export default function ModelsScreen() {
                         ? `跟随当前电脑智能体（${formatAcpHarnessLabel(activeAcpHarness)}）`
                         : "跟随主模型"
                   } · 自动提炼记忆、核对日历并按需唤醒主助理`
-                : "已暂停：点此重新开启后台从助理"
+                : "已暂停：点此重新开启后台自动整理"
             }
             right={<Pill text={config.subAssistant?.enabled !== false ? "已开启" : "已暂停"} />}
             onPress={() =>
@@ -587,7 +588,7 @@ export default function ModelsScreen() {
                       autoWake: nextOn,
                     },
                   });
-                  setToast({ text: nextOn ? "已开启后台从助理" : "已暂停后台从助理" });
+                  setToast({ text: nextOn ? "已开启后台自动整理" : "已暂停后台自动整理" });
                 } catch (e) {
                   setToast({ text: (e as Error).message });
                 } finally {
