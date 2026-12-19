@@ -42,6 +42,22 @@ import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer, mockAssistant } from "./mock";
 import { onAssistantConfigFrame, onAssistantMemoriesFrame } from "./assistantConfig";
+import {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
+  bindLocalOnboardingDismissalStorage,
+  clearLocalAssistantOnboardingDismissed,
+  isLocalAssistantOnboardingDismissed,
+  markLocalAssistantOnboardingDismissed,
+} from "./mobileAssistantOnboarding";
+
+bindLocalOnboardingDismissalStorage(safeAsyncStorage);
+
+export {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
+  clearLocalAssistantOnboardingDismissed,
+  isLocalAssistantOnboardingDismissed,
+  markLocalAssistantOnboardingDismissed,
+};
 
 export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
   herdr: true,

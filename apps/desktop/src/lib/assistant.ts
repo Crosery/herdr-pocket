@@ -65,7 +65,7 @@ import {
   setLiveAvatarDiyEnabled,
   setLiveAvatarRig,
 } from "./assistantAvatarStore";
-import { getActiveToken, restRequest } from "./relay";
+import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import {
@@ -1582,8 +1582,191 @@ export function activePresetTask(tasks: readonly TaskCard[], id: string) {
 }
 
 function missingAssistantRoute(error: unknown): boolean {
-  const { code, message } = (error ?? {}) as { code?: string; message?: string };
-  return code === "not_found" || (code === "internal" && /^(?:(?:http )?404(?: not found)?|not found)$/i.test(message?.trim() ?? ""));
+  const { code, message, httpStatus } = (error ?? {}) as { code?: string; message?: string; httpStatus?: number };
+  return (
+    httpStatus === 404 ||
+    code === "not_found" ||
+    (code === "internal" && /^(?:(?:http )?404(?: not found)?|not found)$/i.test(message?.trim() ?? ""))
+  );
+}
+
+/** True when an older relay rejects newer onboarding/lifecycle routes or fields with HTTP 404/400/unsupported. */
+export function isLegacyRelayOnboardingError(error: unknown): boolean {
+  if (missingAssistantRoute(error)) return true;
+  const { code, message, httpStatus } = (error ?? {}) as { code?: string; message?: string; httpStatus?: number };
+  if (httpStatus === 400 || code === "bad_request" || code === "unsupported") return true;
+  const msg = message?.trim() ?? "";
+  return /^(?:(?:http )?400(?: bad request)?|bad request)$/i.test(msg);
+}
+
+export const LEGACY_RELAY_ONBOARDING_LOCAL_TOAST =
+  "当前中继版本较旧，引导完成状态已保存在本机，建议升级中继";
+
+const LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY = "herdr.assistantOnboardingDismissedByServer.v1";
+const MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS = 64;
+
+export type LocalOnboardingDismissalStatus = "completed" | "skipped";
+
+interface LocalOnboardingDismissalRecord {
+  status: LocalOnboardingDismissalStatus;
+  flowVersion: number;
+  updatedAt: number;
+}
+
+const localOnboardingDismissedByServer = new Map<string, LocalOnboardingDismissalRecord>();
+
+function normalizeOnboardingServerKey(server?: string | null): string {
+  const clean = (server ?? "").trim();
+  if (!clean) return "";
+  return normalizeServer(clean).toLowerCase();
+}
+
+function readLocalOnboardingDismissalMapFromStorage(): Record<string, LocalOnboardingDismissalRecord> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, LocalOnboardingDismissalRecord> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== "object") continue;
+      const rec = v as { status?: unknown; flowVersion?: unknown; updatedAt?: unknown };
+      if (rec.status !== "completed" && rec.status !== "skipped") continue;
+      const key = normalizeOnboardingServerKey(k);
+      if (!key) continue;
+      out[key] = {
+        status: rec.status,
+        flowVersion: typeof rec.flowVersion === "number" && Number.isFinite(rec.flowVersion) ? rec.flowVersion : ASSISTANT_ONBOARDING_FLOW_VERSION,
+        updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : Date.now(),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistLocalOnboardingDismissals(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const entries = [...localOnboardingDismissedByServer.entries()].slice(-MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS);
+    const obj: Record<string, LocalOnboardingDismissalRecord> = {};
+    for (const [k, v] of entries) obj[k] = v;
+    localStorage.setItem(LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage quota/security errors cleanly.
+  }
+}
+
+function hydrateLocalOnboardingDismissalsOnce(): void {
+  const fromStorage = readLocalOnboardingDismissalMapFromStorage();
+  for (const [k, v] of Object.entries(fromStorage)) {
+    if (!localOnboardingDismissedByServer.has(k)) {
+      localOnboardingDismissedByServer.set(k, v);
+    }
+  }
+}
+
+hydrateLocalOnboardingDismissalsOnce();
+
+export function isLocalAssistantOnboardingDismissed(server?: string | null): boolean {
+  const key = normalizeOnboardingServerKey(server !== undefined ? server : settingsStore.get().server);
+  if (!key) return false;
+  let rec = localOnboardingDismissedByServer.get(key);
+  if (!rec) {
+    const stored = readLocalOnboardingDismissalMapFromStorage()[key];
+    if (stored) {
+      localOnboardingDismissedByServer.set(key, stored);
+      rec = stored;
+    }
+  }
+  return Boolean(rec && rec.flowVersion >= ASSISTANT_ONBOARDING_FLOW_VERSION);
+}
+
+export function markLocalAssistantOnboardingDismissed(
+  server: string | null | undefined,
+  status: LocalOnboardingDismissalStatus = "completed",
+): void {
+  const key = normalizeOnboardingServerKey(server !== undefined ? server : settingsStore.get().server);
+  if (key) {
+    if (!localOnboardingDismissedByServer.has(key) && localOnboardingDismissedByServer.size >= MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS) {
+      const oldest = localOnboardingDismissedByServer.keys().next().value;
+      if (oldest !== undefined) localOnboardingDismissedByServer.delete(oldest);
+    }
+    localOnboardingDismissedByServer.set(key, {
+      status,
+      flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+      updatedAt: Date.now(),
+    });
+    persistLocalOnboardingDismissals();
+  }
+
+  assistantOnboardingModalStore.set((prev) => ({
+    ...prev,
+    manualOpen: false,
+    dismissSeq: prev.dismissSeq + 1,
+  }));
+
+  const activeKey = normalizeOnboardingServerKey(settingsStore.get().server);
+  if (key && key === activeKey) {
+    const cfg = assistantConfigStore.get().config;
+    if (cfg && cfg.onboardingCompleted !== true) {
+      assistantConfigStore.set((prev) =>
+        prev.config ? { ...prev, config: { ...prev.config, onboardingCompleted: true } } : prev,
+      );
+    }
+    const live = liveStore.get();
+    const now = Date.now();
+    if (live.lifecycle) {
+      if (live.lifecycle.onboarding.status !== status) {
+        liveStore.set({
+          lifecycle: sanitizeUserLifecycleState({
+            ...live.lifecycle,
+            onboarding: {
+              ...live.lifecycle.onboarding,
+              status,
+              flowVersion: Math.max(live.lifecycle.onboarding.flowVersion, ASSISTANT_ONBOARDING_FLOW_VERSION),
+              updatedAt: now,
+              ...(status === "completed" ? { completedAt: now } : {}),
+            },
+          }),
+        });
+      }
+    } else if (live.lifecycleLegacyFallback) {
+      liveStore.set({
+        lifecycle: sanitizeUserLifecycleState({
+          onboarding: {
+            status,
+            flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+            lastStep: "ready",
+            updatedAt: now,
+            ...(status === "completed" ? { completedAt: now } : {}),
+          },
+        }),
+        lifecycleLegacyFallback: true,
+        lifecycleServerSynced: true,
+      });
+    }
+  }
+}
+
+export function clearLocalAssistantOnboardingDismissed(server?: string | null): void {
+  if (server === undefined || server === null) {
+    localOnboardingDismissedByServer.clear();
+    if (typeof localStorage !== "undefined") {
+      try {
+        localStorage.removeItem(LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  const key = normalizeOnboardingServerKey(server);
+  if (!key) return;
+  localOnboardingDismissedByServer.delete(key);
+  persistLocalOnboardingDismissals();
 }
 
 export function assistantActionError(error: unknown, fallback: string): string {
@@ -1594,23 +1777,30 @@ export function assistantActionError(error: unknown, fallback: string): string {
 
 export interface AssistantOnboardingModalState {
   manualOpen: boolean;
+  dismissSeq: number;
 }
 
 export const assistantOnboardingModalStore = createStore<AssistantOnboardingModalState>({
   manualOpen: false,
+  dismissSeq: 0,
 });
 
 export function openAssistantOnboardingModal(): void {
-  assistantOnboardingModalStore.set({ manualOpen: true });
+  assistantOnboardingModalStore.set((prev) => ({ ...prev, manualOpen: true }));
 }
 
 export function closeAssistantOnboardingModal(): void {
-  assistantOnboardingModalStore.set({ manualOpen: false });
+  assistantOnboardingModalStore.set((prev) => ({ ...prev, manualOpen: false }));
 }
 
 /**
  * Pure deterministic gate (zero magic timers) for auto-opening the 3-step Assistant onboarding modal.
  * Never flashes before the relay sends `welcome.lifecycle` (or legacy fallback resolves).
+ * Never auto-opens on app launch / work view (`inAssistantView === false`) — ONLY opens when the
+ * user actually enters the Assistant view (`inAssistantView !== false`).
+ * Honors per-server local dismissal latch (`localDismissed` / `isLocalAssistantOnboardingDismissed`)
+ * so legacy relays without `/v1/lifecycle` or `onboardingCompleted` persistence NEVER lock the user
+ * in an infinite modal loop.
  */
 export function shouldAutoOpenDesktopAssistantOnboarding(params: {
   bootReady: boolean;
@@ -1621,9 +1811,17 @@ export function shouldAutoOpenDesktopAssistantOnboarding(params: {
   lifecycleLegacyFallback: boolean;
   configLoaded: boolean;
   legacyOnboardingCompleted?: boolean;
+  server?: string | null;
+  inAssistantView?: boolean;
+  localDismissed?: boolean;
 }): boolean {
   if (!params.bootReady || !params.hasServer || params.guideOpen) return false;
+  if (params.inAssistantView === false || params.localDismissed === true) return false;
   if (!params.lifecycleServerSynced) return false;
+  const effectiveServer = params.server !== undefined ? params.server : settingsStore.get().server;
+  if (effectiveServer && isLocalAssistantOnboardingDismissed(effectiveServer)) {
+    return false;
+  }
   if (params.lifecycle) {
     return shouldEnterAssistantOnboarding(params.lifecycle.onboarding, ASSISTANT_ONBOARDING_FLOW_VERSION);
   }
@@ -1704,6 +1902,12 @@ export async function patchOnboardingLifecycle(
   if (isMockServer(server)) {
     return mockApi.patchOnboardingLifecycle(patch);
   }
+  if (patch.status === "completed" || patch.status === "skipped") {
+    markLocalAssistantOnboardingDismissed(server, patch.status);
+  }
+  if (liveStore.get().lifecycleLegacyFallback) {
+    return null;
+  }
   try {
     const res = await assistantApi<{ lifecycle?: UserLifecycleState }>("/v1/lifecycle/onboarding", {
       method: "PATCH",
@@ -1716,15 +1920,11 @@ export async function patchOnboardingLifecycle(
     }
     return null;
   } catch (err) {
-    if (missingAssistantRoute(err)) {
-      // Legacy relay fallback: mark completed/skipped locally via config if possible.
-      if (patch.status === "completed" || patch.status === "skipped") {
-        const cfg = assistantConfigStore.get().config;
-        if (cfg) {
-          await saveAssistantConfig({ rev: cfg.rev, onboardingCompleted: true }).catch(() => {});
-        }
-      }
+    if (isLegacyRelayOnboardingError(err)) {
       liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      if (patch.status === "completed" || patch.status === "skipped") {
+        markLocalAssistantOnboardingDismissed(server, patch.status);
+      }
       return null;
     }
     throw err;
@@ -1774,7 +1974,9 @@ export function applyAssistantOnboarding(payload: OnboardingInput): Promise<Onbo
 async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, presets: string[], existing: string[]): Promise<OnboardingResult> {
   const current = capturePairing();
   const checkPair = () => { if (!current()) throw new Error("连接已切换，请重新选择预设"); };
-  const demo = isMockServer(settingsStore.get().server);
+  const activeServer = settingsStore.get().server;
+  const demo = isMockServer(activeServer);
+  let fallbackFromLegacyRoute = false;
   if (!demo) {
     try {
       const result = await assistantApi<OnboardingResult>("/v1/assistant/onboarding/apply", { body: { ...settings, presets } });
@@ -1790,21 +1992,28 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
         assistantStore.set({ settings: cleanSettings });
         applySyncedAppearanceSettings(cleanSettings, { fromWs: true });
       }
+      markLocalAssistantOnboardingDismissed(activeServer, "completed");
       // An existing preset need not have generated a workspace notification.
       if (presets.length) await syncTaskBoard();
       checkPair();
       return { ...result, existingPresets: [...existing, ...result.existingPresets] };
     } catch (error) {
-      if (!missingAssistantRoute(error)) throw error;
+      if (!isLegacyRelayOnboardingError(error)) throw error;
+      fallbackFromLegacyRoute = true;
+      liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
     }
   }
 
-  // Legacy relays or demo mode: persist locally and advance demo lifecycle.
+  // Legacy relays or demo mode: persist locally and advance demo lifecycle without locking out on 404/400.
   checkPair();
+  if (!demo) {
+    markLocalAssistantOnboardingDismissed(activeServer, "completed");
+  }
   let settingsUnavailable = false;
   const { avatarId, liveAvatarDiyEnabled, liveAvatarRig, triggerGreeting, ...configPatch } = settings;
+  const isLegacyRelay = !demo && (fallbackFromLegacyRoute || liveStore.get().lifecycleLegacyFallback);
   if (Object.keys(configPatch).length || demo) {
-    if (!assistantConfigStore.get().config) await loadAssistantConfig();
+    if (!assistantConfigStore.get().config) await loadAssistantConfig().catch(() => {});
     checkPair();
     const config = assistantConfigStore.get().config;
     if (config) {
@@ -1812,10 +2021,12 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
         const saved = await saveAssistantConfig({ rev: config.rev, ...configPatch, onboardingCompleted: true });
         settingsUnavailable = saved.onboardingCompleted !== true;
       } catch (error) {
-        if (!missingAssistantRoute(error)) throw error;
+        if (!isLegacyRelayOnboardingError(error)) throw error;
         settingsUnavailable = true;
       }
-    } else settingsUnavailable = true;
+    } else {
+      settingsUnavailable = true;
+    }
   }
   if (
     avatarId ||
@@ -1831,12 +2042,14 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
     }
     if (avatarId) setAssistantAvatarId(avatarId, { fromRemote: true });
     if (settings.name) setAssistantCustomName(settings.name, { fromRemote: true });
-    await pushGlobalAppearanceSettings({
-      ...(typeof liveAvatarDiyEnabled === "boolean" ? { liveAvatarDiyEnabled } : {}),
-      ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
-      ...(avatarId ? { avatarId } : {}),
-      ...(settings.name ? { customName: settings.name } : {}),
-    });
+    if (!isLegacyRelay) {
+      await pushGlobalAppearanceSettings({
+        ...(typeof liveAvatarDiyEnabled === "boolean" ? { liveAvatarDiyEnabled } : {}),
+        ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
+        ...(avatarId ? { avatarId } : {}),
+        ...(settings.name ? { customName: settings.name } : {}),
+      });
+    }
   }
   let lifecycle: UserLifecycleState | undefined;
   if (demo) {

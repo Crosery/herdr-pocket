@@ -41,7 +41,7 @@ import { PANE_FIND_EVENT, restoreSavedFocus, type PaneFindEventDetail } from "..
 import { isDesktopUpdateBadgeVisible, updateStore } from "../../lib/updates";
 import { closeSettingsFrame, openSettingsFrame, shellStore, type FrameSection } from "../../shell/shellStore";
 import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane } from "./Panes";
-import { PluginsPane, type MarketplaceTab } from "./PluginsPane";
+import { PluginsPane, prewarmPluginsPaneStatus, type MarketplaceTab } from "./PluginsPane";
 import { KeyboardPane, LookPane, MachinesPane, PrivacyPane } from "./FramePanes";
 import { LogsPane } from "./LogsPane";
 import { QuotasPane } from "./QuotasPane";
@@ -136,8 +136,11 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   }, [open, modalId]);
 
   // The built-in browser is a native view drawn above the page: it hides while this is open.
+  // Quietly pre-warm extension marketplace status (CEF, OpenCU, catalog) on Settings open so
+  // clicking `扩展市场` renders instantaneously with zero badge pop-in or layout flash.
   useEffect(() => {
     if (!open) { setNavQuery(""); return; }
+    void prewarmPluginsPaneStatus();
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);

@@ -47,6 +47,7 @@ import {
 import { MEMORY_DEFAULT_FETCH_LIMIT, MEMORY_SEARCH_DEFAULT_LIMIT } from "./memoryMeshHelpers";
 import { useLive, useSettings } from "./store";
 import { loadToken } from "./auth";
+import { markLocalAssistantOnboardingDismissed } from "./mobileAssistantOnboarding";
 import { isMockServer } from "./mock";
 import { mockConfig } from "./mockConfig";
 
@@ -333,11 +334,18 @@ export async function fetchAcpModels(
 export async function patchOnboardingLifecycle(
   patch: AssistantOnboardingPatch,
 ): Promise<UserLifecycleState | null> {
-  if (!useSettings.getState().server) return null;
+  const server = useSettings.getState().server;
+  if (!server) return null;
   if (demo()) {
     const lc = mockConfig.patchOnboardingLifecycle(patch);
     useLive.setState({ lifecycle: lc, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
     return lc;
+  }
+  if (patch.status === "completed" || patch.status === "skipped") {
+    markLocalAssistantOnboardingDismissed(server, patch.status);
+  }
+  if (useLive.getState().lifecycleLegacyFallback) {
+    return null;
   }
   try {
     const r = await request<{ lifecycle?: UserLifecycleState }>("/v1/lifecycle/onboarding", {
@@ -352,11 +360,11 @@ export async function patchOnboardingLifecycle(
     return null;
   } catch (e) {
     const err = asRequestError(e);
-    if (err.status === 404) {
-      if (patch.status === "completed" || patch.status === "skipped") {
-        await changeConfig({ onboardingCompleted: true }).catch(() => {});
-      }
+    if (err.status === 404 || err.status === 400) {
       useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      if (patch.status === "completed" || patch.status === "skipped") {
+        markLocalAssistantOnboardingDismissed(server, patch.status);
+      }
       return null;
     }
     throw err;
@@ -372,6 +380,7 @@ export async function applyAssistantOnboarding(
   existingPresets: string[];
 }> {
   const gen = generation;
+  const server = useSettings.getState().server;
   const applyAppearanceLocally = () => {
     useSettings.getState().set({
       ...(typeof payload.liveAvatarDiyEnabled === "boolean"
@@ -391,6 +400,11 @@ export async function applyAssistantOnboarding(
     }
     return res;
   }
+  if (useLive.getState().lifecycleLegacyFallback) {
+    markLocalAssistantOnboardingDismissed(server, "completed");
+    applyAppearanceLocally();
+    return { config: useAssistantConfig.getState().config, seededTasks: 0, existingPresets: [] };
+  }
   try {
     const res = await request<{
       config: AssistantConfigView;
@@ -408,30 +422,16 @@ export async function applyAssistantOnboarding(
         });
       }
       applyAppearanceLocally();
+      markLocalAssistantOnboardingDismissed(server, "completed");
     }
     return res;
   } catch (e) {
     const err = asRequestError(e);
-    if (err.status === 404) {
-      const {
-        avatarId,
-        liveAvatarDiyEnabled: _diy,
-        liveAvatarRig: _rig,
-        triggerGreeting: _tg,
-        presets: _p,
-        ...cfgPatch
-      } = payload;
-      const savedCfg = await changeConfig({ ...cfgPatch, onboardingCompleted: true });
-      if (
-        avatarId ||
-        payload.name ||
-        typeof payload.liveAvatarDiyEnabled === "boolean" ||
-        payload.liveAvatarRig !== undefined
-      ) {
-        applyAppearanceLocally();
-      }
+    if (err.status === 404 || err.status === 400) {
+      markLocalAssistantOnboardingDismissed(server, "completed");
+      applyAppearanceLocally();
       useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
-      return { config: savedCfg, seededTasks: 0, existingPresets: [] };
+      return { config: useAssistantConfig.getState().config, seededTasks: 0, existingPresets: [] };
     }
     throw err;
   }
