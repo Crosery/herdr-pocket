@@ -48,13 +48,13 @@ describe("Mobile Part A: Full-Color Default Companion & Vibrant Squircle Agent I
     }
   });
 
-  test("HarnessAvatar renders tinted squircle badges for default theme and companion uses warm pastel frames", () => {
+  test("HarnessAvatar renders tinted squircle badges for default theme and companion uses crisp pure #FFFFFF frames", () => {
     const uiSrc = readFileSync(mobileUrl("src/components/ui.tsx"), "utf8");
     assert.match(uiSrc, /const isOfficialSquircle\s*=/);
     assert.match(uiSrc, /spec\.container === "squircle"/);
 
     const compSrc = readFileSync(mobileUrl("src/components/MobileLivingCompanion.tsx"), "utf8");
-    assert.match(compSrc, /#FFF5F8/);
-    assert.match(compSrc, /#2E2436/);
+    assert.match(compSrc, /const frameBg = "#FFFFFF";/);
+    assert.match(compSrc, /backgroundColor:\s*"#FFFFFF"/);
   });
 });

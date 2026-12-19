@@ -172,7 +172,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              启用受控本地浏览器空间、虚拟光标与 AI 页面协作能力；启用后各 AI 会通过静态精简技能自动知晓何时调用，不干扰已有对话缓存。
+              受控本地浏览器与页面协作，启用后 AI 自动按需调用。
             </div>
           </div>
           <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
@@ -202,7 +202,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              在对话右侧独立槽位呈现交互刻度线，悬停预览单轮问答，点击任意刻度快速定位对应轮次且不遮挡文字。
+              对话右侧显示轮次刻度，悬停预览、点击直达。
             </div>
           </div>
           <PocketSwitch
@@ -226,7 +226,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              由开源 Daily-AC/opencu 驱动的跨平台桌面与 Android 操控能力，支持画中画监控与人工随时接管。
+              由开源 Daily-AC/opencu 驱动，支持桌面与 Android 操控、画中画监控及随时接管。
             </div>
           </div>
           <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
@@ -256,7 +256,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              将同一项目的多个空间拖到一起或右键合并为「组合空间」，默认由成员空间自动命名，支持自定义改名、按主题呈现堆叠徽章及一键解散。
+              拖动或右键合并同项目空间，支持改名、堆叠徽章与一键解散。
             </div>
           </div>
           <PocketSwitch
@@ -280,7 +280,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              开启后可在助理头像页创建并编辑纯白底 2.5D 实时动态形象，不影响已有头像。
+              开启后可在头像页创建并编辑纯白底 2.5D 动态形象。
             </div>
           </div>
           <PocketSwitch
@@ -307,7 +307,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              多端同步的端到端加密茶友私聊与茶桌群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用；开启后在助理右侧侧栏卡片与顶部出现「茶会」入口，并支持个人资料与 15 分钟单次加密邀请链接。
+              多端同步的端到端加密私聊与群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用。
             </div>
           </div>
           <PocketSwitch

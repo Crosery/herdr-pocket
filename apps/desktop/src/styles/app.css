@@ -10777,7 +10777,7 @@ html[data-client="h5"] .mobile-shell {
   height: 34px;
   border-radius: 10px;
   overflow: hidden;
-  background: var(--surface);
+  background: var(--live-avatar-bg, rgb(255 255 255));
   border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--divider));
   box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 6%, transparent);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
@@ -10803,7 +10803,7 @@ html[data-client="h5"] .mobile-shell {
 }
 
 :root[data-theme="dark"] .ink-scene-badge {
-  background: color-mix(in srgb, var(--ink) 92%, var(--surface));
+  background: var(--live-avatar-bg, rgb(255 255 255));
   border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
   box-shadow: 0 2px 6px color-mix(in srgb, var(--page) 48%, transparent);
 }

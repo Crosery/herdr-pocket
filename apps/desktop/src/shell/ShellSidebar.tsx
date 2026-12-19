@@ -11,6 +11,7 @@ import {
   useSwarmSubs,
   type PocketSelectSubagentDetail,
 } from "../components/harnesses/swarmSubsStore";
+import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
 import { assetUrl, isH5Web } from "../lib/bridge";
@@ -1648,7 +1649,7 @@ export const ShellSidebar = memo(function ShellSidebar({
       <div className="v3-brand" data-tauri-drag-region="deep">
         {collapsed ? null : (
           <div className="v3-brand-name">
-            <img src={assetUrl("brand/logo-160.webp")} alt="" width={20} height={20} />
+            <ProductBrandAvatar size={20} radius={5} testId="sidebar-product-brand-avatar" />
             <span className="truncate">Herdr Pocket</span>
           </div>
         )}
@@ -1677,11 +1678,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           <span
             className="v3-primary-mascot"
             aria-hidden="true"
-            style={
-              isLiveAvatarActive(assistantAvatarId, liveAvatarDiyEnabled, liveAvatarRig)
-                ? { backgroundColor: "#FFFFFF" }
-                : undefined
-            }
+            style={{ backgroundColor: "#FFFFFF" }}
           >
             <img src={sidebarAssistantAvatarSrc} alt="" width={18} height={18} draggable={false} decoding="sync" />
           </span>

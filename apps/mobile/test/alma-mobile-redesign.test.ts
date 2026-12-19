@@ -215,13 +215,12 @@ test("Alma palette tokens preserve monochrome defaults and guarantee WCAG >= 4.5
 // 2. Monochrome Ink Brand Icons & app.json Splash/Adaptive Background
 // ---------------------------------------------------------------------------
 
-test("Monochrome ink Xiaoyang brand icons exist with valid PNG dimensions and app.json uses porcelain/obsidian backgrounds", () => {
+test("Full-color pure-white Xiaoyang brand icons exist with valid PNG dimensions and app.json uses pure white/obsidian backgrounds", () => {
   const expectedDims: Array<[string, number, number]> = [
     ["assets/icon.png", 1024, 1024],
     ["assets/brand/icon-1024.png", 1024, 1024],
     ["assets/brand/adaptive-foreground.png", 1024, 1024],
     ["assets/brand/logo.png", 1024, 1024],
-    ["assets/brand/xiaoyang-mono.png", 512, 512],
     ["assets/splash-icon.png", 1024, 1024],
     ["assets/android-icon-foreground.png", 512, 512],
     ["assets/android-icon-background.png", 512, 512],
@@ -391,9 +390,10 @@ test("Alma redesigned screens wire MobileLivingCompanion, 对话|今日|日历 s
   const mascotSrc = readMobileText("src/components/Mascot.tsx");
   const almaLibSrc = readMobileText("src/lib/almaMobile.ts");
 
-  // 1. Monochrome avatar export in Mascot.tsx
+  // 1. Unified full-color brand avatar export in Mascot.tsx (retired xiaoyang-mono.png removed)
   assert.match(mascotSrc, /export const XiaoyangMonoAvatar\b/);
-  assert.match(mascotSrc, /assets\/brand\/xiaoyang-mono\.png/);
+  assert.match(mascotSrc, /assets\/brand\/logo\.png/);
+  assert.equal(mascotSrc.includes("xiaoyang-mono.png"), false);
 
   // 2. Editorial header + 3-segment switcher (对话 | 今日 | 日历) in index.tsx
   assert.deepEqual(

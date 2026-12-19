@@ -43,24 +43,21 @@ function isValidWebp(path: string): boolean {
 }
 
 describe("Part A: Zero B&W Defaults, Full-Color Xiaoyang Sprites & Vibrant Agent Icons", () => {
-  test("promotes full-color xiaoyang-color to default and orders all 6 full-color companions first", () => {
+  test("promotes full-color xiaoyang-color to default and keeps ONLY the 6 full-color companions (zero retro monochrome)", () => {
     assert.equal(DEFAULT_ASSISTANT_AVATAR_ID, "xiaoyang-color");
-    assert.equal(COMPANION_CHARACTERS.length, 8);
+    assert.equal(COMPANION_CHARACTERS.length, 6);
     assert.deepEqual(
-      COMPANION_CHARACTERS.slice(0, 6).map((c) => c.id),
-      ["xiaoyang-color", "xiaoyang-ink", "kuro-cat", "shiba-dev", "fox-architect", "panda-ops"],
+      COMPANION_CHARACTERS.map((c) => c.id),
+      ["xiaoyang-color", "xiaoyang-night", "kuro-cat", "shiba-dev", "fox-architect", "panda-ops"],
     );
-    assert.deepEqual(
-      COMPANION_CHARACTERS.slice(6).map((c) => c.id),
-      ["xiaoyang", "xiaoyang-ink-pocket-wave"],
-    );
-    assert.equal(resolveCompanionAvatarPlate("xiaoyang-color", false), "neutral");
+    assert.equal(resolveCompanionAvatarPlate("xiaoyang-color", false), "light");
     assert.equal(resolveCompanionAvatarPlate("xiaoyang-color", true), "light");
 
     const chooserSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/AssistantAvatarChooser.tsx"), "utf8");
     const onboardingSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/AssistantOnboardingModal.tsx"), "utf8");
-    assert.match(chooserSrc, /data-testid="assistant-ink-drawer-toggle"/);
-    assert.match(chooserSrc, /COMPANION_CHARACTERS\.slice\(0,\s*6\)/);
+    assert.equal(chooserSrc.includes("assistant-ink-drawer-toggle"), false);
+    assert.equal(chooserSrc.includes("复古墨线造型"), false);
+    assert.match(chooserSrc, /COMPANION_CHARACTERS/);
     assert.match(onboardingSrc, /DEFAULT_ASSISTANT_AVATAR_ID/);
     assert.match(onboardingSrc, /COMPANION_CHARACTERS\.slice\(0,\s*6\)/);
   });

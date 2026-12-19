@@ -47,21 +47,20 @@ test("FEAT-INK-SCENE-01: all 6 monochrome ink Xiaoyang scene illustrations exist
   assert.equal(Object.keys(INK_SCENE_ART).length, expectedKeys.length);
 });
 
-test("FEAT-INK-SCENE-02: expressive monochrome ink Xiaoyang poses are selectable in the rolling avatar catalog and replace legacy mascot/call art", () => {
-  const expectedPoseIds = [
-    "xiaoyang-ink",
-    "xiaoyang-ink-command",
-    "xiaoyang-ink-workbench",
-    "xiaoyang-ink-browser",
-    "xiaoyang-ink-calendar",
-    "xiaoyang-ink-telemetry",
-    "xiaoyang-ink-mobile",
+test("FEAT-INK-SCENE-02: all 6 full-color official companion avatars are selectable while legacy monochrome ink poses normalize cleanly", () => {
+  const expectedCompanionIds = [
+    "xiaoyang-color",
+    "xiaoyang-night",
+    "kuro-cat",
+    "shiba-dev",
+    "fox-architect",
+    "panda-ops",
   ];
   const catalogIds = new Set(ASSISTANT_AVATAR_OPTIONS.map((o) => o.id));
   assert.equal(catalogIds.has("xiaoyang-geek"), false, "legacy purple xiaoyang-geek must be removed");
-  assert.equal(catalogIds.has("xiaoyang-night"), false, "legacy purple xiaoyang-night must be removed");
-  for (const id of expectedPoseIds) {
-    assert.ok(catalogIds.has(id), `expected ink avatar pose in catalog: ${id}`);
+  assert.equal(catalogIds.has("xiaoyang-ink"), false, "retired monochrome xiaoyang-ink must be removed");
+  for (const id of expectedCompanionIds) {
+    assert.ok(catalogIds.has(id), `expected full-color companion in catalog: ${id}`);
     const picked = setAssistantAvatarId(id);
     assert.equal(picked.id, id);
     assert.equal(getAssistantAvatarOption().id, id);
@@ -84,10 +83,10 @@ test("FEAT-INK-SCENE-02: expressive monochrome ink Xiaoyang poses are selectable
     "call/muted.webp",
   ]) {
     const fullPath = resolve(DESKTOP_ROOT, "public/assets", rel);
-    assert.ok(isValidWebpFile(fullPath), `replaced monochrome mascot/call asset must be valid WebP: ${rel}`);
+    assert.ok(isValidWebpFile(fullPath), `full-color mascot/call asset must be valid WebP: ${rel}`);
   }
   // Reset default selection so later tests stay deterministic
-  setAssistantAvatarId("xiaoyang");
+  setAssistantAvatarId("xiaoyang-color");
 });
 
 test("FEAT-INK-SCENE-03: Devices, Tasks, and Extensions views mount distinct ink-line Xiaoyang badges with dark-mode medallion CSS", () => {

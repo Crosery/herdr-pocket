@@ -798,7 +798,7 @@ export function AssistantOnboardingModal({
               <div className="v3-asst-onb-avatar-hero">
                 <div
                   className={`v3-asst-onb-avatar-stage${activeLiveRig ? " is-live-white" : ""}`}
-                  style={activeLiveRig ? { backgroundColor: LIVE_AVATAR_BACKGROUND_HEX } : undefined}
+                  style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
                 >
                   {activeLiveRig ? (
                     <LiveAvatarCanvas
@@ -826,8 +826,8 @@ export function AssistantOnboardingModal({
               </div>
 
               <div className="v3-asst-onb-heading is-centered">
-                <h2>给你的助理起个名字</h2>
-                <p>它会常驻在你的电脑与手机之间，帮你盯住任务进度、处理日常琐事。</p>
+                <h2>给助理起个名字</h2>
+                <p>跨电脑与手机协同，随时跟进任务进度。</p>
               </div>
 
               <div className="v3-asst-onb-avatar-strip" role="listbox" aria-label="选择助理头像">
@@ -843,6 +843,7 @@ export function AssistantOnboardingModal({
                       title={char.tagline}
                       data-testid={`onb-avatar-${char.id}`}
                       className={`v3-asst-onb-avatar-tile${active ? " is-active" : ""}`}
+                      style={{ backgroundColor: "#FFFFFF" }}
                       onClick={() => {
                         setAvatarId(char.id);
                         setUseLiveRig(false);
@@ -874,10 +875,10 @@ export function AssistantOnboardingModal({
                   <div className="v3-asst-onb-diy-copy">
                     <span className="v3-asst-onb-diy-title">
                       <Sparkles size={13} aria-hidden="true" />
-                      <span>开启动态形象工坊（纯白底 2.5D 动态形象，实验性）</span>
+                      <span>动态形象工坊（实验性）</span>
                     </span>
                     <span className="v3-asst-onb-diy-desc">
-                      开启后可选用纯白底实时互动动态形象并自由微调，关闭则保留 6 款经典动态头像。
+                      开启后可自定义纯白底 2.5D 动态形象，关闭保留 6 款官方头像。
                     </span>
                   </div>
                   <PocketSwitch
@@ -936,7 +937,7 @@ export function AssistantOnboardingModal({
 
                     <div className="v3-asst-onb-diy-actions">
                       <span className="v3-asst-onb-diy-hint">
-                        支持实时眼神跟随、发色瞳色、配饰与自定义图片微调
+                        支持眼神跟随、配色、配饰与自定义图片
                       </span>
                       <PocketButton
                         size="sm"
@@ -977,8 +978,8 @@ export function AssistantOnboardingModal({
           {step === "engine" ? (
             <div className="v3-asst-onb-step is-engine" data-testid="onb-step-engine">
               <div className="v3-asst-onb-heading">
-                <h2>选择助理如何思考与回复</h2>
-                <p>直接连接电脑上已安装的智能体，无需填写密钥；也可以改用云端 API 模型。</p>
+                <h2>选择回复大脑</h2>
+                <p>优先使用本机已装智能体（免密钥），也可切换云端 API 模型。</p>
               </div>
 
               <div className="v3-engine-mode-bar" role="radiogroup" aria-label="回复大脑来源">

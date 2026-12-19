@@ -549,7 +549,8 @@
   height: 20px;
   flex: none;
   border-radius: 5px;
-  object-fit: contain;
+  background: var(--live-avatar-bg, rgb(255 255 255));
+  object-fit: cover;
 }
 
 :root[data-titlebar="overlay"]:not([data-fullscreen]) .v3-brand-name img {

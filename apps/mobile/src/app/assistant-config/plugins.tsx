@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Linking, Pressable, ScrollView, View } from "react-native";
+import { Linking, Pressable, ScrollView, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -49,6 +49,16 @@ import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
 type MarketTab = "all" | "themes" | "plugins" | "installed" | "sources";
+
+const CAPABILITY_PLUGIN_AVATARS: Readonly<{
+  aiBrowser: ImageSourcePropType;
+  openCu: ImageSourcePropType;
+  actionChain: ImageSourcePropType;
+}> = {
+  aiBrowser: require("../../../assets/plugins/ai-browser.webp"),
+  openCu: require("../../../assets/plugins/opencu.webp"),
+  actionChain: require("../../../assets/plugins/action-chain.webp"),
+};
 
 const PLUGIN_ICON_MAP: Record<PluginIconName, RowIcon> = {
   globe: "web",
@@ -772,6 +782,15 @@ export default function PluginsScreen() {
                     {idx > 0 ? <RowDivider /> : null}
                     <Row
                       icon={item.isActionChain ? "lightning-bolt-outline" : PLUGIN_ICON_MAP[item.icon] ?? "puzzle-outline"}
+                      avatarSource={
+                        item.isAiBrowser
+                          ? CAPABILITY_PLUGIN_AVATARS.aiBrowser
+                          : item.isComputerUse
+                            ? CAPABILITY_PLUGIN_AVATARS.openCu
+                            : item.isActionChain
+                              ? CAPABILITY_PLUGIN_AVATARS.actionChain
+                              : undefined
+                      }
                       title={`${item.nameZh} · v${item.version}`}
                       sub={item.statusLabel ? `${item.statusLabel} · ${item.descriptionZh}` : item.descriptionZh}
                       right={

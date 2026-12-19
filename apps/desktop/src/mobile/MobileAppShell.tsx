@@ -3,6 +3,7 @@ import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
+import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import {
   clearPendingRemoteFocus,
@@ -324,7 +325,11 @@ export function MobileAppShell({
                 }}
               >
                 <div className="mp-tab-pill">
-                  <Icon size={20} />
+                  {item.id === "assistant" ? (
+                    <ProductBrandAvatar size={20} radius="50%" testId="mobile-shell-product-brand-avatar" />
+                  ) : (
+                    <Icon size={20} />
+                  )}
                   {"badge" in item && item.badge ? (
                     <span className="mp-tab-badge num">{item.badge > 99 ? "99+" : item.badge}</span>
                   ) : null}

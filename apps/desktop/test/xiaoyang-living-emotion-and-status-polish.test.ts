@@ -231,21 +231,23 @@ test("FEAT-XIAOYANG-MOTION-01: original procedural SVG spring engine is numerica
   assert.doesNotMatch(thinkingOrbSrc, /asst-grok-sphere/);
 });
 
-test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders effortless 8-companion living grid including restored color Xiaoyang and sidebar says 助理", () => {
+test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders clean 6-companion full-color living grid and sidebar says 助理", () => {
   assert.deepEqual(
     XIAOYANG_STYLE_OPTIONS.map((o) => o.id),
-    ["xiaoyang", "xiaoyang-ink"],
+    ["xiaoyang-color", "xiaoyang-night"],
   );
-  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang-ink"), "xiaoyang-ink");
-  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang-ink-workbench"), "xiaoyang");
-  assert.equal(resolveUnifiedXiaoyangStyle("kuro-cat"), "xiaoyang");
-  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang"), "xiaoyang");
+  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang-night"), "xiaoyang-night");
+  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang-ink"), "xiaoyang-color");
+  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang-ink-workbench"), "xiaoyang-color");
+  assert.equal(resolveUnifiedXiaoyangStyle("kuro-cat"), "xiaoyang-color");
+  assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang"), "xiaoyang-color");
 
-  // 8 dynamic human-named companions including restored colorful anime Xiaoyang ("绵绵")
-  assert.equal(COMPANION_CHARACTERS.length, 8);
+  // 6 full-color official companions (legacy monochrome IDs migrate safely to Slot 1)
+  assert.equal(COMPANION_CHARACTERS.length, 6);
   assert.equal(resolveCompanionCharacter("xiaoyang-color").name, "绵绵");
-  assert.equal(resolveCompanionCharacter("xiaoyang").name, "小羊");
-  assert.equal(resolveCompanionCharacter("xiaoyang-ink").name, "团子");
+  assert.equal(resolveCompanionCharacter("xiaoyang").id, "xiaoyang-color");
+  assert.equal(resolveCompanionCharacter("xiaoyang-night").name, "团子");
+  assert.equal(resolveCompanionCharacter("xiaoyang-ink").id, "xiaoyang-color");
   for (const ch of COMPANION_CHARACTERS) {
     const previewPath = resolve(DESKTOP_ROOT, "public/assets", ch.previewAsset);
     assert.ok(existsSync(previewPath), `missing companion preview asset for ${ch.id}: ${ch.previewAsset}`);
@@ -255,7 +257,6 @@ test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders effortless 8-companion li
     }
   }
 
-  assert.match(avatarChooserSrc, /XiaoyangLivingSvg/);
   assert.match(avatarChooserSrc, /COMPANION_CHARACTERS/);
   assert.match(avatarChooserSrc, /is-living-anim/);
   assert.doesNotMatch(avatarChooserSrc, /REEL_MOODS/);

@@ -8,6 +8,7 @@ import { AccessibilityInfo, AppState, Image, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
 import { usePalette } from "../theme/theme";
 import { brand } from "../theme/tokens";
+import { ProductBrandAvatar } from "./ProductBrandAvatar";
 
 export type MascotMood = "default" | "hello" | "waiting" | "sleepy" | "yay";
 
@@ -27,11 +28,13 @@ const LABEL: Record<MascotMood, string> = {
   yay: "小羊在欢呼",
 };
 
-export const XIAOYANG_MONO_AVATAR = require("../../assets/brand/xiaoyang-mono.png");
+export const XIAOYANG_BRAND_AVATAR = require("../../assets/brand/logo.png");
+/** Legacy export alias — now strictly full-color pure-white Xiaoyang (monochrome asset retired). */
+export const XIAOYANG_MONO_AVATAR = XIAOYANG_BRAND_AVATAR;
 
 /**
- * Monochrome Japanese ink-line Xiaoyang portrait framed in a circular badge.
- * Uses a crisp pure-white inner plate so ink lines stay razor-sharp in both light and dark modes.
+ * Unified full-color Xiaoyang brand avatar badge following the active assistant / DIY avatar
+ * on a crisp pure `#FFFFFF` white plate (retires the legacy monochrome ink sheep).
  */
 export const XiaoyangMonoAvatar = memo(function XiaoyangMonoAvatar({
   size = 50,
@@ -42,30 +45,13 @@ export const XiaoyangMonoAvatar = memo(function XiaoyangMonoAvatar({
   active?: boolean;
   accessibilityLabel?: string;
 }) {
-  const p = usePalette();
   return (
-    <View
-      accessible
-      accessibilityRole="image"
+    <ProductBrandAvatar
+      size={size}
+      active={active}
+      rounded="circle"
       accessibilityLabel={accessibilityLabel}
-      style={{
-        width: size,
-        height: size,
-        borderRadius: size / 2,
-        backgroundColor: "#FFFFFF",
-        borderWidth: active ? 1.5 : 1,
-        borderColor: active ? p.primary : p.divider,
-        overflow: "hidden",
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <Image
-        source={XIAOYANG_MONO_AVATAR}
-        resizeMode="cover"
-        style={{ width: size - 2, height: size - 2, borderRadius: (size - 2) / 2 }}
-      />
-    </View>
+    />
   );
 });
 

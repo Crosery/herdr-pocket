@@ -286,33 +286,26 @@ describe("0328-1: Universal swipe-down-to-dismiss sheet logic & wiring", () => {
 // ---------------------------------------------------------------------------
 
 describe("0328-2: Living dynamic companion, 12-mood negation guards, notice isolation & Veo WebP assets", () => {
-  test("curated 8-portrait roster defaults softly to 小羊 with custom nickname support, zero 阿墨/豆包, and all 25 animated WebP clips exist on disk", () => {
+  test("curated 6-portrait full-color roster defaults softly to 小羊 with custom nickname support, zero 阿墨/豆包, and all 18 animated WebP clips exist on disk", () => {
     const names = companionMod.MOBILE_COMPANION_CHARACTERS.map((c) => c.name);
-    assert.deepEqual(names, ["小羊", "绵绵", "团子", "云朵", "小黑", "柴宝", "小狐", "滚滚"]);
+    assert.deepEqual(names, ["绵绵", "团子", "小黑", "柴宝", "小狐", "滚滚"]);
     assert.equal(names.some((n) => n.includes("豆包") || n.includes("阿墨")), false);
-    assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang-ink-pocket-wave").name, "云朵");
-    assert.equal(companionMod.resolveMobileCompanionCharacter("unknown-id").name, "小羊");
+    assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang-ink-pocket-wave").id, "xiaoyang-color");
+    assert.equal(companionMod.resolveMobileCompanionCharacter("unknown-id").id, "xiaoyang-color");
     assert.equal(companionMod.resolveAssistantDisplayName(""), "小羊");
     assert.equal(companionMod.resolveAssistantDisplayName("   \t  "), "小羊");
     assert.equal(companionMod.resolveAssistantDisplayName(null), "小羊");
     assert.equal(companionMod.resolveAssistantDisplayName("  小绵羊  "), "小绵羊");
     assert.equal(companionMod.resolveAssistantDisplayName("a".repeat(40)).length, companionMod.ASSISTANT_CUSTOM_NAME_MAX_LEN);
 
-    // Verify all 25 bundled animated WebP clips + key static posters exist and have valid headers
+    // Verify all 18 bundled full-color animated WebP clips + static posters exist and have valid headers
     const requiredWebps = [
-      "assets/companions/motion/xiaoyang-ink/idle.webp",
-      "assets/companions/motion/xiaoyang-ink/thinking.webp",
-      "assets/companions/motion/xiaoyang-ink/happy.webp",
-      "assets/companions/motion/xiaoyang-ink/listening.webp",
-      "assets/companions/motion/xiaoyang-ink/greeting.webp",
-      "assets/companions/motion/xiaoyang-ink/searching.webp",
-      "assets/companions/motion/xiaoyang-ink/coding.webp",
-      "assets/companions/motion/xiaoyang-ink/schedule.webp",
-      "assets/companions/motion/xiaoyang-ink/alert.webp",
-      "assets/companions/motion/xiaoyang-ink/sleepy.webp",
       "assets/companions/motion/xiaoyang-color/idle.webp",
       "assets/companions/motion/xiaoyang-color/thinking.webp",
       "assets/companions/motion/xiaoyang-color/happy.webp",
+      "assets/companions/motion/xiaoyang-night/idle.webp",
+      "assets/companions/motion/xiaoyang-night/thinking.webp",
+      "assets/companions/motion/xiaoyang-night/happy.webp",
       "assets/companions/motion/kuro-cat/idle.webp",
       "assets/companions/motion/kuro-cat/thinking.webp",
       "assets/companions/motion/kuro-cat/happy.webp",
@@ -325,7 +318,8 @@ describe("0328-2: Living dynamic companion, 12-mood negation guards, notice isol
       "assets/companions/motion/panda-ops/idle.webp",
       "assets/companions/motion/panda-ops/thinking.webp",
       "assets/companions/motion/panda-ops/happy.webp",
-      "assets/companions/posters/xiaoyang-ink.webp",
+      "assets/companions/color-xiaoyang/default.webp",
+      "assets/companions/posters/xiaoyang-night.webp",
       "assets/companions/posters/kuro-cat.webp",
       "assets/companions/posters/shiba-dev.webp",
       "assets/companions/posters/fox-architect.webp",

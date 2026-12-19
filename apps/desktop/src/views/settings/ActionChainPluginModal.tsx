@@ -31,6 +31,8 @@ import {
   PocketSwitch,
   useToast,
 } from "../../components/PocketUI";
+import { assetUrl } from "../../lib/bridge";
+import { CAPABILITY_PLUGIN_AVATAR_ASSETS } from "../../lib/extensions";
 import {
   runActionChainLiveSelfTest,
   type ActionChainSelfTestReport,
@@ -150,8 +152,14 @@ export function ActionChainPluginPanel({
         {/* 1. Plugin lifecycle & toggle */}
         <div className="ac-modal-status-bar">
           <div className="ac-modal-status-copy">
-            <span className="ac-modal-icon" aria-hidden="true">
-              <Zap size={16} />
+            <span className="ac-modal-icon" style={{ backgroundColor: "#FFFFFF", overflow: "hidden", padding: 0 }} aria-hidden="true">
+              <img
+                src={assetUrl(CAPABILITY_PLUGIN_AVATAR_ASSETS["action-chain"])}
+                alt=""
+                width={32}
+                height={32}
+                style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+              />
             </span>
             <div className="ac-modal-status-text">
               <div className="ac-modal-status-head">

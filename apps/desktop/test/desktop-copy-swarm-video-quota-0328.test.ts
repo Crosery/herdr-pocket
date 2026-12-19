@@ -229,34 +229,19 @@ test("FEAT-COMPANION-VEO-VIDEO-01: Real Veo videos power ALL 8 curated companion
     false,
     "companion roster must not use third-party brand name 豆包",
   );
-  assert.equal(resolveCompanionCharacter("xiaoyang-ink-pocket-wave").name, "云朵");
+  assert.equal(resolveCompanionCharacter("xiaoyang-ink-pocket-wave").id, "xiaoyang-color");
+  assert.equal(resolveCompanionCharacter("xiaoyang-ink").id, "xiaoyang-color");
 
-  // Protected test invariant preserved: xiaoyang default option keeps resolveAssistantMotionAsset null
-  assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), null);
-
-  // Slot 1 (xiaoyang): close-up monochrome ink sheep clips only (never jumps to pocket greeting.mp4 or full-body scenes)
-  const expectedMoodVideos: ReadonlyArray<[Parameters<typeof resolveCompanionMoodMotionVideo>[1], string]> = [
-    ["idle", "motion/xiaoyang-ink/idle.mp4"],
-    ["greeting", "motion/xiaoyang-ink/happy.mp4"],
-    ["happy", "motion/xiaoyang-ink/happy.mp4"],
-    ["listening", "motion/xiaoyang-ink/listening.mp4"],
-    ["thinking", "motion/xiaoyang-ink/thinking.mp4"],
-    ["searching", "motion/xiaoyang-ink/thinking.mp4"],
-    ["coding", "motion/xiaoyang-ink/thinking.mp4"],
-    ["schedule", "motion/xiaoyang-ink/listening.mp4"],
-    ["alert", "motion/xiaoyang-ink/thinking.mp4"],
-    ["sleepy", "motion/xiaoyang-ink/idle.mp4"],
-  ];
-  for (const [mood, expected] of expectedMoodVideos) {
-    assert.equal(resolveCompanionMoodMotionVideo("xiaoyang", mood), expected, `mood ${mood} should map to ${expected}`);
-    assert.equal(resolveCompanionMoodMotionVideo("xiaoyang", mood, { staticOnly: true }), null);
-    const absPath = resolve(DESKTOP_ROOT, "public/assets", expected);
-    assert.ok(readFileSync(absPath).byteLength > 10_000, `${expected} must exist as a real non-empty Veo MP4`);
-  }
-
-  // Batch 2: All 5 remaining animal/color companions + 云朵 wired to real non-empty Veo MP4 clips
-  const batch2Companions = ["xiaoyang-color", "kuro-cat", "shiba-dev", "fox-architect", "panda-ops"] as const;
-  for (const id of batch2Companions) {
+  // All 6 full-color companions are wired to real non-empty Veo MP4 clips and pause cleanly when staticOnly=true
+  const allFullColorCompanions = [
+    "xiaoyang-color",
+    "xiaoyang-night",
+    "kuro-cat",
+    "shiba-dev",
+    "fox-architect",
+    "panda-ops",
+  ] as const;
+  for (const id of allFullColorCompanions) {
     for (const [mood, clipName] of [
       ["idle", "idle.mp4"],
       ["thinking", "thinking.mp4"],
@@ -278,7 +263,7 @@ test("FEAT-COMPANION-VEO-VIDEO-01: Real Veo videos power ALL 8 curated companion
     }
   }
 
-  // Every single one of the 8 curated companions resolves a live motion clip when active and null when staticOnly
+  // Every single one of the 6 full-color companions resolves a live motion clip when active and null when staticOnly
   for (const ch of COMPANION_CHARACTERS) {
     const idleClip = resolveCompanionMoodMotionVideo(ch.id, "idle");
     const thinkingClip = resolveCompanionMoodMotionVideo(ch.id, "thinking");
@@ -519,7 +504,8 @@ test("BUG-DESKTOP-QR-PAIR-AUTO-DISMISS-01 (1797258953618-2.jpg): QR Pair modal s
 test("FEAT-DESKTOP-NAMING-AND-AVATAR-GRID-POLISH-01: default 小羊 + customizable nickname, nameless 8-avatar grid, and plain Chinese trace labels", () => {
   // 1) Default companion name is 小羊, 阿狐 softened to 小狐, zero 阿墨/阿狐 left in catalog
   assert.equal(DEFAULT_ASSISTANT_CUSTOM_NAME, "小羊");
-  assert.equal(resolveCompanionCharacter("xiaoyang").name, "小羊");
+  assert.equal(resolveCompanionCharacter("xiaoyang-color").name, "绵绵");
+  assert.equal(resolveCompanionCharacter("xiaoyang").id, "xiaoyang-color");
   assert.equal(resolveCompanionCharacter("fox-architect").name, "小狐");
   for (const ch of COMPANION_CHARACTERS) {
     assert.notEqual(ch.name, "阿墨");

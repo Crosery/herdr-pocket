@@ -80,6 +80,7 @@ import {
   isAiBrowserPlugin,
   isComputerUsePlugin,
   pluginStore,
+  resolveCapabilityPluginAvatarAsset,
   resolvePluginCardStatusBadge,
   resolvePluginUpstream,
   setInstalledPluginEnabled,
@@ -1224,22 +1225,33 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     className={`ts-card is-unified${item.installed ? " is-active" : ""}`}
                   >
                     <div className="ts-uni-top">
-                      {isAiBrowser || isComputerUse ? (
-                        <span className="ink-scene-badge is-sm" aria-hidden="true">
-                          <img
-                            src={assetUrl(resolveInkSceneArt(isAiBrowser ? "browser" : "command").asset)}
-                            alt=""
-                            width={32}
-                            height={32}
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        </span>
-                      ) : (
-                        <span className="ext-plugin-icon is-uni" aria-hidden="true">
-                          <Icon size={17} />
-                        </span>
-                      )}
+                      {(() => {
+                        const pluginAvatar = resolveCapabilityPluginAvatarAsset(item);
+                        if (pluginAvatar) {
+                          return (
+                            <span
+                              className="ink-scene-badge is-sm"
+                              style={{ backgroundColor: "#FFFFFF" }}
+                              data-plugin-avatar={pluginAvatar}
+                              aria-hidden="true"
+                            >
+                              <img
+                                src={assetUrl(pluginAvatar)}
+                                alt=""
+                                width={32}
+                                height={32}
+                                loading="lazy"
+                                decoding="async"
+                              />
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="ext-plugin-icon is-uni" aria-hidden="true">
+                            <Icon size={17} />
+                          </span>
+                        );
+                      })()}
                       <div className="ts-uni-meta">
                         <div className="ts-card-title">
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
@@ -1402,22 +1414,33 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}
                   >
                     <div className="ext-plugin-top">
-                      {isAiBrowser || isComputerUse ? (
-                        <span className="ink-scene-badge is-sm" aria-hidden="true">
-                          <img
-                            src={assetUrl(resolveInkSceneArt(isAiBrowser ? "browser" : "command").asset)}
-                            alt=""
-                            width={32}
-                            height={32}
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        </span>
-                      ) : (
-                        <span className="ext-plugin-icon" aria-hidden="true">
-                          <Icon size={16} />
-                        </span>
-                      )}
+                      {(() => {
+                        const pluginAvatar = resolveCapabilityPluginAvatarAsset(item);
+                        if (pluginAvatar) {
+                          return (
+                            <span
+                              className="ink-scene-badge is-sm"
+                              style={{ backgroundColor: "#FFFFFF" }}
+                              data-plugin-avatar={pluginAvatar}
+                              aria-hidden="true"
+                            >
+                              <img
+                                src={assetUrl(pluginAvatar)}
+                                alt=""
+                                width={32}
+                                height={32}
+                                loading="lazy"
+                                decoding="async"
+                              />
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="ext-plugin-icon" aria-hidden="true">
+                            <Icon size={16} />
+                          </span>
+                        );
+                      })()}
                       <div className="ext-plugin-meta">
                         <div className="ext-plugin-title">
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>

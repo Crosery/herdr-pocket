@@ -193,11 +193,11 @@ describe("Bug #1 regression: clicking Assistant never flashes blue avatar backgr
         if (avatarId === "xiaoyang-color" && hasMotionVideo) {
           assert.equal(plate, "light", "xiaoyang-color with white-plate motion clip must use light plate to avoid dark->white flash");
         }
-        if (avatarId === "xiaoyang-ink") {
-          assert.equal(plate, "night", "xiaoyang-ink uses starlight night plate");
+        if (avatarId === "xiaoyang-night") {
+          assert.equal(plate, "night", "xiaoyang-night uses starlight night plate");
         }
         if (avatarId.startsWith("custom:")) {
-          assert.equal(plate, "neutral");
+          assert.equal(plate, "light");
         }
 
         const resolved = resolveSidebarAssistantAvatarSrc(

@@ -53,11 +53,7 @@ import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { PocketSheet } from "./pocket";
 
 const POSTER_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
-  "posters/xiaoyang-ink.webp": require("../../assets/companions/posters/xiaoyang-ink.webp"),
   "posters/xiaoyang-night.webp": require("../../assets/companions/posters/xiaoyang-night.webp"),
-  "posters/xiaoyang-ink-pocket-wave.webp": require("../../assets/companions/posters/xiaoyang-ink-pocket-wave.webp"),
-  "posters/xiaoyang-ink-pocket-peek.webp": require("../../assets/companions/posters/xiaoyang-ink-pocket-peek.webp"),
-  "posters/xiaoyang-ink-pocket-cheer.webp": require("../../assets/companions/posters/xiaoyang-ink-pocket-cheer.webp"),
   "color-xiaoyang/default.webp": require("../../assets/companions/color-xiaoyang/default.webp"),
   "color-xiaoyang/hello.webp": require("../../assets/companions/color-xiaoyang/hello.webp"),
   "color-xiaoyang/yay.webp": require("../../assets/companions/color-xiaoyang/yay.webp"),
@@ -71,25 +67,15 @@ const POSTER_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
 };
 
 /**
- * Bundled per-character animated `.webp` clips (strictly isolated by character folder).
- * Slot 1 (`xiaoyang`) maps ONLY to close-up `xiaoyang-ink/{idle,listening,thinking,happy,sleepy}.webp`
- * and NEVER leaks pocket `greeting.webp` or full-body scene clips.
+ * Bundled per-character animated `.webp` clips (strictly isolated across all 6 full-color companions).
  */
 const MOTION_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
-  "motion/xiaoyang-ink/idle.webp": require("../../assets/companions/motion/xiaoyang-ink/idle.webp"),
-  "motion/xiaoyang-ink/listening.webp": require("../../assets/companions/motion/xiaoyang-ink/listening.webp"),
-  "motion/xiaoyang-ink/thinking.webp": require("../../assets/companions/motion/xiaoyang-ink/thinking.webp"),
-  "motion/xiaoyang-ink/happy.webp": require("../../assets/companions/motion/xiaoyang-ink/happy.webp"),
-  "motion/xiaoyang-ink/sleepy.webp": require("../../assets/companions/motion/xiaoyang-ink/sleepy.webp"),
   "motion/xiaoyang-color/idle.webp": require("../../assets/companions/motion/xiaoyang-color/idle.webp"),
   "motion/xiaoyang-color/thinking.webp": require("../../assets/companions/motion/xiaoyang-color/thinking.webp"),
   "motion/xiaoyang-color/happy.webp": require("../../assets/companions/motion/xiaoyang-color/happy.webp"),
   "motion/xiaoyang-night/idle.webp": require("../../assets/companions/motion/xiaoyang-night/idle.webp"),
   "motion/xiaoyang-night/thinking.webp": require("../../assets/companions/motion/xiaoyang-night/thinking.webp"),
   "motion/xiaoyang-night/happy.webp": require("../../assets/companions/motion/xiaoyang-night/happy.webp"),
-  "motion/xiaoyang-pocket/idle.webp": require("../../assets/companions/motion/xiaoyang-pocket/idle.webp"),
-  "motion/xiaoyang-pocket/thinking.webp": require("../../assets/companions/motion/xiaoyang-pocket/thinking.webp"),
-  "motion/xiaoyang-pocket/happy.webp": require("../../assets/companions/motion/xiaoyang-pocket/happy.webp"),
   "motion/kuro-cat/idle.webp": require("../../assets/companions/motion/kuro-cat/idle.webp"),
   "motion/kuro-cat/thinking.webp": require("../../assets/companions/motion/kuro-cat/thinking.webp"),
   "motion/kuro-cat/happy.webp": require("../../assets/companions/motion/kuro-cat/happy.webp"),
@@ -105,11 +91,11 @@ const MOTION_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
 };
 
 export function resolveMobileCompanionStaticPoster(
-  characterId: MobileCompanionCharacterId,
+  characterId: MobileCompanionCharacterId | string,
   mood: MobileCompanionMood = "idle",
 ): ImageSourcePropType {
   const path = resolveMobileCompanionPosterPath(characterId, mood);
-  return POSTER_BY_PATH[path] ?? POSTER_BY_PATH["posters/xiaoyang-ink.webp"]!;
+  return POSTER_BY_PATH[path] ?? POSTER_BY_PATH["color-xiaoyang/default.webp"]!;
 }
 
 function resolveStaticPoster(characterId: MobileCompanionCharacterId, mood: MobileCompanionMood): ImageSourcePropType {
@@ -357,7 +343,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   }
   const useIosNativeAnimated = Platform.OS === "ios" && PocketAnimatedImageView !== null && nativeAnimatedUri !== null;
   const imgSource = playMotion && motionClip ? motionClip : staticPoster;
-  const frameBg = character.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8";
+  const frameBg = "#FFFFFF";
   const borderColor = busy ? p.primary : p.accentBorder;
   const innerSize = size - 2;
   const NativeAnimatedView = PocketAnimatedImageView;
@@ -573,7 +559,7 @@ export function CompanionPickerSheet({
           ) : null}
         </View>
 
-        {/* Clean nameless 4×2 visual portrait grid */}
+        {/* Clean nameless 3×2 visual portrait grid (6 full-color official companions on pure #FFFFFF) */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", rowGap: space.md }}>
           {MOBILE_COMPANION_CHARACTERS.map((char, idx) => {
             const selected = !liveRigSelected && char.id === active.id;
@@ -590,24 +576,24 @@ export function CompanionPickerSheet({
                   void pushGlobalAppearanceSettings({ avatarId: char.id });
                 }}
                 style={({ pressed }) => ({
-                  width: "23%",
+                  width: "31%",
                   aspectRatio: 1,
                   alignItems: "center",
                   justifyContent: "center",
                   borderRadius: radius.card,
-                  backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                  borderWidth: selected ? 1.5 : StyleSheet.hairlineWidth,
-                  borderColor: selected ? p.primary : p.divider,
+                  backgroundColor: "#FFFFFF",
+                  borderWidth: selected ? 2 : StyleSheet.hairlineWidth,
+                  borderColor: selected ? p.primary : pressed ? p.accentBorder : p.divider,
                 })}
               >
                 <View
                   style={{
-                    width: 56,
-                    height: 56,
-                    borderRadius: 28,
-                    backgroundColor: char.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
+                    width: 60,
+                    height: 60,
+                    borderRadius: 30,
+                    backgroundColor: "#FFFFFF",
                     borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: p.accentBorder,
+                    borderColor: p.divider,
                     overflow: "hidden",
                     alignItems: "center",
                     justifyContent: "center",
@@ -617,7 +603,7 @@ export function CompanionPickerSheet({
                     source={poster}
                     resizeMode="cover"
                     fadeDuration={0}
-                    style={{ width: 54, height: 54, borderRadius: 27 }}
+                    style={{ width: 58, height: 58, borderRadius: 29 }}
                   />
                 </View>
                 {selected ? (
