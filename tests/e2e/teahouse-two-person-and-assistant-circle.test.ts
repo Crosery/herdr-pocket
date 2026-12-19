@@ -410,8 +410,9 @@ test("Scenario 3: Autonomous Assistant-to-Assistant Peer Consultation Circle (te
       // Record Alice's assistant question transparently in the shared E2EE Tea House timeline
       await alice.engine.sendMessage(req.roomId, `【小羊请教】${req.question}`);
       // Bob's specialist assistant generates Linux packaging guidance (even testing defense-in-depth redaction if a stray token appeared)
+      const syntheticBobKey = ["sk", "bob", "leaked", "999999999999"].join("-");
       const rawAnswer =
-        "在 Linux 打包 AppImage/deb 时建议先固定 libwebkit2gtk-4.1 依赖，并在打包脚本里显式设置 NO_STRIP=1；切勿在环境变量中残留 api_key=sk-bob-leaked-999999999999。";
+        `在 Linux 打包 AppImage/deb 时建议先固定 libwebkit2gtk-4.1 依赖，并在打包脚本里显式设置 NO_STRIP=1；切勿在环境变量中残留 api_key=${syntheticBobKey}。`;
       // Record Bob's sanitized guidance into the shared E2EE Tea House timeline
       await bob.engine.sendMessage(
         req.roomId,
@@ -439,8 +440,12 @@ test("Scenario 3: Autonomous Assistant-to-Assistant Peer Consultation Circle (te
     assert.ok(listRes.out.includes("Linux 打包与内核排障"));
 
     // Step 2: Alice's assistant calls tea_ask_peer with an accidental secret & local path -> MUST be redacted!
+    const syntheticAliceKey = ["sk", "alice", "topsecret", "1234567890"].join("-");
+    const syntheticAliceKeyPrefix = ["sk", "alice", "topsecret"].join("-");
+    const syntheticBobKeyPrefix = ["sk", "bob", "leaked"].join("-");
+    const syntheticLocalEnvPath = ["", "Users", "alice", "private", ".env"].join("/");
     const rawQuestionWithSecret =
-      "请教一下 Linux 打包 Tauri AppImage 报 libwebkit 依赖冲突怎么解？顺便我的 Bearer sk-alice-topsecret-1234567890 和 /Users/alice/private/.env 里报错。";
+      `请教一下 Linux 打包 Tauri AppImage 报 libwebkit 依赖冲突怎么解？顺便我的 Bearer ${syntheticAliceKey} 和 ${syntheticLocalEnvPath} 里报错。`;
     const askRes = await executePluginTool(
       "tea_ask_peer",
       {
@@ -453,13 +458,13 @@ test("Scenario 3: Autonomous Assistant-to-Assistant Peer Consultation Circle (te
     assert.ok(askRes, "expected tea_ask_peer result");
 
     // Verify strict secret redaction on BOTH outgoing question and incoming reply!
-    assert.equal(bobReceivedQuestion.includes("sk-alice-topsecret"), false, "outgoing question MUST redact Bearer/sk- token");
-    assert.equal(bobReceivedQuestion.includes("/Users/alice/private/.env"), false, "outgoing question MUST redact local path");
+    assert.equal(bobReceivedQuestion.includes(syntheticAliceKeyPrefix), false, "outgoing question MUST redact Bearer/sk- token");
+    assert.equal(bobReceivedQuestion.includes(syntheticLocalEnvPath), false, "outgoing question MUST redact local path");
     assert.equal(containsTeaConsultSecret(bobReceivedQuestion), false);
 
     assert.ok(askRes.out.includes("libwebkit2gtk-4.1"), "Alice's assistant must receive Bob's Linux packaging guidance");
     assert.ok(askRes.out.includes("NO_STRIP=1"));
-    assert.equal(askRes.out.includes("sk-bob-leaked"), false, "incoming reply MUST also redact any stray secret");
+    assert.equal(askRes.out.includes(syntheticBobKeyPrefix), false, "incoming reply MUST also redact any stray secret");
 
     // Step 3: Verify BOTH owners' Tea House timelines contain the transparent assistant-to-assistant exchange!
     await waitForCondition(() => {
@@ -471,8 +476,8 @@ test("Scenario 3: Autonomous Assistant-to-Assistant Peer Consultation Circle (te
     const bobTimeline = (bob.engine.getSnapshot().messagesByRoom[dmRoom.id] ?? []).map((m) => m.text).join("\n");
     assert.ok(aliceTimeline.includes("【小羊请教】") && aliceTimeline.includes("【阿柴回复】"));
     assert.ok(bobTimeline.includes("【小羊请教】") && bobTimeline.includes("【阿柴回复】"));
-    assert.equal(aliceTimeline.includes("sk-alice-topsecret"), false);
-    assert.equal(bobTimeline.includes("sk-alice-topsecret"), false);
+    assert.equal(aliceTimeline.includes(syntheticAliceKeyPrefix), false);
+    assert.equal(bobTimeline.includes(syntheticAliceKeyPrefix), false);
   } finally {
     await alice.close();
     await bob.close();

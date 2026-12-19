@@ -161,11 +161,14 @@ describe("ACP tool-step metadata transparency, per-turn merge, and secret redact
   });
 
   test("redactAcpToolSecrets scrubs Bearer, sk-, AIza, ghp_, JWT, URL credentials, and secret key-value fields", () => {
+    const fakeSkProj = ["sk", "proj", "abc1234567890xyz999"].join("-");
+    const fakeAiza = ["AIza", "SyDemoSecretKey123456789012345"].join("");
+    const fakeGhp = ["ghp", "1234567890abcdef1234567890"].join("_");
     const secretSamples = [
       "Bearer abcdef1234567890_secret",
-      "sk-proj-abc1234567890xyz999",
-      "AIzaSyDemoSecretKey123456789012345",
-      "ghp_1234567890abcdef1234567890",
+      fakeSkProj,
+      fakeAiza,
+      fakeGhp,
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzIn0.sig123456",
       "superSecretPass99",
       "my_private_token_value",
@@ -189,9 +192,9 @@ describe("ACP tool-step metadata transparency, per-turn merge, and secret redact
       toolCallId: "c_sec",
       title: "api_call",
       rawInput: {
-        api_key: "sk-live-neverleakthisvalue12345",
+        api_key: ["sk", "live", "neverleakthisvalue12345"].join("-"),
         password: "ultra_secret_password",
-        token: "ghp_neverleakthispat123456789",
+        token: ["ghp", "neverleakthispat123456789"].join("_"),
         endpoint: "https://pocket.example.com/status",
       },
     });
