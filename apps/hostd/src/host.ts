@@ -8296,6 +8296,8 @@ export class Host {
                     ...(step.title ? { title: step.title } : {}),
                     ...(step.kind ? { toolKind: step.kind } : {}),
                     ...(step.status ? { status: step.status } : {}),
+                    ...(step.detail ? { detail: step.detail } : {}),
+                    ...(step.toolName ? { toolName: step.toolName } : {}),
                   },
                 });
               },

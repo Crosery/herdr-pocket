@@ -11,6 +11,7 @@ import {
   isDangerousToolForFullAuto,
   pickAutoAllowOptionId,
 } from "./acpToolPolicy.ts";
+import { extractAcpToolStepMeta, mergeAcpToolStep } from "./acpToolStepMeta.ts";
 export { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId };
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
@@ -235,7 +236,14 @@ export interface AcpRunnerDeps {
   sessions?: readonly AcpSavedSession[];
   onSessionsChange?: (sessions: AcpSavedSession[]) => void;
 }
-export interface AcpToolStep { toolCallId: string; title?: string; kind?: string; status?: string }
+export interface AcpToolStep {
+  toolCallId: string;
+  title?: string;
+  kind?: string;
+  status?: string;
+  detail?: string;
+  toolName?: string;
+}
 export interface AcpStatus {
   type: "attempt" | "cooldown" | "fallback" | "ready" | "update" | "permission_required" | "done";
   harness: AcpHarnessId;
@@ -1444,7 +1452,7 @@ async function probeCliModelsFallback(
 }
 
 function toolStep(tool: Json): AcpToolStep {
-  return { toolCallId: string(tool.toolCallId) ?? "", kind: string(tool.kind), title: string(tool.title), status: string(tool.status) };
+  return extractAcpToolStepMeta(tool);
 }
 
 function withinProject(path: unknown, cwd: string): boolean {
@@ -1479,6 +1487,8 @@ interface Turn {
   text: string;
   bytes: number;
   steps: string[];
+  toolStepsById: Map<string, AcpToolStep>;
+  recordedStepIds: Set<string>;
   unsafeToRetry: boolean;
   permission?: AcpToolStep;
   firstToken?: NodeJS.Timeout;
@@ -1828,11 +1838,21 @@ class AcpSession {
     } else if (kind === "tool_call" || kind === "tool_call_update") {
       clearTimeout(turn.firstToken);
       if (!safeTool(update, this.cwd)) turn.unsafeToRetry = true;
-      const step = toolStep(update);
-      if (step.title && turn.steps.length < this.wire.limits.maxSteps) {
-        turn.bytes += Buffer.byteLength(step.title);
+      const incoming = toolStep(update);
+      const stepId = incoming.toolCallId;
+      const step = mergeAcpToolStep(stepId ? turn.toolStepsById.get(stepId) : undefined, incoming);
+      if (stepId) {
+        turn.toolStepsById.set(stepId, step);
+      }
+      const stepLabel =
+        step.title && step.detail && !step.title.includes(step.detail)
+          ? `${step.title}: ${step.detail}`
+          : (step.title ?? step.toolName);
+      if (stepLabel && (!stepId || !turn.recordedStepIds.has(stepId)) && turn.steps.length < this.wire.limits.maxSteps) {
+        turn.bytes += Buffer.byteLength(stepLabel);
         if (turn.bytes > this.wire.limits.maxOutputBytes) return this.wire.interrupt("output_limit", this.sessionId);
-        turn.steps.push(step.title);
+        turn.steps.push(stepLabel);
+        if (stepId) turn.recordedStepIds.add(stepId);
       }
       turn.request.onToolStep?.(step);
     } else turn.notify({ type: "update", update: kind });
@@ -2420,7 +2440,18 @@ export class AcpAssistantRunner {
           }
           this.cooling.delete(key);
           notify({ type: attempted.length ? "fallback" : "attempt", reason: fallbackReason });
-          const turn: Turn = { id: randomUUID(), request, signal, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
+          const turn: Turn = {
+            id: randomUUID(),
+            request,
+            signal,
+            notify,
+            text: "",
+            bytes: 0,
+            steps: [],
+            toolStepsById: new Map(),
+            recordedStepIds: new Set(),
+            unsafeToRetry: false,
+          };
           try {
             const session = await this.attach(slot, {
               ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,
