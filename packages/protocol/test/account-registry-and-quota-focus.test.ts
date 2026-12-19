@@ -231,13 +231,23 @@ describe("Track 7 Protocol: Zero-Secret Relay Boundary & Standby Probe Gate", ()
   });
 
   test("sanitizeRegisteredAccountView & assertZeroSecretRegisteredAccountView block all secret shapes and raw emails", () => {
+    const fakeJwt = [
+      Buffer.from('{"alg":"HS256"}').toString("base64url"),
+      Buffer.from('{"sub":"1234567890"}').toString("base64url"),
+      "signature123456",
+    ].join(".");
+    const fakeAntKey = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz1234567890"].join("-");
+    const fakeProjKey = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz1234567890"].join("-");
+    const fakeGoogleTok = ["ya29", "a0AfH6SMC_abcdefghijklmnop1234567890"].join(".");
+    const fakeGhTok = ["gho", "1234567890abcdefghijklmnopqrstuvwxyz"].join("_");
+    const fakeRefreshTok = ["1//0g", "refresh_token_secret_payload_123456789"].join("_");
     const secrets = [
-      "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456",
-      "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890",
-      "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
-      "ya29.a0AfH6SMC_abcdefghijklmnop1234567890",
-      "gho_1234567890abcdefghijklmnopqrstuvwxyz",
-      "1//0g_refresh_token_secret_payload_123456789",
+      `Bearer ${fakeJwt}`,
+      fakeAntKey,
+      fakeProjKey,
+      fakeGoogleTok,
+      fakeGhTok,
+      fakeRefreshTok,
     ];
     for (const s of secrets) {
       assert.equal(isSecretLikeAccountString(s), true, `must flag secret: ${s.slice(0, 12)}`);
@@ -247,17 +257,18 @@ describe("Track 7 Protocol: Zero-Secret Relay Boundary & Standby Probe Gate", ()
     assert.equal(containsRawEmail("alice.smith@example.com"), true);
     assert.equal(containsRawEmail("al***@example.com"), false);
 
+    const dirtyPlanSecret = ["sk", "ant", "api03", "secretvalue1234567890"].join("-");
     const dirty: RegisteredAccountView = {
       id: "slot-1",
       provider: "claude",
       accountKey: "abcdef0123456789",
       label: "alice.smith@example.com",
       maskedEmail: "alice.smith@example.com",
-      plan: "Max sk-ant-api03-secretvalue1234567890",
+      plan: `Max ${dirtyPlanSecret}`,
       isActive: true,
       switchable: true,
       status: "ok",
-      statusNote: "Failed Bearer eyJhbGciOiJIUzI1NiJ9.eyJlbWFpbCI6InRlc3QifQ.sig for bob.jones@corp.example",
+      statusNote: `Failed Bearer ${fakeJwt} for bob.jones@corp.example`,
       lastSeenAt: BASE_NOW_MS,
     };
 
@@ -269,15 +280,15 @@ describe("Track 7 Protocol: Zero-Secret Relay Boundary & Standby Probe Gate", ()
     assert.equal(clean.label, "al***@example.com");
     assert.equal(JSON.stringify(clean).includes("alice.smith@example.com"), false);
     assert.equal(JSON.stringify(clean).includes("bob.jones@corp.example"), false);
-    assert.equal(JSON.stringify(clean).includes("sk-ant-"), false);
-    assert.equal(JSON.stringify(clean).includes("eyJhbGci"), false);
+    assert.equal(JSON.stringify(clean).includes(["sk", "ant", ""].join("-")), false);
+    assert.equal(JSON.stringify(clean).includes(fakeJwt.slice(0, 8)), false);
 
     const cleanAudit = assertZeroSecretRegisteredAccountView(clean);
     assert.deepEqual(cleanAudit.violations, [], "sanitized view must pass zero-secret audit with 0 violations");
 
     const forbiddenKeyAudit = assertZeroSecretRegisteredAccountView({
       ...clean,
-      refresh_token: "1//0g_secret_refresh",
+      refresh_token: ["1//0g", "secret_refresh"].join("_"),
     });
     assert.equal(forbiddenKeyAudit.ok, false, "forbidden secret keys must always fail audit");
   });

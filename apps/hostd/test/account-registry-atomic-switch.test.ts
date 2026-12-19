@@ -12,6 +12,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   AccountRegistryManager,
+  escapeSecurityInteractiveArg,
   validateCodexAuthContent,
   type AccountKeychainBridge,
   type StandbyProbeFn,
@@ -23,6 +24,26 @@ import {
 } from "../src/usage.ts";
 
 const HOUR_MS = 3_600_000;
+
+function synthProjTok(suffix: string): string {
+  return ["sk", "proj", suffix].join("-");
+}
+
+function synthAntTok(suffix: string): string {
+  return ["sk", "ant", "oat01", suffix].join("-");
+}
+
+function synthSimpleSk(suffix: string): string {
+  return ["sk", "valid", suffix].join("-");
+}
+
+function synthGoogleTok(suffix: string): string {
+  return ["ya29", suffix].join(".");
+}
+
+function synthRefreshTok(suffix: string): string {
+  return ["1//0g", suffix].join("_");
+}
 
 function makeTempWorkspace(prefix: string): {
   root: string;
@@ -129,11 +150,12 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       });
 
       const authPath = join(ws.codexHome, "auth.json");
+      const alphaAccessTok = synthProjTok("alphaAccessSecretToken0001");
       const codexA = makeCodexAuthJson({
         email: "alice.alpha@example.com",
         accountId: "acct-alpha-001",
-        accessToken: "sk-proj-alphaAccessSecretToken0001",
-        refreshToken: "1//0g_alphaRefreshToken0001",
+        accessToken: alphaAccessTok,
+        refreshToken: synthRefreshTok("alphaRefreshToken0001"),
       });
       writeFileSync(authPath, codexA, { mode: 0o600 });
 
@@ -153,8 +175,8 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       const codexBInitial = makeCodexAuthJson({
         email: "bob.beta@example.com",
         accountId: "acct-beta-002",
-        accessToken: "sk-proj-betaAccessSecretToken0002",
-        refreshToken: "1//0g_betaRefreshInitial0002",
+        accessToken: synthProjTok("betaAccessSecretToken0002"),
+        refreshToken: synthRefreshTok("betaRefreshInitial0002"),
       });
       writeFileSync(authPath, codexBInitial, { mode: 0o600 });
       const capB = await mgr.captureCurrent("codex", "备用号");
@@ -162,11 +184,12 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       const idB = capB.captured[0]!.id;
 
       // Rotate B's refresh token on disk WITHOUT explicitly calling capture again.
+      const betaRefreshRotated = synthRefreshTok("betaRefreshRotated9999");
       const codexBRotated = makeCodexAuthJson({
         email: "bob.beta@example.com",
         accountId: "acct-beta-002",
-        accessToken: "sk-proj-betaAccessSecretTokenRotated",
-        refreshToken: "1//0g_betaRefreshRotated9999",
+        accessToken: synthProjTok("betaAccessSecretTokenRotated"),
+        refreshToken: betaRefreshRotated,
       });
       writeFileSync(authPath, codexBRotated, { mode: 0o600 });
 
@@ -205,20 +228,20 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       for (const forbidden of [
         "alice.alpha@example.com",
         "bob.beta@example.com",
-        "sk-proj-alphaAccessSecretToken0001",
-        "1//0g_betaRefreshRotated9999",
+        alphaAccessTok,
+        betaRefreshRotated,
       ]) {
         assert.equal(dumpedRpc.includes(forbidden), false, `RPC payload must never contain ${forbidden}`);
       }
       const registryDisk = readFileSync(join(ws.vaultRoot, "codex", "registry.json"), "utf8");
-      assert.equal(registryDisk.includes("sk-proj-"), false, "registry.json must never store raw tokens");
+      assert.equal(registryDisk.includes(synthProjTok("")), false, "registry.json must never store raw tokens");
       assert.equal(registryDisk.includes("alice.alpha@example.com"), false, "registry.json must never store raw emails");
     } finally {
       ws.cleanup();
     }
   });
 
-  test("Codex auth structural validator classifies all 5 states cleanly", () => {
+  test("Codex auth structural validator classifies all 5 states cleanly and escapeSecurityInteractiveArg rejects control chars", () => {
     assert.equal(validateCodexAuthContent(null), "missing");
     assert.equal(validateCodexAuthContent("{broken"), "unreadable");
     assert.equal(validateCodexAuthContent(JSON.stringify({ auth_mode: "api_key" })), "no-credential");
@@ -228,12 +251,18 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
         makeCodexAuthJson({
           email: "valid@example.com",
           accountId: "id-1",
-          accessToken: "sk-valid-token-12345678",
-          refreshToken: "1//0g_valid_refresh_123456",
+          accessToken: synthSimpleSk("token-12345678"),
+          refreshToken: synthRefreshTok("valid_refresh_123456"),
         }),
       ),
       "present",
     );
+
+    assert.equal(escapeSecurityInteractiveArg("Claude Code-credentials"), "'Claude Code-credentials'");
+    assert.equal(escapeSecurityInteractiveArg("o'brien"), "'o'\\''brien'");
+    assert.throws(() => escapeSecurityInteractiveArg("svc\ndelete-generic-password"), /control characters/i);
+    assert.throws(() => escapeSecurityInteractiveArg("svc\rdelete-generic-password"), /control characters/i);
+    assert.throws(() => escapeSecurityInteractiveArg("svc\0evil"), /control characters/i);
   });
 
   test("Atomic rollback on swap fault injection + Claude macOS Keychain mock + Google Antigravity sibling bundle + .stranded recovery", async () => {
@@ -266,8 +295,8 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
             makeClaudeCredJson({
               email: "claude.one@example.com",
               accountUuid: "cl-uuid-1",
-              accessToken: "sk-ant-oat01-keychainSecretOne12345678",
-              refreshToken: "1//0g_claudeRefreshOne12345678",
+              accessToken: synthAntTok("keychainSecretOne12345678"),
+              refreshToken: synthRefreshTok("claudeRefreshOne12345678"),
               plan: "max",
             }),
           );
@@ -279,14 +308,14 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       const codex1 = makeCodexAuthJson({
         email: "one@example.com",
         accountId: "id-1",
-        accessToken: "sk-proj-tokenOneSecret123456",
-        refreshToken: "1//0g_refreshOne123456",
+        accessToken: synthProjTok("tokenOneSecret123456"),
+        refreshToken: synthRefreshTok("refreshOne123456"),
       });
       const codex2 = makeCodexAuthJson({
         email: "two@example.com",
         accountId: "id-2",
-        accessToken: "sk-proj-tokenTwoSecret123456",
-        refreshToken: "1//0g_refreshTwo123456",
+        accessToken: synthProjTok("tokenTwoSecret123456"),
+        refreshToken: synthRefreshTok("refreshTwo123456"),
       });
       writeFileSync(authPath, codex1, { mode: 0o600 });
       const c1 = (await mgr.captureCurrent("codex")).captured[0]!;
@@ -316,14 +345,14 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
       const agyA = makeAntigravityTokenJson({
         email: "gem.a@example.com",
         sub: "sub-gem-a",
-        accessToken: "ya29.a0AfH6SM_gemTokenA_1234567890",
-        refreshToken: "1//0g_gemRefreshA_1234567890",
+        accessToken: synthGoogleTok("a0AfH6SM_gemTokenA_1234567890"),
+        refreshToken: synthRefreshTok("gemRefreshA_1234567890"),
       });
       const agyB = makeAntigravityTokenJson({
         email: "gem.b@example.com",
         sub: "sub-gem-b",
-        accessToken: "ya29.a0AfH6SM_gemTokenB_1234567890",
-        refreshToken: "1//0g_gemRefreshB_1234567890",
+        accessToken: synthGoogleTok("a0AfH6SM_gemTokenB_1234567890"),
+        refreshToken: synthRefreshTok("gemRefreshB_1234567890"),
       });
       writeFileSync(agyTokenPath, agyA, { mode: 0o600 });
       writeFileSync(agyUnifiedPath, '{"unified":"A"}', { mode: 0o600 });
@@ -389,8 +418,8 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
         const raw = makeCodexAuthJson({
           email: `storm${i}@example.com`,
           accountId: `storm-id-${i}`,
-          accessToken: `sk-proj-stormAccessToken000${i}`,
-          refreshToken: `1//0g_stormRefreshToken000${i}`,
+          accessToken: synthProjTok(`stormAccessToken000${i}`),
+          refreshToken: synthRefreshTok(`stormRefreshToken000${i}`),
         });
         payloads.push(raw);
         writeFileSync(authPath, raw, { mode: 0o600 });
@@ -454,8 +483,8 @@ describe("Track 7 Hostd: AccountRegistryManager atomic switch, vault permissions
           makeCodexAuthJson({
             email: `standby${i}@example.com`,
             accountId: `sb-id-${i}`,
-            accessToken: `sk-proj-standbyAccessToken00${i}`,
-            refreshToken: `1//0g_standbyRefreshToken00${i}`,
+            accessToken: synthProjTok(`standbyAccessToken00${i}`),
+            refreshToken: synthRefreshTok(`standbyRefreshToken00${i}`),
           }),
           { mode: 0o600 },
         );

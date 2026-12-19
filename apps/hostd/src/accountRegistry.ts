@@ -353,8 +353,12 @@ function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-function escapeSecurityInteractiveArg(val: string): string {
-  // Wrap in single quotes if safe, else hex-encode with -X for macOS `security -i`.
+export function escapeSecurityInteractiveArg(val: string): string {
+  // Fail closed on CR/LF/NUL so macOS `security -i` (line-oriented stdin) can never execute injected commands.
+  if (/[\r\n\0]/.test(val)) {
+    throw new Error("invalid keychain argument: control characters are forbidden");
+  }
+  // Wrap in single quotes for macOS `security -i`.
   return `'${val.replace(/'/g, "'\\''")}'`;
 }
 
