@@ -10,9 +10,15 @@
  *   operation controlled by the experimental auto-collaboration setting.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
+import type {
+  HrpSkillInstallResult,
+  HrpSkillInstallTargetOutcome,
+  HrpSkillStatusReport,
+  HrpSkillTargetReport,
+} from "@herdr-pocket/protocol";
 import { readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
 import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
 
@@ -54,12 +60,16 @@ const DEFAULT_AI_BROWSER_VERBS = [
   "open",
   "navigate",
   "snapshot",
+  "observe",
   "click",
   "fill",
   "select",
   "press",
+  "batch",
   "wait",
   "verify",
+  "visual_tags",
+  "visual_diff",
   "net",
   "run",
   "eval",
@@ -69,6 +79,7 @@ const DEFAULT_AI_BROWSER_VERBS = [
   "tabs",
   "handoff",
   "finish",
+  "mcp",
 ];
 
 const DEFAULT_COMPUTER_USE_VERBS = [
@@ -265,13 +276,18 @@ function renderBrowserPluginReferenceMd(plugin: IndexedPluginSkillMeta): string 
     "",
     "## Standard Operating Loop",
     "1. `hrp plugin browser open <url>` — open or reuse the task space and navigate.",
-    "2. `hrp plugin browser snapshot` — read compact accessibility tree with `@eN` refs (`--diff` / `--subtree @N` to save tokens).",
+    "2. `hrp plugin browser snapshot` (or `observe [--visual-tags] [--screenshot]`) — read compact accessibility tree with `@eN` refs (`--diff` / `--subtree @N` to save tokens).",
     "3. Act via refs: `click @eN`, `fill @eN <value>`, `select @eN <value>`, `press Enter`.",
-    "4. `hrp plugin browser verify [--url ...] [--text ...] [--selector ...]` — confirm state changed as expected.",
-    "5. `hrp plugin browser finish` — close agent-opened tabs when done (pass `--keep p1` only if the user should keep viewing it).",
+    "4. **Fast multi-action chaining (`batch`)**: combine 2–16 steps in 1 RPC with `hrp plugin browser batch '<json-or-@file>'` — supports `screenshotAfter: true`, `visualDiffAfter: true`, `snapshotAfter: true`, `holdMs` (long-press / sustained key hold), and `coordSpace: \"norm1000\"` (0–1000 normalized canvas/viewport coordinates).",
+    "5. `hrp plugin browser verify [--url ...] [--text ...] [--selector ...]` — confirm state changed as expected.",
+    "6. `hrp plugin browser finish` — close agent-opened tabs when done (pass `--keep p1` only if the user should keep viewing it).",
     "",
-    "## Diagnostics, Scripts, CDP & Network Inspection",
+    "## Resident MCP Server (7x–31x Faster Than Per-Step CLI)",
+    "- `hrp plugin browser mcp [--space <id>] [--page <p>]` — persistent zero-dependency stdio JSON-RPC 2.0 MCP server with 2-lane abort. Eliminates per-command CLI startup overhead across multi-step browser sessions.",
+    "",
+    "## Diagnostics, Scripts, Visual Grounding, CDP & Network Inspection",
     "- `hrp plugin browser status --ai` / `hrp plugin browser doctor --ai` — inspect backend, active spaces, and Chromium/CEF runtime.",
+    "- `hrp plugin browser visual_tags` / `visual_diff` — Set-of-Mark `coordSpace: \"norm1000\"` landmarks and RGB555 frame diff checks.",
     "- `hrp plugin browser tabs list|open <url>|switch <page>|close <page>` — manage tabs in the task space.",
     "- `hrp plugin browser run -e '<code>'` (or heredoc via stdin) — run multi-step async Playwright-style scripts (`taskSpace()`, `page.evaluate()`, `page.waitForFunction(fn, undefined, { timeout })` — note 3-arg signature with optional arg in position 2!).",
     "- `hrp plugin browser eval '<js-expression>'` — evaluate a JS expression directly in the active page and print full JSON output.",
@@ -741,6 +757,351 @@ const EXTRA_AUTO_COLLAB_SKILL_DIRS: ReadonlyArray<{ id: string; rootRel: string;
   { id: "omp", rootRel: ".omp", skillsRel: join(".omp", "agent", "skills", HRP_SKILL_NAME) },
 ];
 
+export interface SkillHarnessSpec {
+  id: string;
+  rootRel: string;
+  skillsSegments: readonly string[];
+}
+
+/** Complete ordered list of local coding-agent harness roots recognized for `hrp` Skill indexing. */
+export const ALL_SKILL_HARNESS_SPECS: readonly SkillHarnessSpec[] = [
+  { id: "agents", rootRel: ".agents", skillsSegments: [".agents", "skills", HRP_SKILL_NAME] },
+  { id: "claude", rootRel: ".claude", skillsSegments: [".claude", "skills", HRP_SKILL_NAME] },
+  { id: "codex", rootRel: ".codex", skillsSegments: [".codex", "skills", HRP_SKILL_NAME] },
+  { id: "gemini", rootRel: ".gemini", skillsSegments: [".gemini", "skills", HRP_SKILL_NAME] },
+  { id: "dsh", rootRel: ".dsh", skillsSegments: [".dsh", "skills", HRP_SKILL_NAME] },
+  { id: "omp", rootRel: ".omp", skillsSegments: [".omp", "agent", "skills", HRP_SKILL_NAME] },
+];
+
+const MANAGED_HRP_SKILL_HEADER_RE =
+  /^---\r?\nname: hrp\r?\ndescription: [^\r\n]+\r?\n---\r?\n\r?\n# hrp — Dynamic Index Skill\r?\n/;
+
+/** Returns true only when `content` carries the exact generated Herdr Pocket `hrp` Skill header. */
+export function isManagedHrpSkillContent(content: string): boolean {
+  return MANAGED_HRP_SKILL_HEADER_RE.test(content);
+}
+
+/** Resolves a harness root and `SKILL.md` path using either POSIX or Windows path conventions. */
+export function resolveSkillHarnessPaths(
+  spec: SkillHarnessSpec,
+  homeDir: string,
+  targetPlatform: NodeJS.Platform = process.platform,
+): { rootDir: string; skillDir: string; skillFile: string } {
+  const pathImpl = targetPlatform === "win32" ? win32 : posix;
+  const joinFn = targetPlatform === process.platform ? join : pathImpl.join;
+  const rootDir = joinFn(homeDir, spec.rootRel);
+  const skillDir = joinFn(homeDir, ...spec.skillsSegments);
+  const skillFile = joinFn(skillDir, "SKILL.md");
+  return { rootDir, skillDir, skillFile };
+}
+
+function isFileOrSymlink(candidate: string): boolean {
+  try {
+    if (!existsSync(candidate)) return false;
+    const st = lstatSync(candidate);
+    return st.isFile() || st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether `hrp` (or legacy `herdr-pocket`) CLI binary is reachable via `PATH` or
+ * standard user-relative install folders derived strictly from `homeDir` / `env`.
+ */
+export function detectHrpCliBinary(opts?: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+}): {
+  reachable: boolean;
+  cliPath?: string;
+  legacyCliPath?: string;
+} {
+  const env = opts?.env ?? process.env;
+  const targetPlatform = opts?.platform ?? process.platform;
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const sep = targetPlatform === "win32" ? ";" : ":";
+  const exts = targetPlatform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const searchDirs: string[] = [];
+  const seen = new Set<string>();
+  const addDir = (dir: string | undefined | null) => {
+    const trimmed = dir?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    searchDirs.push(trimmed);
+  };
+
+  for (const dir of rawPath.split(sep)) addDir(dir);
+  addDir(join(homeDir, ".local", "bin"));
+  addDir(join(homeDir, ".herdr-pocket", "bin"));
+  if (targetPlatform === "win32" && env.LOCALAPPDATA) {
+    addDir(join(env.LOCALAPPDATA, "Programs", "herdr-pocket"));
+  }
+
+  const findBin = (name: string): string | undefined => {
+    for (const dir of searchDirs) {
+      for (const ext of exts) {
+        const candidate = join(dir, `${name}${ext}`);
+        if (isFileOrSymlink(candidate)) return candidate;
+      }
+    }
+    return undefined;
+  };
+
+  const cliPath = findBin("hrp");
+  const legacyCliPath = findBin("herdr-pocket");
+  return {
+    reachable: Boolean(cliPath || legacyCliPath),
+    ...(cliPath ? { cliPath } : {}),
+    ...(legacyCliPath ? { legacyCliPath } : {}),
+  };
+}
+
+/**
+ * Inspects `hrp` CLI binary reachability, every recognized local coding-agent harness
+ * (`agents`, `claude`, `codex`, `gemini`, `dsh`, `omp`), whether `hrp/SKILL.md` is managed
+ * or user-customized, and live enabled/disabled plugin status.
+ */
+export function getHrpSkillStatusReport(opts?: {
+  homeDir?: string;
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): HrpSkillStatusReport {
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
+  const cli = detectHrpCliBinary({ env: opts?.env, platform: opts?.platform, homeDir });
+
+  const targets: HrpSkillTargetReport[] = ALL_SKILL_HARNESS_SPECS.map((spec) => {
+    const rootDir = join(homeDir, spec.rootRel);
+    const skillDir = join(homeDir, ...spec.skillsSegments);
+    const path = join(skillDir, "SKILL.md");
+    const detected = existsSync(rootDir);
+    let installed = false;
+    let managed = false;
+    let custom = false;
+    let upToDate = false;
+
+    try {
+      if (existsSync(path) && lstatSync(path).isFile()) {
+        const content = readFileSync(path, "utf8");
+        installed = true;
+        managed = isManagedHrpSkillContent(content);
+        custom = !managed;
+        upToDate = managed && isTargetBundleUpToDate(skillDir, bundle);
+      }
+    } catch {
+      // Unreadable or non-file SKILL.md target is reported as not installed rather than crashing.
+    }
+
+    return {
+      harness: spec.id,
+      path,
+      detected,
+      installed,
+      managed,
+      custom,
+      upToDate,
+    };
+  });
+
+  const detectedTargets = targets.filter((t) => t.detected);
+  const detectedCount = detectedTargets.length;
+  const installedCount = targets.filter((t) => t.installed).length;
+  const readyCount = detectedTargets.filter((t) => t.installed && t.managed && t.upToDate).length;
+  const pendingCount =
+    detectedCount === 0
+      ? 1
+      : detectedTargets.filter((t) => !t.custom && (!t.installed || !t.upToDate)).length;
+  const allDetectedReady =
+    detectedCount > 0 &&
+    pendingCount === 0 &&
+    (readyCount > 0 || detectedTargets.some((t) => t.custom));
+
+  return {
+    name: bundle.name,
+    lines: bundle.lines,
+    cliReachable: cli.reachable,
+    ...(cli.cliPath ? { cliPath: cli.cliPath } : {}),
+    ...(cli.legacyCliPath ? { legacyCliPath: cli.legacyCliPath } : {}),
+    detectedCount,
+    installedCount,
+    readyCount,
+    pendingCount,
+    allDetectedReady,
+    referenceFiles: bundle.referenceFiles,
+    indexedPlugins: bundle.indexedPlugins,
+    targets,
+  };
+}
+
+function selectInstallHarnessSpecs(homeDir: string, harnessSpec?: string): SkillHarnessSpec[] {
+  const raw = harnessSpec?.trim().toLowerCase();
+  if (!raw) {
+    const detected = ALL_SKILL_HARNESS_SPECS.filter((s) => existsSync(join(homeDir, s.rootRel)));
+    return detected.length > 0 ? detected : [ALL_SKILL_HARNESS_SPECS[0]!];
+  }
+  if (raw === "all") return [...ALL_SKILL_HARNESS_SPECS];
+
+  const byId = new Map(ALL_SKILL_HARNESS_SPECS.map((s) => [s.id, s]));
+  const selected: SkillHarnessSpec[] = [];
+  for (const token of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const hit = byId.get(token);
+    if (!hit) {
+      throw new Error(`unknown harness "${token}" (expected ${ALL_SKILL_HARNESS_SPECS.map((s) => s.id).join("|")}|all)`);
+    }
+    if (!selected.includes(hit)) selected.push(hit);
+  }
+  if (selected.length === 0) {
+    throw new Error(`empty harness value (expected ${ALL_SKILL_HARNESS_SPECS.map((s) => s.id).join("|")}|all)`);
+  }
+  return selected;
+}
+
+/**
+ * Explicitly installs or refreshes `hrp/SKILL.md` + `reference/*.md` across all detected
+ * local coding-agent harnesses (defaulting to `agents` if none exist yet), while strictly
+ * skipping any hand-written non-managed `SKILL.md` and isolating per-target I/O failures.
+ */
+export function installHrpSkillForDetectedHarnesses(opts?: {
+  homeDir?: string;
+  configPath?: string;
+  harness?: string;
+  plugins?: IndexedPluginSkillMeta[];
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): HrpSkillInstallResult {
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const selected = selectInstallHarnessSpecs(homeDir, opts?.harness);
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
+  const targets: HrpSkillInstallTargetOutcome[] = [];
+
+  for (const spec of selected) {
+    const skillDir = join(homeDir, ...spec.skillsSegments);
+    const path = join(skillDir, "SKILL.md");
+    try {
+      const existed = existsSync(path);
+      if (existed) {
+        if (!lstatSync(path).isFile()) {
+          targets.push({ harness: spec.id, path, status: "error", error: "SKILL.md path is not a regular file" });
+          continue;
+        }
+        const current = readFileSync(path, "utf8");
+        if (!isManagedHrpSkillContent(current)) {
+          targets.push({ harness: spec.id, path, status: "skipped_custom" });
+          continue;
+        }
+        if (isTargetBundleUpToDate(skillDir, bundle)) {
+          targets.push({ harness: spec.id, path, status: "unchanged" });
+          continue;
+        }
+        writeBundleToSkillDir(skillDir, bundle);
+        targets.push({ harness: spec.id, path, status: "updated" });
+        continue;
+      }
+
+      writeBundleToSkillDir(skillDir, bundle);
+      targets.push({ harness: spec.id, path, status: "installed" });
+    } catch (err) {
+      targets.push({
+        harness: spec.id,
+        path,
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const status = getHrpSkillStatusReport({
+    homeDir,
+    configPath: opts?.configPath,
+    plugins: opts?.plugins,
+    env: opts?.env,
+    platform: opts?.platform,
+  });
+
+  return {
+    ok: targets.every((t) => t.status !== "error"),
+    name: bundle.name,
+    lines: bundle.lines,
+    installedCount: targets.filter((t) => t.status === "installed").length,
+    updatedCount: targets.filter((t) => t.status === "updated").length,
+    skippedCustomCount: targets.filter((t) => t.status === "skipped_custom").length,
+    referenceFiles: bundle.referenceFiles,
+    indexedPlugins: bundle.indexedPlugins,
+    targets,
+    status,
+  };
+}
+
+/**
+ * Removes managed `hrp/SKILL.md` + managed `reference/*.md` files across all recognized
+ * harnesses while strictly preserving hand-written custom `SKILL.md` and non-managed user files.
+ */
+export function uninstallManagedHrpSkills(opts?: {
+  homeDir?: string;
+  harness?: string;
+}): {
+  name: string;
+  removedCount: number;
+  skippedCustomCount: number;
+  targets: Array<{ harness: string; path: string; removed: boolean; skippedCustom: boolean }>;
+} {
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const selected = opts?.harness
+    ? selectInstallHarnessSpecs(homeDir, opts.harness)
+    : [...ALL_SKILL_HARNESS_SPECS];
+  const targets: Array<{ harness: string; path: string; removed: boolean; skippedCustom: boolean }> = [];
+
+  for (const spec of selected) {
+    const skillDir = join(homeDir, ...spec.skillsSegments);
+    const path = join(skillDir, "SKILL.md");
+    const refDir = join(skillDir, "reference");
+    let removed = false;
+    let skippedCustom = false;
+
+    try {
+      if (existsSync(path) && lstatSync(path).isFile()) {
+        const content = readFileSync(path, "utf8");
+        if (!isManagedHrpSkillContent(content)) {
+          targets.push({ harness: spec.id, path, removed: false, skippedCustom: true });
+          continue;
+        }
+        unlinkSync(path);
+        removed = true;
+      }
+
+      if (existsSync(refDir)) {
+        for (const name of readdirSync(refDir)) {
+          if (isManagedRefFile(name)) {
+            unlinkSync(join(refDir, name));
+            removed = true;
+          }
+        }
+        if (readdirSync(refDir).length === 0) rmdirSync(refDir);
+      }
+
+      if (existsSync(skillDir) && readdirSync(skillDir).length === 0) {
+        rmdirSync(skillDir);
+      }
+    } catch {
+      // leave busy or inaccessible directory intact
+    }
+
+    targets.push({ harness: spec.id, path, removed, skippedCustom });
+  }
+
+  return {
+    name: HRP_SKILL_NAME,
+    removedCount: targets.filter((t) => t.removed).length,
+    skippedCustomCount: targets.filter((t) => t.skippedCustom).length,
+    targets,
+  };
+}
+
 /** Automatic sync owns generated indexes only. Explicit CLI installation stays separate. */
 function syncManagedTargets(homeDir: string, bundle: HrpSkillBundle, provision: boolean) {
   const targets = [
@@ -756,7 +1117,7 @@ function syncManagedTargets(homeDir: string, bundle: HrpSkillBundle, provision: 
       const file = join(dir, "SKILL.md");
       if (existsSync(file)) {
         // An unrelated hand-written skill may use the same short name.
-        if (!/^---\nname: hrp\ndescription: [^\n]+\n---\n\n# hrp — Dynamic Index Skill\n/.test(readFileSync(file, "utf8"))) continue;
+        if (!isManagedHrpSkillContent(readFileSync(file, "utf8"))) continue;
       } else if (!provision) continue;
       if (!isTargetBundleUpToDate(dir, bundle) && writeBundleToSkillDir(dir, bundle)) updatedCount++;
       installedTargets.push(id);
