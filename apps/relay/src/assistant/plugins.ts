@@ -69,6 +69,130 @@ const MAX_PLUGIN_IMAGE_BASE64_CHARS = 1_500_000;
 const BROWSER_ACT_DEFAULT_TIMEOUT_MS = 20_000;
 const BROWSER_ACT_BATCH_TIMEOUT_MS = 60_000;
 const BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS = 10_000;
+const BROWSER_ACT_MAX_BATCH_ACTIONS = 32;
+/** Numeric browser_act parameters that LLMs occasionally emit as numeric strings (e.g. `"1500"`). */
+const NUMERIC_BROWSER_ACTION_FIELDS = [
+  "holdMs",
+  "durationMs",
+  "ms",
+  "timeoutMs",
+  "x",
+  "y",
+  "toX",
+  "toY",
+  "steps",
+  "deltaX",
+  "deltaY",
+  "repeat",
+  "intervalMs",
+  "quality",
+  "maxChars",
+  "limit",
+] as const;
+
+/** Coerces finite numbers or trimmed finite numeric strings; returns `undefined` for non-numeric/non-finite inputs. */
+export function coerceFiniteNumber(raw: unknown): number | undefined {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/** Recursively normalizes numeric-string fields inside `browser_act(op='batch')` `actions[]` items. */
+export function normalizeBrowserBatchActions(rawActions: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(rawActions)) return undefined;
+  return rawActions.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return {};
+    const src = item as Record<string, unknown>;
+    const out: Record<string, unknown> = { ...src };
+    for (const field of NUMERIC_BROWSER_ACTION_FIELDS) {
+      if (field in out) {
+        const coerced = coerceFiniteNumber(out[field]);
+        if (coerced !== undefined) {
+          out[field] = coerced;
+        } else {
+          delete out[field];
+        }
+      }
+    }
+    if (Array.isArray(out.keys)) {
+      out.keys = out.keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0);
+    }
+    return out;
+  });
+}
+
+function extractCandidateDeviceIdsFromError(message: string): string[] {
+  const match = /要指定电脑[：:]\s*(.+)$/.exec(message);
+  if (!match?.[1]) return [];
+  const out: string[] = [];
+  for (const part of match[1].split(/[、,]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    const id = (eqIdx > 0 ? trimmed.slice(0, eqIdx) : trimmed).trim();
+    if (id) out.push(id);
+  }
+  return out;
+}
+
+function resolveBrowserDevice(
+  rawDevice: unknown,
+  explicitSpaceId: string | undefined,
+  deps: PluginExecDeps,
+): string {
+  const hasExplicitDevice = typeof rawDevice === "string" && rawDevice.trim().length > 0;
+  if (hasExplicitDevice) {
+    return deps.resolveDevice(rawDevice);
+  }
+  try {
+    return deps.resolveDevice(rawDevice);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const candidates = new Set<string>();
+    if (Array.isArray(deps.onlineDevices)) {
+      for (const dev of deps.onlineDevices) {
+        if (dev?.id && dev.online !== false) candidates.add(dev.id);
+      }
+    }
+    const pinnedDev = deps.getPinnedBrowserDevice?.();
+    if (typeof pinnedDev === "string" && pinnedDev.trim()) {
+      candidates.add(pinnedDev.trim());
+    }
+    for (const parsedId of extractCandidateDeviceIdsFromError(errMsg)) {
+      candidates.add(parsedId);
+    }
+
+    const pinnedMatches: Array<{ id: string; spaceId: string }> = [];
+    for (const candId of candidates) {
+      if (deps.isDeviceOnline && !deps.isDeviceOnline(candId)) continue;
+      const pinnedSpace = deps.getPinnedBrowserSpace?.(candId);
+      if (typeof pinnedSpace === "string" && pinnedSpace.trim()) {
+        pinnedMatches.push({ id: candId, spaceId: pinnedSpace.trim() });
+      }
+    }
+
+    const exactSpaceMatches = explicitSpaceId
+      ? pinnedMatches.filter((m) => m.spaceId === explicitSpaceId)
+      : pinnedMatches;
+    if (exactSpaceMatches.length === 1) {
+      return deps.resolveDevice(exactSpaceMatches[0]!.id);
+    }
+    if (
+      exactSpaceMatches.length === 0 &&
+      typeof pinnedDev === "string" &&
+      pinnedDev.trim() &&
+      (!deps.isDeviceOnline || deps.isDeviceOnline(pinnedDev.trim()))
+    ) {
+      return deps.resolveDevice(pinnedDev.trim());
+    }
+    throw err;
+  }
+}
 /** Read-only browser.act operations whose payload must never be swallowed during agentHandoff. */
 const BROWSER_ACT_READ_ONLY_OPS = new Set([
   "snapshot",
@@ -413,17 +537,18 @@ export function pluginToolDefs(
         name: "browser_act",
         description:
           "操作已授权开启 AI 浏览器插件的电脑内置跨平台 Chromium 浏览器（与当前助理会话绑定，不干扰其他终端）。" +
-          "默认采用高密度纯文本模式省 token：用 snapshot（优先返回交互 @eN 元素再附可读正文 [Readable Content]，支持 scope='viewport'|'full_page'|'subtree' 与 maxChars）直接读内容；click/fill/press/navigate/open/scroll/drag/resume 均支持 snapshotAfter=true，一步完成动作并拿回最新页面内容。" +
-          "多步连续操作优先用 op='batch'（传入 actions 数组一次执行 1..16 步并自动等待稳定，可附 snapshotAfter=true），大幅减少往返轮次。" +
-          "面对 <canvas>、WebGL 或纯图形按钮无法用 DOM 文本定位时，调用 op='visual_tags' 获取带 Set-of-Mark 编号与 0..1000 归一化坐标的标注图，再用 click(x, y) 精准点击，并用 op='visual_diff' 核验画面是否产生有效变化。" +
-          "如果打开动态网页/信息流首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着 wait、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。普通文字读取绝不用 screenshot 浪费 token。" +
-          "可用 op：open/navigate/back/forward/reload、snapshot/describe/timeline、click/dblclick/hover、fill/type/select/press/scroll/drag、wait/verify、batch、visual_tags/visual_diff、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
+          "默认采用高密度纯文本模式省 token：用 snapshot（优先返回交互 @eN 元素再附可读正文 [Readable Content]，支持 scope='viewport'|'full_page'|'subtree' 与 maxChars）直接读内容；click/fill/press/navigate/open/scroll/drag/resume/batch 均支持 snapshotAfter=true，一步完成动作并拿回最新页面内容。" +
+          `多步连续操作/游戏连招/视角旋转+移动+等待务必优先用 op='batch'（传入 actions 数组一次执行 1..${BROWSER_ACT_MAX_BATCH_ACTIONS} 步，子步骤支持 repeat 与 intervalMs 连发，并可附 screenshotAfter=true 和/或 visualDiffAfter=true 在同一次 RPC 返回压缩截图与画面变化检测，避免 1 步 1 轮往返浪费）。` +
+          "键盘长按（如游戏 WASD/Shift 移动）用 press(key/keys, holdMs) 自动聚焦 canvas/video 并以连续 autoRepeat 保持按键，或在 batch 中组合 key_down / wait(durationMs) / mouse_move / mouse_down / drag / mouse_up / key_up（中途报错或 handoff 自动释放所有按键/鼠标，绝不卡键）。" +
+          "面对 <canvas>、WebGL 或纯图形按钮无法用 DOM 文本定位时，调用 op='visual_tags' 获取带 Set-of-Mark 编号与 0..1000 归一化坐标的标注图，再用 click/drag/mouse_move 配合 coordSpace='norm1000' 精准操作，并用 visualDiffAfter=true 或 op='visual_diff' 核验画面是否产生有效变化。" +
+          "如果打开动态网页/信息流首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着 wait(durationMs)、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。普通文字读取绝不用 screenshot 浪费 token。" +
+          "可用 op：open/navigate/back/forward/reload、snapshot/describe/timeline、click/dblclick/hover、fill/type/select/press/key_down/key_up/mouse_down/mouse_up/mouse_move/scroll/drag、wait/verify、batch、visual_tags/visual_diff、tabs、screenshot、handoff/resume/popout/finish。" +
           "遇到真正的登录框、密码输入、短信/扫码认证、支付或验证码时才触发 handoff，严禁绕过；普通的用户协议/隐私条款/Cookie/公告弹窗（如「同意」「接受」「我知道了」「关闭」）不是敏感验证，可直接 click 处理，不要无故 handoff。" +
           "若空间正处于等待接管（agentHandoff），而主人在本轮对话里明确让你继续或告知已完成登录/验证（如“我帮你登录了”“好了”），请直接调用 resume 或对应操作继续完成。",
         input_schema: {
           type: "object",
           properties: {
-            device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
+            device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑或本会话已绑定浏览器空间时可省略" },
             spaceId: { type: "string", description: "浏览器空间 id；第一次 open 时自动创建" },
             page: { type: "string", description: "页签标识（如 p1）" },
             op: {
@@ -467,15 +592,15 @@ export function pluginToolDefs(
             url: { type: "string" },
             target: { type: "string", description: "snapshot 返回的 @eN 引用、text=... 或 CSS 选择器" },
             value: { type: "string" },
-            key: { type: "string", description: "单个按键名（如 'w'、'Space'、'Escape'、'Enter'、'ControlOrMeta+a'）" },
+            key: { type: "string", description: "单个按键名（如 'w'、'Space'、'Shift'、'Escape'、'Enter'、'ControlOrMeta+a'）" },
             keys: {
               type: "array",
               items: { type: "string" },
-              description: "op='press' 时同时按住的组合键数组（如 ['Shift','w'] 冲刺），配合 holdMs 使用",
+              description: "op='press' 时同时按住的组合键数组（如 ['Shift','w'] 冲刺），配合 holdMs 使用（自动持续 autoRepeat 并聚焦 canvas）",
             },
             holdMs: {
               type: "number",
-              description: "op='press' 或 'click' 长按毫秒数（0..15000，结束后自动松开，适合游戏移动/蓄力/长按确认）",
+              description: "op='press' 或 'click' 长按毫秒数（0..15000，期间自动连续触发 autoRepeat 并在结束后自动松开，适合游戏移动/蓄力/长按确认）",
             },
             button: {
               type: "string",
@@ -492,7 +617,7 @@ export function pluginToolDefs(
             toX: { type: "number", description: "drag 终点 X 坐标（按 coordSpace 解释）" },
             toY: { type: "number", description: "drag 终点 Y 坐标（按 coordSpace 解释）" },
             steps: { type: "number", description: "drag 插值步数（2..60，平滑转视角/滑动传 16..30）" },
-            durationMs: { type: "number", description: "drag 持续毫秒数（0..10000，平滑转视角/滑块传 300..1200）" },
+            durationMs: { type: "number", description: "op='wait' 等待毫秒数（如 300/1000）或 op='drag' 持续毫秒数（0..10000，平滑转视角/滑块传 300..1200）" },
             deltaX: { type: "number" },
             deltaY: { type: "number" },
             waitKind: { type: "string", enum: ["load", "selector", "url", "timeout", "response", "function", "human"] },
@@ -504,19 +629,49 @@ export function pluginToolDefs(
             },
             actions: {
               type: "array",
-              description: "op='batch' 顺序执行的 1..16 个子动作数组，每项包含 op 及对应参数",
-              items: { type: "object" },
+              description: `op='batch' 顺序执行的 1..${BROWSER_ACT_MAX_BATCH_ACTIONS} 个子动作数组，支持 click/dblclick/hover/fill/type/select/press(holdMs,keys)/key_down/key_up/mouse_down/mouse_up/mouse_move/drag(steps,durationMs,coordSpace)/scroll/wait(durationMs)/navigate/back/forward/reload/verify/visual_tags/visual_diff/snapshot/screenshot，每项可选 repeat(1..16) 与 intervalMs(毫秒)`,
+              items: {
+                type: "object",
+                properties: {
+                  op: { type: "string" },
+                  target: { type: "string" },
+                  url: { type: "string" },
+                  value: { type: "string" },
+                  key: { type: "string" },
+                  keys: { type: "array", items: { type: "string" } },
+                  holdMs: { type: "number" },
+                  button: { type: "string", enum: ["left", "right", "middle"] },
+                  coordSpace: { type: "string", enum: ["css", "norm1000"] },
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  toX: { type: "number" },
+                  toY: { type: "number" },
+                  steps: { type: "number" },
+                  durationMs: { type: "number" },
+                  deltaX: { type: "number" },
+                  deltaY: { type: "number" },
+                  waitKind: { type: "string", enum: ["load", "selector", "url", "timeout", "response", "function", "human"] },
+                  timeoutMs: { type: "number" },
+                  expect: { type: "object" },
+                  repeat: { type: "number", description: "重复执行该子动作的次数（1..16）" },
+                  intervalMs: { type: "number", description: "重复执行该子动作之间的间隔毫秒数" },
+                  label: { type: "string" },
+                },
+                required: ["op"],
+              },
             },
-            stopOnError: { type: "boolean", description: "op='batch' 遇错即停（默认 true）" },
+            stopOnError: { type: "boolean", description: "op='batch' 遇错即停（默认 true；遇错自动释放所有按住的按键与鼠标）" },
             outline: { type: "boolean", description: "op='visual_tags' 是否在目标外围 2px 绘制 1px 轮廓框（默认 true）" },
-            baselineDigest: { type: "string", description: "op='visual_diff' 可选对比基线 SHA-256 摘要" },
+            baselineDigest: { type: "string", description: "op='visual_diff' 或 visualDiffAfter=true 可选对比基线 SHA-256 摘要" },
             scope: { type: "string", enum: ["viewport", "full_page", "subtree"], description: "snapshot 抓取范围，读长文/信息流可传 full_page" },
             root: { type: "string", description: "scope='subtree' 时的根选择器或 @eN" },
             detail: { type: "string", enum: ["compact", "locator"] },
             diff: { type: "boolean", description: "snapshot 增量 diff 模式" },
             maxChars: { type: "number", description: "snapshot 最大字符预算（默认 5200，保证 @eN 引用不被截断）" },
             extractText: { type: "boolean", description: "是否在 snapshot 中优先提取可读正文（默认 true）" },
-            snapshotAfter: { type: "boolean", description: "动作后是否顺带返回一次新 snapshot，减少来回轮次" },
+            snapshotAfter: { type: "boolean", description: "动作或 batch 结束后顺带返回一次新 snapshot，减少来回轮次" },
+            screenshotAfter: { type: "boolean", description: "动作或 batch 结束后在同一次 RPC 顺带返回一张压缩 JPEG 截图（适合游戏/canvas 动作链一步观察结果）" },
+            visualDiffAfter: { type: "boolean", description: "动作或 batch 结束后在同一次 RPC 顺带计算画面 visualDiff（验证按键/点击/拖拽是否产生可见变化）" },
             tabAction: { type: "string", enum: ["list", "open", "switch", "close"] },
             format: { type: "string", enum: ["png", "jpeg"] },
             quality: { type: "number" },
@@ -697,7 +852,11 @@ export function pluginPromptHints(
   opts?: { actionChainEnabled?: boolean },
 ): string {
   const parts: string[] = [];
-  if (plugins.browser) parts.push("browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包：登录/验证码必 handoff，不绕过）");
+  if (plugins.browser) {
+    parts.push(
+      "browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包：连续多步操作/游戏控制务必合并为单次 op='batch' + screenshotAfter=true/visualDiffAfter=true，避免单步多轮往返；登录/验证码必 handoff，不绕过）",
+    );
+  }
   if (plugins.workspace) parts.push("inspect_workspace（代码与 Git 只读巡检）");
   if (plugins.webfetch) parts.push("web_search / fetch_webpage（全网实时搜索与公开网页阅读）");
   if (plugins.webhooks) parts.push("webhook_*（自定义 Webhook 工具）");
@@ -727,6 +886,12 @@ export interface PluginExecDeps {
   requiresIsolatedBrowserOpen?: boolean;
   /** Returns the browser spaceId already bound to this specific execution turn on `deviceId`. */
   getPinnedBrowserSpace?: (deviceId: string) => string | undefined;
+  /** Optional helper returning the pinned browser host deviceId for the current conversation turn. */
+  getPinnedBrowserDevice?: () => string | undefined;
+  /** Optional predicate verifying whether a candidate pinned host is currently online. */
+  isDeviceOnline?: (deviceId: string) => boolean;
+  /** Optional snapshot of online hosts used for follow-up device auto-pinning when `device` is omitted. */
+  onlineDevices?: ReadonlyArray<{ id: string; online?: boolean }>;
   /** Pins `spaceId` to this specific execution turn on `deviceId` so concurrent tasks never hijack each other's space. */
   setPinnedBrowserSpace?: (
     deviceId: string,
@@ -803,7 +968,9 @@ export async function executePluginTool(
         step: "拦截误用 takeover",
       };
     }
-    const id = deps.resolveDevice(input.device);
+    const explicitSpaceId =
+      typeof input.spaceId === "string" && input.spaceId.trim() ? input.spaceId.trim() : undefined;
+    const id = resolveBrowserDevice(input.device, explicitSpaceId, deps);
     const isReadOnlyBrowserOp =
       BROWSER_ACT_READ_ONLY_OPS.has(op) &&
       !(op === "tabs" && typeof input.tabAction === "string" && input.tabAction !== "list");
@@ -822,8 +989,6 @@ export async function executePluginTool(
       if (hold) return { out: hold, step: "等待确认浏览器操作" };
     }
 
-    const explicitSpaceId =
-      typeof input.spaceId === "string" && input.spaceId.trim() ? input.spaceId.trim() : undefined;
     const pinnedSpaceId = explicitSpaceId ? undefined : deps.getPinnedBrowserSpace?.(id);
     const effectiveSpaceId = explicitSpaceId ?? pinnedSpaceId;
     const allocateIsolatedBgSpace = Boolean(deps.isBackgroundTask && !effectiveSpaceId && op === "open");
@@ -834,19 +999,38 @@ export async function executePluginTool(
       };
     }
 
+    const coercedHoldMs = coerceFiniteNumber(input.holdMs);
+    const coercedDurationMs = coerceFiniteNumber(input.durationMs);
+    const coercedMs = coerceFiniteNumber(input.ms);
+    const coercedTimeoutMs = coerceFiniteNumber(input.timeoutMs);
+    const coercedX = coerceFiniteNumber(input.x);
+    const coercedY = coerceFiniteNumber(input.y);
+    const coercedToX = coerceFiniteNumber(input.toX);
+    const coercedToY = coerceFiniteNumber(input.toY);
+    const coercedSteps = coerceFiniteNumber(input.steps);
+    const coercedDeltaX = coerceFiniteNumber(input.deltaX);
+    const coercedDeltaY = coerceFiniteNumber(input.deltaY);
+    const coercedQuality = coerceFiniteNumber(input.quality);
+    const coercedMaxChars = coerceFiniteNumber(input.maxChars);
+    const coercedLimit = coerceFiniteNumber(input.limit);
+    const normalizedActions = normalizeBrowserBatchActions(input.actions);
+
     const wantsSnapshot = op === "snapshot" || input.snapshotAfter === true || op === "scroll" || op === "batch";
     const resolvedMaxChars =
-      typeof input.maxChars === "number" && Number.isFinite(input.maxChars)
-        ? Math.max(MIN_BROWSER_SNAPSHOT_MAX_CHARS, Math.min(MAX_BROWSER_SNAPSHOT_MAX_CHARS, Math.floor(input.maxChars)))
+      coercedMaxChars !== undefined
+        ? Math.max(MIN_BROWSER_SNAPSHOT_MAX_CHARS, Math.min(MAX_BROWSER_SNAPSHOT_MAX_CHARS, Math.floor(coercedMaxChars)))
         : wantsSnapshot
           ? DEFAULT_BROWSER_SNAPSHOT_MAX_CHARS
           : undefined;
+    const effectiveWaitMs = coercedDurationMs ?? coercedMs ?? coercedTimeoutMs;
     const callTimeoutMs =
       op === "batch"
-        ? BROWSER_ACT_BATCH_TIMEOUT_MS
-        : op === "wait" && typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
-          ? Math.max(BROWSER_ACT_DEFAULT_TIMEOUT_MS, Math.round(input.timeoutMs) + BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS)
-          : BROWSER_ACT_DEFAULT_TIMEOUT_MS;
+        ? Math.max(BROWSER_ACT_BATCH_TIMEOUT_MS, (coercedTimeoutMs ?? 0) + BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS)
+        : op === "wait" && effectiveWaitMs !== undefined
+          ? Math.max(BROWSER_ACT_DEFAULT_TIMEOUT_MS, Math.round(effectiveWaitMs) + BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS)
+          : coercedHoldMs !== undefined && coercedHoldMs > 0
+            ? Math.max(BROWSER_ACT_DEFAULT_TIMEOUT_MS, Math.round(coercedHoldMs) + BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS)
+            : BROWSER_ACT_DEFAULT_TIMEOUT_MS;
 
     const r = await deps.callHost<{
       ok: boolean;
@@ -898,24 +1082,26 @@ export async function executePluginTool(
         ...(typeof input.value === "string" ? { value: input.value } : {}),
         ...(typeof input.key === "string" ? { key: input.key } : {}),
         ...(Array.isArray(input.keys) ? { keys: input.keys.filter((k): k is string => typeof k === "string") } : {}),
-        ...(typeof input.holdMs === "number" && Number.isFinite(input.holdMs) ? { holdMs: input.holdMs } : {}),
+        ...(coercedHoldMs !== undefined ? { holdMs: coercedHoldMs } : {}),
         ...(input.button === "left" || input.button === "right" || input.button === "middle" ? { button: input.button } : {}),
         ...(input.coordSpace === "css" || input.coordSpace === "norm1000" ? { coordSpace: input.coordSpace } : {}),
-        ...(typeof input.x === "number" && Number.isFinite(input.x) ? { x: input.x } : {}),
-        ...(typeof input.y === "number" && Number.isFinite(input.y) ? { y: input.y } : {}),
-        ...(typeof input.toX === "number" && Number.isFinite(input.toX) ? { toX: input.toX } : {}),
-        ...(typeof input.toY === "number" && Number.isFinite(input.toY) ? { toY: input.toY } : {}),
-        ...(typeof input.steps === "number" && Number.isFinite(input.steps) ? { steps: input.steps } : {}),
-        ...(typeof input.durationMs === "number" && Number.isFinite(input.durationMs) ? { durationMs: input.durationMs } : {}),
+        ...(coercedX !== undefined ? { x: coercedX } : {}),
+        ...(coercedY !== undefined ? { y: coercedY } : {}),
+        ...(coercedToX !== undefined ? { toX: coercedToX } : {}),
+        ...(coercedToY !== undefined ? { toY: coercedToY } : {}),
+        ...(coercedSteps !== undefined ? { steps: coercedSteps } : {}),
+        ...(coercedDurationMs !== undefined ? { durationMs: coercedDurationMs } : {}),
+        ...(coercedMs !== undefined ? { ms: coercedMs } : {}),
         ...(typeof deps.traceId === "string" && deps.traceId ? { traceId: deps.traceId } : {}),
         ...(typeof deps.goalId === "string" && deps.goalId ? { goalId: deps.goalId } : {}),
-        ...(typeof input.deltaX === "number" && Number.isFinite(input.deltaX) ? { deltaX: input.deltaX } : {}),
-        ...(typeof input.deltaY === "number" && Number.isFinite(input.deltaY) ? { deltaY: input.deltaY } : {}),
+        ...(coercedDeltaX !== undefined ? { deltaX: coercedDeltaX } : {}),
+        ...(coercedDeltaY !== undefined ? { deltaY: coercedDeltaY } : {}),
         ...(typeof input.waitKind === "string" ? { waitKind: input.waitKind } : {}),
         ...(typeof input.loadState === "string" ? { loadState: input.loadState } : {}),
-        ...(typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) ? { timeoutMs: input.timeoutMs } : {}),
+        ...(coercedTimeoutMs !== undefined ? { timeoutMs: coercedTimeoutMs } : {}),
+        ...(coercedLimit !== undefined ? { limit: coercedLimit } : {}),
         ...(input.expect && typeof input.expect === "object" && !Array.isArray(input.expect) ? { expect: input.expect } : {}),
-        ...(Array.isArray(input.actions) ? { actions: input.actions } : {}),
+        ...(normalizedActions ? { actions: normalizedActions } : {}),
         ...(typeof input.stopOnError === "boolean" ? { stopOnError: input.stopOnError } : {}),
         ...(typeof input.outline === "boolean" ? { outline: input.outline } : {}),
         ...(typeof input.baselineDigest === "string" ? { baselineDigest: input.baselineDigest } : {}),
@@ -934,9 +1120,11 @@ export async function executePluginTool(
           : op === "scroll"
             ? { snapshotAfter: true }
             : {}),
+        ...(typeof input.screenshotAfter === "boolean" ? { screenshotAfter: input.screenshotAfter } : {}),
+        ...(typeof input.visualDiffAfter === "boolean" ? { visualDiffAfter: input.visualDiffAfter } : {}),
         ...(typeof input.tabAction === "string" ? { tabAction: input.tabAction } : {}),
         ...(input.format === "png" || input.format === "jpeg" ? { format: input.format } : {}),
-        ...(typeof input.quality === "number" && Number.isFinite(input.quality) ? { quality: input.quality } : {}),
+        ...(coercedQuality !== undefined ? { quality: coercedQuality } : {}),
         ...(typeof input.fullPage === "boolean" ? { fullPage: input.fullPage } : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
         ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
@@ -963,7 +1151,13 @@ export async function executePluginTool(
     let imageDroppedNote = "";
     if (typeof r.screenshotBase64 === "string" && r.screenshotBase64.length > 0) {
       if (r.screenshotBase64.length <= MAX_PLUGIN_IMAGE_BASE64_CHARS) {
-        const mime = op === "screenshot" && input.format === "jpeg" ? "image/jpeg" : "image/png";
+        const mime = r.screenshotBase64.startsWith("/9j/")
+          ? "image/jpeg"
+          : r.screenshotBase64.startsWith("iVBOR")
+            ? "image/png"
+            : input.format === "jpeg" || (op !== "visual_tags" && input.screenshotAfter === true && input.format !== "png")
+              ? "image/jpeg"
+              : "image/png";
         images.push({ mime, data: r.screenshotBase64 });
       } else {
         imageDroppedNote = `[截图超出体积上限未附带：base64=${r.screenshotBase64.length} chars > ${MAX_PLUGIN_IMAGE_BASE64_CHARS}；请改用 format='jpeg'、降低 quality 或关闭 fullPage 后重试]`;
@@ -1036,7 +1230,9 @@ export async function executePluginTool(
     if (!deps.plugins.browser) throw new Error("AI 浏览器操作插件未开启，请先在「设置 › 插件中心」启用");
     const script = typeof input.script === "string" ? input.script : "";
     if (!script.trim()) throw new Error("需要 script");
-    const id = deps.resolveDevice(input.device);
+    const explicitRunSpaceId =
+      typeof input.spaceId === "string" && input.spaceId.trim() ? input.spaceId.trim() : undefined;
+    const id = resolveBrowserDevice(input.device, explicitRunSpaceId, deps);
     const gate = deps.requireConfirm(
       `browser_run:${id}`,
       `在 ${deps.deviceName(id)} 上执行 AI 浏览器脚本`,
@@ -1071,7 +1267,9 @@ export async function executePluginTool(
   if (name === "browser_net") {
     if (!deps.plugins.browser) throw new Error("AI 浏览器操作插件未开启，请先在「设置 › 插件中心」启用");
     const action = input.action === "body" || input.action === "clear" ? input.action : "list";
-    const id = deps.resolveDevice(input.device);
+    const explicitNetSpaceId =
+      typeof input.spaceId === "string" && input.spaceId.trim() ? input.spaceId.trim() : undefined;
+    const id = resolveBrowserDevice(input.device, explicitNetSpaceId, deps);
     if (action === "clear") {
       const hold = deps.requireConfirm(
         `browser_net:${id}:clear`,
