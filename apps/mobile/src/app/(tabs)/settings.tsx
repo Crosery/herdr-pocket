@@ -30,7 +30,7 @@ import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/re
 import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
-import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, useAssistant } from "../../lib/assistant";
+import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
@@ -78,6 +78,7 @@ export default function SettingsScreen() {
   const [askError, setAskError] = useState<string | null>(null);
   useEffect(() => {
     if (!useAssistant.getState().loaded) void loadAssistant();
+    else void loadAssistantSettings().catch(() => {});
   }, []);
   useEffect(() => {
     refreshAlertState();
@@ -356,6 +357,8 @@ export default function SettingsScreen() {
         <SectionHeader title="实验室" />
         <Card style={{ paddingVertical: space.xs }}>
           <MobileUiV3Row />
+          <Divider />
+          <TeaHouseExperimentalRow />
         </Card>
 
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
@@ -456,6 +459,41 @@ function MobileUiV3Row() {
       title="实验性新版界面（v3）"
       sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏和助理状态提示，随时可切回"}
       right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
+    />
+  );
+}
+
+function TeaHouseExperimentalRow() {
+  const teaHouseEnabled = useAssistant((x) => x.teaHouseEnabled);
+  const [saving, setSaving] = useState(false);
+  const [teaError, setTeaError] = useState<string | null>(null);
+  return (
+    <Row
+      icon="tea-outline"
+      title="茶会（实验性）"
+      sub={
+        teaError
+          ? `切换失败：${teaError}`
+          : "多端同步的端到端加密好友私聊与茶桌群聊（默认关闭，开启后在助理顶部显示茶会栏目）"
+      }
+      right={
+        <Toggle
+          label="茶会（实验性）"
+          value={teaHouseEnabled}
+          disabled={saving}
+          onChange={async (next) => {
+            setTeaError(null);
+            setSaving(true);
+            try {
+              await setTeaHouseEnabled(next);
+            } catch (e) {
+              setTeaError((e as Error).message);
+            } finally {
+              setSaving(false);
+            }
+          }}
+        />
+      }
     />
   );
 }

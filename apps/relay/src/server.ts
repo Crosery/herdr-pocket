@@ -6,6 +6,7 @@ import {
   ACP_DISCOVERY_HTTP_TIMEOUT_MS,
   PROTOCOL_VERSION,
   STATUS_INDICATOR_SKINS,
+  TEA_FORBIDDEN_PLAINTEXT_FIELDS,
   WORKSPACE_PATH,
   HOST_TASKS_PATH,
   WORKSPACE_LIMITS,
@@ -19,10 +20,14 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  normalizeTeaHouseEnabled,
   pairLink,
   parsePairInput,
   parseVersion,
   voiceCatalogFor,
+  type TeaInviteKind,
+  type TeaMessageKind,
+  type TeaSenderKeyWrapEnvelope,
   type Agent,
   type ClientFrame,
   type Device,
@@ -58,6 +63,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
+import { TeaHttpError, TeaStore } from "./teaStore.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
@@ -388,6 +394,7 @@ export class Relay {
   readonly config: ConfigStore;
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
+  readonly tea: TeaStore;
   /** What is in force now. */
   private eff: EffectiveConfig;
   private dictation: TranscribeLimiter;
@@ -451,6 +458,7 @@ export class Relay {
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
+    this.tea = this.store.tea();
     this.config = new ConfigStore(this.store, sealer, {
       targets: opts.assistant?.targets ?? [],
       name: opts.assistant?.name,
@@ -1490,6 +1498,11 @@ export class Relay {
       return;
     }
 
+    if (path === "/v1/tea" || path.startsWith("/v1/tea/")) {
+      await this.handleTea(req, res, path, url, auth);
+      return;
+    }
+
     if (path === "/v1/voiceprint") {
       if (!auth) {
         sendError(res, 401, "unauthorized", "需要有效的设备令牌");
@@ -1929,6 +1942,7 @@ export class Relay {
         const hasCustomName = Object.hasOwn(body, "customName");
         const hasStatusIndicatorSkin = Object.hasOwn(body, "statusIndicatorSkin");
         const hasAgentIconTheme = Object.hasOwn(body, "agentIconTheme");
+        const hasTeaHouseEnabled = Object.hasOwn(body, "teaHouseEnabled");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -1966,6 +1980,13 @@ export class Relay {
           sendError(res, 400, "bad_request", "agentIconTheme 格式无效");
           return;
         }
+        const normalizedTeaHouseEnabled = hasTeaHouseEnabled
+          ? normalizeTeaHouseEnabled(body.teaHouseEnabled)
+          : undefined;
+        if (hasTeaHouseEnabled && normalizedTeaHouseEnabled === undefined) {
+          sendError(res, 400, "bad_request", "teaHouseEnabled 需要是布尔值");
+          return;
+        }
         if (
           !hasConfirm &&
           !hasPlugins &&
@@ -1973,9 +1994,10 @@ export class Relay {
           !hasAvatarId &&
           !hasCustomName &&
           !hasStatusIndicatorSkin &&
-          !hasAgentIconTheme
+          !hasAgentIconTheme &&
+          !hasTeaHouseEnabled
         ) {
-          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin 或 agentIconTheme");
+          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin、agentIconTheme 或 teaHouseEnabled");
           return;
         }
         sendJson(
@@ -1990,6 +2012,7 @@ export class Relay {
               ...(hasCustomName ? { customName: normalizedCustomName } : {}),
               ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
               ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
+              ...(hasTeaHouseEnabled ? { teaHouseEnabled: normalizedTeaHouseEnabled } : {}),
             },
             auth === "admin" ? "admin" : auth.name,
           ),
@@ -2545,6 +2568,254 @@ export class Relay {
 
   private toViewers(frame: ServerFrame): void {
     this.broadcast(frame, undefined, "viewers");
+  }
+
+  private sendToViewerDevices(deviceIds: readonly string[], frame: ServerFrame): void {
+    if (deviceIds.length === 0) return;
+    let data: string | undefined;
+    const sent = new Set<Conn>();
+    for (const deviceId of deviceIds) {
+      const conns = this.viewerConns.get(deviceId);
+      if (!conns || conns.size === 0) continue;
+      for (const c of conns) {
+        if (sent.has(c) || c.ws.readyState !== WebSocket.OPEN) continue;
+        sent.add(c);
+        if (data === undefined) data = JSON.stringify(frame);
+        this.sendData(c, data, frame.type);
+      }
+    }
+  }
+
+  private async handleTea(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    url: URL,
+    auth: Device | "admin" | null,
+  ): Promise<void> {
+    if (!auth || auth === "admin" || auth.kind !== "viewer") {
+      sendError(res, 401, "unauthorized", "茶会接口仅允许已配对的客户端设备访问");
+      return;
+    }
+    try {
+      if (path === "/v1/tea/identity" && req.method === "POST") {
+        const body = (await readJson(req, 32 * 1024)) ?? {};
+        const out = this.tea.registerIdentityAndBindDevice({
+          deviceId: auth.id,
+          accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+          displayName: typeof body.displayName === "string" ? body.displayName : auth.name,
+          avatarId: typeof body.avatarId === "string" ? body.avatarId : undefined,
+          signPublicKey: String(body.signPublicKey ?? ""),
+          dhPublicKey: String(body.dhPublicKey ?? ""),
+          proofSignature: String(body.proofSignature ?? ""),
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (path === "/v1/tea/vault") {
+        if (req.method === "GET") {
+          const accountId = url.searchParams.get("accountId") ?? undefined;
+          sendJson(res, 200, this.tea.getVault(accountId));
+          return;
+        }
+        if (req.method === "PUT" || req.method === "POST") {
+          const body = (await readJson(req, 96 * 1024)) ?? {};
+          const { vault, notifyDevices } = this.tea.putVault(auth.id, {
+            accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+            identityId: String(body.identityId ?? ""),
+            version: Number(body.version ?? 1),
+            salt: String(body.salt ?? ""),
+            iv: String(body.iv ?? ""),
+            ciphertext: String(body.ciphertext ?? ""),
+            aad: String(body.aad ?? ""),
+          });
+          this.sendToViewerDevices(notifyDevices, {
+            type: "tea_event",
+            event: {
+              kind: "vault_updated",
+              accountId: vault.accountId,
+              identityId: vault.identityId,
+              version: vault.version,
+              byDeviceId: auth.id,
+            },
+          });
+          sendJson(res, 200, { vault });
+          return;
+        }
+      }
+
+      if (path === "/v1/tea/bootstrap" && req.method === "GET") {
+        sendJson(res, 200, this.tea.getBootstrap(auth.id));
+        return;
+      }
+
+      const peerMatch = /^\/v1\/tea\/peers\/([^/]+)$/.exec(path);
+      if (peerMatch && (req.method === "PATCH" || req.method === "POST")) {
+        const peerId = decodeURIComponent(peerMatch[1]!);
+        const body = (await readJson(req, 8 * 1024)) ?? {};
+        if (typeof body.pinned !== "boolean") {
+          sendError(res, 400, "bad_request", "pinned 需要是布尔值");
+          return;
+        }
+        const { peer, notifyDevices } = this.tea.setPeerPinned(auth.id, peerId, body.pinned);
+        this.sendToViewerDevices(notifyDevices, {
+          type: "tea_event",
+          event: { kind: "peer_updated", peerIdentityId: peerId, pinned: peer.pinned },
+        });
+        sendJson(res, 200, { peer });
+        return;
+      }
+
+      if (path === "/v1/tea/invites" && req.method === "POST") {
+        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const kind: TeaInviteKind = body.kind === "group" ? "group" : "dm";
+        const invite = this.tea.createInvite(auth.id, {
+          kind,
+          roomId: typeof body.roomId === "string" ? body.roomId : undefined,
+          ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : undefined,
+        });
+        sendJson(res, 200, invite);
+        return;
+      }
+
+      const acceptMatch = /^\/v1\/tea\/invites\/([^/]+)\/accept$/.exec(path);
+      if (acceptMatch && req.method === "POST") {
+        const token = decodeURIComponent(acceptMatch[1]!);
+        const result = this.tea.acceptInvite(auth.id, token);
+        const targetDevices = this.tea.devicesForIdentities(result.affectedIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId: result.room.id,
+          reason: result.inviteKind === "dm" ? "peer_accepted" : "member_joined",
+        });
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_event",
+          event: {
+            kind: "invite_consumed",
+            roomId: result.room.id,
+            inviteKind: result.inviteKind,
+            peerIdentityId: result.peer.identityId,
+          },
+        });
+        sendJson(res, 200, { room: result.room, peer: result.peer });
+        return;
+      }
+
+      const invMatch = /^\/v1\/tea\/invites\/([^/]+)$/.exec(path);
+      if (invMatch) {
+        const token = decodeURIComponent(invMatch[1]!);
+        if (req.method === "GET") {
+          sendJson(res, 200, this.tea.previewInvite(token));
+          return;
+        }
+        if (req.method === "DELETE") {
+          this.tea.revokeInvite(auth.id, token);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      if (path === "/v1/tea/rooms" && req.method === "POST") {
+        const body = (await readJson(req, 32 * 1024)) ?? {};
+        const title = typeof body.title === "string" ? body.title : "";
+        const memberIdentityIds = Array.isArray(body.memberIdentityIds)
+          ? body.memberIdentityIds.filter((x): x is string => typeof x === "string")
+          : [];
+        const { room, affectedIdentityIds } = this.tea.createGroupRoom(auth.id, { title, memberIdentityIds });
+        const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId: room.id,
+          reason: "created",
+        });
+        sendJson(res, 200, { room });
+        return;
+      }
+
+      const skMatch = /^\/v1\/tea\/rooms\/([^/]+)\/sender-keys$/.exec(path);
+      if (skMatch && req.method === "POST") {
+        const roomId = decodeURIComponent(skMatch[1]!);
+        const body = (await readJson(req, 128 * 1024)) ?? {};
+        const wraps = Array.isArray(body.wraps) ? (body.wraps as TeaSenderKeyWrapEnvelope[]) : [];
+        const { room, affectedIdentityIds } = this.tea.publishSenderKeys(auth.id, roomId, {
+          keyEpoch: Number(body.keyEpoch ?? 0),
+          wraps,
+        });
+        const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId: room.id,
+          reason: "sender_key_rotated",
+        });
+        sendJson(res, 200, { room });
+        return;
+      }
+
+      const leaveMatch = /^\/v1\/tea\/rooms\/([^/]+)\/leave$/.exec(path);
+      if (leaveMatch && req.method === "POST") {
+        const roomId = decodeURIComponent(leaveMatch[1]!);
+        const { affectedIdentityIds } = this.tea.leaveRoom(auth.id, roomId);
+        const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId,
+          reason: "member_left",
+        });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      const msgMatch = /^\/v1\/tea\/rooms\/([^/]+)\/messages$/.exec(path);
+      if (msgMatch) {
+        const roomId = decodeURIComponent(msgMatch[1]!);
+        if (req.method === "GET") {
+          const sinceSeq = Number(url.searchParams.get("sinceSeq") ?? "0");
+          const limit = Number(url.searchParams.get("limit") ?? "200");
+          sendJson(res, 200, this.tea.listRoomMessages(auth.id, roomId, sinceSeq, limit));
+          return;
+        }
+        if (req.method === "POST") {
+          const body = (await readJson(req, 96 * 1024)) ?? {};
+          // Zero-knowledge guardrail: strictly reject any plaintext body field.
+          for (const forbiddenKey of TEA_FORBIDDEN_PLAINTEXT_FIELDS) {
+            if (Object.hasOwn(body, forbiddenKey)) {
+              sendJson(res, 400, {
+                error: { code: "plaintext_forbidden", message: "中继严禁接收明文消息字段，请仅上传端到端密文信封" },
+              });
+              return;
+            }
+          }
+          const { message, deduplicated, affectedIdentityIds } = this.tea.postEncryptedMessage(auth.id, roomId, {
+            msgId: String(body.msgId ?? ""),
+            kind: (body.kind as TeaMessageKind) ?? "dm",
+            keyEpoch: typeof body.keyEpoch === "number" ? body.keyEpoch : 0,
+            nonce: String(body.nonce ?? ""),
+            ciphertext: String(body.ciphertext ?? ""),
+            signature: String(body.signature ?? ""),
+            aad: String(body.aad ?? ""),
+          });
+          if (!deduplicated) {
+            const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
+            this.sendToViewerDevices(targetDevices, {
+              type: "tea_message",
+              roomId,
+              message,
+            });
+          }
+          sendJson(res, 200, { message, deduplicated });
+          return;
+        }
+      }
+
+      sendError(res, 404, "not_found", "not found");
+    } catch (err) {
+      if (err instanceof TeaHttpError) {
+        sendJson(res, err.status, { error: { code: err.code, message: err.message } });
+        return;
+      }
+      throw err;
+    }
   }
 
   /** Deletes a device, drops its live connection(s) and tells everyone. */

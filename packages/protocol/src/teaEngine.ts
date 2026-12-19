@@ -1,0 +1,1656 @@
+/**
+ * Runtime-agnostic Multi-Device E2EE Tea House Client Engine.
+ *
+ * Shared across Node tests, Desktop (Tauri/Web/HarmonyOS), and Mobile (Expo/Hermes).
+ * Handles:
+ * - Ed25519 + X25519 identity lifecycle & proof-of-possession device binding
+ * - AES-256-GCM encrypted self-device vault sync (`tea_device_vault`) across PC + Mobile
+ * - 1v1 DM pairwise X25519 E2EE & Group Sender Keys with automatic rotation on membership change
+ * - Monotonic `sinceSeq` catch-up & deterministic `msgId` idempotent deduplication (zero magic time windows)
+ * - Ephemeral 15-minute single-use invite links with `#k=` fragment isolation
+ */
+import {
+  computePairwiseSasFingerprint,
+  computeTeaFingerprint,
+  decryptTeaDmMessage,
+  decryptTeaGroupMessage,
+  deriveTeaIdentityId,
+  encryptTeaDmMessage,
+  encryptTeaGroupMessage,
+  generateGroupSenderKey,
+  generateTeaIdentityKeys,
+  generateTeaInviteHandshakeKey,
+  generateTeaMessageId,
+  openTeaDeviceVault,
+  sealTeaDeviceVault,
+  signTeaDeviceBindProof,
+  unwrapGroupSenderKey,
+  wrapGroupSenderKey,
+  type TeaIdentityKeys,
+  type TeaSenderKeyWrapEnvelope,
+} from "./teaCrypto.ts";
+import {
+  TEA_DEFAULT_ACCOUNT_ID,
+  TEA_DEFAULT_CATCHUP_LIMIT,
+  TEA_INVITE_TTL_MS,
+  buildTeaInviteUrl,
+  deterministicTeaDmRoomId,
+  normalizeTeaAccountId,
+  normalizeTeaTitle,
+  parseTeaInviteLink,
+  type TeaBootstrapResponse,
+  type TeaCatchupResponse,
+  type TeaDecryptedMessage,
+  type TeaDeviceVaultRecord,
+  type TeaEncryptedMessageEnvelope,
+  type TeaInviteCreated,
+  type TeaInviteKind,
+  type TeaInvitePreview,
+  type TeaPeerView,
+  type TeaPublicIdentity,
+  type TeaRelayEvent,
+  type TeaRoomMemberView,
+  type TeaRoomSummary,
+  type TeaRoomUpdateReason,
+} from "./teaProtocol.ts";
+
+export interface TeaTransportRequestOptions {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+}
+
+export interface TeaTransport {
+  request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T>;
+}
+
+export interface TeaKeyStorage {
+  getItem(key: string): Promise<string | null> | string | null;
+  setItem(key: string, value: string): Promise<void> | void;
+  removeItem(key: string): Promise<void> | void;
+}
+
+export interface TeaEngineSnapshot {
+  ready: boolean;
+  initializing: boolean;
+  error: string | null;
+  identity: TeaPublicIdentity | null;
+  peers: TeaPeerView[];
+  rooms: TeaRoomSummary[];
+  messagesByRoom: Record<string, TeaDecryptedMessage[]>;
+  unreadByRoom: Record<string, number>;
+  activeRoomId: string | null;
+}
+
+export interface TeaEngineOptions {
+  transport: TeaTransport;
+  deviceId: string;
+  accountId?: string;
+  pairSecret: string;
+  displayName: string;
+  avatarId?: string;
+  webOrigin?: string;
+  storage?: TeaKeyStorage;
+  onChange?: (snapshot: TeaEngineSnapshot) => void;
+}
+
+export interface TeaIncomingServerFrame {
+  type: "tea_message" | "tea_room_update" | "tea_event";
+  roomId?: string;
+  message?: TeaEncryptedMessageEnvelope;
+  reason?: TeaRoomUpdateReason;
+  room?: TeaRoomSummary;
+  event?: TeaRelayEvent;
+}
+
+interface OwnedSenderKeyRecord {
+  keyEpoch: number;
+  keyBytes: Uint8Array;
+  wrappedRecipients: Set<string>;
+}
+
+export class TeaHouseEngine {
+  private readonly transport: TeaTransport;
+  private readonly deviceId: string;
+  private readonly accountId: string;
+  private readonly pairSecret: string;
+  private readonly webOrigin?: string;
+  private readonly storage?: TeaKeyStorage;
+  private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
+
+  private displayName: string;
+  private avatarId?: string;
+  private keys: TeaIdentityKeys | null = null;
+  private identity: TeaPublicIdentity | null = null;
+  private peers: TeaPeerView[] = [];
+  private rooms = new Map<string, TeaRoomSummary>();
+  private messagesByRoom = new Map<string, TeaDecryptedMessage[]>();
+  private msgIdsByRoom = new Map<string, Set<string>>();
+  private lastSeqByRoom = new Map<string, number>();
+  private unreadByRoom = new Map<string, number>();
+  private activeRoomId: string | null = null;
+  /** Unwrapped sender keys indexed by `${roomId}:${senderIdentityId}:${keyEpoch}`. */
+  private senderKeys = new Map<string, Uint8Array>();
+  /** Our own latest sender key per group room (so we know which recipients already have wraps). */
+  private ownGroupKeys = new Map<string, OwnedSenderKeyRecord>();
+  private ready = false;
+  private initializing = false;
+  private error: string | null = null;
+  private initPromise: Promise<TeaPublicIdentity> | null = null;
+  private catchUpInFlight = new Map<string, Promise<void>>();
+  private syncInFlight: Promise<void> | null = null;
+
+  constructor(opts: TeaEngineOptions) {
+    this.transport = opts.transport;
+    this.deviceId = opts.deviceId;
+    this.accountId = normalizeTeaAccountId(opts.accountId ?? TEA_DEFAULT_ACCOUNT_ID);
+    this.pairSecret = opts.pairSecret;
+    this.displayName = normalizeTeaTitle(opts.displayName, "小羊") || "小羊";
+    this.avatarId = opts.avatarId;
+    this.webOrigin = opts.webOrigin;
+    this.storage = opts.storage;
+    this.onChange = opts.onChange;
+  }
+
+  private storageKey(): string {
+    return `herdr.tea.keys.v1.${this.accountId}`;
+  }
+
+  getSnapshot(): TeaEngineSnapshot {
+    const rooms = [...this.rooms.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    const messagesByRoom: Record<string, TeaDecryptedMessage[]> = {};
+    for (const [rid, list] of this.messagesByRoom.entries()) {
+      messagesByRoom[rid] = list;
+    }
+    const unreadByRoom: Record<string, number> = {};
+    for (const [rid, count] of this.unreadByRoom.entries()) {
+      if (count > 0) unreadByRoom[rid] = count;
+    }
+    return {
+      ready: this.ready,
+      initializing: this.initializing,
+      error: this.error,
+      identity: this.identity,
+      peers: this.peers,
+      rooms,
+      messagesByRoom,
+      unreadByRoom,
+      activeRoomId: this.activeRoomId,
+    };
+  }
+
+  getIdentityKeys(): TeaIdentityKeys | null {
+    return this.keys;
+  }
+
+  getLastSeq(roomId: string): number {
+    return this.lastSeqByRoom.get(roomId) ?? 0;
+  }
+
+  setActiveRoom(roomId: string | null): void {
+    this.activeRoomId = roomId;
+    if (roomId && (this.unreadByRoom.get(roomId) ?? 0) > 0) {
+      this.unreadByRoom.set(roomId, 0);
+    }
+    this.emit();
+  }
+
+  private emit(): void {
+    this.onChange?.(this.getSnapshot());
+  }
+
+  async init(): Promise<TeaPublicIdentity> {
+    if (this.ready && this.identity && this.keys) return this.identity;
+    if (this.initPromise) return this.initPromise;
+
+    this.initializing = true;
+    this.error = null;
+    this.emit();
+
+    const run = (async (): Promise<TeaPublicIdentity> => {
+      try {
+        // 1. Check Relay encrypted vault first so PC and Mobile share the exact same identity.
+        let keys: TeaIdentityKeys | null = null;
+        let vaultExistsOnRelay = false;
+        const vaultResp = await this.transport.request<{
+          vault: TeaDeviceVaultRecord | null;
+          identity: TeaPublicIdentity | null;
+        }>(`/v1/tea/vault?accountId=${encodeURIComponent(this.accountId)}`);
+
+        if (vaultResp.vault) {
+          vaultExistsOnRelay = true;
+          keys = await openTeaDeviceVault(this.pairSecret, this.accountId, vaultResp.vault);
+          if (!keys) {
+            throw new Error("无法解密多端茶会密钥保险箱，请核对配对密钥");
+          }
+        }
+
+        // 2. Fallback to local persisted keys if Relay had no vault yet.
+        if (!keys && this.storage) {
+          const cached = await this.storage.getItem(this.storageKey());
+          if (cached) {
+            try {
+              const parsed = JSON.parse(cached) as Partial<TeaIdentityKeys>;
+              if (
+                parsed.identityId &&
+                parsed.signPublicKey &&
+                parsed.signPrivateKey &&
+                parsed.dhPublicKey &&
+                parsed.dhPrivateKey &&
+                parsed.fingerprint
+              ) {
+                keys = parsed as TeaIdentityKeys;
+              }
+            } catch {
+              // ignore corrupt local cache
+            }
+          }
+        }
+
+        // 3. First device for this account: generate fresh Ed25519 + X25519 identity.
+        if (!keys) {
+          keys = generateTeaIdentityKeys();
+        }
+        this.keys = keys;
+
+        if (this.storage) {
+          await this.storage.setItem(this.storageKey(), JSON.stringify(keys));
+        }
+
+        // 4. Bind this device to the identity with Ed25519 proof-of-possession.
+        const proofSignature = signTeaDeviceBindProof(keys, this.deviceId);
+        const regResp = await this.transport.request<{
+          identity: TeaPublicIdentity;
+          vault: TeaDeviceVaultRecord | null;
+        }>("/v1/tea/identity", {
+          method: "POST",
+          body: {
+            accountId: this.accountId,
+            displayName: this.displayName,
+            ...(this.avatarId ? { avatarId: this.avatarId } : {}),
+            signPublicKey: keys.signPublicKey,
+            dhPublicKey: keys.dhPublicKey,
+            proofSignature,
+          },
+        });
+        this.identity = regResp.identity;
+
+        // 5. Upload client-encrypted vault if Relay does not yet store it.
+        if (!vaultExistsOnRelay && !regResp.vault) {
+          const sealed = await sealTeaDeviceVault(this.pairSecret, this.accountId, keys, 1);
+          await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
+            method: "PUT",
+            body: {
+              accountId: this.accountId,
+              ...sealed,
+            },
+          });
+        }
+
+        this.ready = true;
+        this.initializing = false;
+        await this.syncAll();
+        return this.identity;
+      } catch (err) {
+        this.initializing = false;
+        this.error = err instanceof Error ? err.message : String(err);
+        this.emit();
+        throw err;
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+
+    this.initPromise = run;
+    return run;
+  }
+
+  async syncProfile(displayName: string, avatarId?: string): Promise<void> {
+    const cleanName = normalizeTeaTitle(displayName, this.displayName) || this.displayName;
+    if (cleanName === this.displayName && avatarId === this.avatarId) return;
+    this.displayName = cleanName;
+    this.avatarId = avatarId;
+    if (!this.ready || !this.keys) return;
+    const proofSignature = signTeaDeviceBindProof(this.keys, this.deviceId);
+    const regResp = await this.transport.request<{ identity: TeaPublicIdentity }>("/v1/tea/identity", {
+      method: "POST",
+      body: {
+        accountId: this.accountId,
+        displayName: this.displayName,
+        ...(this.avatarId ? { avatarId: this.avatarId } : {}),
+        signPublicKey: this.keys.signPublicKey,
+        dhPublicKey: this.keys.dhPublicKey,
+        proofSignature,
+      },
+    });
+    this.identity = regResp.identity;
+    this.emit();
+  }
+
+  async syncAll(): Promise<void> {
+    if (!this.keys) return;
+    if (this.syncInFlight) return this.syncInFlight;
+    const run = (async () => {
+      const boot = await this.transport.request<TeaBootstrapResponse>("/v1/tea/bootstrap");
+      if (boot.identity) this.identity = boot.identity;
+      this.peers = boot.peers;
+      const validIds = new Set<string>();
+      for (const room of boot.rooms) {
+        validIds.add(room.id);
+        this.rooms.set(room.id, room);
+        await this.ingestRoomSenderKeyWraps(room);
+      }
+      for (const existingId of [...this.rooms.keys()]) {
+        if (!validIds.has(existingId)) {
+          this.rooms.delete(existingId);
+          this.ownGroupKeys.delete(existingId);
+        }
+      }
+      this.emit();
+      // Deterministic monotonic sinceSeq catch-up for every room.
+      await Promise.all(boot.rooms.map((room) => this.catchUpRoom(room.id)));
+      this.emit();
+    })();
+    this.syncInFlight = run;
+    try {
+      await run;
+    } finally {
+      this.syncInFlight = null;
+    }
+  }
+
+  private async ingestRoomSenderKeyWraps(room: TeaRoomSummary): Promise<void> {
+    if (room.kind !== "group" || !this.keys) return;
+    for (const member of room.members) {
+      if (!member.senderKeyWraps?.length) continue;
+      for (const entry of member.senderKeyWraps) {
+        const cacheKey = `${room.id}:${member.identityId}:${entry.keyEpoch}`;
+        if (this.senderKeys.has(cacheKey)) continue;
+        const raw = await unwrapGroupSenderKey({
+          roomId: room.id,
+          keyEpoch: entry.keyEpoch,
+          senderIdentityId: member.identityId,
+          senderSignPublicKey: member.signPublicKey,
+          senderDhPublicKey: member.dhPublicKey,
+          localIdentityId: this.keys.identityId,
+          localDhPrivateKey: this.keys.dhPrivateKey,
+          wrap: entry.wrap,
+        });
+        if (raw) {
+          this.senderKeys.set(cacheKey, raw);
+          // Restore our own sender key on sibling devices (e.g. Mobile unwrapping PC's key).
+          if (member.identityId === this.keys.identityId) {
+            const cur = this.ownGroupKeys.get(room.id);
+            if (!cur || entry.keyEpoch > cur.keyEpoch) {
+              const activeSet = new Set(room.members.filter((m) => m.leftAt === null).map((m) => m.identityId));
+              this.ownGroupKeys.set(room.id, {
+                keyEpoch: entry.keyEpoch,
+                keyBytes: raw,
+                wrappedRecipients: activeSet,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async catchUpRoom(roomId: string): Promise<void> {
+    const existing = this.catchUpInFlight.get(roomId);
+    if (existing) return existing;
+    const run = (async () => {
+      let cursor = this.lastSeqByRoom.get(roomId) ?? 0;
+      let hasMore = true;
+      let guard = 0;
+      while (hasMore && guard < 100) {
+        guard += 1;
+        const resp = await this.transport.request<TeaCatchupResponse>(
+          `/v1/tea/rooms/${encodeURIComponent(roomId)}/messages?sinceSeq=${cursor}&limit=${TEA_DEFAULT_CATCHUP_LIMIT}`,
+        );
+        for (const env of resp.messages) {
+          await this.ingestEncryptedEnvelope(env, { isLivePush: false });
+          if (env.roomSeq > cursor) cursor = env.roomSeq;
+        }
+        if (resp.lastSeq > cursor && resp.messages.length === 0) {
+          cursor = resp.lastSeq;
+        }
+        this.lastSeqByRoom.set(roomId, Math.max(this.lastSeqByRoom.get(roomId) ?? 0, cursor));
+        hasMore = resp.hasMore && resp.messages.length > 0;
+      }
+      this.emit();
+    })();
+    this.catchUpInFlight.set(roomId, run);
+    try {
+      await run;
+    } finally {
+      this.catchUpInFlight.delete(roomId);
+    }
+  }
+
+  private resolveMember(room: TeaRoomSummary, identityId: string): TeaRoomMemberView | undefined {
+    return room.members.find((m) => m.identityId === identityId);
+  }
+
+  private async decryptEnvelope(env: TeaEncryptedMessageEnvelope): Promise<TeaDecryptedMessage> {
+    const room = this.rooms.get(env.roomId);
+    const senderMember = room ? this.resolveMember(room, env.senderIdentityId) : undefined;
+    const senderDisplayName =
+      senderMember?.displayName ??
+      (env.senderIdentityId === this.identity?.identityId ? this.identity.displayName : "茶友");
+    const senderAvatarId =
+      senderMember?.avatarId ??
+      (env.senderIdentityId === this.identity?.identityId ? this.identity.avatarId : undefined);
+
+    if (!this.keys || !room || !senderMember) {
+      return {
+        roomId: env.roomId,
+        roomSeq: env.roomSeq,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderDisplayName,
+        senderAvatarId,
+        kind: env.kind,
+        keyEpoch: env.keyEpoch,
+        text: "",
+        verified: false,
+        decryptError: "missing_room_or_sender_key",
+        createdAt: env.createdAt,
+      };
+    }
+
+    if (room.kind === "dm") {
+      const otherMember = room.members.find((m) => m.identityId !== this.keys!.identityId) ?? senderMember;
+      const plain = await decryptTeaDmMessage({
+        roomId: env.roomId,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderSignPublicKey: senderMember.signPublicKey,
+        localDhPrivateKey: this.keys.dhPrivateKey,
+        otherPartyDhPublicKey: otherMember.dhPublicKey,
+        nonce: env.nonce,
+        ciphertext: env.ciphertext,
+        signature: env.signature,
+        aad: env.aad,
+      });
+      if (plain === null) {
+        return {
+          roomId: env.roomId,
+          roomSeq: env.roomSeq,
+          msgId: env.msgId,
+          senderIdentityId: env.senderIdentityId,
+          senderDeviceId: env.senderDeviceId,
+          senderDisplayName,
+          senderAvatarId,
+          kind: env.kind,
+          keyEpoch: env.keyEpoch,
+          text: "",
+          verified: false,
+          decryptError: "dm_decrypt_or_signature_failed",
+          createdAt: env.createdAt,
+        };
+      }
+      return {
+        roomId: env.roomId,
+        roomSeq: env.roomSeq,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderDisplayName,
+        senderAvatarId,
+        kind: env.kind,
+        keyEpoch: env.keyEpoch,
+        text: plain,
+        verified: true,
+        createdAt: env.createdAt,
+      };
+    }
+
+    // Group room: decrypt with sender's Sender Key for (roomId, senderIdentityId, keyEpoch).
+    const skKey = `${env.roomId}:${env.senderIdentityId}:${env.keyEpoch}`;
+    const skBytes = this.senderKeys.get(skKey);
+    if (!skBytes) {
+      return {
+        roomId: env.roomId,
+        roomSeq: env.roomSeq,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderDisplayName,
+        senderAvatarId,
+        kind: env.kind,
+        keyEpoch: env.keyEpoch,
+        text: "",
+        verified: false,
+        decryptError: "missing_sender_key_epoch",
+        createdAt: env.createdAt,
+      };
+    }
+
+    const plain = await decryptTeaGroupMessage({
+      roomId: env.roomId,
+      keyEpoch: env.keyEpoch,
+      msgId: env.msgId,
+      senderIdentityId: env.senderIdentityId,
+      senderDeviceId: env.senderDeviceId,
+      senderSignPublicKey: senderMember.signPublicKey,
+      senderKeyBytes: skBytes,
+      nonce: env.nonce,
+      ciphertext: env.ciphertext,
+      signature: env.signature,
+      aad: env.aad,
+    });
+    if (plain === null) {
+      return {
+        roomId: env.roomId,
+        roomSeq: env.roomSeq,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderDisplayName,
+        senderAvatarId,
+        kind: env.kind,
+        keyEpoch: env.keyEpoch,
+        text: "",
+        verified: false,
+        decryptError: "group_decrypt_or_signature_failed",
+        createdAt: env.createdAt,
+      };
+    }
+    return {
+      roomId: env.roomId,
+      roomSeq: env.roomSeq,
+      msgId: env.msgId,
+      senderIdentityId: env.senderIdentityId,
+      senderDeviceId: env.senderDeviceId,
+      senderDisplayName,
+      senderAvatarId,
+      kind: env.kind,
+      keyEpoch: env.keyEpoch,
+      text: plain,
+      verified: true,
+      createdAt: env.createdAt,
+    };
+  }
+
+  private async ingestEncryptedEnvelope(
+    env: TeaEncryptedMessageEnvelope,
+    opts: { isLivePush: boolean },
+  ): Promise<TeaDecryptedMessage | null> {
+    let seen = this.msgIdsByRoom.get(env.roomId);
+    if (!seen) {
+      seen = new Set<string>();
+      this.msgIdsByRoom.set(env.roomId, seen);
+    }
+    if (seen.has(env.msgId)) {
+      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      return null;
+    }
+
+    let decrypted = await this.decryptEnvelope(env);
+    // If live push beat sender-key room update, refresh room metadata once and retry decrypt.
+    if (
+      !decrypted.verified &&
+      (decrypted.decryptError === "missing_room_or_sender_key" ||
+        decrypted.decryptError === "missing_sender_key_epoch")
+    ) {
+      await this.refreshRoomMetadataOnly();
+      decrypted = await this.decryptEnvelope(env);
+    }
+
+    // Re-check dedup in case concurrent catch-up ingested the same msgId while we awaited.
+    if (seen.has(env.msgId)) {
+      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      return null;
+    }
+
+    seen.add(env.msgId);
+    const list = this.messagesByRoom.get(env.roomId) ?? [];
+    const next = [...list, decrypted].sort((a, b) => a.roomSeq - b.roomSeq);
+    this.messagesByRoom.set(env.roomId, next);
+    this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+
+    const existingRoom = this.rooms.get(env.roomId);
+    if (existingRoom) {
+      this.rooms.set(env.roomId, {
+        ...existingRoom,
+        lastSeq: Math.max(existingRoom.lastSeq, env.roomSeq),
+        updatedAt: Math.max(existingRoom.updatedAt, env.createdAt),
+      });
+    }
+
+    if (
+      opts.isLivePush &&
+      env.senderIdentityId !== this.keys?.identityId &&
+      this.activeRoomId !== env.roomId
+    ) {
+      this.unreadByRoom.set(env.roomId, (this.unreadByRoom.get(env.roomId) ?? 0) + 1);
+    }
+    return decrypted;
+  }
+
+  private async refreshRoomMetadataOnly(): Promise<void> {
+    if (!this.keys) return;
+    const boot = await this.transport.request<TeaBootstrapResponse>("/v1/tea/bootstrap");
+    if (boot.identity) this.identity = boot.identity;
+    this.peers = boot.peers;
+    for (const room of boot.rooms) {
+      this.rooms.set(room.id, room);
+      await this.ingestRoomSenderKeyWraps(room);
+    }
+  }
+
+  private async ensureOwnGroupSenderKey(room: TeaRoomSummary): Promise<{ keyEpoch: number; keyBytes: Uint8Array }> {
+    if (!this.keys) throw new Error("Tea House identity is not initialized");
+    const activeMembers = room.members.filter((m) => m.leftAt === null);
+    const activeIds = new Set(activeMembers.map((m) => m.identityId));
+    const current = this.ownGroupKeys.get(room.id);
+
+    const needsRotate =
+      !current ||
+      current.wrappedRecipients.size !== activeIds.size ||
+      [...activeIds].some((id) => !current.wrappedRecipients.has(id)) ||
+      [...current.wrappedRecipients].some((id) => !activeIds.has(id));
+
+    if (!needsRotate && current) {
+      return { keyEpoch: current.keyEpoch, keyBytes: current.keyBytes };
+    }
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const latestRoom = this.rooms.get(room.id) ?? room;
+      const latestActiveMembers = latestRoom.members.filter((m) => m.leftAt === null);
+      const latestActiveIds = new Set(latestActiveMembers.map((m) => m.identityId));
+      const myMember = latestRoom.members.find((m) => m.identityId === this.keys!.identityId);
+      const curOwn = this.ownGroupKeys.get(room.id);
+      const baseEpoch = Math.max(curOwn?.keyEpoch ?? 0, myMember?.keyEpoch ?? 0);
+      const nextEpoch = baseEpoch + 1;
+      const keyBytes = generateGroupSenderKey();
+      const wraps: TeaSenderKeyWrapEnvelope[] = [];
+      for (const member of latestActiveMembers) {
+        const wrap = await wrapGroupSenderKey({
+          roomId: room.id,
+          keyEpoch: nextEpoch,
+          senderKeys: this.keys,
+          recipientIdentityId: member.identityId,
+          recipientDhPublicKey: member.dhPublicKey,
+          senderKeyBytes: keyBytes,
+        });
+        wraps.push(wrap);
+      }
+
+      try {
+        const resp = await this.transport.request<{ room: TeaRoomSummary }>(
+          `/v1/tea/rooms/${encodeURIComponent(room.id)}/sender-keys`,
+          {
+            method: "POST",
+            body: { keyEpoch: nextEpoch, wraps },
+          },
+        );
+        this.rooms.set(room.id, resp.room);
+        this.senderKeys.set(`${room.id}:${this.keys.identityId}:${nextEpoch}`, keyBytes);
+        this.ownGroupKeys.set(room.id, {
+          keyEpoch: nextEpoch,
+          keyBytes,
+          wrappedRecipients: latestActiveIds,
+        });
+        return { keyEpoch: nextEpoch, keyBytes };
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 409 && attempt < 2) {
+          // Sibling device committed this epoch first: refresh room wraps and reconcile!
+          await this.refreshRoomMetadataOnly();
+          const reconciled = this.ownGroupKeys.get(room.id);
+          if (
+            reconciled &&
+            reconciled.wrappedRecipients.size === latestActiveIds.size &&
+            [...latestActiveIds].every((id) => reconciled.wrappedRecipients.has(id))
+          ) {
+            return { keyEpoch: reconciled.keyEpoch, keyBytes: reconciled.keyBytes };
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("群发送者密钥轮换冲突，请重试");
+  }
+
+  async sendMessage(roomId: string, plaintext: string, customMsgId?: string): Promise<TeaDecryptedMessage> {
+    if (!this.keys) await this.init();
+    const trimmed = plaintext.trim();
+    if (!trimmed) throw new Error("消息内容不能为空");
+
+    let room = this.rooms.get(roomId);
+    if (!room) {
+      await this.refreshRoomMetadataOnly();
+      room = this.rooms.get(roomId);
+    }
+    if (!room) throw new Error("未找到对应的茶会会话");
+
+    const msgId = customMsgId ?? generateTeaMessageId();
+    let payload: { nonce: string; ciphertext: string; signature: string; aad: string };
+    let keyEpoch = 0;
+
+    if (room.kind === "dm") {
+      const peerMember = room.members.find((m) => m.identityId !== this.keys!.identityId);
+      if (!peerMember) throw new Error("未找到私聊对方的加密公钥");
+      payload = await encryptTeaDmMessage({
+        roomId,
+        msgId,
+        senderKeys: this.keys!,
+        senderDeviceId: this.deviceId,
+        peerDhPublicKey: peerMember.dhPublicKey,
+        plaintext: trimmed,
+      });
+    } else {
+      const sk = await this.ensureOwnGroupSenderKey(room);
+      keyEpoch = sk.keyEpoch;
+      payload = await encryptTeaGroupMessage({
+        roomId,
+        keyEpoch,
+        msgId,
+        senderKeys: this.keys!,
+        senderDeviceId: this.deviceId,
+        senderKeyBytes: sk.keyBytes,
+        plaintext: trimmed,
+      });
+    }
+
+    const resp = await this.transport.request<{
+      message: TeaEncryptedMessageEnvelope;
+      deduplicated: boolean;
+    }>(`/v1/tea/rooms/${encodeURIComponent(roomId)}/messages`, {
+      method: "POST",
+      body: {
+        msgId,
+        kind: room.kind,
+        keyEpoch,
+        nonce: payload.nonce,
+        ciphertext: payload.ciphertext,
+        signature: payload.signature,
+        aad: payload.aad,
+      },
+    });
+
+    const ingested = await this.ingestEncryptedEnvelope(resp.message, { isLivePush: false });
+    this.emit();
+    if (ingested) return ingested;
+    const existing = (this.messagesByRoom.get(roomId) ?? []).find((m) => m.msgId === msgId);
+    if (existing) return existing;
+    return this.decryptEnvelope(resp.message);
+  }
+
+  async createGroup(title: string, memberIdentityIds: string[]): Promise<TeaRoomSummary> {
+    if (!this.keys) await this.init();
+    const cleanTitle = normalizeTeaTitle(title);
+    if (!cleanTitle) throw new Error("请输入群聊名称");
+    const uniquePeerIds = [...new Set(memberIdentityIds.filter((id) => id && id !== this.keys!.identityId))];
+
+    const resp = await this.transport.request<{ room: TeaRoomSummary }>("/v1/tea/rooms", {
+      method: "POST",
+      body: {
+        kind: "group",
+        title: cleanTitle,
+        memberIdentityIds: uniquePeerIds,
+      },
+    });
+    this.rooms.set(resp.room.id, resp.room);
+    // Immediately distribute our initial epoch-1 group sender key to all members including self.
+    await this.ensureOwnGroupSenderKey(resp.room);
+    const latest = this.rooms.get(resp.room.id) ?? resp.room;
+    this.emit();
+    return latest;
+  }
+
+  async leaveRoom(roomId: string): Promise<void> {
+    if (!this.keys) await this.init();
+    await this.transport.request<{ ok: true }>(`/v1/tea/rooms/${encodeURIComponent(roomId)}/leave`, {
+      method: "POST",
+    });
+    this.rooms.delete(roomId);
+    this.ownGroupKeys.delete(roomId);
+    this.messagesByRoom.delete(roomId);
+    this.msgIdsByRoom.delete(roomId);
+    this.lastSeqByRoom.delete(roomId);
+    this.unreadByRoom.delete(roomId);
+    if (this.activeRoomId === roomId) this.activeRoomId = null;
+    this.emit();
+  }
+
+  async setPeerPinned(peerIdentityId: string, pinned: boolean): Promise<void> {
+    if (!this.keys) await this.init();
+    await this.transport.request<{ peer: TeaPeerView }>(`/v1/tea/peers/${encodeURIComponent(peerIdentityId)}`, {
+      method: "PATCH",
+      body: { pinned },
+    });
+    this.peers = this.peers.map((p) => (p.peerIdentityId === peerIdentityId ? { ...p, pinned } : p));
+    this.emit();
+  }
+
+  async createInvite(
+    kind: TeaInviteKind,
+    roomId?: string,
+    ttlMs: number = TEA_INVITE_TTL_MS,
+  ): Promise<{ invite: TeaInviteCreated; url: string; handshakeKey: string }> {
+    if (!this.keys) await this.init();
+    const invite = await this.transport.request<TeaInviteCreated>("/v1/tea/invites", {
+      method: "POST",
+      body: {
+        kind,
+        ...(roomId ? { roomId } : {}),
+        ttlMs,
+      },
+    });
+    const handshakeKey = generateTeaInviteHandshakeKey();
+    const url = buildTeaInviteUrl(invite.token, handshakeKey, this.webOrigin);
+    return { invite, url, handshakeKey };
+  }
+
+  async previewInvite(linkOrToken: string): Promise<{
+    preview: TeaInvitePreview;
+    pairwiseFingerprint: string;
+    handshakeKey?: string;
+  }> {
+    if (!this.keys) await this.init();
+    const parsed = parseTeaInviteLink(linkOrToken);
+    if (!parsed) throw new Error("邀请链接格式无效");
+    const preview = await this.transport.request<TeaInvitePreview>(
+      `/v1/tea/invites/${encodeURIComponent(parsed.token)}`,
+    );
+    const pairwiseFingerprint = computePairwiseSasFingerprint(this.keys!, preview.creator);
+    return {
+      preview,
+      pairwiseFingerprint,
+      ...(parsed.handshakeKey ? { handshakeKey: parsed.handshakeKey } : {}),
+    };
+  }
+
+  async acceptInvite(linkOrToken: string): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
+    if (!this.keys) await this.init();
+    const parsed = parseTeaInviteLink(linkOrToken);
+    if (!parsed) throw new Error("邀请链接格式无效");
+    const resp = await this.transport.request<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>(
+      `/v1/tea/invites/${encodeURIComponent(parsed.token)}/accept`,
+      { method: "POST" },
+    );
+    this.rooms.set(resp.room.id, resp.room);
+    await this.syncAll();
+    // If joining a group, publish our initial sender key wrap for all members immediately.
+    const latestRoom = this.rooms.get(resp.room.id) ?? resp.room;
+    if (latestRoom.kind === "group") {
+      await this.ensureOwnGroupSenderKey(latestRoom);
+    }
+    this.emit();
+    return { room: this.rooms.get(resp.room.id) ?? latestRoom, peer: resp.peer };
+  }
+
+  async revokeInvite(token: string): Promise<void> {
+    if (!this.keys) await this.init();
+    await this.transport.request<{ ok: true }>(`/v1/tea/invites/${encodeURIComponent(token)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async handleServerFrame(frame: TeaIncomingServerFrame): Promise<boolean> {
+    if (!this.ready || !this.keys) return false;
+    if (frame.type === "tea_message" && frame.message) {
+      await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true });
+      this.emit();
+      return true;
+    }
+    if (frame.type === "tea_room_update") {
+      await this.syncAll();
+      if ((frame.reason === "member_left" || frame.reason === "member_joined") && frame.roomId) {
+        // Invalidate cached recipient set so our next outgoing message rotates to a fresh keyEpoch
+        // without causing sibling-device concurrent epoch overwrite races.
+        this.ownGroupKeys.delete(frame.roomId);
+      }
+      return true;
+    }
+    if (frame.type === "tea_event") {
+      if (frame.event?.kind === "peer_updated" || frame.event?.kind === "invite_consumed") {
+        await this.syncAll();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  computePeerFingerprint(peer: { signPublicKey: string; dhPublicKey: string }): string {
+    if (!this.keys) return "";
+    return computePairwiseSasFingerprint(this.keys, peer);
+  }
+}
+
+// ============================================================================
+// Demo / Local Zero-Knowledge Transport (for demo://local interactive verification)
+// Uses REAL X25519 + Ed25519 + AES-256-GCM cryptography in-memory!
+// ============================================================================
+
+interface DemoPeerActor {
+  keys: TeaIdentityKeys;
+  displayName: string;
+  avatarId: string;
+  status: string;
+  pinned: boolean;
+  replies: readonly string[];
+}
+
+export interface DemoTeaTransportHandle {
+  transport: TeaTransport;
+  /** Generates a real 15-min incoming invite from demo peer 星野 · 团子 so UI can preview & accept it live. */
+  createIncomingDemoInvite(): Promise<{ token: string; url: string; peerName: string }>;
+  /** Subscribe to live pushed frames (mimicking Relay WS push). */
+  onFrame(listener: (frame: TeaIncomingServerFrame) => void): () => void;
+}
+
+export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTransportHandle {
+  const listeners = new Set<(frame: TeaIncomingServerFrame) => void>();
+  const push = (frame: TeaIncomingServerFrame) => {
+    for (const fn of listeners) fn(frame);
+  };
+
+  let selfIdentity: TeaPublicIdentity | null = null;
+  let selfVault: TeaDeviceVaultRecord | null = null;
+
+  const demoPeers: DemoPeerActor[] = [
+    {
+      keys: generateTeaIdentityKeys(),
+      displayName: "林溪 · 小狐",
+      avatarId: "fox-architect",
+      status: "协同中",
+      pinned: true,
+      replies: [
+        "收到，端到端密文已解密核验，我这边同步更新今日清单。",
+        "好的，这条消息只在我们各端本地解密可读，中继不留明文。",
+      ],
+    },
+    {
+      keys: generateTeaIdentityKeys(),
+      displayName: "知夏 · 柴柴",
+      avatarId: "shiba-dev",
+      status: "在线",
+      pinned: true,
+      replies: [
+        "收到！桌面端和手机端都会通过单调序号自动对齐。",
+        "我把接口契约放进茶桌群聊里一起看。",
+      ],
+    },
+    {
+      keys: generateTeaIdentityKeys(),
+      displayName: "南山 · 咕咕",
+      avatarId: "panda-ops",
+      status: "待机",
+      pinned: true,
+      replies: [
+        "收到，晚点回来接着对一下多端压测结果。",
+      ],
+    },
+  ];
+
+  const incomingDemoPeer: DemoPeerActor = {
+    keys: generateTeaIdentityKeys(),
+    displayName: "星野 · 团子",
+    avatarId: "kuro-cat",
+    status: "刚刚加入茶会",
+    pinned: false,
+    replies: [
+      "你好！我已经通过你的 15 分钟临时邀请链接完成端到端握手了。",
+    ],
+  };
+
+  const peersById = new Map<string, TeaPeerView>();
+  const actorsById = new Map<string, DemoPeerActor>();
+  const rooms = new Map<string, TeaRoomSummary>();
+  const messagesByRoom = new Map<string, TeaEncryptedMessageEnvelope[]>();
+  const invites = new Map<
+    string,
+    {
+      token: string;
+      kind: TeaInviteKind;
+      roomId?: string;
+      roomTitle?: string;
+      creator: TeaPublicIdentity;
+      creatorActor?: DemoPeerActor;
+      createdAt: number;
+      expiresAt: number;
+      consumedAt: number | null;
+    }
+  >();
+  let seeded = false;
+  let replyCounter = 0;
+
+  const toPublicIdentity = (actor: DemoPeerActor, ts: number): TeaPublicIdentity => ({
+    identityId: actor.keys.identityId,
+    accountId: "demo-peer",
+    displayName: actor.displayName,
+    avatarId: actor.avatarId,
+    signPublicKey: actor.keys.signPublicKey,
+    dhPublicKey: actor.keys.dhPublicKey,
+    fingerprint: actor.keys.fingerprint,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  const seedDemoRooms = async (owner: TeaPublicIdentity) => {
+    if (seeded) return;
+    seeded = true;
+    const now = Date.now();
+    for (const actor of demoPeers) {
+      actorsById.set(actor.keys.identityId, actor);
+      peersById.set(actor.keys.identityId, {
+        peerIdentityId: actor.keys.identityId,
+        displayName: actor.displayName,
+        avatarId: actor.avatarId,
+        signPublicKey: actor.keys.signPublicKey,
+        dhPublicKey: actor.keys.dhPublicKey,
+        fingerprint: actor.keys.fingerprint,
+        pinned: actor.pinned,
+        status: actor.status,
+        createdAt: now - 3_600_000,
+        updatedAt: now - 120_000,
+      });
+
+      const dmId = deterministicTeaDmRoomId(owner.identityId, actor.keys.identityId);
+      const dmRoom: TeaRoomSummary = {
+        id: dmId,
+        kind: "dm",
+        title: actor.displayName,
+        createdBy: owner.identityId,
+        lastSeq: 1,
+        createdAt: now - 3_600_000,
+        updatedAt: now - 60_000,
+        members: [
+          {
+            identityId: owner.identityId,
+            displayName: owner.displayName,
+            avatarId: owner.avatarId,
+            signPublicKey: owner.signPublicKey,
+            dhPublicKey: owner.dhPublicKey,
+            fingerprint: owner.fingerprint,
+            role: "owner",
+            joinedAt: now - 3_600_000,
+            leftAt: null,
+            keyEpoch: 0,
+          },
+          {
+            identityId: actor.keys.identityId,
+            displayName: actor.displayName,
+            avatarId: actor.avatarId,
+            signPublicKey: actor.keys.signPublicKey,
+            dhPublicKey: actor.keys.dhPublicKey,
+            fingerprint: actor.keys.fingerprint,
+            role: "member",
+            joinedAt: now - 3_600_000,
+            leftAt: null,
+            keyEpoch: 0,
+          },
+        ],
+      };
+      rooms.set(dmId, dmRoom);
+
+      const greeting =
+        actor.displayName.startsWith("林溪")
+          ? "15 分钟单次邀请链接和多端加密同步已经联调好了，随时可以在茶会里直接发消息。"
+          : actor.displayName.startsWith("知夏")
+            ? "手机端和桌面端已经自动解开同一个密钥保险箱，两边消息实时对齐。"
+            : "晚点在茶桌群聊里碰一下端到端加密指纹。";
+      const msgId = generateTeaMessageId();
+      const enc = await encryptTeaDmMessage({
+        roomId: dmId,
+        msgId,
+        senderKeys: actor.keys,
+        senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+        peerDhPublicKey: owner.dhPublicKey,
+        plaintext: greeting,
+      });
+      messagesByRoom.set(dmId, [
+        {
+          roomId: dmId,
+          roomSeq: 1,
+          msgId,
+          senderIdentityId: actor.keys.identityId,
+          senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+          kind: "dm",
+          keyEpoch: 0,
+          ...enc,
+          createdAt: now - 60_000,
+          expiresAt: now + 7 * 86_400_000,
+        },
+      ]);
+    }
+
+    // Seed one E2EE Group room ("周末茶桌") with real Sender Keys!
+    const grpId = "grp_demo_weekend_tea";
+    const fox = demoPeers[0]!;
+    const shiba = demoPeers[1]!;
+    const foxSk = generateGroupSenderKey();
+    const foxWrapForOwner = await wrapGroupSenderKey({
+      roomId: grpId,
+      keyEpoch: 1,
+      senderKeys: fox.keys,
+      recipientIdentityId: owner.identityId,
+      recipientDhPublicKey: owner.dhPublicKey,
+      senderKeyBytes: foxSk,
+    });
+    const grpRoom: TeaRoomSummary = {
+      id: grpId,
+      kind: "group",
+      title: "周末茶桌",
+      createdBy: owner.identityId,
+      lastSeq: 1,
+      createdAt: now - 1_800_000,
+      updatedAt: now - 30_000,
+      members: [
+        {
+          identityId: owner.identityId,
+          displayName: owner.displayName,
+          avatarId: owner.avatarId,
+          signPublicKey: owner.signPublicKey,
+          dhPublicKey: owner.dhPublicKey,
+          fingerprint: owner.fingerprint,
+          role: "owner",
+          joinedAt: now - 1_800_000,
+          leftAt: null,
+          keyEpoch: 0,
+        },
+        {
+          identityId: fox.keys.identityId,
+          displayName: fox.displayName,
+          avatarId: fox.avatarId,
+          signPublicKey: fox.keys.signPublicKey,
+          dhPublicKey: fox.keys.dhPublicKey,
+          fingerprint: fox.keys.fingerprint,
+          role: "member",
+          joinedAt: now - 1_800_000,
+          leftAt: null,
+          keyEpoch: 1,
+          senderKeyWraps: [{ keyEpoch: 1, wrap: foxWrapForOwner }],
+        },
+        {
+          identityId: shiba.keys.identityId,
+          displayName: shiba.displayName,
+          avatarId: shiba.avatarId,
+          signPublicKey: shiba.keys.signPublicKey,
+          dhPublicKey: shiba.keys.dhPublicKey,
+          fingerprint: shiba.keys.fingerprint,
+          role: "member",
+          joinedAt: now - 1_800_000,
+          leftAt: null,
+          keyEpoch: 0,
+        },
+      ],
+    };
+    rooms.set(grpId, grpRoom);
+
+    const grpMsgId = generateTeaMessageId();
+    const grpEnc = await encryptTeaGroupMessage({
+      roomId: grpId,
+      keyEpoch: 1,
+      msgId: grpMsgId,
+      senderKeys: fox.keys,
+      senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
+      senderKeyBytes: foxSk,
+      plaintext: "欢迎来到周末茶桌！群消息采用发送者密钥端到端加密，离群后自动轮换。",
+    });
+    messagesByRoom.set(grpId, [
+      {
+        roomId: grpId,
+        roomSeq: 1,
+        msgId: grpMsgId,
+        senderIdentityId: fox.keys.identityId,
+        senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
+        kind: "group",
+        keyEpoch: 1,
+        ...grpEnc,
+        createdAt: now - 30_000,
+        expiresAt: now + 7 * 86_400_000,
+      },
+    ]);
+  };
+
+  const transport: TeaTransport = {
+    async request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T> {
+      const method = opts?.method ?? (opts?.body !== undefined ? "POST" : "GET");
+      const body = (opts?.body ?? {}) as Record<string, unknown>;
+      const now = Date.now();
+
+      if (path.startsWith("/v1/tea/vault") && method === "GET") {
+        return { vault: selfVault, identity: selfIdentity } as T;
+      }
+      if (path === "/v1/tea/vault" && method === "PUT") {
+        selfVault = {
+          accountId: String(body.accountId ?? TEA_DEFAULT_ACCOUNT_ID),
+          identityId: String(body.identityId),
+          version: Number(body.version ?? 1),
+          salt: String(body.salt),
+          iv: String(body.iv),
+          ciphertext: String(body.ciphertext),
+          aad: String(body.aad),
+          updatedAt: now,
+        };
+        return { vault: selfVault } as T;
+      }
+      if (path === "/v1/tea/identity" && method === "POST") {
+        const signPublicKey = String(body.signPublicKey);
+        const dhPublicKey = String(body.dhPublicKey);
+        const derivedId = deriveTeaIdentityId(signPublicKey, dhPublicKey);
+        selfIdentity = {
+          identityId: derivedId,
+          accountId: String(body.accountId ?? TEA_DEFAULT_ACCOUNT_ID),
+          displayName: normalizeTeaTitle(body.displayName, "小羊") || "小羊",
+          ...(typeof body.avatarId === "string" ? { avatarId: body.avatarId } : {}),
+          signPublicKey,
+          dhPublicKey,
+          fingerprint: computeTeaFingerprint(signPublicKey, dhPublicKey),
+          createdAt: selfIdentity?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await seedDemoRooms(selfIdentity);
+        return { identity: selfIdentity, vault: selfVault } as T;
+      }
+      if (path === "/v1/tea/bootstrap" && method === "GET") {
+        return {
+          identity: selfIdentity,
+          peers: [...peersById.values()],
+          rooms: [...rooms.values()].sort((a, b) => b.updatedAt - a.updatedAt),
+        } as T;
+      }
+      if (path === "/v1/tea/rooms" && method === "POST") {
+        if (!selfIdentity) throw new Error("未初始化身份");
+        const title = normalizeTeaTitle(body.title, "新建茶桌");
+        const memberIds = Array.isArray(body.memberIdentityIds) ? (body.memberIdentityIds as string[]) : [];
+        const roomId = `grp_${generateTeaMessageId().slice(3)}`;
+        const members: TeaRoomMemberView[] = [
+          {
+            identityId: selfIdentity.identityId,
+            displayName: selfIdentity.displayName,
+            avatarId: selfIdentity.avatarId,
+            signPublicKey: selfIdentity.signPublicKey,
+            dhPublicKey: selfIdentity.dhPublicKey,
+            fingerprint: selfIdentity.fingerprint,
+            role: "owner",
+            joinedAt: now,
+            leftAt: null,
+            keyEpoch: 0,
+          },
+        ];
+        for (const pid of memberIds) {
+          const p = peersById.get(pid);
+          if (!p) continue;
+          members.push({
+            identityId: p.peerIdentityId,
+            displayName: p.displayName,
+            avatarId: p.avatarId,
+            signPublicKey: p.signPublicKey,
+            dhPublicKey: p.dhPublicKey,
+            fingerprint: p.fingerprint,
+            role: "member",
+            joinedAt: now,
+            leftAt: null,
+            keyEpoch: 0,
+          });
+        }
+        const room: TeaRoomSummary = {
+          id: roomId,
+          kind: "group",
+          title,
+          createdBy: selfIdentity.identityId,
+          lastSeq: 0,
+          createdAt: now,
+          updatedAt: now,
+          members,
+        };
+        rooms.set(roomId, room);
+        messagesByRoom.set(roomId, []);
+        return { room } as T;
+      }
+      const skMatch = /^\/v1\/tea\/rooms\/([^/]+)\/sender-keys$/.exec(path);
+      if (skMatch && method === "POST") {
+        const roomId = decodeURIComponent(skMatch[1]!);
+        const room = rooms.get(roomId);
+        if (!room || !selfIdentity) throw new Error("房间不存在");
+        const keyEpoch = Number(body.keyEpoch ?? 1);
+        const wraps = Array.isArray(body.wraps) ? (body.wraps as TeaSenderKeyWrapEnvelope[]) : [];
+        const ownWrap = wraps.find((w) => w.recipientIdentityId === selfIdentity!.identityId);
+        const updatedMembers = room.members.map((m) =>
+          m.identityId === selfIdentity!.identityId
+            ? {
+                ...m,
+                keyEpoch,
+                senderKeyWraps: ownWrap
+                  ? [...(m.senderKeyWraps ?? []).filter((w) => w.keyEpoch !== keyEpoch), { keyEpoch, wrap: ownWrap }]
+                  : m.senderKeyWraps,
+              }
+            : m,
+        );
+        const updated = { ...room, members: updatedMembers, updatedAt: now };
+        rooms.set(roomId, updated);
+        return { room: updated } as T;
+      }
+      const leaveMatch = /^\/v1\/tea\/rooms\/([^/]+)\/leave$/.exec(path);
+      if (leaveMatch && method === "POST") {
+        const roomId = decodeURIComponent(leaveMatch[1]!);
+        rooms.delete(roomId);
+        messagesByRoom.delete(roomId);
+        return { ok: true } as T;
+      }
+      const msgMatch = /^\/v1\/tea\/rooms\/([^/?]+)\/messages(?:\?(.*))?$/.exec(path);
+      if (msgMatch) {
+        const roomId = decodeURIComponent(msgMatch[1]!);
+        const room = rooms.get(roomId);
+        if (!room || !selfIdentity) throw new Error("房间不存在");
+        const list = messagesByRoom.get(roomId) ?? [];
+        if (method === "GET") {
+          const qs = new URLSearchParams(msgMatch[2] ?? "");
+          const sinceSeq = Number(qs.get("sinceSeq") ?? "0") || 0;
+          const limit = Math.min(Number(qs.get("limit") ?? TEA_DEFAULT_CATCHUP_LIMIT), 500);
+          const filtered = list.filter((m) => m.roomSeq > sinceSeq);
+          const page = filtered.slice(0, limit);
+          return {
+            roomId,
+            messages: page,
+            lastSeq: room.lastSeq,
+            hasMore: filtered.length > page.length,
+          } as T;
+        }
+        if (method === "POST") {
+          const msgId = String(body.msgId);
+          const dup = list.find((m) => m.msgId === msgId);
+          if (dup) return { message: dup, deduplicated: true } as T;
+          const nextSeq = room.lastSeq + 1;
+          const env: TeaEncryptedMessageEnvelope = {
+            roomId,
+            roomSeq: nextSeq,
+            msgId,
+            senderIdentityId: selfIdentity.identityId,
+            senderDeviceId: ownerDeviceId,
+            kind: (body.kind as "dm" | "group") ?? room.kind,
+            keyEpoch: Number(body.keyEpoch ?? 0),
+            nonce: String(body.nonce),
+            ciphertext: String(body.ciphertext),
+            signature: String(body.signature),
+            aad: String(body.aad),
+            createdAt: now,
+            expiresAt: now + 7 * 86_400_000,
+          };
+          list.push(env);
+          messagesByRoom.set(roomId, list);
+          rooms.set(roomId, { ...room, lastSeq: nextSeq, updatedAt: now });
+
+          // Schedule a real E2EE reply from a demo peer so interactive verification sees live encrypted round-trip!
+          const otherMember = room.members.find((m) => m.identityId !== selfIdentity!.identityId && m.leftAt === null);
+          const actor = otherMember ? actorsById.get(otherMember.identityId) : undefined;
+          if (actor && selfIdentity) {
+            const ownerSnapshot = selfIdentity;
+            const replyText = actor.replies[replyCounter++ % actor.replies.length]!;
+            setTimeout(() => {
+              void (async () => {
+                const curRoom = rooms.get(roomId);
+                if (!curRoom) return;
+                const rMsgId = generateTeaMessageId();
+                const rSeq = curRoom.lastSeq + 1;
+                let rEnv: TeaEncryptedMessageEnvelope;
+                if (curRoom.kind === "dm") {
+                  const enc = await encryptTeaDmMessage({
+                    roomId,
+                    msgId: rMsgId,
+                    senderKeys: actor.keys,
+                    senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+                    peerDhPublicKey: ownerSnapshot.dhPublicKey,
+                    plaintext: replyText,
+                  });
+                  rEnv = {
+                    roomId,
+                    roomSeq: rSeq,
+                    msgId: rMsgId,
+                    senderIdentityId: actor.keys.identityId,
+                    senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+                    kind: "dm",
+                    keyEpoch: 0,
+                    ...enc,
+                    createdAt: Date.now(),
+                    expiresAt: Date.now() + 7 * 86_400_000,
+                  };
+                } else {
+                  const sk = generateGroupSenderKey();
+                  const nextEpoch =
+                    Math.max(0, ...(curRoom.members.find((m) => m.identityId === actor.keys.identityId)?.senderKeyWraps?.map((w) => w.keyEpoch) ?? [0])) + 1;
+                  const wrap = await wrapGroupSenderKey({
+                    roomId,
+                    keyEpoch: nextEpoch,
+                    senderKeys: actor.keys,
+                    recipientIdentityId: ownerSnapshot.identityId,
+                    recipientDhPublicKey: ownerSnapshot.dhPublicKey,
+                    senderKeyBytes: sk,
+                  });
+                  const updatedRoom: TeaRoomSummary = {
+                    ...curRoom,
+                    lastSeq: rSeq,
+                    updatedAt: Date.now(),
+                    members: curRoom.members.map((m) =>
+                      m.identityId === actor.keys.identityId
+                        ? {
+                            ...m,
+                            keyEpoch: nextEpoch,
+                            senderKeyWraps: [...(m.senderKeyWraps ?? []), { keyEpoch: nextEpoch, wrap }],
+                          }
+                        : m,
+                    ),
+                  };
+                  rooms.set(roomId, updatedRoom);
+                  const enc = await encryptTeaGroupMessage({
+                    roomId,
+                    keyEpoch: nextEpoch,
+                    msgId: rMsgId,
+                    senderKeys: actor.keys,
+                    senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+                    senderKeyBytes: sk,
+                    plaintext: replyText,
+                  });
+                  rEnv = {
+                    roomId,
+                    roomSeq: rSeq,
+                    msgId: rMsgId,
+                    senderIdentityId: actor.keys.identityId,
+                    senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+                    kind: "group",
+                    keyEpoch: nextEpoch,
+                    ...enc,
+                    createdAt: Date.now(),
+                    expiresAt: Date.now() + 7 * 86_400_000,
+                  };
+                }
+                const curList = messagesByRoom.get(roomId) ?? [];
+                curList.push(rEnv);
+                messagesByRoom.set(roomId, curList);
+                if (curRoom.kind === "dm") {
+                  rooms.set(roomId, { ...curRoom, lastSeq: rSeq, updatedAt: rEnv.createdAt });
+                }
+                push({ type: "tea_message", roomId, message: rEnv });
+              })();
+            }, 350);
+          }
+          return { message: env, deduplicated: false } as T;
+        }
+      }
+      if (path === "/v1/tea/invites" && method === "POST") {
+        if (!selfIdentity) throw new Error("未初始化身份");
+        const kind = (body.kind === "group" ? "group" : "dm") as TeaInviteKind;
+        const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
+        const roomTitle = roomId ? rooms.get(roomId)?.title : undefined;
+        const ttlMs = Math.min(Math.max(Number(body.ttlMs ?? TEA_INVITE_TTL_MS), 1_000), TEA_INVITE_TTL_MS);
+        const token = `t_${generateTeaMessageId().slice(3)}`;
+        invites.set(token, {
+          token,
+          kind,
+          roomId,
+          roomTitle,
+          creator: selfIdentity,
+          createdAt: now,
+          expiresAt: now + ttlMs,
+          consumedAt: null,
+        });
+        return {
+          token,
+          kind,
+          ...(roomId ? { roomId } : {}),
+          ...(roomTitle ? { roomTitle } : {}),
+          createdAt: now,
+          expiresAt: now + ttlMs,
+          ttlMs,
+          creator: selfIdentity,
+        } as T;
+      }
+      const invAcceptMatch = /^\/v1\/tea\/invites\/([^/]+)\/accept$/.exec(path);
+      if (invAcceptMatch && method === "POST") {
+        const token = decodeURIComponent(invAcceptMatch[1]!);
+        const rec = invites.get(token);
+        if (!rec) throw new Error("未找到该邀请链接");
+        if (rec.consumedAt !== null) throw new Error("该临时邀请链接已使用并作废");
+        if (rec.expiresAt <= now) throw new Error("该临时邀请链接已过期");
+        if (!selfIdentity) throw new Error("未初始化身份");
+        rec.consumedAt = now;
+        const actor = rec.creatorActor ?? incomingDemoPeer;
+        actorsById.set(actor.keys.identityId, actor);
+        const peerPub = toPublicIdentity(actor, now);
+        peersById.set(actor.keys.identityId, {
+          peerIdentityId: actor.keys.identityId,
+          displayName: actor.displayName,
+          avatarId: actor.avatarId,
+          signPublicKey: actor.keys.signPublicKey,
+          dhPublicKey: actor.keys.dhPublicKey,
+          fingerprint: actor.keys.fingerprint,
+          pinned: false,
+          status: "刚刚加入茶会",
+          createdAt: now,
+          updatedAt: now,
+        });
+        const dmId = deterministicTeaDmRoomId(selfIdentity.identityId, actor.keys.identityId);
+        let dmRoom = rooms.get(dmId);
+        if (!dmRoom) {
+          dmRoom = {
+            id: dmId,
+            kind: "dm",
+            title: actor.displayName,
+            createdBy: selfIdentity.identityId,
+            lastSeq: 1,
+            createdAt: now,
+            updatedAt: now,
+            members: [
+              {
+                identityId: selfIdentity.identityId,
+                displayName: selfIdentity.displayName,
+                avatarId: selfIdentity.avatarId,
+                signPublicKey: selfIdentity.signPublicKey,
+                dhPublicKey: selfIdentity.dhPublicKey,
+                fingerprint: selfIdentity.fingerprint,
+                role: "owner",
+                joinedAt: now,
+                leftAt: null,
+                keyEpoch: 0,
+              },
+              {
+                identityId: actor.keys.identityId,
+                displayName: actor.displayName,
+                avatarId: actor.avatarId,
+                signPublicKey: actor.keys.signPublicKey,
+                dhPublicKey: actor.keys.dhPublicKey,
+                fingerprint: actor.keys.fingerprint,
+                role: "member",
+                joinedAt: now,
+                leftAt: null,
+                keyEpoch: 0,
+              },
+            ],
+          };
+          rooms.set(dmId, dmRoom);
+          const msgId = generateTeaMessageId();
+          const enc = await encryptTeaDmMessage({
+            roomId: dmId,
+            msgId,
+            senderKeys: actor.keys,
+            senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+            peerDhPublicKey: selfIdentity.dhPublicKey,
+            plaintext: actor.replies[0]!,
+          });
+          messagesByRoom.set(dmId, [
+            {
+              roomId: dmId,
+              roomSeq: 1,
+              msgId,
+              senderIdentityId: actor.keys.identityId,
+              senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+              kind: "dm",
+              keyEpoch: 0,
+              ...enc,
+              createdAt: now,
+              expiresAt: now + 7 * 86_400_000,
+            },
+          ]);
+        }
+        return { room: dmRoom, peer: peerPub } as T;
+      }
+      const invMatch = /^\/v1\/tea\/invites\/([^/]+)$/.exec(path);
+      if (invMatch) {
+        const token = decodeURIComponent(invMatch[1]!);
+        const rec = invites.get(token);
+        if (method === "DELETE") {
+          if (rec) rec.consumedAt = now;
+          return { ok: true } as T;
+        }
+        if (!rec) throw new Error("未找到该邀请链接");
+        if (rec.consumedAt !== null) throw new Error("该临时邀请链接已使用并作废");
+        if (rec.expiresAt <= now) throw new Error("该临时邀请链接已过期");
+        return {
+          token: rec.token,
+          kind: rec.kind,
+          ...(rec.roomId ? { roomId: rec.roomId } : {}),
+          ...(rec.roomTitle ? { roomTitle: rec.roomTitle } : {}),
+          createdAt: rec.createdAt,
+          expiresAt: rec.expiresAt,
+          creator: rec.creator,
+        } as T;
+      }
+      const peerMatch = /^\/v1\/tea\/peers\/([^/]+)$/.exec(path);
+      if (peerMatch && method === "PATCH") {
+        const pid = decodeURIComponent(peerMatch[1]!);
+        const p = peersById.get(pid);
+        if (!p) throw new Error("未找到该茶友");
+        const next = { ...p, pinned: Boolean(body.pinned), updatedAt: now };
+        peersById.set(pid, next);
+        return { peer: next } as T;
+      }
+
+      throw new Error(`Unsupported demo tea route: ${method} ${path}`);
+    },
+  };
+
+  return {
+    transport,
+    async createIncomingDemoInvite() {
+      const now = Date.now();
+      const token = `t_${generateTeaMessageId().slice(3)}`;
+      const creator = toPublicIdentity(incomingDemoPeer, now);
+      invites.set(token, {
+        token,
+        kind: "dm",
+        creator,
+        creatorActor: incomingDemoPeer,
+        createdAt: now,
+        expiresAt: now + TEA_INVITE_TTL_MS,
+        consumedAt: null,
+      });
+      const k = generateTeaInviteHandshakeKey();
+      return {
+        token,
+        url: buildTeaInviteUrl(token, k),
+        peerName: incomingDemoPeer.displayName,
+      };
+    },
+    onFrame(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}

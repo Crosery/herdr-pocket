@@ -6,6 +6,7 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  normalizeTeaHouseEnabled,
   sanitizeAssistantBusyLabel,
   sanitizeUserLifecycleState,
   shouldEnterAssistantOnboarding,
@@ -94,6 +95,7 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
       ? normalizeStatusIndicatorSkin(s.statusIndicatorSkin)
       : undefined;
   const agentIconTheme = normalizeSyncedAgentIconThemeId(s?.agentIconTheme);
+  const teaHouseEnabled = normalizeTeaHouseEnabled(s?.teaHouseEnabled);
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -102,7 +104,20 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(customName !== undefined ? { customName } : {}),
     ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
     ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
+    ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
   };
+}
+
+type TeaFrameListener = (frame: ServerFrame) => void;
+const teaFrameListeners = new Set<TeaFrameListener>();
+
+export function registerTeaFrameListener(listener: TeaFrameListener): () => void {
+  teaFrameListeners.add(listener);
+  return () => teaFrameListeners.delete(listener);
+}
+
+export function useTeaHouseEnabled(): boolean {
+  return assistantStore.use((s) => s.settings.teaHouseEnabled === true);
 }
 
 export interface AssistantStoreState {
@@ -786,6 +801,13 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       const nextSettings = normalizeAssistantSettings(f.settings);
       assistantStore.set({ settings: nextSettings });
       applySyncedAppearanceSettings(nextSettings, { fromWs: true });
+      return true;
+    }
+    case "tea_message":
+    case "tea_room_update":
+    case "tea_event": {
+      if (assistantStore.get().settings.teaHouseEnabled !== true) return false;
+      for (const listener of teaFrameListeners) listener(f);
       return true;
     }
     default:

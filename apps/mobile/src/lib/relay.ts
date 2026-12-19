@@ -752,6 +752,7 @@ class SocketLink implements Link {
         void loadAssistant();
         void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
+        void import("./assistant").then((m) => m.notifyTeaReconnect?.()).catch(() => {});
         break;
       }
       case "tutorial_state": {
@@ -860,6 +861,11 @@ class SocketLink implements Link {
         break;
       case "assistant_memories":
         void import("./assistantConfig").then((m) => m.onAssistantMemoriesFrame?.(f)).catch(() => {});
+        break;
+      case "tea_message":
+      case "tea_room_update":
+      case "tea_event":
+        onAssistantFrame(f);
         break;
       default:
         // Viewers never execute rpc; unknown frames are ignored (forward compatible).

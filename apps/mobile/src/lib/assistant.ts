@@ -17,6 +17,7 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  normalizeTeaHouseEnabled,
   type AssistantConfirm,
   type AssistantItem,
   type AssistantPluginId,
@@ -68,6 +69,8 @@ interface AssistantStore {
   confirm: AssistantConfirm | null;
   plugins: Record<AssistantPluginId, boolean>;
   webhooks: AssistantWebhookTool[];
+  /** Experimental E2EE Tea House social flag (default OFF, synced via Relay assistant settings). */
+  teaHouseEnabled: boolean;
   loaded: boolean;
   error: string | null;
   /** Things the assistant brought up on its own while its screen was not in view. */
@@ -85,6 +88,7 @@ export const useAssistant = create<AssistantStore>()(() => ({
   confirm: null,
   plugins: { ...DEFAULT_ASSISTANT_PLUGINS },
   webhooks: [],
+  teaHouseEnabled: false,
   loaded: false,
   error: null,
   unread: 0,
@@ -153,7 +157,34 @@ let optimisticSendSeq = 0;
 let threadResetEpoch = 0;
 let liveMutationSeq = 0;
 let localAppearanceMutationSeq = 0;
+let localTeaHouseMutationSeq = 0;
 let assistantLoadSeq = 0;
+
+type TeaFrameListener = (frame: ServerFrame) => void;
+const teaFrameListeners = new Set<TeaFrameListener>();
+const teaReconnectListeners = new Set<() => void>();
+
+export function registerTeaFrameListener(listener: TeaFrameListener): () => void {
+  teaFrameListeners.add(listener);
+  return () => {
+    teaFrameListeners.delete(listener);
+  };
+}
+
+export function registerTeaReconnectListener(listener: () => void): () => void {
+  teaReconnectListeners.add(listener);
+  return () => {
+    teaReconnectListeners.delete(listener);
+  };
+}
+
+/** Called by relay.ts on WS welcome/reconnect; strictly a no-op when Tea House is OFF. */
+export function notifyTeaReconnect(): void {
+  if (useAssistant.getState().teaHouseEnabled !== true) return;
+  for (const listener of teaReconnectListeners) {
+    listener();
+  }
+}
 let serverBusy = false;
 let serverBusyLabel: string | null = null;
 let serverBusyMutationSeq = 0;
@@ -439,11 +470,13 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   cancelInFlightLoad();
   if (mode === "server-switch") {
     localAppearanceMutationSeq += 1;
+    localTeaHouseMutationSeq += 1;
     useAssistant.setState({
       items: [],
       busy: false,
       busyLabel: null,
       reminders: [],
+      teaHouseEnabled: false,
       loaded: false,
       error: null,
       unread: 0,
@@ -496,6 +529,7 @@ mockAssistant.bind({
 export interface ApplyAssistantStateMeta {
   startedMutationSeq?: number;
   startedAppearanceSeq?: number;
+  startedTeaHouseSeq?: number;
   epoch?: number;
   server?: string | null;
 }
@@ -708,6 +742,10 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
     const incomingWebhooks = s.settings?.webhooks ?? [];
     const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
+    const isStaleTeaSnapshot =
+      meta?.startedTeaHouseSeq !== undefined && meta.startedTeaHouseSeq < localTeaHouseMutationSeq;
+    const incomingTeaHouse = normalizeTeaHouseEnabled(s.settings?.teaHouseEnabled);
+    const nextTeaHouseEnabled = isStaleTeaSnapshot ? prev.teaHouseEnabled : (incomingTeaHouse ?? false);
 
     if (
       nextItems === prev.items &&
@@ -720,6 +758,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
       nextWebhooks === prev.webhooks &&
+      nextTeaHouseEnabled === prev.teaHouseEnabled &&
       prev.loaded === true &&
       prev.error === null
     ) {
@@ -737,6 +776,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       confirm: nextConfirm,
       plugins: nextPlugins,
       webhooks: nextWebhooks,
+      teaHouseEnabled: nextTeaHouseEnabled,
       loaded: true,
       error: null,
     };
@@ -873,8 +913,12 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_memories":
       onAssistantMemoriesFrame(f);
       return true;
-    case "assistant_settings":
+    case "assistant_settings": {
       applySyncedAppearanceSettings(f.settings, { fromWs: true });
+      const incomingTeaHouse = normalizeTeaHouseEnabled(f.settings.teaHouseEnabled);
+      if (incomingTeaHouse !== undefined) {
+        localTeaHouseMutationSeq += 1;
+      }
       useAssistant.setState((prev) => {
         const nextConfirm = f.settings.confirm ?? prev.confirm;
         const resolvedPlugins =
@@ -882,16 +926,33 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
         const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
         const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
-        if (nextConfirm === prev.confirm && nextPlugins === prev.plugins && nextWebhooks === prev.webhooks) {
+        const nextTeaHouseEnabled = incomingTeaHouse !== undefined ? incomingTeaHouse : prev.teaHouseEnabled;
+        if (
+          nextConfirm === prev.confirm &&
+          nextPlugins === prev.plugins &&
+          nextWebhooks === prev.webhooks &&
+          nextTeaHouseEnabled === prev.teaHouseEnabled
+        ) {
           return prev;
         }
         return {
           confirm: nextConfirm,
           plugins: nextPlugins,
           webhooks: nextWebhooks,
+          teaHouseEnabled: nextTeaHouseEnabled,
         };
       });
       return true;
+    }
+    case "tea_message":
+    case "tea_room_update":
+    case "tea_event": {
+      if (useAssistant.getState().teaHouseEnabled !== true) return false;
+      for (const listener of teaFrameListeners) {
+        listener(f);
+      }
+      return true;
+    }
     default:
       return false;
   }
@@ -947,6 +1008,7 @@ export async function loadAssistant(): Promise<void> {
   const seq = ++assistantLoadSeq;
   const startedMutationSeq = liveMutationSeq;
   const startedAppearanceSeq = localAppearanceMutationSeq;
+  const startedTeaHouseSeq = localTeaHouseMutationSeq;
   const startedEpoch = threadResetEpoch;
   const controller = new AbortController();
   inFlightLoadController = controller;
@@ -960,7 +1022,13 @@ export async function loadAssistant(): Promise<void> {
     ) {
       return;
     }
-    applyAssistantState(state, { startedMutationSeq, startedAppearanceSeq, epoch: startedEpoch, server });
+    applyAssistantState(state, {
+      startedMutationSeq,
+      startedAppearanceSeq,
+      startedTeaHouseSeq,
+      epoch: startedEpoch,
+      server,
+    });
   } catch (e) {
     if (
       controller.signal.aborted ||
@@ -1159,14 +1227,86 @@ export async function updateAssistantPlugins(patch: {
     }
     const r = await api<AssistantSettings>("/v1/assistant/settings", { body: patch });
     const resolved = resolveAssistantPlugins(r.plugins);
-    useAssistant.setState({
+    const syncedTea = normalizeTeaHouseEnabled(r.teaHouseEnabled);
+    useAssistant.setState((prev) => ({
       confirm: r.confirm,
       plugins: resolved,
       webhooks: r.webhooks ?? [],
-    });
+      ...(syncedTea !== undefined ? { teaHouseEnabled: syncedTea } : { teaHouseEnabled: prev.teaHouseEnabled }),
+    }));
     return { ...r, plugins: resolved };
   } catch (e) {
     useAssistant.setState({ plugins: prevPlugins, webhooks: prevWebhooks });
+    throw e;
+  }
+}
+
+/** Hydrates assistant settings (including `teaHouseEnabled`) directly from `GET /v1/assistant/settings`. */
+export async function loadAssistantSettings(): Promise<AssistantSettings | null> {
+  const server = useSettings.getState().server;
+  if (!server) return null;
+  if (isMockServer(server)) {
+    const s = mockAssistant.state().settings ?? { confirm: "never" };
+    const nextTea = normalizeTeaHouseEnabled(s.teaHouseEnabled) ?? false;
+    useAssistant.setState((prev) => (prev.teaHouseEnabled === nextTea ? prev : { teaHouseEnabled: nextTea }));
+    return s;
+  }
+  const startedAppearanceSeq = localAppearanceMutationSeq;
+  const startedTeaHouseSeq = localTeaHouseMutationSeq;
+  const r = await api<AssistantSettings>("/v1/assistant/settings");
+  if (useSettings.getState().server !== server) return null;
+  applySyncedAppearanceSettings(r, { fromWs: false, startedAppearanceSeq });
+  useAssistant.setState((prev) => {
+    const nextConfirm = r.confirm ?? prev.confirm;
+    const resolvedPlugins = r.plugins !== undefined ? resolveAssistantPlugins(r.plugins) : prev.plugins;
+    const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+    const incomingWebhooks = r.webhooks !== undefined ? r.webhooks : prev.webhooks;
+    const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
+    const incomingTea = normalizeTeaHouseEnabled(r.teaHouseEnabled);
+    const nextTea =
+      startedTeaHouseSeq < localTeaHouseMutationSeq
+        ? prev.teaHouseEnabled
+        : (incomingTea ?? false);
+    if (
+      nextConfirm === prev.confirm &&
+      nextPlugins === prev.plugins &&
+      nextWebhooks === prev.webhooks &&
+      nextTea === prev.teaHouseEnabled
+    ) {
+      return prev;
+    }
+    return {
+      confirm: nextConfirm,
+      plugins: nextPlugins,
+      webhooks: nextWebhooks,
+      teaHouseEnabled: nextTea,
+    };
+  });
+  return r;
+}
+
+/** Toggles experimental Tea House (default OFF) and persists across all paired devices via Relay. */
+export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
+  const before = useAssistant.getState().teaHouseEnabled;
+  const server = useSettings.getState().server;
+  localTeaHouseMutationSeq += 1;
+  liveMutationSeq += 1;
+  useAssistant.setState({ teaHouseEnabled: enabled });
+  try {
+    if (isMockServer(server)) {
+      const updated = mockAssistant.setTeaHouseEnabled(enabled);
+      const next = normalizeTeaHouseEnabled(updated.teaHouseEnabled) ?? enabled;
+      useAssistant.setState({ teaHouseEnabled: next });
+      return next;
+    }
+    const r = await api<AssistantSettings>("/v1/assistant/settings", {
+      body: { teaHouseEnabled: enabled },
+    });
+    const next = normalizeTeaHouseEnabled(r.teaHouseEnabled) ?? enabled;
+    useAssistant.setState({ teaHouseEnabled: next });
+    return next;
+  } catch (e) {
+    useAssistant.setState({ teaHouseEnabled: before });
     throw e;
   }
 }

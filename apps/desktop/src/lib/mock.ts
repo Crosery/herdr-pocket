@@ -4081,6 +4081,7 @@ export const mockApi = {
       ...(cur.customName !== undefined ? { customName: cur.customName } : {}),
       ...(cur.statusIndicatorSkin !== undefined ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
       ...(cur.agentIconTheme !== undefined ? { agentIconTheme: cur.agentIconTheme } : {}),
+      ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4114,6 +4115,8 @@ export const mockApi = {
       patch.agentIconTheme !== undefined
         ? (normalizeSyncedAgentIconThemeId(patch.agentIconTheme) ?? cur.agentIconTheme)
         : cur.agentIconTheme;
+    const nextTeaHouseEnabled =
+      typeof patch.teaHouseEnabled === "boolean" ? patch.teaHouseEnabled : cur.teaHouseEnabled;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4124,6 +4127,7 @@ export const mockApi = {
         ...(nextCustomName !== undefined ? { customName: nextCustomName } : {}),
         ...(nextStatusSkin !== undefined ? { statusIndicatorSkin: nextStatusSkin } : {}),
         ...(nextAgentIconTheme !== undefined ? { agentIconTheme: nextAgentIconTheme } : {}),
+        ...(nextTeaHouseEnabled !== undefined ? { teaHouseEnabled: nextTeaHouseEnabled } : {}),
       },
     };
     return mockApi.assistantSettings();

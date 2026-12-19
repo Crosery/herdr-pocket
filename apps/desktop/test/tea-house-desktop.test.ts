@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import * as watchdog from "../../../scripts/verify/brand-hygiene-watchdog.mjs";
+
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
+    if (!url.endsWith(".tsx")) return nextLoad(url, context);
+    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    });
+    return { format: "module", source: outputText, shortCircuit: true };
+  },
+});
+
+test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and ExperimentalPane switch", async () => {
+  const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
+  const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
+  const { ToastProvider } = await import("../src/components/PocketUI.tsx");
+  const { assistantStore, updateAssistantSettings } = await import("../src/lib/assistant.ts");
+  const { settingsStore } = await import("../src/lib/store.ts");
+  const {
+    acceptPendingTeaInvite,
+    createTeaGroup,
+    ensureTeaHouseStarted,
+    openTeaInviteModal,
+    selectPinnedTeaPeers,
+    sendTeaMessage,
+    stopTeaHouse,
+    teaHouseStore,
+    triggerDemoIncomingTeaInvite,
+  } = await import("../src/lib/teaHouse.ts");
+
+  settingsStore.set({ server: "demo://local", deviceId: "desktop-test-pc" });
+  const noop = () => {};
+
+  // 1. Default OFF: zero Tea House footprint in header & store
+  assert.notEqual(assistantStore.get().settings.teaHouseEnabled, true);
+  const offHtml = renderToStaticMarkup(
+    createElement(
+      ToastProvider,
+      null,
+      createElement(AssistantHeader, {
+        working: 1,
+        blocked: 0,
+        drawer: null,
+        showCard: false,
+        toggleCard: noop,
+        selectSpace: noop,
+        openSources: noop,
+        openTasks: noop,
+        onCall: noop,
+        onClear: noop,
+      }),
+    ),
+  );
+  assert.ok(offHtml.includes('class="v3-asst-switcher"'));
+  assert.equal(offHtml.includes("assistant-teahouse-btn"), false);
+  assert.equal(offHtml.includes("茶会"), false);
+
+  // Engine stays completely inert when OFF
+  assert.equal(await ensureTeaHouseStarted(), null);
+  assert.equal(teaHouseStore.get().ready, false);
+
+  // ExperimentalPane exposes the default-OFF Tea House toggle switch
+  const expHtml = renderToStaticMarkup(createElement(ToastProvider, null, createElement(ExperimentalPane)));
+  assert.ok(expHtml.includes("exp-tea-house-switch"));
+  assert.ok(expHtml.includes("茶会（实验性）"));
+
+  // 2. Toggle ON in demo mode -> 4-tab header with unread dot + real E2EE engine flows
+  const savedOn = await updateAssistantSettings({ teaHouseEnabled: true });
+  assert.equal(savedOn.teaHouseEnabled, true);
+  assert.equal(assistantStore.get().settings.teaHouseEnabled, true);
+
+  const onHtml = renderToStaticMarkup(
+    createElement(
+      ToastProvider,
+      null,
+      createElement(AssistantHeader, {
+        working: 1,
+        blocked: 0,
+        drawer: null,
+        showCard: false,
+        toggleCard: noop,
+        selectSpace: noop,
+        openSources: noop,
+        openTasks: noop,
+        onCall: noop,
+        onClear: noop,
+        teaHouseEnabled: true,
+        teaStageOpen: true,
+        teaUnread: 3,
+        onSelectTeaHouse: noop,
+      }),
+    ),
+  );
+  assert.ok(onHtml.includes('class="v3-asst-switcher has-4-tabs"'));
+  assert.ok(onHtml.includes("assistant-teahouse-btn"));
+  assert.ok(onHtml.includes("茶会"));
+  assert.ok(onHtml.includes("tea-tab-dot"));
+
+  // Initialize E2EE Demo Tea House engine
+  const eng = await ensureTeaHouseStarted();
+  assert.ok(eng);
+  const st = teaHouseStore.get();
+  assert.equal(st.ready, true);
+  assert.ok(st.identity?.fingerprint);
+  assert.equal(st.peers.length, 3);
+  assert.equal(st.rooms.length, 4);
+
+  // Pinned strip strictly excludes self identity (zero duplicate self avatar)
+  const pinnedWithSelf = selectPinnedTeaPeers(
+    [
+      {
+        peerIdentityId: st.identity!.identityId,
+        displayName: "自己",
+        signPublicKey: st.identity!.signPublicKey,
+        dhPublicKey: st.identity!.dhPublicKey,
+        fingerprint: st.identity!.fingerprint,
+        pinned: true,
+        status: "在线",
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      ...st.peers,
+    ],
+    st.identity!.identityId,
+  );
+  assert.equal(pinnedWithSelf.some((p) => p.peerIdentityId === st.identity!.identityId), false);
+  assert.equal(pinnedWithSelf.length, 3);
+
+  // Send encrypted DM message
+  const dmRoom = st.rooms.find((r) => r.kind === "dm")!;
+  const sentDm = await sendTeaMessage(dmRoom.id, "桌面端测试私聊密文");
+  assert.equal(sentDm.verified, true);
+  assert.equal(sentDm.text, "桌面端测试私聊密文");
+
+  // Create new encrypted group
+  const newGrp = await createTeaGroup("茶会测试桌", [st.peers[0]!.peerIdentityId, st.peers[1]!.peerIdentityId]);
+  assert.equal(newGrp.kind, "group");
+  assert.equal(newGrp.title, "茶会测试桌");
+  const sentGrp = await sendTeaMessage(newGrp.id, "桌面端群聊加密验证");
+  assert.equal(sentGrp.verified, true);
+
+  // Ephemeral invite creation puts handshake key in #fragment
+  await openTeaInviteModal("dm");
+  const invUrl = teaHouseStore.get().activeInvite?.url ?? "";
+  assert.ok(invUrl.includes("#k="), `Expected #k= fragment in invite URL: ${invUrl}`);
+
+  // Incoming demo invite preview + accept
+  const pending = await triggerDemoIncomingTeaInvite();
+  assert.equal(pending.preview.creator.displayName, "星野 · 团子");
+  const accepted = await acceptPendingTeaInvite();
+  assert.equal(accepted.peer.displayName, "星野 · 团子");
+
+  // 3. Toggle OFF -> completely tears down Tea House state
+  await updateAssistantSettings({ teaHouseEnabled: false });
+  stopTeaHouse();
+  assert.equal(assistantStore.get().settings.teaHouseEnabled, false);
+  assert.equal(teaHouseStore.get().ready, false);
+  assert.equal(await ensureTeaHouseStarted(), null);
+});
+
+test("Tea House Desktop CSS & TSX adhere strictly to zero :has(), zero emojis, and brand hygiene", () => {
+  const css = readFileSync(new URL("../src/styles/tea-house.css", import.meta.url), "utf8");
+  assert.equal(css.includes(":has("), false, "tea-house.css must NEVER use :has()");
+
+  for (const rel of [
+    "apps/desktop/src/lib/teaHouse.ts",
+    "apps/desktop/src/components/TeaHouseSurface.tsx",
+    "apps/desktop/src/styles/tea-house.css",
+    "apps/desktop/src/components/PureAssistantStage.tsx",
+    "apps/desktop/src/views/settings/ExperimentalPane.tsx",
+    "apps/desktop/src/mobile/MobileAppShell.tsx",
+  ]) {
+    const src = readFileSync(new URL(`../../../${rel}`, import.meta.url), "utf8");
+    const findings = watchdog.scanBrandText(rel, src);
+    assert.deepEqual(findings, [], `Brand hygiene finding in ${rel}: ${JSON.stringify(findings)}`);
+    assert.equal(/\p{Extended_Pictographic}/u.test(src), false, `Found forbidden emoji in ${rel}`);
+  }
+});

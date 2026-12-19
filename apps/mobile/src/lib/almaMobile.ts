@@ -9,13 +9,39 @@ import type { Agent, AssistantItem, Device, Reminder } from "@herdr-pocket/proto
 import { agentSpace } from "./format";
 import { effectiveAgentStatus } from "../theme/tokens";
 
-export type AssistantSegment = "chat" | "today" | "calendar" | "routines";
+export type AssistantSegment = "chat" | "today" | "calendar" | "routines" | "teahouse";
+
+export interface AssistantSegmentDescriptor {
+  key: "chat" | "today" | "calendar" | "teahouse";
+  label: string;
+  a11y: string;
+}
 
 export const ASSISTANT_SEGMENTS: readonly { key: "chat" | "today" | "calendar"; label: string; a11y: string }[] = [
   { key: "chat", label: "对话", a11y: "和助理对话" },
   { key: "today", label: "今日", a11y: "今日 Agent 与动态总览" },
   { key: "calendar", label: "日历", a11y: "任务日历与定时日程" },
 ];
+
+export const TEA_HOUSE_SEGMENT: AssistantSegmentDescriptor = {
+  key: "teahouse",
+  label: "茶会",
+  a11y: "端到端加密茶会",
+};
+
+/** Returns the default 3 segments when OFF (Zero Footprint), or appends `茶会` as the 4th segment when ON. */
+export function getVisibleAssistantSegments(teaHouseEnabled: boolean): readonly AssistantSegmentDescriptor[] {
+  return teaHouseEnabled ? [...ASSISTANT_SEGMENTS, TEA_HOUSE_SEGMENT] : ASSISTANT_SEGMENTS;
+}
+
+/** Falls back to `"chat"` immediately if Tea House is turned OFF while viewing `"teahouse"`. */
+export function resolveActiveAssistantSegment(
+  segment: AssistantSegment,
+  teaHouseEnabled: boolean,
+): AssistantSegment {
+  if (segment === "teahouse" && !teaHouseEnabled) return "chat";
+  return segment;
+}
 
 export type AlmaSpaceDotTone = "blocked" | "working" | "done" | "neutral";
 

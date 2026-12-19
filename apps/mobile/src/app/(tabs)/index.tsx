@@ -23,12 +23,14 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
+import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import type { Agent, AssistantAction, AssistantItem, Device } from "@herdr-pocket/protocol";
+import { parseTeaInviteLink, type Agent, type AssistantAction, type AssistantItem, type Device } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { MobileCalendarTab } from "../../components/MobileCalendarTab";
+import { MobileTeaHouseView } from "../../components/MobileTeaHouseView";
 import { openAgent } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
@@ -54,10 +56,14 @@ import {
   computeAlmaWelcomeLayout,
   formatAlmaTimePeriod,
   formatAlmaTodayDate,
+  getVisibleAssistantSegments,
+  resolveActiveAssistantSegment,
   summarizeTodayDigest,
   type AlmaTodayDigest,
   type AssistantSegment,
 } from "../../lib/almaMobile";
+import { useTeaHouse } from "../../lib/teaHouse";
+import { normalizeMobileTeaInviteUrl } from "../../lib/teaHouseHelpers";
 import {
   ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC,
   MOBILE_COMPANION_MOOD_META,
@@ -151,6 +157,8 @@ export default function AssistantScreen() {
   const loaded = useAssistant((s) => s.loaded);
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
+  const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
+  const teaUnread = useTeaHouse((s) => (teaHouseEnabled ? s.totalUnread : 0));
   const link = useLive((s) => s.link);
   const blockedAgentsCount = useLive((s) => countOnlineBlockedAgents(s.agents, s.devices));
   const server = useSettings((s) => s.server);
@@ -160,14 +168,73 @@ export default function AssistantScreen() {
   const callMessage = useVoice((s) => s.message);
 
   const searchParams = useLocalSearchParams<{ segment?: string }>();
-  const [segment, setSegment] = useState<AssistantSegment>(() =>
-    searchParams.segment === "calendar" || searchParams.segment === "today" ? searchParams.segment : "chat",
+  const teaInviteParams = useLocalSearchParams<{ teaInvite?: string }>();
+  const [rawSegment, setSegment] = useState<AssistantSegment>(() =>
+    searchParams.segment === "calendar" || searchParams.segment === "today"
+      ? searchParams.segment
+      : searchParams.segment === "teahouse" && useAssistant.getState().teaHouseEnabled
+        ? "teahouse"
+        : "chat",
   );
   useEffect(() => {
     if (searchParams.segment === "calendar" || searchParams.segment === "today" || searchParams.segment === "chat") {
       setSegment(searchParams.segment);
+    } else if (searchParams.segment === "teahouse" && teaHouseEnabled) {
+      setSegment("teahouse");
     }
-  }, [searchParams.segment]);
+  }, [searchParams.segment, teaHouseEnabled]);
+
+  // Immediate fallback to "chat" when Tea House is turned OFF while viewing "teahouse".
+  useEffect(() => {
+    if (!teaHouseEnabled && rawSegment === "teahouse") {
+      setSegment("chat");
+    }
+  }, [teaHouseEnabled, rawSegment]);
+
+  const segment = resolveActiveAssistantSegment(rawSegment, teaHouseEnabled);
+  const visibleSegments = useMemo(
+    () => (teaHouseEnabled ? getVisibleAssistantSegments(true) : ASSISTANT_SEGMENTS),
+    [teaHouseEnabled],
+  );
+
+  // Handle Tea House invite deep links (`herdr://tea/invite/<token>#k=<secret>`) ONLY when enabled.
+  const handledInviteUrlsRef = useRef(new Set<string>());
+  const routeIncomingTeaInvite = useCallback(
+    (rawUrl: string | null | undefined) => {
+      if (!teaHouseEnabled || !rawUrl) return;
+      const normalized = normalizeMobileTeaInviteUrl(rawUrl);
+      if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
+      if (!parseTeaInviteLink(normalized)) return;
+      handledInviteUrlsRef.current.add(normalized);
+      setSegment("teahouse");
+      useTeaHouse.getState().queueInviteLink(normalized);
+    },
+    [teaHouseEnabled],
+  );
+
+  useEffect(() => {
+    if (!teaHouseEnabled) return;
+    if (teaInviteParams.teaInvite) {
+      routeIncomingTeaInvite(teaInviteParams.teaInvite);
+    }
+  }, [teaHouseEnabled, teaInviteParams.teaInvite, routeIncomingTeaInvite]);
+
+  useEffect(() => {
+    if (!teaHouseEnabled) return;
+    let cancelled = false;
+    void Linking.getInitialURL()
+      .then((initialUrl) => {
+        if (!cancelled && initialUrl) routeIncomingTeaInvite(initialUrl);
+      })
+      .catch(() => {});
+    const sub = Linking.addEventListener("url", ({ url }) => {
+      routeIncomingTeaInvite(url);
+    });
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, [teaHouseEnabled, routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -194,7 +261,7 @@ export default function AssistantScreen() {
 
   // Keep relative timestamps & reminder countdowns fresh while viewing Today / Calendar.
   useEffect(() => {
-    if (segment === "chat") return;
+    if (segment === "chat" || segment === "teahouse") return;
     const t = setInterval(() => setNow(Date.now()), 20_000);
     return () => clearInterval(t);
   }, [segment]);
@@ -404,20 +471,21 @@ export default function AssistantScreen() {
           </View>
         </View>
 
-        {/* Sleek 3-segment switcher: 对话 | 今日 | 日历 */}
+        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 茶会 when experimental flag is ON) */}
         <View
           accessibilityRole="tablist"
           style={{
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",
-            gap: 24,
+            gap: teaHouseEnabled ? 18 : 24,
             marginTop: space.xs,
           }}
         >
-          {ASSISTANT_SEGMENTS.map((tab) => {
+          {visibleSegments.map((tab) => {
             const selected = segment === tab.key;
             const showNeedsDot = tab.key === "today" && needsYouCount > 0;
+            const showTeaBadge = tab.key === "teahouse" && teaUnread > 0;
             return (
               <Pressable
                 key={tab.key}
@@ -450,6 +518,23 @@ export default function AssistantScreen() {
                   {showNeedsDot ? (
                     <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.almaDotBlocked }} />
                   ) : null}
+                  {showTeaBadge ? (
+                    <View
+                      style={{
+                        minWidth: 16,
+                        height: 16,
+                        borderRadius: 8,
+                        backgroundColor: p.primary,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        paddingHorizontal: 4,
+                      }}
+                    >
+                      <Text style={{ color: p.onPrimary, fontSize: 10, fontFamily: fonts.monoBold }}>
+                        {teaUnread > 99 ? "99+" : String(teaUnread)}
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
                 {selected ? (
                   <View
@@ -470,7 +555,7 @@ export default function AssistantScreen() {
         </View>
       </View>
 
-      {error ? (
+      {segment === "teahouse" ? null : error ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.errorContainer }}>
           <Text style={{ color: p.error, fontSize: 13.5 }}>{error}</Text>
         </Card>
@@ -512,6 +597,13 @@ export default function AssistantScreen() {
           onRefresh={onRefreshDigest}
           onOpenRemindersSheet={() => setShowReminders(true)}
           onError={setToast}
+        />
+      ) : segment === "teahouse" && teaHouseEnabled ? (
+        <MobileTeaHouseView
+          padLeft={padLeft}
+          padRight={padRight}
+          bottomPad={scrollBottomPad}
+          onToast={setToast}
         />
       ) : null}
 

@@ -6,11 +6,13 @@ import {
   FlaskConical,
   FolderKanban,
   Globe,
+  Lock,
   Monitor,
   RefreshCw,
   Sparkles,
   Waypoints,
 } from "lucide-react";
+import { loadAssistantSettings, updateAssistantSettings, useTeaHouseEnabled } from "../../lib/assistant";
 import { isTauri } from "../../lib/bridge";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { native, type HrpCliStatus } from "../../lib/native";
@@ -37,6 +39,8 @@ export function ExperimentalPane() {
   const openCuOn = Boolean(cfg.plugins?.computerUse);
   const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
   const spaceGroups = cfg.experimental?.spaceGroups !== false;
+  const teaHouseOn = useTeaHouseEnabled();
+  const [teaHouseBusy, setTeaHouseBusy] = useState(false);
 
   // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
@@ -58,7 +62,23 @@ export function ExperimentalPane() {
 
   useEffect(() => {
     void refreshStatus();
+    void loadAssistantSettings().catch(() => {});
   }, [refreshStatus]);
+
+  const handleToggleTeaHouse = useCallback(
+    async (checked: boolean) => {
+      setTeaHouseBusy(true);
+      try {
+        await updateAssistantSettings({ teaHouseEnabled: checked });
+        toast(checked ? "已开启茶会（实验性），助理页已启用加密浮窗与茶会栏目" : "已关闭茶会（实验性）");
+      } catch (err) {
+        toast((err as Error).message || "更新茶会开关失败", true);
+      } finally {
+        setTeaHouseBusy(false);
+      }
+    },
+    [toast],
+  );
 
   const handleToggleFlag = useCallback(
     async (
@@ -239,6 +259,31 @@ export function ExperimentalPane() {
             onCheckedChange={(v) => void handleToggleFlag("experimental.spaceGroups", v, "空间组合")}
             label="空间组合"
             data-testid="exp-space-groups-switch"
+          />
+        </div>
+      </div>
+
+      {/* 5. Tea House Experimental Multi-Device E2EE Social Network (default OFF) */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house">
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <Lock size={15} />
+              <span>茶会（实验性）</span>
+              <PocketBadge tone={teaHouseOn ? "mint" : "neutral"}>
+                {teaHouseOn ? "已开启" : "已关闭"}
+              </PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              多端同步的端到端加密茶友私聊与茶桌群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用；开启后在助理顶部出现「茶会」栏目与右侧浮窗，并支持 15 分钟单次加密邀请链接。
+            </div>
+          </div>
+          <PocketSwitch
+            checked={teaHouseOn}
+            disabled={teaHouseBusy}
+            onCheckedChange={(v) => void handleToggleTeaHouse(v)}
+            label="茶会（实验性）"
+            data-testid="exp-tea-house-switch"
           />
         </div>
       </div>

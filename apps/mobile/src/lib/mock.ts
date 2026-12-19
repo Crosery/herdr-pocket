@@ -2165,6 +2165,7 @@ let assistantAvatarId: string | undefined;
 let assistantCustomName: string | undefined;
 let assistantStatusIndicatorSkin: StatusIndicatorSkin | undefined;
 let assistantAgentIconTheme: string | undefined;
+let assistantTeaHouseEnabled: boolean | undefined;
 let assistantSink: AssistantSink | null = null;
 
 function aid(prefix: string) {
@@ -2196,6 +2197,7 @@ function demoState(): AssistantState {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
     },
   };
 }
@@ -2318,6 +2320,7 @@ export const mockAssistant = {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
     };
   },
   setAppearanceSettings(patch: {
@@ -2339,6 +2342,21 @@ export const mockAssistant = {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
+    };
+  },
+  setTeaHouseEnabled(enabled: boolean): AssistantSettings {
+    assistantTeaHouseEnabled = enabled;
+    const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
+    return {
+      confirm: assistantConfirm,
+      ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
+      ...(assistantWebhooks?.length ? { webhooks: assistantWebhooks.map((w) => ({ ...w })) } : {}),
+      ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
+      ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
+      ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+      ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      teaHouseEnabled: assistantTeaHouseEnabled,
     };
   },
 };

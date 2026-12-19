@@ -24,6 +24,7 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  normalizeTeaHouseEnabled,
   noticeIdentity,
   sanitizeAssistantBusyLabel,
   type AcpPromptStreamEvent,
@@ -354,6 +355,7 @@ const SETTING_CUSTOM_NAME = "assistant_custom_name";
 const SETTING_STATUS_INDICATOR_SKIN = "status_indicator_skin";
 const VALID_STATUS_INDICATOR_SKINS = new Set<string>(STATUS_INDICATOR_SKINS);
 const SETTING_AGENT_ICON_THEME = "agent_icon_theme";
+const SETTING_TEA_HOUSE_ENABLED = "assistant.tea_house_enabled";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -1639,6 +1641,7 @@ export class Assistant {
         ? normalizeStatusIndicatorSkin(rawSkin)
         : undefined;
     const agentIconTheme = normalizeSyncedAgentIconThemeId(this.store.getSetting(SETTING_AGENT_ICON_THEME));
+    const teaHouseEnabled = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1647,6 +1650,7 @@ export class Assistant {
       ...(customName !== undefined ? { customName } : {}),
       ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
       ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
+      ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
     };
   }
 
@@ -1668,6 +1672,7 @@ export class Assistant {
       customName?: string;
       statusIndicatorSkin?: StatusIndicatorSkin;
       agentIconTheme?: string;
+      teaHouseEnabled?: boolean;
     },
     by: string,
   ): AssistantSettings {
@@ -1744,6 +1749,17 @@ export class Assistant {
         this.store.putSetting(SETTING_AGENT_ICON_THEME, nextTheme);
         if (before !== nextTheme) {
           this.event({ kind: "settings", msg: `agentIconTheme changed ${before ?? "(default)"} -> ${nextTheme} (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (patch.teaHouseEnabled !== undefined) {
+      const nextTea = normalizeTeaHouseEnabled(patch.teaHouseEnabled);
+      if (nextTea !== undefined) {
+        const before = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
+        this.store.putSetting(SETTING_TEA_HOUSE_ENABLED, nextTea);
+        if (before !== nextTea) {
+          this.event({ kind: "settings", msg: `teaHouseEnabled changed ${before ?? false} -> ${nextTea} (by ${by})` });
           appearanceChanged = true;
         }
       }

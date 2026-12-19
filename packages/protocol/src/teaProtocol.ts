@@ -1,0 +1,270 @@
+/**
+ * Shared wire contracts, named constants, and ephemeral invite link helpers for
+ * Herdr Pocket Tea House (Experimental Multi-Device E2EE Social Network).
+ */
+import type { TeaSealedVaultEnvelope, TeaSenderKeyWrapEnvelope } from "./teaCrypto.ts";
+
+/** Ephemeral single-use invite TTL: strictly 15 minutes. */
+export const TEA_INVITE_TTL_MS = 15 * 60 * 1000;
+/** Minimum allowed custom TTL for automated expiry testing (1 second). */
+export const TEA_INVITE_MIN_TTL_MS = 1_000;
+/** Offline encrypted mailbox retention on Relay: strictly 7 days. */
+export const TEA_MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Maximum encrypted ciphertext string length accepted per message (64 KiB). */
+export const TEA_MAX_CIPHERTEXT_BYTES = 64 * 1024;
+/** Maximum members in a Tea House group room. */
+export const TEA_MAX_GROUP_MEMBERS = 64;
+/** Default catch-up batch size for `sinceSeq` incremental sync. */
+export const TEA_DEFAULT_CATCHUP_LIMIT = 200;
+/** Hard upper bound for a single `sinceSeq` catch-up query. */
+export const TEA_MAX_CATCHUP_LIMIT = 500;
+/** Maximum display name length for a Tea House identity or group room title. */
+export const TEA_MAX_TITLE_LEN = 60;
+/** Default account vault scope on a personal Relay. */
+export const TEA_DEFAULT_ACCOUNT_ID = "default";
+/** Forbidden plaintext fields that zero-knowledge Relay message endpoints must reject. */
+export const TEA_FORBIDDEN_PLAINTEXT_FIELDS = [
+  "text",
+  "body",
+  "content",
+  "plaintext",
+  "message",
+  "plain",
+] as const;
+
+export type TeaRoomKind = "dm" | "group";
+export type TeaInviteKind = "dm" | "group";
+export type TeaMessageKind = "dm" | "group" | "sender_key_dist";
+export type TeaMemberRole = "owner" | "member";
+
+export interface TeaPublicIdentity {
+  identityId: string;
+  accountId: string;
+  displayName: string;
+  avatarId?: string;
+  signPublicKey: string;
+  dhPublicKey: string;
+  fingerprint: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TeaDeviceVaultRecord extends TeaSealedVaultEnvelope {
+  accountId: string;
+  updatedAt: number;
+}
+
+export interface TeaPeerView {
+  peerIdentityId: string;
+  displayName: string;
+  avatarId?: string;
+  signPublicKey: string;
+  dhPublicKey: string;
+  fingerprint: string;
+  pinned: boolean;
+  status: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TeaRoomMemberView {
+  identityId: string;
+  displayName: string;
+  avatarId?: string;
+  signPublicKey: string;
+  dhPublicKey: string;
+  fingerprint: string;
+  role: TeaMemberRole;
+  joinedAt: number;
+  leftAt: number | null;
+  keyEpoch: number;
+  /** All active Sender Key wraps authored by this member addressed to the requesting member (epoch -> wrap). */
+  senderKeyWraps?: Array<{ keyEpoch: number; wrap: TeaSenderKeyWrapEnvelope }>;
+}
+
+export interface TeaRoomSummary {
+  id: string;
+  kind: TeaRoomKind;
+  title: string;
+  createdBy: string;
+  lastSeq: number;
+  createdAt: number;
+  updatedAt: number;
+  members: TeaRoomMemberView[];
+}
+
+export interface TeaEncryptedMessageEnvelope {
+  roomId: string;
+  roomSeq: number;
+  msgId: string;
+  senderIdentityId: string;
+  senderDeviceId: string;
+  kind: TeaMessageKind;
+  keyEpoch: number;
+  nonce: string;
+  ciphertext: string;
+  signature: string;
+  aad: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface TeaDecryptedMessage {
+  roomId: string;
+  roomSeq: number;
+  msgId: string;
+  senderIdentityId: string;
+  senderDeviceId: string;
+  senderDisplayName: string;
+  senderAvatarId?: string;
+  kind: TeaMessageKind;
+  keyEpoch: number;
+  text: string;
+  verified: boolean;
+  decryptError?: string;
+  createdAt: number;
+}
+
+export interface TeaInviteCreated {
+  token: string;
+  kind: TeaInviteKind;
+  roomId?: string;
+  roomTitle?: string;
+  createdAt: number;
+  expiresAt: number;
+  ttlMs: number;
+  creator: TeaPublicIdentity;
+}
+
+export interface TeaInvitePreview {
+  token: string;
+  kind: TeaInviteKind;
+  roomId?: string;
+  roomTitle?: string;
+  createdAt: number;
+  expiresAt: number;
+  creator: TeaPublicIdentity;
+}
+
+export interface TeaBootstrapResponse {
+  identity: TeaPublicIdentity | null;
+  peers: TeaPeerView[];
+  rooms: TeaRoomSummary[];
+}
+
+export interface TeaCatchupResponse {
+  roomId: string;
+  messages: TeaEncryptedMessageEnvelope[];
+  lastSeq: number;
+  hasMore: boolean;
+}
+
+export type TeaRoomUpdateReason =
+  | "created"
+  | "member_joined"
+  | "member_left"
+  | "sender_key_rotated"
+  | "peer_accepted";
+
+export type TeaRelayEvent =
+  | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
+  | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
+  | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean };
+
+export function normalizeTeaHouseEnabled(raw: unknown): boolean | undefined {
+  if (typeof raw === "boolean") return raw;
+  return undefined;
+}
+
+export function normalizeTeaTitle(raw: unknown, fallback = ""): string {
+  if (typeof raw !== "string") return fallback;
+  return raw.trim().replace(/\s+/g, " ").slice(0, TEA_MAX_TITLE_LEN);
+}
+
+export function normalizeTeaAccountId(raw: unknown): string {
+  if (typeof raw !== "string") return TEA_DEFAULT_ACCOUNT_ID;
+  const clean = raw.trim().replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64);
+  return clean || TEA_DEFAULT_ACCOUNT_ID;
+}
+
+export interface ParsedTeaInviteLink {
+  token: string;
+  handshakeKey?: string;
+}
+
+/**
+ * Builds an ephemeral Tea House invite link putting the client-only handshake secret `k`
+ * strictly in the URL `#fragment` so it is never transmitted in HTTP paths or server logs.
+ */
+export function buildTeaInviteUrl(token: string, handshakeKey: string, webOrigin?: string): string {
+  const safeToken = encodeURIComponent(token.trim());
+  const safeKey = encodeURIComponent(handshakeKey.trim());
+  if (webOrigin && /^https?:\/\//i.test(webOrigin)) {
+    const base = webOrigin.replace(/\/+$/, "");
+    return `${base}/?teaInvite=${safeToken}#k=${safeKey}`;
+  }
+  return `herdr://tea/invite/${safeToken}#k=${safeKey}`;
+}
+
+/**
+ * Parses any Tea House invite link or bare invite token:
+ * - `herdr://tea/invite/<token>#k=<secret>`
+ * - `https://example.com/?teaInvite=<token>#k=<secret>`
+ * - `https://example.com/tea/<token>#k=<secret>`
+ * - bare token `t_...`
+ */
+export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Bare token (no URL scheme/slash)
+  if (/^[A-Za-z0-9_-]{12,96}$/.test(trimmed)) {
+    return { token: trimmed };
+  }
+
+  let hashPart = "";
+  let beforeHash = trimmed;
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    beforeHash = trimmed.slice(0, hashIdx);
+    hashPart = trimmed.slice(hashIdx + 1);
+  }
+
+  let handshakeKey: string | undefined;
+  if (hashPart) {
+    const hashParams = new URLSearchParams(hashPart);
+    const k = hashParams.get("k")?.trim();
+    if (k && /^[A-Za-z0-9_-]{8,128}$/.test(k)) {
+      handshakeKey = k;
+    }
+  }
+
+  // Custom scheme: herdr://tea/invite/<token>
+  const schemeMatch = /^herdr:\/\/tea\/invite\/([A-Za-z0-9_-]{12,96})\/?(?:\?.*)?$/i.exec(beforeHash);
+  if (schemeMatch) {
+    return { token: schemeMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
+  }
+
+  // HTTP/HTTPS URL with ?teaInvite=<token> or /tea/<token>
+  try {
+    const url = new URL(beforeHash);
+    const queryToken = url.searchParams.get("teaInvite")?.trim();
+    if (queryToken && /^[A-Za-z0-9_-]{12,96}$/.test(queryToken)) {
+      return { token: queryToken, ...(handshakeKey ? { handshakeKey } : {}) };
+    }
+    const pathMatch = /^\/tea(?:\/invite)?\/([A-Za-z0-9_-]{12,96})\/?$/i.exec(url.pathname);
+    if (pathMatch) {
+      return { token: pathMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/** Deterministic DM room ID derived from two sorted Tea House identity IDs. */
+export function deterministicTeaDmRoomId(idA: string, idB: string): string {
+  const [first, second] = idA <= idB ? [idA, idB] : [idB, idA];
+  return `dm_${first}__${second}`;
+}

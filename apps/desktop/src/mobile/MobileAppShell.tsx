@@ -1,9 +1,11 @@
 import { PeerNavigator } from "../components/PeerMessageRow";
-import { Suspense, lazy, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
-import { assistantStore } from "../lib/assistant";
+import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
+import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { TeaHouseFullStage, TeaHouseModals } from "../components/TeaHouseSurface";
 import { allAgents, liveStore, settingsStore, updateSettings } from "../lib/store";
 import { voiceCallStore } from "../lib/voiceCall";
 import { MobileAgentsTab } from "./MobileAgentsTab";
@@ -53,6 +55,15 @@ export function MobileAppShell({
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
+  const teaHouseEnabled = useTeaHouseEnabled();
+  const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
+  const [mobileAssistantSub, setMobileAssistantSub] = useState<"chat" | "teahouse">("chat");
+  useEffect(() => {
+    if (!teaHouseEnabled) {
+      setMobileAssistantSub("chat");
+      stopTeaHouse();
+    }
+  }, [teaHouseEnabled]);
   const unread = assistantStore.use((s) => s.unread);
   const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
   const callStatus = voiceCallStore.use((s) => s.status);
@@ -138,7 +149,53 @@ export function MobileAppShell({
             </button>
           </div>
         ) : null}
-        {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
+        {tab === "assistant" && teaHouseEnabled ? (
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "center",
+              padding: "6px 12px 4px",
+              borderBottom: "1px solid var(--divider)",
+              background: "var(--surface)",
+              flexShrink: 0,
+            }}
+          >
+            <div className="segmented" role="tablist" aria-label="助理视图切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileAssistantSub === "chat"}
+                className={mobileAssistantSub === "chat" ? "active" : ""}
+                onClick={() => setMobileAssistantSub("chat")}
+              >
+                对话
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileAssistantSub === "teahouse"}
+                className={mobileAssistantSub === "teahouse" ? "active" : ""}
+                data-testid="harmony-assistant-teahouse-tab"
+                onClick={() => setMobileAssistantSub("teahouse")}
+              >
+                茶会{teaUnread > 0 ? ` (${teaUnread})` : ""}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        <div
+          style={
+            tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse"
+              ? { display: "none" }
+              : { display: "contents" }
+          }
+        >
+          {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
+        </div>
+        {tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
+          <TeaHouseFullStage onShrinkToFloat={() => setMobileAssistantSub("chat")} />
+        ) : null}
+        {teaHouseEnabled ? <TeaHouseModals /> : null}
         <Suspense fallback={<MobileFallback />}>
           {tab === "agents" ? (
             selectedAgentKey ? (
