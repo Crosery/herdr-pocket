@@ -214,19 +214,116 @@ const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
 const CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
 const CU_DOCTOR_RPC_TIMEOUT_MS = 30_000;
 const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
-/** Bounded module-level SWR cache capacity for per-host OpenCU status (zero mount twitch). */
+/** Bounded module-level + localStorage SWR cache capacity for per-host OpenCU & CEF status (zero cold first-entry flash). */
 const MAX_CACHED_CU_STATUS_HOSTS = 32;
-let cachedCefStatus: CefRuntimeInstallStatus | null = null;
-const cachedCuStatusByHost = new Map<string, RpcResult<"cu.status">>();
+const PLUGINS_CEF_STATUS_STORAGE_KEY = "herdr.plugins.cefStatus.v1";
+const PLUGINS_CU_STATUS_STORAGE_KEY = "herdr.plugins.cuStatusByHost.v1";
+/** Fixed capability plugin avatar diameter (px) so icons never pop or shift layout on cold load. */
+const CAPABILITY_PLUGIN_AVATAR_PX = 36;
+/** Reserved badge row min-height (px) so async status badges never cause vertical card jump. */
+const PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX = 24;
+/** Reserved card footer min-height (px) so controls and badges keep stable geometry across refreshes. */
+const PLUGIN_CARD_FOOT_MIN_HEIGHT_PX = 36;
+
+function loadPersistedCefStatus(): CefRuntimeInstallStatus | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(PLUGINS_CEF_STATUS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Partial<CefRuntimeInstallStatus>;
+    if (typeof rec.installed !== "boolean" || typeof rec.running !== "boolean") return null;
+    // Never hydrate a stale in-progress download flag across cold app launches.
+    return { ...(rec as CefRuntimeInstallStatus), downloading: false };
+  } catch {
+    return null;
+  }
+}
+
+function persistCefStatus(next: CefRuntimeInstallStatus | null): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (!next) {
+      localStorage.removeItem(PLUGINS_CEF_STATUS_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(PLUGINS_CEF_STATUS_STORAGE_KEY, JSON.stringify({ ...next, downloading: false }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadPersistedCuStatusMap(): Map<string, RpcResult<"cu.status">> {
+  const out = new Map<string, RpcResult<"cu.status">>();
+  if (typeof localStorage === "undefined") return out;
+  try {
+    const raw = localStorage.getItem(PLUGINS_CU_STATUS_STORAGE_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [hostId, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!hostId || !val || typeof val !== "object" || Array.isArray(val)) continue;
+      const rec = val as Partial<RpcResult<"cu.status">>;
+      if (typeof rec.platform !== "string" || typeof rec.installed !== "boolean") continue;
+      out.set(hostId, {
+        ...(rec as RpcResult<"cu.status">),
+        sessions: Array.isArray(rec.sessions) ? rec.sessions : [],
+        devices: Array.isArray(rec.devices) ? rec.devices : undefined,
+      });
+      if (out.size >= MAX_CACHED_CU_STATUS_HOSTS) break;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return out;
+}
+
+function persistCuStatusMap(map: ReadonlyMap<string, RpcResult<"cu.status">>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const obj: Record<string, RpcResult<"cu.status">> = {};
+    for (const [k, v] of map.entries()) obj[k] = v;
+    localStorage.setItem(PLUGINS_CU_STATUS_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let cachedCefStatus: CefRuntimeInstallStatus | null = loadPersistedCefStatus();
+const cachedCuStatusByHost = loadPersistedCuStatusMap();
+let prewarmInflight: Promise<void> | null = null;
+
+function readCachedCefStatus(): CefRuntimeInstallStatus | null {
+  if (!cachedCefStatus) {
+    cachedCefStatus = loadPersistedCefStatus();
+  }
+  return cachedCefStatus;
+}
+
+function writeCachedCefStatus(next: CefRuntimeInstallStatus | null): void {
+  cachedCefStatus = next;
+  persistCefStatus(next);
+}
 
 function readCachedCuStatus(hostId: string): RpcResult<"cu.status"> | null {
-  return hostId ? cachedCuStatusByHost.get(hostId) ?? null : null;
+  if (!hostId) return null;
+  let hit = cachedCuStatusByHost.get(hostId) ?? null;
+  if (!hit) {
+    const persisted = loadPersistedCuStatusMap().get(hostId) ?? null;
+    if (persisted) {
+      cachedCuStatusByHost.set(hostId, persisted);
+      hit = persisted;
+    }
+  }
+  return hit;
 }
 
 function writeCachedCuStatus(hostId: string, next: RpcResult<"cu.status"> | null): void {
   if (!hostId) return;
   if (!next) {
     cachedCuStatusByHost.delete(hostId);
+    persistCuStatusMap(cachedCuStatusByHost);
     return;
   }
   if (!cachedCuStatusByHost.has(hostId) && cachedCuStatusByHost.size >= MAX_CACHED_CU_STATUS_HOSTS) {
@@ -234,6 +331,60 @@ function writeCachedCuStatus(hostId: string, next: RpcResult<"cu.status"> | null
     if (oldest !== undefined) cachedCuStatusByHost.delete(oldest);
   }
   cachedCuStatusByHost.set(hostId, next);
+  persistCuStatusMap(cachedCuStatusByHost);
+}
+
+/**
+ * Quietly pre-warms CEF runtime status, preferred online host's `cu.status`, and the
+ * extension catalog as soon as Settings opens so clicking `扩展市场` renders instantaneously
+ * with zero layout jump or badge pop-in.
+ */
+export function prewarmPluginsPaneStatus(): Promise<void> {
+  if (prewarmInflight) return prewarmInflight;
+  const run = async () => {
+    const tasks: Array<Promise<unknown>> = [];
+    const server = settingsStore.get().server;
+    if (server && !isMockServer(server)) {
+      const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
+      if (!anyLoaded) {
+        tasks.push(refreshAllThemeSources().catch(() => undefined));
+      }
+    }
+    if (native.cefSupported()) {
+      tasks.push(
+        native
+          .cefEngineStatus()
+          .then((st) => {
+            if (st) writeCachedCefStatus(st);
+          })
+          .catch(() => undefined),
+      );
+    }
+    const devices = liveStore.get().devices;
+    const localId = localHostIdStore.get();
+    const hosts = Object.values(devices).filter((d) => d.kind === "host" && d.online);
+    const preferredHost = hosts.find((d) => d.id === localId) ?? hosts[0];
+    if (preferredHost) {
+      tasks.push(
+        rpcCall(preferredHost.id, "cu.status", { includeDevices: true }, 12_000)
+          .then((res) => {
+            if (res && typeof res === "object" && typeof res.platform === "string") {
+              writeCachedCuStatus(preferredHost.id, {
+                ...res,
+                sessions: Array.isArray(res.sessions) ? res.sessions : [],
+                devices: Array.isArray(res.devices) ? res.devices : undefined,
+              });
+            }
+          })
+          .catch(() => undefined),
+      );
+    }
+    await Promise.all(tasks);
+  };
+  prewarmInflight = run().finally(() => {
+    prewarmInflight = null;
+  });
+  return prewarmInflight;
 }
 
 function isSameSerializedStatus<T>(a: T | null, b: T | null): boolean {
@@ -291,7 +442,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyIdsRef = useRef<Set<string>>(new Set());
-  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(() => cachedCefStatus);
+  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(() => readCachedCefStatus());
   const [cefBusy, setCefBusy] = useState(false);
   const [selectedCuHostId, setSelectedCuHostId] = useState<string>("");
   const initialCuHostId = useMemo(() => {
@@ -430,7 +581,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     const refresh = () => {
       void native.cefEngineStatus().then((st) => {
         if (alive && st) {
-          cachedCefStatus = st;
+          writeCachedCefStatus(st);
           setCefStatus((prev) => (isSameSerializedStatus(prev, st) ? prev : st));
         }
       });
@@ -448,7 +599,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               error: ev.error,
             }
           : prev;
-        if (next) cachedCefStatus = next;
+        if (next) writeCachedCefStatus(next);
         return next;
       });
       if (!ev.downloading) refresh();
@@ -1231,23 +1382,43 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           return (
                             <span
                               className="ink-scene-badge is-sm"
-                              style={{ backgroundColor: "#FFFFFF" }}
+                              style={{
+                                width: CAPABILITY_PLUGIN_AVATAR_PX,
+                                height: CAPABILITY_PLUGIN_AVATAR_PX,
+                                minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
+                                minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
+                                backgroundColor: "#FFFFFF",
+                              }}
                               data-plugin-avatar={pluginAvatar}
                               aria-hidden="true"
                             >
                               <img
                                 src={assetUrl(pluginAvatar)}
                                 alt=""
-                                width={32}
-                                height={32}
-                                loading="lazy"
-                                decoding="async"
+                                width={CAPABILITY_PLUGIN_AVATAR_PX}
+                                height={CAPABILITY_PLUGIN_AVATAR_PX}
+                                loading="eager"
+                                decoding="sync"
+                                style={{
+                                  width: CAPABILITY_PLUGIN_AVATAR_PX,
+                                  height: CAPABILITY_PLUGIN_AVATAR_PX,
+                                  display: "block",
+                                }}
                               />
                             </span>
                           );
                         }
                         return (
-                          <span className="ext-plugin-icon is-uni" aria-hidden="true">
+                          <span
+                            className="ext-plugin-icon is-uni"
+                            style={{
+                              width: CAPABILITY_PLUGIN_AVATAR_PX,
+                              height: CAPABILITY_PLUGIN_AVATAR_PX,
+                              minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
+                              minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
+                            }}
+                            aria-hidden="true"
+                          >
                             <Icon size={17} />
                           </span>
                         );
@@ -1260,8 +1431,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                       </div>
                     </div>
                     <div className="ts-card-desc faint" title={item.descriptionZh}>{item.descriptionZh}</div>
-                    <div className="ts-uni-foot">
-                      <div className="ts-card-badges">
+                    <div className="ts-uni-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
+                      <div className="ts-card-badges" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
                         <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>{catLabel}</PocketBadge>
                         {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
                       </div>
@@ -1419,23 +1590,43 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           return (
                             <span
                               className="ink-scene-badge is-sm"
-                              style={{ backgroundColor: "#FFFFFF" }}
+                              style={{
+                                width: CAPABILITY_PLUGIN_AVATAR_PX,
+                                height: CAPABILITY_PLUGIN_AVATAR_PX,
+                                minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
+                                minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
+                                backgroundColor: "#FFFFFF",
+                              }}
                               data-plugin-avatar={pluginAvatar}
                               aria-hidden="true"
                             >
                               <img
                                 src={assetUrl(pluginAvatar)}
                                 alt=""
-                                width={32}
-                                height={32}
-                                loading="lazy"
-                                decoding="async"
+                                width={CAPABILITY_PLUGIN_AVATAR_PX}
+                                height={CAPABILITY_PLUGIN_AVATAR_PX}
+                                loading="eager"
+                                decoding="sync"
+                                style={{
+                                  width: CAPABILITY_PLUGIN_AVATAR_PX,
+                                  height: CAPABILITY_PLUGIN_AVATAR_PX,
+                                  display: "block",
+                                }}
                               />
                             </span>
                           );
                         }
                         return (
-                          <span className="ext-plugin-icon" aria-hidden="true">
+                          <span
+                            className="ext-plugin-icon"
+                            style={{
+                              width: CAPABILITY_PLUGIN_AVATAR_PX,
+                              height: CAPABILITY_PLUGIN_AVATAR_PX,
+                              minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
+                              minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
+                            }}
+                            aria-hidden="true"
+                          >
                             <Icon size={16} />
                           </span>
                         );
@@ -1445,7 +1636,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
                           <span className="ts-ver mono faint">v{item.version}</span>
                         </div>
-                        <div className="ts-card-badges ext-plugin-badges">
+                        <div
+                          className="ts-card-badges ext-plugin-badges"
+                          style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}
+                        >
                           <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>
                             {catLabel}
                           </PocketBadge>
@@ -1492,7 +1686,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                         </div>
                       </div>
                     ) : null}
-                    <div className="ext-plugin-foot">
+                    <div className="ext-plugin-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
                       {item.installed ? (
                         <>
                           <PocketSwitch

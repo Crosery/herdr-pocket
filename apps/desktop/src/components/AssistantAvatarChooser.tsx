@@ -187,13 +187,19 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const reducedMotion = usePrefersReducedMotion();
   const motionPaused = useEnvironmentMotionPaused(reducedMotion);
 
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [previewVideoFailed, setPreviewVideoFailed] = useState(false);
+  const [previewVideoReady, setPreviewVideoReady] = useState(false);
+
   // Live mood-reactive portrait for the selected full-color companion or custom upload.
   const portraitSrc = customImageSrc
     ? customImageSrc
     : assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
+  const animatedWebpSrc = customImageSrc ? null : assetUrl(`motion/${character.id}/idle.webp`);
 
   // Play real video motion clips whenever the selected companion ships a motionPack (or user custom pack),
-  // automatically suspending to static poster when hidden or under reduced-motion.
+  // automatically suspending to static poster when hidden or under reduced-motion, and seamlessly
+  // falling back to looping animated WebP on `<video onError>` (e.g. Linux WebKit2GTK missing H.264).
   const customPack = !customImageSrc ? (customMotionPacks[character.id] ?? customMotionPacks[avatarId]) : undefined;
   const rawMotion = customImageSrc
     ? null
@@ -206,7 +212,17 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       : assetUrl(rawMotion)
     : null;
 
-  const playCustomMotion = Boolean(!liveRigActive && motionSrc && !motionPaused && !reducedMotion);
+  useEffect(() => {
+    setVideoFailed(false);
+    setPreviewVideoFailed(false);
+    setPreviewVideoReady(false);
+  }, [character.id, motionSrc]);
+
+  const playCustomMotion = Boolean(!liveRigActive && motionSrc && !motionPaused && !reducedMotion && !videoFailed);
+  const effectivePortraitSrc =
+    !customImageSrc && videoFailed && animatedWebpSrc && !motionPaused && !reducedMotion
+      ? animatedWebpSrc
+      : portraitSrc;
   const avatarPlate = liveRigActive ? "light" : resolveCompanionAvatarPlate(effectiveAvatarId, playCustomMotion);
 
   // Ready-gated 2-slot video crossfade: keeps the previous video (same companion) or matched static
@@ -296,6 +312,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   }, []);
 
   const handleVideoSlotError = useCallback((slotIdx: 0 | 1, expectedSrc: string) => {
+    setVideoFailed(true);
     setVideoState((prev) => {
       if (prev.slots[slotIdx] !== expectedSrc) return prev;
       const nextSlots: [string | null, string | null] =
@@ -493,7 +510,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         <span
           className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}${videoState.activeSlot !== null ? " is-video-ready" : ""}${liveRigActive ? " is-live-rig" : ""}`}
           data-plate={avatarPlate}
-          style={{ backgroundColor: "#FFFFFF" }}
+          data-video-fallback={videoFailed ? "webp" : undefined}
+          style={{ backgroundColor: "#FFFFFF", backgroundImage: "none" }}
         >
           {liveRigActive && liveAvatarRig ? (
             <LiveAvatarCanvas
@@ -509,13 +527,14 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
             />
           ) : (
             <img
-              src={portraitSrc}
+              src={effectivePortraitSrc}
               alt={`${displayName}（${moodMeta.label}）`}
               className="asst-bighead-img is-living-img"
               draggable={false}
               decoding="sync"
               width={portraitPx}
               height={portraitPx}
+              style={{ backgroundColor: "#FFFFFF" }}
             />
           )}
           {playCustomMotion
@@ -583,7 +602,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                 <div className="asst-avatar-picker-hero">
                   <div
                     className={`asst-avatar-picker-preview is-living-anim is-anim-${effectiveMood}${liveRigActive ? " is-live-rig" : ""}`}
-                    style={{ backgroundColor: "#FFFFFF" }}
+                    style={{ backgroundColor: "#FFFFFF", position: "relative", overflow: "hidden" }}
                   >
                     {liveRigActive && liveAvatarRig ? (
                       <LiveAvatarCanvas
@@ -597,13 +616,51 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         testId="live-avatar-picker-preview"
                       />
                     ) : (
-                      <img
-                        src={portraitSrc}
-                        alt={displayName}
-                        className="is-living-img"
-                        width={88}
-                        height={88}
-                      />
+                      <>
+                        <img
+                          src={
+                            !customImageSrc && animatedWebpSrc && !motionPaused && !reducedMotion
+                              ? animatedWebpSrc
+                              : portraitSrc
+                          }
+                          alt={displayName}
+                          className="is-living-img"
+                          width={88}
+                          height={88}
+                          style={{ backgroundColor: "#FFFFFF" }}
+                        />
+                        {!customImageSrc && motionSrc && !motionPaused && !reducedMotion && !previewVideoFailed ? (
+                          <video
+                            src={motionSrc}
+                            poster={portraitSrc}
+                            width={88}
+                            height={88}
+                            autoPlay
+                            loop
+                            muted
+                            playsInline
+                            preload="auto"
+                            aria-hidden="true"
+                            onLoadedData={() => setPreviewVideoReady(true)}
+                            onCanPlay={() => setPreviewVideoReady(true)}
+                            onError={() => {
+                              setPreviewVideoReady(false);
+                              setPreviewVideoFailed(true);
+                            }}
+                            style={{
+                              position: "absolute",
+                              inset: 0,
+                              width: "100%",
+                              height: "100%",
+                              objectFit: "cover",
+                              backgroundColor: "#FFFFFF",
+                              opacity: previewVideoReady ? 1 : 0,
+                              transition: "opacity 160ms ease",
+                              pointerEvents: "none",
+                            }}
+                          />
+                        ) : null}
+                      </>
                     )}
                   </div>
                   <div className="asst-avatar-picker-name-wrap">
@@ -687,6 +744,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                   {PRIMARY_AVATAR_TILES.map((ch, idx) => {
                     const active = effectiveAvatarId === ch.id;
                     const colOffset = ((idx + 1) % 4) - 1.5;
+                    const tileRel = reducedMotion || motionPaused ? ch.previewAsset : `motion/${ch.id}/idle.webp`;
                     return (
                       <button
                         key={ch.id}
@@ -695,6 +753,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         aria-selected={active}
                         aria-label={`选择头像 ${idx + 1}`}
                         data-style-id={ch.id}
+                        data-animated-tile={!reducedMotion && !motionPaused ? "true" : "false"}
                         className={`asst-companion-tile${active ? " is-active" : ""}`}
                         style={{
                           backgroundColor: "#FFFFFF",
@@ -704,11 +763,12 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         onClick={() => handleCharacterPick(ch.id)}
                       >
                         <img
-                          src={assetUrl(ch.previewAsset)}
+                          src={assetUrl(tileRel)}
                           alt={ch.name}
                           width={64}
                           height={64}
                           className="asst-companion-tile-img asst-avatar-reel-img"
+                          style={{ backgroundColor: "#FFFFFF" }}
                         />
                         {active ? (
                           <span className="asst-companion-tile-badge" aria-hidden="true">

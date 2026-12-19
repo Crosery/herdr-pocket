@@ -33,11 +33,15 @@ import {
   type ProviderPatch,
 } from "@herdr-pocket/protocol";
 import {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
   applyAssistantOnboarding,
   assistantActionError,
   assistantConfigStore,
+  closeAssistantOnboardingModal,
   fetchAcpHarnesses,
+  isLegacyRelayOnboardingError,
   loadAssistantConfig,
+  markLocalAssistantOnboardingDismissed,
   patchOnboardingLifecycle,
   saveAssistantConfig,
   updateAssistantSettings,
@@ -94,6 +98,8 @@ const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 6);
 const ONBOARDING_TILE_BREATH_STAGGER_MS = 280;
 /** Default 2.5D pure-white dynamic preset selected when toggling DIY ON inside onboarding. */
 const DEFAULT_ONBOARDING_LIVE_PRESET_ID: LiveAvatarBuiltinPresetId = "cloud-lamb";
+/** Minimum diameter (px) where OnboardingAnimatedCompanion mounts an MP4 video instead of lightweight animated WebP. */
+const ONBOARDING_VIDEO_MIN_DIAMETER_PX = 60;
 
 export function OnboardingAnimatedCompanion({
   characterId,
@@ -115,16 +121,23 @@ export function OnboardingAnimatedCompanion({
     () => assetUrl(resolveCompanionMoodAsset(characterId, mood, { staticOnly: false })),
     [characterId, mood],
   );
+  const animatedWebpRel = `motion/${characterId}/idle.webp`;
+  const animatedWebpSrc = useMemo(() => assetUrl(animatedWebpRel), [animatedWebpRel]);
   const videoRel = useMemo(
     () => resolveCompanionMoodMotionVideo(characterId, mood, { staticOnly: false }),
     [characterId, mood],
   );
   const videoSrc = useMemo(() => (videoRel ? assetUrl(videoRel) : null), [videoRel]);
   const [videoReady, setVideoReady] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
 
   useEffect(() => {
     setVideoReady(false);
-  }, [videoSrc]);
+    setVideoFailed(false);
+  }, [videoSrc, characterId]);
+
+  const useVideo = size >= ONBOARDING_VIDEO_MIN_DIAMETER_PX && Boolean(videoSrc) && !motionPaused && !videoFailed;
+  const imgSrc = motionPaused ? portraitSrc : !useVideo || videoFailed ? animatedWebpSrc : portraitSrc;
 
   const delayStyle =
     staggerIndex > 0
@@ -133,23 +146,24 @@ export function OnboardingAnimatedCompanion({
 
   return (
     <span
-      className={`v3-asst-onb-living-media is-living-anim is-anim-${mood}${videoReady ? " is-video-ready" : ""}`}
+      className={`v3-asst-onb-living-media is-living-anim is-anim-${mood}${videoReady && useVideo ? " is-video-ready" : ""}`}
       data-testid={testId}
       data-animated-companion="true"
       data-character-id={characterId}
       data-motion-video={videoRel ?? ""}
-      style={{ width: size, height: size }}
+      data-motion-webp={animatedWebpRel}
+      style={{ width: size, height: size, backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
     >
       <img
-        src={portraitSrc}
+        src={imgSrc}
         alt={alt}
         width={size}
         height={size}
         draggable={false}
         className="v3-asst-onb-avatar-img is-living-img"
-        style={delayStyle}
+        style={{ ...delayStyle, backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
       />
-      {videoSrc && !motionPaused ? (
+      {useVideo && videoSrc ? (
         <video
           key={videoSrc}
           src={videoSrc}
@@ -161,11 +175,14 @@ export function OnboardingAnimatedCompanion({
           loop
           muted
           playsInline
-          preload={size >= 60 ? "auto" : "metadata"}
+          preload="auto"
           aria-hidden="true"
           onLoadedData={() => setVideoReady(true)}
           onCanPlay={() => setVideoReady(true)}
-          onError={() => setVideoReady(false)}
+          onError={() => {
+            setVideoReady(false);
+            setVideoFailed(true);
+          }}
         />
       ) : null}
     </span>
@@ -191,6 +208,7 @@ export function AssistantOnboardingModal({
   const devicesMap = liveStore.use((s) => s.devices);
   const agentsMap = liveStore.use((s) => s.agents);
   const lifecycle = liveStore.use((s) => s.lifecycle);
+  const lifecycleLegacyFallback = liveStore.use((s) => s.lifecycleLegacyFallback);
   const currentAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const currentCustomName = assistantAvatarStore.use((s) => s.customName);
   const storeLiveDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
@@ -455,14 +473,14 @@ export function AssistantOnboardingModal({
 
   const syncStepProgress = useCallback(
     (nextStep: AssistantOnboardingStepId, chosenMode?: AssistantExecutionMode) => {
-      if (mode !== "auto") return;
+      if (mode !== "auto" || lifecycleLegacyFallback) return;
       void patchOnboardingLifecycle({
         status: "in_progress",
         lastStep: nextStep,
         ...(chosenMode ? { chosenMode } : {}),
       }).catch(() => {});
     },
-    [mode],
+    [lifecycleLegacyFallback, mode],
   );
 
   const goToStep = useCallback(
@@ -480,9 +498,10 @@ export function AssistantOnboardingModal({
     setStep3SyncState("syncing");
     setStep3Error(null);
     try {
-      setAssistantAvatarId(avatarId);
-      setAssistantCustomName(resolvedName);
-      if (mode === "auto") {
+      // Apply avatar & nickname locally without echoing incompatible onboarding-only payloads to legacy relays.
+      setAssistantAvatarId(avatarId, { fromRemote: lifecycleLegacyFallback });
+      setAssistantCustomName(resolvedName, { fromRemote: lifecycleLegacyFallback });
+      if (mode === "auto" && !lifecycleLegacyFallback) {
         await patchOnboardingLifecycle({
           status: "in_progress",
           lastStep: "ready",
@@ -491,10 +510,15 @@ export function AssistantOnboardingModal({
       }
       setStep3SyncState("ready");
     } catch (e) {
+      if (isLegacyRelayOnboardingError(e)) {
+        liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+        setStep3SyncState("ready");
+        return;
+      }
       setStep3Error(assistantActionError(e, "暂时没能连接中转服务，点下方重试即可"));
       setStep3SyncState("error");
     }
-  }, [avatarId, execMode, mode, resolvedName]);
+  }, [avatarId, execMode, lifecycleLegacyFallback, mode, resolvedName]);
 
   useEffect(() => {
     if (!open || step !== "ready") return;
@@ -590,28 +614,78 @@ export function AssistantOnboardingModal({
 
   const handleConfirmSkip = async () => {
     if (mode === "manual") {
+      closeAssistantOnboardingModal();
       onClose();
       return;
     }
+    const activeServer = settingsStore.get().server;
     setSkipping(true);
+    // Immediate local dismissal latch so legacy/unreachable relays can never trap the user in an infinite modal.
+    markLocalAssistantOnboardingDismissed(activeServer, "skipped");
     try {
-      await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
-      if (settingsStore.get().tutorialStatus === 0) {
-        await setTutorialStatus(1);
+      const wasLegacy = lifecycleLegacyFallback || liveStore.get().lifecycleLegacyFallback;
+      if (!wasLegacy) {
+        await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
       }
-      toast("已跳过，随时可在助理菜单「使用引导」重新打开");
+      const isLegacyNow = wasLegacy || liveStore.get().lifecycleLegacyFallback;
+      if (settingsStore.get().tutorialStatus === 0) {
+        await setTutorialStatus(1).catch(() => {});
+      }
+      toast(
+        isLegacyNow
+          ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST
+          : "已跳过，随时可在助理菜单「使用引导」重新打开",
+      );
+      closeAssistantOnboardingModal();
       onClose();
     } catch (e) {
-      toast(assistantActionError(e, "暂时没能同步跳过状态，请重试"), true);
+      if (isLegacyRelayOnboardingError(e)) {
+        liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+        toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
+      } else {
+        toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
+      }
+      closeAssistantOnboardingModal();
+      onClose();
     } finally {
       setSkipping(false);
     }
   };
 
   const handleFinish = async () => {
+    const activeServer = settingsStore.get().server;
+    const effectiveAvatarId = activeLiveRig ? activeLiveRig.id : avatarId;
     setFinishing(true);
     setStep3Error(null);
+
+    const finalizeLocalClose = (legacyToast: boolean) => {
+      markLocalAssistantOnboardingDismissed(activeServer, "completed");
+      setLiveAvatarDiyEnabled(liveDiyEnabled, { fromRemote: true });
+      if (liveDiyEnabled) {
+        setLiveAvatarRig(liveRigDraft, { activate: Boolean(activeLiveRig), fromRemote: true });
+      }
+      setAssistantAvatarId(effectiveAvatarId, { fromRemote: true });
+      setAssistantCustomName(resolvedName, { fromRemote: true });
+      if (onEnterAssistant) {
+        onEnterAssistant();
+      } else {
+        setWorkbenchMode("assistant");
+      }
+      toast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : `${resolvedName} 已就绪`);
+      closeAssistantOnboardingModal();
+      onClose();
+    };
+
     try {
+      const wasLegacy = lifecycleLegacyFallback || liveStore.get().lifecycleLegacyFallback;
+      if (wasLegacy) {
+        if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
+          await setTutorialStatus(2).catch(() => {});
+        }
+        finalizeLocalClose(true);
+        return;
+      }
+
       // If user chose an API model that is not yet first in the model chain, promote it first.
       if (execMode === "model" && selectedApiModel && cfg?.models?.length) {
         const curFirst = cfg.models[0];
@@ -631,7 +705,6 @@ export function AssistantOnboardingModal({
         }
       }
 
-      const effectiveAvatarId = activeLiveRig ? activeLiveRig.id : avatarId;
       const presets = autoMemoryAndTodo ? ["daily_memory_digest"] : [];
       await applyAssistantOnboarding({
         name: resolvedName,
@@ -662,36 +735,40 @@ export function AssistantOnboardingModal({
         triggerGreeting: true,
       });
 
-      // Explicitly persist experimental live-avatar settings across Desktop + Mobile without assistant_reset
-      // (also covers older relays whose /v1/assistant/onboarding/apply predates liveAvatar* fields).
-      await updateAssistantSettings({
-        liveAvatarDiyEnabled: liveDiyEnabled,
-        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
-        avatarId: effectiveAvatarId,
-        customName: resolvedName,
-      }).catch(() => {});
-
-      setLiveAvatarDiyEnabled(liveDiyEnabled, { fromRemote: true });
-      if (liveDiyEnabled) {
-        setLiveAvatarRig(liveRigDraft, { activate: Boolean(activeLiveRig), fromRemote: true });
+      const isLegacyNow = liveStore.get().lifecycleLegacyFallback;
+      if (!isLegacyNow) {
+        // Explicitly persist experimental live-avatar settings across Desktop + Mobile without assistant_reset.
+        await updateAssistantSettings({
+          liveAvatarDiyEnabled: liveDiyEnabled,
+          ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+          avatarId: effectiveAvatarId,
+          customName: resolvedName,
+        }).catch(() => {});
       }
-      setAssistantAvatarId(effectiveAvatarId, { fromRemote: true });
-      setAssistantCustomName(resolvedName, { fromRemote: true });
+
       if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
-        await setTutorialStatus(2);
+        await setTutorialStatus(2).catch(() => {});
       }
 
-      if (onEnterAssistant) {
-        onEnterAssistant();
-      } else {
-        setWorkbenchMode("assistant");
-      }
-      toast(`${resolvedName} 已就绪`);
-      onClose();
+      finalizeLocalClose(isLegacyNow);
     } catch (e) {
+      if (isLegacyRelayOnboardingError(e)) {
+        liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+        if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
+          await setTutorialStatus(2).catch(() => {});
+        }
+        finalizeLocalClose(true);
+        return;
+      }
+      // Even on unexpected server rejection (e.g. legacy relay returning 400 on newer settings schema),
+      // never lock the user inside onboarding permanently.
       const msg = assistantActionError(e, "暂时没能完成保存，请重试");
       setStep3Error(msg);
-      toast(msg, true);
+      if (mode === "auto") {
+        finalizeLocalClose(true);
+      } else {
+        toast(msg, true);
+      }
     } finally {
       setFinishing(false);
     }
@@ -1342,7 +1419,7 @@ export function AssistantOnboardingModal({
               <div className="v3-asst-onb-ready-head">
                 <div
                   className={`v3-asst-onb-avatar-stage is-compact${activeLiveRig ? " is-live-white" : ""}`}
-                  style={activeLiveRig ? { backgroundColor: LIVE_AVATAR_BACKGROUND_HEX } : undefined}
+                  style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
                 >
                   {activeLiveRig ? (
                     <LiveAvatarCanvas

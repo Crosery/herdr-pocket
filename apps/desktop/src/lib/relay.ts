@@ -295,15 +295,24 @@ export function countsAsDeliveredStreamEvent(stream: StreamKind, event: unknown)
 
 export class RelayError extends Error {
   code: RpcError["code"];
+  /** Explicit HTTP status when the server answered over REST (undefined for transport/WS errors). */
+  httpStatus?: number;
   /** True when the request may already have reached the host (e.g. reliable transport timeout). */
   uncertain?: boolean;
   /** True when the timeout timer fired late due to OS App Nap / hidden-window timer throttling. */
   timerThrottled?: boolean;
-  constructor(code: RpcError["code"], message: string, uncertain?: boolean, timerThrottled?: boolean) {
+  constructor(
+    code: RpcError["code"],
+    message: string,
+    uncertain?: boolean,
+    timerThrottled?: boolean,
+    httpStatus?: number,
+  ) {
     super(message);
     this.code = code;
     this.uncertain = uncertain;
     if (timerThrottled) this.timerThrottled = true;
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
   }
 }
 
@@ -335,11 +344,14 @@ export function isCacheableUnsupportedProbeMethod(method: string): boolean {
   return OPTIONAL_PROBE_RPC_METHODS.has(method);
 }
 
-/** Returns true when a `fetch()` error is a transport/ATS failure eligible for native Rust HTTP fallback. */
+/** Returns true when a `fetch()` error is a transport/ATS failure eligible for native Rust HTTP fallback (never explicit 4xx HTTP errors). */
 export function shouldUseNativeRelayHttpFallback(err: unknown): boolean {
   if (!err) return false;
-  const name = (err as { name?: unknown })?.name;
-  if (name === "AbortError") return false;
+  if (err instanceof RelayError) return false;
+  const rec = err as { name?: unknown; status?: unknown; httpStatus?: unknown };
+  if (rec.name === "AbortError") return false;
+  const httpStatus = typeof rec.httpStatus === "number" ? rec.httpStatus : typeof rec.status === "number" ? rec.status : 0;
+  if (httpStatus >= 400 && httpStatus < 500) return false;
   return true;
 }
 
@@ -371,6 +383,7 @@ export async function restRequest<T>(
   let status = 0;
   let body: ({ error?: RpcError } & T) | null = null;
   let resOk = false;
+  let gotHttpResponse = false;
   try {
     const res = await fetchFn(`${server}${path}`, {
       credentials: "same-origin",
@@ -378,11 +391,12 @@ export async function restRequest<T>(
       signal: abort.signal,
       headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
     });
+    gotHttpResponse = true;
     status = res.status;
     resOk = res.ok;
     body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
   } catch (err) {
-    if (shouldUseNativeRelayHttpFallback(err)) {
+    if (!gotHttpResponse && shouldUseNativeRelayHttpFallback(err)) {
       let nativeRes: NativeRelayHttpResponse | null = null;
       try {
         nativeRes = await nativeFn({
@@ -408,12 +422,14 @@ export async function restRequest<T>(
         } catch {
           body = {} as { error?: RpcError } & T;
         }
-        logger.info("relay", `${init.method ?? "GET"} ${path} recovered via native HTTP fallback (HTTP ${status})`);
+        if (resOk) {
+          logger.info("relay", `${init.method ?? "GET"} ${path} recovered via native HTTP fallback (HTTP ${status})`);
+        }
       } else {
         logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${String(err)}`);
         throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
       }
-    } else {
+    } else if (!gotHttpResponse) {
       logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${(err as Error)?.name === "AbortError" ? "timeout" : String(err)}`);
       throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
     }
@@ -424,7 +440,15 @@ export async function restRequest<T>(
   if (!resOk) {
     const err = safeBody.error;
     logger.warn("relay", `${init.method ?? "GET"} ${path} -> HTTP ${status} ${err?.code ?? ""} ${err?.message ?? ""}`);
-    throw new RelayError(err?.code ?? (status === 401 ? "unauthorized" : "internal"), err?.message ?? `HTTP ${status}`);
+    const fallbackCode: RpcError["code"] =
+      status === 401
+        ? "unauthorized"
+        : status === 404
+          ? "not_found"
+          : status === 400
+            ? "bad_request"
+            : "internal";
+    throw new RelayError(err?.code ?? fallbackCode, err?.message ?? `HTTP ${status}`, undefined, undefined, status || undefined);
   }
   return safeBody;
 }

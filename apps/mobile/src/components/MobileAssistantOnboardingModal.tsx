@@ -12,7 +12,7 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
-import { router } from "expo-router";
+import { router, usePathname, useSegments } from "expo-router";
 import {
   ACP_EFFORT_STOPS,
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
@@ -61,8 +61,12 @@ import {
   type MobileCompanionCharacterId,
 } from "../lib/mobileCompanion";
 import {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
   MOBILE_ONBOARDING_STEPS,
   formatMobileEngineDisplayName,
+  isLocalAssistantOnboardingDismissed,
+  isMobileAssistantTabRoute,
+  markLocalAssistantOnboardingDismissed,
   mergeMobileAcpHarnesses,
   mobileOnboardingStepIndex,
   nextMobileOnboardingStep,
@@ -70,6 +74,7 @@ import {
   resolveMobileDefaultMode,
   resolveMobileInitialStep,
   shouldAutoOpenMobileAssistantOnboarding,
+  subscribeLocalOnboardingDismissals,
   summarizeMobileEnvironment,
 } from "../lib/mobileAssistantOnboarding";
 import { MOBILE_LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatarPresets";
@@ -108,6 +113,14 @@ export function MobileAssistantOnboardingModal() {
   const manualOpen = useLive((s) => s.assistantOnboardingOpen);
 
   const config = useAssistantConfig((s) => s.config);
+  const pathname = usePathname();
+  const segments = useSegments();
+  const [, setDismissTick] = useState(0);
+
+  useEffect(() => subscribeLocalOnboardingDismissals(() => setDismissTick((n) => n + 1)), []);
+
+  const isOnAssistantTab = isMobileAssistantTabRoute(pathname, segments);
+  const localDismissed = isLocalAssistantOnboardingDismissed(server);
 
   const autoOpen = shouldAutoOpenMobileAssistantOnboarding({
     hydrated,
@@ -117,6 +130,9 @@ export function MobileAssistantOnboardingModal() {
     lifecycleLegacyFallback,
     configLoaded: config !== null,
     legacyOnboardingCompleted: config?.onboardingCompleted,
+    server,
+    inAssistantView: isOnAssistantTab,
+    localDismissed,
   });
   const visible = manualOpen || autoOpen;
   const mode: "auto" | "manual" = manualOpen ? "manual" : "auto";
@@ -308,7 +324,7 @@ export function MobileAssistantOnboardingModal() {
     setStep3Error(null);
     const run = async () => {
       try {
-        if (mode === "auto") {
+        if (mode === "auto" && !lifecycleLegacyFallback) {
           await patchOnboardingLifecycle({
             status: "in_progress",
             lastStep: "ready",
@@ -324,7 +340,7 @@ export function MobileAssistantOnboardingModal() {
     return () => {
       cancelled = true;
     };
-  }, [execMode, mode, step, visible]);
+  }, [execMode, lifecycleLegacyFallback, mode, step, visible]);
 
   const resolvedName = useMemo(() => resolveAssistantDisplayName(nameInput), [nameInput]);
   const selectedChar = useMemo(() => resolveMobileCompanionCharacter(avatarId), [avatarId]);
@@ -389,7 +405,7 @@ export function MobileAssistantOnboardingModal() {
       setSkipConfirmOpen(false);
       setStep(target);
       setMaxVisitedIdx((prev) => Math.max(prev, mobileOnboardingStepIndex(target)));
-      if (mode === "auto") {
+      if (mode === "auto" && !lifecycleLegacyFallback) {
         void patchOnboardingLifecycle({
           status: "in_progress",
           lastStep: target,
@@ -397,7 +413,7 @@ export function MobileAssistantOnboardingModal() {
         }).catch(() => {});
       }
     },
-    [execMode, mode],
+    [execMode, lifecycleLegacyFallback, mode],
   );
 
   const handleConfirmSkip = async () => {
@@ -406,16 +422,27 @@ export function MobileAssistantOnboardingModal() {
       return;
     }
     setSkipping(true);
+    markLocalAssistantOnboardingDismissed(server, "skipped");
     try {
-      await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
+      const wasLegacy = lifecycleLegacyFallback || useLive.getState().lifecycleLegacyFallback;
+      if (!wasLegacy) {
+        await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
+      }
+      const isLegacyNow = wasLegacy || useLive.getState().lifecycleLegacyFallback;
       if (useSettings.getState().tutorialStatus === 0) {
         const token = await loadToken();
-        await persistTutorialStatus(server, token, 1);
+        await persistTutorialStatus(server, token, 1).catch(() => {});
       }
-      showAppToast("已跳过，随时可在设置「助理使用引导」中重新打开");
+      showAppToast(
+        isLegacyNow
+          ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST
+          : "已跳过，随时可在设置「助理使用引导」中重新打开",
+      );
       closeModal();
-    } catch (e) {
-      showAppToast((e as Error)?.message || "暂时没能保存跳过状态", { tone: "error" });
+    } catch {
+      useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+      showAppToast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
+      closeModal();
     } finally {
       setSkipping(false);
     }
@@ -505,7 +532,32 @@ export function MobileAssistantOnboardingModal() {
   const handleFinish = async () => {
     setFinishing(true);
     setStep3Error(null);
+    const activeLive = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
+    const effectiveAvatarId = activeLive ? activeLive.id : avatarId;
+    const finalizeLocalClose = (legacyToast: boolean) => {
+      markLocalAssistantOnboardingDismissed(server, "completed");
+      useSettings.getState().set({
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+        companionId: effectiveAvatarId,
+        assistantCustomName: resolvedName,
+      });
+      closeModal();
+      router.navigate("/");
+      showAppToast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : `${resolvedName} 已就绪`);
+    };
+
     try {
+      const wasLegacy = lifecycleLegacyFallback || useLive.getState().lifecycleLegacyFallback;
+      if (wasLegacy) {
+        if (mode === "auto" && useSettings.getState().tutorialStatus === 0) {
+          const token = await loadToken();
+          await persistTutorialStatus(server, token, 2).catch(() => {});
+        }
+        finalizeLocalClose(true);
+        return;
+      }
+
       if (execMode === "model" && selectedApiModel && config?.models?.length) {
         const first = config.models[0];
         if (!first || first.provider !== selectedApiModel.provider || first.model !== selectedApiModel.model) {
@@ -518,8 +570,6 @@ export function MobileAssistantOnboardingModal() {
           await changeConfig({ models: ordered }).catch(() => {});
         }
       }
-      const activeLive = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
-      const effectiveAvatarId = activeLive ? activeLive.id : avatarId;
       await applyAssistantOnboarding({
         name: resolvedName,
         avatarId: effectiveAvatarId,
@@ -549,29 +599,28 @@ export function MobileAssistantOnboardingModal() {
         triggerGreeting: true,
       });
 
-      // Sync experimental DIY avatar toggle & rig across Desktop + Mobile without assistant_reset.
-      useSettings.getState().set({
-        liveAvatarDiyEnabled: liveDiyEnabled,
-        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
-        companionId: effectiveAvatarId,
-        assistantCustomName: resolvedName,
-      });
-      await pushGlobalAppearanceSettings({
-        liveAvatarDiyEnabled: liveDiyEnabled,
-        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
-        avatarId: effectiveAvatarId,
-        customName: resolvedName,
-      });
+      const isLegacyNow = useLive.getState().lifecycleLegacyFallback;
+      if (!isLegacyNow) {
+        await pushGlobalAppearanceSettings({
+          liveAvatarDiyEnabled: liveDiyEnabled,
+          ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+          avatarId: effectiveAvatarId,
+          customName: resolvedName,
+        }).catch(() => {});
+      }
 
       if (mode === "auto" && useSettings.getState().tutorialStatus === 0) {
         const token = await loadToken();
-        await persistTutorialStatus(server, token, 2);
+        await persistTutorialStatus(server, token, 2).catch(() => {});
       }
 
-      closeModal();
-      router.navigate("/");
-      showAppToast(`${resolvedName} 已就绪`);
+      finalizeLocalClose(isLegacyNow);
     } catch (e) {
+      if (mode === "auto") {
+        useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+        finalizeLocalClose(true);
+        return;
+      }
       const msg = (e as Error)?.message || "暂时没能保存，请重试";
       setStep3Error(msg);
       showAppToast(msg, { tone: "error" });
