@@ -1355,6 +1355,43 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
   return r;
 }
 
+/** Every assistant surface hydrated on each Mobile relay `welcome` (boot + reconnect), in order. */
+export const MOBILE_WELCOME_ASSISTANT_HYDRATION_STEPS = ["thread", "config", "settings"] as const;
+export type MobileWelcomeAssistantHydrationStep =
+  (typeof MOBILE_WELCOME_ASSISTANT_HYDRATION_STEPS)[number];
+
+export interface MobileWelcomeAssistantHydrationLoaders {
+  thread: () => Promise<unknown>;
+  config: () => Promise<unknown>;
+  settings: () => Promise<unknown>;
+}
+
+const DEFAULT_MOBILE_WELCOME_HYDRATION_LOADERS: MobileWelcomeAssistantHydrationLoaders = {
+  thread: () => loadAssistant(),
+  config: () => import("./assistantConfig").then((m) => m.loadConfig?.()),
+  settings: () => loadAssistantSettings(),
+};
+
+/**
+ * Hydrates the assistant thread, config, and settings immediately on `welcome` (boot + reconnect)
+ * regardless of which tab the user landed on, so the post-update onboarding guide, reminders,
+ * unread badge, and synced appearance/live-avatar state are ready before clicking the Assistant tab.
+ */
+export function hydrateMobileAssistantOnWelcome(
+  loaders: MobileWelcomeAssistantHydrationLoaders = DEFAULT_MOBILE_WELCOME_HYDRATION_LOADERS,
+): MobileWelcomeAssistantHydrationStep[] {
+  const started: MobileWelcomeAssistantHydrationStep[] = [];
+  for (const step of MOBILE_WELCOME_ASSISTANT_HYDRATION_STEPS) {
+    started.push(step);
+    try {
+      void loaders[step]().catch(() => {});
+    } catch {
+      // A synchronous loader error must never block the remaining surfaces.
+    }
+  }
+  return started;
+}
+
 /** Toggles experimental Tea House (default OFF) and persists across all paired devices via Relay. */
 export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
   const before = useAssistant.getState().teaHouseEnabled;

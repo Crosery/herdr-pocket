@@ -2179,6 +2179,8 @@ export class Relay {
       const presetIds = Array.isArray(body.presets) ? body.presets.filter((x): x is string => typeof x === "string") : [];
       const hasName = Object.hasOwn(body, "name");
       const hasAvatarId = Object.hasOwn(body, "avatarId");
+      const hasLiveAvatarDiyEnabled = Object.hasOwn(body, "liveAvatarDiyEnabled");
+      const hasLiveAvatarRig = Object.hasOwn(body, "liveAvatarRig");
       const normalizedName = hasName ? normalizeSyncedAssistantCustomName(body.name) : undefined;
       if (hasName && normalizedName === undefined) {
         sendError(res, 400, "bad_request", "name 需要是字符串");
@@ -2188,6 +2190,23 @@ export class Relay {
       if (hasAvatarId && normalizedAvatarId === undefined) {
         sendError(res, 400, "bad_request", "avatarId 格式无效");
         return;
+      }
+      if (hasLiveAvatarDiyEnabled && typeof body.liveAvatarDiyEnabled !== "boolean") {
+        sendError(res, 400, "bad_request", "liveAvatarDiyEnabled 需要是布尔值");
+        return;
+      }
+      let normalizedLiveAvatarRig: import("@herdr-pocket/protocol").LiveAvatarRigConfigV1 | null | undefined;
+      if (hasLiveAvatarRig) {
+        if (body.liveAvatarRig === null) {
+          normalizedLiveAvatarRig = null;
+        } else {
+          const parsedRig = parseLiveAvatarRigConfig(body.liveAvatarRig);
+          if (!parsedRig.ok) {
+            sendError(res, 400, "bad_request", parsedRig.error);
+            return;
+          }
+          normalizedLiveAvatarRig = parsedRig.value;
+        }
       }
       // Keep read-rev -> apply -> lifecycle -> settings -> presets synchronous (zero awaits)
       // so concurrent requests are atomic and never trigger 409 conflicts or duplicate presets.
@@ -2217,9 +2236,11 @@ export class Relay {
         );
         this.reconfigure("config", by, `onboarding: ${said}`);
         const settings =
-          hasAvatarId || hasName
+          hasAvatarId || hasName || hasLiveAvatarDiyEnabled || hasLiveAvatarRig
             ? this.assistant.updateSettings(
                 {
+                  ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}),
+                  ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
                   ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
                   ...(hasName ? { customName: normalizedName } : {}),
                 },

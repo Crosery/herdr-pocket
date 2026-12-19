@@ -143,6 +143,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   pauseWhenIdle = true,
   size = 48,
   staticOnly = false,
+  characterId,
+  ignoreLiveRig = false,
   onPress,
   accessibilityLabel,
 }: {
@@ -154,6 +156,10 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   pauseWhenIdle?: boolean;
   size?: number;
   staticOnly?: boolean;
+  /** Optional preview character override (used by onboarding avatar selector so each tile animates its own companion). */
+  characterId?: MobileCompanionCharacterId;
+  /** Skip overriding with the globally saved live rig when previewing built-in companions explicitly. */
+  ignoreLiveRig?: boolean;
   onPress?: () => void;
   accessibilityLabel?: string;
 }) {
@@ -164,8 +170,10 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const liveAvatarDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
   const liveAvatarRig = useSettings((s) => s.liveAvatarRig);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
-  const liveRigActive = liveAvatarDiyEnabled && isLiveAvatarId(companionId) && liveAvatarRig !== null;
-  const effectiveStaticId = isLiveAvatarId(companionId) ? lastBuiltInCompanionId : companionId;
+  const liveRigActive =
+    !ignoreLiveRig && !characterId && liveAvatarDiyEnabled && isLiveAvatarId(companionId) && liveAvatarRig !== null;
+  const effectiveStaticId =
+    characterId ?? (isLiveAvatarId(companionId) ? lastBuiltInCompanionId : companionId);
   const character = useMemo(() => resolveMobileCompanionCharacter(effectiveStaticId), [effectiveStaticId]);
   const displayName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");

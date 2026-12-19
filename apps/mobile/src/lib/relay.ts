@@ -748,8 +748,10 @@ class SocketLink implements Link {
           void hydrateMobileLifecycleFallback(this.server, this.token);
         }
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
-        // Catch up on anything the assistant said, or another phone changed, while this socket was down.
+        // Catch up on anything the assistant said, config, and settings immediately on welcome
+        // regardless of the active tab, so post-update onboarding and reminders fire on launch.
         void loadAssistant();
+        void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
         void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
         void import("./assistant").then((m) => m.notifyTeaReconnect?.()).catch(() => {});
@@ -1277,6 +1279,7 @@ export function startLink(server: string, token: string) {
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
   if (isMockServer(server)) {
     void loadAssistant();
+    void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
     void import("./mockConfig")
       .then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle()))
       .catch(() => {});

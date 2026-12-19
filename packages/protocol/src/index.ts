@@ -4034,6 +4034,10 @@ export interface AssistantOnboardingPatch {
 export interface AssistantOnboardingApplyRequest {
   name?: string;
   avatarId?: string;
+  /** Optional experimental 2.5D dynamic avatar opt-in toggled during Step 1 of onboarding. */
+  liveAvatarDiyEnabled?: boolean;
+  /** Optional selected 2.5D dynamic avatar rig persisted alongside onboarding completion. */
+  liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;

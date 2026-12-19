@@ -1005,6 +1005,10 @@ export const ShellSidebar = memo(function ShellSidebar({
   const spaceGroups = spaceGroupsStore.use((s) => s.groups);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const assistantUnread = assistantStore.use((s) => s.unread);
+  const assistantPendingActions = assistantStore.use((s) =>
+    s.items.reduce((count, item) => count + (item.action?.state === "pending" ? 1 : 0), 0),
+  );
+  const assistantAttentionCount = assistantUnread + assistantPendingActions;
   const assistantAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const assistantCustomAvatars = assistantAvatarStore.use((s) => s.customAvatars);
   const liveAvatarDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
@@ -1682,8 +1686,8 @@ export const ShellSidebar = memo(function ShellSidebar({
             <img src={sidebarAssistantAvatarSrc} alt="" width={18} height={18} draggable={false} decoding="sync" />
           </span>
           {collapsed ? null : <span className="grow truncate">助理</span>}
-          {!collapsed && assistantUnread > 0 ? (
-            <span className="v3-primary-badge mono num">{assistantUnread}</span>
+          {!collapsed && assistantAttentionCount > 0 ? (
+            <span className="v3-primary-badge mono num">{assistantAttentionCount}</span>
           ) : null}
         </button>
         <button
