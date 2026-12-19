@@ -332,4 +332,17 @@ describe("Issue #92: legacy relay onboarding lockout, 404 native fallback, and P
     assert.match(pluginsSrc, /PLUGIN_CARD_FOOT_MIN_HEIGHT_PX/);
     assert.match(frameSrc, /prewarmPluginsPaneStatus/);
   });
+
+  test("App.tsx wires inAssistantView (workbenchMode === assistant) and dismissSeq so startup never ambushes work view", () => {
+    const appSrc = readFileSync(resolve(DESKTOP_ROOT, "src/App.tsx"), "utf8");
+    assert.match(appSrc, /assistantOnboardingModalStore\.use\(\(s\)\s*=>\s*s\.dismissSeq\)/);
+    assert.match(
+      appSrc,
+      /inAssistantView\s*=\s*mobileLayout\s*\?\s*tab\s*===\s*"assistant"\s*:\s*workbenchMode\s*===\s*"assistant"/,
+    );
+    assert.match(
+      appSrc,
+      /shouldAutoOpenDesktopAssistantOnboarding\(\{[\s\S]*?server,[\s\S]*?inAssistantView,/,
+    );
+  });
 });

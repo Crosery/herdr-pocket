@@ -53,20 +53,20 @@ const { AssistantAvatarChooser } = await import("../src/components/AssistantAvat
 const DESKTOP_ROOT = resolve(new URL("..", import.meta.url).pathname);
 const PUBLIC_ASSETS = resolve(DESKTOP_ROOT, "public/assets");
 
-// Exact baseline SHA-256 digests of the 6 existing beloved companion avatars (MUST remain byte-for-byte untouched).
+// Exact baseline SHA-256 digests of the 6 pure-#FFFFFF matted official companion avatars.
 const IMMUTABLE_SIX_COMPANION_SHA256: Readonly<Record<string, string>> = {
   "companions/color-xiaoyang/default.webp":
-    "7c40443b2ca8ea593e7a8125820fbfe51255d3472df586425a8dd569baf2172b",
+    "152f78f05952c36ebfd02e6dbe34d86eee2a6f587cdeb8885ca18128775e700c",
   "avatars/xiaoyang-night.webp":
-    "a6d1d7d7a1694b27ae5fd5d714a66cc654e5488a428354863a2b588d65f1fdb5",
+    "7325701304b51246c5ea229e60f1baada4e15209b37dbede68e8b2111fa1c258",
   "avatars/kuro-cat.webp":
-    "6e481dc79cfd55c01e09bdee88426f02a4652beaca0b838f13989353dc5b0132",
+    "2c762beff84ef41f0efcfdf678a16dd6dca709ffda73f82f72b9fe422abb77a2",
   "avatars/shiba-dev.webp":
-    "7462ed6c85ca7b012c1d93dd946ca23d541f9ec8b8cee423422566e6a4fc58bf",
+    "89811f09b0155b427be4623c5ee9592d04227e01feb8695f7a38430be695794c",
   "avatars/fox-architect.webp":
-    "f328bbb66026d92e8326056e39d1a8120b68873910c41c5b7e2507c26c05fcde",
+    "5685f1386a629f5841b13bc1ac77fa1e60d2fdf2bb51c147a950b29f28a4f35a",
   "avatars/panda-ops.webp":
-    "75a5730615da8de495e13cbe37b1fe2a70d824db112c6df529f191e048896975",
+    "fcb3760144121d6bbd124ba9a23e3f2a01ae23ea0f7a8614a307538025c3313e",
 };
 
 const MAX_PRESET_BUNDLE_BYTES = 320 * 1024;

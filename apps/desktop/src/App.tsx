@@ -252,6 +252,7 @@ function PocketAppShell() {
   const assistantCfg = assistantConfigStore.use((s) => s.config);
   const assistantCfgLoaded = assistantConfigStore.use((s) => s.loaded);
   const manualAssistantOnboardingOpen = assistantOnboardingModalStore.use((s) => s.manualOpen);
+  const assistantOnboardingDismissSeq = assistantOnboardingModalStore.use((s) => s.dismissSeq);
   const tutorialReplayOpen = tutorialReplayStore.use((s) => s.open);
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
@@ -306,6 +307,7 @@ function PocketAppShell() {
     return () => window.clearTimeout(t);
   }, [boot, server, tutorialServerSynced, tutorialStatus]);
 
+  const inAssistantView = mobileLayout ? tab === "assistant" : workbenchMode === "assistant";
   const showAutoAssistantOnboarding = shouldAutoOpenDesktopAssistantOnboarding({
     bootReady: boot === "ready",
     hasServer: Boolean(server),
@@ -315,6 +317,10 @@ function PocketAppShell() {
     lifecycleLegacyFallback,
     configLoaded: assistantCfgLoaded,
     legacyOnboardingCompleted: assistantCfg?.onboardingCompleted,
+    server,
+    inAssistantView,
+    // Keep reactive dependency on `assistantOnboardingDismissSeq` so local dismissal closes synchronously.
+    localDismissed: assistantOnboardingDismissSeq < 0 ? true : undefined,
   });
   const activeAssistantOnboardingMode: "auto" | "manual" | null = manualAssistantOnboardingOpen
     ? "manual"
