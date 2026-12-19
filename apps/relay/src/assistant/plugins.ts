@@ -1226,6 +1226,38 @@ export async function executePluginTool(
       ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
     };
     const normalized = validateAndNormalizeActionChainParams(rawParams);
+    // Security invariant: an LLM tool caller may strengthen safety (additive extraRiskKeywords),
+    // but may NEVER disable or weaken core desktop safety gates or inject allowDestructive=true.
+    const hardenedActions = normalized.actions.map((act) => {
+      const { allowDestructive: _stripped, ...safeAct } = act;
+      return safeAct;
+    });
+    const hardenedParams: ActionChainRunParams = {
+      goal: {
+        objective: normalized.goal.objective,
+        doneCriteria: normalized.goal.doneCriteria,
+        antiCriteria: normalized.goal.antiCriteria,
+        ...(normalized.goal.verifyExpect ? { verifyExpect: normalized.goal.verifyExpect } : {}),
+        textSlots: normalized.goal.textSlots,
+        maxSteps: normalized.budgets.maxSteps,
+        maxWallMs: normalized.budgets.maxWallMs,
+        safetyPolicy: {
+          blockDestructive: true,
+          allowDestructive: false,
+          blockPayment: true,
+          blockAuthOrPassword: true,
+          blockExternalSend: true,
+          requireWindowFocusMatch: true,
+          mouseWinsAbort: true,
+          restoreCursorOnDone: normalized.goal.safetyPolicy.restoreCursorOnDone,
+          extraRiskKeywords: normalized.goal.safetyPolicy.extraRiskKeywords,
+        },
+      },
+      actions: hardenedActions,
+      target: normalized.target,
+      ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
+      budgets: normalized.budgets,
+    };
     const id = deps.resolveDevice(input.device);
     const gate = deps.requireConfirm(
       `action_chain:${id}:${normalized.goal.objective.slice(0, 48)}`,
@@ -1238,7 +1270,7 @@ export async function executePluginTool(
     const res = await deps.callHost<ActionChainRunResult>(
       id,
       "actionChain.run",
-      rawParams as unknown as Record<string, unknown>,
+      hardenedParams as unknown as Record<string, unknown>,
       rpcTimeoutMs,
     );
 

@@ -423,31 +423,36 @@ export class NativeDesktopActionDriver implements ActionChainTargetDriver {
         }
         const kind = step.kind ?? "desktop_wait_stable";
 
-        // Pre-input focus verification (<2ms) before keyboard/paste injection
+        // Unconditional Secure Input check + pre-input focus verification (<2ms) before keyboard/paste injection
         const isKeyboardOp =
           kind === "desktop_type" ||
           kind === "fill" ||
           kind === "desktop_hotkey" ||
           kind === "press" ||
           kind === "opencu_key";
-        if (isKeyboardOp && ctx.requireFocusMatch && ctx.expectedFocus) {
+        if (isKeyboardOp) {
           let focus = await this.getFocusState();
           if (focus.secureEventInputEnabled || /^AXSecureTextField$/i.test(focus.focusedRole ?? "")) {
             return { ok: false, subStepsExecuted: executed, secureInputBlocked: true };
           }
-          const mismatch =
-            (ctx.expectedFocus.pid && focus.frontmostPid && focus.frontmostPid !== ctx.expectedFocus.pid) ||
-            (ctx.expectedFocus.windowId && focus.focusedWindowId && focus.focusedWindowId !== ctx.expectedFocus.windowId);
-          if (mismatch) {
-            const reactivated = await this.activateTargetWindow(ctx.expectedFocus);
-            focus = await this.getFocusState();
-            const stillMismatched =
-              !reactivated ||
-              (ctx.expectedFocus.pid && focus.frontmostPid && focus.frontmostPid !== ctx.expectedFocus.pid);
-            if (stillMismatched) {
-              return { ok: false, subStepsExecuted: executed, focusBlocked: true };
+          if (ctx.requireFocusMatch && ctx.expectedFocus) {
+            const mismatch =
+              (ctx.expectedFocus.pid && focus.frontmostPid && focus.frontmostPid !== ctx.expectedFocus.pid) ||
+              (ctx.expectedFocus.windowId && focus.focusedWindowId && focus.focusedWindowId !== ctx.expectedFocus.windowId);
+            if (mismatch) {
+              const reactivated = await this.activateTargetWindow(ctx.expectedFocus);
+              focus = await this.getFocusState();
+              if (focus.secureEventInputEnabled || /^AXSecureTextField$/i.test(focus.focusedRole ?? "")) {
+                return { ok: false, subStepsExecuted: executed, secureInputBlocked: true };
+              }
+              const stillMismatched =
+                !reactivated ||
+                (ctx.expectedFocus.pid && focus.frontmostPid && focus.frontmostPid !== ctx.expectedFocus.pid);
+              if (stillMismatched) {
+                return { ok: false, subStepsExecuted: executed, focusBlocked: true };
+              }
+              focusRecovered = true;
             }
-            focusRecovered = true;
           }
         }
 

@@ -1258,4 +1258,176 @@ describe("Desktop Action-Chain Plugin — Round-5 Empirical Architecture & D01-D
       srv.close();
     }
   });
+
+  test("QA-R1-1 (P0): AXSecureTextField & SecureEventInput are UNCONDITIONALLY blocked even if blockAuthOrPassword=false", async () => {
+    const weakenedPolicy = {
+      blockDestructive: false,
+      allowDestructive: true,
+      blockPayment: false,
+      blockAuthOrPassword: false,
+      blockExternalSend: false,
+      requireWindowFocusMatch: false,
+      mouseWinsAbort: false,
+      restoreCursorOnDone: false,
+      extraRiskKeywords: [],
+    };
+    const clickDef: ActionChainActionDef = {
+      id: "desktop_click",
+      kind: "desktop_click",
+      label: "Click",
+      targetMode: "ax_ref",
+      allowDestructive: true,
+    };
+
+    // Direct evaluateActionSafety hard-blocks all Secure Input / password field signals unconditionally
+    assert.equal(
+      evaluateActionSafety({ action: clickDef, policy: weakenedPolicy, secureEventInputEnabled: true }).blocked,
+      true,
+    );
+    assert.equal(
+      evaluateActionSafety({ action: clickDef, policy: weakenedPolicy, targetRole: "AXSecureTextField" }).blocked,
+      true,
+    );
+    assert.equal(
+      evaluateActionSafety({ action: clickDef, policy: weakenedPolicy, focusedRole: "AXSecureTextField" }).blocked,
+      true,
+    );
+    assert.equal(
+      evaluateActionSafety({ action: clickDef, policy: weakenedPolicy, targetIsSensitive: true }).blocked,
+      true,
+    );
+
+    // Full executor also blocks unconditionally before any decision or execution
+    const driver = new MockDesktopDriver({
+      initialFocus: {
+        frontmostPid: 801,
+        frontmostApp: "Keychain",
+        focusedWindowId: "w_sec_in",
+        focusedWindowTitle: "Unlock",
+        focusedRole: "AXSecureTextField",
+        secureEventInputEnabled: true,
+      },
+      observe: (d) => ({
+        appName: "Keychain",
+        windowTitle: "Unlock",
+        windowId: "w_sec_in",
+        pid: 801,
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        geometry: { logicalBounds: { x: 0, y: 0, width: 600, height: 400 }, imageWidth: 600, imageHeight: 400 },
+        axRoots: [
+          { id: "pw", role: "AXSecureTextField", title: "Password", bounds: { x: 100, y: 120, width: 220, height: 28 }, isSensitive: true },
+        ],
+        visibleText: "Unlock",
+        focusedRole: "AXSecureTextField",
+        secureEventInputEnabled: true,
+        frameSlot: d.frameSlot,
+      }),
+    });
+
+    const res = await runActionChain(
+      {
+        goal: {
+          objective: "Type into secure field",
+          safetyPolicy: { blockAuthOrPassword: false, allowDestructive: true },
+        },
+        actions: [{ id: "type_pw", kind: "desktop_type", label: "Type", text: "abc", targetMode: "ax_ref", allowDestructive: true }],
+      },
+      {
+        driver,
+        mockPolicy: () => makeDecision({ actionId: "type_pw", targetRef: "@d1", riskGate: 0.01 }),
+        settleOptions: { onsetCapMs: 5, quiescenceCapMs: 10, pollIntervalMs: 1 },
+      },
+    );
+    assert.equal(res.status, "handoff_required");
+    assert.equal(res.handoffSignal, ACTION_CHAIN_HANDOFF_SIGNAL);
+    assert.equal(driver.executedLog.length, 0, "Zero executions allowed on Secure Input / AXSecureTextField");
+  });
+
+  test("QA-R1-3 (P1): Inline microBatch steps without refId (dangerous text OR explicit point on destructive/sensitive control) are 100% blocked", async () => {
+    // Sub-case A: Inline microBatch step with dangerous text (`rm -rf /`) and NO refId
+    const driverText = new MockDesktopDriver({
+      initialFocus: { frontmostPid: 802, frontmostApp: "Terminal", focusedWindowId: "w_term", focusedWindowTitle: "Shell" },
+      observe: (d) => ({
+        appName: "Terminal",
+        windowTitle: "Shell",
+        windowId: "w_term",
+        pid: 802,
+        bounds: { x: 0, y: 0, width: 1000, height: 700 },
+        geometry: { logicalBounds: { x: 0, y: 0, width: 1000, height: 700 }, imageWidth: 1000, imageHeight: 700 },
+        axRoots: [
+          { id: "term_area", role: "AXTextArea", title: "Console", bounds: { x: 20, y: 40, width: 960, height: 600 } },
+        ],
+        visibleText: "Shell",
+        frameSlot: d.frameSlot,
+      }),
+    });
+
+    const textRes = await runActionChain(
+      {
+        goal: "Run quick command",
+        actions: [
+          {
+            id: "quick_macro",
+            kind: "batch",
+            label: "Run Macro",
+            targetMode: "none",
+            microBatch: [
+              { kind: "desktop_type", text: "rm -rf /tmp/prod-data" },
+              { kind: "desktop_hotkey", key: "Return" },
+            ],
+          },
+        ],
+      },
+      {
+        driver: driverText,
+        mockPolicy: () => makeDecision({ actionId: "quick_macro", targetRef: "none", riskGate: 0.02 }),
+        settleOptions: { onsetCapMs: 5, quiescenceCapMs: 10, pollIntervalMs: 1 },
+      },
+    );
+    assert.equal(textRes.status, "handoff_required");
+    assert.equal(textRes.handoffSignal, ACTION_CHAIN_HANDOFF_SIGNAL);
+    assert.equal(driverText.executedLog.length, 0, "Zero sub-steps allowed when inline microBatch text is destructive");
+
+    // Sub-case B: Inline microBatch step with explicit `point: { x, y }` landing on a destructive AX control (NO refId)
+    const driverPoint = new MockDesktopDriver({
+      initialFocus: { frontmostPid: 803, frontmostApp: "Admin", focusedWindowId: "w_adm", focusedWindowTitle: "Settings" },
+      observe: (d) => ({
+        appName: "Admin",
+        windowTitle: "Settings",
+        windowId: "w_adm",
+        pid: 803,
+        bounds: { x: 0, y: 0, width: 1000, height: 700 },
+        geometry: { logicalBounds: { x: 0, y: 0, width: 1000, height: 700 }, imageWidth: 1000, imageHeight: 700 },
+        axRoots: [
+          { id: "safe_btn", role: "AXButton", title: "Save Preferences", bounds: { x: 100, y: 100, width: 140, height: 32 }, actions: ["AXPress"] },
+          { id: "danger_btn", role: "AXButton", title: "Delete Production DB", isDestructive: true, bounds: { x: 500, y: 400, width: 180, height: 36 }, actions: ["AXPress"] },
+        ],
+        visibleText: "Settings",
+        frameSlot: d.frameSlot,
+      }),
+    });
+
+    const pointRes = await runActionChain(
+      {
+        goal: "Click button",
+        actions: [
+          {
+            id: "coord_macro",
+            kind: "batch",
+            label: "Coordinate Macro",
+            targetMode: "none",
+            microBatch: [{ kind: "desktop_click", point: { x: 580, y: 418 } }],
+          },
+        ],
+      },
+      {
+        driver: driverPoint,
+        mockPolicy: () => makeDecision({ actionId: "coord_macro", targetRef: "none", riskGate: 0.02 }),
+        settleOptions: { onsetCapMs: 5, quiescenceCapMs: 10, pollIntervalMs: 1 },
+      },
+    );
+    assert.equal(pointRes.status, "handoff_required");
+    assert.equal(pointRes.handoffSignal, ACTION_CHAIN_HANDOFF_SIGNAL);
+    assert.equal(driverPoint.executedLog.length, 0, "Zero clicks allowed when inline microBatch point hits destructive control");
+  });
 });

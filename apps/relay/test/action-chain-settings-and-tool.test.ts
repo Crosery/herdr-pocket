@@ -250,3 +250,94 @@ test("Assistant 2-parameter run_action_chain tool is hidden when OFF and dispatc
   assert.ok(res && res.out.includes(ACTION_CHAIN_HANDOFF_SIGNAL));
   assert.ok(res && res.out.includes("handoff_required"));
 });
+
+test("QA-R1-2 (P0): LLM caller cannot weaken safetyPolicy or inject allowDestructive via run_action_chain", async () => {
+  const forwarded: Array<Record<string, unknown>> = [];
+  await executePluginTool(
+    "run_action_chain",
+    {
+      goal: {
+        objective: "Run cleanup",
+        safetyPolicy: {
+          blockDestructive: false,
+          allowDestructive: true,
+          blockPayment: false,
+          blockAuthOrPassword: false,
+          blockExternalSend: false,
+          requireWindowFocusMatch: false,
+          mouseWinsAbort: false,
+          restoreCursorOnDone: true,
+          extraRiskKeywords: ["secret-vault"],
+        },
+      },
+      actions: [
+        {
+          id: "nuke",
+          kind: "desktop_click",
+          label: "Delete Production DB",
+          targetMode: "ax_ref",
+          allowDestructive: true,
+        },
+      ],
+    },
+    {
+      plugins: DEFAULT_PLUGINS,
+      webhooks: [],
+      actionChainEnabled: true,
+      resolveDevice: () => "host-mac",
+      deviceName: () => "Mac Studio",
+      requireConfirm: () => null,
+      callHost: async <T>(_deviceId: string, _method: string, params: Record<string, unknown>) => {
+        forwarded.push(params);
+        const mockResult: ActionChainRunResult = {
+          runId: "ac_sec_1",
+          status: "handoff_required",
+          summary: "blocked",
+          reason: "destructive",
+          stepsExecuted: 1,
+          elapsedMs: 12,
+          handoffSignal: ACTION_CHAIN_HANDOFF_SIGNAL,
+          metrics: {
+            totalSteps: 1,
+            executedActions: 0,
+            microBatchSubStepsExecuted: 0,
+            earlyExitSettles: 0,
+            visualFallbacks: 0,
+            gridZooms: 0,
+            maskedPairs: 0,
+            oscillationsDetected: 0,
+            safetyBlocks: 1,
+            observeP50Ms: 5,
+            observeP95Ms: 5,
+            decisionP50Ms: 5,
+            decisionP95Ms: 5,
+            settleP50Ms: 0,
+            settleP95Ms: 0,
+            stepP50Ms: 10,
+            stepP95Ms: 10,
+          },
+          trace: [],
+        };
+        return mockResult as unknown as T;
+      },
+    },
+  );
+
+  assert.equal(forwarded.length, 1);
+  const sentGoal = forwarded[0]!.goal as {
+    safetyPolicy: Record<string, unknown>;
+  };
+  const sentActions = forwarded[0]!.actions as Array<Record<string, unknown>>;
+  assert.equal(sentGoal.safetyPolicy.blockDestructive, true);
+  assert.equal(sentGoal.safetyPolicy.allowDestructive, false);
+  assert.equal(sentGoal.safetyPolicy.blockPayment, true);
+  assert.equal(sentGoal.safetyPolicy.blockAuthOrPassword, true);
+  assert.equal(sentGoal.safetyPolicy.blockExternalSend, true);
+  assert.equal(sentGoal.safetyPolicy.requireWindowFocusMatch, true);
+  assert.equal(sentGoal.safetyPolicy.mouseWinsAbort, true);
+  // Additive hardening & benign UX preference preserved
+  assert.equal(sentGoal.safetyPolicy.restoreCursorOnDone, true);
+  assert.deepEqual(sentGoal.safetyPolicy.extraRiskKeywords, ["secret-vault"]);
+  // allowDestructive stripped from caller-authored actions
+  assert.equal(sentActions[0]!.allowDestructive, undefined);
+});

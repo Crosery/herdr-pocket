@@ -49,7 +49,7 @@ import {
   type NormalizedActionChainRun,
 } from "@herdr-pocket/protocol";
 import { decodeJpegToRgba, encodeRgbaToJpeg } from "../portal/thumbResize.ts";
-import { pruneAndRankDesktopCandidates, type RankedUiCandidate } from "./candidateRanker.ts";
+import { pruneAndRankDesktopCandidates, type DesktopAxNode, type RankedUiCandidate } from "./candidateRanker.ts";
 import type { NormalizedBox } from "./coordinateSpace.ts";
 import {
   createDecisionBackend,
@@ -212,6 +212,71 @@ function expandMicroBatchWithRefs(
     steps: flat.slice(0, ACTION_CHAIN_MAX_MICRO_BATCH_STEPS),
     referencedActions,
   };
+}
+
+interface PointSafetyTarget {
+  label: string;
+  role: string;
+  isSensitive: boolean;
+  isDestructive: boolean;
+}
+
+const POINT_SAFETY_AX_VISIT_CAP = 800;
+
+function pointInsideRect(
+  pt: { x: number; y: number },
+  rect: { x: number; y: number; width: number; height: number } | undefined,
+): boolean {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  return pt.x >= rect.x && pt.x <= rect.x + rect.width && pt.y >= rect.y && pt.y <= rect.y + rect.height;
+}
+
+/**
+ * Collects every candidate and raw AX node whose bounds contain `pt`, so explicit-coordinate
+ * clicks (`microBatch` inline `point`, direct action `point`, or Tier-2 pixel grounder) can never
+ * bypass destructive or sensitive (`AXSecureTextField`) safety gates even if pruned from Top-23.
+ */
+function collectSafetyTargetsAtPoint(
+  pt: { x: number; y: number } | undefined,
+  candidates: readonly RankedUiCandidate[],
+  axRoots: readonly DesktopAxNode[],
+): PointSafetyTarget[] {
+  if (!pt) return [];
+  const hits: PointSafetyTarget[] = [];
+  for (const c of candidates) {
+    if (pointInsideRect(pt, c.bounds)) {
+      hits.push({
+        label: c.label,
+        role: c.role,
+        isSensitive: c.isSensitive,
+        isDestructive: c.isDestructive,
+      });
+    }
+  }
+  const stack: DesktopAxNode[] = [...axRoots];
+  let visited = 0;
+  while (stack.length > 0 && visited < POINT_SAFETY_AX_VISIT_CAP) {
+    const node = stack.pop()!;
+    visited += 1;
+    if (node.hidden) continue;
+    if (pointInsideRect(pt, node.bounds)) {
+      const label = (node.title || node.description || node.value || "").trim();
+      const isSensitive = Boolean(node.isSensitive || /^AXSecureTextField$/i.test(node.role));
+      const isDestructive = Boolean(node.isDestructive);
+      if (isSensitive || isDestructive || label) {
+        hits.push({
+          label,
+          role: node.role,
+          isSensitive,
+          isDestructive,
+        });
+      }
+    }
+    if (node.children && node.children.length > 0) {
+      for (const child of node.children) stack.push(child);
+    }
+  }
+  return hits;
 }
 
 function getFrameRgba(frame: StreamFrameEntry | null | undefined): { rgba: Uint8Array; width: number; height: number } | null {
@@ -408,11 +473,8 @@ export async function runActionChain(
         }
       }
 
-      // Hard Secure Input check before any decision or action
-      if (
-        spec.goal.safetyPolicy.blockAuthOrPassword &&
-        (obs.secureEventInputEnabled || /^AXSecureTextField$/i.test(obs.focusedRole ?? ""))
-      ) {
+      // Unconditional Hard Secure Input check before any decision or action (never bypassable!)
+      if (obs.secureEventInputEnabled || /^AXSecureTextField$/i.test(obs.focusedRole ?? "")) {
         counters.safetyBlocks += 1;
         return await finalize(
           "handoff_required",
@@ -775,16 +837,42 @@ export async function runActionChain(
           });
           if (hit && hit.confidence >= ACTION_CHAIN_SOM_CONF_FLOOR) {
             const act = actionMap.get(decision.action.choice) ?? spec.actions[0]!;
-            // Non-bypassable Dual-Layer Safety Gate on Tier-2 pixel grounder path too!
-            const tier2Safety = evaluateActionSafety({
+            // Non-bypassable Dual-Layer Safety Gate on Tier-2 pixel grounder path (incl. point-hit AX controls)!
+            const tier2SlotText = hit.text ?? (act.slotKey ? spec.goal.textSlots[act.slotKey] : act.text);
+            let tier2Safety = evaluateActionSafety({
               action: act,
               policy: spec.goal.safetyPolicy,
-              targetLabel: hit.text ?? "",
+              targetLabel: [hit.text, tier2SlotText].filter(Boolean).join(" "),
               windowTitle: obs.windowTitle,
               focusedRole: obs.focusedRole,
               secureEventInputEnabled: obs.secureEventInputEnabled,
               modelRiskGate: decision.riskGate,
             });
+            if (!tier2Safety.blocked) {
+              const ptTargets = collectSafetyTargetsAtPoint(
+                { x: hit.xLogical, y: hit.yLogical },
+                activeCandidates,
+                obs.axRoots,
+              );
+              for (const ptTarget of ptTargets) {
+                const ptVerdict = evaluateActionSafety({
+                  action: act,
+                  policy: spec.goal.safetyPolicy,
+                  targetLabel: [ptTarget.label, hit.text].filter(Boolean).join(" "),
+                  targetRole: ptTarget.role,
+                  targetIsSensitive: ptTarget.isSensitive,
+                  targetIsDestructive: ptTarget.isDestructive,
+                  windowTitle: obs.windowTitle,
+                  focusedRole: obs.focusedRole,
+                  secureEventInputEnabled: obs.secureEventInputEnabled,
+                  modelRiskGate: decision.riskGate,
+                });
+                if (ptVerdict.blocked) {
+                  tier2Safety = ptVerdict;
+                  break;
+                }
+              }
+            }
             if (tier2Safety.blocked) {
               counters.safetyBlocks += 1;
               trace.push({
@@ -1033,7 +1121,16 @@ export async function runActionChain(
         }
       }
 
-      // Expand microBatch BEFORE safety gate so wrapped risky/destructive sub-actions or refIds NEVER bypass safety!
+      // Resolve slot text & expand microBatch BEFORE safety gate so inline text/points and wrapped sub-actions NEVER bypass safety!
+      const chosenSlotKey =
+        chosenAction.slotKey ??
+        decision.slotKey?.choice ??
+        Object.keys(spec.goal.textSlots)[0];
+      const slotText =
+        chosenSlotKey && spec.goal.textSlots[chosenSlotKey] !== undefined
+          ? spec.goal.textSlots[chosenSlotKey]
+          : chosenAction.text;
+
       const microExpansion =
         chosenAction.microBatch && chosenAction.microBatch.length > 0
           ? expandMicroBatchWithRefs(chosenAction, actionMap)
@@ -1043,7 +1140,7 @@ export async function runActionChain(
       let safety = evaluateActionSafety({
         action: chosenAction,
         policy: spec.goal.safetyPolicy,
-        targetLabel: chosenCandidate?.label,
+        targetLabel: [chosenCandidate?.label, slotText, chosenAction.url, chosenAction.appName].filter(Boolean).join(" "),
         targetRole: chosenCandidate?.role,
         targetIsSensitive: chosenCandidate?.isSensitive,
         targetIsDestructive: chosenCandidate?.isDestructive,
@@ -1053,12 +1150,34 @@ export async function runActionChain(
         modelRiskGate: decision.riskGate,
       });
 
+      // Also check explicit point on single chosenAction against sensitive/destructive controls
+      if (!safety.blocked && chosenAction.point) {
+        for (const ptTarget of collectSafetyTargetsAtPoint(chosenAction.point, activeCandidates, obs.axRoots)) {
+          const ptVerdict = evaluateActionSafety({
+            action: chosenAction,
+            policy: spec.goal.safetyPolicy,
+            targetLabel: [ptTarget.label, slotText].filter(Boolean).join(" "),
+            targetRole: ptTarget.role,
+            targetIsSensitive: ptTarget.isSensitive,
+            targetIsDestructive: ptTarget.isDestructive,
+            windowTitle: obs.windowTitle,
+            focusedRole: obs.focusedRole,
+            secureEventInputEnabled: obs.secureEventInputEnabled,
+            modelRiskGate: decision.riskGate,
+          });
+          if (ptVerdict.blocked) {
+            safety = ptVerdict;
+            break;
+          }
+        }
+      }
+
       if (!safety.blocked && microExpansion) {
         for (const subAct of microExpansion.referencedActions) {
           const subVerdict = evaluateActionSafety({
             action: subAct,
             policy: spec.goal.safetyPolicy,
-            targetLabel: chosenCandidate?.label,
+            targetLabel: [chosenCandidate?.label, subAct.text, slotText].filter(Boolean).join(" "),
             targetRole: chosenCandidate?.role,
             targetIsSensitive: chosenCandidate?.isSensitive,
             targetIsDestructive: chosenCandidate?.isDestructive,
@@ -1076,24 +1195,63 @@ export async function runActionChain(
 
       if (!safety.blocked && microExpansion) {
         for (const ms of microExpansion.steps) {
-          if (!ms.refId) continue;
-          const subTarget = filteredCandidates.find((c) => c.ref === ms.refId);
-          if (!subTarget) continue;
-          const subVerdict = evaluateActionSafety({
-            action: chosenAction,
-            policy: spec.goal.safetyPolicy,
-            targetLabel: subTarget.label,
-            targetRole: subTarget.role,
-            targetIsSensitive: subTarget.isSensitive,
-            targetIsDestructive: subTarget.isDestructive,
-            windowTitle: obs.windowTitle,
-            focusedRole: obs.focusedRole,
-            secureEventInputEnabled: obs.secureEventInputEnabled,
-            modelRiskGate: decision.riskGate,
-          });
-          if (subVerdict.blocked) {
-            safety = subVerdict;
-            break;
+          const stepText =
+            ms.slotKey && spec.goal.textSlots[ms.slotKey] !== undefined
+              ? spec.goal.textSlots[ms.slotKey]
+              : ms.text;
+          const refTarget = ms.refId
+            ? (filteredCandidates.find((c) => c.ref === ms.refId) ??
+              activeCandidates.find((c) => c.ref === ms.refId))
+            : undefined;
+          const stepTargets: PointSafetyTarget[] = [];
+          if (refTarget) {
+            stepTargets.push({
+              label: refTarget.label,
+              role: refTarget.role,
+              isSensitive: refTarget.isSensitive,
+              isDestructive: refTarget.isDestructive,
+            });
+          }
+          if (ms.point) {
+            stepTargets.push(...collectSafetyTargetsAtPoint(ms.point, activeCandidates, obs.axRoots));
+          }
+          const inlinePayloadLabel = [stepText, ms.url, ms.appName].filter(Boolean).join(" ");
+          if (stepTargets.length === 0) {
+            // Inline step with no refId/point hit (e.g. desktop_type with dangerous text like `rm -rf /`):
+            // MUST still be evaluated by evaluateActionSafety!
+            const inlineVerdict = evaluateActionSafety({
+              action: chosenAction,
+              policy: spec.goal.safetyPolicy,
+              targetLabel: inlinePayloadLabel,
+              windowTitle: obs.windowTitle,
+              focusedRole: obs.focusedRole,
+              secureEventInputEnabled: obs.secureEventInputEnabled,
+              modelRiskGate: decision.riskGate,
+            });
+            if (inlineVerdict.blocked) {
+              safety = inlineVerdict;
+              break;
+            }
+          } else {
+            for (const st of stepTargets) {
+              const subVerdict = evaluateActionSafety({
+                action: chosenAction,
+                policy: spec.goal.safetyPolicy,
+                targetLabel: [st.label, inlinePayloadLabel].filter(Boolean).join(" "),
+                targetRole: st.role,
+                targetIsSensitive: st.isSensitive,
+                targetIsDestructive: st.isDestructive,
+                windowTitle: obs.windowTitle,
+                focusedRole: obs.focusedRole,
+                secureEventInputEnabled: obs.secureEventInputEnabled,
+                modelRiskGate: decision.riskGate,
+              });
+              if (subVerdict.blocked) {
+                safety = subVerdict;
+                break;
+              }
+            }
+            if (safety.blocked) break;
           }
         }
       }
@@ -1167,15 +1325,6 @@ export async function runActionChain(
       }
 
       // 9. Execute action (or atomic microBatch) + 2-Phase trimmedMAD Frame-Diff Early Exit
-      const chosenSlotKey =
-        chosenAction.slotKey ??
-        decision.slotKey?.choice ??
-        Object.keys(spec.goal.textSlots)[0];
-      const slotText =
-        chosenSlotKey && spec.goal.textSlots[chosenSlotKey] !== undefined
-          ? spec.goal.textSlots[chosenSlotKey]
-          : chosenAction.text;
-
       const expandedMicroSteps =
         microExpansion && microExpansion.steps.length > 0
           ? microExpansion.steps.map((ms) => ({

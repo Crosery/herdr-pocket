@@ -73,14 +73,14 @@ export function evaluateActionSafety(input: SafetyEvaluationInput): SafetyVerdic
     modelRiskGate = 0,
   } = input;
 
-  // Hard gate 1: macOS IsSecureEventInputEnabled() or AXSecureTextField -> NEVER bypass!
+  // Hard gate 1: macOS IsSecureEventInputEnabled() or AXSecureTextField -> UNCONDITIONAL, NEVER bypassable!
   const isSecureField =
     secureEventInputEnabled ||
     targetIsSensitive ||
     /^AXSecureTextField$/i.test(targetRole) ||
     /^AXSecureTextField$/i.test(focusedRole) ||
     /^password$/i.test(targetRole);
-  if (policy.blockAuthOrPassword && isSecureField) {
+  if (isSecureField) {
     return {
       blocked: true,
       category: "secure_input",
