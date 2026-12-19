@@ -2685,13 +2685,30 @@ export class Relay {
         const out = this.tea.registerIdentityAndBindDevice({
           deviceId: auth.id,
           accountId: typeof body.accountId === "string" ? body.accountId : undefined,
-          displayName: typeof body.displayName === "string" ? body.displayName : auth.name,
+          displayName: typeof body.displayName === "string" ? body.displayName : undefined,
+          fallbackDisplayName: auth.name,
           avatarId: typeof body.avatarId === "string" ? body.avatarId : undefined,
+          statusText: typeof body.statusText === "string" ? body.statusText : undefined,
           signPublicKey: String(body.signPublicKey ?? ""),
           dhPublicKey: String(body.dhPublicKey ?? ""),
           proofSignature: String(body.proofSignature ?? ""),
         });
         sendJson(res, 200, out);
+        return;
+      }
+
+      if (path === "/v1/tea/identity" && req.method === "PATCH") {
+        const body = (await readJson(req, 8 * 1024)) ?? {};
+        const { identity, notifyDevices } = this.tea.updateIdentityProfile(auth.id, {
+          ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+          ...(body.statusText !== undefined ? { statusText: body.statusText } : {}),
+          ...(body.avatarId !== undefined ? { avatarId: body.avatarId } : {}),
+        });
+        this.sendToViewerDevices(notifyDevices, {
+          type: "tea_event",
+          event: { kind: "profile_updated", identityId: identity.identityId },
+        });
+        sendJson(res, 200, { identity });
         return;
       }
 

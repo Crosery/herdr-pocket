@@ -3,15 +3,161 @@
  * Shared by `lib/teaHouse.ts`, `components/MobileTeaHouseView.tsx`, and Node tests.
  */
 import {
+  TEA_INVITE_MIN_TTL_MS,
+  TEA_INVITE_TTL_MS,
+  TEA_PROFILE_AVATAR_IDS,
   deterministicTeaDmRoomId,
+  isTeaProfileAvatarId,
+  normalizeTeaProfilePatch,
+  normalizeTeaStatusText,
+  normalizeTeaTitle,
   type TeaDecryptedMessage,
   type TeaPeerView,
+  type TeaProfileAvatarId,
+  type TeaProfilePatch,
   type TeaPublicIdentity,
   type TeaRoomMemberView,
   type TeaRoomSummary,
 } from "@herdr-pocket/protocol";
+import {
+  MOBILE_COMPANION_CHARACTERS,
+  type MobileCompanionCharacter,
+} from "./mobileCompanion";
 
 export type TeaRosterFilter = "all" | "dm" | "group";
+
+/** Minimum passphrase / sync key length enforced by `TeaHouseEngine.rekeyVault`. */
+export const TEA_MIN_VAULT_SECRET_LEN = 8;
+
+/** Seconds per minute for MM:SS countdown math. */
+const SECONDS_PER_MINUTE = 60;
+
+/** 1-second UI countdown tick cadence aligned with `TEA_INVITE_MIN_TTL_MS`. */
+export const TEA_INVITE_COUNTDOWN_TICK_MS = TEA_INVITE_MIN_TTL_MS;
+
+/** Ephemeral invite lifetime in whole minutes, derived from protocol `TEA_INVITE_TTL_MS`. */
+export const TEA_INVITE_TTL_MINUTES = Math.round(
+  TEA_INVITE_TTL_MS / (SECONDS_PER_MINUTE * TEA_INVITE_MIN_TTL_MS),
+);
+
+/** Minimum remaining validity before reusing an already-generated group invite link. */
+export const TEA_INVITE_REUSE_BUFFER_MS = 5 * TEA_INVITE_MIN_TTL_MS;
+
+/** Display cap for numeric unread pills (`99+`). */
+export const TEA_MAX_UNREAD_BADGE = 99;
+
+/** Stable testIDs for the four Tea House roster TYPE cards. */
+export const TEA_CARD_TEST_IDS = {
+  account: "tea-card-account",
+  dm: "tea-card-dm",
+  group: "tea-card-group",
+  invite: "tea-card-invite",
+} as const;
+
+export interface TeaProfileAvatarOption {
+  id: TeaProfileAvatarId;
+  tagline: string;
+  previewAsset: string;
+  inkPlate: boolean;
+}
+
+const COMPANION_BY_ID = new Map<string, MobileCompanionCharacter>(
+  MOBILE_COMPANION_CHARACTERS.map((c) => [c.id, c]),
+);
+
+/**
+ * Built-in profile avatars strictly constrained to the cross-platform protocol allowlist
+ * (`TEA_PROFILE_AVATAR_IDS`) and mapped 1-to-1 to bundled `MOBILE_COMPANION_CHARACTERS` previews.
+ */
+export const TEA_PROFILE_AVATAR_OPTIONS: readonly TeaProfileAvatarOption[] = TEA_PROFILE_AVATAR_IDS.map((id) => {
+  const matched = COMPANION_BY_ID.get(id);
+  return {
+    id,
+    tagline: matched?.tagline ?? id,
+    previewAsset: matched?.previewAsset ?? "color-xiaoyang/default.webp",
+    inkPlate: matched?.inkPlate ?? false,
+  };
+});
+
+const PROFILE_AVATAR_OPTION_BY_ID = new Map<string, TeaProfileAvatarOption>(
+  TEA_PROFILE_AVATAR_OPTIONS.map((opt) => [opt.id, opt]),
+);
+
+/** Returns a validated protocol avatar ID when allowlisted, or `null` otherwise. */
+export function resolveTeaProfileAvatarId(raw: string | null | undefined): TeaProfileAvatarId | null {
+  const clean = (raw ?? "").trim();
+  return isTeaProfileAvatarId(clean) ? clean : null;
+}
+
+/** Resolves the bundled portrait metadata for an allowlisted Tea House profile avatar ID. */
+export function resolveTeaProfileAvatarOption(raw: string | null | undefined): TeaProfileAvatarOption | null {
+  const id = resolveTeaProfileAvatarId(raw);
+  return id ? (PROFILE_AVATAR_OPTION_BY_ID.get(id) ?? null) : null;
+}
+
+/**
+ * Computes a minimal normalized `TeaProfilePatch` comparing draft inputs against the current
+ * `TeaPublicIdentity`. Returns `null` when nothing valid changed.
+ */
+export function buildTeaProfilePatch(
+  current: Pick<TeaPublicIdentity, "displayName" | "statusText" | "avatarId"> | null | undefined,
+  draft: { displayName: string; statusText: string; avatarId: TeaProfileAvatarId | null },
+): TeaProfilePatch | null {
+  const patch: TeaProfilePatch = {};
+  const nextName = normalizeTeaTitle(draft.displayName);
+  const curName = normalizeTeaTitle(current?.displayName);
+  if (nextName && nextName !== curName) {
+    patch.displayName = nextName;
+  }
+  const nextStatus = normalizeTeaStatusText(draft.statusText);
+  const curStatus = normalizeTeaStatusText(current?.statusText);
+  if (nextStatus !== curStatus) {
+    patch.statusText = nextStatus;
+  }
+  const curAvatar = resolveTeaProfileAvatarId(current?.avatarId);
+  if (draft.avatarId && draft.avatarId !== curAvatar) {
+    patch.avatarId = draft.avatarId;
+  }
+  return normalizeTeaProfilePatch(patch);
+}
+
+/**
+ * Resolves a peer's personal status / signature line, preferring user-authored `statusText`
+ * and falling back to legacy `status` when unset.
+ */
+export function resolveTeaPeerStatusLine(
+  peer: Pick<TeaPeerView, "statusText" | "status"> | null | undefined,
+): string {
+  const authored = peer?.statusText?.trim();
+  if (authored) return authored;
+  const legacy = peer?.status?.trim();
+  return legacy || "";
+}
+
+/** Returns the highest active Sender Key epoch observed across a group room's members. */
+export function resolveTeaGroupKeyEpoch(room: Pick<TeaRoomSummary, "members">): number {
+  let maxEpoch = 0;
+  for (const member of room.members) {
+    if (typeof member.keyEpoch === "number" && Number.isFinite(member.keyEpoch) && member.keyEpoch > maxEpoch) {
+      maxEpoch = member.keyEpoch;
+    }
+  }
+  return maxEpoch;
+}
+
+/** Splits rooms into real 1v1 DM rooms and group rooms while preserving order. */
+export function splitTeaRoomsByKind(rooms: readonly TeaRoomSummary[]): {
+  dmRooms: TeaRoomSummary[];
+  groupRooms: TeaRoomSummary[];
+} {
+  const dmRooms: TeaRoomSummary[] = [];
+  const groupRooms: TeaRoomSummary[] = [];
+  for (const room of rooms) {
+    if (room.kind === "dm") dmRooms.push(room);
+    else if (room.kind === "group") groupRooms.push(room);
+  }
+  return { dmRooms, groupRooms };
+}
 
 /**
  * Masks a client-only high-entropy vault sync key for safe display in the E2EE verification sheet.
@@ -44,9 +190,9 @@ export function toSafeSecureStoreKey(raw: string): string {
  */
 export function formatInviteCountdownMmSs(remainingMs: number): string {
   const safeMs = Number.isFinite(remainingMs) ? Math.max(0, remainingMs) : 0;
-  const totalSec = Math.ceil(safeMs / 1000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
+  const totalSec = Math.ceil(safeMs / TEA_INVITE_MIN_TTL_MS);
+  const mins = Math.floor(totalSec / SECONDS_PER_MINUTE);
+  const secs = totalSec % SECONDS_PER_MINUTE;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 

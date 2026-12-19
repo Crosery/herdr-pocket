@@ -193,7 +193,7 @@ export function MobileAppShell({
           {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
         </div>
         {tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
-          <TeaHouseFullStage onShrinkToFloat={() => setMobileAssistantSub("chat")} />
+          <TeaHouseFullStage onShrinkToSideCard={() => setMobileAssistantSub("chat")} />
         ) : null}
         {teaHouseEnabled ? <TeaHouseModals /> : null}
         <Suspense fallback={<MobileFallback />}>

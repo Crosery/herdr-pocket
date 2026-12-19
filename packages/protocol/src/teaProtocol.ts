@@ -20,6 +20,30 @@ export const TEA_DEFAULT_CATCHUP_LIMIT = 200;
 export const TEA_MAX_CATCHUP_LIMIT = 500;
 /** Maximum display name length for a Tea House identity or group room title. */
 export const TEA_MAX_TITLE_LEN = 60;
+/** Maximum length of a user's personal Tea House status / signature line (`statusText`). */
+export const TEA_MAX_STATUS_LEN = 80;
+/**
+ * Display name assigned to a brand-new Tea House identity when the client did not supply one
+ * and the Relay has no paired-device name to fall back to. The user edits it in「我的账号」.
+ */
+export const TEA_FALLBACK_DISPLAY_NAME = "新茶友";
+/** One-tap status suggestions offered by the「我的账号」card (free text is always allowed). */
+export const TEA_STATUS_PRESETS = ["在线 · 专注开发中", "空闲可聊", "忙碌 · 稍后回复"] as const;
+/**
+ * Built-in companion portraits shipped by BOTH the desktop and mobile clients. A user's own
+ * Tea House avatar is restricted to this allowlist so peers on any platform can render it
+ * without fetching untrusted images.
+ */
+export const TEA_PROFILE_AVATAR_IDS = [
+  "xiaoyang-color",
+  "xiaoyang-ink",
+  "xiaoyang",
+  "kuro-cat",
+  "shiba-dev",
+  "fox-architect",
+  "panda-ops",
+] as const;
+export type TeaProfileAvatarId = (typeof TEA_PROFILE_AVATAR_IDS)[number];
 /** Default account vault scope on a personal Relay. */
 export const TEA_DEFAULT_ACCOUNT_ID = "default";
 /** Forbidden plaintext fields that zero-knowledge Relay message endpoints must reject. */
@@ -42,6 +66,8 @@ export interface TeaPublicIdentity {
   accountId: string;
   displayName: string;
   avatarId?: string;
+  /** User-authored personal status / signature line (empty or absent = none set). */
+  statusText?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -58,6 +84,8 @@ export interface TeaPeerView {
   peerIdentityId: string;
   displayName: string;
   avatarId?: string;
+  /** The peer's own personal status / signature line, as authored on their device. */
+  statusText?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -175,7 +203,51 @@ export type TeaRoomUpdateReason =
 export type TeaRelayEvent =
   | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
   | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
-  | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean };
+  | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean }
+  | { kind: "profile_updated"; identityId: string };
+
+/**
+ * Partial user profile update accepted by `PATCH /v1/tea/identity`. Omitted fields are kept;
+ * at least one field must be present.
+ */
+export interface TeaProfilePatch {
+  displayName?: string;
+  statusText?: string;
+  avatarId?: string;
+}
+
+export function normalizeTeaStatusText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/\s+/g, " ").slice(0, TEA_MAX_STATUS_LEN);
+}
+
+export function isTeaProfileAvatarId(raw: unknown): raw is TeaProfileAvatarId {
+  return typeof raw === "string" && (TEA_PROFILE_AVATAR_IDS as readonly string[]).includes(raw);
+}
+
+/**
+ * Validates and normalizes a profile patch. Returns `null` when nothing valid would change
+ * (empty patch, blank display name, or a non-allowlisted avatar).
+ */
+export function normalizeTeaProfilePatch(raw: unknown): TeaProfilePatch | null {
+  if (!raw || typeof raw !== "object") return null;
+  const src = raw as Record<string, unknown>;
+  const out: TeaProfilePatch = {};
+  if (src.displayName !== undefined) {
+    const name = normalizeTeaTitle(src.displayName);
+    if (!name) return null;
+    out.displayName = name;
+  }
+  if (src.statusText !== undefined) {
+    if (typeof src.statusText !== "string") return null;
+    out.statusText = normalizeTeaStatusText(src.statusText);
+  }
+  if (src.avatarId !== undefined) {
+    if (!isTeaProfileAvatarId(src.avatarId)) return null;
+    out.avatarId = src.avatarId;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 export function normalizeTeaHouseEnabled(raw: unknown): boolean | undefined {
   if (typeof raw === "boolean") return raw;
