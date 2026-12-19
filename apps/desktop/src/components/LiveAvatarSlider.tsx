@@ -69,7 +69,11 @@ export function LiveAvatarSlider({
         onDoubleClick={() => onChange(defaultValue)}
         onPointerDown={(e) => {
           e.preventDefault();
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Synthetic or non-active pointer events cannot be captured; still apply value cleanly.
+          }
           updateFromClientX(e.clientX);
         }}
         onPointerMove={(e) => {
