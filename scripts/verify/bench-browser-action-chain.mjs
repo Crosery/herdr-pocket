@@ -254,7 +254,7 @@ function assertCond(cond, msg) {
 
 const tempProfileDir = mkdtempSync(path.join(tmpdir(), "hp-bench-chain-"));
 const { server, url } = await startHarnessServer();
-const engine = new AiBrowserEngine({ defaultProfileDir: tempProfileDir });
+const engine = new AiBrowserEngine({ profileRoot: tempProfileDir });
 const results = [];
 let b02Metrics = null;
 
@@ -526,7 +526,11 @@ try {
     // ignore cleanup errors
   }
   await new Promise((resolve) => server.close(() => resolve(undefined)));
-  rmSync(tempProfileDir, { recursive: true, force: true });
+  try {
+    rmSync(tempProfileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch {
+    // Chrome may still flush lockfiles briefly on macOS shutdown; OS temp dir cleans up.
+  }
 }
 
 console.log("\n=== AI Browser Action Chain & Game Input Benchmark (Real Chromium) ===");
