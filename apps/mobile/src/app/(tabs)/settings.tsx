@@ -5,12 +5,14 @@ import { router, useIsFocused, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
+  ACTION_CHAIN_PLUGIN_ID,
   BUILTIN_AGENT_ICON_THEMES,
   DEFAULT_AGENT_ICON_PREVIEW_HARNESSES,
   PROTOCOL_VERSION,
   isPrereleaseVersion,
   normalizeAgentIconThemeId,
   normalizeStatusIndicatorSkin,
+  resolveActionChainPluginState,
   type PortalDisplayMode,
 } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
@@ -30,7 +32,7 @@ import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/re
 import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
-import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, updateActionChainSettings, useAssistant } from "../../lib/assistant";
+import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
@@ -361,8 +363,6 @@ export default function SettingsScreen() {
           <LiveAvatarDiyRow />
           <Divider />
           <TeaHouseExperimentalRow />
-          <Divider />
-          <ActionChainExperimentalRow />
         </Card>
 
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
@@ -516,38 +516,6 @@ function TeaHouseExperimentalRow() {
               setTeaError((e as Error).message);
             } finally {
               setSaving(false);
-            }
-          }}
-        />
-      }
-    />
-  );
-}
-
-function ActionChainExperimentalRow() {
-  const enabled = useAssistant((s) => s.actionChainEnabled);
-  const [err, setErr] = useState<string | null>(null);
-  return (
-    <Row
-      icon="lightning-bolt-outline"
-      title="行动链快决策插件（实验性）"
-      sub={
-        err
-          ? `未更新：${err}`
-          : enabled
-            ? "已开启：小羊可通过两参数行动链高速执行原生桌面任务，遇高风险或人工移动鼠标立即让权"
-            : "默认关闭：零界面占用；开启后允许小羊按动态动作词表以低延迟闭环操控电脑桌面"
-      }
-      right={
-        <Toggle
-          label="行动链快决策插件（实验性）"
-          value={enabled}
-          onChange={async (v) => {
-            setErr(null);
-            try {
-              await updateActionChainSettings({ actionChainEnabled: v });
-            } catch (e) {
-              setErr((e as Error).message);
             }
           }}
         />
@@ -902,7 +870,17 @@ function AssistantConfigCard() {
   const memoryStats = useAssistantConfig((x) => x.memoryStats);
   const memoriesError = useAssistantConfig((x) => x.memoriesError);
   const installedThemes = useExtensions((x) => x.installedThemes);
-  const installedPluginsCount = useExtensions((x) => x.installedPlugins.length);
+  const installedPlugins = useExtensions((x) => x.installedPlugins);
+  const actionChainEnabled = useAssistant((x) => x.actionChainEnabled);
+  const actionChainBackend = useAssistant((x) => x.actionChainBackend);
+  const actionChainRemoteOnly =
+    !installedPlugins.some((item) => item.pack.id === ACTION_CHAIN_PLUGIN_ID) &&
+    resolveActionChainPluginState({
+      localInstalled: false,
+      enabled: actionChainEnabled,
+      backend: actionChainBackend,
+    }).installed;
+  const installedPluginsCount = installedPlugins.length + (actionChainRemoteOnly ? 1 : 0);
   const installedThemesCount = getAvailableMobileThemes({ ...useExtensions.getState(), installedThemes }).length;
   const marketLine = `${installedThemesCount} 主题 · ${installedPluginsCount} 插件`;
   const models = Array.isArray(config?.models) ? config.models : [];

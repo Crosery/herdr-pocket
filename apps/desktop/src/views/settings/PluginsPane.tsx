@@ -26,8 +26,19 @@ import {
   Trash2,
   Webhook,
   Wrench,
+  Zap,
 } from "lucide-react";
-import type { AssistantPluginId, AssistantWebhookTool, PluginIconName, RpcResult } from "@herdr-pocket/protocol";
+import {
+  ACTION_CHAIN_PLUGIN_ID,
+  ACTION_CHAIN_PLUGIN_PACK,
+  ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
+  resolveActionChainPluginState,
+  type AssistantPluginId,
+  type AssistantWebhookTool,
+  type DecisionBackendConfig,
+  type PluginIconName,
+  type RpcResult,
+} from "@herdr-pocket/protocol";
 import {
   PocketBadge,
   PocketButton,
@@ -59,10 +70,13 @@ import {
   BUILT_IN_XIAOYANG_IDS,
   COMPUTER_USE_CLI_SNIPPETS,
   OPENCU_UPSTREAM,
+  buildActionChainMarketplaceItem,
   buildComputerUseFallbackItem,
   buildPluginMarketplace,
   getInstalledWebhookPresets,
+  installBuiltInPluginPack,
   installPluginFromStore,
+  isActionChainPlugin,
   isAiBrowserPlugin,
   isComputerUsePlugin,
   pluginStore,
@@ -79,6 +93,7 @@ import { rpcCall } from "../../lib/relay";
 import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
+import { ActionChainPluginModal } from "./ActionChainPluginModal";
 import { SetHeading, SetRow } from "./rows";
 
 export type MarketplaceTab = "all" | "themes" | "icon-themes" | "plugins" | "installed" | "sources";
@@ -260,6 +275,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [hookUrl, setHookUrl] = useState("");
   const [hookSecret, setHookSecret] = useState("");
   const [cliModalOpen, setCliModalOpen] = useState(false);
+  const [actionChainModalOpen, setActionChainModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
   const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
 
@@ -398,29 +414,50 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const queryWords = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
   const matchesQuery = (hay: string) => queryWords.length === 0 || queryWords.every((w) => hay.toLowerCase().includes(w));
 
-  // Installable store/local plugin packs (includes AI Browser, Computer Use, and custom imported capability packs; excludes only the 5 built-in xiaoyang-* manifests).
+  const actionChainLocalInstalled = useMemo(
+    () => ps.installed.some((p) => p.pack.id === ACTION_CHAIN_PLUGIN_ID),
+    [ps.installed],
+  );
+  const actionChainState = useMemo(
+    () =>
+      resolveActionChainPluginState({
+        localInstalled: actionChainLocalInstalled,
+        enabled: assistantSettings.actionChainEnabled,
+        backend: assistantSettings.actionChainBackend ?? null,
+      }),
+    [actionChainLocalInstalled, assistantSettings.actionChainBackend, assistantSettings.actionChainEnabled],
+  );
+
+  // Installable store/local plugin packs (includes AI Browser, Computer Use, Action-Chain, and custom imported capability packs; excludes only the 5 built-in xiaoyang-* manifests).
   const allStorePlugins = useMemo(() => buildPluginMarketplace(query, ps, ts), [query, ps, ts]);
   const downloadablePlugins = useMemo(() => {
     const list: PluginMarketplaceItem[] = [];
     let hasAiBrowser = false;
     let hasComputerUse = false;
+    let hasActionChain = false;
     for (const p of allStorePlugins) {
       if (BUILT_IN_XIAOYANG_IDS.has(p.id)) continue;
       const isAiBrowser = isAiBrowserPlugin(p);
       const isComputerUse = isComputerUsePlugin(p);
+      const isActionChain = isActionChainPlugin(p);
       if (isAiBrowser) hasAiBrowser = true;
       if (isComputerUse) hasComputerUse = true;
-      // Preserve legacy/config installs where config.plugins.aiBrowser or config.plugins.computerUse was already enabled.
+      if (isActionChain) hasActionChain = true;
+      // Preserve legacy/config installs where config.plugins.aiBrowser, config.plugins.computerUse, or relay actionChainEnabled was already enabled.
       const installed = isAiBrowser
         ? p.installed || cfg.plugins.aiBrowser
         : isComputerUse
           ? p.installed || cfg.plugins.computerUse
-          : p.installed;
+          : isActionChain
+            ? actionChainState.installed
+            : p.installed;
       const enabled = isAiBrowser
         ? cfg.plugins.aiBrowser && (p.installed ? p.enabled : true)
         : isComputerUse
           ? cfg.plugins.computerUse && (p.installed ? p.enabled : true)
-          : p.enabled;
+          : isActionChain
+            ? actionChainState.enabled
+            : p.enabled;
       if (tab === "installed" && !installed) continue;
       list.push({
         ...p,
@@ -462,8 +499,24 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       if (aiIdx >= 0) list.splice(aiIdx + 1, 0, cuItem);
       else list.unshift(cuItem);
     }
+    // Optional Action-Chain fast decision plugin: NOT pre-installed by default, listed in 扩展市场 even offline.
+    if (
+      !hasActionChain &&
+      (actionChainState.installed || tab !== "installed") &&
+      matchesQuery(ACTION_CHAIN_PLUGIN_SEARCH_TEXT)
+    ) {
+      const acItem = buildActionChainMarketplaceItem({
+        installed: actionChainState.installed,
+        enabled: actionChainState.enabled,
+      });
+      const cuIdx = list.findIndex((x) => isComputerUsePlugin(x));
+      const aiIdx = list.findIndex((x) => isAiBrowserPlugin(x));
+      if (cuIdx >= 0) list.splice(cuIdx + 1, 0, acItem);
+      else if (aiIdx >= 0) list.splice(aiIdx + 1, 0, acItem);
+      else list.unshift(acItem);
+    }
     return list;
-  }, [allStorePlugins, cfg.plugins.aiBrowser, cfg.plugins.computerUse, queryWords, tab]);
+  }, [actionChainState.enabled, actionChainState.installed, allStorePlugins, cfg.plugins.aiBrowser, cfg.plugins.computerUse, queryWords, tab]);
 
   const webhookPresets = useMemo(() => getInstalledWebhookPresets(ps), [ps]);
 
@@ -487,16 +540,54 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
   };
 
+  const syncActionChainState = async (enabled: boolean, opts?: { clearBackend?: boolean }) => {
+    if (server) {
+      await updateAssistantSettings({
+        actionChainEnabled: enabled,
+        ...(opts?.clearBackend ? { actionChainBackend: null } : {}),
+      });
+      return;
+    }
+    const prev = assistantStore.get().settings;
+    const next = { ...prev, actionChainEnabled: enabled };
+    if (opts?.clearBackend) delete next.actionChainBackend;
+    assistantStore.set({ settings: next });
+  };
+
+  const handleSaveActionChainBackend = async (backend: DecisionBackendConfig) => {
+    if (!ps.installed.some((p) => p.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
+      installBuiltInPluginPack(ACTION_CHAIN_PLUGIN_PACK, actionChainState.enabled);
+    }
+    if (server) {
+      await updateAssistantSettings({ actionChainBackend: backend });
+    } else {
+      const prev = assistantStore.get().settings;
+      assistantStore.set({ settings: { ...prev, actionChainBackend: backend } });
+    }
+    toast("已保存行动链决策模型参数");
+  };
+
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
     if (busyIdsRef.current.has(item.id)) return;
     const target = item.updateAvailable ?? item.store;
     const isAiBrowser = isAiBrowserPlugin(item);
     const isComputerUse = isComputerUsePlugin(item);
-    if (!target && !isAiBrowser && !isComputerUse) return;
+    const isActionChain = isActionChainPlugin(item);
+    if (!target && !isAiBrowser && !isComputerUse && !isActionChain) return;
     markPluginBusy(item.id, true);
     try {
-      const pack = target ? await installPluginFromStore(target.sourceId, target.entry) : null;
+      const pack = target
+        ? await installPluginFromStore(target.sourceId, target.entry)
+        : isActionChain
+          ? installBuiltInPluginPack(ACTION_CHAIN_PLUGIN_PACK, true)
+          : null;
       const name = pack?.nameZh ?? item.nameZh;
+      if (isActionChain) {
+        await syncActionChainState(true);
+        setActionChainModalOpen(true);
+        toast(`已安装「${name}」，可在此设置决策模型与运行桌面自检`);
+        return;
+      }
       if (isAiBrowser) {
         await syncAiBrowserState(true);
         // Installing the AI browser also downloads (or updates) the engine it runs on.
@@ -559,6 +650,12 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       if (isComputerUsePlugin(item)) {
         await syncComputerUseState(next);
       }
+      if (isActionChainPlugin(item)) {
+        if (!ps.installed.some((p) => p.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
+          installBuiltInPluginPack(ACTION_CHAIN_PLUGIN_PACK, next);
+        }
+        await syncActionChainState(next);
+      }
       toast(next ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
     } catch (e) {
       toast((e as Error).message, true);
@@ -586,6 +683,9 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       }
       if (isComputerUsePlugin(item)) {
         await syncComputerUseState(false);
+      }
+      if (isActionChainPlugin(item)) {
+        await syncActionChainState(false, { clearBackend: true });
       }
       toast(`已卸载「${item.nameZh}」`);
     } catch (e) {
@@ -1035,12 +1135,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               {downloadablePlugins.slice(0, 6).map((item) => {
                 const isAiBrowser = isAiBrowserPlugin(item);
                 const isComputerUse = isComputerUsePlugin(item);
-                const Icon = isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
+                const isActionChain = isActionChainPlugin(item);
+                const Icon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
                 const busy = busyIds.has(item.id);
                 const catLabel = isAiBrowser ? "浏览器" : CATEGORY_LABELS[item.category];
                 const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
                 return (
-                  <article key={item.id} role="listitem" className={`ts-card is-unified${item.installed ? " is-active" : ""}`}>
+                  <article
+                    key={item.id}
+                    role="listitem"
+                    data-testid={`ext-plugin-card-${item.id}`}
+                    className={`ts-card is-unified${item.installed ? " is-active" : ""}`}
+                  >
                     <div className="ts-uni-top">
                       {isAiBrowser || isComputerUse ? (
                         <span className="ink-scene-badge is-sm" aria-hidden="true">
@@ -1079,22 +1185,40 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               checked={item.enabled}
                               disabled={busy}
                               label={item.nameZh}
+                              data-testid={isActionChain ? "action-chain-card-switch" : undefined}
                               onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                             />
-                            <PocketButton
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => {
-                                if (isComputerUse) setCuModalOpen(true);
-                                else if (isAiBrowser) setCliModalOpen(true);
-                                else setTab("plugins");
-                              }}
-                            >
-                              详情
-                            </PocketButton>
+                            {isActionChain ? (
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                data-testid="action-chain-card-config-btn"
+                                onClick={() => setActionChainModalOpen(true)}
+                              >
+                                设置模型
+                              </PocketButton>
+                            ) : (
+                              <PocketButton
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  if (isComputerUse) setCuModalOpen(true);
+                                  else if (isAiBrowser) setCliModalOpen(true);
+                                  else setTab("plugins");
+                                }}
+                              >
+                                详情
+                              </PocketButton>
+                            )}
                           </>
                         ) : (
-                          <PocketButton size="sm" variant="primary" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
+                          <PocketButton
+                            size="sm"
+                            variant="primary"
+                            disabled={busy}
+                            data-testid={isActionChain ? "action-chain-card-install-btn" : undefined}
+                            onClick={() => void handleInstallPlugin(item)}
+                          >
                             <Download size={12} />
                             {busy ? "安装中…" : "安装"}
                           </PocketButton>
@@ -1188,13 +1312,19 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               {downloadablePlugins.map((item) => {
                 const isAiBrowser = isAiBrowserPlugin(item);
                 const isComputerUse = isComputerUsePlugin(item);
+                const isActionChain = isActionChainPlugin(item);
                 const upstream = resolvePluginUpstream(item);
-                const Icon = isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
+                const Icon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
                 const busy = busyIds.has(item.id);
                 const catLabel = isAiBrowser ? "浏览器" : CATEGORY_LABELS[item.category];
                 const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
                 return (
-                  <article key={item.id} role="listitem" className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}>
+                  <article
+                    key={item.id}
+                    role="listitem"
+                    data-testid={`ext-plugin-card-${item.id}`}
+                    className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}
+                  >
                     <div className="ext-plugin-top">
                       {isAiBrowser || isComputerUse ? (
                         <span className="ink-scene-badge is-sm" aria-hidden="true">
@@ -1271,6 +1401,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             checked={item.enabled}
                             disabled={busy}
                             label={item.nameZh}
+                            data-testid={isActionChain ? "action-chain-card-switch" : undefined}
                             onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                           />
                           <div className="ext-plugin-foot-actions">
@@ -1326,6 +1457,16 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                                 详情
                               </PocketButton>
                             ) : null}
+                            {isActionChain ? (
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                data-testid="action-chain-card-config-btn"
+                                onClick={() => setActionChainModalOpen(true)}
+                              >
+                                设置模型
+                              </PocketButton>
+                            ) : null}
                             {item.updateAvailable ? (
                               <PocketButton
                                 size="sm"
@@ -1342,6 +1483,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               className="ext-plugin-uninstall-btn"
                               tooltip="卸载"
                               aria-label={`卸载 ${item.nameZh}`}
+                              data-testid={isActionChain ? "action-chain-card-uninstall-btn" : undefined}
                               disabled={busy}
                               onClick={() => void handleUninstallPlugin(item)}
                             >
@@ -1351,7 +1493,12 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                         </>
                       ) : (
                         <>
-                          <PocketButton size="sm" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
+                          <PocketButton
+                            size="sm"
+                            disabled={busy}
+                            data-testid={isActionChain ? "action-chain-card-install-btn" : undefined}
+                            onClick={() => void handleInstallPlugin(item)}
+                          >
                             <Download size={12} />
                             {busy ? "安装中…" : "安装"}
                           </PocketButton>
@@ -1359,6 +1506,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             <div className="ext-plugin-foot-actions">
                               <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
                                 详情
+                              </PocketButton>
+                            </div>
+                          ) : null}
+                          {isActionChain ? (
+                            <div className="ext-plugin-foot-actions">
+                              <PocketButton
+                                size="sm"
+                                variant="ghost"
+                                data-testid="action-chain-card-config-btn"
+                                onClick={() => setActionChainModalOpen(true)}
+                              >
+                                设置模型
                               </PocketButton>
                             </div>
                           ) : null}
@@ -2091,6 +2250,35 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </div>
         </div>
       ) : null}
+
+      <ActionChainPluginModal
+        open={actionChainModalOpen}
+        onOpenChange={setActionChainModalOpen}
+        installed={actionChainState.installed}
+        enabled={actionChainState.enabled}
+        busy={busyIds.has(ACTION_CHAIN_PLUGIN_ID)}
+        savedBackend={assistantSettings.actionChainBackend ?? null}
+        onInstall={async () => {
+          const item =
+            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+            buildActionChainMarketplaceItem({ installed: false, enabled: false });
+          await handleInstallPlugin(item);
+        }}
+        onToggleEnabled={async (next) => {
+          const item =
+            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+            buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
+          await handleTogglePlugin(item, next);
+        }}
+        onUninstall={async () => {
+          const item =
+            downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
+            buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
+          await handleUninstallPlugin(item);
+          setActionChainModalOpen(false);
+        }}
+        onSaveBackend={handleSaveActionChainBackend}
+      />
     </div>
   );
 }

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Blocks, ChevronLeft, ChevronRight, FlaskConical, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
-import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
+import { ACTION_CHAIN_PLUGIN_ID, PROTOCOL_VERSION, resolveActionChainPluginState } from "@herdr-pocket/protocol";
+import { assistantStore } from "../lib/assistant";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
@@ -72,7 +73,16 @@ export function MobileSettingsTab({
   const link = liveStore.use((s) => s.link);
   const rttMs = liveStore.use((s) => s.rttMs);
   const themeState = themeStore.use((s) => s);
-  const installedPluginsCount = pluginStore.use((s) => s.installed.length);
+  const installedPlugins = pluginStore.use((s) => s.installed);
+  const assistantSettings = assistantStore.use((s) => s.settings);
+  const actionChainRemoteOnly =
+    !installedPlugins.some((p) => p.pack.id === ACTION_CHAIN_PLUGIN_ID) &&
+    resolveActionChainPluginState({
+      localInstalled: false,
+      enabled: assistantSettings.actionChainEnabled,
+      backend: assistantSettings.actionChainBackend ?? null,
+    }).installed;
+  const installedPluginsCount = installedPlugins.length + (actionChainRemoteOnly ? 1 : 0);
   const installedThemesCount = availableThemes(themeState).length;
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));

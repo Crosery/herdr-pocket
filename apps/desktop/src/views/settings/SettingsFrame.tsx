@@ -72,7 +72,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     items: [
       { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
       { id: "assistant", title: "小羊助理", subtitle: "多端同步，模型、服务商、提示词与云端网状记忆改完即时生效", keys: "文字模型 服务商 扫描 音色 提示词 记忆 记忆网 联想 assistant model provider memory mesh", icon: Sparkles },
-      { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
+      { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 行动链 action-chain 快决策 决策模型 基准 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
     ],
   },
   {
@@ -81,7 +81,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
       { id: "browser", title: "浏览器与文件", subtitle: "内置浏览器主页、Cookie 导入与文件树选项", keys: "主页 Cookie 隐藏文件 browser", icon: AppWindow },
       { id: "performance", title: "性能与资源", subtitle: "内存占用、帧率与省电策略", keys: "省电 内存 CPU 缓存 perf", icon: Cpu },
       { id: "logs", title: "日志与诊断", subtitle: "客户端与中继运行日志排查", keys: "导出 服务器日志 诊断 log", icon: ScrollText },
-      { id: "experimental", title: "实验性功能", subtitle: "AI 浏览器、轮次刻度、OpenCU、空间组合、动态形象、茶会与行动链", keys: "实验 hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui space group 空间组合 动态形象 工坊 头像 茶会 teahouse 加密 群聊 行动链 action-chain 快决策 experimental", icon: FlaskConical },
+      { id: "experimental", title: "实验性功能", subtitle: "AI 浏览器、轮次刻度、OpenCU、空间组合、动态形象与茶会", keys: "实验 hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui space group 空间组合 动态形象 工坊 头像 茶会 teahouse 加密 群聊 experimental", icon: FlaskConical },
       { id: "about", title: "关于", subtitle: "版本信息、设置文件位置与新手引导", keys: "版本 设置文件 新手引导 about", icon: Info },
     ],
   },
