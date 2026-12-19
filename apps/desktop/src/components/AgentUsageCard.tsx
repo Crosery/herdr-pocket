@@ -591,9 +591,21 @@ export function AgentUsageCard({
         return next;
       });
     };
+    let roRaf: number | null = null;
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame !== "function") {
+        measure();
+        return;
+      }
+      if (roRaf !== null) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = null;
+        measure();
+      });
+    };
     measure();
-    window.addEventListener("resize", measure);
-    window.addEventListener("scroll", measure, true);
+    window.addEventListener("resize", scheduleMeasure);
+    window.addEventListener("scroll", scheduleMeasure, true);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       const targets = new Set<Element>();
@@ -606,13 +618,16 @@ export function AgentUsageCard({
         targets.add(anchorRef.current);
       }
       if (targets.size > 0) {
-        ro = new ResizeObserver(() => measure());
+        ro = new ResizeObserver(scheduleMeasure);
         for (const el of targets) ro.observe(el);
       }
     }
     return () => {
-      window.removeEventListener("resize", measure);
-      window.removeEventListener("scroll", measure, true);
+      if (roRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(roRaf);
+      }
+      window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("scroll", scheduleMeasure, true);
       ro?.disconnect();
     };
   }, [anchorEl, anchorRef, anchorRect]);

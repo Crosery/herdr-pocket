@@ -1326,6 +1326,7 @@ function AssistantSubscriptionsPanel({ onCloseDrawer }: { onCloseDrawer: () => v
                       </span>
                     </div>
                     <span className={`v3-asst-state${isBlocked ? " is-blocked" : " is-working"}`}>
+                      {!isBlocked ? <span className="v3-asst-status-eq" aria-hidden="true"><i /><i /><i /></span> : null}
                       {isBlocked ? "等你" : "运行"}
                     </span>
                     <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />

@@ -461,7 +461,9 @@ export function useComposerInput(
     resizeComposerTextarea(node, gateRef.current.composing, { forceMeasure: true });
     if (typeof ResizeObserver !== "undefined") {
       observedTextareas.add(node);
-      const ro = new ResizeObserver(() => {
+      let roRaf: number | null = null;
+      const runResize = () => {
+        if (textareaRef.current !== node) return;
         const w = node.clientWidth;
         if (w < MIN_MEASURABLE_WIDTH_PX && node.value.length > 0) {
           lastWidthRef.current = w;
@@ -477,7 +479,28 @@ export function useComposerInput(
         if (widthChanged || maxChanged || emptyBloated) {
           resizeComposerTextarea(node, gateRef.current.composing, { forceMeasure: true });
         }
+      };
+      const ro = new ResizeObserver(() => {
+        // Defer textarea style.height mutation to the next animation frame so observing
+        // the textarea never feeds back synchronously into Chrome's ResizeObserver loop check.
+        if (typeof requestAnimationFrame !== "function") {
+          runResize();
+          return;
+        }
+        if (roRaf !== null) return;
+        roRaf = requestAnimationFrame(() => {
+          roRaf = null;
+          runResize();
+        });
       });
+      const origDisconnect = ro.disconnect.bind(ro);
+      ro.disconnect = () => {
+        if (roRaf !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(roRaf);
+          roRaf = null;
+        }
+        origDisconnect();
+      };
       ro.observe(node);
       roRef.current = ro;
     }

@@ -4797,7 +4797,7 @@ html[data-app-focused="false"] .asst-think-pill,
 }
 
 .v3-asst-onb-avatar-stage.is-live-white {
-  background: #ffffff;
+  background: var(--live-avatar-bg, rgb(255 255 255));
   border-color: color-mix(in srgb, var(--primary) 38%, var(--divider));
   box-shadow: 0 4px 14px color-mix(in srgb, var(--primary) 12%, transparent);
 }
@@ -5051,7 +5051,7 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 56px;
   height: 56px;
   border-radius: 14px;
-  background: #ffffff;
+  background: var(--live-avatar-bg, rgb(255 255 255));
   border: 1px solid var(--divider);
   display: inline-flex;
   align-items: center;

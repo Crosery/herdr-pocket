@@ -965,7 +965,8 @@ export function AssistantView({
     const col = columnRef.current;
     const composerWrap = composerWrapRef.current;
     if ((!el && !col) || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
+    let roRaf: number | null = null;
+    const syncLayout = () => {
       const scroller = listRef.current;
       if (!scroller) return;
       const compEl = composerWrapRef.current;
@@ -973,7 +974,10 @@ export function AssistantView({
         const compH = compEl.getBoundingClientRect().height;
         if (Number.isFinite(compH) && compH > 0) {
           const clearancePx = Math.max(36, Math.min(96, Math.round(compH * 0.42 + 16)));
-          scroller.style.setProperty("--asst-composer-clearance", `${clearancePx}px`);
+          const nextVal = `${clearancePx}px`;
+          if (scroller.style.getPropertyValue("--asst-composer-clearance") !== nextVal) {
+            scroller.style.setProperty("--asst-composer-clearance", nextVal);
+          }
         }
       }
       if (!hasThread) return;
@@ -982,11 +986,29 @@ export function AssistantView({
       } else {
         setShowJumpToLatest(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2);
       }
+    };
+    const ro = new ResizeObserver(() => {
+      // Defer DOM style writes & state updates to the next animation frame so observing
+      // col/el/composerWrap never triggers a synchronous ResizeObserver delivery loop.
+      if (typeof requestAnimationFrame !== "function") {
+        syncLayout();
+        return;
+      }
+      if (roRaf !== null) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = null;
+        syncLayout();
+      });
     });
     if (col) ro.observe(col);
     if (el) ro.observe(el);
     if (composerWrap) ro.observe(composerWrap);
-    return () => ro.disconnect();
+    return () => {
+      if (roRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(roRaf);
+      }
+      ro.disconnect();
+    };
   }, [hasThread, pinScrollerInstant]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";

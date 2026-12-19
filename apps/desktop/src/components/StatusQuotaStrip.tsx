@@ -1508,10 +1508,27 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
       const nextW = Math.floor(hostEl.clientWidth);
       setStripWidth((prev) => (Math.abs(prev - nextW) >= RESIZE_EPSILON_PX ? nextW : prev));
     };
+    let roRaf: number | null = null;
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame !== "function") {
+        measure();
+        return;
+      }
+      if (roRaf !== null) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = null;
+        measure();
+      });
+    };
     measure();
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(hostEl);
-    return () => ro.disconnect();
+    return () => {
+      if (roRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(roRaf);
+      }
+      ro.disconnect();
+    };
   }, []);
 
   const groups = aggregated.groups;
