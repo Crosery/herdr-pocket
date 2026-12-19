@@ -320,26 +320,179 @@ export const DEFAULT_ACCEPT_LANGUAGE = "zh-CN,zh,en-US,en";
 export const STEALTH_NEW_DOCUMENT_SCRIPT =
   "try{const proto=(typeof Navigator!=='undefined'&&Navigator.prototype)||Object.getPrototypeOf(navigator);if(proto){Object.defineProperty(proto,'webdriver',{get:()=>undefined,configurable:true});}}catch(_e){}";
 
-// The process switch silences the output device, but pages still see unmuted media.
-// Apply the same default once per element, including parser-created and lazy players.
-const MUTE_MEDIA_SCRIPT = `(() => {
-  const initialized = new WeakSet();
-  function mute(media) {
-    if (initialized.has(media)) return;
-    initialized.add(media);
-    media.defaultMuted = true;
-    media.muted = true;
+// The process switch silences the output device, but pages still see unmuted media and
+// Web Audio / detached `new Audio()` effects (especially in CEF or headed sessions).
+// Inject into the main world, guard idempotently, and respect `window.__pocketAudioMuted !== false`.
+export const MUTE_MEDIA_SCRIPT = `(() => {
+  const g = typeof window !== 'undefined' ? window : globalThis;
+  if (!g) return;
+  if (typeof g.__pocketAudioMuted === 'undefined') {
+    g.__pocketAudioMuted = true;
   }
-  function scan(node) {
-    if (node instanceof HTMLMediaElement) mute(node);
-    if (node.childElementCount) node.querySelectorAll('audio,video').forEach(mute);
+  const isMuted = () => g.__pocketAudioMuted !== false;
+  if (g.__pocketAudioGuardInstalled) {
+    if (typeof g.__pocketEnforceAudioMute === 'function') g.__pocketEnforceAudioMute();
+    return;
   }
-  new MutationObserver(records => {
-    for (const record of records) for (const node of record.addedNodes) {
-      if (node.nodeType === Node.ELEMENT_NODE) scan(node);
+  g.__pocketAudioGuardInstalled = true;
+
+  const trackedMedia = new Set();
+  const savedMediaState = new WeakMap();
+  const trackedContexts = new Set();
+  const contextWantedResume = new WeakSet();
+
+  function silenceMedia(media) {
+    if (!media || typeof media !== 'object') return;
+    trackedMedia.add(media);
+    if (!isMuted()) return;
+    if (!savedMediaState.has(media)) {
+      savedMediaState.set(media, {
+        muted: Boolean(media.muted),
+        volume: typeof media.volume === 'number' && Number.isFinite(media.volume) ? media.volume : 1,
+      });
     }
-  }).observe(document, { childList: true, subtree: true });
-  scan(document);
+    try { media.defaultMuted = true; } catch {}
+    try { if (!media.muted) media.muted = true; } catch {}
+    try { if (media.volume !== 0) media.volume = 0; } catch {}
+  }
+
+  function restoreMedia(media) {
+    const prev = savedMediaState.get(media);
+    if (!prev) return;
+    try { media.defaultMuted = prev.muted; } catch {}
+    try { media.muted = prev.muted; } catch {}
+    try { media.volume = prev.volume; } catch {}
+  }
+
+  function suspendContext(ctx) {
+    if (!ctx || typeof ctx.suspend !== 'function') return;
+    try {
+      if (ctx.state !== 'closed' && ctx.state !== 'suspended') {
+        const res = ctx.suspend();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      }
+    } catch {}
+  }
+
+  function enforceAll() {
+    if (isMuted()) {
+      for (const media of trackedMedia) silenceMedia(media);
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        try { document.querySelectorAll('audio,video').forEach(silenceMedia); } catch {}
+      }
+      for (const ctx of trackedContexts) suspendContext(ctx);
+    } else {
+      for (const media of trackedMedia) restoreMedia(media);
+      for (const ctx of trackedContexts) {
+        if (contextWantedResume.has(ctx) && ctx.state === 'suspended' && typeof ctx.__pocketOrigResume === 'function') {
+          try {
+            const res = ctx.__pocketOrigResume();
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+          } catch {}
+        }
+      }
+    }
+  }
+
+  g.__pocketEnforceAudioMute = enforceAll;
+  g.__pocketSetAudioMuted = (muted) => {
+    g.__pocketAudioMuted = muted !== false;
+    enforceAll();
+  };
+
+  // Wrap HTMLMediaElement.prototype.play to silence detached \`new Audio(...)\` SFX too.
+  if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === 'function') {
+    const origPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (...args) {
+      if (isMuted()) silenceMedia(this);
+      return origPlay.apply(this, args);
+    };
+  }
+
+  // Wrap AudioContext / webkitAudioContext to keep Web Audio silent while muted.
+  function wrapAudioContextCtor(name) {
+    const OrigCtor = g[name];
+    if (typeof OrigCtor !== 'function') return;
+    const Wrapped = function (...args) {
+      const ctx = new OrigCtor(...args);
+      trackedContexts.add(ctx);
+      if (typeof ctx.resume === 'function') {
+        const origResume = ctx.resume.bind(ctx);
+        ctx.__pocketOrigResume = origResume;
+        ctx.resume = function () {
+          contextWantedResume.add(ctx);
+          if (isMuted()) {
+            suspendContext(ctx);
+            return Promise.resolve();
+          }
+          return origResume();
+        };
+      }
+      if (typeof ctx.close === 'function') {
+        const origClose = ctx.close.bind(ctx);
+        ctx.close = function () {
+          trackedContexts.delete(ctx);
+          return origClose();
+        };
+      }
+      if (isMuted()) {
+        contextWantedResume.add(ctx);
+        suspendContext(ctx);
+      }
+      return ctx;
+    };
+    try {
+      Wrapped.prototype = OrigCtor.prototype;
+      Object.setPrototypeOf(Wrapped, OrigCtor);
+    } catch {}
+    try { g[name] = Wrapped; } catch {}
+  }
+  wrapAudioContextCtor('AudioContext');
+  wrapAudioContextCtor('webkitAudioContext');
+
+  // Guard Web Speech API utterances while muted.
+  try {
+    if (g.speechSynthesis && typeof g.speechSynthesis.speak === 'function') {
+      const origSpeak = g.speechSynthesis.speak.bind(g.speechSynthesis);
+      g.speechSynthesis.speak = function (utterance) {
+        if (isMuted()) return;
+        return origSpeak(utterance);
+      };
+    }
+  } catch {}
+
+  function scan(node) {
+    if (!node) return;
+    if (typeof HTMLMediaElement !== 'undefined' && node instanceof HTMLMediaElement) silenceMedia(node);
+    if (typeof node.querySelectorAll === 'function') {
+      try { node.querySelectorAll('audio,video').forEach(silenceMedia); } catch {}
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    const onMediaEvent = (ev) => {
+      if (!isMuted()) return;
+      const t = ev && ev.target;
+      if (typeof HTMLMediaElement !== 'undefined' && t instanceof HTMLMediaElement) {
+        silenceMedia(t);
+      }
+    };
+    for (const evName of ['play', 'playing', 'volumechange', 'loadedmetadata']) {
+      try { document.addEventListener(evName, onMediaEvent, true); } catch {}
+    }
+    if (typeof MutationObserver === 'function') {
+      try {
+        new MutationObserver((records) => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node && node.nodeType === 1) scan(node);
+            }
+          }
+        }).observe(document, { childList: true, subtree: true });
+      } catch {}
+    }
+    scan(document);
+  }
 })();`;
 
 function defaultPlatformUa(platform: NodeJS.Platform, version = DEFAULT_CLEAN_CHROME_VERSION): string {
@@ -465,11 +618,12 @@ export function buildChromiumLaunchArgs(opts: {
   headed?: boolean;
   backingScale?: 1 | 2;
   muteAudio?: boolean;
+  forceMuteHeaded?: boolean;
 }): string[] {
   const headed = Boolean(opts.headed);
   const rawUa = typeof opts.userAgent === "string" ? opts.userAgent.trim() : "";
   const cleanUa = rawUa ? buildCleanChromiumUserAgent(rawUa) : "";
-  const shouldMute = !headed && opts.muteAudio !== false;
+  const shouldMute = (opts.forceMuteHeaded === true || !headed) && opts.muteAudio !== false;
   return [
     ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
     ...(!headed && opts.backingScale === 2 ? ["--force-device-scale-factor=2"] : []),
@@ -674,13 +828,19 @@ export function shouldFilterTransientScreenshotScreencastFrame(input: {
   );
 }
 
+/** Relative aspect-ratio mismatch (`> 15%`) treated as a transient screenshot backing echo (e.g. `fullPage` capture). */
+export const BACKING_ECHO_ASPECT_MISMATCH_THRESHOLD = 0.15;
+/** Viewport resize deadband (CSS px) to ignore scrollbar/border/DPR rounding jitter. */
+export const VIEWPORT_RESIZE_HYSTERESIS_PX = 4;
+
 /**
  * Structural backing-surface screencast echo filter used by `CdpSession.isScreenshotSurface()`.
  *
  * Uses structural causality (`screenshotActiveCount > 0`, `awaitingPostScreenshotViewportFrame`,
  * or `hasSharpenedJpeg`) instead of magic time windows, handles immediate post-`setViewport()`
  * `captureOnce(true)` echoes (`hasExplicitViewport` before `lastCastMatchedViewport` flips true),
- * protects during `isLoading`, and tolerates ±1px floor/round/ceil backing-pixel rounding.
+ * protects during `isLoading`, tolerates ±1px floor/round/ceil backing-pixel rounding, and also
+ * filters 2× upscaled backing echoes and extreme aspect-ratio `fullPage` screenshot echoes.
  */
 export function shouldFilterBackingSurfaceEchoFrame(input: {
   meta?: { deviceWidth?: number; deviceHeight?: number };
@@ -710,15 +870,46 @@ export function shouldFilterBackingSurfaceEchoFrame(input: {
   const dw = input.meta?.deviceWidth;
   const dh = input.meta?.deviceHeight;
   if (typeof dw !== "number" || typeof dh !== "number" || dw <= 0 || dh <= 0) return false;
+  if (dw === input.viewportW && dh === input.viewportH) return false;
+
   const dpr = input.viewportDpr ?? 1;
   const backing = input.backingScale ?? 2;
+
+  // 1. Sub-scale backing-surface echo (`dpr / backing < 1`, e.g. 1/4-size or 0.75x echo).
   const scale = backing > 0 ? dpr / backing : 1;
-  if (!(scale > 0 && scale < 1)) return false;
-  const expectedW = input.viewportW * scale;
-  const expectedH = input.viewportH * scale;
-  const matchesWidth = dw === Math.floor(expectedW) || dw === Math.ceil(expectedW);
-  const matchesHeight = dh === Math.floor(expectedH) || dh === Math.ceil(expectedH);
-  return dw < input.viewportW && dh < input.viewportH && matchesWidth && matchesHeight;
+  if (scale > 0 && scale < 1) {
+    const expectedW = input.viewportW * scale;
+    const expectedH = input.viewportH * scale;
+    const matchesWidth = dw === Math.floor(expectedW) || dw === Math.ceil(expectedW);
+    const matchesHeight = dh === Math.floor(expectedH) || dh === Math.ceil(expectedH);
+    if (dw < input.viewportW && dh < input.viewportH && matchesWidth && matchesHeight) {
+      return true;
+    }
+  }
+
+  // 2. Upscaled physical backing echo (e.g. 2x Retina clip / backing-scale echo during screenshot).
+  if (backing > 1 && dw > input.viewportW && dh > input.viewportH) {
+    const upScale = dpr > 0 && dpr < backing ? backing / dpr : backing;
+    const upW = input.viewportW * upScale;
+    const upH = input.viewportH * upScale;
+    const matchesUpW = dw === Math.floor(upW) || dw === Math.ceil(upW);
+    const matchesUpH = dh === Math.floor(upH) || dh === Math.ceil(upH);
+    if (matchesUpW && matchesUpH) {
+      return true;
+    }
+  }
+
+  // 3. Extreme aspect-ratio mismatch echo during active/post screenshot cycle (e.g. fullPage capture).
+  if (input.viewportW > 0 && input.viewportH > 0) {
+    const viewportRatio = input.viewportW / input.viewportH;
+    const frameRatio = dw / dh;
+    const aspectDiff = Math.abs(frameRatio - viewportRatio) / viewportRatio;
+    if (aspectDiff > BACKING_ECHO_ASPECT_MISMATCH_THRESHOLD) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 interface CachedBinaryDiscovery {
@@ -2482,12 +2673,16 @@ export class CdpSession {
       this.cdp("Page.addScriptToEvaluateOnNewDocument", {
         source: STEALTH_NEW_DOCUMENT_SCRIPT,
       }).catch(() => {}),
-      ...(opts?.muteAudio && !this.managedExternally
-        ? [this.cdp("Page.addScriptToEvaluateOnNewDocument", {
-            source: MUTE_MEDIA_SCRIPT,
-            worldName: "pocket-media",
-            runImmediately: true,
-          }).catch(() => {})]
+      ...(opts?.muteAudio !== false
+        ? [
+            this.cdp("Page.addScriptToEvaluateOnNewDocument", {
+              source: MUTE_MEDIA_SCRIPT,
+            }).catch(() => {}),
+            this.cdp("Runtime.evaluate", {
+              expression: MUTE_MEDIA_SCRIPT,
+              silent: true,
+            }).catch(() => {}),
+          ]
         : []),
       uaPromise.then((ua) =>
         this.cdp("Emulation.setUserAgentOverride", {
@@ -2534,6 +2729,16 @@ export class CdpSession {
   }
 
   async rawCdp(method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<any> {
+    if (method === "Page.captureScreenshot") {
+      this.screenshotActiveCount += 1;
+      this.awaitingPostScreenshotViewportFrame = true;
+      try {
+        return await this.cdp(method, params, timeoutMs);
+      } finally {
+        this.screenshotActiveCount = Math.max(0, this.screenshotActiveCount - 1);
+        this.lastScreenshotAt = Date.now();
+      }
+    }
     return this.cdp(method, params, timeoutMs);
   }
 
@@ -3410,8 +3615,8 @@ export class CdpSession {
     );
     this.hasExplicitViewport = true;
     if (
-      Math.abs(nextW - this.viewportW) <= 4 &&
-      Math.abs(nextH - this.viewportH) <= 4 &&
+      Math.abs(nextW - this.viewportW) <= VIEWPORT_RESIZE_HYSTERESIS_PX &&
+      Math.abs(nextH - this.viewportH) <= VIEWPORT_RESIZE_HYSTERESIS_PX &&
       Math.abs(nextDpr - this.viewportDpr) < 0.01
     ) {
       return;
@@ -4483,10 +4688,13 @@ export class CdpBrowserPool {
     targetId: string,
     opts: Parameters<CdpSession["connect"]>[1],
   ): Promise<void> {
+    const defaultMute = this.browserProc
+      ? this.browserProc.spawnargs?.includes("--mute-audio") === true
+      : process.env.HERDR_POCKET_BROWSER_UNMUTE !== "1";
     const connectOpts = {
       ...opts,
-      // Use the actual launch policy, never a shared browser's or a later environment value.
-      muteAudio: this.browserProc?.spawnargs?.includes("--mute-audio") === true,
+      // Use the actual launch policy for managed Chromium and default-mute external CEF unless explicitly unmuted.
+      muteAudio: opts?.muteAudio ?? defaultMute,
       precomputedUa: this.cachedBrowserUa,
       onResolvedUa: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => {
         this.cachedBrowserUa = ua;

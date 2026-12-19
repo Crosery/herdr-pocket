@@ -275,3 +275,332 @@ export async function validatePreviewDataUrlInBrowser(
     img.src = dataUrl;
   });
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic client-side frame-dimension & aspect-ratio flicker guard
+// + resize measurement hysteresis (zero magic time windows).
+// ---------------------------------------------------------------------------
+
+/** Relative aspect-ratio jump (`|newRatio - committedRatio| / committedRatio`) treated as abrupt. */
+export const FRAME_ASPECT_JUMP_THRESHOLD = 0.08;
+/** Width or height scale-up factor treated as an abrupt snap (e.g. 1x -> 2x backing echo). */
+export const FRAME_SCALE_UP_JUMP_THRESHOLD = 1.35;
+/** Width or height scale-down factor treated as an abrupt snap (e.g. 2x -> 1x or 1/4 echo). */
+export const FRAME_SCALE_DOWN_JUMP_THRESHOLD = 0.74;
+/** Consecutive matching frames required to confirm an unrequested abrupt dimension jump. */
+export const FRAME_DIMENSION_CONFIRM_STREAK = 2;
+/** Pixel hysteresis deadband (`4px`) to prevent scrollbar/border/DPR resize ping-pong loops. */
+export const RESIZE_HYSTERESIS_PX = 4;
+
+export interface FrameDimensions {
+  width: number;
+  height: number;
+}
+
+export interface FrameDimensionGuardState {
+  committed: FrameDimensions | null;
+  pending: { width: number; height: number; streak: number } | null;
+  expectedTarget: FrameDimensions | null;
+}
+
+export interface FrameDimensionGuardOptions {
+  aspectJumpThreshold?: number;
+  scaleUpThreshold?: number;
+  scaleDownThreshold?: number;
+  confirmStreak?: number;
+  matchTolerancePx?: number;
+}
+
+export type FrameDimensionGuardReason =
+  | "invalid_dimensions"
+  | "initial"
+  | "matched_resize_target"
+  | "stable"
+  | "pending_abrupt_jump"
+  | "confirmed_transition";
+
+export interface FrameDimensionGuardDecision {
+  accept: boolean;
+  reason: FrameDimensionGuardReason;
+  committed: FrameDimensions | null;
+  state: FrameDimensionGuardState;
+}
+
+export function createFrameDimensionGuardState(): FrameDimensionGuardState {
+  return {
+    committed: null,
+    pending: null,
+    expectedTarget: null,
+  };
+}
+
+function isValidDims(dims: FrameDimensions | null | undefined): dims is FrameDimensions {
+  return Boolean(
+    dims &&
+      Number.isFinite(dims.width) &&
+      Number.isFinite(dims.height) &&
+      dims.width > 0 &&
+      dims.height > 0,
+  );
+}
+
+export function setFrameDimensionGuardExpectedTarget(
+  state: FrameDimensionGuardState,
+  target: FrameDimensions | null,
+): FrameDimensionGuardState {
+  if (!isValidDims(target)) {
+    return { ...state, expectedTarget: null };
+  }
+  return {
+    ...state,
+    expectedTarget: {
+      width: Math.round(target.width),
+      height: Math.round(target.height),
+    },
+  };
+}
+
+function isAbruptDimensionJump(
+  base: FrameDimensions,
+  candidate: FrameDimensions,
+  aspectJumpThreshold: number,
+  scaleUpThreshold: number,
+  scaleDownThreshold: number,
+): boolean {
+  const baseRatio = base.width / base.height;
+  const candRatio = candidate.width / candidate.height;
+  const aspectJump = Math.abs(candRatio - baseRatio) / baseRatio;
+  if (aspectJump > aspectJumpThreshold) return true;
+  const scaleW = candidate.width / base.width;
+  const scaleH = candidate.height / base.height;
+  if (scaleW > scaleUpThreshold || scaleW < scaleDownThreshold) return true;
+  if (scaleH > scaleUpThreshold || scaleH < scaleDownThreshold) return true;
+  return false;
+}
+
+function matchesTargetDims(
+  target: FrameDimensions,
+  candidate: FrameDimensions,
+  tolerancePx: number,
+  aspectJumpThreshold: number,
+  scaleUpThreshold: number,
+  scaleDownThreshold: number,
+): boolean {
+  if (
+    Math.abs(candidate.width - target.width) <= tolerancePx &&
+    Math.abs(candidate.height - target.height) <= tolerancePx
+  ) {
+    return true;
+  }
+  // Allow proportional scaled streams (e.g. relay ABR downscale) that preserve target aspect & scale bounds.
+  return !isAbruptDimensionJump(
+    target,
+    candidate,
+    aspectJumpThreshold,
+    scaleUpThreshold,
+    scaleDownThreshold,
+  );
+}
+
+/**
+ * Pure structural state machine for client-side frame dimension stability.
+ *
+ * Uses strictly frame-count causality (zero wall-clock / magic time windows):
+ * - First valid frame commits immediately.
+ * - Frames matching an active client-requested resize target commit immediately (0-frame lag).
+ * - Steady frames within threshold commit immediately and reset any pending burst.
+ * - Unrequested abrupt aspect-ratio or scale jumps are held as pending until
+ *   `confirmStreak` consecutive matching frames prove the new dimensions.
+ */
+export function stepFrameDimensionGuard(
+  state: FrameDimensionGuardState,
+  incoming: FrameDimensions,
+  opts?: FrameDimensionGuardOptions,
+): FrameDimensionGuardDecision {
+  if (!isValidDims(incoming)) {
+    return {
+      accept: false,
+      reason: "invalid_dimensions",
+      committed: state.committed,
+      state,
+    };
+  }
+  const cand: FrameDimensions = {
+    width: Math.round(incoming.width),
+    height: Math.round(incoming.height),
+  };
+  const aspectJumpThreshold = opts?.aspectJumpThreshold ?? FRAME_ASPECT_JUMP_THRESHOLD;
+  const scaleUpThreshold = opts?.scaleUpThreshold ?? FRAME_SCALE_UP_JUMP_THRESHOLD;
+  const scaleDownThreshold = opts?.scaleDownThreshold ?? FRAME_SCALE_DOWN_JUMP_THRESHOLD;
+  const confirmStreak = Math.max(1, Math.round(opts?.confirmStreak ?? FRAME_DIMENSION_CONFIRM_STREAK));
+  const tolerancePx = Math.max(0, Math.round(opts?.matchTolerancePx ?? RESIZE_HYSTERESIS_PX));
+
+  if (!state.committed) {
+    const matchedTarget =
+      state.expectedTarget &&
+      matchesTargetDims(
+        state.expectedTarget,
+        cand,
+        tolerancePx,
+        aspectJumpThreshold,
+        scaleUpThreshold,
+        scaleDownThreshold,
+      );
+    const nextState: FrameDimensionGuardState = {
+      committed: cand,
+      pending: null,
+      expectedTarget: matchedTarget ? null : state.expectedTarget,
+    };
+    return {
+      accept: true,
+      reason: "initial",
+      committed: cand,
+      state: nextState,
+    };
+  }
+
+  if (
+    state.expectedTarget &&
+    matchesTargetDims(
+      state.expectedTarget,
+      cand,
+      tolerancePx,
+      aspectJumpThreshold,
+      scaleUpThreshold,
+      scaleDownThreshold,
+    )
+  ) {
+    const nextState: FrameDimensionGuardState = {
+      committed: cand,
+      pending: null,
+      expectedTarget: null,
+    };
+    return {
+      accept: true,
+      reason: "matched_resize_target",
+      committed: cand,
+      state: nextState,
+    };
+  }
+
+  const abrupt = isAbruptDimensionJump(
+    state.committed,
+    cand,
+    aspectJumpThreshold,
+    scaleUpThreshold,
+    scaleDownThreshold,
+  );
+  if (!abrupt) {
+    const nextState: FrameDimensionGuardState = {
+      committed: cand,
+      pending: null,
+      expectedTarget: state.expectedTarget,
+    };
+    return {
+      accept: true,
+      reason: "stable",
+      committed: cand,
+      state: nextState,
+    };
+  }
+
+  const matchesPending =
+    state.pending !== null &&
+    Math.abs(cand.width - state.pending.width) <= tolerancePx &&
+    Math.abs(cand.height - state.pending.height) <= tolerancePx;
+  const nextStreak = matchesPending ? state.pending!.streak + 1 : 1;
+
+  if (nextStreak >= confirmStreak) {
+    const nextState: FrameDimensionGuardState = {
+      committed: cand,
+      pending: null,
+      expectedTarget: null,
+    };
+    return {
+      accept: true,
+      reason: "confirmed_transition",
+      committed: cand,
+      state: nextState,
+    };
+  }
+
+  const nextState: FrameDimensionGuardState = {
+    committed: state.committed,
+    pending: { width: cand.width, height: cand.height, streak: nextStreak },
+    expectedTarget: state.expectedTarget,
+  };
+  return {
+    accept: false,
+    reason: "pending_abrupt_jump",
+    committed: state.committed,
+    state: nextState,
+  };
+}
+
+export interface FrameDimensionGuard {
+  evaluate: (incoming: FrameDimensions) => FrameDimensionGuardDecision;
+  setExpectedTarget: (target: FrameDimensions | null) => void;
+  reset: () => void;
+  getState: () => FrameDimensionGuardState;
+  getCommitted: () => FrameDimensions | null;
+}
+
+/** Creates a stateful handle over `stepFrameDimensionGuard` for React components & stream pipelines. */
+export function createFrameDimensionGuard(opts?: FrameDimensionGuardOptions): FrameDimensionGuard {
+  let state = createFrameDimensionGuardState();
+  return {
+    evaluate(incoming: FrameDimensions): FrameDimensionGuardDecision {
+      const decision = stepFrameDimensionGuard(state, incoming, opts);
+      state = decision.state;
+      return decision;
+    },
+    setExpectedTarget(target: FrameDimensions | null): void {
+      state = setFrameDimensionGuardExpectedTarget(state, target);
+    },
+    reset(): void {
+      state = createFrameDimensionGuardState();
+    },
+    getState(): FrameDimensionGuardState {
+      return state;
+    },
+    getCommitted(): FrameDimensions | null {
+      return state.committed;
+    },
+  };
+}
+
+export interface QuantizedResizeMeasurement {
+  width: number;
+  height: number;
+  dpr?: number;
+}
+
+/**
+ * Hysteresis guard for `ResizeObserver` -> state / `portal.resize` (`setViewport`) dispatch.
+ * Suppresses sub-threshold (`< RESIZE_HYSTERESIS_PX`) scrollbar/border/DPR rounding jitter
+ * so containers never enter a 2-size ping-pong resize loop.
+ */
+export function shouldCommitResizedMeasurement(
+  prev: QuantizedResizeMeasurement | null | undefined,
+  next: QuantizedResizeMeasurement,
+  hysteresisPx = RESIZE_HYSTERESIS_PX,
+): boolean {
+  if (!Number.isFinite(next.width) || !Number.isFinite(next.height) || next.width <= 0 || next.height <= 0) {
+    return false;
+  }
+  if (!prev) return true;
+  const threshold = Math.max(1, Math.round(hysteresisPx));
+  const dw = Math.abs(Math.round(next.width) - Math.round(prev.width));
+  const dh = Math.abs(Math.round(next.height) - Math.round(prev.height));
+  if (dw >= threshold || dh >= threshold) return true;
+  if (
+    typeof next.dpr === "number" &&
+    typeof prev.dpr === "number" &&
+    Number.isFinite(next.dpr) &&
+    Number.isFinite(prev.dpr) &&
+    Math.abs(next.dpr - prev.dpr) >= 0.01
+  ) {
+    return true;
+  }
+  return false;
+}
