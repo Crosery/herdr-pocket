@@ -1,5 +1,14 @@
 /* Experimental 2.5D Dynamic Avatar Canvas & DIY Studio (Pure #FFFFFF Canvas) */
 
+/* Stack cleanly above AssistantOnboardingModal (.pk-overlay.v3-asst-onb-overlay z-index: 190 / .pk-dialog.v3-asst-onb-modal z-index: 195) when launched from Step 1 */
+.pk-overlay.la-studio-overlay {
+  z-index: 210;
+}
+
+.pk-dialog.la-studio-modal {
+  z-index: 215;
+}
+
 .la-canvas-shell {
   position: relative;
   display: inline-flex;

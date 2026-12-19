@@ -384,6 +384,7 @@ export function LiveAvatarDiyModal({
       width={860}
       hideHeader
       className="la-studio-modal"
+      overlayClassName="la-studio-overlay"
     >
       <div className="la-studio-root" data-testid="live-avatar-diy-modal">
         {/* Top bar with explicit bidirectional return path */}
