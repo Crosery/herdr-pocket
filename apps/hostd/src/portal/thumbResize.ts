@@ -1318,3 +1318,120 @@ export function downscaleJpegToFit(
 
   return best;
 }
+
+/**
+ * Pure-TS RGBA -> Baseline 4:2:0 JPEG encoder (reuses the ITU-T T.81 encoder above).
+ */
+export function encodeRgbaToJpeg(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  quality = 65,
+): Buffer {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  const safeQ = Number.isFinite(quality) ? Math.max(15, Math.min(95, Math.round(quality))) : 65;
+  const yPlane = new Uint8Array(safeW * safeH);
+  const chromaW = Math.max(1, Math.ceil(safeW / 2));
+  const chromaH = Math.max(1, Math.ceil(safeH / 2));
+  const cbPlane = new Uint8Array(chromaW * chromaH);
+  const crPlane = new Uint8Array(chromaW * chromaH);
+
+  for (let y = 0; y < safeH; y += 1) {
+    const rowOff = y * safeW;
+    for (let x = 0; x < safeW; x += 1) {
+      const i = (rowOff + x) * 4;
+      const r = rgba[i] ?? 0;
+      const g = rgba[i + 1] ?? 0;
+      const b = rgba[i + 2] ?? 0;
+      const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      yPlane[rowOff + x] = luma < 0 ? 0 : luma > 255 ? 255 : luma;
+    }
+  }
+
+  for (let cy = 0; cy < chromaH; cy += 1) {
+    const sy0 = Math.min(safeH - 1, cy * 2);
+    const sy1 = Math.min(safeH - 1, sy0 + 1);
+    for (let cx = 0; cx < chromaW; cx += 1) {
+      const sx0 = Math.min(safeW - 1, cx * 2);
+      const sx1 = Math.min(safeW - 1, sx0 + 1);
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      for (const py of [sy0, sy1]) {
+        for (const px of [sx0, sx1]) {
+          const i = (py * safeW + px) * 4;
+          rSum += rgba[i] ?? 0;
+          gSum += rgba[i + 1] ?? 0;
+          bSum += rgba[i + 2] ?? 0;
+        }
+      }
+      const r = rSum * 0.25;
+      const g = gSum * 0.25;
+      const b = bSum * 0.25;
+      const cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+      const cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+      const idx = cy * chromaW + cx;
+      cbPlane[idx] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+      crPlane[idx] = cr < 0 ? 0 : cr > 255 ? 255 : cr;
+    }
+  }
+
+  return encodeBaselineJpeg(safeW, safeH, yPlane, cbPlane, crPlane, chromaW, chromaH, safeQ);
+}
+
+/**
+ * Decodes a JPEG buffer directly into a grayscale luma thumbnail (`thumbW x thumbH`).
+ */
+export function decodeJpegToLumaThumb(
+  jpegBytes: Buffer,
+  thumbW: number,
+  thumbH: number,
+): { width: number; height: number; luma: Uint8Array } | null {
+  const decoded = decodeJpeg(jpegBytes);
+  if (!decoded || !decoded.planes[0]) return null;
+  const yPlane = decoded.planes[0];
+  const luma = resamplePlane(yPlane.data, yPlane.width, yPlane.height, thumbW, thumbH);
+  return { width: decoded.width, height: decoded.height, luma };
+}
+
+/**
+ * Decodes a JPEG buffer into an RGBA buffer (optionally downscaled to `maxWidth` on decode).
+ */
+export function decodeJpegToRgba(
+  jpegBytes: Buffer,
+  maxWidth?: number,
+): { rgba: Uint8Array; width: number; height: number } | null {
+  const decoded = decodeJpeg(jpegBytes);
+  if (!decoded || !decoded.planes[0]) return null;
+  const srcY = decoded.planes[0];
+  const srcCb = decoded.planes.length >= 3 ? decoded.planes[1]! : null;
+  const srcCr = decoded.planes.length >= 3 ? decoded.planes[2]! : null;
+
+  let outW = decoded.width;
+  let outH = decoded.height;
+  if (typeof maxWidth === "number" && maxWidth > 0 && outW > maxWidth) {
+    outW = Math.max(16, Math.round(maxWidth));
+    outH = Math.max(16, Math.round((decoded.height * outW) / decoded.width));
+  }
+
+  const yData = outW === srcY.width && outH === srcY.height ? srcY.data : resamplePlane(srcY.data, srcY.width, srcY.height, outW, outH);
+  const cbData = srcCb ? resamplePlane(srcCb.data, srcCb.width, srcCb.height, outW, outH) : null;
+  const crData = srcCr ? resamplePlane(srcCr.data, srcCr.width, srcCr.height, outW, outH) : null;
+
+  const rgba = new Uint8Array(outW * outH * 4);
+  for (let i = 0; i < outW * outH; i += 1) {
+    const y = yData[i]!;
+    const cb = cbData ? cbData[i]! - 128 : 0;
+    const cr = crData ? crData[i]! - 128 : 0;
+    const r = Math.round(y + 1.402 * cr);
+    const g = Math.round(y - 0.344136 * cb - 0.714136 * cr);
+    const b = Math.round(y + 1.772 * cb);
+    const off = i * 4;
+    rgba[off] = r < 0 ? 0 : r > 255 ? 255 : r;
+    rgba[off + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+    rgba[off + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+    rgba[off + 3] = 255;
+  }
+  return { rgba, width: outW, height: outH };
+}

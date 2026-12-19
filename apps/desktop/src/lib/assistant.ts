@@ -7,6 +7,7 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   sanitizeAssistantBusyLabel,
+  sanitizeDecisionBackendConfig,
   sanitizeUserLifecycleState,
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
@@ -94,6 +95,8 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
       ? normalizeStatusIndicatorSkin(s.statusIndicatorSkin)
       : undefined;
   const agentIconTheme = normalizeSyncedAgentIconThemeId(s?.agentIconTheme);
+  const actionChainEnabled = s?.actionChainEnabled === true;
+  const actionChainBackend = sanitizeDecisionBackendConfig(s?.actionChainBackend);
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -102,6 +105,8 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(customName !== undefined ? { customName } : {}),
     ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
     ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
+    ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
+    ...(actionChainBackend ? { actionChainBackend } : {}),
   };
 }
 

@@ -114,6 +114,11 @@ import { HerdrAdapter } from "./herdr.ts";
 import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
+import {
+  ActionChainValidationError,
+  cancelHostActionChain,
+  runHostActionChain,
+} from "./actionChain/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
 import { installedCoreVersion, ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
@@ -280,6 +285,8 @@ const MUTATING = new Set([
   "cu.setEnabled",
   "acp.prompt",
   "acp.cancel",
+  "actionChain.run",
+  "actionChain.cancel",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -8187,6 +8194,25 @@ export class Host {
     "acp.cancel": async (p) => {
       const sessionKey = typeof p?.sessionKey === "string" && p.sessionKey.trim() ? p.sessionKey.trim() : "assistant:main";
       return { ok: this.acpRunner.cancel(sessionKey) };
+    },
+    "actionChain.run": async (p) => {
+      this.writable();
+      try {
+        const cuEngine = isComputerUseEnabled() ? getResidentComputerUseEngine() : undefined;
+        return await runHostActionChain(p, {
+          capture: this.portal.capture,
+          cuEngine,
+        });
+      } catch (err) {
+        if (err instanceof ActionChainValidationError) {
+          throw new RpcFailure("bad_request", err.message);
+        }
+        throw err;
+      }
+    },
+    "actionChain.cancel": async (p) => {
+      this.writable();
+      return cancelHostActionChain(p?.runId);
     },
     "restore.settings.get": async () => {
       syncRestoreSettings(this.opts.config, this.opts.configPath);

@@ -17,12 +17,14 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  sanitizeDecisionBackendConfig,
   type AssistantConfirm,
   type AssistantItem,
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantState,
   type AssistantWebhookTool,
+  type DecisionBackendConfig,
   type Reminder,
   type ServerFrame,
   type StatusIndicatorSkin,
@@ -68,6 +70,8 @@ interface AssistantStore {
   confirm: AssistantConfirm | null;
   plugins: Record<AssistantPluginId, boolean>;
   webhooks: AssistantWebhookTool[];
+  actionChainEnabled: boolean;
+  actionChainBackend: DecisionBackendConfig | null;
   loaded: boolean;
   error: string | null;
   /** Things the assistant brought up on its own while its screen was not in view. */
@@ -85,6 +89,8 @@ export const useAssistant = create<AssistantStore>()(() => ({
   confirm: null,
   plugins: { ...DEFAULT_ASSISTANT_PLUGINS },
   webhooks: [],
+  actionChainEnabled: false,
+  actionChainBackend: null,
   loaded: false,
   error: null,
   unread: 0,
@@ -708,6 +714,9 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
     const incomingWebhooks = s.settings?.webhooks ?? [];
     const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
+    const nextActionChainEnabled = s.settings?.actionChainEnabled === true;
+    const nextActionChainBackend = sanitizeDecisionBackendConfig(s.settings?.actionChainBackend);
+    const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
 
     if (
       nextItems === prev.items &&
@@ -720,6 +729,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
       nextWebhooks === prev.webhooks &&
+      nextActionChainEnabled === prev.actionChainEnabled &&
+      sameBackend &&
       prev.loaded === true &&
       prev.error === null
     ) {
@@ -737,6 +748,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       confirm: nextConfirm,
       plugins: nextPlugins,
       webhooks: nextWebhooks,
+      actionChainEnabled: nextActionChainEnabled,
+      actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
       loaded: true,
       error: null,
     };
@@ -882,13 +895,24 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
         const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
         const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
-        if (nextConfirm === prev.confirm && nextPlugins === prev.plugins && nextWebhooks === prev.webhooks) {
+        const nextActionChainEnabled = f.settings.actionChainEnabled === true;
+        const nextActionChainBackend = sanitizeDecisionBackendConfig(f.settings.actionChainBackend);
+        const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+        if (
+          nextConfirm === prev.confirm &&
+          nextPlugins === prev.plugins &&
+          nextWebhooks === prev.webhooks &&
+          nextActionChainEnabled === prev.actionChainEnabled &&
+          sameBackend
+        ) {
           return prev;
         }
         return {
           confirm: nextConfirm,
           plugins: nextPlugins,
           webhooks: nextWebhooks,
+          actionChainEnabled: nextActionChainEnabled,
+          actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
         };
       });
       return true;
@@ -1167,6 +1191,40 @@ export async function updateAssistantPlugins(patch: {
     return { ...r, plugins: resolved };
   } catch (e) {
     useAssistant.setState({ plugins: prevPlugins, webhooks: prevWebhooks });
+    throw e;
+  }
+}
+
+export async function updateActionChainSettings(patch: {
+  actionChainEnabled?: boolean;
+  actionChainBackend?: DecisionBackendConfig | null;
+}): Promise<AssistantSettings> {
+  const prevEnabled = useAssistant.getState().actionChainEnabled;
+  const prevBackend = useAssistant.getState().actionChainBackend;
+  const nextEnabled = typeof patch.actionChainEnabled === "boolean" ? patch.actionChainEnabled : prevEnabled;
+  const nextBackend =
+    patch.actionChainBackend !== undefined ? sanitizeDecisionBackendConfig(patch.actionChainBackend) : prevBackend;
+  useAssistant.setState({
+    actionChainEnabled: nextEnabled,
+    actionChainBackend: nextBackend,
+  });
+  try {
+    if (isMockServer(useSettings.getState().server)) {
+      const saved = mockAssistant.setActionChainSettings(patch);
+      useAssistant.setState({
+        actionChainEnabled: saved.actionChainEnabled === true,
+        actionChainBackend: sanitizeDecisionBackendConfig(saved.actionChainBackend),
+      });
+      return saved;
+    }
+    const r = await api<AssistantSettings>("/v1/assistant/settings", { body: patch });
+    useAssistant.setState({
+      actionChainEnabled: r.actionChainEnabled === true,
+      actionChainBackend: sanitizeDecisionBackendConfig(r.actionChainBackend),
+    });
+    return r;
+  } catch (e) {
+    useAssistant.setState({ actionChainEnabled: prevEnabled, actionChainBackend: prevBackend });
     throw e;
   }
 }

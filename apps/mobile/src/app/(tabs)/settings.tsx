@@ -30,7 +30,7 @@ import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/re
 import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
-import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, useAssistant } from "../../lib/assistant";
+import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, updateActionChainSettings, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
@@ -356,6 +356,8 @@ export default function SettingsScreen() {
         <SectionHeader title="实验室" />
         <Card style={{ paddingVertical: space.xs }}>
           <MobileUiV3Row />
+          <Divider />
+          <ActionChainExperimentalRow />
         </Card>
 
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
@@ -456,6 +458,38 @@ function MobileUiV3Row() {
       title="实验性新版界面（v3）"
       sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏和助理状态提示，随时可切回"}
       right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
+    />
+  );
+}
+
+function ActionChainExperimentalRow() {
+  const enabled = useAssistant((s) => s.actionChainEnabled);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <Row
+      icon="lightning-bolt-outline"
+      title="行动链快决策插件（实验性）"
+      sub={
+        err
+          ? `未更新：${err}`
+          : enabled
+            ? "已开启：小羊可通过两参数行动链高速执行原生桌面任务，遇高风险或人工移动鼠标立即让权"
+            : "默认关闭：零界面占用；开启后允许小羊按动态动作词表以低延迟闭环操控电脑桌面"
+      }
+      right={
+        <Toggle
+          label="行动链快决策插件（实验性）"
+          value={enabled}
+          onChange={async (v) => {
+            setErr(null);
+            try {
+              await updateActionChainSettings({ actionChainEnabled: v });
+            } catch (e) {
+              setErr((e as Error).message);
+            }
+          }}
+        />
+      }
     />
   );
 }

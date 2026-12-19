@@ -19,6 +19,9 @@ import {
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  sanitizeDecisionBackendConfig,
+  ActionChainValidationError,
+  type DecisionBackendConfig,
   pairLink,
   parsePairInput,
   parseVersion,
@@ -1929,6 +1932,8 @@ export class Relay {
         const hasCustomName = Object.hasOwn(body, "customName");
         const hasStatusIndicatorSkin = Object.hasOwn(body, "statusIndicatorSkin");
         const hasAgentIconTheme = Object.hasOwn(body, "agentIconTheme");
+        const hasActionChainEnabled = Object.hasOwn(body, "actionChainEnabled");
+        const hasActionChainBackend = Object.hasOwn(body, "actionChainBackend");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -1966,6 +1971,24 @@ export class Relay {
           sendError(res, 400, "bad_request", "agentIconTheme 格式无效");
           return;
         }
+        if (hasActionChainEnabled && typeof body.actionChainEnabled !== "boolean") {
+          sendError(res, 400, "bad_request", "actionChainEnabled 需要是布尔值");
+          return;
+        }
+        let normalizedActionChainBackend: DecisionBackendConfig | null | undefined;
+        if (hasActionChainBackend) {
+          if (body.actionChainBackend === null) {
+            normalizedActionChainBackend = null;
+          } else {
+            try {
+              normalizedActionChainBackend = sanitizeDecisionBackendConfig(body.actionChainBackend, { strict: true });
+            } catch (err) {
+              const msg = err instanceof ActionChainValidationError ? err.message : "actionChainBackend 格式无效";
+              sendError(res, 400, "bad_request", msg);
+              return;
+            }
+          }
+        }
         if (
           !hasConfirm &&
           !hasPlugins &&
@@ -1973,9 +1996,16 @@ export class Relay {
           !hasAvatarId &&
           !hasCustomName &&
           !hasStatusIndicatorSkin &&
-          !hasAgentIconTheme
+          !hasAgentIconTheme &&
+          !hasActionChainEnabled &&
+          !hasActionChainBackend
         ) {
-          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin 或 agentIconTheme");
+          sendError(
+            res,
+            400,
+            "bad_request",
+            "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin、agentIconTheme、actionChainEnabled 或 actionChainBackend",
+          );
           return;
         }
         sendJson(
@@ -1990,6 +2020,8 @@ export class Relay {
               ...(hasCustomName ? { customName: normalizedCustomName } : {}),
               ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
               ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
+              ...(hasActionChainEnabled ? { actionChainEnabled: body.actionChainEnabled as boolean } : {}),
+              ...(hasActionChainBackend ? { actionChainBackend: normalizedActionChainBackend ?? null } : {}),
             },
             auth === "admin" ? "admin" : auth.name,
           ),

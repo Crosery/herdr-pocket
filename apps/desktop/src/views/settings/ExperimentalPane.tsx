@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   ArrowRight,
   Check,
@@ -10,12 +10,22 @@ import {
   RefreshCw,
   Sparkles,
   Waypoints,
+  Zap,
 } from "lucide-react";
+import type { DecisionBackendConfig, DecisionBackendProvider } from "@herdr-pocket/protocol";
+import { assistantStore, updateAssistantSettings } from "../../lib/assistant";
 import { isTauri } from "../../lib/bridge";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { native, type HrpCliStatus } from "../../lib/native";
 import { openSettingsFrame } from "../../shell/shellStore";
-import { PocketBadge, PocketButton, PocketSwitch, useToast } from "../../components/PocketUI";
+import {
+  PocketBadge,
+  PocketButton,
+  PocketInput,
+  PocketSelect,
+  PocketSwitch,
+  useToast,
+} from "../../components/PocketUI";
 import { SwarmHexIcon } from "../../components/harnesses/SwarmHiveVisuals";
 import { PaneTitle, SetHeading } from "./rows";
 
@@ -37,6 +47,21 @@ export function ExperimentalPane() {
   const openCuOn = Boolean(cfg.plugins?.computerUse);
   const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
   const spaceGroups = cfg.experimental?.spaceGroups !== false;
+  const assistantState = useSyncExternalStore(assistantStore.subscribe, assistantStore.get, assistantStore.get);
+  const actionChainOn = Boolean(assistantState.settings.actionChainEnabled);
+  const savedBackend = assistantState.settings.actionChainBackend ?? null;
+  const [acProvider, setAcProvider] = useState<DecisionBackendProvider>(savedBackend?.provider ?? "systemone");
+  const [acBaseUrl, setAcBaseUrl] = useState(savedBackend?.baseUrl ?? "");
+  const [acModel, setAcModel] = useState(savedBackend?.model ?? "");
+  const [acKeyEnv, setAcKeyEnv] = useState(savedBackend?.apiKeyEnv ?? "");
+  const [acSaving, setAcSaving] = useState(false);
+
+  useEffect(() => {
+    setAcProvider(savedBackend?.provider ?? "systemone");
+    setAcBaseUrl(savedBackend?.baseUrl ?? "");
+    setAcModel(savedBackend?.model ?? "");
+    setAcKeyEnv(savedBackend?.apiKeyEnv ?? "");
+  }, [savedBackend?.provider, savedBackend?.baseUrl, savedBackend?.model, savedBackend?.apiKeyEnv]);
 
   // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
@@ -123,6 +148,37 @@ export function ExperimentalPane() {
       setSyncing(false);
     }
   }, [inTauri, refreshStatus, toast]);
+
+  const handleToggleActionChain = useCallback(
+    async (checked: boolean) => {
+      try {
+        await updateAssistantSettings({ actionChainEnabled: checked });
+        toast(checked ? "已开启行动链快决策插件（实验性）" : "已关闭行动链快决策插件（实验性）");
+      } catch (err) {
+        toast((err as Error).message || "更新实验开关失败", true);
+      }
+    },
+    [toast],
+  );
+
+  const handleSaveActionChainBackend = useCallback(async () => {
+    setAcSaving(true);
+    try {
+      const nextBackend: DecisionBackendConfig = {
+        provider: acProvider,
+        ...(acBaseUrl.trim() ? { baseUrl: acBaseUrl.trim() } : {}),
+        ...(acModel.trim() ? { model: acModel.trim() } : {}),
+        ...(acKeyEnv.trim() ? { apiKeyEnv: acKeyEnv.trim() } : {}),
+        bypassProxy: true,
+      };
+      await updateAssistantSettings({ actionChainBackend: nextBackend });
+      toast("已保存行动链决策引擎参数");
+    } catch (err) {
+      toast((err as Error).message || "保存决策引擎参数失败", true);
+    } finally {
+      setAcSaving(false);
+    }
+  }, [acBaseUrl, acKeyEnv, acModel, acProvider, toast]);
 
   const targets = status?.skillTargets ?? [];
 
@@ -241,6 +297,86 @@ export function ExperimentalPane() {
             data-testid="exp-space-groups-switch"
           />
         </div>
+      </div>
+
+      {/* 5. Action-Chain Fast Decision Plugin (Experimental, default OFF) */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-action-chain">
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <Zap size={15} />
+              <span>行动链快决策插件（实验性）</span>
+              <PocketBadge tone={actionChainOn ? "mint" : "neutral"}>
+                {actionChainOn ? "已开启" : "已关闭"}
+              </PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              以桌面操控为核心的超低延迟快决策执行插件：支持两参数目标与动态动作词表、4 级桌面定位（AX 剪枝 + 轮廓自动标号）、双相帧差早退、高风险拦截与人工移动鼠标即刻让权。关闭时零界面占用。
+            </div>
+          </div>
+          <PocketSwitch
+            checked={actionChainOn}
+            onCheckedChange={(v) => void handleToggleActionChain(v)}
+            label="行动链快决策插件（实验性）"
+            data-testid="exp-action-chain-switch"
+          />
+        </div>
+        {actionChainOn ? (
+          <div
+            data-testid="exp-action-chain-backend-panel"
+            style={{
+              marginTop: 12,
+              paddingTop: 12,
+              borderTop: "1px solid var(--divider)",
+              display: "grid",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <PocketSelect
+                size="sm"
+                ariaLabel="决策协议类型"
+                value={acProvider}
+                onValueChange={(v) => setAcProvider(v as DecisionBackendProvider)}
+                options={[
+                  { value: "systemone", label: "SystemOne 原生决策协议" },
+                  { value: "openai_json", label: "OpenAI 兼容 JSON 决策协议" },
+                  { value: "gemini_decisions", label: "Gemini Decisions 协议" },
+                  { value: "mock", label: "离线模拟引擎（测试用）" },
+                ]}
+              />
+              <PocketInput
+                value={acModel}
+                onChange={(e) => setAcModel(e.target.value)}
+                placeholder="决策模型名称（可选）"
+                aria-label="决策模型名称"
+              />
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 180px auto", gap: 8, alignItems: "center" }}>
+              <PocketInput
+                value={acBaseUrl}
+                onChange={(e) => setAcBaseUrl(e.target.value)}
+                placeholder="决策服务地址（https://...）"
+                aria-label="决策服务地址"
+              />
+              <PocketInput
+                value={acKeyEnv}
+                onChange={(e) => setAcKeyEnv(e.target.value)}
+                placeholder="凭据环境变量名"
+                aria-label="凭据环境变量名"
+              />
+              <PocketButton
+                size="sm"
+                variant="soft"
+                disabled={acSaving}
+                data-testid="exp-action-chain-save-btn"
+                onClick={() => void handleSaveActionChainBackend()}
+              >
+                <span>{acSaving ? "保存中…" : "保存参数"}</span>
+              </PocketButton>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {/* Graduated built-in capabilities tucked quietly out of sight by default */}

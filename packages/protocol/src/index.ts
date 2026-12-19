@@ -2,6 +2,8 @@ import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
 import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
+import type { ActionChainRunParams, ActionChainRunResult, DecisionBackendConfig } from "./actionChain.ts";
+export * from "./actionChain.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -2387,6 +2389,16 @@ export interface RpcMethods {
     params: { sessionKey: string };
     result: { ok: boolean };
   };
+  /** Execute a fast 2-parameter action chain (`goal` + caller-authored `actions`) on desktop or browser. */
+  "actionChain.run": {
+    params: ActionChainRunParams;
+    result: ActionChainRunResult;
+  };
+  /** Cancel an in-flight action chain run (or all active runs on this host when `runId` is omitted). */
+  "actionChain.cancel": {
+    params: { runId?: string };
+    result: { ok: boolean; cancelled: number };
+  };
   /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */
   "restore.list": {
     params: RestoreListParams;
@@ -3703,6 +3715,10 @@ export interface AssistantSettings {
   statusIndicatorSkin?: StatusIndicatorSkin;
   /** Globally synced agent icon theme ID across Desktop, Mobile, and HarmonyOS (default: `"default"`). */
   agentIconTheme?: string;
+  /** Opt-in experimental fast Action-Chain decision plugin toggle (default: `false`). */
+  actionChainEnabled?: boolean;
+  /** Optional synced decision backend parameters when `actionChainEnabled` is active (never stores raw keys). */
+  actionChainBackend?: DecisionBackendConfig | null;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----

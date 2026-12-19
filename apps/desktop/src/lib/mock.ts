@@ -4081,6 +4081,8 @@ export const mockApi = {
       ...(cur.customName !== undefined ? { customName: cur.customName } : {}),
       ...(cur.statusIndicatorSkin !== undefined ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
       ...(cur.agentIconTheme !== undefined ? { agentIconTheme: cur.agentIconTheme } : {}),
+      ...(cur.actionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(cur.actionChainBackend ? { actionChainBackend: { ...cur.actionChainBackend } } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4114,6 +4116,10 @@ export const mockApi = {
       patch.agentIconTheme !== undefined
         ? (normalizeSyncedAgentIconThemeId(patch.agentIconTheme) ?? cur.agentIconTheme)
         : cur.agentIconTheme;
+    const nextActionChainEnabled =
+      typeof patch.actionChainEnabled === "boolean" ? patch.actionChainEnabled : Boolean(cur.actionChainEnabled);
+    const nextActionChainBackend =
+      patch.actionChainBackend !== undefined ? patch.actionChainBackend : cur.actionChainBackend;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4124,6 +4130,8 @@ export const mockApi = {
         ...(nextCustomName !== undefined ? { customName: nextCustomName } : {}),
         ...(nextStatusSkin !== undefined ? { statusIndicatorSkin: nextStatusSkin } : {}),
         ...(nextAgentIconTheme !== undefined ? { agentIconTheme: nextAgentIconTheme } : {}),
+        ...(nextActionChainEnabled ? { actionChainEnabled: true } : {}),
+        ...(nextActionChainBackend ? { actionChainBackend: { ...nextActionChainBackend } } : {}),
       },
     };
     return mockApi.assistantSettings();
