@@ -2404,7 +2404,7 @@ export interface RpcMethods {
       fallbackToRelayModel?: boolean;
       /** Optional screenshot/image blocks forwarded natively when supported by the target harness. */
       images?: AcpPromptImageBlock[];
-      permissionMode?: "auto" | "ask";
+      permissionMode?: AcpPermissionMode;
       cwd?: string;
       timeoutMs?: number;
       /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
@@ -3927,6 +3927,9 @@ export interface AcpFallbackCandidate {
   effort?: string;
 }
 
+/** Tool permission policy inside ACP ("auto" approves safe/non-destructive ops; "full" approves non-destructive local tools with catastrophic guardrails; "ask" requires confirmation). */
+export type AcpPermissionMode = "auto" | "ask" | "full";
+
 export interface AssistantAcpConfig {
   /** Target host device id running the ACP harness; omitted picks the first online host. */
   deviceId?: string;
@@ -3940,8 +3943,8 @@ export interface AssistantAcpConfig {
   fallbacks?: AcpFallbackCandidate[];
   /** Seamlessly fall back to Relay Model Mode if all local ACP candidates are offline/failed (default true). */
   fallbackToModel?: boolean;
-  /** Tool permission policy inside ACP ("auto" approves read-only/safe ops; "ask" escalates). */
-  permissionMode?: "auto" | "ask";
+  /** Tool permission policy inside ACP ("auto", "full", or "ask"). */
+  permissionMode?: AcpPermissionMode;
 }
 
 export interface AssistantSubAssistantConfig {

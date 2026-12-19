@@ -29,7 +29,7 @@ import {
   type Device,
   type ModelRef,
 } from "@herdr-pocket/protocol";
-import { fetchAcpModels } from "../lib/assistant";
+import { clearAcpDiscoveryCache, fetchAcpModels, getCachedAcpModelsMap } from "../lib/assistant";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { EffortSliderControl } from "./ModelSwitchDropdown";
@@ -111,7 +111,9 @@ export function AssistantUnifiedModelPopover({
   const [pane, setPane] = useState<PaneKey>(initialPane);
   const [query, setQuery] = useState("");
   const [showUninstalledRail, setShowUninstalledRail] = useState(false);
-  const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>({});
+  const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>(() =>
+    getCachedAcpModelsMap(activeDeviceId),
+  );
   const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState<number>(ACP_PICKER_INITIAL_VISIBLE_MODELS);
   const [showAllSearchHits, setShowAllSearchHits] = useState(false);
@@ -343,6 +345,7 @@ export function AssistantUnifiedModelPopover({
             title="重新检测这台电脑已安装的智能体"
             aria-label="重新检测智能体"
             onClick={() => {
+              clearAcpDiscoveryCache();
               setProbedModelsByHarness({});
               onRefreshHarnesses();
               if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
@@ -353,7 +356,7 @@ export function AssistantUnifiedModelPopover({
         ) : null}
       </div>
 
-      {/* 2-Column Body: Left 44px Agent/Source Rail + Right Model List */}
+      {/* 2-Column Body: Left Labelled Source Rail (Icon + Name) + Right Model List */}
       <div className="v3-ump-body">
         {!searchResults ? (
           <div className="v3-ump-rail" aria-label="智能体与模型来源">
@@ -378,7 +381,10 @@ export function AssistantUnifiedModelPopover({
                     }
                   }}
                 >
-                  <VendorIcon harness={h.id} isShell={false} size={17} />
+                  <span className="v3-ump-rail-ic">
+                    <VendorIcon harness={h.id} isShell={false} size={15} />
+                  </span>
+                  <span className="v3-ump-rail-label truncate">{h.shortLabel || h.label}</span>
                   {h.available ? <span className="v3-ump-ready-dot" aria-hidden="true" /> : null}
                 </button>
               );
@@ -392,7 +398,10 @@ export function AssistantUnifiedModelPopover({
                 aria-label={`展开其余 ${hiddenHarnessCount} 款支持的智能体`}
                 onClick={() => setShowUninstalledRail(true)}
               >
-                <MoreHorizontal size={15} />
+                <span className="v3-ump-rail-ic">
+                  <MoreHorizontal size={14} />
+                </span>
+                <span className="v3-ump-rail-label truncate">更多 ({hiddenHarnessCount})</span>
               </button>
             ) : null}
 
@@ -408,7 +417,10 @@ export function AssistantUnifiedModelPopover({
                   className={`v3-ump-rail-btn${pane === "api-models" ? " is-selected" : ""}${driverMode === "model" && !isAcpActive && (cfg?.models?.length ?? 0) > 0 ? " is-in-use" : ""}`}
                   onClick={() => setPane("api-models")}
                 >
-                  <Cpu size={16} />
+                  <span className="v3-ump-rail-ic">
+                    <Cpu size={15} />
+                  </span>
+                  <span className="v3-ump-rail-label truncate">API 模型</span>
                 </button>
 
                 {onlineAgents.length > 0 && onSelectLiveAgent ? (
@@ -420,7 +432,10 @@ export function AssistantUnifiedModelPopover({
                     className={`v3-ump-rail-btn${pane === "live-sessions" ? " is-selected" : ""}${driverMode === "agent" ? " is-in-use" : ""}`}
                     onClick={() => setPane("live-sessions")}
                   >
-                    <Terminal size={15.5} />
+                    <span className="v3-ump-rail-ic">
+                      <Terminal size={14.5} />
+                    </span>
+                    <span className="v3-ump-rail-label truncate">终端会话</span>
                   </button>
                 ) : null}
               </>

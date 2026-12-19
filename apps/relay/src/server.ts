@@ -570,11 +570,15 @@ export class Relay {
 
   private buildSideAssistant(): SideAssistant {
     const subCfg = this.eff.subAssistant;
-    const mainLlm = this.opts.llm ? this.opts.sideLlm : this.buildLlm();
-    const subModel = this.opts.llm ? this.opts.sideLlm : this.buildSubLlm();
+    const staticSideLlm = this.opts.llm ? this.opts.sideLlm : undefined;
     return new SideAssistant({
-      llm: mainLlm,
-      subModel,
+      llm: staticSideLlm,
+      subModel: staticSideLlm,
+      ...(!this.opts.llm
+        ? {
+            resolveLlm: () => ({ llm: this.assistant.getSubAssistantRuntime().llm }),
+          }
+        : {}),
       memoryMesh: this.memoryMesh,
       workspace: this.workspace,
       debounceMs: subCfg.debounceMs,
@@ -654,9 +658,18 @@ export class Relay {
 
   /** Dedicated model client for the background sub-assistant ("从助理"). */
   private buildSubLlm(): Llm | undefined {
-    if (this.opts.llm) return this.opts.llm;
+    if (this.opts.llm) return this.opts.sideLlm;
     const e = this.eff;
-    const targets = [...(e.subTargets ?? []), ...e.targets, ...(e.fallbackTargets ?? [])];
+    // Only create a dedicated sub-assistant HTTP client when the user explicitly configured
+    // `subAssistant.model`. Leaving `subLlm` undefined when unset ("跟随主回复引擎") lets
+    // `Assistant.getSubAssistantRuntime()` dynamically follow ACP (`assistant:sub`) or Model Mode.
+    if (!e.subAssistant.model) return undefined;
+    const dedicated = (e.subTargets ?? []).filter(
+      (t) => t.provider === e.subAssistant.model!.provider && t.model === e.subAssistant.model!.model,
+    );
+    const targets = e.executionMode === "acp"
+      ? dedicated
+      : [...dedicated, ...e.targets, ...(e.fallbackTargets ?? [])];
     const seen = new Set<string>();
     const dedup = targets.filter((t) => {
       const k = `${t.provider}\0${t.model}\0${t.baseUrl}`;

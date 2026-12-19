@@ -564,7 +564,13 @@ export default function ModelsScreen() {
             title="后台从助理自动记忆与日历复盘"
             sub={
               config.subAssistant?.enabled !== false
-                ? "已开启：自动提炼更新记忆、划掉已完成日历项并按需唤醒主助理"
+                ? `${
+                    config.subAssistant?.model?.model
+                      ? config.subAssistant.model.model
+                      : config.executionMode === "acp"
+                        ? `跟随当前电脑智能体（${formatAcpHarnessLabel(activeAcpHarness)}）`
+                        : "跟随主模型"
+                  } · 自动提炼记忆、核对日历并按需唤醒主助理`
                 : "已暂停：点此重新开启后台从助理"
             }
             right={<Pill text={config.subAssistant?.enabled !== false ? "已开启" : "已暂停"} />}
