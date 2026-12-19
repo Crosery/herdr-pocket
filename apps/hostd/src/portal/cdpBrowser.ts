@@ -750,6 +750,22 @@ export interface CdpKeyDef {
   text?: string;
 }
 
+/** Interval between `autoRepeat: true` keyDown ticks during sustained `holdKeys()` (20 Hz matches OS repeat & WebGL game loops). */
+export const KEY_HOLD_REPEAT_INTERVAL_MS = 50;
+/** Minimum sustained key hold duration in milliseconds (one 60 Hz animation frame). */
+export const MIN_KEY_HOLD_MS = 16;
+/** Maximum sustained key/mouse hold duration in milliseconds to prevent runaway stuck inputs. */
+export const MAX_KEY_HOLD_MS = 15_000;
+/** Maximum simultaneous chords in one `holdKeys()` call (standard 6-key rollover). */
+const MAX_CONCURRENT_HOLD_KEYS = 6;
+/** Short timeout for best-effort interactive surface focus before keyboard dispatch. */
+const INTERACTIVE_FOCUS_TIMEOUT_MS = 1_500;
+/** Drag interpolation step and duration bounds. */
+const MIN_DRAG_STEPS = 2;
+const MAX_DRAG_STEPS = 60;
+const MAX_DRAG_DURATION_MS = 10_000;
+const MIN_DRAG_STEP_DELAY_MS = 4;
+
 const SPECIAL_KEYS: Record<string, CdpKeyDef> = {
   enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
   return: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
@@ -773,6 +789,25 @@ const SPECIAL_KEYS: Record<string, CdpKeyDef> = {
   pageup: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
   pagedown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
   insert: { key: "Insert", code: "Insert", windowsVirtualKeyCode: 45 },
+  shift: { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 },
+  shiftleft: { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 },
+  shiftright: { key: "Shift", code: "ShiftRight", windowsVirtualKeyCode: 16 },
+  control: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
+  ctrl: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
+  controlleft: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
+  controlright: { key: "Control", code: "ControlRight", windowsVirtualKeyCode: 17 },
+  alt: { key: "Alt", code: "AltLeft", windowsVirtualKeyCode: 18 },
+  option: { key: "Alt", code: "AltLeft", windowsVirtualKeyCode: 18 },
+  altleft: { key: "Alt", code: "AltLeft", windowsVirtualKeyCode: 18 },
+  altright: { key: "Alt", code: "AltRight", windowsVirtualKeyCode: 18 },
+  meta: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  cmd: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  command: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  super: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  metaleft: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  metaright: { key: "Meta", code: "MetaRight", windowsVirtualKeyCode: 92 },
+  capslock: { key: "CapsLock", code: "CapsLock", windowsVirtualKeyCode: 20 },
+  numlock: { key: "NumLock", code: "NumLock", windowsVirtualKeyCode: 144 },
 };
 
 for (let i = 1; i <= 12; i += 1) {
@@ -843,8 +878,45 @@ export function parseCdpKeyChord(
   }
 
   const low = mainKey.toLowerCase();
+  if (low === "controlormeta") {
+    return {
+      def: platform === "darwin" ? SPECIAL_KEYS.meta! : SPECIAL_KEYS.control!,
+      modifiers: modMask,
+    };
+  }
   const special = SPECIAL_KEYS[low];
   if (special) return { def: special, modifiers: modMask };
+
+  const keyCodeMatch = /^Key([A-Z])$/.exec(mainKey);
+  if (keyCodeMatch) {
+    const upper = keyCodeMatch[1]!;
+    const ch = (modMask & 8) !== 0 ? upper : upper.toLowerCase();
+    const commands = resolveMacEditCommands(ch, modMask, platform);
+    return {
+      def: {
+        key: ch,
+        code: mainKey,
+        windowsVirtualKeyCode: upper.charCodeAt(0),
+        ...(modMask === 0 || modMask === 8 ? { text: ch } : {}),
+      },
+      modifiers: modMask,
+      ...(commands ? { commands } : {}),
+    };
+  }
+
+  const digitCodeMatch = /^Digit([0-9])$/.exec(mainKey);
+  if (digitCodeMatch) {
+    const ch = digitCodeMatch[1]!;
+    return {
+      def: {
+        key: ch,
+        code: mainKey,
+        windowsVirtualKeyCode: ch.charCodeAt(0),
+        ...(modMask === 0 || modMask === 8 ? { text: ch } : {}),
+      },
+      modifiers: modMask,
+    };
+  }
 
   if (mainKey.length === 1) {
     const ch = mainKey;
@@ -1263,6 +1335,8 @@ export class CdpSession {
   private moveInFlight = false;
   private pendingMove: { x: number; y: number; button: string } | null = null;
   private lastMousePos: { x: number; y: number } | null = null;
+  private readonly heldKeys = new Map<string, { chord: string; modifiers: string[] }>();
+  private readonly heldMouseButtons = new Map<"left" | "right" | "middle", { x: number; y: number }>();
   private discreteInputQueue: Promise<void> = Promise.resolve();
   private wheelInFlight = 0;
   private wheelFlush: NodeJS.Immediate | null = null;
@@ -2572,23 +2646,29 @@ export class CdpSession {
     const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
     const holdMs =
       typeof opts?.holdMs === "number" && Number.isFinite(opts.holdMs) && opts.holdMs > 0
-        ? Math.min(15_000, Math.round(opts.holdMs))
+        ? Math.min(MAX_KEY_HOLD_MS, Math.round(opts.holdMs))
         : 0;
     const cx = Math.round(x);
     const cy = Math.round(y);
+    this.lastMousePos = { x: cx, y: cy };
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 });
     await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons: buttonsMask, clickCount });
+    this.heldMouseButtons.set(button, { x: cx, y: cy });
     try {
       if (holdMs > 0) {
         await new Promise((r) => setTimeout(r, holdMs));
       }
     } finally {
+      this.heldMouseButtons.delete(button);
       await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount });
     }
   }
 
   async hoverPoint(x: number, y: number): Promise<void> {
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x), y: Math.round(y), button: "none", buttons: 0 });
+    const cx = Math.round(x);
+    const cy = Math.round(y);
+    this.lastMousePos = { x: cx, y: cy };
+    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 });
   }
 
   async dragPoints(
@@ -2601,25 +2681,35 @@ export class CdpSession {
   ): Promise<void> {
     const button = opts?.button ?? "left";
     const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
-    const clampedSteps = Math.max(2, Math.min(60, Math.round(steps || 8)));
+    const clampedSteps = Math.max(MIN_DRAG_STEPS, Math.min(MAX_DRAG_STEPS, Math.round(steps || 8)));
     const durationMs =
       typeof opts?.durationMs === "number" && Number.isFinite(opts.durationMs) && opts.durationMs > 0
-        ? Math.min(10_000, Math.round(opts.durationMs))
+        ? Math.min(MAX_DRAG_DURATION_MS, Math.round(opts.durationMs))
         : 0;
-    const stepDelayMs = durationMs > 0 ? Math.max(4, Math.round(durationMs / clampedSteps)) : 0;
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x1), y: Math.round(y1), button: "none", buttons: 0 });
-    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: Math.round(x1), y: Math.round(y1), button, buttons: buttonsMask, clickCount: 1 });
+    const stepDelayMs = durationMs > 0 ? Math.max(MIN_DRAG_STEP_DELAY_MS, Math.round(durationMs / clampedSteps)) : 0;
+    const sx = Math.round(x1);
+    const sy = Math.round(y1);
+    const ex = Math.round(x2);
+    const ey = Math.round(y2);
+    this.lastMousePos = { x: sx, y: sy };
+    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: sx, y: sy, button: "none", buttons: 0 });
+    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: sx, y: sy, button, buttons: buttonsMask, clickCount: 1 });
+    this.heldMouseButtons.set(button, { x: sx, y: sy });
     try {
       for (let i = 1; i <= clampedSteps; i += 1) {
         const ix = Math.round(x1 + ((x2 - x1) * i) / clampedSteps);
         const iy = Math.round(y1 + ((y2 - y1) * i) / clampedSteps);
+        this.lastMousePos = { x: ix, y: iy };
+        this.heldMouseButtons.set(button, { x: ix, y: iy });
         await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: ix, y: iy, button, buttons: buttonsMask });
         if (stepDelayMs > 0) {
           await new Promise((r) => setTimeout(r, stepDelayMs));
         }
       }
     } finally {
-      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: Math.round(x2), y: Math.round(y2), button, buttons: 0, clickCount: 1 });
+      this.heldMouseButtons.delete(button);
+      this.lastMousePos = { x: ex, y: ey };
+      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: ex, y: ey, button, buttons: 0, clickCount: 1 });
     }
   }
 
@@ -2638,8 +2728,148 @@ export class CdpSession {
     await this.cdp("Input.insertText", { text });
   }
 
+  private static isModifierChord(chord: string): boolean {
+    if (chord.includes("+")) return false;
+    const low = chord.trim().toLowerCase();
+    return (
+      low === "shift" ||
+      low === "shiftleft" ||
+      low === "shiftright" ||
+      low === "control" ||
+      low === "ctrl" ||
+      low === "controlleft" ||
+      low === "controlright" ||
+      low === "alt" ||
+      low === "option" ||
+      low === "altleft" ||
+      low === "altright" ||
+      low === "meta" ||
+      low === "cmd" ||
+      low === "command" ||
+      low === "super" ||
+      low === "metaleft" ||
+      low === "metaright" ||
+      low === "controlormeta"
+    );
+  }
+
+  private collectHeldModifierChords(): string[] {
+    const mods: string[] = [];
+    for (const entry of this.heldKeys.values()) {
+      if (CdpSession.isModifierChord(entry.chord)) {
+        mods.push(entry.chord);
+      }
+    }
+    return mods;
+  }
+
+  /**
+   * Ensures an interactive surface (`<canvas>`, `<video>`, or focusable `[tabindex]`) has keyboard
+   * focus when `document.activeElement` is `BODY` / `HTML` / `null`, without stealing pointer lock
+   * or emitting any synthetic click.
+   */
+  async ensureInteractiveFocus(): Promise<boolean> {
+    if (this.closed) return false;
+    try {
+      const focused = await this.evalJson<boolean>(
+        `(function(){
+          try {
+            if (document.pointerLockElement) return true;
+            var ae = document.activeElement;
+            if (ae && ae !== document.body && ae !== document.documentElement) {
+              if (typeof window.focus === 'function' && !document.hasFocus()) window.focus();
+              return true;
+            }
+            if (typeof window.focus === 'function') window.focus();
+            var isVis = function(el) {
+              if (!el || !el.getBoundingClientRect) return false;
+              var cs = getComputedStyle(el);
+              if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+              var r = el.getBoundingClientRect();
+              return r.width >= 2 && r.height >= 2;
+            };
+            var bestMedia = null;
+            var bestArea = 0;
+            var mediaList = document.querySelectorAll('canvas, video');
+            for (var i = 0; i < mediaList.length; i++) {
+              var m = mediaList[i];
+              if (!isVis(m)) continue;
+              var r = m.getBoundingClientRect();
+              var area = r.width * r.height;
+              if (area > bestArea) {
+                bestArea = area;
+                bestMedia = m;
+              }
+            }
+            var target = bestMedia;
+            if (!target) {
+              var tabEls = document.querySelectorAll('[tabindex]');
+              for (var j = 0; j < tabEls.length; j++) {
+                var t = tabEls[j];
+                if (t === document.body || t === document.documentElement || !isVis(t)) continue;
+                target = t;
+                break;
+              }
+            }
+            if (target) {
+              if (!target.hasAttribute('tabindex') && (target.tagName === 'CANVAS' || target.tagName === 'VIDEO')) {
+                target.setAttribute('tabindex', '-1');
+              }
+              if (typeof target.focus === 'function') {
+                try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
+                return document.activeElement === target;
+              }
+            }
+            return false;
+          } catch (_) {
+            return false;
+          }
+        })()`,
+        INTERACTIVE_FOCUS_TIMEOUT_MS,
+      );
+      return Boolean(focused);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Returns a snapshot of currently tracked held keyboard chords and mouse buttons. */
+  getHeldInputs(): { keys: string[]; mouseButtons: Array<"left" | "right" | "middle"> } {
+    return {
+      keys: [...this.heldKeys.values()].map((entry) => entry.chord),
+      mouseButtons: [...this.heldMouseButtons.keys()],
+    };
+  }
+
+  /** Releases every tracked held keyboard key and mouse button in reverse order (safe on error/handoff/abort). */
+  async releaseAllHeldInputs(): Promise<{
+    releasedKeys: string[];
+    releasedMouseButtons: Array<"left" | "right" | "middle">;
+  }> {
+    const keyEntries = [...this.heldKeys.values()].reverse();
+    const mouseEntries = [...this.heldMouseButtons.entries()].reverse();
+    const releasedKeys: string[] = [];
+    const releasedMouseButtons: Array<"left" | "right" | "middle"> = [];
+
+    for (const entry of keyEntries) {
+      releasedKeys.push(entry.chord);
+      await this.keyHalf("up", entry.chord).catch(() => {});
+    }
+    this.heldKeys.clear();
+
+    for (const [btn, pos] of mouseEntries) {
+      releasedMouseButtons.push(btn);
+      await this.mouseButton("up", pos.x, pos.y, btn).catch(() => {});
+    }
+    this.heldMouseButtons.clear();
+
+    return { releasedKeys, releasedMouseButtons };
+  }
+
   async pressKey(chord: string, extraModifiers: string[] = []): Promise<void> {
-    const { def, modifiers, commands } = parseCdpKeyChord(chord, extraModifiers);
+    await this.ensureInteractiveFocus().catch(() => false);
+    const mergedModifiers = extraModifiers.length ? extraModifiers : this.collectHeldModifierChords();
+    const { def, modifiers, commands } = parseCdpKeyChord(chord, mergedModifiers);
     await this.cdp("Input.dispatchKeyEvent", {
       type: def.text ? "keyDown" : "rawKeyDown",
       key: def.key,
@@ -2660,40 +2890,50 @@ export class CdpSession {
     });
   }
 
-  /** Presses and holds one or more keys simultaneously for `holdMs`, guaranteeing reverse-order release with modifier bitmask propagation. */
+  /**
+   * Presses and holds one or more keys simultaneously for `holdMs` with continuous `autoRepeat: true`
+   * ticks at `KEY_HOLD_REPEAT_INTERVAL_MS`, interactive canvas/video focus protection, modifier
+   * bitmask propagation, and guaranteed reverse-order release inside `finally`.
+   */
   async holdKeys(chords: string[], holdMs: number): Promise<void> {
-    const unique = [...new Set(chords.map((c) => c.trim()).filter(Boolean))].slice(0, 6);
+    const unique = [...new Set(chords.map((c) => c.trim()).filter(Boolean))].slice(0, MAX_CONCURRENT_HOLD_KEYS);
     if (!unique.length) return;
-    const boundedMs = Math.max(16, Math.min(15_000, Math.round(holdMs)));
+    const boundedMs = Math.max(MIN_KEY_HOLD_MS, Math.min(MAX_KEY_HOLD_MS, Math.round(holdMs)));
     const pressed: string[] = [];
-    const activeModifiers: string[] = [];
-    const isModifierChord = (c: string): boolean => {
-      if (c.includes("+")) return false;
-      const low = c.toLowerCase();
-      return (
-        low === "shift" ||
-        low === "control" ||
-        low === "ctrl" ||
-        low === "alt" ||
-        low === "option" ||
-        low === "meta" ||
-        low === "cmd" ||
-        low === "command" ||
-        low === "super" ||
-        low === "controlormeta"
-      );
-    };
+    const activeModifiers: string[] = this.collectHeldModifierChords();
+    await this.ensureInteractiveFocus().catch(() => false);
     try {
       for (const chord of unique) {
-        if (isModifierChord(chord)) activeModifiers.push(chord);
-        await this.keyHalf("down", chord, activeModifiers);
+        if (CdpSession.isModifierChord(chord) && !activeModifiers.includes(chord)) {
+          activeModifiers.push(chord);
+        }
+        await this.keyHalf("down", chord, activeModifiers, { skipFocus: true });
         pressed.push(chord);
       }
-      await new Promise((r) => setTimeout(r, boundedMs));
+      const holdStartedAt = Date.now();
+      const deadline = holdStartedAt + boundedMs;
+      let nextRepeatAt = holdStartedAt + KEY_HOLD_REPEAT_INTERVAL_MS;
+      const nonModifierPressed = pressed.filter((c) => !CdpSession.isModifierChord(c));
+      const repeatTargets = nonModifierPressed.length > 0 ? nonModifierPressed : pressed;
+      while (!this.closed) {
+        const now = Date.now();
+        if (now >= deadline) break;
+        const targetWakeAt = Math.min(nextRepeatAt, deadline);
+        const sleepMs = Math.max(0, targetWakeAt - now);
+        if (sleepMs > 0) {
+          await new Promise((r) => setTimeout(r, sleepMs));
+        }
+        if (this.closed || Date.now() >= deadline) break;
+        for (const chord of repeatTargets) {
+          if (this.closed || Date.now() >= deadline) break;
+          await this.keyHalf("down", chord, activeModifiers, { autoRepeat: true, skipFocus: true });
+        }
+        nextRepeatAt += KEY_HOLD_REPEAT_INTERVAL_MS;
+      }
     } finally {
       for (let i = pressed.length - 1; i >= 0; i -= 1) {
         const chord = pressed[i]!;
-        if (isModifierChord(chord)) {
+        if (CdpSession.isModifierChord(chord)) {
           const idx = activeModifiers.lastIndexOf(chord);
           if (idx >= 0) activeModifiers.splice(idx, 1);
         }
@@ -2703,8 +2943,27 @@ export class CdpSession {
   }
 
   /** Sends only the down or up half of a key chord (for `keyboard.down()` / `keyboard.up()`). */
-  async keyHalf(kind: "down" | "up", chord: string, extraModifiers: string[] = []): Promise<void> {
-    const { def, modifiers, commands } = parseCdpKeyChord(chord, extraModifiers);
+  async keyHalf(
+    kind: "down" | "up",
+    chord: string,
+    extraModifiers?: string[],
+    opts?: { autoRepeat?: boolean; skipFocus?: boolean },
+  ): Promise<void> {
+    const normKey = chord.trim().toLowerCase();
+    if (kind === "down" && !opts?.autoRepeat && !opts?.skipFocus) {
+      await this.ensureInteractiveFocus().catch(() => false);
+    }
+    if (kind === "up") {
+      this.heldKeys.delete(normKey);
+    }
+    const effectiveModifiers =
+      extraModifiers !== undefined
+        ? extraModifiers
+        : kind === "down" && CdpSession.isModifierChord(chord)
+          ? [...this.collectHeldModifierChords(), chord]
+          : this.collectHeldModifierChords();
+    const { def, modifiers, commands } = parseCdpKeyChord(chord, effectiveModifiers);
+    const isAutoRepeat = kind === "down" && opts?.autoRepeat === true;
     await this.cdp("Input.dispatchKeyEvent", {
       type: kind === "up" ? "keyUp" : def.text ? "keyDown" : "rawKeyDown",
       key: def.key,
@@ -2712,21 +2971,34 @@ export class CdpSession {
       modifiers,
       windowsVirtualKeyCode: def.windowsVirtualKeyCode,
       nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+      ...(isAutoRepeat ? { autoRepeat: true } : {}),
       ...(kind === "down" && def.text ? { text: def.text, unmodifiedText: def.text } : {}),
-      ...(kind === "down" && commands?.length ? { commands } : {}),
+      ...(kind === "down" && !isAutoRepeat && commands?.length ? { commands } : {}),
     });
+    if (kind === "down") {
+      this.heldKeys.set(normKey, { chord: chord.trim(), modifiers: [...effectiveModifiers] });
+    }
   }
 
   /** Presses or releases a mouse button at a point without the matching other half (`mouse.down()` / `mouse.up()`). */
   async mouseButton(kind: "down" | "up", x: number, y: number, button: "left" | "right" | "middle" = "left"): Promise<void> {
+    const cx = Math.round(x);
+    const cy = Math.round(y);
+    this.lastMousePos = { x: cx, y: cy };
+    if (kind === "up") {
+      this.heldMouseButtons.delete(button);
+    }
     await this.cdp("Input.dispatchMouseEvent", {
       type: kind === "down" ? "mousePressed" : "mouseReleased",
-      x,
-      y,
+      x: cx,
+      y: cy,
       button,
       buttons: kind === "down" ? (button === "left" ? 1 : button === "right" ? 2 : 4) : 0,
       clickCount: 1,
     });
+    if (kind === "down") {
+      this.heldMouseButtons.set(button, { x: cx, y: cy });
+    }
   }
 
   async handleDialog(accept: boolean, promptText?: string): Promise<void> {
@@ -3508,6 +3780,8 @@ export class CdpSession {
     this.screencastActive = false;
     this.pendingMove = null;
     this.pendingWheel = null;
+    this.heldKeys.clear();
+    this.heldMouseButtons.clear();
     if (this.wheelFlush) clearImmediate(this.wheelFlush);
     this.wheelFlush = null;
     if (this.screencastStopTimer) {
@@ -3560,6 +3834,16 @@ export interface PopupTargetInfo {
   browserContextId?: string;
   url: string;
   title: string;
+}
+
+/** Releases all held keyboard keys and mouse buttons on a CDP session if present (safe no-op on mocks/null). */
+export async function releaseAllHeldInputs(
+  session: Pick<CdpSession, "releaseAllHeldInputs"> | null | undefined,
+): Promise<{ releasedKeys: string[]; releasedMouseButtons: Array<"left" | "right" | "middle"> }> {
+  if (!session || typeof session.releaseAllHeldInputs !== "function") {
+    return { releasedKeys: [], releasedMouseButtons: [] };
+  }
+  return session.releaseAllHeldInputs();
 }
 
 export class CdpBrowserPool {
