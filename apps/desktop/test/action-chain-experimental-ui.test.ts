@@ -116,9 +116,11 @@ describe("Action-Chain Marketplace Relocation UI (Desktop & HarmonyOS)", () => {
       assert.equal(/:has\(/.test(src), false, `${label}: must not use :has()`);
     }
     const modalSrc = readFileSync(AC_MODAL_PATH, "utf8");
+    const pluginsSrc = readFileSync(PLUGINS_PANE_PATH, "utf8");
     assert.match(modalSrc, /data-testid="action-chain-plugin-config-modal"/);
     assert.match(modalSrc, /data-testid="action-chain-run-selftest-btn"/);
-    assert.match(modalSrc, /PocketModal/);
+    assert.match(modalSrc, /export function ActionChainPluginPanel/);
+    assert.match(pluginsSrc, /<ActionChainPluginModal[\s\S]*?inline/, "PluginsPane must render ActionChainPluginModal inline (zero modal-on-modal)");
     assert.match(modalSrc, /PocketSelect/);
     assert.match(modalSrc, /PocketInput/);
     assert.match(modalSrc, /PocketSwitch/);

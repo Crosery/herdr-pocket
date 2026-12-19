@@ -474,6 +474,14 @@ async function exercise(send, url, { server, probes }, dir, report) {
   const visible = selector => `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).some(el =>
     el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getBoundingClientRect().width > 0)`;
   const shown = selector => evaluate(visible(selector));
+  const checkSingleModalInvariant = async label => {
+    const count = await evaluate(`Array.from(document.querySelectorAll('.pk-modal,.pk-dialog,.settings-frame')).filter(el =>
+      el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getBoundingClientRect().width > 0).length`);
+    if (count > 1) {
+      report.violations.push(`${label}: modal-on-modal stacking detected (visibleModalCount=${count})`);
+    }
+    return count;
+  };
   const settle = () => evaluate(`(async () => {
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     await document.fonts.ready;
@@ -549,6 +557,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
       }
     }
     if (!entry.changed) throw new Error(`${label} state reverted`);
+    await checkSingleModalInvariant(label);
     // Intentional overlays cover the header. Re-test header hit targets on dismissal.
     if (!overlay && !workbench) await audit(label);
     return true;
@@ -881,6 +890,18 @@ async function exercise(send, url, { server, probes }, dir, report) {
       await click("settings window guide", settingsGuide, visible(`${frame} ${byId("assistant-inline-onboarding")}`), overlay);
       await shot("settings-window-guide");
     }
+    // Verify 扩展市场 -> 行动链快决策 inline drill-down & 订阅与额度 (ZERO modal-on-modal!)
+    await click("settings plugins", `${frame} [data-section="plugins"]`, visible(`${frame} .ext-mkt`), overlay);
+    await click("settings plugins tab", `${frame} .ext-mkt-tabs button[role="tab"]:nth-child(4)`, visible(`${frame} .ext-mkt-tabs button[role="tab"]:nth-child(4)[aria-selected="true"]`), overlay);
+    await click("action-chain inline config", `${frame} ${byId("action-chain-card-config-btn")}`, visible(`${frame} ${byId("ext-detail-action-chain")}`), overlay);
+    await click("action-chain back", `${frame} ${byId("ext-detail-back-btn")}`, visible(`${frame} ${byId("ext-plugin-card-action-chain")}`), overlay);
+    await click("settings quotas", `${frame} [data-section="quotas"]`, visible(`${frame} ${byId("quotas-pane")}`), overlay);
+    const quotasClean = await evaluate(`({
+      alertStack: Boolean(document.querySelector('[data-testid="quotas-alert-stack"]')),
+      headerSub: Boolean(document.querySelector('.settings-frame .sf-main-head-sub')),
+    })`);
+    if (quotasClean.alertStack) report.violations.push("settings quotas: removed quotas-alert-stack reappeared");
+    if (quotasClean.headerSub) report.violations.push("settings quotas: noisy sf-main-head-sub reappeared");
     await click("close settings window", `${frame} [aria-label="关闭设置"]`, `!${visible(frame)}`);
     await workbench();
     ensureHealthy();

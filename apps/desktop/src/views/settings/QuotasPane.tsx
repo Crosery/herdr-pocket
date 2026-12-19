@@ -38,7 +38,6 @@ import {
   PocketBadge,
   PocketButton,
   PocketIconButton,
-  PocketModal,
   PocketSelect,
   PocketSwitch,
   type SelectOption,
@@ -88,7 +87,6 @@ const BAR_TONE_BAD_BELOW_PCT = 20;
 const BAR_TONE_WARN_BELOW_PCT = 50;
 const MIN_VISIBLE_FILL_PCT = 2;
 const MAX_PCT = 100;
-const MAX_VISIBLE_ALERT_BANNERS = 3;
 /** Local-only UI countdown refresh interval while QuotasPane is visible (zero network/RPC wakeups). */
 const LOCAL_COUNTDOWN_TICK_MS = 30_000;
 
@@ -477,10 +475,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
 
   return (
     <div className="pane sf-quotas-pane" data-testid="quotas-pane">
-      <PaneTitle
-        title="订阅与额度"
-        about="OAuth 订阅剩余与 API 花费"
-      />
+      <PaneTitle title="订阅与额度" />
 
       <div className="sf-quotas-toolbar">
         <div className="sf-quotas-sync-meta">
@@ -543,99 +538,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         </div>
       ) : null}
 
-      {/* Top KPI Summary Grid */}
-      <div className="sf-quotas-kpi-grid" data-testid="quotas-kpi-grid">
-        <div className="sf-quotas-kpi">
-          <div className="sf-quotas-kpi-head">
-            <span className="sf-quotas-kpi-label">
-              <Server size={12} aria-hidden="true" />
-              <span className="truncate">在线设备</span>
-            </span>
-          </div>
-          <div className="sf-quotas-kpi-val mono num">{onlineHosts.length}</div>
-          <div className="sf-quotas-kpi-sub truncate">
-            {onlineHosts.length > 0 ? "可查询" : "离线"}
-          </div>
-        </div>
-
-        <div className="sf-quotas-kpi">
-          <div className="sf-quotas-kpi-head">
-            <span className="sf-quotas-kpi-label">
-              <Layers size={12} aria-hidden="true" />
-              <span className="truncate">订阅账号</span>
-            </span>
-          </div>
-          <div className="sf-quotas-kpi-val mono num">{subscriptionCount}</div>
-          <div className="sf-quotas-kpi-sub truncate">
-            {effectiveSelectedHost === ALL_HOSTS_FILTER ? "跨设备" : "单设备"}
-          </div>
-        </div>
-
-        <div className="sf-quotas-kpi">
-          <div className="sf-quotas-kpi-head">
-            <span className="sf-quotas-kpi-label">
-              <Gauge size={12} aria-hidden="true" />
-              <span className="truncate">额度窗口</span>
-            </span>
-          </div>
-          <div className="sf-quotas-kpi-val mono num">{filtered.bars.length}</div>
-          <div className="sf-quotas-kpi-sub truncate">
-            {filtered.groups.length > 0 ? `${filtered.groups.length} 服务商` : "待上报"}
-          </div>
-        </div>
-
-        <div className={`sf-quotas-kpi${alertKpiClass}`}>
-          <div className="sf-quotas-kpi-head">
-            <span className="sf-quotas-kpi-label">
-              <ShieldAlert size={12} aria-hidden="true" />
-              <span className="truncate">预警</span>
-            </span>
-          </div>
-          <div className="sf-quotas-kpi-val mono num">
-            <span>{filtered.alerts.length}</span>
-            {filtered.alerts.length > 0 ? (
-              <PocketBadge tone={hasCriticalAlert ? "blush" : "warn"}>
-                {hasCriticalAlert ? "告急" : "预警"}
-              </PocketBadge>
-            ) : (
-              <PocketBadge tone="mint">正常</PocketBadge>
-            )}
-          </div>
-          <div className="sf-quotas-kpi-sub truncate">
-            {alertsEnabled ? `<= ${warnRemainingPct}%` : "已关闭"}
-          </div>
-        </div>
-      </div>
-
-      {/* Active Alerts Stack */}
-      {filtered.alerts.length > 0 ? (
-        <div className="sf-quotas-alert-stack" data-testid="quotas-alert-stack" role="status">
-          {filtered.alerts.slice(0, MAX_VISIBLE_ALERT_BANNERS).map((alert) => (
-            <div key={alert.alertKey} className={`sf-quotas-alert-item sev-${alert.severity}`}>
-              <AlertTriangle size={14} className="sf-quotas-alert-ic" aria-hidden="true" />
-              <div className="sf-quotas-alert-copy">
-                <span className="sf-quotas-alert-headline">{alert.headline}</span>
-                {alert.pace?.projectedExhaustText ? (
-                  <span className="sf-quotas-alert-meta mono">{alert.pace.projectedExhaustText}</span>
-                ) : null}
-                {alert.hostNames && alert.hostNames.length > 0 ? (
-                  <span className="sf-quotas-alert-meta">{alert.hostNames.join("、")}</span>
-                ) : alert.hostName ? (
-                  <span className="sf-quotas-alert-meta">{alert.hostName}</span>
-                ) : null}
-              </div>
-            </div>
-          ))}
-          {filtered.alerts.length > MAX_VISIBLE_ALERT_BANNERS ? (
-            <div className="faint" style={{ fontSize: "calc(11px * var(--ts, 1))" }}>
-              +{filtered.alerts.length - MAX_VISIBLE_ALERT_BANNERS} 条
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* Per-Device Filter Strip */}
-      <SetHeading>设备</SetHeading>
+      {/* Compact inline device filter pills */}
       <div
         className="sf-quotas-host-filter"
         role="tablist"
@@ -675,40 +578,44 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         })}
       </div>
 
-      {/* Dedicated Non-OAuth API Spend & Project Heat-Grid (separated from time-windowed OAuth subscriptions) */}
-      <SetHeading>API 花费与分布</SetHeading>
-      <SpendOverviewPanel
-        usage={aggregatedUsage}
-        window={usageWindow}
-        onWindowChange={setUsageWindow}
-      />
+      {/* Whisper-quiet 1-line 4-metric summary bar */}
+      <div className="sf-quotas-kpi-grid" data-testid="quotas-kpi-grid">
+        <div className="sf-quotas-kpi">
+          <span className="sf-quotas-kpi-label">
+            <Server size={11} aria-hidden="true" />
+            <span className="truncate">在线设备</span>
+          </span>
+          <span className="sf-quotas-kpi-val mono num">{onlineHosts.length}</span>
+        </div>
 
-      {/* Low-Quota Alert Configuration */}
-      <SetHeading>预警</SetHeading>
-      <SetRow
-        title="低额度提醒"
-        about="剩余低于阈值时提示"
-      >
-        <PocketSwitch
-          checked={alertsEnabled}
-          onCheckedChange={setQuotaAlertsEnabled}
-          label="启用低额度提醒"
-        />
-      </SetRow>
-      <SetRow
-        title="阈值"
-        about="剩余比例"
-      >
-        <PocketSelect
-          size="sm"
-          ariaLabel="低额度预警阈值"
-          value={String(warnRemainingPct)}
-          options={THRESHOLD_SELECT_OPTIONS}
-          onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
-        />
-      </SetRow>
+        <div className="sf-quotas-kpi">
+          <span className="sf-quotas-kpi-label">
+            <Layers size={11} aria-hidden="true" />
+            <span className="truncate">订阅账号</span>
+          </span>
+          <span className="sf-quotas-kpi-val mono num">{subscriptionCount}</span>
+        </div>
 
-      {/* Live OAuth Quota Cards */}
+        <div className="sf-quotas-kpi">
+          <span className="sf-quotas-kpi-label">
+            <Gauge size={11} aria-hidden="true" />
+            <span className="truncate">额度窗口</span>
+          </span>
+          <span className="sf-quotas-kpi-val mono num">{filtered.bars.length}</span>
+        </div>
+
+        <div className={`sf-quotas-kpi${alertKpiClass}`}>
+          <span className="sf-quotas-kpi-label">
+            <ShieldAlert size={11} aria-hidden="true" />
+            <span className="truncate">预警</span>
+          </span>
+          <span className="sf-quotas-kpi-val mono num">
+            {filtered.alerts.length}
+          </span>
+        </div>
+      </div>
+
+      {/* Live OAuth Quota & Multi-Account Switch Cards FIRST (Screen 1) */}
       <SetHeading>OAuth 订阅</SetHeading>
       {filtered.groups.length > 0 ? (
         <div className="sf-quotas-card-grid" data-testid="quotas-live-groups">
@@ -921,81 +828,127 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
                               : "待检测";
                         const targetHost =
                           (acct.hostId ? hostById.get(acct.hostId) : undefined) ?? captureTargetHost;
+                        const isPendingRemoveRow = Boolean(
+                          pendingRemove &&
+                            pendingRemove.account.id === acct.id &&
+                            pendingRemove.account.provider === acct.provider &&
+                            (!targetHost || pendingRemove.host.id === targetHost.id),
+                        );
 
                         return (
                           <div
                             key={`${acct.hostId ?? ""}:${acct.id}`}
-                            className={`sf-quota-switcher-row${acct.isActive ? " is-active" : ""}`}
+                            className={`sf-quota-switcher-row${acct.isActive ? " is-active" : ""}${isPendingRemoveRow ? " is-confirming-remove" : ""}`}
                             data-testid="quotas-switch-account-row"
                             data-active={acct.isActive ? "true" : "false"}
                           >
-                            <div className="sf-quota-switcher-info">
-                              <div className="sf-quota-switcher-main">
-                                {acct.isActive ? (
-                                  <PocketBadge tone="mint">当前</PocketBadge>
-                                ) : (
-                                  <PocketBadge tone="neutral">待命</PocketBadge>
-                                )}
-                                <span className="sf-quota-switcher-label truncate" title={acct.label}>
-                                  {acct.label}
-                                </span>
-                                {acct.maskedEmail && acct.maskedEmail !== acct.label ? (
-                                  <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>
-                                    {acct.maskedEmail}
+                            {isPendingRemoveRow ? (
+                              <div
+                                className="sf-quota-inline-remove"
+                                data-testid="quotas-inline-remove-confirm"
+                                role="status"
+                              >
+                                <div className="sf-quota-inline-remove-copy">
+                                  <span className="sf-quota-inline-remove-title truncate">
+                                    确认移除本机登记「{acct.label}」？
                                   </span>
-                                ) : null}
-                                {acct.plan ? (
-                                  <span className="sf-quota-plan-pill">{acct.plan}</span>
-                                ) : null}
+                                  <span className="sf-quota-inline-remove-sub truncate">
+                                    {acct.isActive
+                                      ? "仅删除快速切换快照，不注销当前 CLI 登录"
+                                      : "后续可随时重新登录后再次登记"}
+                                  </span>
+                                </div>
+                                <div className="sf-quota-inline-remove-actions">
+                                  <PocketButton
+                                    size="sm"
+                                    variant="danger"
+                                    data-testid="quotas-confirm-remove-btn"
+                                    disabled={accountBusyKey !== null}
+                                    onClick={handleConfirmRemoveAccount}
+                                  >
+                                    确认移除
+                                  </PocketButton>
+                                  <PocketButton
+                                    size="sm"
+                                    variant="ghost"
+                                    data-testid="quotas-cancel-remove-btn"
+                                    onClick={() => setPendingRemove(null)}
+                                  >
+                                    取消
+                                  </PocketButton>
+                                </div>
                               </div>
-                              <div className="sf-quota-switcher-sub">
-                                <PocketBadge tone={remainBadgeTone} className="mono num">
-                                  {remainBadgeLabel}
-                                </PocketBadge>
-                                {resetCountdownLabel ? (
-                                  <span className="sf-quota-switcher-countdown mono">
-                                    <Clock size={11} aria-hidden="true" />
-                                    <span>{resetCountdownLabel}</span>
-                                  </span>
-                                ) : null}
-                                {acct.statusNote ? (
-                                  <span className="sf-quota-switcher-note truncate">
-                                    {acct.statusNote}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
+                            ) : (
+                              <>
+                                <div className="sf-quota-switcher-info">
+                                  <div className="sf-quota-switcher-main">
+                                    {acct.isActive ? (
+                                      <PocketBadge tone="mint">当前</PocketBadge>
+                                    ) : (
+                                      <PocketBadge tone="neutral">待命</PocketBadge>
+                                    )}
+                                    <span className="sf-quota-switcher-label truncate" title={acct.label}>
+                                      {acct.label}
+                                    </span>
+                                    {acct.maskedEmail && acct.maskedEmail !== acct.label ? (
+                                      <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>
+                                        {acct.maskedEmail}
+                                      </span>
+                                    ) : null}
+                                    {acct.plan ? (
+                                      <span className="sf-quota-plan-pill">{acct.plan}</span>
+                                    ) : null}
+                                  </div>
+                                  <div className="sf-quota-switcher-sub">
+                                    <PocketBadge tone={remainBadgeTone} className="mono num">
+                                      {remainBadgeLabel}
+                                    </PocketBadge>
+                                    {resetCountdownLabel ? (
+                                      <span className="sf-quota-switcher-countdown mono">
+                                        <Clock size={11} aria-hidden="true" />
+                                        <span>{resetCountdownLabel}</span>
+                                      </span>
+                                    ) : null}
+                                    {acct.statusNote ? (
+                                      <span className="sf-quota-switcher-note truncate">
+                                        {acct.statusNote}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                </div>
 
-                            <div className="sf-quota-switcher-actions">
-                              {!acct.isActive ? (
-                                <PocketButton
-                                  size="sm"
-                                  variant="soft"
-                                  data-testid="quotas-switch-account-btn"
-                                  disabled={!acct.switchable || accountBusyKey !== null}
-                                  onClick={() => handleSwitchAccount(acct)}
-                                >
-                                  {isSwitchingThis ? (
-                                    <RefreshCw size={12} className="spin" />
-                                  ) : (
-                                    <ArrowLeftRight size={12} />
-                                  )}
-                                  <span>{isSwitchingThis ? "切换中…" : "切换"}</span>
-                                </PocketButton>
-                              ) : null}
-                              {targetHost ? (
-                                <PocketIconButton
-                                  size="sm"
-                                  tooltip="移除本地登记"
-                                  aria-label={`移除 ${acct.label}`}
-                                  data-testid="quotas-remove-account-btn"
-                                  disabled={accountBusyKey !== null}
-                                  onClick={() => setPendingRemove({ host: targetHost, account: acct })}
-                                >
-                                  <Trash2 size={13} />
-                                </PocketIconButton>
-                              ) : null}
-                            </div>
+                                <div className="sf-quota-switcher-actions">
+                                  {!acct.isActive ? (
+                                    <PocketButton
+                                      size="sm"
+                                      variant="soft"
+                                      data-testid="quotas-switch-account-btn"
+                                      disabled={!acct.switchable || accountBusyKey !== null}
+                                      onClick={() => handleSwitchAccount(acct)}
+                                    >
+                                      {isSwitchingThis ? (
+                                        <RefreshCw size={12} className="spin" />
+                                      ) : (
+                                        <ArrowLeftRight size={12} />
+                                      )}
+                                      <span>{isSwitchingThis ? "切换中…" : "切换"}</span>
+                                    </PocketButton>
+                                  ) : null}
+                                  {targetHost ? (
+                                    <PocketIconButton
+                                      size="sm"
+                                      tooltip="移除本地登记"
+                                      aria-label={`移除 ${acct.label}`}
+                                      data-testid="quotas-remove-account-btn"
+                                      disabled={accountBusyKey !== null}
+                                      onClick={() => setPendingRemove({ host: targetHost, account: acct })}
+                                    >
+                                      <Trash2 size={13} />
+                                    </PocketIconButton>
+                                  ) : null}
+                                </div>
+                              </>
+                            )}
                           </div>
                         );
                       })}
@@ -1204,41 +1157,38 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         </div>
       )}
 
-      {/* PocketModal confirmation for removing a locally vaulted account slot */}
-      <PocketModal
-        open={pendingRemove !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingRemove(null);
-        }}
-        title="移除本地账号登记"
-        subtitle={
-          pendingRemove
-            ? `${pendingRemove.account.label}${pendingRemove.account.maskedEmail ? `（${pendingRemove.account.maskedEmail}）` : ""}`
-            : undefined
-        }
-        width={420}
+      {/* Dedicated Non-OAuth API Spend & Project Heat-Grid (below subscription cards) */}
+      <SetHeading>API 花费与分布</SetHeading>
+      <SpendOverviewPanel
+        usage={aggregatedUsage}
+        window={usageWindow}
+        onWindowChange={setUsageWindow}
+      />
+
+      {/* Compact Low-Quota Alert Settings at the bottom */}
+      <SetHeading>预警</SetHeading>
+      <SetRow
+        title="低额度提醒"
+        about="剩余低于阈值时提示"
       >
-        <div className="sf-quota-remove-modal-body">
-          <p className="muted" style={{ margin: 0, lineHeight: 1.55 }}>
-            {pendingRemove?.account.isActive
-              ? "将从本机私有账号库删除该活跃账号的快速切换快照（不会注销电脑当前的 CLI 登录状态）。"
-              : "将从本机私有账号库删除该待命账号的本地凭据快照，后续可随时重新登录后再次登记。"}
-          </p>
-          <div className="sf-quota-remove-modal-actions">
-            <PocketButton size="sm" variant="ghost" onClick={() => setPendingRemove(null)}>
-              取消
-            </PocketButton>
-            <PocketButton
-              size="sm"
-              variant="danger"
-              data-testid="quotas-confirm-remove-btn"
-              onClick={handleConfirmRemoveAccount}
-            >
-              确认移除
-            </PocketButton>
-          </div>
-        </div>
-      </PocketModal>
+        <PocketSwitch
+          checked={alertsEnabled}
+          onCheckedChange={setQuotaAlertsEnabled}
+          label="启用低额度提醒"
+        />
+      </SetRow>
+      <SetRow
+        title="阈值"
+        about="剩余比例"
+      >
+        <PocketSelect
+          size="sm"
+          ariaLabel="低额度预警阈值"
+          value={String(warnRemainingPct)}
+          options={THRESHOLD_SELECT_OPTIONS}
+          onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
+        />
+      </SetRow>
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import {
   MAX_SYNCED_AGENT_VIEW_MODES,
   MAX_SYNCED_QUOTA_ACKS,
+  QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS,
   SYNCED_UI_STATE_VERSION,
   acknowledgeQuotaAlertMap,
   buildQuotaAlertWindowKey,
@@ -250,6 +251,76 @@ describe("SyncedUiStateV1 deterministic merge, LRU caps & focus guard", () => {
     }
     const capped = sanitizeSyncedUiState({ version: 1, rev: 5, acknowledgedQuotaAlerts: manyAcks, updatedAt: baseNow });
     assert.equal(Object.keys(capped.acknowledgedQuotaAlerts ?? {}).length, MAX_SYNCED_QUOTA_ACKS);
+  });
+
+  test("multi-host relative-countdown resetAt jitter (±15 min) produces 0 re-alerts while +5h new cycle or severity escalation DOES alert", () => {
+    const MIN_MS = 60_000;
+    assert.equal(QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS, 30 * MIN_MS);
+
+    const baseNow = Date.UTC(2026, 11, 19, 10, 0, 0);
+    const baseResetAt = baseNow + 5 * DAY_MS + 21 * HOUR_MS;
+    const baseBar: AgentQuotaBar = {
+      provider: "openai",
+      source: "codex",
+      label: "周额度",
+      usedPct: 84, // 16% remaining -> warn
+      windowMinutes: 10_080,
+      resetAt: baseResetAt,
+    };
+
+    const initialAlerts = evaluateQuotaAlerts([baseBar], { warnRemainingPct: 20, nowMs: baseNow });
+    assert.equal(initialAlerts.length, 1);
+    const { next: ackWarn } = acknowledgeQuotaAlertMap({}, initialAlerts);
+
+    // ±15 min jitter across hosts (`5d21h` vs `5d20h45m` vs `5d21h15m`) MUST stay suppressed!
+    for (const jitterMin of [-25, -15, -1, 1, 15, 25]) {
+      const jittered = evaluateQuotaAlerts(
+        [{ ...baseBar, resetAt: baseResetAt + jitterMin * MIN_MS }],
+        { warnRemainingPct: 20, nowMs: baseNow },
+      );
+      assert.equal(jittered.length, 1);
+      assert.equal(
+        isQuotaAlertEligible(jittered[0]!, ackWarn),
+        false,
+        `±${Math.abs(jitterMin)}m resetAt jitter must produce 0 re-alerts`,
+      );
+    }
+
+    // Strict severity escalation (warn -> exhausted) under ±15 min jitter MUST still alert!
+    const escalatedJittered = evaluateQuotaAlerts(
+      [{ ...baseBar, usedPct: 100, resetAt: baseResetAt - 15 * MIN_MS }],
+      { warnRemainingPct: 20, nowMs: baseNow },
+    );
+    assert.equal(escalatedJittered[0]!.severity, "exhausted");
+    assert.equal(
+      isQuotaAlertEligible(escalatedJittered[0]!, ackWarn),
+      true,
+      "warn -> exhausted escalation under jitter must alert",
+    );
+
+    const { next: ackExhausted } = acknowledgeQuotaAlertMap(ackWarn, escalatedJittered);
+    assert.equal(
+      isQuotaAlertEligible(
+        evaluateQuotaAlerts([{ ...baseBar, usedPct: 100, resetAt: baseResetAt + 12 * MIN_MS }], {
+          warnRemainingPct: 20,
+          nowMs: baseNow,
+        })[0]!,
+        ackExhausted,
+      ),
+      false,
+      "exhausted alert within ±30m tolerance must remain suppressed",
+    );
+
+    // Genuine new cycle (+5h jump > 30 min tolerance) MUST unlock and alert!
+    const nextCycle = evaluateQuotaAlerts(
+      [{ ...baseBar, resetAt: baseResetAt + 5 * HOUR_MS }],
+      { warnRemainingPct: 20, nowMs: baseNow },
+    );
+    assert.equal(
+      isQuotaAlertEligible(nextCycle[0]!, ackExhausted),
+      true,
+      "+5h genuine new quota cycle must unlock and alert",
+    );
   });
 
   test("PBT (300 seeded runs): mergeSyncedUiState & patch coalescing uphold caps, monotonicity, and sanitization", () => {

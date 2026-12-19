@@ -39,6 +39,8 @@ import {
 export interface ActionChainPluginModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** When true (default inside SettingsFrame / PluginsPane), renders inline with zero nested modal card. */
+  inline?: boolean;
   installed: boolean;
   enabled: boolean;
   busy: boolean;
@@ -49,9 +51,10 @@ export interface ActionChainPluginModalProps {
   onSaveBackend: (backend: DecisionBackendConfig) => Promise<void>;
 }
 
-export function ActionChainPluginModal({
-  open,
-  onOpenChange,
+const ACTION_CHAIN_HUMAN_SUBTITLE =
+  "结合视觉与桌面辅助树快速执行多步操作，人工移动鼠标即可随时接管。";
+
+export function ActionChainPluginPanel({
   installed,
   enabled,
   busy,
@@ -60,7 +63,7 @@ export function ActionChainPluginModal({
   onToggleEnabled,
   onUninstall,
   onSaveBackend,
-}: ActionChainPluginModalProps) {
+}: Omit<ActionChainPluginModalProps, "open" | "onOpenChange" | "inline">) {
   const toast = useToast();
   const initialDraft = useMemo(() => actionChainDraftFromBackend(savedBackend), [savedBackend]);
   const [provider, setProvider] = useState(initialDraft.provider);
@@ -143,16 +146,7 @@ export function ActionChainPluginModal({
   }, [apiKeyEnv, baseUrl, model, provider, savedBackend, toast]);
 
   return (
-    <PocketModal
-      open={open}
-      onOpenChange={onOpenChange}
-      title="行动链快决策"
-      subtitle="原生桌面 4 级定位 · 两参数 { goal, actions } 契约 · O(1) 帧槽 · 人工动鼠即刻让权"
-      width={680}
-      className="ac-modal-dialog"
-      overlayClassName="ac-modal-overlay"
-    >
-      <div className="ac-modal-body" data-testid="action-chain-plugin-config-modal">
+    <div className="ac-modal-body" data-testid="action-chain-plugin-config-modal">
         {/* 1. Plugin lifecycle & toggle */}
         <div className="ac-modal-status-bar">
           <div className="ac-modal-status-copy">
@@ -402,6 +396,43 @@ export function ActionChainPluginModal({
           </div>
         </PocketCard>
       </div>
+  );
+}
+
+export function ActionChainPluginModal({
+  open,
+  onOpenChange,
+  inline = false,
+  ...panelProps
+}: ActionChainPluginModalProps) {
+  if (!open) return null;
+  if (inline) {
+    return (
+      <div className="ac-inline-panel" data-testid="action-chain-inline-panel">
+        <div className="ext-detail-head has-ink">
+          <span className="ac-modal-icon" aria-hidden="true">
+            <Zap size={18} />
+          </span>
+          <div className="ext-detail-head-copy">
+            <h3>行动链快决策</h3>
+            <p>{ACTION_CHAIN_HUMAN_SUBTITLE}</p>
+          </div>
+        </div>
+        <ActionChainPluginPanel {...panelProps} />
+      </div>
+    );
+  }
+  return (
+    <PocketModal
+      open={open}
+      onOpenChange={onOpenChange}
+      title="行动链快决策"
+      subtitle={ACTION_CHAIN_HUMAN_SUBTITLE}
+      width={680}
+      className="ac-modal-dialog"
+      overlayClassName="ac-modal-overlay"
+    >
+      <ActionChainPluginPanel {...panelProps} />
     </PocketModal>
   );
 }

@@ -37,7 +37,7 @@ export const ACTION_CHAIN_PLUGIN_PACK: PluginPackV1 = {
   description:
     "Native desktop fast decision executor: 4-rung grounding, two-argument { goal, actions } contract, O(1) frame slot, instant yield when the user moves the mouse.",
   descriptionZh:
-    "原生桌面 4 级定位 + 两参数 { goal, actions } 契约 + O(1) 帧槽，人工动鼠即刻让权；未安装时零占用",
+    "结合视觉与桌面辅助树快速执行多步操作，人工移动鼠标即可随时接管。",
   tags: ["action-chain", "desktop", "decision", "automation", "benchmark"],
   platforms: ["desktop", "h5", "mobile"],
   optional: true,

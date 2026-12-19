@@ -1067,6 +1067,13 @@
   z-index: 220;
 }
 
+.ac-inline-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
 .ac-modal-body {
   display: flex;
   flex-direction: column;

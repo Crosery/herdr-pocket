@@ -4868,6 +4868,11 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   max-width: calc(100vw - 40px);
 }
 
+/* Yield cleanly below the top-center quota banner when both are active simultaneously. */
+.v3-root ~ .toast-viewport.has-top-banner {
+  top: 58px;
+}
+
 .v3-root:has(.is-assistant-mode) ~ .toast-viewport {
   left: 14px;
   transform: none;

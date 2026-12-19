@@ -428,6 +428,40 @@ export interface QuotaAlertIdentityInput {
 
 /** Minute-precision alignment for numeric resetAt timestamps so sub-minute multi-host countdown drift maps to one deterministic quota window. */
 const QUOTA_RESET_ISO_ALIGNMENT_MS = 60_000;
+/**
+ * 30-minute tolerance absorbing multi-host clock skew & relative countdown rounding
+ * (e.g. `5d21h` vs `5d20h59m` across hosts), strictly smaller than the shortest 5h quota cycle.
+ */
+export const QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS = 30 * 60_000;
+
+function resolveAlertPrefixAndResetMs(alert: QuotaAlertIdentityInput): {
+  prefix: string;
+  resetAtIso: string;
+  resetAtMs: number | null;
+} {
+  const rawProvider = alert.providerKey || alert.provider || "";
+  const normalizedProvider =
+    normalizeQuotaProviderKey(rawProvider) || rawProvider.trim().toLowerCase() || "unknown";
+  const rawWindow = (alert.windowKey || alert.windowLabel || "default").trim() || "default";
+  let resetAtIso = "none";
+  let resetAtMs: number | null = null;
+  if (typeof alert.resetAt === "number" && Number.isFinite(alert.resetAt) && alert.resetAt > 0) {
+    const alignedMs = Math.round(alert.resetAt / QUOTA_RESET_ISO_ALIGNMENT_MS) * QUOTA_RESET_ISO_ALIGNMENT_MS;
+    resetAtIso = new Date(alignedMs).toISOString();
+    resetAtMs = alignedMs;
+  } else if (typeof alert.resetAt === "string" && alert.resetAt.trim()) {
+    resetAtIso = alert.resetAt.trim();
+    const parsed = Date.parse(resetAtIso);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      resetAtMs = parsed;
+    }
+  }
+  return {
+    prefix: `${normalizedProvider}:${rawWindow}:`,
+    resetAtIso,
+    resetAtMs,
+  };
+}
 
 /**
  * Computes the deterministic quota alert window identity:
@@ -436,23 +470,14 @@ const QUOTA_RESET_ISO_ALIGNMENT_MS = 60_000;
  * so clock skew (`±24h` / `±1y`) cannot break suppression or trigger spurious duplicates.
  */
 export function buildQuotaAlertWindowKey(alert: QuotaAlertIdentityInput): string {
-  const rawProvider = alert.providerKey || alert.provider || "";
-  const normalizedProvider =
-    normalizeQuotaProviderKey(rawProvider) || rawProvider.trim().toLowerCase() || "unknown";
-  const rawWindow = (alert.windowKey || alert.windowLabel || "default").trim() || "default";
-  let resetAtIso = "none";
-  if (typeof alert.resetAt === "number" && Number.isFinite(alert.resetAt) && alert.resetAt > 0) {
-    const alignedMs = Math.round(alert.resetAt / QUOTA_RESET_ISO_ALIGNMENT_MS) * QUOTA_RESET_ISO_ALIGNMENT_MS;
-    resetAtIso = new Date(alignedMs).toISOString();
-  } else if (typeof alert.resetAt === "string" && alert.resetAt.trim()) {
-    resetAtIso = alert.resetAt.trim();
-  }
-  return `${normalizedProvider}:${rawWindow}:${resetAtIso}`;
+  const { prefix, resetAtIso } = resolveAlertPrefixAndResetMs(alert);
+  return `${prefix}${resetAtIso}`;
 }
 
 /**
  * Returns `true` iff this quota alert has not yet been acknowledged at an equal or higher
- * severity tier for its exact `(provider, windowKey, resetAt)` window.
+ * severity tier for its `(provider, windowKey, resetAt)` window (absorbing up to
+ * `QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS` multi-host / relative-countdown resetAt jitter).
  * Strictly deterministic: `warn < critical < exhausted`.
  */
 export function isQuotaAlertEligible(
@@ -461,10 +486,29 @@ export function isQuotaAlertEligible(
 ): boolean {
   if (!alert || !isSyncedQuotaAlertTier(alert.severity)) return false;
   if (!acknowledged) return true;
-  const windowKey = buildQuotaAlertWindowKey(alert);
-  const ackTier = acknowledged[windowKey];
-  if (!isSyncedQuotaAlertTier(ackTier)) return true;
-  return QUOTA_ALERT_TIER_RANK[alert.severity] > QUOTA_ALERT_TIER_RANK[ackTier];
+  const { prefix, resetAtIso, resetAtMs } = resolveAlertPrefixAndResetMs(alert);
+  const windowKey = `${prefix}${resetAtIso}`;
+  let bestAckRank = 0;
+  const exactTier = acknowledged[windowKey];
+  if (isSyncedQuotaAlertTier(exactTier)) {
+    bestAckRank = QUOTA_ALERT_TIER_RANK[exactTier];
+  }
+  if (resetAtMs !== null) {
+    for (const [ackKey, ackTier] of Object.entries(acknowledged)) {
+      if (!isSyncedQuotaAlertTier(ackTier)) continue;
+      if (!ackKey.startsWith(prefix)) continue;
+      const ackResetRaw = ackKey.slice(prefix.length);
+      if (!ackResetRaw || ackResetRaw === "none") continue;
+      const ackResetMs = Date.parse(ackResetRaw);
+      if (
+        Number.isFinite(ackResetMs) &&
+        Math.abs(ackResetMs - resetAtMs) <= QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS
+      ) {
+        bestAckRank = Math.max(bestAckRank, QUOTA_ALERT_TIER_RANK[ackTier]);
+      }
+    }
+  }
+  return QUOTA_ALERT_TIER_RANK[alert.severity] > bestAckRank;
 }
 
 /** Filters active quota alerts to only those eligible to notify under deterministic seen-once rules. */

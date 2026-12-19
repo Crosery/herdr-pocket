@@ -34,5 +34,10 @@ describe("LiveAvatarDiyModal stacks strictly above AssistantOnboardingModal when
       studioDialogZ > studioOverlayZ,
       `LiveAvatarDiyModal dialog z-index (${studioDialogZ}) must strictly exceed its own overlay z-index (${studioOverlayZ})`,
     );
+
+    // Global single-modal coordinator ensures lower modals suspend cleanly (zero card-on-card).
+    const pocketUiSrc = readFileSync(path.join(DESKTOP_SRC, "components/PocketUI.tsx"), "utf8");
+    assert.match(pocketUiSrc, /export const modalStackStore/);
+    assert.match(pocketUiSrc, /data-modal-suspended=\{suspended \? "true" : undefined\}/);
   });
 });

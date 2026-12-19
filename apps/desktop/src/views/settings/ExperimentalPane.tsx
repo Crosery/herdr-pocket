@@ -156,10 +156,7 @@ export function ExperimentalPane() {
 
   return (
     <div className="pane" data-testid="experimental-settings-pane">
-      <PaneTitle
-        title="实验性功能"
-        about="正在快速迭代的前沿能力；成熟能力已默认内置，此处仅保留仍在实验阶段的特性"
-      />
+      <PaneTitle title="实验性功能" />
 
       <SetHeading>实验特性</SetHeading>
 

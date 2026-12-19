@@ -3,6 +3,7 @@ import { Check, Copy, Download, FileJson, Globe, Plus, RefreshCw, Search, Store,
 import { DEFAULT_AGENT_ICON_PREVIEW_HARNESSES, isNewerSemver, type AgentIconRenderMode } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
+import { isMockServer } from "../lib/mock";
 import { settingsStore } from "../lib/store";
 import { importPluginJson } from "../lib/extensions";
 import { FileIconThemePreviewGrid } from "./FileTypeIcon";
@@ -578,6 +579,7 @@ export function FileIconThemeStorePanel({
   };
 
   useEffect(() => {
+    if (isMockServer(settingsStore.get().server)) return;
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
   }, []);
@@ -982,6 +984,7 @@ export function ThemeStorePanel({
   };
 
   useEffect(() => {
+    if (isMockServer(settingsStore.get().server)) return;
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
   }, []);

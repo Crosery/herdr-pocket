@@ -61,7 +61,7 @@ import {
 import type { LiveAvatarRenderStats } from "../lib/liveAvatar/webglRenderer";
 import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
 import { LiveAvatarSlider } from "./LiveAvatarSlider";
-import { PocketBadge, PocketButton, PocketIconButton, PocketModal, useToast } from "./PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketModal, modalStackStore, useToast } from "./PocketUI";
 
 type StudioTab = "appearance" | "motion" | "layers";
 
@@ -374,6 +374,8 @@ export function LiveAvatarDiyModal({
   const clarityPreviewSrc = liveThumbUrl ?? previewImgUrl;
 
   const hasOverrides = Object.keys(overrides).length > 0;
+  const hasParentModal = modalStackStore.use((s) => s.stack.length > 1);
+  const backButtonLabel = onReturnToPicker ? "返回头像选择" : hasParentModal ? "返回" : "返回头像选择";
 
   return (
     <PocketModal
@@ -400,7 +402,7 @@ export function LiveAvatarDiyModal({
               }}
             >
               <ArrowLeft size={14} />
-              <span>返回头像选择</span>
+              <span>{backButtonLabel}</span>
             </PocketButton>
             <div className="la-studio-title-wrap">
               <strong className="la-studio-title">动态形象工坊</strong>
