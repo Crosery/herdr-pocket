@@ -2838,10 +2838,25 @@ export class Assistant {
     let thinkingStreaming = false;
     let currentLiveText = "";
     let lastLiveDraftPush = -Infinity;
+    const GENERIC_FALLBACK_STEP_TITLE = "执行操作步骤";
     const upsertTraceStep = (step: AssistantTraceStep) => {
       const idx = traceSteps.findIndex((s) => s.id === step.id);
       if (idx >= 0) {
-        traceSteps[idx] = { ...traceSteps[idx]!, ...step };
+        const prev = traceSteps[idx]!;
+        const prevTitle = typeof prev.title === "string" ? prev.title.trim() : "";
+        const incomingTitle = typeof step.title === "string" ? step.title.trim() : "";
+        const keepPrevTitle =
+          Boolean(prevTitle) &&
+          prevTitle !== GENERIC_FALLBACK_STEP_TITLE &&
+          (!incomingTitle || incomingTitle === GENERIC_FALLBACK_STEP_TITLE);
+        const merged: AssistantTraceStep = { ...prev };
+        if (step.status) merged.status = step.status;
+        merged.title = keepPrevTitle ? prev.title : (incomingTitle || prev.title);
+        if (typeof step.kind === "string" && step.kind.trim()) merged.kind = step.kind;
+        if (typeof step.detail === "string" && step.detail.trim()) merged.detail = step.detail;
+        if (typeof step.startedAt === "number") merged.startedAt = step.startedAt;
+        if (typeof step.durationMs === "number") merged.durationMs = step.durationMs;
+        traceSteps[idx] = merged;
       } else {
         traceSteps.push({ ...step });
       }

@@ -4559,7 +4559,7 @@ export interface AssistantTraceStep {
 export type AcpPromptStreamEvent =
   | { kind: "reasoning"; delta: string }
   | { kind: "delta"; delta: string }
-  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string }
+  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string; detail?: string; toolName?: string }
   | { kind: "status"; phase: string; detail?: string };
 
 export const ASSISTANT_CLIENT_KINDS = ["desktop", "mobile", "harmony", "web"] as const;

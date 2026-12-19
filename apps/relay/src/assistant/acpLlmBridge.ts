@@ -158,15 +158,48 @@ export function computeSafeStreamedTextPrefix(rawStreamed: string): string {
   return candidate;
 }
 
-function summarizeToolSchema(tool: ToolDef): string {
+const HIGH_LEVERAGE_INTERACTIVE_TOOLS = new Set([
+  "browser_act",
+  "computer_act",
+  "action_chain",
+  "run_action_chain",
+  "web_search",
+  "fetch_webpage",
+]);
+
+/** Parameter and description summary budgets for ACP Relay Tool Bridge prompts. */
+const TOOL_SCHEMA_SUMMARY_LIMITS = {
+  defaultMaxProps: 20,
+  interactiveMaxProps: 64,
+  defaultMaxDescChars: 160,
+  interactiveMaxDescChars: 420,
+} as const;
+
+const BROWSER_ACT_CHAINING_HINT =
+  '多步连续操作优先用 op="batch" 传 actions 数组一次执行，可配 screenshotAfter: true / visualDiffAfter: true / snapshotAfter: true 减少往返。';
+
+export function summarizeToolSchema(tool: ToolDef): string {
   const schema = isPlainObject(tool.input_schema) ? tool.input_schema : {};
   const props = isPlainObject(schema.properties) ? Object.keys(schema.properties) : [];
   const reqSet = new Set(Array.isArray(schema.required) ? schema.required.filter((x): x is string => typeof x === "string") : []);
+  const isInteractive = HIGH_LEVERAGE_INTERACTIVE_TOOLS.has(tool.name);
+  const maxProps = isInteractive ? TOOL_SCHEMA_SUMMARY_LIMITS.interactiveMaxProps : TOOL_SCHEMA_SUMMARY_LIMITS.defaultMaxProps;
+  const maxDescChars = isInteractive
+    ? TOOL_SCHEMA_SUMMARY_LIMITS.interactiveMaxDescChars
+    : TOOL_SCHEMA_SUMMARY_LIMITS.defaultMaxDescChars;
   const propSummary = props
-    .slice(0, 14)
+    .slice(0, maxProps)
     .map((k) => (reqSet.has(k) ? `${k}*` : k))
     .join(", ");
-  const desc = clip(oneLine(tool.description || ""), 110);
+  const baseDesc = clip(oneLine(tool.description || ""), maxDescChars);
+  const needsBrowserChainHint =
+    tool.name === "browser_act" &&
+    (!baseDesc.includes("batch") || !baseDesc.includes("screenshotAfter"));
+  const desc = needsBrowserChainHint
+    ? baseDesc
+      ? `${baseDesc} ${BROWSER_ACT_CHAINING_HINT}`
+      : BROWSER_ACT_CHAINING_HINT
+    : baseDesc;
   return `- ${tool.name}(${propSummary}): ${desc}`;
 }
 
@@ -245,16 +278,212 @@ function normalizeAcpToolStatus(raw?: string): AssistantTraceStep["status"] {
   return "running";
 }
 
-function humanizeAcpToolTitle(title?: string, toolKind?: string): string {
-  const clean = (title ?? "").trim();
-  if (clean) return clip(oneLine(clean), 72);
+export const ACP_GENERIC_TOOL_STEP_TITLE = "执行操作步骤";
+
+/** Bounded text budgets for humanized ACP tool steps in trace rows and busy indicators. */
+const ACP_TOOL_TRACE_LIMITS = {
+  maxTitleChars: 88,
+  maxDetailChars: 160,
+  maxBusyLabelChars: 40,
+} as const;
+
+const KNOWN_ACP_TOOL_ACTIONS: Readonly<Record<string, { label: string; kind: string }>> = {
+  read: { label: "读取文件", kind: "read" },
+  read_file: { label: "读取文件", kind: "read" },
+  readfile: { label: "读取文件", kind: "read" },
+  view_file: { label: "读取文件", kind: "read" },
+  view: { label: "读取文件", kind: "read" },
+  open_file: { label: "读取文件", kind: "read" },
+  cat: { label: "读取文件", kind: "read" },
+  read_notebook: { label: "读取文件", kind: "read" },
+  inspect_workspace: { label: "读取文件", kind: "read" },
+  edit: { label: "编辑文件", kind: "edit" },
+  edit_file: { label: "编辑文件", kind: "edit" },
+  write: { label: "编辑文件", kind: "edit" },
+  write_file: { label: "编辑文件", kind: "edit" },
+  create_file: { label: "编辑文件", kind: "edit" },
+  str_replace: { label: "编辑文件", kind: "edit" },
+  str_replace_editor: { label: "编辑文件", kind: "edit" },
+  apply_patch: { label: "编辑文件", kind: "edit" },
+  patch: { label: "编辑文件", kind: "edit" },
+  multi_edit: { label: "编辑文件", kind: "edit" },
+  notebook_edit: { label: "编辑文件", kind: "edit" },
+  replace_file_content: { label: "编辑文件", kind: "edit" },
+  bash: { label: "执行命令", kind: "command" },
+  exec: { label: "执行命令", kind: "command" },
+  shell: { label: "执行命令", kind: "command" },
+  run_command: { label: "执行命令", kind: "command" },
+  terminal: { label: "执行命令", kind: "command" },
+  execute: { label: "执行命令", kind: "command" },
+  execute_command: { label: "执行命令", kind: "command" },
+  run_shell_command: { label: "执行命令", kind: "command" },
+  sh: { label: "执行命令", kind: "command" },
+  zsh: { label: "执行命令", kind: "command" },
+  grep: { label: "搜索代码", kind: "search" },
+  rg: { label: "搜索代码", kind: "search" },
+  ripgrep: { label: "搜索代码", kind: "search" },
+  search_files: { label: "搜索代码", kind: "search" },
+  grep_search: { label: "搜索代码", kind: "search" },
+  find_by_name: { label: "搜索代码", kind: "search" },
+  glob: { label: "搜索代码", kind: "search" },
+  find: { label: "搜索代码", kind: "search" },
+  fd: { label: "搜索代码", kind: "search" },
+  list_dir: { label: "搜索代码", kind: "search" },
+  ls: { label: "搜索代码", kind: "search" },
+  list_files: { label: "搜索代码", kind: "search" },
+  ast_grep: { label: "搜索代码", kind: "search" },
+  code_search: { label: "搜索代码", kind: "search" },
+  web_search: { label: "联网搜索", kind: "search" },
+  search: { label: "联网搜索", kind: "search" },
+  search_web: { label: "联网搜索", kind: "search" },
+  google_search: { label: "联网搜索", kind: "search" },
+  internet_search: { label: "联网搜索", kind: "search" },
+  fetch: { label: "读取网页", kind: "browser" },
+  web_fetch: { label: "读取网页", kind: "browser" },
+  fetch_webpage: { label: "读取网页", kind: "browser" },
+  read_url: { label: "读取网页", kind: "browser" },
+  read_url_content: { label: "读取网页", kind: "browser" },
+  curl: { label: "读取网页", kind: "browser" },
+  http_get: { label: "读取网页", kind: "browser" },
+  browser_act: { label: "操作浏览器", kind: "browser" },
+  browser_run: { label: "操作浏览器", kind: "browser" },
+  browser_net: { label: "操作浏览器", kind: "browser" },
+  browser: { label: "操作浏览器", kind: "browser" },
+  computer_act: { label: "操作桌面", kind: "command" },
+  computer: { label: "操作桌面", kind: "command" },
+  desktop_act: { label: "操作桌面", kind: "command" },
+  run_action_chain: { label: "操作桌面", kind: "command" },
+  action_chain: { label: "操作桌面", kind: "command" },
+  lsp: { label: "代码分析", kind: "read" },
+  diagnostics: { label: "代码分析", kind: "read" },
+  typecheck: { label: "代码分析", kind: "read" },
+  definition: { label: "代码分析", kind: "read" },
+  references: { label: "代码分析", kind: "read" },
+  symbols: { label: "代码分析", kind: "read" },
+  python: { label: "运行脚本", kind: "command" },
+  py: { label: "运行脚本", kind: "command" },
+  node: { label: "运行脚本", kind: "command" },
+  eval: { label: "运行脚本", kind: "command" },
+  run_script: { label: "运行脚本", kind: "command" },
+  task: { label: "委派子任务", kind: "other" },
+  subagent: { label: "委派子任务", kind: "other" },
+  invoke_subagent: { label: "委派子任务", kind: "other" },
+  delegate: { label: "委派子任务", kind: "other" },
+  agent: { label: "委派子任务", kind: "other" },
+  todo: { label: "梳理思路", kind: "think" },
+  todo_write: { label: "梳理思路", kind: "think" },
+  plan: { label: "梳理思路", kind: "think" },
+  think: { label: "梳理思路", kind: "think" },
+  sequential_thinking: { label: "梳理思路", kind: "think" },
+  list_devices: { label: "查询设备与会话", kind: "read" },
+  list_agents: { label: "查询设备与会话", kind: "read" },
+  list_spaces: { label: "查询设备与会话", kind: "read" },
+  list_launchers: { label: "查询设备与会话", kind: "read" },
+  read_agent: { label: "查看会话记录", kind: "search" },
+  read_session: { label: "查看会话记录", kind: "search" },
+  search_sessions: { label: "查看会话记录", kind: "search" },
+  list_sessions: { label: "查看会话记录", kind: "search" },
+  send_to_agent: { label: "操作智能体会话", kind: "command" },
+  press_keys: { label: "操作智能体会话", kind: "command" },
+  create_agent: { label: "操作智能体会话", kind: "command" },
+  herdr_do: { label: "操作智能体会话", kind: "command" },
+};
+
+const LOWERCASE_OR_SYMBOLIC_TOOL_ID_RE = /^(?:[a-z][a-z0-9_.:-]{1,63}|[a-zA-Z][a-zA-Z0-9]*[_.:-][a-zA-Z0-9_.:-]{1,62})$/;
+const INLINE_TOOL_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9_.-]{1,40})(?:\s*:\s*|\s+)(.+)$/;
+
+function lookupKnownAcpToolAction(raw?: string): { label: string; kind: string } | undefined {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (!clean) return undefined;
+  if (KNOWN_ACP_TOOL_ACTIONS[clean]) return KNOWN_ACP_TOOL_ACTIONS[clean];
+  const stripped = clean.replace(/^(?:default_api:|functions\.|tools\.|mcp__[^_]+__)/, "");
+  return KNOWN_ACP_TOOL_ACTIONS[stripped];
+}
+
+function humanizeAcpToolKind(toolKind?: string): string | undefined {
   const k = (toolKind ?? "").trim().toLowerCase();
-  if (k === "read") return "读取上下文";
+  if (!k) return undefined;
+  if (k === "read") return "读取文件";
   if (k === "search") return "检索信息";
   if (k === "think") return "梳理思路";
-  if (k === "edit" || k === "write") return "整理内容";
-  if (k === "execute" || k === "bash" || k === "terminal") return "运行检查命令";
-  return "执行操作步骤";
+  if (k === "edit" || k === "write") return "编辑文件";
+  if (k === "execute" || k === "command" || k === "bash" || k === "terminal") return "执行命令";
+  if (k === "browser" || k === "fetch" || k === "web") return "读取网页";
+  return undefined;
+}
+
+export interface HumanizedAcpToolStep {
+  title: string;
+  baseTitle: string;
+  kind?: string;
+  detail?: string;
+}
+
+export function humanizeAcpToolStep(input: {
+  title?: string;
+  toolName?: string;
+  toolKind?: string;
+  detail?: string;
+}): HumanizedAcpToolStep {
+  const rawTitle = (input.title ?? "").trim();
+  const rawToolName = (input.toolName ?? "").trim();
+  const rawToolKind = (input.toolKind ?? "").trim();
+  let cleanDetail = input.detail ? clip(oneLine(input.detail), ACP_TOOL_TRACE_LIMITS.maxDetailChars) : "";
+
+  let baseTitle = "";
+  let resolvedKind = rawToolKind || undefined;
+
+  const knownByTitle = lookupKnownAcpToolAction(rawTitle);
+  const knownByName = lookupKnownAcpToolAction(rawToolName);
+
+  if (knownByTitle) {
+    baseTitle = knownByTitle.label;
+    resolvedKind ??= knownByTitle.kind;
+  } else if (rawTitle && rawTitle !== ACP_GENERIC_TOOL_STEP_TITLE) {
+    const inlineMatch = INLINE_TOOL_PREFIX_RE.exec(rawTitle);
+    const knownInline = inlineMatch ? lookupKnownAcpToolAction(inlineMatch[1]) : undefined;
+    if (knownInline && inlineMatch) {
+      baseTitle = knownInline.label;
+      resolvedKind ??= knownInline.kind;
+      if (!cleanDetail && inlineMatch[2]?.trim()) {
+        cleanDetail = clip(oneLine(inlineMatch[2]), ACP_TOOL_TRACE_LIMITS.maxDetailChars);
+      }
+    } else if (knownByName && rawTitle.toLowerCase() === rawToolName.toLowerCase()) {
+      baseTitle = knownByName.label;
+      resolvedKind ??= knownByName.kind;
+    } else if (LOWERCASE_OR_SYMBOLIC_TOOL_ID_RE.test(rawTitle)) {
+      baseTitle = `调用 ${rawTitle}`;
+    } else {
+      baseTitle = clip(oneLine(rawTitle), ACP_TOOL_TRACE_LIMITS.maxTitleChars);
+    }
+  } else if (knownByName) {
+    baseTitle = knownByName.label;
+    resolvedKind ??= knownByName.kind;
+  } else if (rawToolName) {
+    baseTitle = `调用 ${clip(oneLine(rawToolName), ACP_TOOL_TRACE_LIMITS.maxBusyLabelChars)}`;
+  } else {
+    baseTitle = humanizeAcpToolKind(rawToolKind) ?? ACP_GENERIC_TOOL_STEP_TITLE;
+  }
+
+  const displayTitle =
+    cleanDetail && !baseTitle.includes(cleanDetail)
+      ? clip(oneLine(`${baseTitle} · ${cleanDetail}`), ACP_TOOL_TRACE_LIMITS.maxTitleChars)
+      : clip(oneLine(baseTitle), ACP_TOOL_TRACE_LIMITS.maxTitleChars);
+
+  return {
+    title: displayTitle,
+    baseTitle: clip(oneLine(baseTitle), ACP_TOOL_TRACE_LIMITS.maxBusyLabelChars),
+    ...(resolvedKind ? { kind: resolvedKind } : {}),
+    ...(cleanDetail ? { detail: cleanDetail } : {}),
+  };
+}
+
+interface SeenAcpToolState {
+  title?: string;
+  toolName?: string;
+  toolKind?: string;
+  detail?: string;
+  step: AssistantTraceStep;
 }
 
 function selectAcpRoundMessages(
@@ -385,6 +614,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let rawStreamedText = "";
     let emittedSafeLen = 0;
     let streamedReasoning = "";
+    const seenToolSteps = new Map<string, SeenAcpToolState>();
 
     const unregister = deps.registerStream?.(streamId, hostDev.id, (ev) => {
       if (ev.kind === "reasoning") {
@@ -395,16 +625,36 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       }
       if (ev.kind === "tool") {
         const status = normalizeAcpToolStatus(ev.status);
-        const title = humanizeAcpToolTitle(ev.title, ev.toolKind);
-        const stepId = ev.toolCallId?.trim() || `acp_step_${currentRound}_${title}`;
-        deps.onAcpToolStep?.({
+        const rawCallId = ev.toolCallId?.trim() || "";
+        const prev = rawCallId ? seenToolSteps.get(rawCallId) : undefined;
+        const incomingTitle = ev.title?.trim();
+        const specificIncomingTitle =
+          incomingTitle && incomingTitle !== ACP_GENERIC_TOOL_STEP_TITLE ? incomingTitle : undefined;
+        const incomingToolName = ev.toolName?.trim() || undefined;
+        const incomingToolKind = ev.toolKind?.trim() || undefined;
+        const incomingDetail = ev.detail?.trim() || undefined;
+
+        const mergedRaw = {
+          title: specificIncomingTitle ?? prev?.title ?? (incomingTitle || undefined),
+          toolName: incomingToolName ?? prev?.toolName,
+          toolKind: incomingToolKind ?? prev?.toolKind,
+          detail: incomingDetail ?? prev?.detail,
+        };
+        const humanized = humanizeAcpToolStep(mergedRaw);
+        const stepId = rawCallId || `acp_step_${currentRound}_${humanized.title}`;
+        const step: AssistantTraceStep = {
           id: stepId,
-          title,
-          ...(ev.toolKind ? { kind: ev.toolKind } : {}),
+          title: humanized.title,
+          ...(humanized.kind ? { kind: humanized.kind } : {}),
+          ...(humanized.detail ? { detail: humanized.detail } : {}),
           status,
-        });
+        };
+        if (rawCallId) {
+          seenToolSteps.set(rawCallId, { ...mergedRaw, step });
+        }
+        deps.onAcpToolStep?.(step);
         if (status === "running") {
-          deps.onBusy?.(`正在${title}…`);
+          deps.onBusy?.(`正在${humanized.baseTitle}…`);
         } else if (status === "done") {
           deps.onBusy?.("正在整理结果…");
         }
