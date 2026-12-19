@@ -31,7 +31,7 @@ test("heavy tool history evicts whole cold sessions, retains recent entries and 
 
 test("narrow HUD retains both gauges, warnings are not confirmations and send stays short", () => {
   assert.doesNotMatch(read("styles/app.css"), /\.composer-hud-cache\s*\{\s*display:\s*none/);
-  assert.match(read("components/StatusQuotaStrip.tsx"), /toast\(alert.headline, .*"warning"/);
+  assert.match(read("components/QuotaAlertDock.tsx"), /severity:\s*"warn"\s*\|\s*"critical"\s*\|\s*"exhausted"/);
   assert.match(read("components/PeerMessageRow.tsx"), /<Bot\s/);
   assert.match(read("components/PeerMessageRow.tsx"), /busy \? "提交中…" : "发送"/);
 });
