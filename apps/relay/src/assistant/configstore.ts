@@ -23,6 +23,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type {
   AcpFallbackCandidate,
+  ActionChainDiscoveredModel,
   AssistantAcpConfig,
   AssistantConfigChange,
   AssistantConfigView,
@@ -402,6 +403,116 @@ export class ConfigStore {
 
   hmacAnchor(data: string): string {
     return this.sealer.hmacSha256(data);
+  }
+
+  sealActionChainApiKey(plain: string | null): void {
+    const keyName = "assistant.action_chain_api_key_sealed";
+    if (plain === null || !plain.trim()) {
+      this.store.putSetting(keyName, null);
+      return;
+    }
+    const trimmed = plain.trim();
+    if (trimmed.length > 512 || /\s/.test(trimmed)) {
+      throw new ConfigError(400, "bad_request", "行动链 API Key 格式无效（不能包含空白或过长）");
+    }
+    this.store.putSetting(keyName, this.sealer.seal(trimmed));
+  }
+
+  getActionChainApiKey(): { hasKey: boolean; preview?: string; secret?: string } {
+    const raw = this.store.getSetting<Sealed | null>("assistant.action_chain_api_key_sealed");
+    if (!raw || typeof raw !== "object" || typeof raw.iv !== "string" || typeof raw.data !== "string") {
+      return { hasKey: false };
+    }
+    const secret = this.sealer.open(raw);
+    if (!secret) return { hasKey: false };
+    const preview = secret.length > 8 ? `${secret.slice(0, 3)}…${secret.slice(-4)}` : "已设置";
+    return { hasKey: true, preview, secret };
+  }
+
+  getAssistantProviderApiKey(providerId: string): string | undefined {
+    const target = providerId.trim().toLowerCase();
+    if (!target) return undefined;
+    const s = this.saved();
+    const providers = this.providers(s, []);
+    const direct = providers.get(providerId.trim());
+    if (direct?.target?.apiKey) return direct.target.apiKey;
+    for (const [id, entry] of providers.entries()) {
+      if (!entry.target?.apiKey) continue;
+      if (id.toLowerCase() === target) return entry.target.apiKey;
+      if (
+        (target === "gemini" || target === "google") &&
+        (entry.view.protocol === "gemini" ||
+          /gemini|google/i.test(id) ||
+          /gemini|google/i.test(entry.view.label ?? "") ||
+          /googleapis\.com/i.test(entry.view.baseUrl))
+      ) {
+        return entry.target.apiKey;
+      }
+    }
+    return undefined;
+  }
+
+  listAssistantDecisionCandidates(): ActionChainDiscoveredModel[] {
+    const s = this.saved();
+    const providers = this.providers(s, []);
+    const out: ActionChainDiscoveredModel[] = [];
+    const seen = new Set<string>();
+    const decisionModelRe = /(?:decision|systemone|startlux|mai-ui|ui-tars|fara|holo)/i;
+
+    for (const [id, entry] of providers.entries()) {
+      if (!entry.target?.apiKey) continue;
+      const isGoogle =
+        entry.view.protocol === "gemini" ||
+        /gemini|google/i.test(id) ||
+        /googleapis\.com/i.test(entry.view.baseUrl);
+      if (isGoogle && !seen.has("assistant:gemini")) {
+        seen.add("assistant:gemini");
+        const cleanBase =
+          entry.view.baseUrl && /googleapis\.com/i.test(entry.view.baseUrl)
+            ? "https://generativelanguage.googleapis.com/v1beta/decisions"
+            : entry.view.baseUrl || "https://generativelanguage.googleapis.com/v1beta/decisions";
+        out.push({
+          id: `assistant:${id}:gemini-decision-2`,
+          label: "Google Gemini Decision 2（复用小羊密钥）",
+          source: "assistant",
+          sourceLabel: `小羊已接 · ${entry.view.label || id}`,
+          provider: "gemini_decisions",
+          model: "gemini-decision-2",
+          baseUrl: cleanBase,
+          localAuthSource: `assistant:${id}`,
+          bypassProxy: false,
+          supportsImages: true,
+          ready: true,
+          authHint: `复用中继已加密保存的「${entry.view.label || id}」密钥`,
+        });
+      }
+    }
+
+    const configuredModels = s.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model }));
+    for (const m of configuredModels) {
+      if (!decisionModelRe.test(m.model)) continue;
+      const entry = providers.get(m.provider);
+      if (!entry?.target?.apiKey || !entry.view.baseUrl) continue;
+      const key = `assistant:${m.provider}:${m.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const isGemini = entry.view.protocol === "gemini" || /gemini-decision/i.test(m.model);
+      out.push({
+        id: key,
+        label: m.model,
+        source: "assistant",
+        sourceLabel: `小羊已接 · ${entry.view.label || m.provider}`,
+        provider: isGemini ? "gemini_decisions" : "openai_json",
+        model: m.model,
+        baseUrl: entry.view.baseUrl,
+        localAuthSource: `assistant:${m.provider}`,
+        bypassProxy: !isGemini,
+        supportsImages: isGemini,
+        ready: true,
+        authHint: `复用中继已加密保存的「${entry.view.label || m.provider}」密钥`,
+      });
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------------------

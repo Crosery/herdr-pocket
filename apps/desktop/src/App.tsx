@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
 import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
+import { overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
 import { DesktopShell } from "./shell/DesktopShell";
@@ -1296,7 +1296,14 @@ function PocketAppShell() {
  * --safe-top keeps their content below it and the traffic lights. Hidden everywhere else.
  */
 function TitlebarStrip() {
-  return <div className="titlebar-strip" data-tauri-drag-region aria-hidden="true" />;
+  const inert = overlayStore.use((s) => s.open > 0);
+  return (
+    <div
+      className={`titlebar-strip${inert ? " is-inert" : ""}`}
+      data-tauri-drag-region={inert ? undefined : true}
+      aria-hidden="true"
+    />
+  );
 }
 
 export function App() {

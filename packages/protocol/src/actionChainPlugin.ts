@@ -105,11 +105,66 @@ export function actionChainProviderOptionsFor(current: DecisionBackendProvider |
 
 export const ACTION_CHAIN_DEFAULT_PROVIDER: DecisionBackendProvider = "systemone";
 
+export interface ActionChainQuickPreset {
+  id: string;
+  label: string;
+  badge: string;
+  note: string;
+  provider: Exclude<DecisionBackendProvider, "mock">;
+  model: string;
+  baseUrl: string;
+  apiKeyEnv: string;
+  bypassProxy: boolean;
+  supportsImages: boolean;
+}
+
+export const ACTION_CHAIN_QUICK_PRESETS: readonly ActionChainQuickPreset[] = [
+  {
+    id: "google-gemini-decision-2",
+    label: "Google Gemini Decision 2",
+    badge: "官方多模态",
+    note: "支持图像与文本联合快决策，兼容 GEMINI_API_KEY 或小羊已填的 Gemini 密钥",
+    provider: "gemini_decisions",
+    model: "gemini-decision-2",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+    apiKeyEnv: "GEMINI_API_KEY",
+    bypassProxy: false,
+    supportsImages: true,
+  },
+  {
+    id: "openai-decision-gateway",
+    label: "OpenAI 兼容决策网关",
+    badge: "云端快决策",
+    note: "接入任意 OpenAI 兼容决策模型（含自建云端决策服务），支持加密同步 API Key",
+    provider: "openai_json",
+    model: "",
+    baseUrl: "",
+    apiKeyEnv: "",
+    bypassProxy: true,
+    supportsImages: false,
+  },
+  {
+    id: "local-systemone",
+    label: "本地 / 自托管 SystemOne",
+    badge: "低延迟直连",
+    note: "直连本机或局域网 SystemOne 决策引擎（/v1/systemone），跳过代理",
+    provider: "systemone",
+    model: "",
+    baseUrl: "http://127.0.0.1:8090/v1/systemone",
+    apiKeyEnv: "",
+    bypassProxy: true,
+    supportsImages: false,
+  },
+];
+
 export interface ActionChainBackendDraft {
   provider: string;
   model: string;
   baseUrl: string;
   apiKeyEnv: string;
+  localAuthSource?: string;
+  bypassProxy?: boolean;
+  supportsImages?: boolean;
 }
 
 export type ActionChainDraftField = "provider" | "model" | "baseUrl" | "apiKeyEnv";
@@ -124,6 +179,9 @@ export function actionChainDraftFromBackend(backend: DecisionBackendConfig | nul
     model: backend?.model ?? "",
     baseUrl: backend?.baseUrl ?? "",
     apiKeyEnv: backend?.apiKeyEnv ?? "",
+    localAuthSource: backend?.localAuthSource,
+    bypassProxy: backend?.bypassProxy,
+    supportsImages: backend?.supportsImages,
   };
 }
 
@@ -158,6 +216,9 @@ export function validateActionChainBackendDraft(
     baseUrl: draft.baseUrl.trim() || undefined,
     model: draft.model.trim() || undefined,
     apiKeyEnv: draft.apiKeyEnv.trim() || undefined,
+    ...(draft.localAuthSource !== undefined ? { localAuthSource: draft.localAuthSource.trim() || undefined } : {}),
+    ...(draft.bypassProxy !== undefined ? { bypassProxy: draft.bypassProxy } : {}),
+    ...(draft.supportsImages !== undefined ? { supportsImages: draft.supportsImages } : {}),
   };
   try {
     const backend = sanitizeDecisionBackendConfig(candidate, { strict: true });

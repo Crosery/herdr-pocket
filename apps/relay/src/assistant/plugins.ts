@@ -933,6 +933,7 @@ export interface PluginExecDeps {
   webSearchConfig?: WebSearchConfig;
   actionChainEnabled?: boolean;
   actionChainBackend?: DecisionBackendConfig | null;
+  actionChainApiKey?: string;
   teaTools?: TeaToolsRuntime | null;
 }
 
@@ -1254,7 +1255,43 @@ export async function executePluginTool(
       .filter(Boolean)
       .join("\n")
       .slice(0, MAX_OUTPUT_CHARS);
-    return { out: summaryLines, step: `浏览器 ${op}`, ...(images.length ? { images } : {}) };
+    const stepTarget = (() => {
+      if (typeof input.target === "string" && input.target.trim()) return input.target.trim().slice(0, 48);
+      if (typeof input.x === "number" && typeof input.y === "number") {
+        return `(${Math.round(input.x)}, ${Math.round(input.y)})`;
+      }
+      if (typeof input.url === "string" && input.url.trim()) {
+        try {
+          const u = new URL(input.url.trim());
+          return `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 52);
+        } catch {
+          return input.url.trim().slice(0, 52);
+        }
+      }
+      if (op === "batch" && Array.isArray(input.actions)) return `${input.actions.length} 步`;
+      if (op === "press") {
+        const ks = Array.isArray(input.keys) ? input.keys.join("+") : typeof input.key === "string" ? input.key : "";
+        if (ks) return ks.slice(0, 28);
+      }
+      if ((op === "wait" || op === "press") && typeof input.durationMs === "number" && input.durationMs > 0) {
+        return input.durationMs >= 1000 ? `${(input.durationMs / 1000).toFixed(1).replace(/\.0$/, "")}s` : `${Math.round(input.durationMs)}ms`;
+      }
+      if (typeof input.text === "string" && input.text.trim()) return `「${input.text.trim().slice(0, 24)}」`;
+      if (typeof input.direction === "string" && input.direction.trim()) return input.direction.trim();
+      if (r.url) {
+        try {
+          return new URL(r.url).hostname.slice(0, 40);
+        } catch {
+          // ignore
+        }
+      }
+      return "";
+    })();
+    return {
+      out: summaryLines,
+      step: stepTarget ? `浏览器 ${op} ${stepTarget}` : `浏览器 ${op}`,
+      ...(images.length ? { images } : {}),
+    };
   }
 
   if (name === "browser_run") {
@@ -1496,10 +1533,14 @@ export async function executePluginTool(
     if (gate) return { out: gate, step: "等确认执行行动链" };
 
     const rpcTimeoutMs = Math.max(30_000, normalized.budgets.maxWallMs + 10_000);
+    const rpcPayload: Record<string, unknown> = {
+      ...(hardenedParams as unknown as Record<string, unknown>),
+      ...(deps.actionChainApiKey ? { _apiKey: deps.actionChainApiKey } : {}),
+    };
     const res = await deps.callHost<ActionChainRunResult>(
       id,
       "actionChain.run",
-      hardenedParams as unknown as Record<string, unknown>,
+      rpcPayload,
       rpcTimeoutMs,
     );
 

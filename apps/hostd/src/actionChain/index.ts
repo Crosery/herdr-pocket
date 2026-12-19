@@ -15,6 +15,7 @@ export * from "./candidateRanker.ts";
 export * from "./visualGrid.ts";
 export * from "./safetyGuard.ts";
 export * from "./decisionBackend.ts";
+export * from "./discovery.ts";
 export * from "./desktopDriver.ts";
 export * from "./executor.ts";
 

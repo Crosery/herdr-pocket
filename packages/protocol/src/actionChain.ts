@@ -284,11 +284,55 @@ export interface DecisionBackendConfig {
   model?: string;
   /** Environment variable name holding the API credential (never stores raw secret values). */
   apiKeyEnv?: string;
+  /** Safe opaque credential source identifier discovered locally or on relay (e.g. `omp:custom`, `assistant:gemini`); never holds a raw key. */
+  localAuthSource?: string;
   apiTimeoutMs?: number;
   thinkMode?: DecisionThinkMode;
   gate?: number;
   bypassProxy?: boolean;
   supportsImages?: boolean;
+}
+
+export interface ActionChainDiscoveredModel {
+  id: string;
+  label: string;
+  source: "google" | "omp" | "pi" | "assistant" | "local" | "env";
+  sourceLabel: string;
+  provider: Exclude<DecisionBackendProvider, "mock">;
+  model: string;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  localAuthSource?: string;
+  bypassProxy?: boolean;
+  supportsImages?: boolean;
+  ready: boolean;
+  authHint: string;
+}
+
+export interface ActionChainDiscoverResult {
+  hostId?: string;
+  hostName?: string;
+  models: ActionChainDiscoveredModel[];
+  hasProxy: boolean;
+}
+
+export interface ActionChainProbeParams {
+  backend: DecisionBackendConfig;
+  /** Transient key injected only by trusted Relay -> Hostd RPC when probing a sealed key; never persisted or logged. */
+  apiKey?: string;
+  timeoutMs?: number;
+}
+
+export interface ActionChainProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  provider: DecisionBackendProvider;
+  model?: string;
+  endpointHost?: string;
+  viaProxy?: boolean;
+  authMode?: string;
+  detail?: string;
+  error?: string;
 }
 
 export interface ActionChainTargetConfig {
@@ -721,12 +765,20 @@ export function sanitizeDecisionBackendConfig(
 
   const bypassProxy = typeof obj.bypassProxy === "boolean" ? obj.bypassProxy : undefined;
   const supportsImages = typeof obj.supportsImages === "boolean" ? obj.supportsImages : undefined;
+  let localAuthSource: string | undefined;
+  if (typeof obj.localAuthSource === "string" && obj.localAuthSource.trim()) {
+    const trimmed = obj.localAuthSource.trim();
+    if (/^[a-z0-9._:/-]{1,96}$/i.test(trimmed) && !/^(?:sk-|AIza|ghp_|xox[baprs]-)/i.test(trimmed)) {
+      localAuthSource = trimmed;
+    }
+  }
 
   return {
     provider,
     ...(baseUrl ? { baseUrl } : {}),
     ...(model ? { model } : {}),
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    ...(localAuthSource ? { localAuthSource } : {}),
     ...(apiTimeoutMs !== undefined ? { apiTimeoutMs } : {}),
     ...(thinkMode ? { thinkMode } : {}),
     ...(gate !== undefined ? { gate } : {}),

@@ -20,6 +20,7 @@ import {
 import { PocketButton, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
+import { checkForUpdate, startUpdateDownload, updateStore } from "../../lib/updates";
 import {
   dispatchFleetUpdates,
   dispatchHostToolUpdate,
@@ -55,6 +56,7 @@ import {
   summarizeFleetToast,
   summarizeJobToast,
   type HostInventoryAnswer,
+  type HostInventoryEntry,
   type HostInventoryState,
   type StatusBadge,
   type StatusTone,
@@ -130,14 +132,18 @@ function useDeviceVersionSeqs(hosts: Device[]): Record<string, number> {
   return seqs;
 }
 
+/** Stale threshold (5 min) after which opening Settings › 更新 automatically re-checks upstream tool versions. */
+const HOST_TOOLS_STALE_REFRESH_MS = 5 * 60_000;
+
 function useHostTools(hosts: Device[]): {
   byHost: Record<string, HostInventoryAnswer>;
-  refreshHost: (hostId: string, activeCheck?: boolean) => Promise<void>;
+  refreshHost: (hostId: string, activeCheck?: boolean) => Promise<HostInventoryEntry | null>;
 } {
   const [stateByHost, setStateByHost] = useState<Record<string, HostInventoryState>>({});
   const ids = hosts.map((h) => h.id).join(",");
+  const autoCheckedRef = useRef<Set<string>>(new Set());
 
-  const fetchOne = useCallback(async (id: string, activeCheck = false) => {
+  const fetchOne = useCallback(async (id: string, activeCheck = false): Promise<HostInventoryEntry | null> => {
     const reqSeq = nextHostInventorySeq();
     setStateByHost((p) => {
       const prev = p[id];
@@ -149,41 +155,48 @@ function useHostTools(hosts: Device[]): {
         try {
           const checked = await rpcCall(id, "tools.check", {}, 15_000);
           const floor = latestSettledSeqForHost(id);
+          const reply = { seq: reqSeq, ok: true as const, tools: checked.tools ?? {}, hostVersion: checked.hostVersion };
           setStateByHost((p) => {
-            const next = applyHostInventoryReply(
-              p[id],
-              { seq: reqSeq, ok: true, tools: checked.tools ?? {}, hostVersion: checked.hostVersion },
-              floor,
-            );
+            const next = applyHostInventoryReply(p[id], reply, floor);
             return next === p[id] || !next ? p : { ...p, [id]: next };
           });
-          return;
+          return { tools: reply.tools, hostVersion: reply.hostVersion, seq: reqSeq };
         } catch {
           // Fall back to host.info on older daemons.
         }
       }
       const r = await rpcCall(id, "host.info", {}, 8_000);
       const floor = latestSettledSeqForHost(id);
+      const reply = { seq: reqSeq, ok: true as const, tools: r.tools ?? {}, hostVersion: r.version };
       setStateByHost((p) => {
-        const next = applyHostInventoryReply(
-          p[id],
-          { seq: reqSeq, ok: true, tools: r.tools ?? {}, hostVersion: r.version },
-          floor,
-        );
+        const next = applyHostInventoryReply(p[id], reply, floor);
         return next === p[id] || !next ? p : { ...p, [id]: next };
       });
+      return { tools: reply.tools, hostVersion: reply.hostVersion, seq: reqSeq };
     } catch {
       const floor = latestSettledSeqForHost(id);
       setStateByHost((p) => {
         const next = applyHostInventoryReply(p[id], { seq: reqSeq, ok: false }, floor);
         return next === p[id] || !next ? p : { ...p, [id]: next };
       });
+      return null;
     }
   }, []);
 
   useEffect(() => {
+    const desktopVer = bareVersionLabel(appVersion());
     for (const id of ids ? ids.split(",") : []) {
-      void fetchOne(id, false);
+      void fetchOne(id, false).then((inv) => {
+        if (!inv || autoCheckedRef.current.has(id)) return;
+        const checkedAt = inv.tools?.latest?.checkedAt ?? 0;
+        const stale = !checkedAt || Date.now() - checkedAt > HOST_TOOLS_STALE_REFRESH_MS;
+        const hostVer = bareVersionLabel(inv.hostVersion);
+        const lagsDesktop = Boolean(desktopVer && hostVer && compareVersions(desktopVer, hostVer) > 0);
+        if (stale || lagsDesktop) {
+          autoCheckedRef.current.add(id);
+          void fetchOne(id, true);
+        }
+      });
     }
   }, [fetchOne, ids]);
 
@@ -207,7 +220,7 @@ function HostToolCard({
   deviceVersionSeq: number | undefined;
   fleetRunning: boolean;
   fleetResult: FleetUpdateResult | undefined;
-  onRefresh: (activeCheck?: boolean) => Promise<void>;
+  onRefresh: (activeCheck?: boolean) => Promise<unknown>;
 }) {
   const toast = useToast();
   const [checking, setChecking] = useState(false);
@@ -312,6 +325,21 @@ function HostToolCard({
       hostId: host.id,
       hostName: host.name,
       targets: [id],
+      fromVersion: hostVer || host.version,
+      targetVersion: hostTargetVer,
+      onToast: toast,
+      runNonHostd: runNonHostdTargets,
+    });
+  };
+
+  /** Immediate force-install bypassing busy deferral for all outdated components on this host. */
+  const runHostForceUpdateNow = async () => {
+    const targets: HostToolId[] = outdatedIds.length > 0 ? outdatedIds : ["hostd"];
+    if (job?.running || hostUpgradeActive || fleetRunning) return;
+    await dispatchHostToolUpdate({
+      hostId: host.id,
+      hostName: host.name,
+      targets,
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
       onToast: toast,
@@ -539,6 +567,17 @@ function HostToolCard({
         >
           <StatusBadgeView badge={fleetBadge} />
           <span className="tool-host-fleet-msg">{effectiveFleetResult.message}</span>
+          {effectiveFleetResult.status === "deferred" ? (
+            <PocketButton
+              size="sm"
+              variant="primary"
+              data-testid={`host-force-update-btn-${host.id}`}
+              disabled={Boolean(job?.running) || hostUpgradeActive || fleetRunning}
+              onClick={() => void runHostForceUpdateNow()}
+            >
+              <span>立即强制更新</span>
+            </PocketButton>
+          ) : null}
         </div>
       ) : null}
 
@@ -584,6 +623,17 @@ function HostToolCard({
                   {guardView.deferredEntries.map((d) => d.label).join("、")}
                 </span>
               </span>
+              {effectiveFleetResult?.status !== "deferred" ? (
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  data-testid={`host-force-update-btn-${host.id}`}
+                  disabled={Boolean(job?.running) || hostUpgradeActive || fleetRunning}
+                  onClick={() => void runHostForceUpdateNow()}
+                >
+                  <span>立即强制更新</span>
+                </PocketButton>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -635,8 +685,10 @@ function HostToolCard({
  */
 export function ToolVersionsSection() {
   const toast = useToast();
+  const [suiteUpdating, setSuiteUpdating] = useState(false);
   const devices = liveStore.use((s) => s.devices);
-  const autoCheck = useClientConfig().update.autoCheck;
+  const updateCfg = useClientConfig().update;
+  const autoCheck = updateCfg.autoCheck;
   const fleetRunning = fleetUpdateStore.use((s) => s.running);
   const fleetResults = fleetUpdateStore.use((s) => s.results);
   const hostUpgrades = hostUpgradeStore.use((s) => s.byHost);
@@ -731,37 +783,129 @@ export function ToolVersionsSection() {
     if (feedback) toast(feedback.text, feedback.isError);
   };
 
+  /**
+   * Full-suite zero-lag sync ("全家桶全部更新"):
+   * 1. Force-refreshes Desktop release metadata (`refresh=1`) and runs live `tools.check` on EVERY online host.
+   * 2. Immediately updates ALL outdated components (`hc`, `herdr`, `app`, `uniflo`, `hostd`) on EVERY online host,
+   *    including legacy hosts and busy-deferred hosts without silently skipping them.
+   * 3. Starts Desktop App update download if a newer Desktop release exists.
+   */
+  const handleSuiteUpdateAll = async () => {
+    if (suiteUpdating || fleetRunning) return;
+    setSuiteUpdating(true);
+    try {
+      const desktopCheckPromise = checkForUpdate("manual", undefined, updateCfg.channel).catch(() => null);
+      const hostChecks = await Promise.all(
+        hosts.map(async (h) => ({
+          host: h,
+          inv: await refreshHost(h.id, true),
+        })),
+      );
+      const desktopInfo = await desktopCheckPromise;
+      const latestAppVer = desktopInfo?.latest || appVersion();
+
+      let updatedHosts = 0;
+      let updatedComponents = 0;
+      const errors: string[] = [];
+
+      for (const { host, inv } of hostChecks) {
+        if (!inv) continue;
+        const tools = inv.tools;
+        const hostTargetVer =
+          tools.latest?.hostd && compareVersions(tools.latest.hostd, latestAppVer) > 0
+            ? tools.latest.hostd
+            : latestAppVer;
+        const hostVer = bareVersionLabel(inv.hostVersion) || bareVersionLabel(host.version);
+        const targets = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
+        if (targets.length === 0) continue;
+        updatedHosts += 1;
+        updatedComponents += targets.length;
+        try {
+          await dispatchHostToolUpdate({
+            hostId: host.id,
+            hostName: host.name,
+            targets,
+            fromVersion: hostVer || host.version,
+            targetVersion: hostTargetVer,
+            onToast: () => {},
+            runNonHostd: async (nonHostdTargets) => {
+              await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 20_000 }, 30_000);
+            },
+          });
+          void refreshHost(host.id, false);
+        } catch (err) {
+          errors.push(`${host.name}: ${(err as Error).message || "更新失败"}`);
+        }
+      }
+
+      const desktopState = updateStore.get();
+      let startedDesktop = false;
+      if (desktopInfo?.hasUpdate && desktopState.installPhase === "idle") {
+        startedDesktop = true;
+        void startUpdateDownload();
+      }
+
+      if (errors.length > 0) {
+        toast(`全家桶同步部分失败：${errors.slice(0, 2).join("；")}`, true);
+      } else if (updatedHosts === 0 && !startedDesktop) {
+        toast("全家桶所有端与组件均已是最新版本");
+      } else {
+        const parts: string[] = [];
+        if (startedDesktop && desktopInfo?.latest) parts.push(`桌面端 v${desktopInfo.latest}`);
+        if (updatedHosts > 0) parts.push(`${updatedHosts} 台电脑共 ${updatedComponents} 项组件`);
+        toast(`已启动全家桶同步更新：${parts.join(" + ")}`);
+      }
+    } finally {
+      setSuiteUpdating(false);
+    }
+  };
+
   return (
     <>
       <div className="between wrap" style={{ gap: 8, alignItems: "center" }}>
         <SetHeading>电脑端组件（hc、Herdr、uniflo）</SetHeading>
-        {fleetRunning || fleetOutdated.length > 1 ? (
-          <PocketButton
-            size="sm"
-            variant="primary"
-            disabled={fleetRunning || guardedFleetOutdated.length === 0}
-            data-testid="fleet-update-all-btn"
-            title={
-              fleetRunning
-                ? "安全批量更新正在按金丝雀与每批最多 3 台的节奏执行"
-                : guardedFleetOutdated.length === 0
-                  ? "所有待更新电脑均为旧版后台，请先手动升级后台服务"
-                  : legacyFleetOutdated.length > 0
-                    ? `先验证 1 台金丝雀，通过后每批最多 3 台；${legacyFleetOutdated.length} 台旧版后台将自动跳过并标记为不支持`
-                    : "先验证 1 台金丝雀，通过后每批最多 3 台；任一失败将暂停后续批次"
-            }
-            onClick={() => void handleUpdateAllHosts()}
-          >
-            <ArrowUpCircle size={12.5} className={fleetRunning ? "pk-spin" : undefined} />
-            <span>
-              {fleetRunning
-                ? "正在分批安全更新…"
-                : legacyFleetOutdated.length > 0 && guardedFleetOutdated.length > 0
-                  ? `一键更新全部设备 (${guardedFleetOutdated.length}/${fleetOutdated.length} 台)`
-                  : `一键更新全部设备 (${fleetOutdated.length} 台)`}
-            </span>
-          </PocketButton>
-        ) : null}
+        <div className="row wrap" style={{ gap: 6 }}>
+          {hosts.length > 0 ? (
+            <PocketButton
+              size="sm"
+              variant="primary"
+              disabled={suiteUpdating || fleetRunning}
+              data-testid="suite-update-all-btn"
+              title="强制拉取最新上游版本，并立即同步更新桌面端与全部在线电脑的 hostd、hc、Herdr、uniflo（含旧版与已延后主机）"
+              onClick={() => void handleSuiteUpdateAll()}
+            >
+              <RefreshCw size={12.5} className={suiteUpdating ? "pk-spin" : undefined} />
+              <span>{suiteUpdating ? "全家桶同步更新中…" : "全家桶全部更新"}</span>
+            </PocketButton>
+          ) : null}
+          {fleetRunning || fleetOutdated.length > 1 ? (
+            <PocketButton
+              size="sm"
+              variant="soft"
+              disabled={fleetRunning || suiteUpdating || guardedFleetOutdated.length === 0}
+              data-testid="fleet-update-all-btn"
+              title={
+                fleetRunning
+                  ? "安全批量更新正在按金丝雀与每批最多 3 台的节奏执行"
+                  : guardedFleetOutdated.length === 0
+                    ? "所有待更新电脑均为旧版后台，请先手动升级后台服务"
+                    : legacyFleetOutdated.length > 0
+                      ? `先验证 1 台金丝雀，通过后每批最多 3 台；${legacyFleetOutdated.length} 台旧版后台将自动跳过并标记为不支持`
+                      : "先验证 1 台金丝雀，通过后每批最多 3 台；任一失败将暂停后续批次"
+              }
+              onClick={() => void handleUpdateAllHosts()}
+            >
+              <ArrowUpCircle size={12.5} className={fleetRunning ? "pk-spin" : undefined} />
+              <span>
+                {fleetRunning
+                  ? "正在分批安全更新…"
+                  : legacyFleetOutdated.length > 0 && guardedFleetOutdated.length > 0
+                    ? `一键更新全部设备 (${guardedFleetOutdated.length}/${fleetOutdated.length} 台)`
+                    : `一键更新全部设备 (${fleetOutdated.length} 台)`}
+              </span>
+            </PocketButton>
+          ) : null}
+        </div>
       </div>
 
       {banner ? (

@@ -31,6 +31,15 @@ export type AcpHarnessId =
   | "mimocode"
   | "pi"
   | "dsh"
+  | "codebuddy"
+  | "workbuddy"
+  | "droid"
+  | "amp"
+  | "kiro"
+  | "cline"
+  | "auggie"
+  | "copilot"
+  | "iflow"
   | "qwen"
   | "goose"
   | "antigravity"
@@ -45,6 +54,8 @@ export interface AcpHarnessConfig {
   command: string;
   args?: readonly string[];
   alternates?: readonly AcpCommandSpec[];
+  /** Optional home subdirectory (e.g. `.workbuddy`) required to consider this harness installed. */
+  requiresHomeSubdir?: string;
   builtinBridge?: {
     kind: BuiltinAcpBridgeKind;
     cliCandidates: readonly string[];
@@ -118,6 +129,34 @@ export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
     builtinBridge: { kind: "pi-cli", cliCandidates: ["pi"] },
   },
   { id: "dsh", label: "DSH", command: "dsh", args: ["--profile", "acp"], alternates: [{ command: "dsh", args: ["acp"] }] },
+  {
+    id: "codebuddy",
+    label: "CodeBuddy",
+    command: "codebuddy",
+    args: ["--acp"],
+    alternates: [{ command: "cbc", args: ["--acp"] }],
+  },
+  {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    command: "codebuddy",
+    args: ["--acp"],
+    alternates: [{ command: "cbc", args: ["--acp"] }],
+    requiresHomeSubdir: ".workbuddy",
+  },
+  { id: "droid", label: "Factory Droid", command: "droid", args: ["exec", "--output-format", "acp"] },
+  { id: "amp", label: "Amp", command: "amp", args: ["--acp"] },
+  {
+    id: "kiro",
+    label: "Kiro",
+    command: "kiro-cli",
+    args: ["acp"],
+    alternates: [{ command: "kiro", args: ["acp"] }],
+  },
+  { id: "cline", label: "Cline", command: "cline", args: ["--acp"] },
+  { id: "auggie", label: "Auggie", command: "auggie", args: ["--acp"] },
+  { id: "copilot", label: "GitHub Copilot", command: "copilot", args: ["--acp"] },
+  { id: "iflow", label: "iFlow CLI", command: "iflow", args: ["--experimental-acp"] },
   { id: "qwen", label: "Qwen Code", command: "qwen", args: ["--acp"] },
   { id: "goose", label: "Goose", command: "goose", args: ["acp"] },
   { id: "antigravity", label: "Antigravity", command: "agy", args: ["acp"], alternates: [{ command: "antigravity-acp" }] },
@@ -617,6 +656,11 @@ function finalizeHarnessLaunchEnv(
   if (config.id === "omp" && !env.PI_NO_PTY) {
     env.PI_NO_PTY = "1";
   }
+  if (config.id === "workbuddy") {
+    const wbHome = join(env.HOME || env.USERPROFILE || homedir(), ".workbuddy");
+    if (!env.CODEBUDDY_CONFIG_DIR) env.CODEBUDDY_CONFIG_DIR = wbHome;
+    if (!env.WORKBUDDY_CONFIG_DIR) env.WORKBUDDY_CONFIG_DIR = wbHome;
+  }
   if (resolved.displayArgs.includes("(builtin-acp)")) {
     if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
     else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
@@ -636,6 +680,12 @@ export function resolveHarnessExecutable(
       displayCommand: config.command,
       displayArgs: [...(config.args ?? [])],
     };
+  }
+  if (config.requiresHomeSubdir) {
+    const baseHome = env.HOME || env.USERPROFILE || homedir();
+    if (!baseHome || !existsSync(join(baseHome, config.requiresHomeSubdir))) {
+      return null;
+    }
   }
   const includeSystemBins = deps.env === undefined;
   const candidates: AcpCommandSpec[] = [
@@ -849,6 +899,222 @@ function prepareIsolatedProbeArgs(
   return { args: [...baseArgs] };
 }
 
+/**
+ * Parses configured providers and models from DeepSeek Harness (`$DSH_HOME/settings.yaml`
+ * or `~/.dsh/settings.yaml`) when `dsh --profile acp` does not advertise `availableModels`
+ * in `session/new`. Never reads or returns API keys.
+ */
+export function parseDshSettingsYamlModels(rawYaml: string, limit: number): AcpModelOption[] {
+  if (!rawYaml || !rawYaml.trim()) return [];
+  const lines = rawYaml.split(/\r?\n/);
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  const unquote = (s: string) => {
+    const t = s.trim();
+    if ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'"))) {
+      return t.slice(1, -1).trim();
+    }
+    return t.replace(/\s+#.*$/, "").trim();
+  };
+
+  let inProviders = false;
+  let providersIndent = -1;
+  let providerName = "";
+  let providerIndent = -1;
+  let inModels = false;
+  let inEfforts = false;
+  let effortsIndent = -1;
+  let cur: { id: string; name?: string; efforts: string[] } | null = null;
+
+  const flushCur = () => {
+    if (!cur || !cur.id || out.length >= limit) {
+      cur = null;
+      return;
+    }
+    const fullId = providerName && !cur.id.startsWith(`${providerName}/`)
+      ? `${providerName}/${cur.id}`
+      : cur.id;
+    if (!seen.has(fullId)) {
+      seen.add(fullId);
+      const levels = cur.efforts.filter((e) => e !== "off" && e !== "none");
+      out.push({
+        id: fullId,
+        label: cur.name || cur.id,
+        ...(providerName ? { description: providerName } : {}),
+        ...(levels.length > 0 ? { thinkingLevels: levels } : {}),
+      });
+    }
+    cur = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (/^providers\s*:\s*$/.test(trimmed)) {
+      flushCur();
+      inProviders = true;
+      providersIndent = indent;
+      providerName = "";
+      providerIndent = -1;
+      inModels = false;
+      inEfforts = false;
+      continue;
+    }
+    if (!inProviders) continue;
+    if (indent <= providersIndent && !trimmed.startsWith("-")) {
+      flushCur();
+      inProviders = false;
+      providerName = "";
+      inModels = false;
+      inEfforts = false;
+      continue;
+    }
+
+    if (inEfforts && indent <= effortsIndent) {
+      inEfforts = false;
+    }
+    if (inEfforts && cur) {
+      const m = /^["']?([a-zA-Z0-9_-]+)["']?\s*:/.exec(trimmed);
+      if (m?.[1]) {
+        const eff = m[1].toLowerCase();
+        if (!cur.efforts.includes(eff)) cur.efforts.push(eff);
+      }
+      continue;
+    }
+
+    const keyMatch = /^([a-zA-Z0-9._-]+)\s*:\s*(.*)$/.exec(trimmed);
+    if (keyMatch && !trimmed.startsWith("-")) {
+      const key = keyMatch[1]!;
+      const rest = keyMatch[2]!.trim();
+      if ((providerIndent === -1 || indent === providerIndent) && rest === "") {
+        flushCur();
+        providerIndent = indent;
+        providerName = key;
+        inModels = false;
+        inEfforts = false;
+        continue;
+      }
+      if (providerName && indent > providerIndent) {
+        if (key === "models" && rest === "") {
+          flushCur();
+          inModels = true;
+          inEfforts = false;
+          continue;
+        }
+        if (inModels && cur) {
+          if (key === "id" || key === "model") cur.id = unquote(rest);
+          else if (key === "name") cur.name = unquote(rest);
+          else if (key === "reasoningEfforts") {
+            inEfforts = true;
+            effortsIndent = indent;
+          }
+          continue;
+        }
+      }
+    }
+
+    if (providerName && inModels && trimmed.startsWith("-")) {
+      flushCur();
+      const body = trimmed.slice(1).trim();
+      const idMatch = /^(?:id|model)\s*:\s*(.+)$/.exec(body);
+      if (idMatch) {
+        cur = { id: unquote(idMatch[1]!), efforts: [] };
+      } else if (body && !body.includes(":")) {
+        cur = { id: unquote(body), efforts: [] };
+      } else {
+        cur = { id: "", efforts: [] };
+      }
+    }
+  }
+  flushCur();
+  return out;
+}
+
+/**
+ * Parses CodeBuddy / WorkBuddy local `models.json` arrays as a fallback when ACP `session/new`
+ * cannot enumerate models. Never reads or emits API keys.
+ */
+export function parseBuddyModelsJson(rawJson: string, limit: number): AcpModelOption[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const items = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).models)
+      ? ((parsed as Record<string, unknown>).models as unknown[])
+      : [];
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    if (out.length >= limit) break;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+    const vendor = typeof item.vendor === "string" && item.vendor.trim() ? item.vendor.trim() : undefined;
+    const isDefault = item.isDefault === true || item.default === true || item.selected === true;
+    out.push({
+      id,
+      label,
+      ...(vendor ? { description: vendor } : {}),
+      ...(isDefault ? { isDefault: true } : {}),
+      ...(item.supportsReasoning === true ? { thinkingLevels: ["low", "medium", "high"] } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Builds a minimal Cordis patch overlay overriding `@deepseek-ai/dsh-acp`'s configured
+ * `provider` and `model` when the user selects a specific model on DSH.
+ */
+export function buildDshModelPatchYaml(modelSpec: string, effort?: string): string {
+  const clean = modelSpec.trim();
+  const slash = clean.indexOf("/");
+  const provider = slash > 0 ? clean.slice(0, slash).trim() : "";
+  const model = slash > 0 ? clean.slice(slash + 1).trim() : clean;
+  const lines = [
+    "- id: acp",
+    "  config:",
+    ...(provider ? [`    provider: ${JSON.stringify(provider)}`] : []),
+    `    model: ${JSON.stringify(model)}`,
+    ...(effort?.trim() ? [`    reasoningEffort: ${JSON.stringify(effort.trim())}`] : []),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function prepareDshLaunchPatch(
+  config: AcpHarnessConfig,
+  args: string[],
+  model?: string,
+  effort?: string,
+): { args: string[]; cleanup?: () => void } {
+  if (config.id !== "dsh" || !model?.trim()) return { args };
+  const dir = mkdtempSync(join(tmpdir(), "hp-dsh-patch-"));
+  if (process.platform !== "win32") chmodSync(dir, POSIX_PRIVATE_DIR_MODE);
+  const patchPath = join(dir, "model.patch.yml");
+  writeFileSync(patchPath, buildDshModelPatchYaml(model, effort), { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+  return {
+    args: [...args, "--patch", patchPath],
+    cleanup: () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    },
+  };
+}
+
 async function launch(
   config: AcpHarnessConfig,
   cwd: string,
@@ -858,7 +1124,8 @@ async function launch(
   probe = false,
   system?: string,
   preResolved?: PreparedHarnessLaunch,
-): Promise<{ wire: AcpWire; injectedSystem?: string; cleanup?: () => void }> {
+  launchModel?: { model?: string; effort?: string },
+): Promise<{ wire: AcpWire; injectedSystem?: string; cliModel?: string; cleanup?: () => void }> {
   let env: NodeJS.ProcessEnv;
   let resolved: ResolvedHarnessExecutable;
   if (preResolved) {
@@ -882,10 +1149,21 @@ async function launch(
     config.id === "omp" && !resolved.displayArgs.includes("(builtin-acp)")
       ? buildOmpLaunchArgs(resolved.args, probe, system)
       : { args: resolved.args, injectedSystem: undefined };
+  const dshPrep =
+    !probe && !deps.spawn && config.id === "dsh" && launchModel?.model?.trim()
+      ? prepareDshLaunchPatch(config, ompPrep.args, launchModel.model, launchModel.effort)
+      : { args: ompPrep.args, cleanup: undefined };
   const isolated =
     probe && !deps.spawn && !resolved.displayArgs.includes("(builtin-acp)")
-      ? prepareIsolatedProbeArgs(config, ompPrep.args, env)
-      : { args: ompPrep.args };
+      ? prepareIsolatedProbeArgs(config, dshPrep.args, env)
+      : { args: dshPrep.args };
+  const combinedCleanup =
+    dshPrep.cleanup || isolated.cleanup
+      ? () => {
+          dshPrep.cleanup?.();
+          isolated.cleanup?.();
+        }
+      : undefined;
   try {
     const child = (deps.spawn ?? spawn)(resolved.bin, isolated.args, {
       cwd: isolated.cwdOverride ?? cwd,
@@ -895,9 +1173,14 @@ async function launch(
       windowsHide: true,
       detached: process.platform !== "win32",
     });
-    return { wire: new AcpWire(child, limits), injectedSystem: ompPrep.injectedSystem, cleanup: isolated.cleanup };
+    return {
+      wire: new AcpWire(child, limits),
+      injectedSystem: ompPrep.injectedSystem,
+      cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
+      cleanup: combinedCleanup,
+    };
   } catch {
-    isolated.cleanup?.();
+    combinedCleanup?.();
     throw new Failure("harness_unavailable");
   }
 }
@@ -1485,6 +1768,34 @@ async function probeCliModelsFallback(
     const out = await runCliCommandText(bin, ["models"], env, signal);
     return parseCursorModelsTextOutput(out, limit);
   }
+  if (config.id === "dsh") {
+    const dshHome = env.DSH_HOME?.trim() || join(env.HOME || env.USERPROFILE || homedir(), ".dsh");
+    const settingsPath = join(dshHome, "settings.yaml");
+    if (existsSync(settingsPath)) {
+      try {
+        return parseDshSettingsYamlModels(readFileSync(settingsPath, "utf8"), limit);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  if (config.id === "workbuddy" || config.id === "codebuddy") {
+    const userHome = env.HOME || env.USERPROFILE || homedir();
+    const dir =
+      config.id === "workbuddy"
+        ? env.WORKBUDDY_CONFIG_DIR?.trim() || env.CODEBUDDY_CONFIG_DIR?.trim() || join(userHome, ".workbuddy")
+        : env.CODEBUDDY_CONFIG_DIR?.trim() || join(userHome, ".codebuddy");
+    const modelsPath = join(dir, "models.json");
+    if (existsSync(modelsPath)) {
+      try {
+        return parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
   return [];
 }
 
@@ -1542,6 +1853,8 @@ class AcpSession {
   private defaultModel?: string;
   private system?: string;
   private readonly cliInjectedSystem?: string;
+  private readonly cliPinnedModel?: string;
+  private readonly launchCleanup?: () => void;
   private closing?: Promise<void>;
   private config: Json[] = [];
   private models: Json = {};
@@ -1550,17 +1863,31 @@ class AcpSession {
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
 
-  constructor(config: AcpHarnessConfig, cwd: string, wire: AcpWire, cliInjectedSystem?: string) {
+  constructor(
+    config: AcpHarnessConfig,
+    cwd: string,
+    wire: AcpWire,
+    cliInjectedSystem?: string,
+    cliPinnedModel?: string,
+    launchCleanup?: () => void,
+  ) {
     this.wire = wire;
     this.harness = config.id;
     this.cwd = cwd;
     this.cliInjectedSystem = cliInjectedSystem;
+    this.cliPinnedModel = cliPinnedModel;
+    this.launchCleanup = launchCleanup;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
   get canLoad() { return this.capabilities.loadSession === true; }
   get canResume() { return this.supports("resume"); }
   get closed() { return !!this.closing || this.wire.dead; }
+  needsCliModelChange(model?: string) {
+    if (this.harness !== "dsh") return false;
+    const requested = model?.trim() || undefined;
+    return requested !== this.cliPinnedModel;
+  }
   needsSystemChange(system?: string) {
     const canInject =
       this.supports("systemPrompt") ||
@@ -1657,6 +1984,7 @@ class AcpSession {
           this.wire.limits.shutdownGraceMs).catch(() => {});
       }
       await this.wire.close();
+      this.launchCleanup?.();
     })();
     return this.closing;
   }
@@ -2452,16 +2780,39 @@ export class AcpAssistantRunner {
     const key = savedKey({ cwd, sessionKey, harness });
     const sessionId = request.sessionId ?? this.sessions.get(key)?.sessionId;
     let session = slot.session;
-    if (session && (session.closed || session.needsSystemChange(request.system) || session.harness !== harness ||
-        (sessionId && sessionId !== session.sessionId))) {
+    if (
+      session &&
+      (session.closed ||
+        session.needsSystemChange(request.system) ||
+        session.needsCliModelChange(request.model) ||
+        session.harness !== harness ||
+        (sessionId && sessionId !== session.sessionId))
+    ) {
       await session.close();
       delete slot.session;
       session = undefined;
     }
     if (signal.aborted) throw new Failure("cancelled");
     if (!session) {
-      const launched = await launch(config, cwd, this.deps, this.limits, signal, false, request.system);
-      session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
+      const launched = await launch(
+        config,
+        cwd,
+        this.deps,
+        this.limits,
+        signal,
+        false,
+        request.system,
+        undefined,
+        { model: request.model, effort: request.effort },
+      );
+      session = new AcpSession(
+        config,
+        cwd,
+        launched.wire,
+        launched.injectedSystem,
+        launched.cliModel,
+        launched.cleanup,
+      );
       slot.session = session;
       await session.initialize(signal);
       await session.open(signal, sessionId, request.system);

@@ -122,6 +122,9 @@ import { PortalManager } from "./portal/index.ts";
 import {
   ActionChainValidationError,
   cancelHostActionChain,
+  discoverHostActionChainModels,
+  probeHostActionChainBackend,
+  resolveLocalActionChainApiKey,
   runHostActionChain,
 } from "./actionChain/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
@@ -8354,9 +8357,16 @@ export class Host {
       this.writable();
       try {
         const cuEngine = isComputerUseEnabled() ? getResidentComputerUseEngine() : undefined;
-        return await runHostActionChain(p, {
+        // Strip transient `_apiKey` forwarded by trusted Relay before passing params to executor/logs.
+        const rawObj = p && typeof p === "object" ? ({ ...(p as unknown as Record<string, unknown>) }) : {};
+        const transientApiKey = typeof rawObj._apiKey === "string" ? rawObj._apiKey : undefined;
+        delete rawObj._apiKey;
+        const cleanParams = rawObj as unknown as typeof p;
+        const resolved = resolveLocalActionChainApiKey(cleanParams?.backend, { apiKey: transientApiKey });
+        return await runHostActionChain(cleanParams, {
           capture: this.portal.capture,
           cuEngine,
+          apiKey: resolved.apiKey || undefined,
         });
       } catch (err) {
         if (err instanceof ActionChainValidationError) {
@@ -8368,6 +8378,25 @@ export class Host {
     "actionChain.cancel": async (p) => {
       this.writable();
       return cancelHostActionChain(p?.runId);
+    },
+    "actionChain.discover": async () => {
+      return await discoverHostActionChainModels();
+    },
+    "actionChain.probe": async (p) => {
+      if (!p || typeof p !== "object" || !p.backend) {
+        throw new RpcFailure("bad_request", "backend 参数必填");
+      }
+      try {
+        return await probeHostActionChainBackend(p.backend, {
+          apiKey: typeof p.apiKey === "string" ? p.apiKey : undefined,
+          timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+        });
+      } catch (err) {
+        if (err instanceof ActionChainValidationError) {
+          throw new RpcFailure("bad_request", err.message);
+        }
+        throw err;
+      }
     },
     "restore.settings.get": async () => {
       syncRestoreSettings(this.opts.config, this.opts.configPath);

@@ -7,6 +7,7 @@ import {
   ACTION_CHAIN_DESKTOP_BENCHMARK,
   ACTION_CHAIN_PLUGIN_ID,
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
+  ACTION_CHAIN_QUICK_PRESETS,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
@@ -24,7 +25,13 @@ import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
-import { loadAssistant, updateActionChainSettings, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
+import {
+  loadAssistant,
+  probeActionChainBackend,
+  updateActionChainSettings,
+  updateAssistantPlugins,
+  useAssistant,
+} from "../../lib/assistant";
 import {
   DEFAULT_MOBILE_THEME_ID,
   MOBILE_BUILTIN_ACTION_CHAIN_PACK,
@@ -177,6 +184,8 @@ export default function PluginsScreen() {
   const loaded = useAssistant((s) => s.loaded);
   const actionChainEnabled = useAssistant((s) => s.actionChainEnabled);
   const actionChainBackend = useAssistant((s) => s.actionChainBackend);
+  const actionChainHasApiKey = useAssistant((s) => s.actionChainHasApiKey);
+  const actionChainKeyPreview = useAssistant((s) => s.actionChainKeyPreview);
 
   const ext = useExtensions();
   const [tab, setTab] = useState<MarketTab>(() => parseTabParam(params.tab));
@@ -196,8 +205,11 @@ export default function PluginsScreen() {
   const [acModel, setAcModel] = useState(initialAcDraft.model);
   const [acBaseUrl, setAcBaseUrl] = useState(initialAcDraft.baseUrl);
   const [acKeyEnv, setAcKeyEnv] = useState(initialAcDraft.apiKeyEnv);
+  const [acApiKey, setAcApiKey] = useState("");
   const [acError, setAcError] = useState<string | null>(null);
   const [acSaving, setAcSaving] = useState(false);
+  const [acProbing, setAcProbing] = useState(false);
+  const [acProbeNote, setAcProbeNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [acChecks, setAcChecks] = useState<ActionChainSelfCheckResult[] | null>(null);
 
   useEffect(() => {
@@ -598,7 +610,12 @@ export default function PluginsScreen() {
       if (!ext.installedPlugins.some((inst) => inst.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
         ext.installBuiltinPlugin(MOBILE_BUILTIN_ACTION_CHAIN_PACK);
       }
-      await updateActionChainSettings({ actionChainBackend: validated.backend });
+      const cleanKey = acApiKey.trim();
+      await updateActionChainSettings({
+        actionChainBackend: validated.backend,
+        ...(cleanKey ? { actionChainApiKey: cleanKey } : {}),
+      });
+      if (cleanKey) setAcApiKey("");
       setToast("已保存行动链决策模型参数");
     } catch (e) {
       const msg = (e as Error).message || "保存失败";
@@ -606,6 +623,37 @@ export default function PluginsScreen() {
       setToast(msg);
     } finally {
       setAcSaving(false);
+    }
+  };
+
+  const handleProbeActionChain = async () => {
+    const validated = validateActionChainBackendDraft(
+      { provider: acProvider, model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+      actionChainBackend,
+    );
+    if (!validated.ok) {
+      setAcError(validated.message);
+      setToast(validated.message);
+      return;
+    }
+    setAcError(null);
+    setAcProbing(true);
+    try {
+      const res = await probeActionChainBackend({
+        backend: validated.backend,
+        ...(acApiKey.trim() ? { apiKey: acApiKey.trim() } : {}),
+      });
+      const text = res.ok
+        ? `连通正常 · ${res.latencyMs}ms${res.model ? ` · ${res.model}` : ""}`
+        : res.error || "连通测试未通过";
+      setAcProbeNote({ ok: res.ok, text });
+      setToast(text);
+    } catch (e) {
+      const msg = (e as Error).message || "连通测试失败";
+      setAcProbeNote({ ok: false, text: msg });
+      setToast(msg);
+    } finally {
+      setAcProbing(false);
     }
   };
 
@@ -1206,6 +1254,25 @@ export default function PluginsScreen() {
           </Card>
 
           <Card style={{ padding: space.md, gap: space.md }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>一键快速接入</Text>
+            <PocketChips>
+              {ACTION_CHAIN_QUICK_PRESETS.map((preset) => (
+                <PocketChip
+                  key={preset.id}
+                  label={preset.label}
+                  on={acProvider === preset.provider && (preset.model ? acModel === preset.model : true)}
+                  onPress={() => {
+                    setAcProvider(preset.provider);
+                    if (preset.model) setAcModel(preset.model);
+                    if (preset.baseUrl) setAcBaseUrl(preset.baseUrl);
+                    setAcKeyEnv(preset.apiKeyEnv);
+                    setAcError(null);
+                    setAcProbeNote(null);
+                    setToast(`已填入「${preset.label}」模板`);
+                  }}
+                />
+              ))}
+            </PocketChips>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>决策模型与协议设置</Text>
             <Field title="决策协议">
               <PocketChips>
@@ -1244,21 +1311,47 @@ export default function PluginsScreen() {
                 autoCapitalize="none"
               />
             </Field>
-            <Field title="凭据环境变量名" hint="仅保存大写环境变量名，严禁填写明文密钥">
+            <Field title="凭据环境变量名（可选）" hint="仅保存大写环境变量名，严禁填写明文密钥">
               <Input
                 value={acKeyEnv}
                 onChangeText={(v) => {
                   setAcKeyEnv(v);
                   setAcError(null);
                 }}
-                placeholder="例如 DECISION_API_KEY"
+                placeholder="例如 GEMINI_API_KEY / DECISION_API_KEY"
                 autoCapitalize="characters"
+              />
+            </Field>
+            <Field
+              title={actionChainHasApiKey ? `API Key（已加密保存${actionChainKeyPreview ? ` ${actionChainKeyPreview}` : ""}）` : "API Key（加密同步，可选）"}
+              hint="经中继加密保存并全端同步，不以明文回传"
+            >
+              <Input
+                value={acApiKey}
+                onChangeText={(v) => {
+                  setAcApiKey(v);
+                  setAcError(null);
+                }}
+                placeholder={actionChainHasApiKey ? "留空保持原密钥，输入新值可覆盖" : "粘贴 API Key 或留空使用本机环境"}
+                autoCapitalize="none"
+                secureTextEntry
               />
             </Field>
             {acError ? (
               <Text style={{ color: p.error, fontSize: 12.5 }}>{acError}</Text>
             ) : null}
-            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+            {acProbeNote ? (
+              <Text style={{ color: acProbeNote.ok ? p.accentText : p.error, fontSize: 12.5 }}>{acProbeNote.text}</Text>
+            ) : null}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                loading={acProbing}
+                onPress={() => void handleProbeActionChain()}
+              >
+                <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>测试连通</Text>
+              </PocketButton>
               <PocketButton
                 size="sm"
                 variant="primary"

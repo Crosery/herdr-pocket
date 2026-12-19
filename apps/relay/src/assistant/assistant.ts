@@ -30,6 +30,9 @@ import {
   noticeIdentity,
   sanitizeAssistantBusyLabel,
   sanitizeDecisionBackendConfig,
+  type ActionChainDiscoveredModel,
+  type ActionChainDiscoverResult,
+  type ActionChainProbeResult,
   type DecisionBackendConfig,
   type LiveAvatarRigConfigV1,
   type AcpPromptStreamEvent,
@@ -261,6 +264,13 @@ export interface AssistantOptions {
   memoryMesh?: MemoryMeshStore;
   /** Resolves live multi-provider web search / fetch configuration. */
   webSearch?: () => WebSearchConfig;
+  /** Sealed action-chain API key & assistant provider secret reuse (never exposed in plaintext). */
+  actionChainSecrets?: {
+    getKey(): { hasKey: boolean; preview?: string; secret?: string };
+    setKey(plain: string | null): void;
+    listAssistantModels(): ActionChainDiscoveredModel[];
+    getProviderKey(providerId: string): string | undefined;
+  };
   /** Text model; without it the assistant explains that it is not set up. */
   llm?: Llm;
   /** Optional dedicated background sub-assistant ("从助理") model client. */
@@ -1829,6 +1839,7 @@ export class Assistant {
     const teaHouseEnabled = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const actionChainBackend = sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND));
+    const actionChainKey = this.opts.actionChainSecrets?.getKey();
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1842,6 +1853,12 @@ export class Assistant {
       ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
       ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
       ...(actionChainBackend ? { actionChainBackend } : {}),
+      ...(actionChainKey?.hasKey
+        ? {
+            actionChainHasApiKey: true,
+            ...(actionChainKey.preview ? { actionChainKeyPreview: actionChainKey.preview } : {}),
+          }
+        : {}),
     };
   }
 
@@ -1868,6 +1885,7 @@ export class Assistant {
       teaHouseEnabled?: boolean;
       actionChainEnabled?: boolean;
       actionChainBackend?: DecisionBackendConfig | null;
+      actionChainApiKey?: string | null;
     },
     by: string,
   ): AssistantSettings {
@@ -2010,6 +2028,15 @@ export class Assistant {
         appearanceChanged = true;
       }
     }
+    if (patch.actionChainApiKey !== undefined && this.opts.actionChainSecrets) {
+      const nextRaw = patch.actionChainApiKey === null ? null : patch.actionChainApiKey.trim() || null;
+      this.opts.actionChainSecrets.setKey(nextRaw);
+      this.event({
+        kind: "settings",
+        msg: `actionChainApiKey ${nextRaw ? "updated" : "cleared"} (by ${by})`,
+      });
+      appearanceChanged = true;
+    }
     const nextSettings = this.settings();
     if (behaviorChanged) {
       this.host.toViewers({ type: "assistant_reset" });
@@ -2018,6 +2045,113 @@ export class Assistant {
       this.host.toViewers({ type: "assistant_settings", settings: nextSettings, by });
     }
     return nextSettings;
+  }
+
+  resolveActionChainApiKey(backend?: DecisionBackendConfig | null, explicitKey?: string): string | undefined {
+    const direct = explicitKey?.trim();
+    if (direct) return direct;
+    const secrets = this.opts.actionChainSecrets;
+    if (!secrets) return undefined;
+    const src = backend?.localAuthSource?.trim();
+    if (src && src.startsWith("assistant:")) {
+      const provKey = secrets.getProviderKey(src.slice("assistant:".length));
+      if (provKey) return provKey;
+    }
+    const sealed = secrets.getKey().secret;
+    if (sealed) return sealed;
+    if (backend?.provider === "gemini_decisions") {
+      return secrets.getProviderKey("gemini");
+    }
+    return undefined;
+  }
+
+  async discoverActionChainModels(deviceId?: string): Promise<ActionChainDiscoverResult> {
+    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
+    const chosen =
+      (deviceId?.trim() ? hosts.find((h) => h.id === deviceId.trim()) : undefined) ?? hosts[0];
+
+    const merged: ActionChainDiscoveredModel[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (item: ActionChainDiscoveredModel) => {
+      const key = `${item.provider}|${item.model.toLowerCase()}|${(item.baseUrl ?? "").toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push(item);
+    };
+
+    let hasProxy = false;
+    if (chosen) {
+      try {
+        const res = (await this.ask(
+          chosen.id,
+          "actionChain.discover" as RpcMethod,
+          {} as never,
+          6_000,
+        )) as ActionChainDiscoverResult | undefined;
+        if (res && Array.isArray(res.models)) {
+          hasProxy = Boolean(res.hasProxy);
+          for (const m of res.models) pushUnique(m);
+        }
+      } catch {
+        // Older hostd without `actionChain.discover` still surfaces Relay assistant candidates.
+      }
+    }
+
+    const assistantModels = this.opts.actionChainSecrets?.listAssistantModels() ?? [];
+    for (const m of assistantModels) pushUnique(m);
+
+    merged.sort((a, b) => Number(b.ready) - Number(a.ready));
+    return {
+      ...(chosen ? { hostId: chosen.id, hostName: chosen.name } : {}),
+      models: merged,
+      hasProxy,
+    };
+  }
+
+  async probeActionChainBackend(opts: {
+    deviceId?: string;
+    backend: DecisionBackendConfig;
+    apiKey?: string;
+    timeoutMs?: number;
+  }): Promise<ActionChainProbeResult> {
+    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
+    const chosen =
+      (opts.deviceId?.trim() ? hosts.find((h) => h.id === opts.deviceId!.trim()) : undefined) ?? hosts[0];
+    if (!chosen) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        provider: opts.backend.provider,
+        model: opts.backend.model,
+        error: "当前没有在线的电脑端 hostd，请先确认宿主机在线",
+      };
+    }
+    const resolvedKey = this.resolveActionChainApiKey(opts.backend, opts.apiKey);
+    const timeoutMs = Math.max(1_500, Math.min(20_000, opts.timeoutMs ?? 6_500));
+    try {
+      return (await this.ask(
+        chosen.id,
+        "actionChain.probe" as RpcMethod,
+        {
+          backend: opts.backend,
+          ...(resolvedKey ? { apiKey: resolvedKey } : {}),
+          timeoutMs,
+        } as never,
+        timeoutMs + 3_000,
+      )) as ActionChainProbeResult;
+    } catch (err) {
+      const msg = (err as Error).message || "宿主机连通测试失败";
+      const friendly = /unknown method|unsupported/i.test(msg)
+        ? `电脑「${chosen.name}」的 hostd 版本较旧，升级至最新版后即可在线测试连通`
+        : msg;
+      return {
+        ok: false,
+        latencyMs: 0,
+        provider: opts.backend.provider,
+        model: opts.backend.model,
+        error: friendly,
+      };
+    }
   }
 
   private event(e: EventInput): void {
@@ -3323,13 +3457,20 @@ export class Assistant {
           toolSpan.end("error", e);
         }
         const elapsedMs = Math.max(1, Date.now() - t0);
+        const inputBrief = argSummary(input);
+        const outBrief = clip(oneLine(out), 220);
+        const traceDetail = isError
+          ? outBrief
+          : [inputBrief && inputBrief !== "{}" ? `参数: ${clip(inputBrief, 180)}` : "", outBrief ? `结果: ${outBrief}` : ""]
+              .filter(Boolean)
+              .join("\n") || undefined;
         upsertTraceStep({
           id: stepTraceId,
           title: step || runningTitle,
           kind: toolMod,
           status: isError ? "error" : "done",
           durationMs: elapsedMs,
-          ...(isError ? { detail: clip(oneLine(out), 120) } : {}),
+          ...(traceDetail ? { detail: traceDetail } : {}),
         });
         if (reportBusy && !traceSteps.some((s) => s.status === "running")) {
           this.setBusy(true, "正在分析结果，规划下一步…");
@@ -3773,6 +3914,30 @@ export class Assistant {
 
   private describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
     const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";
+    if (name === "browser_act") {
+      const op = typeof input.op === "string" ? input.op.trim().toLowerCase() : "";
+      if (op) {
+        let target = "";
+        if (typeof input.target === "string" && input.target.trim()) target = clip(oneLine(input.target), 36);
+        else if (typeof input.x === "number" && typeof input.y === "number") target = `(${Math.round(input.x)}, ${Math.round(input.y)})`;
+        else if (typeof input.url === "string" && input.url.trim()) {
+          try {
+            target = new URL(input.url.trim()).hostname;
+          } catch {
+            target = clip(oneLine(input.url), 36);
+          }
+        } else if (op === "batch" && Array.isArray(input.actions)) target = `${input.actions.length} 步`;
+        else if (typeof input.key === "string" && input.key.trim()) target = clip(oneLine(input.key), 20);
+        return target ? `浏览器 ${op} ${target}` : `浏览器 ${op}`;
+      }
+      return `操作浏览器${dev}`;
+    }
+    if (name === "web_search" && typeof input.query === "string" && input.query.trim()) {
+      return `联网检索 ${clip(oneLine(input.query), 36)}`;
+    }
+    if (name === "read_file" && typeof input.path === "string" && input.path.trim()) {
+      return `读取文件 ${clip(oneLine(input.path), 40)}`;
+    }
     const map: Record<string, string> = {
       list_devices: "查看在线电脑",
       computer_devices: "查看可操控电脑",
@@ -3786,7 +3951,8 @@ export class Assistant {
       stop_agent: "停止会话",
       browser_act: `操作浏览器${dev}`,
       browser_net: `检查浏览器网络${dev}`,
-      computer_act: `查看桌面画面${dev}`,
+      computer_act: `桌面操控${dev}`,
+      run_action_chain: `行动链快决策${dev}`,
       read_file: `读取文件${dev}`,
       list_files: `查看目录${dev}`,
       recall_memories: "检索相关记忆",
@@ -4901,6 +5067,9 @@ export class Assistant {
           webhooks: this.storedWebhooks(),
           actionChainEnabled: this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true,
           actionChainBackend: sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)),
+          actionChainApiKey: this.resolveActionChainApiKey(
+            sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)),
+          ),
           webSearchConfig: this.opts.webSearch?.(),
           resolveDevice: (ref) => this.resolveDevice(ref),
           deviceName: (id) => this.deviceName(id),

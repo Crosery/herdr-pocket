@@ -1144,6 +1144,7 @@ async function fetchRelayLatest(
   relayServer?: string,
   channel: UpdateChannel = "stable",
   timeoutMs = 3500,
+  forceRefresh = false,
 ): Promise<RelayLatestResponse | null> {
   const raw = relayServer?.trim().replace(/\/+$/, "");
   if (!raw || /^demo:/i.test(raw)) return null;
@@ -1158,8 +1159,11 @@ async function fetchRelayLatest(
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const query = channel === "beta" ? "?channel=beta" : "";
-    const res = await fetch(`${raw}/v1/releases/latest${query}`, { signal: ac.signal, cache: "no-store" });
+    const params = new URLSearchParams();
+    if (channel === "beta") params.set("channel", "beta");
+    if (forceRefresh) params.set("refresh", "1");
+    const qs = params.toString();
+    const res = await fetch(`${raw}/v1/releases/latest${qs ? `?${qs}` : ""}`, { signal: ac.signal, cache: "no-store" });
     if (!res.ok) return null;
     const data = (await res.json().catch(() => null)) as RelayLatestResponse | null;
     return data && typeof data === "object" ? data : null;
@@ -1272,7 +1276,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   const optObj = typeof opts === "object" && opts !== null ? opts : undefined;
   const forceRace = Boolean(optObj?.forceRace);
   const updateChannel: UpdateChannel = normalizeUpdateChannel(optObj?.channel);
-  const relayPromise = fetchRelayLatest(optObj?.relayServer, updateChannel);
+  const relayPromise = fetchRelayLatest(optObj?.relayServer, updateChannel, 3500, forceRace);
   const ghPromise: Promise<GithubLatestRelease | null> = isTauri()
     ? tauriInvoke<GithubLatestRelease>("update_fetch_github_latest", {
         timeoutMs: DESKTOP_PROBE_TIMEOUT_MS,

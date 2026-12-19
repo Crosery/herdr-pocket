@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   FileCode2,
   FileText,
@@ -85,7 +86,8 @@ import {
 import { CompactTraceViewport } from "../components/CompactTraceViewport";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
-import { assetUrl } from "../lib/bridge";
+import { assetUrl, copyToClipboard } from "../lib/bridge";
+import { normalizeReasoningText, useSmoothStreamText } from "../lib/smoothStream";
 import {
   ASSISTANT_MAX_ATTACHMENTS,
   buildAssistantMessageWithAttachments,
@@ -2199,6 +2201,12 @@ export function AssistantTurnProgressPreview({
           groupActive={effectiveActive}
           isVisible={true}
           onOpenFile={onOpenFile}
+          renderThinkingBody={(text) => (
+            <RichMarkdown
+              text={normalizeReasoningText(text)}
+              onOpenFile={onOpenFile}
+            />
+          )}
           headerBtnClassName="asst-exec-head"
           viewportClassName="asst-exec-steps"
         />
@@ -2248,6 +2256,32 @@ const AssistantMessages = memo(function AssistantMessages({
   });
 });
 
+const AssistantProseBody = memo(function AssistantProseBody({
+  text,
+  streaming,
+  streamKey,
+  onOpenFile,
+}: {
+  text: string;
+  streaming: boolean;
+  streamKey: string;
+  onOpenFile?: (target: string) => void;
+}) {
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
+    streamKey,
+  });
+  const showCaret = streaming || isAnimating;
+  return (
+    <div
+      className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`}
+      data-streaming={showCaret ? "true" : undefined}
+    >
+      <RichMarkdown text={displayedText || "…"} onOpenFile={onOpenFile} />
+      {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
+    </div>
+  );
+});
+
 const AssistantBubble = memo(function AssistantBubble({
   item,
   isTurnActive = false,
@@ -2264,6 +2298,23 @@ const AssistantBubble = memo(function AssistantBubble({
   onError: (error: unknown) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
+  const [copiedReply, setCopiedReply] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+  const handleCopyReply = useCallback(() => {
+    const clean = (item.text ?? "").trim();
+    if (!clean) return;
+    void copyToClipboard(clean);
+    setCopiedReply(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    const REPLY_COPY_FEEDBACK_MS = 1600;
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedReply(false);
+      copyTimerRef.current = null;
+    }, REPLY_COPY_FEEDBACK_MS);
+  }, [item.text]);
   const handleOpenFile = useCallback(
     (rawTarget: string) => {
       const linkedAgentKey = item.notice?.agent ?? item.action?.agent;
@@ -2388,8 +2439,23 @@ const AssistantBubble = memo(function AssistantBubble({
         />
       ) : null}
       {hasVisibleBody ? (
-        <div className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}`}>
-          {isUser ? <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div> : <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />}
+        <div
+          className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}${!isUser && hasProgress ? " has-trace-above" : ""}`}
+        >
+          {isUser ? (
+            <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
+          ) : activeTurn && Boolean(item.streaming) ? (
+            <AssistantProseBody
+              text={item.text || ""}
+              streaming={true}
+              streamKey={`asst:${item.id}`}
+              onOpenFile={handleOpenFile}
+            />
+          ) : (
+            <div className="asst-prose-body">
+              <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />
+            </div>
+          )}
         </div>
       ) : null}
       {activeTurn ? (
@@ -2403,6 +2469,18 @@ const AssistantBubble = memo(function AssistantBubble({
       ) : (
         <div className="asst-msg-meta">
           <span className="faint num" style={{ fontSize: fs(11) }}>{fmtClock(item.ts)}</span>
+          {!isUser && item.text?.trim() ? (
+            <button
+              type="button"
+              className={`asst-save-task-link${copiedReply ? " is-copied" : ""}`}
+              title={copiedReply ? "已复制回复" : "复制回复"}
+              aria-label="复制回复"
+              onClick={handleCopyReply}
+            >
+              {copiedReply ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copiedReply ? "已复制" : "复制"}</span>
+            </button>
+          ) : null}
           {!isUser && item.text && onSaveTask ? (
             <button
               type="button"

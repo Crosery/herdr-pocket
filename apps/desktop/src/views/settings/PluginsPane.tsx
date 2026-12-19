@@ -68,7 +68,9 @@ import {
 } from "../../lib/hrpOptional";
 import {
   assistantStore,
+  discoverActionChainModels,
   loadAssistantSettings,
+  probeActionChainBackend,
   resolveAssistantPlugins,
   updateAssistantSettings,
 } from "../../lib/assistant";
@@ -464,6 +466,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [cuSetupNote, setCuSetupNote] = useState<string | null>(null);
   const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const cuStatusSeqRef = useRef(0);
   const prevCuNeedsSetupRef = useRef(false);
   const [addingHook, setAddingHook] = useState(false);
@@ -581,7 +584,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           toast(summary.headline);
         }
       } catch (e) {
-        if (!silent) toast((e as Error).message || "同步 Agent 技能失败", true);
+        if (!silent) {
+          const raw = (e as Error).message || "";
+          const friendly = /unknown method/i.test(raw)
+            ? `「${targetCuHost?.name || targetCuHostId}」的本机服务版本较旧，请先在「电脑与中继」升级或切换到已升级的主机`
+            : raw || "同步 Agent 技能失败";
+          toast(friendly, true);
+        }
       } finally {
         setHrpSkillBusy(false);
       }
@@ -804,17 +813,33 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     assistantStore.set({ settings: next });
   };
 
-  const handleSaveActionChainBackend = async (backend: DecisionBackendConfig) => {
+  const handleSaveActionChainBackend = async (
+    backend: DecisionBackendConfig,
+    opts?: { apiKey?: string | null; enable?: boolean },
+  ) => {
+    const nextEnabled = opts?.enable === true ? true : actionChainState.enabled;
     if (!ps.installed.some((p) => p.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
-      installBuiltInPluginPack(ACTION_CHAIN_PLUGIN_PACK, actionChainState.enabled);
+      installBuiltInPluginPack(ACTION_CHAIN_PLUGIN_PACK, nextEnabled);
+    } else if (opts?.enable === true && !actionChainState.enabled) {
+      setInstalledPluginEnabled(ACTION_CHAIN_PLUGIN_ID, true);
     }
     if (server) {
-      await updateAssistantSettings({ actionChainBackend: backend });
+      await updateAssistantSettings({
+        actionChainBackend: backend,
+        ...(opts?.enable === true ? { actionChainEnabled: true } : {}),
+        ...(opts?.apiKey !== undefined ? { actionChainApiKey: opts.apiKey } : {}),
+      });
     } else {
       const prev = assistantStore.get().settings;
-      assistantStore.set({ settings: { ...prev, actionChainBackend: backend } });
+      assistantStore.set({
+        settings: {
+          ...prev,
+          actionChainBackend: backend,
+          ...(opts?.enable === true ? { actionChainEnabled: true } : {}),
+        },
+      });
     }
-    toast("已保存行动链决策模型参数");
+    toast(opts?.enable ? "已一键接入并启用行动链决策模型" : "已保存行动链决策模型参数");
   };
 
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
@@ -823,7 +848,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     const isAiBrowser = isAiBrowserPlugin(item);
     const isComputerUse = isComputerUsePlugin(item);
     const isActionChain = isActionChainPlugin(item);
-    if (!target && !isAiBrowser && !isComputerUse && !isActionChain) return;
+    if (!target && !isAiBrowser && !isComputerUse && !isActionChain) {
+      toast(`「${item.nameZh}」暂未关联在线安装包，请检查扩展源后重试`, true);
+      return;
+    }
     markPluginBusy(item.id, true);
     try {
       const pack = target
@@ -1285,6 +1313,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         : null;
 
   useEffect(() => {
+    const scroller = rootRef.current?.closest?.(".sf-body");
+    if (scroller && typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({ top: 0 });
+    }
+  }, [activeDetail]);
+
+  useEffect(() => {
     if (!activeDetail) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
@@ -1369,7 +1404,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   );
 
   return (
-    <div className={embedded ? "ext-mkt" : "pane ext-mkt"}>
+    <div ref={rootRef} className={embedded ? "ext-mkt" : "pane ext-mkt"}>
       {!activeDetail ? (
         <>
       <div className="ext-mkt-head">
@@ -2528,15 +2563,33 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                       {skillSummary.detail}
                     </span>
                   </div>
-                  <PocketButton
-                    size="sm"
-                    variant={skillSummary.ready ? "soft" : "primary"}
-                    disabled={hrpSkillBusy || !targetCuHostId || !targetCuHostOnline || isMockServer(server)}
-                    onClick={() => void handleInstallHrpSkillOneClick(false)}
-                    data-testid="ai-browser-skill-oneclick-btn"
-                  >
-                    {hrpSkillBusy ? "同步中…" : skillSummary.actionLabel}
-                  </PocketButton>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                    {hostDevices.length > 1 ? (
+                      <PocketSelect
+                        size="sm"
+                        ariaLabel="选择目标主机"
+                        value={targetCuHostId}
+                        options={hostDevices.map((d) => ({
+                          value: d.id,
+                          label: d.name || d.id,
+                          badge: d.id === localHostId ? "本机" : d.online ? "在线" : "离线",
+                        }))}
+                        onValueChange={(id) => {
+                          setSelectedCuHostId(id);
+                          setHrpSkillStatus(null);
+                        }}
+                      />
+                    ) : null}
+                    <PocketButton
+                      size="sm"
+                      variant={skillSummary.ready ? "soft" : "primary"}
+                      disabled={hrpSkillBusy || !targetCuHostId || !targetCuHostOnline || isMockServer(server)}
+                      onClick={() => void handleInstallHrpSkillOneClick(false)}
+                      data-testid="ai-browser-skill-oneclick-btn"
+                    >
+                      {hrpSkillBusy ? "同步中…" : skillSummary.actionLabel}
+                    </PocketButton>
+                  </div>
                 </div>
               );
             })()}
@@ -2641,6 +2694,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             enabled={actionChainState.enabled}
             busy={busyIds.has(ACTION_CHAIN_PLUGIN_ID)}
             savedBackend={assistantSettings.actionChainBackend ?? null}
+            hasApiKey={assistantSettings.actionChainHasApiKey === true}
+            keyPreview={assistantSettings.actionChainKeyPreview}
             onInstall={async () => {
               const item =
                 downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
@@ -2661,6 +2716,14 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               setActionChainModalOpen(false);
             }}
             onSaveBackend={handleSaveActionChainBackend}
+            onDiscoverModels={() => discoverActionChainModels(selectedCuHostId || initialCuHostId || undefined)}
+            onProbeBackend={(backend, apiKey) =>
+              probeActionChainBackend({
+                deviceId: selectedCuHostId || initialCuHostId || undefined,
+                backend,
+                ...(apiKey ? { apiKey } : {}),
+              })
+            }
           />
         </div>
       ) : null}

@@ -647,7 +647,8 @@ export class ReleaseCache {
 
   async handleLatest(req: IncomingMessage, res: ServerResponse, relayVersion: string): Promise<void> {
     const parsedUrl = new URL(req.url ?? "/", "http://localhost");
-    const force = parsedUrl.searchParams.get("refresh") === "1";
+    const force =
+      parsedUrl.searchParams.get("refresh") === "1" || parsedUrl.searchParams.get("fresh") === "1";
     const channel = normalizeUpdateChannel(parsedUrl.searchParams.get("channel"));
     const snap = await this.checkLatestRelease(force, channel);
     const fallbackVer =

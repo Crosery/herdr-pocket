@@ -1197,6 +1197,99 @@
   color: var(--faint);
 }
 
+.ac-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.ac-quick-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ac-quick-item.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
+}
+
+.ac-quick-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ac-quick-name {
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ac-quick-meta {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.ac-quick-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ac-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ac-key-row > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ac-probe-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  font-size: calc(12px * var(--ts, 1));
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.ac-probe-banner.is-ok {
+  border-color: color-mix(in srgb, var(--mint) 48%, var(--divider));
+  background: color-mix(in srgb, var(--mint) 10%, var(--surface-2));
+}
+
+.ac-probe-banner.is-fail {
+  border-color: color-mix(in srgb, var(--danger, #e11d48) 45%, var(--divider));
+  background: color-mix(in srgb, var(--danger, #e11d48) 8%, var(--surface-2));
+}
+
+.ac-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .ac-error-banner {
   display: flex;
   align-items: flex-start;

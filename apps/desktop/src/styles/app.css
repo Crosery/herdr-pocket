@@ -6050,7 +6050,11 @@ html[data-app-focused="false"] .pair-success-card,
   left: var(--tl-safe-left, 88px);
   right: 6px;
   height: 32px;
-  z-index: 200;
+  z-index: 45;
+}
+
+.titlebar-strip.is-inert {
+  pointer-events: none;
 }
 
 /* Settings › 更新: installed and upstream versions of hc, Herdr and uniflo per computer. */
