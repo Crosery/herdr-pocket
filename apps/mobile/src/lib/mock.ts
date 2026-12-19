@@ -40,9 +40,11 @@ import {
   type HostQuotasResult,
   type HostSubscriptionAccount,
   type JoinRequest,
+  type ManagedAccountProvider,
   type Notice,
   type PairCode,
   type PairResponse,
+  type RegisteredAccountView,
   type PortalFileTicket,
   type PortalFramePayload,
   type PortalInputAction,
@@ -85,6 +87,124 @@ const QUOTA_WINDOW_5H_MINUTES = 5 * 60;
 const QUOTA_WINDOW_7D_MINUTES = 7 * 24 * 60;
 const QUOTA_WINDOW_30D_MINUTES = 30 * 24 * 60;
 const API_KEY_MODEL_RE = /(?:deepseek|glm|qwen|kimi|moonshot|minimax|mimo|grok|ollama)/i;
+
+const mobileMockAccountsByHost = new Map<string, RegisteredAccountView[]>();
+
+function getMobileMockRegisteredAccounts(
+  hostId: string,
+  hostName: string,
+  t: number,
+): RegisteredAccountView[] {
+  let list = mobileMockAccountsByHost.get(hostId);
+  if (!list) {
+    list = [
+      {
+        id: `${hostId}-claude-1`,
+        provider: "claude",
+        accountKey: "mcl0000000000001",
+        label: "主力号",
+        maskedEmail: "cl***@example.com",
+        plan: "Max",
+        isActive: true,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 65,
+        primaryResetAt: t + 2 * HOUR + 18 * MIN,
+        resetAt: t + 2 * HOUR + 18 * MIN,
+        lastSeenAt: t - 5 * MIN,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-claude-2`,
+        provider: "claude",
+        accountKey: "mcl0000000000002",
+        label: "备用号",
+        maskedEmail: "te***@example.com",
+        plan: "Pro",
+        isActive: false,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 92,
+        primaryResetAt: t + 4 * HOUR + 10 * MIN,
+        resetAt: t + 4 * HOUR + 10 * MIN,
+        lastSeenAt: t - 2 * HOUR,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-codex-1`,
+        provider: "codex",
+        accountKey: "mco0000000000001",
+        label: "日常开发",
+        maskedEmail: "co***@example.com",
+        plan: "Plus",
+        isActive: true,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 16,
+        primaryResetAt: t + 1 * HOUR + 42 * MIN,
+        resetAt: t + 1 * HOUR + 42 * MIN,
+        lastSeenAt: t - 4 * MIN,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-codex-2`,
+        provider: "codex",
+        accountKey: "mco0000000000002",
+        label: "备用额度号",
+        maskedEmail: "bu***@example.com",
+        plan: "Plus",
+        isActive: false,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 88,
+        primaryResetAt: t + 3 * HOUR + 55 * MIN,
+        resetAt: t + 3 * HOUR + 55 * MIN,
+        lastSeenAt: t - 1 * DAY,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-google-1`,
+        provider: "google",
+        accountKey: "mgo0000000000001",
+        label: "Gemini 主号",
+        maskedEmail: "ag***@example.com",
+        plan: "Pro",
+        isActive: true,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 95,
+        primaryResetAt: t + 4 * HOUR + 42 * MIN,
+        resetAt: t + 4 * HOUR + 42 * MIN,
+        lastSeenAt: t - 3 * MIN,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-google-2`,
+        provider: "google",
+        accountKey: "mgo0000000000002",
+        label: "Gemini 备号",
+        maskedEmail: "wo***@example.com",
+        plan: "Ultra",
+        isActive: false,
+        switchable: true,
+        status: "cooldown",
+        primaryRemainPct: 0,
+        primaryResetAt: t + 1 * HOUR + 25 * MIN,
+        resetAt: t + 1 * HOUR + 25 * MIN,
+        lastSeenAt: t - 5 * HOUR,
+        hostId,
+        hostName,
+      },
+    ];
+    mobileMockAccountsByHost.set(hostId, list);
+  }
+  return list;
+}
 
 function buildMockQuotaSets(nowMs: number): {
   googleBars: AgentQuotaBar[];
@@ -162,6 +282,8 @@ function buildMockQuotaSets(nowMs: number): {
       note: "Antigravity OAuth",
       windowMinutes: QUOTA_WINDOW_5H_MINUTES,
       source: "agy",
+      originProvider: "antigravity",
+      focusTier: "primary",
     },
     {
       provider: "antigravity-claude",
@@ -172,6 +294,8 @@ function buildMockQuotaSets(nowMs: number): {
       note: "Antigravity OAuth",
       windowMinutes: QUOTA_WINDOW_5H_MINUTES,
       source: "agy",
+      originProvider: "antigravity",
+      focusTier: "secondary",
     },
   ];
   return { googleBars, anthropicBars, openaiBars, antigravityBars };
@@ -1315,25 +1439,34 @@ export function mockLink(): Link {
               hostName,
             },
             {
-              id: "kimi:ki***@example.com",
-              provider: "kimi",
-              source: "kimi",
-              account: "ki***@example.com",
-              plan: "Code",
+              id: "minimax:mm***@example.com",
+              provider: "minimax",
+              source: "minimax",
+              plan: "Coding Plan",
               status: "expired",
-              statusNote: "登录凭证已过期，请重新登录",
+              statusNote: "MiniMax Coding Plan 密钥已失效或过期",
               quotaCount: 0,
               hostId,
               hostName,
             },
             {
-              id: "gemini:ge***@example.com",
-              provider: "google",
-              source: "gemini",
-              account: "ge***@example.com",
-              plan: "OAuth",
+              id: "deepseek:ds***@example.com",
+              provider: "deepseek",
+              source: "deepseek",
+              plan: "API Balance",
+              status: "expired",
+              statusNote: "DeepSeek API Key 已失效或过期",
+              quotaCount: 0,
+              hostId,
+              hostName,
+            },
+            {
+              id: "opencode:local",
+              provider: "opencode",
+              source: "opencode",
+              plan: "API Key",
               status: "no_quota_api",
-              statusNote: "已登录，暂无官方公开额度接口",
+              statusNote: "OpenCode 已登记凭据（暂无实时额度接口）",
               quotaCount: 0,
               hostId,
               hostName,
@@ -1343,8 +1476,97 @@ export function mockLink(): Link {
             quotas: withHost([...antigravityBars, ...anthropicBars, ...openaiBars]),
             accounts,
             updatedAt: t,
-            sources: ["agy", "claude", "codex", "copilot", "kimi", "gemini"],
+            sources: ["agy", "claude", "codex", "copilot", "minimax", "deepseek", "opencode"],
           } satisfies HostQuotasResult;
+        }
+        case "accounts.list": {
+          const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
+          const list = getMobileMockRegisteredAccounts(hostId, hostName, t);
+          const provider = (params as { provider?: ManagedAccountProvider } | undefined)?.provider;
+          const filtered = provider ? list.filter((a) => a.provider === provider) : list;
+          return { accounts: filtered.map((a) => ({ ...a })), updatedAt: t, hostId, hostName };
+        }
+        case "accounts.capture": {
+          const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
+          const list = getMobileMockRegisteredAccounts(hostId, hostName, t);
+          const provider = (params as { provider?: ManagedAccountProvider } | undefined)?.provider;
+          const captured = list
+            .filter((a) => a.isActive && (!provider || a.provider === provider))
+            .map((a) => {
+              a.lastSeenAt = t;
+              return { ...a };
+            });
+          const accounts = (provider ? list.filter((a) => a.provider === provider) : list).map((a) => ({ ...a }));
+          return { captured, accounts, updatedAt: t };
+        }
+        case "accounts.switch": {
+          const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
+          const list = getMobileMockRegisteredAccounts(hostId, hostName, t);
+          const { provider, accountId } = (params as { provider: ManagedAccountProvider; accountId: string });
+          const prev = list.find((a) => a.provider === provider && a.isActive);
+          const target = list.find((a) => a.provider === provider && a.id === accountId);
+          if (!target) {
+            return {
+              ok: false,
+              provider,
+              previousAccountId: prev?.id,
+              activeAccountId: prev?.id,
+              rolledBack: false,
+              error: "未找到指定的本地已登记账号",
+              errorCode: "not_found",
+              accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+            };
+          }
+          for (const item of list) {
+            if (item.provider === provider) item.isActive = item.id === target.id;
+          }
+          target.lastSeenAt = t;
+          return {
+            ok: true,
+            provider,
+            previousAccountId: prev?.id,
+            activeAccountId: target.id,
+            rolledBack: false,
+            accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+          };
+        }
+        case "accounts.remove": {
+          const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
+          const list = getMobileMockRegisteredAccounts(hostId, hostName, t);
+          const { provider, accountId, allowActive } = (params as {
+            provider: ManagedAccountProvider;
+            accountId: string;
+            allowActive?: boolean;
+          });
+          const idx = list.findIndex((a) => a.provider === provider && a.id === accountId);
+          if (idx < 0) {
+            return {
+              ok: false,
+              error: "未找到指定的本地已登记账号",
+              accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+            };
+          }
+          if (list[idx]!.isActive && !allowActive) {
+            return {
+              ok: false,
+              error: "当前活跃账号需确认后才可移除",
+              accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+            };
+          }
+          list.splice(idx, 1);
+          return {
+            ok: true,
+            removedId: accountId,
+            accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+          };
         }
         case "host.usage": {
           const t = now();

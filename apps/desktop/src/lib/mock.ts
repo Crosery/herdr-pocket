@@ -46,6 +46,8 @@ import {
   type HostSubscriptionAccount,
   type HostUsageResult,
   type HostUsageWindow,
+  type ManagedAccountProvider,
+  type RegisteredAccountView,
   type UsageRow,
   type PairCode,
   type PairResponse,
@@ -1606,6 +1608,175 @@ function demoBytesToBase64(bytes: Uint8Array): string {
 
 const demoRestoreSettings = createDemoRestoreSettings();
 
+function createInitialMockRegisteredAccounts(hostId: string, hostName: string, ts: number): RegisteredAccountView[] {
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 86_400_000;
+  const MIN_MS = 60_000;
+  if (hostId === "dev-linux") {
+    return [
+      {
+        id: `${hostId}-claude-1`,
+        provider: "claude",
+        accountKey: "cl11111111111111",
+        label: "主工作号",
+        maskedEmail: "cl***@example.com",
+        plan: "Max",
+        isActive: true,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 65,
+        primaryResetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+        resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+        lastSeenAt: ts - 10 * MIN_MS,
+        lastProbedAt: ts - 2 * MIN_MS,
+        hostId,
+        hostName,
+      },
+      {
+        id: `${hostId}-claude-2`,
+        provider: "claude",
+        accountKey: "cl22222222222222",
+        label: "构建备用号",
+        maskedEmail: "ci***@example.com",
+        plan: "Pro",
+        isActive: false,
+        switchable: true,
+        status: "ok",
+        primaryRemainPct: 94,
+        primaryResetAt: ts + 4 * HOUR_MS + 25 * MIN_MS,
+        resetAt: ts + 4 * HOUR_MS + 25 * MIN_MS,
+        lastSeenAt: ts - 2 * HOUR_MS,
+        lastProbedAt: ts - 5 * MIN_MS,
+        hostId,
+        hostName,
+      },
+    ];
+  }
+  return [
+    {
+      id: `${hostId}-claude-1`,
+      provider: "claude",
+      accountKey: "cl00000000000001",
+      label: "主力号",
+      maskedEmail: "cl***@example.com",
+      plan: "Max",
+      isActive: true,
+      switchable: true,
+      status: "ok",
+      primaryRemainPct: 65,
+      primaryResetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+      resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+      lastSeenAt: ts - 5 * MIN_MS,
+      lastProbedAt: ts - 1 * MIN_MS,
+      hostId,
+      hostName,
+    },
+    {
+      id: `${hostId}-claude-2`,
+      provider: "claude",
+      accountKey: "cl00000000000002",
+      label: "团队备用",
+      maskedEmail: "te***@example.com",
+      plan: "Pro",
+      isActive: false,
+      switchable: true,
+      status: "ok",
+      primaryRemainPct: 92,
+      primaryResetAt: ts + 4 * HOUR_MS + 10 * MIN_MS,
+      resetAt: ts + 4 * HOUR_MS + 10 * MIN_MS,
+      lastSeenAt: ts - 3 * HOUR_MS,
+      lastProbedAt: ts - 3 * MIN_MS,
+      hostId,
+      hostName,
+    },
+    {
+      id: `${hostId}-codex-1`,
+      provider: "codex",
+      accountKey: "co00000000000001",
+      label: "日常开发",
+      maskedEmail: "co***@example.com",
+      plan: "Plus",
+      isActive: true,
+      switchable: true,
+      status: "ok",
+      primaryRemainPct: 16,
+      primaryResetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+      resetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+      lastSeenAt: ts - 4 * MIN_MS,
+      lastProbedAt: ts - 1 * MIN_MS,
+      hostId,
+      hostName,
+    },
+    {
+      id: `${hostId}-codex-2`,
+      provider: "codex",
+      accountKey: "co00000000000002",
+      label: "备用额度号",
+      maskedEmail: "bu***@example.com",
+      plan: "Plus",
+      isActive: false,
+      switchable: true,
+      status: "ok",
+      primaryRemainPct: 88,
+      primaryResetAt: ts + 3 * HOUR_MS + 55 * MIN_MS,
+      resetAt: ts + 3 * HOUR_MS + 55 * MIN_MS,
+      lastSeenAt: ts - 1 * DAY_MS,
+      lastProbedAt: ts - 4 * MIN_MS,
+      hostId,
+      hostName,
+    },
+    {
+      id: `${hostId}-google-1`,
+      provider: "google",
+      accountKey: "go00000000000001",
+      label: "Gemini 主号",
+      maskedEmail: "ag***@example.com",
+      plan: "Pro",
+      isActive: true,
+      switchable: true,
+      status: "ok",
+      primaryRemainPct: 95,
+      primaryResetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+      resetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+      lastSeenAt: ts - 3 * MIN_MS,
+      lastProbedAt: ts - 1 * MIN_MS,
+      hostId,
+      hostName,
+    },
+    {
+      id: `${hostId}-google-2`,
+      provider: "google",
+      accountKey: "go00000000000002",
+      label: "Gemini 备号",
+      maskedEmail: "wo***@example.com",
+      plan: "Ultra",
+      isActive: false,
+      switchable: true,
+      status: "cooldown",
+      statusNote: "主窗口冷却中，重置后可切换",
+      primaryRemainPct: 0,
+      primaryResetAt: ts + 1 * HOUR_MS + 25 * MIN_MS,
+      resetAt: ts + 1 * HOUR_MS + 25 * MIN_MS,
+      lastSeenAt: ts - 5 * HOUR_MS,
+      lastProbedAt: ts - 20 * MIN_MS,
+      hostId,
+      hostName,
+    },
+  ];
+}
+
+const mockAccountsByHost = new Map<string, RegisteredAccountView[]>();
+
+function getMockRegisteredAccounts(hostId: string, hostName: string): RegisteredAccountView[] {
+  const key = hostId || "dev-mac";
+  let list = mockAccountsByHost.get(key);
+  if (!list) {
+    list = createInitialMockRegisteredAccounts(key, hostName, Date.now());
+    mockAccountsByHost.set(key, list);
+  }
+  return list;
+}
+
 export const mockApi = {
   pair(_code: string, name: string, platform: string): PairResponse {
     const me: Device = { id: "dev-viewer", name, kind: "viewer", platform, online: true, createdAt: Date.now(), lastSeenAt: Date.now() };
@@ -2181,13 +2352,19 @@ export const mockApi = {
       if (to === "dev-linux") {
         const hostId = "dev-linux";
         const hostName = "buildbox";
+        const linuxRegistered = getMockRegisteredAccounts(hostId, hostName);
+        const activeLinuxClaude = linuxRegistered.find((a) => a.provider === "claude" && a.isActive);
+        const linuxClaudeRemain = activeLinuxClaude?.primaryRemainPct ?? 65;
         const accounts: HostSubscriptionAccount[] = [
           {
-            id: "claude:cl***@example.com",
+            id: activeLinuxClaude?.id ?? "claude:cl***@example.com",
             provider: "anthropic",
             source: "claude",
-            account: "cl***@example.com",
-            plan: "Max",
+            account: activeLinuxClaude?.maskedEmail ?? "cl***@example.com",
+            accountKey: activeLinuxClaude?.accountKey,
+            isActive: true,
+            switchable: true,
+            plan: activeLinuxClaude?.plan ?? "Max",
             status: "ok",
             quotaCount: 2,
             hostId,
@@ -2238,22 +2415,24 @@ export const mockApi = {
             {
               provider: "anthropic",
               source: "claude",
-              account: "us***@example.com",
+              account: activeLinuxClaude?.maskedEmail ?? "cl***@example.com",
               label: "5 小时滑动窗口",
-              usedPct: 35.0,
+              usedPct: Math.max(0, Math.min(100, 100 - linuxClaudeRemain)),
               windowMinutes: WINDOW_5H_MIN,
-              resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+              resetAt: activeLinuxClaude?.primaryResetAt ?? ts + 2 * HOUR_MS + 18 * MIN_MS,
+              focusTier: "primary",
               hostId,
               hostName,
             },
             {
               provider: "anthropic",
               source: "claude",
-              account: "us***@example.com",
+              account: activeLinuxClaude?.maskedEmail ?? "cl***@example.com",
               label: "7 天周额度",
               usedPct: 18.0,
               windowMinutes: WINDOW_7D_MIN,
               resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+              focusTier: "primary",
               hostId,
               hostName,
             },
@@ -2274,37 +2453,53 @@ export const mockApi = {
 
       const hostId = to || "dev-mac";
       const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const registered = getMockRegisteredAccounts(hostId, hostName);
+      const activeClaude = registered.find((a) => a.provider === "claude" && a.isActive);
+      const activeCodex = registered.find((a) => a.provider === "codex" && a.isActive);
+      const activeGoogle = registered.find((a) => a.provider === "google" && a.isActive);
+      const claudeRemain = activeClaude?.primaryRemainPct ?? 65;
+      const codexRemain = activeCodex?.primaryRemainPct ?? 16;
+      const googleRemain = activeGoogle?.primaryRemainPct ?? 95;
       const accounts: HostSubscriptionAccount[] = [
         {
-          id: "claude:cl***@example.com",
+          id: activeClaude?.id ?? "claude:cl***@example.com",
           provider: "anthropic",
           source: "claude",
-          account: "cl***@example.com",
-          plan: "Max",
+          account: activeClaude?.maskedEmail ?? "cl***@example.com",
+          accountKey: activeClaude?.accountKey,
+          isActive: true,
+          switchable: true,
+          plan: activeClaude?.plan ?? "Max",
           status: "ok",
           quotaCount: 2,
           hostId,
           hostName,
         },
         {
-          id: "codex:co***@example.com",
+          id: activeCodex?.id ?? "codex:co***@example.com",
           provider: "openai",
           source: "codex",
-          account: "co***@example.com",
-          plan: "Plus",
+          account: activeCodex?.maskedEmail ?? "co***@example.com",
+          accountKey: activeCodex?.accountKey,
+          isActive: true,
+          switchable: true,
+          plan: activeCodex?.plan ?? "Plus",
           status: "ok",
           quotaCount: 2,
           hostId,
           hostName,
         },
         {
-          id: "agy:ag***@example.com",
+          id: activeGoogle?.id ?? "agy:ag***@example.com",
           provider: "google",
           source: "agy",
-          account: "ag***@example.com",
-          plan: "Pro",
+          account: activeGoogle?.maskedEmail ?? "ag***@example.com",
+          accountKey: activeGoogle?.accountKey,
+          isActive: true,
+          switchable: true,
+          plan: activeGoogle?.plan ?? "Pro",
           status: "ok",
-          quotaCount: 3,
+          quotaCount: 2,
           hostId,
           hostName,
         },
@@ -2321,25 +2516,56 @@ export const mockApi = {
           hostName,
         },
         {
-          id: "kimi:ki***@example.com",
-          provider: "kimi",
-          source: "kimi",
-          account: "ki***@example.com",
-          plan: "Code",
+          id: "minimax:mm***@example.com",
+          provider: "minimax",
+          source: "minimax",
+          plan: "Coding Plan",
           status: "expired",
-          statusNote: "登录凭证已过期，请重新登录",
+          statusNote: "MiniMax Coding Plan 密钥已失效或过期",
           quotaCount: 0,
           hostId,
           hostName,
         },
         {
-          id: "gemini:ge***@example.com",
-          provider: "google",
-          source: "gemini",
-          account: "ge***@example.com",
-          plan: "OAuth",
+          id: "deepseek:ds***@example.com",
+          provider: "deepseek",
+          source: "deepseek",
+          plan: "API Balance",
+          status: "expired",
+          statusNote: "DeepSeek API Key 已失效或过期",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+        {
+          id: "openrouter:or***@example.com",
+          provider: "openrouter",
+          source: "openrouter",
+          plan: "API Key",
+          status: "expired",
+          statusNote: "OpenRouter API Key 已失效或过期",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+        {
+          id: "opencode:local",
+          provider: "opencode",
+          source: "opencode",
+          plan: "API Key",
           status: "no_quota_api",
-          statusNote: "已登录，暂无官方公开额度接口",
+          statusNote: "OpenCode 已登记凭据（暂无实时额度接口）",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+        {
+          id: "ollama-cloud:local",
+          provider: "ollama-cloud",
+          source: "opencode",
+          plan: "API Key",
+          status: "no_quota_api",
+          statusNote: "OpenCode 已登记凭据（暂无实时额度接口）",
           quotaCount: 0,
           hostId,
           hostName,
@@ -2347,88 +2573,205 @@ export const mockApi = {
       ];
       return {
         updatedAt: ts,
-        sources: ["claude", "codex", "agy", "copilot", "kimi", "gemini"],
+        sources: ["claude", "codex", "agy", "copilot", "minimax", "deepseek", "openrouter", "opencode"],
         accounts,
         quotas: [
           {
             provider: "anthropic",
             source: "claude",
-            account: "us***@example.com",
+            account: activeClaude?.maskedEmail ?? "cl***@example.com",
             label: "5 小时滑动窗口",
-            usedPct: 35.0,
+            usedPct: Math.max(0, Math.min(100, 100 - claudeRemain)),
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+            resetAt: activeClaude?.primaryResetAt ?? ts + 2 * HOUR_MS + 18 * MIN_MS,
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
             provider: "anthropic",
             source: "claude",
-            account: "us***@example.com",
+            account: activeClaude?.maskedEmail ?? "cl***@example.com",
             label: "7 天周额度",
             usedPct: 18.0,
             windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
             provider: "openai",
             source: "codex",
-            account: "us***@example.com",
+            account: activeCodex?.maskedEmail ?? "co***@example.com",
             label: "5 小时滑动窗口",
-            usedPct: 84.0,
+            usedPct: Math.max(0, Math.min(100, 100 - codexRemain)),
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+            resetAt: activeCodex?.primaryResetAt ?? ts + 1 * HOUR_MS + 42 * MIN_MS,
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
             provider: "openai",
             source: "codex",
-            account: "us***@example.com",
+            account: activeCodex?.maskedEmail ?? "co***@example.com",
             label: "7 天周额度",
             usedPct: 24.0,
             windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 5 * DAY_MS + 3 * HOUR_MS,
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
             provider: "google",
             source: "agy",
-            account: "us***@example.com",
+            account: activeGoogle?.maskedEmail ?? "ag***@example.com",
             label: "5h · Gemini",
-            usedPct: 5.0,
+            usedPct: Math.max(0, Math.min(100, 100 - googleRemain)),
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+            resetAt: activeGoogle?.primaryResetAt ?? ts + 4 * HOUR_MS + 49 * MIN_MS,
+            originProvider: "antigravity",
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
             provider: "google",
             source: "agy",
-            account: "us***@example.com",
+            account: activeGoogle?.maskedEmail ?? "ag***@example.com",
             label: "7d · Gemini",
             usedPct: 3.0,
             windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 6 * DAY_MS + 20 * HOUR_MS,
+            originProvider: "antigravity",
+            focusTier: "primary",
             hostId,
             hostName,
           },
           {
-            provider: "anthropic",
+            provider: "claude",
             source: "agy",
-            account: "us***@example.com",
+            account: activeGoogle?.maskedEmail ?? "ag***@example.com",
             label: "5h · Claude/GPT",
-            usedPct: 0.0,
+            usedPct: 12.0,
             windowMinutes: WINDOW_5H_MIN,
             resetAt: ts + 4 * HOUR_MS + 55 * MIN_MS,
+            originProvider: "antigravity",
+            focusTier: "secondary",
+            hostId,
+            hostName,
+          },
+          {
+            provider: "claude",
+            source: "agy",
+            account: activeGoogle?.maskedEmail ?? "ag***@example.com",
+            label: "7d · Claude/GPT",
+            usedPct: 100.0,
+            windowMinutes: WINDOW_7D_MIN,
+            resetAt: ts + 2 * DAY_MS + 10 * HOUR_MS,
+            originProvider: "antigravity",
+            focusTier: "secondary",
             hostId,
             hostName,
           },
         ],
       } satisfies HostQuotasResult;
+    }
+    if (method === "accounts.list") {
+      const hostId = to || "dev-mac";
+      const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const provider = params?.provider as ManagedAccountProvider | undefined;
+      const list = getMockRegisteredAccounts(hostId, hostName);
+      const filtered = provider ? list.filter((a) => a.provider === provider) : list;
+      return {
+        accounts: filtered.map((a) => ({ ...a })),
+        updatedAt: Date.now(),
+        hostId,
+        hostName,
+      };
+    }
+    if (method === "accounts.capture") {
+      const hostId = to || "dev-mac";
+      const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const provider = params?.provider as ManagedAccountProvider | undefined;
+      const list = getMockRegisteredAccounts(hostId, hostName);
+      const ts = Date.now();
+      const captured = list
+        .filter((a) => a.isActive && (!provider || a.provider === provider))
+        .map((a) => {
+          a.lastSeenAt = ts;
+          if (typeof params?.label === "string" && params.label.trim() && provider) {
+            a.label = params.label.trim();
+          }
+          return { ...a };
+        });
+      const accounts = (provider ? list.filter((a) => a.provider === provider) : list).map((a) => ({ ...a }));
+      return { captured, accounts, updatedAt: ts };
+    }
+    if (method === "accounts.switch") {
+      const hostId = to || "dev-mac";
+      const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const provider = params?.provider as ManagedAccountProvider;
+      const accountId = String(params?.accountId ?? "");
+      const list = getMockRegisteredAccounts(hostId, hostName);
+      const prev = list.find((a) => a.provider === provider && a.isActive);
+      const target = list.find((a) => a.provider === provider && a.id === accountId);
+      if (!target) {
+        return {
+          ok: false,
+          provider,
+          previousAccountId: prev?.id,
+          activeAccountId: prev?.id,
+          rolledBack: false,
+          error: "未找到指定的本地已登记账号",
+          errorCode: "not_found",
+          accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+        };
+      }
+      for (const item of list) {
+        if (item.provider === provider) {
+          item.isActive = item.id === target.id;
+        }
+      }
+      target.lastSeenAt = Date.now();
+      return {
+        ok: true,
+        provider,
+        previousAccountId: prev?.id,
+        activeAccountId: target.id,
+        rolledBack: false,
+        accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+      };
+    }
+    if (method === "accounts.remove") {
+      const hostId = to || "dev-mac";
+      const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const provider = params?.provider as ManagedAccountProvider;
+      const accountId = String(params?.accountId ?? "");
+      const list = getMockRegisteredAccounts(hostId, hostName);
+      const idx = list.findIndex((a) => a.provider === provider && a.id === accountId);
+      if (idx < 0) {
+        return {
+          ok: false,
+          error: "未找到指定的本地已登记账号",
+          accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+        };
+      }
+      if (list[idx]!.isActive && params?.allowActive !== true) {
+        return {
+          ok: false,
+          error: "当前活跃账号需显式确认后才可移除登记",
+          accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+        };
+      }
+      list.splice(idx, 1);
+      return {
+        ok: true,
+        removedId: accountId,
+        accounts: list.filter((a) => a.provider === provider).map((a) => ({ ...a })),
+      };
     }
     if (method === "host.usage") {
       const ts = Date.now();

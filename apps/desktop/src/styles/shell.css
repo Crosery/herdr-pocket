@@ -2325,6 +2325,11 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   user-select: none !important;
 }
 
+/* Cancel in-flight xterm overlay scrollbar fade transitions when a tab suspends under content-visibility: hidden. */
+.v3-tab-layer.is-hidden .xterm .xterm-scrollable-element > .scrollbar {
+  transition: none !important;
+}
+
 .v3-split-stage.is-select-locked > .v3-split-slot:not(.is-select-owner),
 .v3-split-stage.is-select-locked > .v3-split-slot:not(.is-select-owner) * {
   -webkit-user-select: none !important;

@@ -1,0 +1,1650 @@
+/**
+ * Local host multi-account vault, atomic fast-switch engine, and foreground-gated
+ * standby quota tracker for managed OAuth CLI providers (`claude`, `codex`, `google`).
+ *
+ * Security & durability invariants:
+ * - Vault directories use mode `0o700`; all metadata, credential snapshots, and
+ *   `.stranded` crash-recovery backups use mode `0o600` written via same-dir `.tmp` +
+ *   `fsync` + atomic `rename`.
+ * - Raw tokens, credential files, and plaintext emails NEVER leave this module;
+ *   every RPC view passes through `sanitizeRegisteredAccountView()`.
+ * - macOS Keychain writes pipe commands via `security -i` stdin so tokens never
+ *   appear in process `argv` (`ps`).
+ * - Zero idle background timers: standby quota sweeps run strictly on-demand when
+ *   an online foreground client queries `accounts.list`, with 3-minute per-provider
+ *   gating, 2-second sequential staggering, cooldown local countdown skipping,
+ *   429 `Retry-After` backoff, 401/403 credential-hash circuit breakers, and
+ *   generation-based cancellation on switch/remove.
+ */
+
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  ACCOUNT_KEY_HEX_LEN,
+  ACCOUNT_RETRY_AFTER_MIN_MS,
+  MANAGED_ACCOUNT_PROVIDERS,
+  MAX_REGISTERED_ACCOUNTS_PER_PROVIDER,
+  MAX_TOTAL_REGISTERED_ACCOUNTS,
+  STANDBY_ACCOUNT_STAGGER_MS,
+  STANDBY_QUOTA_SWEEP_MIN_INTERVAL_MS,
+  isPrimaryQuotaBar,
+  sanitizeAccountLabel,
+  sanitizeRegisteredAccountLabel,
+  sanitizeRegisteredAccountView,
+  shouldSkipStandbyQuotaProbe,
+  type AccountSwitchResult,
+  type AgentQuotaBar,
+  type ManagedAccountProvider,
+  type RegisteredAccountStatus,
+  type RegisteredAccountView,
+} from "@herdr-pocket/protocol";
+import {
+  fetchClaudeOAuthQuotasForStandby,
+  fetchCodexWhamQuotasForStandby,
+  type StandbyQuotaProbeHttpResult,
+} from "./usage.ts";
+
+const DIR_MODE = 0o700;
+const FILE_MODE = 0o600;
+const MAX_CREDENTIAL_FILE_BYTES = 512 * 1024;
+const MACOS_SECURITY_BIN = "/usr/bin/security";
+const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
+const KEYCHAIN_EXEC_TIMEOUT_MS = 4_000;
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429;
+const HTTP_STATUS_UNAUTHORIZED = 401;
+const HTTP_STATUS_FORBIDDEN = 403;
+const REGISTRY_SCHEMA_VERSION = 1;
+const PCT_MAX = 100;
+
+export type CodexAuthState = "present" | "incomplete" | "no-credential" | "missing" | "unreadable";
+
+export interface AccountKeychainBridge {
+  read(service: string, account?: string): Promise<string | null>;
+  write(service: string, account: string, secret: string): Promise<void>;
+}
+
+export type StandbyProbeFn = (ctx: {
+  provider: ManagedAccountProvider;
+  accountId: string;
+  maskedEmail?: string;
+  accessToken?: string;
+  upstreamAccountId?: string;
+  signal: AbortSignal;
+}) => Promise<StandbyQuotaProbeHttpResult>;
+
+export interface AccountRegistryOptions {
+  vaultRoot: string;
+  homeDir?: string;
+  codexHome?: string;
+  claudeHome?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  keychain?: AccountKeychainBridge;
+  probeStandby?: StandbyProbeFn;
+  onProviderSwitched?: (provider: ManagedAccountProvider) => void;
+  /** Optional hook invoked right before live credential commit (used for fault-injection rollback tests). */
+  onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
+  hostId?: () => string | undefined;
+  hostName?: () => string | undefined;
+}
+
+interface CredentialSnapshotPayload {
+  schemaVersion: 1;
+  provider: ManagedAccountProvider;
+  storageKind: "file" | "keychain" | "bundle";
+  /** Primary file relative/target path hint (e.g. `auth.json`, `.credentials.json`, or token path). */
+  targetPath?: string;
+  /** Keychain account name when `storageKind === "keychain"`. */
+  keychainAccount?: string;
+  /** Raw credential contents (strictly local inside 0o700/0o600 vault). */
+  rawContent: string;
+  /** Optional sibling token files captured alongside primary file (e.g. unified Antigravity files). */
+  siblings?: Record<string, string>;
+  capturedAt: number;
+}
+
+interface ExtractedCredentialInfo {
+  provider: ManagedAccountProvider;
+  accountKey: string;
+  credHash: string;
+  maskedEmail?: string;
+  plan?: string;
+  upstreamAccountId?: string;
+  accessToken?: string;
+  snapshot: CredentialSnapshotPayload;
+}
+
+interface StoredAccountRecord {
+  id: string;
+  provider: ManagedAccountProvider;
+  accountKey: string;
+  label: string;
+  maskedEmail?: string;
+  plan?: string;
+  status: RegisteredAccountStatus;
+  statusNote?: string;
+  primaryRemainPct?: number;
+  primaryResetAt?: number;
+  quotaBars?: AgentQuotaBar[];
+  lastSeenAt: number;
+  lastProbedAt?: number;
+  credHash: string;
+  rejectedCredHash?: string;
+  retryAfterUntilMs?: number;
+}
+
+interface ProviderRegistryFile {
+  schemaVersion: 1;
+  provider: ManagedAccountProvider;
+  activeAccountId?: string;
+  accounts: StoredAccountRecord[];
+  updatedAt: number;
+}
+
+interface StrandedBackupFile {
+  schemaVersion: 1;
+  provider: ManagedAccountProvider;
+  createdAt: number;
+  previousSnapshot: CredentialSnapshotPayload | null;
+  liveTargetPath?: string;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function nonEmptyString(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim();
+  return trimmed || undefined;
+}
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function deriveDeterministicAccountKey(
+  provider: ManagedAccountProvider,
+  opts: { upstreamId?: string; rawEmail?: string; normalizedPayload: string },
+): string {
+  if (opts.upstreamId?.trim()) {
+    return sha256Hex(`${provider}:id:${opts.upstreamId.trim()}`).slice(0, ACCOUNT_KEY_HEX_LEN);
+  }
+  if (opts.rawEmail?.trim()) {
+    return sha256Hex(`${provider}:email:${opts.rawEmail.trim().toLowerCase()}`).slice(
+      0,
+      ACCOUNT_KEY_HEX_LEN,
+    );
+  }
+  const payloadHash = sha256Hex(opts.normalizedPayload);
+  return sha256Hex(`${provider}:cred:${payloadHash}`).slice(0, ACCOUNT_KEY_HEX_LEN);
+}
+
+function ensurePrivateDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: DIR_MODE });
+  try {
+    chmodSync(dirPath, DIR_MODE);
+  } catch {
+    // Best-effort on platforms where chmod is a no-op (Windows).
+  }
+}
+
+function atomicWritePrivateFile(targetPath: string, content: string): void {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+  const tmpPath = join(dir, `.${Date.now()}-${randomUUID()}.tmp`);
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, "wx", FILE_MODE);
+    const buf = Buffer.from(content, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    try {
+      chmodSync(tmpPath, FILE_MODE);
+    } catch {
+      // Best-effort on non-POSIX filesystems.
+    }
+    renameSync(tmpPath, targetPath);
+    try {
+      chmodSync(targetPath, FILE_MODE);
+    } catch {
+      // Best-effort on non-POSIX filesystems.
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error during cleanup.
+      }
+    }
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup error.
+    }
+    throw err;
+  }
+}
+
+function readSmallFileUtf8(filePath: string): string | null {
+  try {
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size === 0 || st.size > MAX_CREDENTIAL_FILE_BYTES) return null;
+    const raw = readFileSync(filePath, "utf8");
+    return raw.trim() ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
+  if (typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length < 2) return null;
+  const b64 = parts[1]!.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(`${b64}${pad}`, "base64").toString("utf8"));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractJwtIdentity(token: unknown): {
+  rawEmail?: string;
+  upstreamId?: string;
+  plan?: string;
+} {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return {};
+  const authNs = isRecord(payload["https://api.openai.com/auth"])
+    ? payload["https://api.openai.com/auth"]
+    : null;
+  const profileNs = isRecord(payload["https://api.openai.com/profile"])
+    ? payload["https://api.openai.com/profile"]
+    : null;
+
+  const rawEmail =
+    nonEmptyString(payload.email) ??
+    nonEmptyString(profileNs?.email) ??
+    nonEmptyString(payload.preferred_username);
+  const upstreamId =
+    nonEmptyString(authNs?.chatgpt_account_id) ??
+    nonEmptyString(authNs?.user_id) ??
+    nonEmptyString(payload.chatgpt_account_id) ??
+    nonEmptyString(payload.account_id) ??
+    nonEmptyString(payload.sub);
+  const plan =
+    nonEmptyString(authNs?.chatgpt_plan_type) ??
+    nonEmptyString(payload.plan_type) ??
+    nonEmptyString(payload.plan);
+
+  return {
+    ...(rawEmail ? { rawEmail } : {}),
+    ...(upstreamId ? { upstreamId } : {}),
+    ...(plan ? { plan } : {}),
+  };
+}
+
+/** Validates Codex `auth.json` payload structure without leaking secret fields. */
+export function validateCodexAuthContent(raw: string | null): CodexAuthState {
+  if (raw === null) return "missing";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "unreadable";
+  }
+  if (!isRecord(parsed)) return "unreadable";
+  const authMode = nonEmptyString(parsed.auth_mode)?.toLowerCase();
+  if (authMode === "api_key" || authMode === "apikey") {
+    return "no-credential";
+  }
+  const tokens = isRecord(parsed.tokens) ? parsed.tokens : null;
+  if (!tokens) return "no-credential";
+  const accessToken = nonEmptyString(tokens.access_token ?? tokens.accessToken);
+  const idToken = nonEmptyString(tokens.id_token ?? tokens.idToken);
+  if (!accessToken && !idToken) return "incomplete";
+  return "present";
+}
+
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function escapeSecurityInteractiveArg(val: string): string {
+  // Wrap in single quotes if safe, else hex-encode with -X for macOS `security -i`.
+  return `'${val.replace(/'/g, "'\\''")}'`;
+}
+
+function createDefaultMacosKeychainBridge(): AccountKeychainBridge {
+  return {
+    async read(service: string, account?: string): Promise<string | null> {
+      const args = ["find-generic-password", "-s", service];
+      if (account) args.push("-a", account);
+      args.push("-w");
+      return new Promise<string | null>((resolve) => {
+        const child = spawn(MACOS_SECURITY_BIN, args, {
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        let stdout = "";
+        let settled = false;
+        const finish = (val: string | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore kill error.
+          }
+          finish(null);
+        }, KEYCHAIN_EXEC_TIMEOUT_MS);
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          if (stdout.length + chunk.length <= MAX_CREDENTIAL_FILE_BYTES * 2) {
+            stdout += chunk;
+          }
+        });
+        child.on("error", () => finish(null));
+        child.on("close", (code) => {
+          if (code === 0 && stdout.trim()) finish(stdout.trim());
+          else finish(null);
+        });
+      });
+    },
+    async write(service: string, account: string, secret: string): Promise<void> {
+      // Pipe command via `security -i` stdin with hex-encoded `-X` value so no secret ever appears in argv (`ps`).
+      const hexSecret = Buffer.from(secret, "utf8").toString("hex");
+      const cmdLine = `add-generic-password -U -a ${escapeSecurityInteractiveArg(account)} -s ${escapeSecurityInteractiveArg(service)} -X ${hexSecret}\n`;
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(MACOS_SECURITY_BIN, ["-i"], {
+          stdio: ["pipe", "ignore", "pipe"],
+        });
+        let stderr = "";
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve();
+        };
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore kill error.
+          }
+          finish(new Error("macOS Keychain write timed out"));
+        }, KEYCHAIN_EXEC_TIMEOUT_MS);
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk: string) => {
+          if (stderr.length < 4096) stderr += chunk;
+        });
+        child.on("error", (err) => finish(err));
+        child.on("close", (code) => {
+          if (code === 0) finish();
+          else finish(new Error(`macOS Keychain write failed (exit ${code}): ${stderr.trim() || "unknown"}`));
+        });
+        child.stdin.end(cmdLine, "utf8");
+      });
+    },
+  };
+}
+
+function parseMaybeHexKeychainJson(raw: string): { text: string; parsed: Record<string, unknown> } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CREDENTIAL_FILE_BYTES * 2) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) return { text: trimmed, parsed };
+  } catch {
+    if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
+      try {
+        const decoded = Buffer.from(trimmed, "hex").toString("utf8").trim();
+        const parsed: unknown = JSON.parse(decoded);
+        if (isRecord(parsed)) return { text: decoded, parsed };
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function computePrimaryQuotaMetrics(bars: readonly AgentQuotaBar[]): {
+  primaryBars: AgentQuotaBar[];
+  primaryRemainPct?: number;
+  primaryResetAt?: number;
+  status: RegisteredAccountStatus;
+} {
+  const primaryBars = bars.filter(isPrimaryQuotaBar);
+  if (primaryBars.length === 0) {
+    return { primaryBars: [], status: "unprobed" };
+  }
+  let minRemain = PCT_MAX;
+  let earliestReset: number | undefined;
+  let exhaustedReset: number | undefined;
+
+  for (const bar of primaryBars) {
+    const remain = Math.max(0, Math.min(PCT_MAX, Math.round((PCT_MAX - bar.usedPct) * 10) / 10));
+    if (remain < minRemain) minRemain = remain;
+    if (typeof bar.resetAt === "number" && Number.isFinite(bar.resetAt) && bar.resetAt > 0) {
+      if (earliestReset === undefined || bar.resetAt < earliestReset) {
+        earliestReset = bar.resetAt;
+      }
+      if (remain <= 0 && (exhaustedReset === undefined || bar.resetAt < exhaustedReset)) {
+        exhaustedReset = bar.resetAt;
+      }
+    }
+  }
+
+  const primaryResetAt = exhaustedReset ?? earliestReset;
+  const status: RegisteredAccountStatus =
+    minRemain <= 0 ? (primaryResetAt !== undefined ? "cooldown" : "exhausted") : "ok";
+
+  return {
+    primaryBars,
+    primaryRemainPct: minRemain,
+    ...(primaryResetAt !== undefined ? { primaryResetAt } : {}),
+    status,
+  };
+}
+
+export class AccountRegistryManager {
+  private readonly vaultRoot: string;
+  private readonly homeDir: string;
+  private readonly codexHome: string;
+  private readonly claudeHome: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly now: () => number;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly keychain: AccountKeychainBridge;
+  private readonly probeStandbyFn: StandbyProbeFn;
+  private readonly onProviderSwitched?: (provider: ManagedAccountProvider) => void;
+  private readonly onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
+  private readonly hostIdProvider?: () => string | undefined;
+  private readonly hostNameProvider?: () => string | undefined;
+
+  private readonly providerLocks = new Map<ManagedAccountProvider, Promise<void>>();
+  private readonly lastSweepAtMs = new Map<ManagedAccountProvider, number>();
+  private readonly standbyGeneration = new Map<ManagedAccountProvider, number>();
+  private readonly standbyInFlight = new Map<
+    ManagedAccountProvider,
+    { controller: AbortController; promise: Promise<void> }
+  >();
+  private readonly recoveredProviders = new Set<ManagedAccountProvider>();
+
+  constructor(opts: AccountRegistryOptions) {
+    this.vaultRoot = opts.vaultRoot;
+    this.homeDir = opts.homeDir ?? homedir();
+    this.env = opts.env ?? process.env;
+    this.codexHome = opts.codexHome ?? (this.env.CODEX_HOME?.trim() || join(this.homeDir, ".codex"));
+    this.claudeHome =
+      opts.claudeHome ?? (this.env.CLAUDE_CONFIG_DIR?.trim() || join(this.homeDir, ".claude"));
+    this.platform = opts.platform ?? process.platform;
+    this.now = opts.now ?? (() => Date.now());
+    this.sleepFn = opts.sleep ?? defaultAbortableSleep;
+    this.keychain = opts.keychain ?? createDefaultMacosKeychainBridge();
+    this.probeStandbyFn = opts.probeStandby ?? this.defaultStandbyProbe.bind(this);
+    this.onProviderSwitched = opts.onProviderSwitched;
+    this.onBeforeSwapCommit = opts.onBeforeSwapCommit;
+    this.hostIdProvider = opts.hostId;
+    this.hostNameProvider = opts.hostName;
+  }
+
+  private providerDir(provider: ManagedAccountProvider): string {
+    return join(this.vaultRoot, provider);
+  }
+
+  private slotsDir(provider: ManagedAccountProvider): string {
+    return join(this.providerDir(provider), "slots");
+  }
+
+  private registryPath(provider: ManagedAccountProvider): string {
+    return join(this.providerDir(provider), "registry.json");
+  }
+
+  private slotPath(provider: ManagedAccountProvider, id: string): string {
+    const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
+    return join(this.slotsDir(provider), `${safeId}.cred.json`);
+  }
+
+  private strandedPath(provider: ManagedAccountProvider): string {
+    return join(this.providerDir(provider), `.stranded.${provider}.json`);
+  }
+
+  private ensureProviderDirs(provider: ManagedAccountProvider): void {
+    ensurePrivateDir(this.vaultRoot);
+    ensurePrivateDir(this.providerDir(provider));
+    ensurePrivateDir(this.slotsDir(provider));
+  }
+
+  private async withProviderLock<T>(
+    provider: ManagedAccountProvider,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.providerLocks.get(provider) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.providerLocks.set(provider, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.providerLocks.get(provider) === tail) {
+        this.providerLocks.delete(provider);
+      }
+    }
+  }
+
+  private bumpStandbyGeneration(provider: ManagedAccountProvider): number {
+    const next = (this.standbyGeneration.get(provider) ?? 0) + 1;
+    this.standbyGeneration.set(provider, next);
+    const active = this.standbyInFlight.get(provider);
+    if (active) {
+      active.controller.abort();
+      this.standbyInFlight.delete(provider);
+    }
+    return next;
+  }
+
+  private loadRegistry(provider: ManagedAccountProvider): ProviderRegistryFile {
+    const raw = readSmallFileUtf8(this.registryPath(provider));
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (isRecord(parsed) && Array.isArray(parsed.accounts)) {
+          return {
+            schemaVersion: REGISTRY_SCHEMA_VERSION,
+            provider,
+            ...(typeof parsed.activeAccountId === "string" && parsed.activeAccountId
+              ? { activeAccountId: parsed.activeAccountId }
+              : {}),
+            accounts: parsed.accounts as StoredAccountRecord[],
+            updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+          };
+        }
+      } catch {
+        // Corrupt registry falls back cleanly to empty state; slots remain on disk for re-capture.
+      }
+    }
+    return {
+      schemaVersion: REGISTRY_SCHEMA_VERSION,
+      provider,
+      accounts: [],
+      updatedAt: 0,
+    };
+  }
+
+  private saveRegistry(reg: ProviderRegistryFile): void {
+    this.ensureProviderDirs(reg.provider);
+    reg.updatedAt = this.now();
+    atomicWritePrivateFile(this.registryPath(reg.provider), JSON.stringify(reg, null, 2));
+  }
+
+  private readSlot(provider: ManagedAccountProvider, id: string): CredentialSnapshotPayload | null {
+    const raw = readSmallFileUtf8(this.slotPath(provider, id));
+    if (!raw) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        isRecord(parsed) &&
+        parsed.provider === provider &&
+        typeof parsed.rawContent === "string" &&
+        parsed.rawContent.trim().length > 0 &&
+        (parsed.storageKind === "file" ||
+          parsed.storageKind === "keychain" ||
+          parsed.storageKind === "bundle")
+      ) {
+        return parsed as unknown as CredentialSnapshotPayload;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private writeSlot(provider: ManagedAccountProvider, id: string, snap: CredentialSnapshotPayload): void {
+    this.ensureProviderDirs(provider);
+    atomicWritePrivateFile(this.slotPath(provider, id), JSON.stringify(snap));
+  }
+
+  private totalRegisteredCount(): number {
+    let total = 0;
+    for (const p of MANAGED_ACCOUNT_PROVIDERS) {
+      total += this.loadRegistry(p).accounts.length;
+    }
+    return total;
+  }
+
+  private resolveAntigravityTokenPath(): string {
+    const candidates = [
+      join(this.homeDir, ".gemini", "antigravity", "antigravity-oauth-token"),
+      join(this.homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    ];
+    for (const p of candidates) {
+      if (existsSync(p)) return p;
+    }
+    return candidates[1]!;
+  }
+
+  private currentOsUsername(): string {
+    try {
+      return userInfo().username || this.env.USER || "user";
+    } catch {
+      return this.env.USER || "user";
+    }
+  }
+
+  /** Recovers a `.stranded.<provider>.json` backup if a previous switch crashed mid-swap. */
+  async recoverStrandedIfNeeded(provider: ManagedAccountProvider): Promise<boolean> {
+    if (this.recoveredProviders.has(provider)) return false;
+    this.recoveredProviders.add(provider);
+    const sp = this.strandedPath(provider);
+    const raw = readSmallFileUtf8(sp);
+    if (!raw) return false;
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed) || parsed.provider !== provider) {
+        unlinkSync(sp);
+        return false;
+      }
+      const backup = parsed as unknown as StrandedBackupFile;
+      const liveNow = await this.readLiveCredential(provider);
+      if (!liveNow && backup.previousSnapshot) {
+        await this.applySnapshotToLive(provider, backup.previousSnapshot);
+        unlinkSync(sp);
+        return true;
+      }
+      unlinkSync(sp);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async readLiveCredential(
+    provider: ManagedAccountProvider,
+  ): Promise<ExtractedCredentialInfo | null> {
+    const nowMs = this.now();
+    if (provider === "codex") {
+      const targetPath = join(this.codexHome, "auth.json");
+      const raw = readSmallFileUtf8(targetPath);
+      if (validateCodexAuthContent(raw) !== "present" || !raw) return null;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const tokens = parsed.tokens as Record<string, unknown>;
+      const accessToken = nonEmptyString(tokens.access_token ?? tokens.accessToken);
+      const idToken = nonEmptyString(tokens.id_token ?? tokens.idToken);
+      const idJwt = extractJwtIdentity(idToken);
+      const accJwt = extractJwtIdentity(accessToken);
+      const upstreamId =
+        nonEmptyString(tokens.account_id ?? tokens.accountId ?? parsed.account_id) ??
+        idJwt.upstreamId ??
+        accJwt.upstreamId;
+      const rawEmail =
+        idJwt.rawEmail ??
+        accJwt.rawEmail ??
+        nonEmptyString(parsed.email ?? tokens.email ?? parsed.account);
+      const maskedEmail = sanitizeAccountLabel(rawEmail);
+      const plan =
+        idJwt.plan ?? accJwt.plan ?? nonEmptyString(parsed.plan_type ?? parsed.plan);
+      const credHash = sha256Hex(raw);
+      const accountKey = deriveDeterministicAccountKey("codex", {
+        upstreamId,
+        rawEmail,
+        normalizedPayload: raw,
+      });
+      return {
+        provider: "codex",
+        accountKey,
+        credHash,
+        ...(maskedEmail ? { maskedEmail } : {}),
+        ...(plan ? { plan } : {}),
+        ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
+        ...(accessToken ? { accessToken } : {}),
+        snapshot: {
+          schemaVersion: REGISTRY_SCHEMA_VERSION,
+          provider: "codex",
+          storageKind: "file",
+          targetPath,
+          rawContent: raw,
+          capturedAt: nowMs,
+        },
+      };
+    }
+
+    if (provider === "claude") {
+      const targetPath = join(this.claudeHome, ".credentials.json");
+      const fileRaw = readSmallFileUtf8(targetPath);
+      let decoded: { text: string; parsed: Record<string, unknown> } | null = null;
+      let storageKind: "file" | "keychain" = "file";
+      let keychainAccount: string | undefined;
+
+      if (fileRaw) {
+        decoded = parseMaybeHexKeychainJson(fileRaw);
+      }
+      if (!decoded && this.platform === "darwin") {
+        const kcRaw = await this.keychain.read(CLAUDE_KEYCHAIN_SERVICE);
+        if (kcRaw) {
+          decoded = parseMaybeHexKeychainJson(kcRaw);
+          if (decoded) {
+            storageKind = "keychain";
+            keychainAccount = this.currentOsUsername();
+          }
+        }
+      }
+      if (!decoded) return null;
+
+      const oauthObj = isRecord(decoded.parsed.claudeAiOauth)
+        ? decoded.parsed.claudeAiOauth
+        : decoded.parsed;
+      const accessToken = nonEmptyString(oauthObj.accessToken ?? oauthObj.access_token);
+      const refreshToken = nonEmptyString(oauthObj.refreshToken ?? oauthObj.refresh_token);
+      if (!accessToken && !refreshToken) return null;
+
+      const jwt = extractJwtIdentity(accessToken ?? oauthObj.idToken ?? oauthObj.id_token);
+      const upstreamId =
+        nonEmptyString(
+          oauthObj.accountUuid ??
+            oauthObj.account_uuid ??
+            oauthObj.organizationUuid ??
+            oauthObj.organization_uuid ??
+            decoded.parsed.accountUuid ??
+            decoded.parsed.account_uuid,
+        ) ?? jwt.upstreamId;
+      const rawEmail =
+        nonEmptyString(
+          oauthObj.email ??
+            oauthObj.emailAddress ??
+            decoded.parsed.email ??
+            decoded.parsed.emailAddress,
+        ) ?? jwt.rawEmail;
+      const maskedEmail = sanitizeAccountLabel(rawEmail);
+      const plan =
+        nonEmptyString(
+          oauthObj.subscriptionType ??
+            oauthObj.subscription_type ??
+            oauthObj.rateLimitTier ??
+            oauthObj.plan,
+        ) ?? jwt.plan;
+      const credHash = sha256Hex(decoded.text);
+      const accountKey = deriveDeterministicAccountKey("claude", {
+        upstreamId,
+        rawEmail,
+        normalizedPayload: decoded.text,
+      });
+
+      return {
+        provider: "claude",
+        accountKey,
+        credHash,
+        ...(maskedEmail ? { maskedEmail } : {}),
+        ...(plan ? { plan } : {}),
+        ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
+        ...(accessToken ? { accessToken } : {}),
+        snapshot: {
+          schemaVersion: REGISTRY_SCHEMA_VERSION,
+          provider: "claude",
+          storageKind,
+          ...(storageKind === "file" ? { targetPath } : { keychainAccount }),
+          rawContent: decoded.text,
+          capturedAt: nowMs,
+        },
+      };
+    }
+
+    // provider === "google" (Antigravity OAuth token bundle)
+    const tokenPath = this.resolveAntigravityTokenPath();
+    const raw = readSmallFileUtf8(tokenPath);
+    if (!raw) return null;
+
+    let upstreamId: string | undefined;
+    let rawEmail: string | undefined;
+    let plan: string | undefined;
+    let accessToken: string | undefined;
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) {
+        const tokenObj = isRecord(parsed.token) ? parsed.token : null;
+        const idToken =
+          parsed.id_token ?? parsed.idToken ?? tokenObj?.id_token ?? tokenObj?.idToken;
+        const jwt = extractJwtIdentity(idToken);
+        upstreamId = nonEmptyString(parsed.sub ?? parsed.user_id ?? tokenObj?.sub) ?? jwt.upstreamId;
+        rawEmail =
+          nonEmptyString(
+            parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? tokenObj?.email,
+          ) ?? jwt.rawEmail;
+        plan =
+          nonEmptyString(
+            parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.subscription_tier,
+          ) ?? "Antigravity";
+        accessToken = nonEmptyString(
+          parsed.access_token ?? parsed.accessToken ?? tokenObj?.access_token ?? tokenObj?.accessToken,
+        );
+      }
+    } catch {
+      // Plain opaque token file is valid for Antigravity.
+      plan = "Antigravity";
+    }
+
+    const dir = dirname(tokenPath);
+    const siblings: Record<string, string> = {};
+    for (const siblingName of [
+      "antigravity-oauth-token-unified",
+      "antigravity-oauth-token-unified-session",
+    ]) {
+      const siblingRaw = readSmallFileUtf8(join(dir, siblingName));
+      if (siblingRaw !== null) {
+        siblings[siblingName] = siblingRaw;
+      }
+    }
+
+    const maskedEmail = sanitizeAccountLabel(rawEmail);
+    const credHash = sha256Hex(raw);
+    const accountKey = deriveDeterministicAccountKey("google", {
+      upstreamId,
+      rawEmail,
+      normalizedPayload: raw,
+    });
+
+    return {
+      provider: "google",
+      accountKey,
+      credHash,
+      ...(maskedEmail ? { maskedEmail } : {}),
+      ...(plan ? { plan } : {}),
+      ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
+      ...(accessToken ? { accessToken } : {}),
+      snapshot: {
+        schemaVersion: REGISTRY_SCHEMA_VERSION,
+        provider: "google",
+        storageKind: "bundle",
+        targetPath: tokenPath,
+        rawContent: raw,
+        ...(Object.keys(siblings).length > 0 ? { siblings } : {}),
+        capturedAt: nowMs,
+      },
+    };
+  }
+
+  private validateSnapshotPayload(
+    provider: ManagedAccountProvider,
+    snap: CredentialSnapshotPayload | null,
+  ): { ok: boolean; reason?: string } {
+    if (!snap || !snap.rawContent.trim()) {
+      return { ok: false, reason: "账号本地凭据快照不存在或为空" };
+    }
+    if (provider === "codex") {
+      const state = validateCodexAuthContent(snap.rawContent);
+      if (state !== "present") {
+        return { ok: false, reason: `Codex 凭据快照不完整（${state}）` };
+      }
+      return { ok: true };
+    }
+    if (provider === "claude") {
+      const decoded = parseMaybeHexKeychainJson(snap.rawContent);
+      if (!decoded) return { ok: false, reason: "Claude 凭据快照 JSON 已损坏" };
+      const oauthObj = isRecord(decoded.parsed.claudeAiOauth)
+        ? decoded.parsed.claudeAiOauth
+        : decoded.parsed;
+      if (
+        !nonEmptyString(oauthObj.accessToken ?? oauthObj.access_token) &&
+        !nonEmptyString(oauthObj.refreshToken ?? oauthObj.refresh_token)
+      ) {
+        return { ok: false, reason: "Claude 凭据快照缺少 OAuth 令牌" };
+      }
+      return { ok: true };
+    }
+    // google / antigravity allows JSON or non-empty opaque token string
+    return { ok: true };
+  }
+
+  private async applySnapshotToLive(
+    provider: ManagedAccountProvider,
+    snap: CredentialSnapshotPayload,
+  ): Promise<void> {
+    if (provider === "codex") {
+      const targetPath = join(this.codexHome, "auth.json");
+      atomicWritePrivateFile(targetPath, snap.rawContent);
+      return;
+    }
+
+    if (provider === "claude") {
+      if (snap.storageKind === "keychain" && this.platform === "darwin") {
+        const acct = snap.keychainAccount || this.currentOsUsername();
+        await this.keychain.write(CLAUDE_KEYCHAIN_SERVICE, acct, snap.rawContent);
+        // Also remove any stale `.credentials.json`? No — only update file if file exists so both stay consistent.
+        const credPath = join(this.claudeHome, ".credentials.json");
+        if (existsSync(credPath)) {
+          atomicWritePrivateFile(credPath, snap.rawContent);
+        }
+        return;
+      }
+      const targetPath = join(this.claudeHome, ".credentials.json");
+      atomicWritePrivateFile(targetPath, snap.rawContent);
+      if (this.platform === "darwin") {
+        // Keep macOS Keychain synchronized when Claude reads from keychain on macOS.
+        const existingKc = await this.keychain.read(CLAUDE_KEYCHAIN_SERVICE).catch(() => null);
+        if (existingKc !== null) {
+          await this.keychain.write(
+            CLAUDE_KEYCHAIN_SERVICE,
+            snap.keychainAccount || this.currentOsUsername(),
+            snap.rawContent,
+          );
+        }
+      }
+      return;
+    }
+
+    // provider === "google"
+    const targetPath = snap.targetPath || this.resolveAntigravityTokenPath();
+    atomicWritePrivateFile(targetPath, snap.rawContent);
+    const dir = dirname(targetPath);
+    const siblings = snap.siblings ?? {};
+    for (const siblingName of [
+      "antigravity-oauth-token-unified",
+      "antigravity-oauth-token-unified-session",
+    ]) {
+      const p = join(dir, siblingName);
+      if (typeof siblings[siblingName] === "string") {
+        atomicWritePrivateFile(p, siblings[siblingName]!);
+      } else if (existsSync(p)) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // Best-effort cleanup of stale sibling.
+        }
+      }
+    }
+  }
+
+  private upsertCapturedLocked(
+    reg: ProviderRegistryFile,
+    extracted: ExtractedCredentialInfo,
+    customLabel?: string,
+  ): StoredAccountRecord {
+    const nowMs = this.now();
+    const safeCustomLabel = sanitizeRegisteredAccountLabel(customLabel);
+    const existing = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
+
+    if (existing) {
+      const credChanged = existing.credHash !== extracted.credHash;
+      existing.credHash = extracted.credHash;
+      existing.lastSeenAt = nowMs;
+      if (extracted.maskedEmail) existing.maskedEmail = extracted.maskedEmail;
+      if (extracted.plan) existing.plan = extracted.plan;
+      if (safeCustomLabel) {
+        existing.label = safeCustomLabel;
+      } else if (!existing.label && extracted.maskedEmail) {
+        existing.label = extracted.maskedEmail;
+      }
+      if (credChanged) {
+        delete existing.rejectedCredHash;
+        if (existing.status === "expired" || existing.status === "signed_out") {
+          existing.status = "ok";
+          delete existing.statusNote;
+        }
+      }
+      reg.activeAccountId = existing.id;
+      this.writeSlot(reg.provider, existing.id, extracted.snapshot);
+      this.saveRegistry(reg);
+      return existing;
+    }
+
+    if (reg.accounts.length >= MAX_REGISTERED_ACCOUNTS_PER_PROVIDER) {
+      throw new Error(
+        `单服务商已达最大登记账号上限（${MAX_REGISTERED_ACCOUNTS_PER_PROVIDER}）`,
+      );
+    }
+    if (this.totalRegisteredCount() >= MAX_TOTAL_REGISTERED_ACCOUNTS) {
+      throw new Error(`本机已达总登记账号上限（${MAX_TOTAL_REGISTERED_ACCOUNTS}）`);
+    }
+
+    const id = randomUUID();
+    const record: StoredAccountRecord = {
+      id,
+      provider: reg.provider,
+      accountKey: extracted.accountKey,
+      label: safeCustomLabel ?? extracted.maskedEmail ?? `${reg.provider}-${extracted.accountKey.slice(0, 6)}`,
+      ...(extracted.maskedEmail ? { maskedEmail: extracted.maskedEmail } : {}),
+      ...(extracted.plan ? { plan: extracted.plan } : {}),
+      status: "unprobed",
+      lastSeenAt: nowMs,
+      credHash: extracted.credHash,
+    };
+    reg.accounts.push(record);
+    reg.activeAccountId = record.id;
+    this.writeSlot(reg.provider, record.id, extracted.snapshot);
+    this.saveRegistry(reg);
+    return record;
+  }
+
+  private toView(
+    record: StoredAccountRecord,
+    activeAccountId: string | undefined,
+  ): RegisteredAccountView {
+    const slotExists = existsSync(this.slotPath(record.provider, record.id));
+    const hostId = this.hostIdProvider?.();
+    const hostName = this.hostNameProvider?.();
+    const nowMs = this.now();
+
+    // Auto-recover exhausted cooldown display once local clock passes `primaryResetAt`.
+    let status: RegisteredAccountStatus = record.status;
+    let statusNote = record.statusNote;
+    if (
+      (status === "cooldown" || status === "exhausted") &&
+      typeof record.primaryResetAt === "number" &&
+      nowMs >= record.primaryResetAt
+    ) {
+      status = "ok";
+      statusNote = "已过重置时间，可切换使用";
+    }
+
+    return sanitizeRegisteredAccountView({
+      id: record.id,
+      provider: record.provider,
+      accountKey: record.accountKey,
+      label: record.label,
+      ...(record.maskedEmail ? { maskedEmail: record.maskedEmail } : {}),
+      ...(record.plan ? { plan: record.plan } : {}),
+      isActive: record.id === activeAccountId,
+      switchable: slotExists && record.status !== "signed_out",
+      status,
+      ...(statusNote ? { statusNote } : {}),
+      ...(record.primaryRemainPct !== undefined ? { primaryRemainPct: record.primaryRemainPct } : {}),
+      ...(record.primaryResetAt !== undefined
+        ? { primaryResetAt: record.primaryResetAt, resetAt: record.primaryResetAt }
+        : {}),
+      ...(record.quotaBars ? { quotaBars: record.quotaBars, primaryQuotaWindows: record.quotaBars } : {}),
+      lastSeenAt: record.lastSeenAt,
+      ...(record.lastProbedAt !== undefined ? { lastProbedAt: record.lastProbedAt } : {}),
+      ...(hostId ? { hostId } : {}),
+      ...(hostName ? { hostName } : {}),
+    });
+  }
+
+  private listProviderViews(provider: ManagedAccountProvider): RegisteredAccountView[] {
+    const reg = this.loadRegistry(provider);
+    return reg.accounts
+      .map((rec) => this.toView(rec, reg.activeAccountId))
+      .sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.lastSeenAt - a.lastSeenAt);
+  }
+
+  /**
+   * Captures currently active logged-in OAuth credential(s) into the local private vault.
+   * Deduplicates strictly by `accountKey` so repeated captures update snapshots in-place.
+   */
+  async captureCurrent(
+    provider?: ManagedAccountProvider,
+    customLabel?: string,
+  ): Promise<{ captured: RegisteredAccountView[]; accounts: RegisteredAccountView[] }> {
+    const targets: readonly ManagedAccountProvider[] = provider
+      ? [provider]
+      : MANAGED_ACCOUNT_PROVIDERS;
+    const captured: RegisteredAccountView[] = [];
+
+    for (const p of targets) {
+      await this.recoverStrandedIfNeeded(p);
+      const view = await this.withProviderLock(p, async () => {
+        const extracted = await this.readLiveCredential(p);
+        if (!extracted) return null;
+        const reg = this.loadRegistry(p);
+        const rec = this.upsertCapturedLocked(reg, extracted, provider ? customLabel : undefined);
+        return this.toView(rec, reg.activeAccountId);
+      });
+      if (view) captured.push(view);
+    }
+
+    const accounts = provider
+      ? this.listProviderViews(provider)
+      : MANAGED_ACCOUNT_PROVIDERS.flatMap((p) => this.listProviderViews(p));
+    return { captured, accounts };
+  }
+
+  /**
+   * Syncs freshly fetched active quota bars from `usage.ts` into the currently active
+   * vault record so standby reset countdowns are preserved before switching away.
+   */
+  syncActiveQuotaBars(provider: ManagedAccountProvider, bars: readonly AgentQuotaBar[]): void {
+    const reg = this.loadRegistry(provider);
+    if (!reg.activeAccountId) return;
+    const rec = reg.accounts.find((a) => a.id === reg.activeAccountId);
+    if (!rec) return;
+    const metrics = computePrimaryQuotaMetrics(bars);
+    if (metrics.primaryBars.length === 0) return;
+
+    rec.quotaBars = metrics.primaryBars;
+    rec.primaryRemainPct = metrics.primaryRemainPct;
+    if (metrics.primaryResetAt !== undefined) {
+      rec.primaryResetAt = metrics.primaryResetAt;
+    }
+    rec.status = metrics.status;
+    rec.lastProbedAt = this.now();
+    delete rec.statusNote;
+    this.saveRegistry(reg);
+  }
+
+  /**
+   * Lists non-secret registered accounts on this host.
+   * Auto-captures any newly observed active login first, and optionally triggers
+   * a foreground-gated, staggered standby quota sweep (ZERO idle wakeups).
+   */
+  async listAccounts(opts?: {
+    provider?: ManagedAccountProvider;
+    forceRefresh?: boolean;
+    sweepStandby?: boolean;
+  }): Promise<RegisteredAccountView[]> {
+    const targets: readonly ManagedAccountProvider[] = opts?.provider
+      ? [opts.provider]
+      : MANAGED_ACCOUNT_PROVIDERS;
+
+    for (const p of targets) {
+      await this.recoverStrandedIfNeeded(p);
+      // Silently auto-capture currently active login so users never have to manually import before switching.
+      await this.withProviderLock(p, async () => {
+        const extracted = await this.readLiveCredential(p);
+        if (!extracted) return;
+        const reg = this.loadRegistry(p);
+        try {
+          this.upsertCapturedLocked(reg, extracted);
+        } catch {
+          // Capacity cap reached: still update active pointer if already registered.
+          const existing = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
+          if (existing) {
+            reg.activeAccountId = existing.id;
+            this.saveRegistry(reg);
+          }
+        }
+      });
+    }
+
+    if (opts?.sweepStandby !== false) {
+      for (const p of targets) {
+        await this.maybeSweepStandbyQuotas(p, { forceRefresh: opts?.forceRefresh === true });
+      }
+    }
+
+    return targets.flatMap((p) => this.listProviderViews(p));
+  }
+
+  /**
+   * 4-step atomic fast switch serialized per provider:
+   *   1. Auto-save currently active credential into its vault slot (preserves rotated refresh tokens).
+   *   2. Validate target vaulted credential snapshot.
+   *   3. Write `.stranded` backup + atomically replace live credential, rolling back 100% on any failure.
+   *   4. Invalidate `usage.ts` quota cache, cancel stale standby sweeps, and return updated non-secret list.
+   */
+  async switchAccount(
+    provider: ManagedAccountProvider,
+    targetAccountId: string,
+  ): Promise<AccountSwitchResult> {
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const reg = this.loadRegistry(provider);
+      const target = reg.accounts.find((a) => a.id === targetAccountId);
+      if (!target) {
+        return {
+          ok: false,
+          provider,
+          previousAccountId: reg.activeAccountId,
+          activeAccountId: reg.activeAccountId,
+          rolledBack: false,
+          error: "未找到指定的本地已登记账号",
+          errorCode: "not_found",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+      if (target.status === "signed_out") {
+        return {
+          ok: false,
+          provider,
+          previousAccountId: reg.activeAccountId,
+          activeAccountId: reg.activeAccountId,
+          rolledBack: false,
+          error: "该账号已标记退出登录，请重新登录后再切换",
+          errorCode: "signed_out",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+
+      // Step 1: Save current live credential before switching away so fresh refresh tokens are never lost.
+      const previousLive = await this.readLiveCredential(provider);
+      let previousAccountId = reg.activeAccountId;
+      if (previousLive) {
+        const savedPrev = this.upsertCapturedLocked(reg, previousLive);
+        previousAccountId = savedPrev.id;
+      }
+
+      // Step 2: Validate target slot snapshot.
+      const targetSnap = this.readSlot(provider, target.id);
+      const validation = this.validateSnapshotPayload(provider, targetSnap);
+      if (!validation.ok || !targetSnap) {
+        return {
+          ok: false,
+          provider,
+          previousAccountId,
+          activeAccountId: previousAccountId,
+          rolledBack: false,
+          error: validation.reason ?? "目标账号快照不可用",
+          errorCode: "invalid_snapshot",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+
+      // Step 3: Write `.stranded` backup & atomically swap live credentials with rollback closure.
+      this.ensureProviderDirs(provider);
+      const strandedFile = this.strandedPath(provider);
+      const backup: StrandedBackupFile = {
+        schemaVersion: REGISTRY_SCHEMA_VERSION,
+        provider,
+        createdAt: this.now(),
+        previousSnapshot: previousLive?.snapshot ?? null,
+        liveTargetPath: previousLive?.snapshot.targetPath ?? targetSnap.targetPath,
+      };
+      atomicWritePrivateFile(strandedFile, JSON.stringify(backup));
+
+      const rollback = async (): Promise<boolean> => {
+        try {
+          if (previousLive?.snapshot) {
+            await this.applySnapshotToLive(provider, previousLive.snapshot);
+          }
+          if (existsSync(strandedFile)) unlinkSync(strandedFile);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      try {
+        this.onBeforeSwapCommit?.(provider, target.id);
+        await this.applySnapshotToLive(provider, targetSnap);
+      } catch (err) {
+        const rolledBack = await rollback();
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          provider,
+          previousAccountId,
+          activeAccountId: previousAccountId,
+          rolledBack,
+          error: rolledBack
+            ? `切换失败，已自动回滚到原账号：${msg}`
+            : `切换失败且回滚未完全成功：${msg}`,
+          errorCode: "swap_failed",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+
+      if (existsSync(strandedFile)) {
+        try {
+          unlinkSync(strandedFile);
+        } catch {
+          // Non-fatal cleanup.
+        }
+      }
+
+      // Step 4: Persist new active slot, bump standby sweep generation, invalidate quota caches.
+      const nowMs = this.now();
+      target.lastSeenAt = nowMs;
+      if (
+        (target.status === "cooldown" || target.status === "exhausted") &&
+        typeof target.primaryResetAt === "number" &&
+        nowMs >= target.primaryResetAt
+      ) {
+        target.status = "ok";
+        delete target.statusNote;
+      }
+      reg.activeAccountId = target.id;
+      this.saveRegistry(reg);
+      this.bumpStandbyGeneration(provider);
+      try {
+        this.onProviderSwitched?.(provider);
+      } catch {
+        // Never fail switch result if cache observer throws.
+      }
+
+      return {
+        ok: true,
+        provider,
+        ...(previousAccountId ? { previousAccountId } : {}),
+        activeAccountId: target.id,
+        rolledBack: false,
+        accounts: this.listProviderViews(provider),
+      };
+    });
+  }
+
+  /**
+   * Removes a registered account slot and shreds its local vaulted credential file.
+   * Refuses removing the active slot unless `allowActive: true` (never deletes the host's live CLI login).
+   */
+  async removeAccount(
+    provider: ManagedAccountProvider,
+    accountId: string,
+    opts?: { allowActive?: boolean },
+  ): Promise<{ ok: boolean; removedId?: string; error?: string; accounts: RegisteredAccountView[] }> {
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const reg = this.loadRegistry(provider);
+      const idx = reg.accounts.findIndex((a) => a.id === accountId);
+      if (idx < 0) {
+        return {
+          ok: false,
+          error: "未找到指定的本地已登记账号",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+      if (reg.activeAccountId === accountId && opts?.allowActive !== true) {
+        return {
+          ok: false,
+          error: "当前活跃账号需先切换其他账号或显式确认后再移除登记",
+          accounts: this.listProviderViews(provider),
+        };
+      }
+      reg.accounts.splice(idx, 1);
+      if (reg.activeAccountId === accountId) {
+        delete reg.activeAccountId;
+      }
+      const sp = this.slotPath(provider, accountId);
+      if (existsSync(sp)) {
+        try {
+          rmSync(sp, { force: true });
+        } catch {
+          // Best-effort removal.
+        }
+      }
+      this.saveRegistry(reg);
+      this.bumpStandbyGeneration(provider);
+      return {
+        ok: true,
+        removedId: accountId,
+        accounts: this.listProviderViews(provider),
+      };
+    });
+  }
+
+  /**
+   * Foreground-only standby quota sweep for one provider:
+   * - Single-flight per provider + generation guard.
+   * - Enforces `STANDBY_QUOTA_SWEEP_MIN_INTERVAL_MS` (unless `forceRefresh`).
+   * - Sequential staggered probing (`STANDBY_ACCOUNT_STAGGER_MS`, NEVER `Promise.all`).
+   * - Skips upstream calls when `primaryRemainPct === 0 && now < primaryResetAt` (local countdown only).
+   * - Honors `429 Retry-After` (floor `ACCOUNT_RETRY_AFTER_MIN_MS`) and `401/403` credential-hash circuit breakers.
+   */
+  async maybeSweepStandbyQuotas(
+    provider: ManagedAccountProvider,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<void> {
+    const existing = this.standbyInFlight.get(provider);
+    if (existing) {
+      await existing.promise;
+      return;
+    }
+
+    const nowMs = this.now();
+    const lastSweep = this.lastSweepAtMs.get(provider) ?? 0;
+    if (!opts?.forceRefresh && lastSweep > 0 && nowMs - lastSweep < STANDBY_QUOTA_SWEEP_MIN_INTERVAL_MS) {
+      return;
+    }
+
+    const regSnapshot = this.loadRegistry(provider);
+    const standbys = regSnapshot.accounts.filter((a) => a.id !== regSnapshot.activeAccountId);
+    if (standbys.length === 0) return;
+
+    const generation = this.standbyGeneration.get(provider) ?? 0;
+    const controller = new AbortController();
+    let finished = false;
+    const run = (async () => {
+      let probedCount = 0;
+      try {
+        for (const candidate of standbys) {
+          if (controller.signal.aborted) return;
+          if ((this.standbyGeneration.get(provider) ?? 0) !== generation) return;
+
+          const curNow = this.now();
+          const skipDecision = shouldSkipStandbyQuotaProbe(
+            {
+              primaryRemainPct: candidate.primaryRemainPct,
+              primaryResetAt: candidate.primaryResetAt,
+              status: candidate.status,
+            },
+            curNow,
+            {
+              retryAfterUntilMs: candidate.retryAfterUntilMs,
+              credHash: candidate.credHash,
+              rejectedCredHash: candidate.rejectedCredHash,
+            },
+          );
+          if (skipDecision.skip) continue;
+
+          // Google / Antigravity standby tokens cannot query live CLI quota without swapping live files:
+          // preserve captured reset countdown cleanly without destructive swaps.
+          if (provider === "google" && !this.hasCustomProbeFn()) {
+            continue;
+          }
+
+          if (probedCount > 0) {
+            try {
+              await this.sleepFn(STANDBY_ACCOUNT_STAGGER_MS, controller.signal);
+            } catch {
+              return;
+            }
+          }
+          if (controller.signal.aborted) return;
+          if ((this.standbyGeneration.get(provider) ?? 0) !== generation) return;
+
+          const snap = this.readSlot(provider, candidate.id);
+          if (!snap) continue;
+          const tokenMeta = this.extractAccessTokenFromSnapshot(provider, snap);
+          probedCount += 1;
+
+          const res = await this.probeStandbyFn({
+            provider,
+            accountId: candidate.id,
+            maskedEmail: candidate.maskedEmail,
+            accessToken: tokenMeta.accessToken,
+            upstreamAccountId: tokenMeta.upstreamAccountId,
+            signal: controller.signal,
+          });
+
+          if (controller.signal.aborted) return;
+          if ((this.standbyGeneration.get(provider) ?? 0) !== generation) return;
+
+          await this.withProviderLock(provider, async () => {
+            if ((this.standbyGeneration.get(provider) ?? 0) !== generation) return;
+            const liveReg = this.loadRegistry(provider);
+            const rec = liveReg.accounts.find((a) => a.id === candidate.id);
+            if (!rec || rec.id === liveReg.activeAccountId) return;
+
+            const finishNow = this.now();
+            rec.lastProbedAt = finishNow;
+
+            if (
+              res.expired ||
+              res.statusCode === HTTP_STATUS_UNAUTHORIZED ||
+              res.statusCode === HTTP_STATUS_FORBIDDEN
+            ) {
+              rec.status = "expired";
+              rec.rejectedCredHash = rec.credHash;
+              rec.statusNote = res.statusNote ?? "登录凭证已过期，切回并重新登录后自动恢复";
+              this.saveRegistry(liveReg);
+              return;
+            }
+
+            if (res.statusCode === HTTP_STATUS_TOO_MANY_REQUESTS) {
+              const backoffMs = Math.max(
+                ACCOUNT_RETRY_AFTER_MIN_MS,
+                typeof res.retryAfterMs === "number" && Number.isFinite(res.retryAfterMs)
+                  ? res.retryAfterMs
+                  : ACCOUNT_RETRY_AFTER_MIN_INTERVAL_FALLBACK_MS,
+              );
+              rec.retryAfterUntilMs = finishNow + backoffMs;
+              rec.statusNote = "额度接口限流中，已暂停待命探测";
+              this.saveRegistry(liveReg);
+              return;
+            }
+
+            if (res.bars.length > 0) {
+              const metrics = computePrimaryQuotaMetrics(res.bars);
+              rec.quotaBars = metrics.primaryBars;
+              rec.primaryRemainPct = metrics.primaryRemainPct;
+              if (metrics.primaryResetAt !== undefined) {
+                rec.primaryResetAt = metrics.primaryResetAt;
+              } else {
+                delete rec.primaryResetAt;
+              }
+              rec.status = metrics.status;
+              delete rec.statusNote;
+              delete rec.retryAfterUntilMs;
+              this.saveRegistry(liveReg);
+            }
+          });
+        }
+        if (probedCount > 0) {
+          this.lastSweepAtMs.set(provider, this.now());
+        }
+      } finally {
+        finished = true;
+        if (this.standbyInFlight.get(provider)?.controller === controller) {
+          this.standbyInFlight.delete(provider);
+        }
+      }
+    })();
+
+    if (!finished) {
+      this.standbyInFlight.set(provider, { controller, promise: run });
+    }
+    await run;
+  }
+
+  private hasCustomProbeFn(): boolean {
+    return this.probeStandbyFn.name !== "bound defaultStandbyProbe";
+  }
+
+  private extractAccessTokenFromSnapshot(
+    provider: ManagedAccountProvider,
+    snap: CredentialSnapshotPayload,
+  ): { accessToken?: string; upstreamAccountId?: string } {
+    try {
+      const parsed: unknown = JSON.parse(snap.rawContent);
+      if (!isRecord(parsed)) return {};
+      if (provider === "codex" && isRecord(parsed.tokens)) {
+        const accessToken = nonEmptyString(parsed.tokens.access_token ?? parsed.tokens.accessToken);
+        const idJwt = extractJwtIdentity(parsed.tokens.id_token ?? parsed.tokens.idToken);
+        const upstreamAccountId =
+          nonEmptyString(parsed.tokens.account_id ?? parsed.tokens.accountId ?? parsed.account_id) ??
+          idJwt.upstreamId;
+        return {
+          ...(accessToken ? { accessToken } : {}),
+          ...(upstreamAccountId ? { upstreamAccountId } : {}),
+        };
+      }
+      if (provider === "claude") {
+        const oauthObj = isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : parsed;
+        const accessToken = nonEmptyString(oauthObj.accessToken ?? oauthObj.access_token);
+        return { ...(accessToken ? { accessToken } : {}) };
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async defaultStandbyProbe(ctx: {
+    provider: ManagedAccountProvider;
+    accountId: string;
+    maskedEmail?: string;
+    accessToken?: string;
+    upstreamAccountId?: string;
+    signal: AbortSignal;
+  }): Promise<StandbyQuotaProbeHttpResult> {
+    if (!ctx.accessToken) return { bars: [], expired: false };
+    if (ctx.provider === "codex") {
+      return fetchCodexWhamQuotasForStandby({
+        accessToken: ctx.accessToken,
+        accountId: ctx.upstreamAccountId,
+        accountLabel: ctx.maskedEmail,
+        signal: ctx.signal,
+      });
+    }
+    if (ctx.provider === "claude") {
+      return fetchClaudeOAuthQuotasForStandby({
+        accessToken: ctx.accessToken,
+        account: ctx.maskedEmail,
+        signal: ctx.signal,
+      });
+    }
+    return { bars: [], expired: false };
+  }
+
+  /** Helper for tests/diagnostics: returns all file paths currently inside `<vaultRoot>` (never contents). */
+  listVaultPathsForAudit(): string[] {
+    const out: string[] = [];
+    const walk = (dir: string): void => {
+      if (!existsSync(dir)) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        out.push(full);
+        if (entry.isDirectory()) walk(full);
+      }
+    };
+    walk(this.vaultRoot);
+    return out;
+  }
+}
+
+/** Explicit named fallback matching `ACCOUNT_RETRY_AFTER_MIN_MS` when 429 omits `Retry-After`. */
+const ACCOUNT_RETRY_AFTER_MIN_INTERVAL_FALLBACK_MS = ACCOUNT_RETRY_AFTER_MIN_MS;

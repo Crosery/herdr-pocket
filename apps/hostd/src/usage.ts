@@ -12,6 +12,8 @@ import {
   type HostQuotasResult,
   type HostSubscriptionAccount,
   type HostSubscriptionAccountStatus,
+  type ManagedAccountProvider,
+  type QuotaFocusTier,
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { commonBins, findPrograms } from "./create.ts";
@@ -308,11 +310,30 @@ let codexAuth: {
   requireAccountId: boolean;
 } | undefined;
 let piAuthStamp: string | undefined;
+let hostQuotaSyncHook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[]) => void) | null = null;
+let quotaSyncHookDepth = 0;
+
+/** Registers a lightweight non-blocking listener notified when a quota source refreshes. */
+export function registerHostQuotaSyncHook(
+  hook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[]) => void) | null,
+): void {
+  hostQuotaSyncHook = hook;
+}
 
 function setSourceQuotaCache(source: QuotaSourceId, entry: SourceQuotaCacheEntry): void {
   sourceQuotaCache.set(source, entry);
   hostQuotasSnapshot = null;
   if (source === "codex" || source === "pi") usageQuotaRevision++;
+  if (hostQuotaSyncHook && quotaSyncHookDepth === 0 && (source === "claude" || source === "codex" || source === "agy")) {
+    quotaSyncHookDepth += 1;
+    try {
+      hostQuotaSyncHook(source, entry.bars);
+    } catch {
+      // Never allow sync observers to disrupt quota caching.
+    } finally {
+      quotaSyncHookDepth -= 1;
+    }
+  }
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -705,19 +726,39 @@ export function isAgyUsageUnsupportedError(stderrOrMsg: string): boolean {
   return AGY_UNSUPPORTED_USAGE_RE.test(stderrOrMsg);
 }
 
-function classifyAgyGroup(groupRaw: string): { provider: string; groupTag: string } {
+function classifyAgyGroup(groupRaw: string): {
+  provider: string;
+  groupTag: string;
+  originProvider: string;
+  focusTier: QuotaFocusTier;
+} {
   if (/gemini/i.test(groupRaw)) {
-    return { provider: "google", groupTag: "Gemini" };
+    return {
+      provider: "google",
+      groupTag: "Gemini",
+      originProvider: "antigravity",
+      focusTier: "primary",
+    };
   }
   if (/claude|gpt/i.test(groupRaw)) {
-    return { provider: "claude", groupTag: "Claude/GPT" };
+    return {
+      provider: "claude",
+      groupTag: "Claude/GPT",
+      originProvider: "antigravity",
+      focusTier: "secondary",
+    };
   }
   const provider =
     groupRaw
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "") || "antigravity";
-  return { provider, groupTag: groupRaw.slice(0, MAX_AGY_GROUP_TAG_LEN) };
+  return {
+    provider,
+    groupTag: groupRaw.slice(0, MAX_AGY_GROUP_TAG_LEN),
+    originProvider: "antigravity",
+    focusTier: "secondary",
+  };
 }
 
 function classifyAgyWindow(metricRaw: string): { windowTag: string; windowMinutes?: number } {
@@ -836,7 +877,7 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
         if (usedPct === undefined) continue;
 
         const effectiveGroup = groupName || nonEmptyString(rawBucket.group ?? rawBucket.id) || "antigravity";
-        const { provider, groupTag } = classifyAgyGroup(effectiveGroup);
+        const { provider, groupTag, originProvider, focusTier } = classifyAgyGroup(effectiveGroup);
 
         const windowHint =
           nonEmptyString(rawBucket.window) ??
@@ -871,6 +912,8 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
           ...(resetAt ? { resetAt } : {}),
           ...(windowMinutes !== undefined ? { windowMinutes } : {}),
           source: "agy",
+          originProvider,
+          focusTier,
         });
         if (bars.length >= MAX_QUOTA_BARS) return bars;
       }
@@ -898,7 +941,7 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
 
     const isExplicitUsed = /\b(?:used|utilization)\b/i.test(metricRaw) && !/\b(?:remaining|left)\b/i.test(metricRaw);
     const usedPct = clampUsedPct(isExplicitUsed ? parsedNum : PCT_MAX - parsedNum);
-    const { provider, groupTag } = classifyAgyGroup(groupRaw);
+    const { provider, groupTag, originProvider, focusTier } = classifyAgyGroup(groupRaw);
     const { windowTag, windowMinutes } = classifyAgyWindow(metricRaw);
 
     const label = `${windowTag} · ${groupTag}`.slice(0, MAX_QUOTA_LABEL_LEN);
@@ -912,6 +955,8 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
       ...(resetAt ? { resetAt } : {}),
       ...(windowMinutes !== undefined ? { windowMinutes } : {}),
       source: "agy",
+      originProvider,
+      focusTier,
     });
     if (bars.length >= MAX_QUOTA_BARS) return bars;
   }
@@ -1542,6 +1587,93 @@ function linkTimeoutAbort(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
+function parseRetryAfterHeaderMs(raw: string | null, nowMs = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.round(secs * MS_PER_SECOND);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.round(dateMs - nowMs);
+  }
+  return undefined;
+}
+
+export interface StandbyQuotaProbeHttpResult {
+  bars: AgentQuotaBar[];
+  statusCode?: number;
+  retryAfterMs?: number;
+  expired: boolean;
+  statusNote?: string;
+}
+
+/**
+ * Detailed Codex OAuth quota probe exposing HTTP status and `Retry-After` headers
+ * for circuit-broken standby account refreshes.
+ */
+export async function fetchCodexWhamQuotasForStandby(opts: {
+  accessToken: string;
+  accountId?: string;
+  accountLabel?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<StandbyQuotaProbeHttpResult> {
+  const token = opts.accessToken.trim();
+  if (!token) return { bars: [], expired: false };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [], expired: false };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "User-Agent": "herdr-pocket",
+    };
+    if (opts.accountId?.trim()) {
+      headers["ChatGPT-Account-Id"] = opts.accountId.trim();
+    }
+    const { signal } = controller;
+    signal.throwIfAborted();
+    const aborted = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const res = await Promise.race([fetchFn(CODEX_WHAM_USAGE_URL, { method: "GET", headers, signal }), aborted]);
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers?.get?.("retry-after") ?? null);
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        statusCode: res.status,
+        expired: true,
+        statusNote: "Codex OAuth 登录已过期，请重新运行 codex login",
+      };
+    }
+    if (!res.ok) {
+      return {
+        bars: [],
+        statusCode: res.status,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        expired: false,
+      };
+    }
+    const text = await Promise.race([readBoundedResponseText(res), aborted]);
+    if (!text) return { bars: [], statusCode: res.status, expired: false };
+    return {
+      bars: parseCodexWhamUsageJson(text, opts.accountLabel),
+      statusCode: res.status,
+      expired: false,
+    };
+  } catch {
+    return { bars: [], expired: false };
+  } finally {
+    cleanup();
+  }
+}
+
 async function fetchCodexWhamQuotasWithStatus(opts: {
   accessToken: string;
   accountId?: string;
@@ -1915,6 +2047,65 @@ async function fetchClaudeOAuthQuotasWithStatus(opts: {
  * Fetches Claude Code OAuth usage from `https://api.anthropic.com/api/oauth/usage` with strict
  * timeout, `anthropic-beta: oauth-2025-04-20`, and silent error handling (never logs tokens).
  */
+/**
+ * Detailed Claude OAuth quota probe exposing HTTP status and `Retry-After` headers
+ * for circuit-broken standby account refreshes.
+ */
+export async function fetchClaudeOAuthQuotasForStandby(opts: {
+  accessToken: string;
+  account?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<StandbyQuotaProbeHttpResult> {
+  const token = opts.accessToken.trim();
+  if (!token) return { bars: [], expired: false };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [], expired: false };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(ANTHROPIC_OAUTH_USAGE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "anthropic-beta": ANTHROPIC_OAUTH_BETA_HEADER,
+        Accept: "application/json",
+        "User-Agent": "herdr-pocket",
+      },
+      signal: controller.signal,
+    });
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers?.get?.("retry-after") ?? null);
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        statusCode: res.status,
+        expired: true,
+        statusNote: "Claude OAuth 登录已过期，请重新运行 claude login",
+      };
+    }
+    if (!res.ok) {
+      return {
+        bars: [],
+        statusCode: res.status,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        expired: false,
+      };
+    }
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [], statusCode: res.status, expired: false };
+    return {
+      bars: parseClaudeOAuthUsageJson(text, opts.account),
+      statusCode: res.status,
+      expired: false,
+    };
+  } catch {
+    return { bars: [], expired: false };
+  } finally {
+    cleanup();
+  }
+}
+
 export async function fetchClaudeOAuthQuotas(opts: {
   accessToken: string;
   account?: string;
@@ -4314,6 +4505,55 @@ function pickHarnessWindow(
   const norm = (harnessId(harness) ?? harness).toLowerCase();
   const matched = win.rows.find((r) => r.key.toLowerCase() === norm || r.label.toLowerCase() === harness.toLowerCase());
   return { ...(matched ? { harness: matched } : {}), total: win.total };
+}
+
+/**
+ * Invalidates cached quota entries for a managed provider after an atomic account switch,
+ * bumps `usageQuotaRevision`, aborts stale in-flight requests, and triggers a non-blocking refresh.
+ */
+export function invalidateQuotaSourceCache(
+  provider: ManagedAccountProvider | QuotaSourceId | "all" = "all",
+  opts?: { scheduleRefresh?: boolean },
+): void {
+  const targetSources: QuotaSourceId[] = (() => {
+    if (provider === "all") return [...ALL_QUOTA_SOURCES];
+    if (provider === "claude") return ["claude", "pi", "local_accounts"];
+    if (provider === "codex") return ["codex", "pi", "local_accounts"];
+    if (provider === "google") return ["agy", "gemini", "pi", "local_accounts"];
+    return [provider, "local_accounts"];
+  })();
+
+  for (const src of targetSources) {
+    const inFlight = sourceInFlight.get(src);
+    sourceInFlight.delete(src);
+    sourceQuotaCache.delete(src);
+    inFlight?.controller.abort();
+  }
+
+  if (provider === "codex" || provider === "all") {
+    codexAuth = undefined;
+  }
+  if (provider === "codex" || provider === "claude" || provider === "google" || provider === "all") {
+    piAuthStamp = undefined;
+  }
+  hostQuotasSnapshot = null;
+  usageQuotaRevision += 1;
+
+  if (opts?.scheduleRefresh !== false) {
+    const primarySource: QuotaSourceId | null =
+      provider === "claude"
+        ? "claude"
+        : provider === "codex"
+          ? "codex"
+          : provider === "google"
+            ? "agy"
+            : null;
+    if (primarySource) {
+      void startSourceRefresh(primarySource);
+    } else if (provider === "all") {
+      scheduleAllQuotaRefreshes({ forceRefresh: true });
+    }
+  }
 }
 
 export function clearUsageCachesForTest(): void {

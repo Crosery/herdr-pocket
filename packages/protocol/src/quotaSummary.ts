@@ -5,6 +5,7 @@
  */
 
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
+import type { QuotaFocusTier } from "./accountRegistry.ts";
 import type {
   AgentQuotaBar,
   HostSubscriptionAccount,
@@ -40,6 +41,11 @@ export interface QuotaAlertOptions {
   warnRemainingPct?: number;
   criticalRemainingPct?: number;
   nowMs?: number;
+  /**
+   * When `false` (default), bars tagged `focusTier: "secondary"` are excluded from primary
+   * provider bars, summary metrics, and low-quota alerts, and preserved in `secondaryBars`.
+   */
+  includeSecondaryBuckets?: boolean;
 }
 
 export interface QuotaAlertItem {
@@ -76,6 +82,8 @@ export interface HostQuotaGroupBar {
   hostName?: string;
   hostNames?: string[];
   stale?: boolean;
+  focusTier?: QuotaFocusTier;
+  originProvider?: string;
   pace: QuotaPaceSummary | null;
   alertSeverity: QuotaAlertSeverity | null;
 }
@@ -98,6 +106,8 @@ export interface HostQuotaProviderGroup {
   alertSeverity: QuotaAlertSeverity | null;
   primaryResetText: string;
   bars: HostQuotaGroupBar[];
+  /** Secondary/third-party quota buckets preserved for optional expansion without polluting primary bars or alerts. */
+  secondaryBars?: HostQuotaGroupBar[];
 }
 
 export interface MultiHostQuotaInput {
@@ -803,6 +813,105 @@ function isAntigravityGroupBar(bar: AgentQuotaBar): boolean {
   return labelLow.includes("gemini models") || /·\s*gemini\b/i.test(labelLow);
 }
 
+/** Returns true when a quota bar belongs to the provider's primary focus tier (omitted `focusTier` defaults to `"primary"`). */
+export function isPrimaryQuotaBar(
+  bar: Pick<AgentQuotaBar, "focusTier"> | Pick<HostQuotaGroupBar, "focusTier"> | null | undefined,
+): boolean {
+  return bar?.focusTier !== "secondary";
+}
+
+export interface QuotaAccountPartitionCounts {
+  total: number;
+  primaryCount: number;
+  foldedCount: number;
+  expiredCount: number;
+  noQuotaApiCount: number;
+  needsUpgradeCount: number;
+  errorCount: number;
+}
+
+export interface QuotaAccountPartition<T> {
+  /** Active OAuth subscriptions and switchable registered accounts displayed front-and-center. */
+  primary: T[];
+  /** Non-switchable expired, error, or no-live-quota credential entries folded into a collapsed drawer. */
+  folded: T[];
+  counts: QuotaAccountPartitionCounts;
+  /** Concise zero-emoji Chinese drawer summary label (empty string when `folded` is empty). */
+  foldedSummaryLabel: string;
+}
+
+/**
+ * Pure deterministic 2-tier partitioner separating active/switchable subscription accounts
+ * from expired or no-live-quota credential entries so settings views stay clean by default.
+ */
+export function partitionQuotaAccounts<
+  T extends Pick<HostSubscriptionAccount, "status" | "quotaCount" | "switchable" | "isActive">,
+>(accounts: readonly T[] | undefined): QuotaAccountPartition<T> {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const primary: T[] = [];
+  const folded: T[] = [];
+  let expiredCount = 0;
+  let noQuotaApiCount = 0;
+  let needsUpgradeCount = 0;
+  let errorCount = 0;
+
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const isPrimary =
+      item.status === "ok" ||
+      item.switchable === true ||
+      (typeof item.quotaCount === "number" && item.quotaCount > 0);
+    if (isPrimary) {
+      primary.push(item);
+      continue;
+    }
+    folded.push(item);
+    switch (item.status) {
+      case "expired":
+        expiredCount += 1;
+        break;
+      case "no_quota_api":
+        noQuotaApiCount += 1;
+        break;
+      case "needs_cli_upgrade":
+        needsUpgradeCount += 1;
+        break;
+      case "error":
+      default:
+        errorCount += 1;
+        break;
+    }
+  }
+
+  const breakdownParts: string[] = [];
+  if (expiredCount > 0) breakdownParts.push(`${expiredCount} 已过期`);
+  if (noQuotaApiCount > 0) breakdownParts.push(`${noQuotaApiCount} 暂无实时额度`);
+  if (needsUpgradeCount > 0) breakdownParts.push(`${needsUpgradeCount} 需升级 CLI`);
+  if (errorCount > 0) breakdownParts.push(`${errorCount} 检测异常`);
+
+  const foldedSummaryLabel =
+    folded.length > 0
+      ? breakdownParts.length > 0
+        ? `已过期与无实时额度凭据（${folded.length} 项：${breakdownParts.join(" · ")}）`
+        : `已过期与无实时额度凭据（${folded.length} 项）`
+      : "";
+
+  return {
+    primary,
+    folded,
+    counts: {
+      total: primary.length + folded.length,
+      primaryCount: primary.length,
+      foldedCount: folded.length,
+      expiredCount,
+      noQuotaApiCount,
+      needsUpgradeCount,
+      errorCount,
+    },
+    foldedSummaryLabel,
+  };
+}
+
 function isValidQuotaBar(bar: AgentQuotaBar | null | undefined): bar is AgentQuotaBar {
   return Boolean(
     bar &&
@@ -1430,6 +1539,7 @@ export function evaluateQuotaAlerts(
 ): QuotaAlertItem[] {
   if (!bars || bars.length === 0) return [];
   const thresholds = resolveQuotaAlertThresholds(opts);
+  const includeSecondary = opts?.includeSecondaryBuckets === true;
   const effectiveNow =
     typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
 
@@ -1438,14 +1548,20 @@ export function evaluateQuotaAlerts(
   for (let index = 0; index < bars.length; index += 1) {
     const bar = bars[index];
     if (!isValidQuotaBar(bar)) continue;
+    if (!includeSecondary && !isPrimaryQuotaBar(bar)) continue;
 
     const usedPct = roundTenths(clampPct(bar.usedPct));
     const remainPct = roundTenths(clampPct(PCT_MAX - usedPct));
     const severity = classifyQuotaAlertSeverity(remainPct, thresholds);
     if (!severity) continue;
 
-    const providerKey = normalizeQuotaProviderKey(bar.provider) || bar.provider.trim().toLowerCase();
-    const providerTitle = quotaProviderTitle(providerKey || bar.provider);
+    const isAntigravityOrigin = normalizeSourceKey(bar.originProvider) === "antigravity";
+    const providerKey = isAntigravityOrigin
+      ? "google"
+      : normalizeQuotaProviderKey(bar.provider) || bar.provider.trim().toLowerCase();
+    const providerTitle = isAntigravityOrigin
+      ? "Antigravity"
+      : quotaProviderTitle(providerKey || bar.provider);
     const source =
       typeof bar.source === "string" && bar.source.trim() ? bar.source.trim() : undefined;
     const account = sanitizeAccountLabel(bar.account);
@@ -1622,6 +1738,7 @@ export function groupHostQuotasForStatusBar(
 ): HostQuotaProviderGroup[] {
   if (!bars || bars.length === 0) return [];
   const thresholds = resolveQuotaAlertThresholds(opts);
+  const includeSecondary = opts?.includeSecondaryBuckets === true;
   const effectiveNow =
     typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
 
@@ -1699,6 +1816,14 @@ export function groupHostQuotasForStatusBar(
       );
 
       const barStale = Boolean((entry.bar as { stale?: boolean }).stale);
+      const focusTier =
+        entry.bar.focusTier === "primary" || entry.bar.focusTier === "secondary"
+          ? entry.bar.focusTier
+          : undefined;
+      const originProvider =
+        typeof entry.bar.originProvider === "string" && entry.bar.originProvider.trim()
+          ? entry.bar.originProvider.trim()
+          : undefined;
       const groupBar: HostQuotaGroupBar = {
         label: cleanLabel,
         windowShort,
@@ -1714,6 +1839,8 @@ export function groupHostQuotasForStatusBar(
         ...(hostName ? { hostName } : {}),
         ...(hostNames ? { hostNames } : {}),
         ...(barStale ? { stale: true } : {}),
+        ...(focusTier ? { focusTier } : {}),
+        ...(originProvider ? { originProvider } : {}),
         pace,
         alertSeverity,
       };
@@ -1741,17 +1868,21 @@ export function groupHostQuotasForStatusBar(
 
     if (dedupedBars.length === 0) continue;
 
+    const primaryBars = dedupedBars.filter(isPrimaryQuotaBar);
+    const secondaryBars = dedupedBars.filter((b) => !isPrimaryQuotaBar(b));
+    const visibleBars = includeSecondary ? dedupedBars : primaryBars;
+
     let minRemainPct = PCT_MAX;
     let maxUsedPct = PCT_MIN;
     let groupAlertSeverity: QuotaAlertSeverity | null = null;
-    let lowestRemainBar: HostQuotaGroupBar = dedupedBars[0]!;
+    let lowestRemainBar: HostQuotaGroupBar | undefined = visibleBars[0];
     let firstResetText = "";
     let firstAccount: string | undefined;
     let firstHostId: string | undefined;
     let firstHostName: string | undefined;
     let groupHostNames: string[] = [];
 
-    for (const item of dedupedBars) {
+    for (const item of visibleBars) {
       if (item.remainPct < minRemainPct) {
         minRemainPct = item.remainPct;
         lowestRemainBar = item;
@@ -1761,6 +1892,10 @@ export function groupHostQuotasForStatusBar(
       }
       groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, item.alertSeverity);
       if (!firstResetText && item.resetText) firstResetText = item.resetText;
+    }
+
+    for (const item of dedupedBars) {
+      if (!firstResetText && item.resetText) firstResetText = item.resetText;
       if (!firstAccount && item.account) firstAccount = item.account;
       if (!firstHostId && item.hostId) firstHostId = item.hostId;
       if (!firstHostName && item.hostName) firstHostName = item.hostName;
@@ -1769,7 +1904,7 @@ export function groupHostQuotasForStatusBar(
       }
     }
 
-    const primaryResetText = lowestRemainBar.resetText || firstResetText;
+    const primaryResetText = lowestRemainBar?.resetText || firstResetText;
     const preferredSource = pickPreferredGroupSource(bucket.sources);
     const priority = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, bucket.descriptor.id)
       ? STATUS_BAR_GROUP_PRIORITY[bucket.descriptor.id]!
@@ -1789,13 +1924,14 @@ export function groupHostQuotasForStatusBar(
         ...(firstHostId ? { hostId: firstHostId } : {}),
         ...(firstHostName ? { hostName: firstHostName } : {}),
         ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
-        ...(dedupedBars.some((b) => b.stale) ? { stale: true } : {}),
+        ...(visibleBars.some((b) => b.stale) ? { stale: true } : {}),
         minRemainPct,
         maxUsedPct,
         tone: toneForMinRemain(minRemainPct),
         alertSeverity: groupAlertSeverity,
         primaryResetText,
-        bars: dedupedBars,
+        bars: visibleBars,
+        ...(!includeSecondary && secondaryBars.length > 0 ? { secondaryBars } : {}),
       },
     });
   }
@@ -1952,6 +2088,7 @@ export function aggregateMultiHostQuotas(
   }
 
   const thresholds = resolveQuotaAlertThresholds(opts);
+  const includeSecondary = opts?.includeSecondaryBuckets === true;
   const effectiveNow =
     typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
 
@@ -2031,6 +2168,11 @@ export function aggregateMultiHostQuotas(
         }
 
         const rawBarStale = Boolean((rawBar as { stale?: boolean }).stale);
+        const rawFocusTier =
+          rawBar.focusTier === "primary" || rawBar.focusTier === "secondary"
+            ? rawBar.focusTier
+            : undefined;
+        const rawOriginProvider = normalizeHostField(rawBar.originProvider);
         hostEntry.quotas.push({
           provider: rawBar.provider.trim(),
           label: typeof rawBar.label === "string" ? rawBar.label.trim() : "",
@@ -2040,6 +2182,8 @@ export function aggregateMultiHostQuotas(
           ...(note ? { note } : {}),
           ...(windowMinutes !== undefined ? { windowMinutes } : {}),
           ...(source ? { source } : {}),
+          ...(rawFocusTier ? { focusTier: rawFocusTier } : {}),
+          ...(rawOriginProvider ? { originProvider: rawOriginProvider } : {}),
           ...(rawBarStale ? { stale: true } : {}),
           hostId: hostEntry.hostId,
           hostName: hostEntry.hostName,
@@ -2074,11 +2218,22 @@ export function aggregateMultiHostQuotas(
         globalSources.push(source);
 
         const rawAccStale = Boolean((rawAcc as { stale?: boolean }).stale);
+        const rawAccountKey = normalizeHostField(rawAcc.accountKey);
+        const rawLastSeenAt =
+          typeof rawAcc.lastSeenAt === "number" &&
+          Number.isFinite(rawAcc.lastSeenAt) &&
+          rawAcc.lastSeenAt > 0
+            ? rawAcc.lastSeenAt
+            : undefined;
         hostEntry.accounts.push({
           id: sanitizedId,
           provider,
           source,
           ...(account ? { account } : {}),
+          ...(rawAccountKey ? { accountKey: rawAccountKey } : {}),
+          ...(rawAcc.isActive !== undefined ? { isActive: Boolean(rawAcc.isActive) } : {}),
+          ...(rawAcc.switchable !== undefined ? { switchable: Boolean(rawAcc.switchable) } : {}),
+          ...(rawLastSeenAt !== undefined ? { lastSeenAt: rawLastSeenAt } : {}),
           ...(plan ? { plan } : {}),
           status,
           ...(statusNote ? { statusNote } : {}),
@@ -2267,12 +2422,7 @@ export function aggregateMultiHostQuotas(
         (a, b) => a.win.priority - b.win.priority || a.firstSeen - b.firstSeen,
       );
 
-      const groupBars: HostQuotaGroupBar[] = [];
-      let minRemainPct = PCT_MAX;
-      let maxUsedPct = PCT_MIN;
-      let groupAlertSeverity: QuotaAlertSeverity | null = null;
-      let lowestRemainBar: HostQuotaGroupBar | undefined;
-      let firstResetText = "";
+      const allGroupBars: HostQuotaGroupBar[] = [];
       let firstAccount: string | undefined;
       let firstHostId: string | undefined;
       let firstHostName: string | undefined;
@@ -2295,6 +2445,11 @@ export function aggregateMultiHostQuotas(
         );
 
         const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale);
+        const focusTier =
+          rec.bar.focusTier === "primary" || rec.bar.focusTier === "secondary"
+            ? rec.bar.focusTier
+            : undefined;
+        const originProvider = normalizeHostField(rec.bar.originProvider);
         const groupBar: HostQuotaGroupBar = {
           label: cleanLabel,
           windowShort,
@@ -2310,11 +2465,32 @@ export function aggregateMultiHostQuotas(
           hostName: rec.hostName,
           hostNames: [...rec.hostNames],
           ...(recBarStale ? { stale: true } : {}),
+          ...(focusTier ? { focusTier } : {}),
+          ...(originProvider ? { originProvider } : {}),
           pace,
           alertSeverity,
         };
-        groupBars.push(groupBar);
+        allGroupBars.push(groupBar);
 
+        if (!firstAccount && groupBar.account) firstAccount = groupBar.account;
+        if (!firstHostId && groupBar.hostId) firstHostId = groupBar.hostId;
+        if (!firstHostName && groupBar.hostName) firstHostName = groupBar.hostName;
+        groupHostNames = mergeUniqueStrings(groupHostNames, rec.hostNames);
+      }
+
+      if (allGroupBars.length === 0) continue;
+
+      const primaryGroupBars = allGroupBars.filter(isPrimaryQuotaBar);
+      const secondaryGroupBars = allGroupBars.filter((b) => !isPrimaryQuotaBar(b));
+      const groupBars = includeSecondary ? allGroupBars : primaryGroupBars;
+
+      let minRemainPct = PCT_MAX;
+      let maxUsedPct = PCT_MIN;
+      let groupAlertSeverity: QuotaAlertSeverity | null = null;
+      let lowestRemainBar: HostQuotaGroupBar | undefined;
+      let firstResetText = "";
+
+      for (const groupBar of groupBars) {
         if (!lowestRemainBar || groupBar.remainPct < minRemainPct) {
           minRemainPct = groupBar.remainPct;
           lowestRemainBar = groupBar;
@@ -2324,13 +2500,10 @@ export function aggregateMultiHostQuotas(
         }
         groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, groupBar.alertSeverity);
         if (!firstResetText && groupBar.resetText) firstResetText = groupBar.resetText;
-        if (!firstAccount && groupBar.account) firstAccount = groupBar.account;
-        if (!firstHostId && groupBar.hostId) firstHostId = groupBar.hostId;
-        if (!firstHostName && groupBar.hostName) firstHostName = groupBar.hostName;
-        groupHostNames = mergeUniqueStrings(groupHostNames, rec.hostNames);
       }
-
-      if (groupBars.length === 0) continue;
+      if (!firstResetText) {
+        firstResetText = allGroupBars.find((b) => b.resetText)?.resetText ?? "";
+      }
 
       let groupId: string;
       if (subIdx === 0 && !usedGroupIds.has(baseId)) {
@@ -2366,6 +2539,9 @@ export function aggregateMultiHostQuotas(
           alertSeverity: groupAlertSeverity,
           primaryResetText,
           bars: groupBars,
+          ...(!includeSecondary && secondaryGroupBars.length > 0
+            ? { secondaryBars: secondaryGroupBars }
+            : {}),
         },
       });
     }
@@ -2379,11 +2555,15 @@ export function aggregateMultiHostQuotas(
   const alertMap = new Map<string, { item: QuotaAlertItem; index: number }>();
   for (let idx = 0; idx < mergedRecords.length; idx += 1) {
     const rec = mergedRecords[idx]!;
+    if (!includeSecondary && !isPrimaryQuotaBar(rec.bar)) continue;
     const severity = classifyQuotaAlertSeverity(rec.remainPct, thresholds);
     if (!severity) continue;
 
-    const providerKey = rec.barProviderKey;
-    const providerTitle = quotaProviderTitle(providerKey || rec.bar.provider);
+    const isAntigravityOrigin = normalizeSourceKey(rec.bar.originProvider) === "antigravity";
+    const providerKey = isAntigravityOrigin ? "google" : rec.barProviderKey;
+    const providerTitle = isAntigravityOrigin
+      ? "Antigravity"
+      : quotaProviderTitle(providerKey || rec.bar.provider);
     const source = rec.bar.source;
     const account = rec.bar.account;
     const windowLabel = resolveAlertWindowLabel(rec.bar.label, rec.win);
@@ -2498,6 +2678,23 @@ export function aggregateMultiHostQuotas(
       const mergedAccStale = Boolean(
         (existing.account as { stale?: boolean }).stale && (candidate.account as { stale?: boolean }).stale,
       );
+      const mergedAccountKey = winner.account.accountKey || loser.account.accountKey;
+      const mergedIsActive =
+        existing.account.isActive || candidate.account.isActive
+          ? true
+          : existing.account.isActive === false || candidate.account.isActive === false
+            ? false
+            : undefined;
+      const mergedSwitchable =
+        existing.account.switchable || candidate.account.switchable
+          ? true
+          : existing.account.switchable === false || candidate.account.switchable === false
+            ? false
+            : undefined;
+      const mergedLastSeenAt = Math.max(
+        existing.account.lastSeenAt ?? 0,
+        candidate.account.lastSeenAt ?? 0,
+      );
       accountMap.set(dedupKey, {
         groupId: winner.groupId,
         updatedAt: Math.max(existing.updatedAt, candidate.updatedAt),
@@ -2508,6 +2705,10 @@ export function aggregateMultiHostQuotas(
           provider: winner.account.provider,
           source: winner.account.source,
           ...(winner.account.account ? { account: winner.account.account } : {}),
+          ...(mergedAccountKey ? { accountKey: mergedAccountKey } : {}),
+          ...(mergedIsActive !== undefined ? { isActive: mergedIsActive } : {}),
+          ...(mergedSwitchable !== undefined ? { switchable: mergedSwitchable } : {}),
+          ...(mergedLastSeenAt > 0 ? { lastSeenAt: mergedLastSeenAt } : {}),
           ...(plan ? { plan } : {}),
           status: winner.account.status,
           ...(statusNote ? { statusNote } : {}),
@@ -2544,7 +2745,7 @@ export function aggregateMultiHostQuotas(
 
   return {
     hosts: hostsSummary,
-    bars: mergedBars,
+    bars: includeSecondary ? mergedBars : mergedBars.filter(isPrimaryQuotaBar),
     groups,
     accounts,
     alerts,
@@ -2861,6 +3062,7 @@ export function selectContextualStatusQuota(input: {
   groups: readonly HostQuotaProviderGroup[];
   accounts?: readonly AggregatedSubscriptionAccount[];
   focusedAgent?: FocusedQuotaAgentContext | null;
+  includeSecondaryBuckets?: boolean;
 }): ContextualStatusQuotaSelection {
   const groups: readonly HostQuotaProviderGroup[] = Array.isArray(input?.groups)
     ? input.groups

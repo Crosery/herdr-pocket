@@ -195,7 +195,16 @@ import { binding, ObservedModels, readSwitchReceipt, reconcilePostSwitchObserved
 import { defaultListProcessParents } from "./ports.ts";
 import { switchCodexEffort } from "./codexEffort.ts";
 import { getAgentModels, setAgentModelAndThinking, validateModelSelection } from "./models.ts";
-import { getAgentUsageReport, getHostOAuthQuotas, getUsageQuotaRevision, refreshHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
+import {
+  getAgentUsageReport,
+  getHostOAuthQuotas,
+  getUsageQuotaRevision,
+  invalidateQuotaSourceCache,
+  refreshHostOAuthQuotas,
+  registerHostQuotaSyncHook,
+  warmOmpQuotasInBackground,
+} from "./usage.ts";
+import { AccountRegistryManager } from "./accountRegistry.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, searchWorkspaceFiles, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
@@ -229,7 +238,18 @@ import {
 import { run } from "./util.ts";
 import { changedKeys, maybeSyncInstalledSkillForPluginKeys, skillSyncKeys } from "./configcmd.ts";
 import { APP_ROOT, stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
-import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
+import {
+  compareVersions,
+  effectiveUpdateChannel,
+  getConfigValue,
+  isManagedAccountProvider,
+  isReleaseEligibleForChannel,
+  type ClientConfig,
+  type HostTools,
+  type LogLevel,
+  type ManagedAccountProvider,
+  type UpstreamLatest,
+} from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, upstreamCheckEnabled, writeUpstreamCache, type UpstreamCheck, type UpstreamDeps } from "./upstream.ts";
 
 /** The repository version (root package.json), shared with the relay and the app. */
@@ -287,6 +307,9 @@ const MUTATING = new Set([
   "acp.cancel",
   "actionChain.run",
   "actionChain.cancel",
+  "accounts.capture",
+  "accounts.switch",
+  "accounts.remove",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -698,6 +721,33 @@ export class Host {
   private activeUploadRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
+  private accountRegistryInstance: AccountRegistryManager | null = null;
+  private getAccountRegistry(): AccountRegistryManager {
+    if (!this.accountRegistryInstance) {
+      this.accountRegistryInstance = new AccountRegistryManager({
+        vaultRoot: join(stateDir(), "account-vault"),
+        onProviderSwitched: (provider) => invalidateQuotaSourceCache(provider),
+        hostId: () => this.deviceId || undefined,
+        hostName: () => this.opts.config.name || hostname() || undefined,
+      });
+      if (!process.env.NODE_TEST_CONTEXT) {
+        registerHostQuotaSyncHook((source, bars) => {
+          const provider: ManagedAccountProvider | null =
+            source === "claude"
+              ? "claude"
+              : source === "codex"
+                ? "codex"
+                : source === "agy"
+                  ? "google"
+                  : null;
+          if (provider) {
+            this.accountRegistryInstance?.syncActiveQuotaBars(provider, bars);
+          }
+        });
+      }
+    }
+    return this.accountRegistryInstance;
+  }
   private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
   // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
@@ -6757,6 +6807,67 @@ export class Host {
         quotas,
         ...(accounts ? { accounts } : {}),
       };
+    },
+    "accounts.list": async (p) => {
+      const provider = p?.provider;
+      if (provider !== undefined && !isManagedAccountProvider(provider)) {
+        throw new RpcFailure("bad_request", `unsupported account provider: ${String(provider)}`);
+      }
+      const registry = this.getAccountRegistry();
+      const accounts = await registry.listAccounts({
+        ...(provider ? { provider } : {}),
+        forceRefresh: p?.forceRefresh === true,
+        sweepStandby: p?.sweepStandby !== false,
+      });
+      const hostId = this.deviceId || undefined;
+      const hostName = this.opts.config.name || hostname() || undefined;
+      return {
+        accounts,
+        updatedAt: Date.now(),
+        ...(hostId ? { hostId } : {}),
+        ...(hostName ? { hostName } : {}),
+      };
+    },
+    "accounts.capture": async (p) => {
+      this.writable();
+      const provider = p?.provider;
+      if (provider !== undefined && !isManagedAccountProvider(provider)) {
+        throw new RpcFailure("bad_request", `unsupported account provider: ${String(provider)}`);
+      }
+      const label = typeof p?.label === "string" ? p.label : undefined;
+      const registry = this.getAccountRegistry();
+      const res = await registry.captureCurrent(provider, label);
+      return {
+        captured: res.captured,
+        accounts: res.accounts,
+        updatedAt: Date.now(),
+      };
+    },
+    "accounts.switch": async (p) => {
+      this.writable();
+      if (!isManagedAccountProvider(p?.provider)) {
+        throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
+      }
+      const accountId = typeof p?.accountId === "string" ? p.accountId.trim() : "";
+      if (!accountId) {
+        throw new RpcFailure("bad_request", "accountId is required");
+      }
+      const registry = this.getAccountRegistry();
+      return registry.switchAccount(p.provider, accountId);
+    },
+    "accounts.remove": async (p) => {
+      this.writable();
+      if (!isManagedAccountProvider(p?.provider)) {
+        throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
+      }
+      const accountId = typeof p?.accountId === "string" ? p.accountId.trim() : "";
+      if (!accountId) {
+        throw new RpcFailure("bad_request", "accountId is required");
+      }
+      const registry = this.getAccountRegistry();
+      return registry.removeAccount(p.provider, accountId, {
+        allowActive: p?.allowActive === true,
+      });
     },
     "host.usage": async (p) => {
       const HOST_USAGE_SWR_TTL_MS = 30_000;
