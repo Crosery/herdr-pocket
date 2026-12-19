@@ -10,6 +10,7 @@
  * - Ephemeral 15-minute single-use invite links with `#k=` fragment isolation
  */
 import {
+  buildTeaUniversalInviteUrl,
   computePairwiseSasFingerprint,
   computeTeaFingerprint,
   computeTeaInviteHandshakeMac,
@@ -39,7 +40,9 @@ import {
   deterministicTeaDmRoomId,
   TEA_FALLBACK_DISPLAY_NAME,
   normalizeTeaAccountId,
+  normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
   parseTeaInviteLink,
@@ -101,8 +104,12 @@ export interface TeaEngineOptions {
   displayName?: string;
   avatarId?: string;
   webOrigin?: string;
+  /** Optional HTTP(S) Relay base URL used to generate clickable `https://<relay>/tea/invite/<token>#k=<key>` invite links. */
+  universalInviteBaseUrl?: string;
   storage?: TeaKeyStorage;
   onChange?: (snapshot: TeaEngineSnapshot) => void;
+  /** Fires whenever a newly decrypted live message arrives from another user/assistant. */
+  onIncomingMessage?: (message: TeaDecryptedMessage, room: TeaRoomSummary | null) => void;
 }
 
 export interface TeaIncomingServerFrame {
@@ -126,8 +133,10 @@ export class TeaHouseEngine {
   private readonly accountId: string;
   private pairSecret: string;
   private readonly webOrigin?: string;
+  private readonly universalInviteBaseUrl?: string;
   private readonly storage?: TeaKeyStorage;
   private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
+  private readonly onIncomingMessage?: (message: TeaDecryptedMessage, room: TeaRoomSummary | null) => void;
 
   private displayName: string | null;
   private avatarId?: string;
@@ -161,8 +170,10 @@ export class TeaHouseEngine {
     this.displayName = normalizeTeaTitle(opts.displayName) || null;
     this.avatarId = opts.avatarId;
     this.webOrigin = opts.webOrigin;
+    this.universalInviteBaseUrl = opts.universalInviteBaseUrl;
     this.storage = opts.storage;
     this.onChange = opts.onChange;
+    this.onIncomingMessage = opts.onIncomingMessage;
   }
 
   private storageKey(): string {
@@ -706,10 +717,12 @@ export class TeaHouseEngine {
 
     if (
       opts.isLivePush &&
-      env.senderIdentityId !== this.keys?.identityId &&
-      this.activeRoomId !== env.roomId
+      env.senderIdentityId !== this.keys?.identityId
     ) {
-      this.unreadByRoom.set(env.roomId, (this.unreadByRoom.get(env.roomId) ?? 0) + 1);
+      if (this.activeRoomId !== env.roomId) {
+        this.unreadByRoom.set(env.roomId, (this.unreadByRoom.get(env.roomId) ?? 0) + 1);
+      }
+      this.onIncomingMessage?.(decrypted, this.rooms.get(env.roomId) ?? null);
     }
     return decrypted;
   }
@@ -935,7 +948,9 @@ export class TeaHouseEngine {
         handshakeMac,
       },
     });
-    const url = buildTeaInviteUrl(invite.token, handshakeKey, this.webOrigin);
+    const url = this.universalInviteBaseUrl
+      ? buildTeaUniversalInviteUrl(this.universalInviteBaseUrl, invite.token, handshakeKey)
+      : buildTeaInviteUrl(invite.token, handshakeKey, this.webOrigin);
     return { invite, url, handshakeKey };
   }
 
@@ -1054,6 +1069,8 @@ interface DemoPeerActor {
   status: string;
   /** The demo peer's own personal status line (mirrors what a real peer authors on its device). */
   statusText: string;
+  specialties: readonly string[];
+  bio: string;
   pinned: boolean;
   replies: readonly string[];
 }
@@ -1082,10 +1099,12 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       avatarId: "fox-architect",
       status: "协同中",
       statusText: "在线 · 专注开发中",
+      specialties: ["架构设计", "部署排查"],
+      bio: "擅长后端架构、部署联调与问题排查",
       pinned: true,
       replies: [
-        "收到，端到端密文已解密核验，我这边同步更新今日清单。",
-        "好的，这条消息只在我们各端本地解密可读，中继不留明文。",
+        "收到，我这边同步更新今日清单，有需要随时叫我。",
+        "好的，已经记下了，等会我把整理好的结论发你。",
       ],
     },
     {
@@ -1094,10 +1113,12 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       avatarId: "shiba-dev",
       status: "在线",
       statusText: "空闲可聊",
+      specialties: ["前端与交互", "多端体验"],
+      bio: "擅长前端界面、交互细节与多端适配",
       pinned: true,
       replies: [
-        "收到！桌面端和手机端都会通过单调序号自动对齐。",
-        "我把接口契约放进茶桌群聊里一起看。",
+        "收到！桌面端和手机端这边都已经同步看到了。",
+        "我把新的页面方案放进茶桌群聊里大家一起看。",
       ],
     },
     {
@@ -1106,6 +1127,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       avatarId: "panda-ops",
       status: "待机",
       statusText: "忙碌 · 稍后回复",
+      specialties: ["测试压测", "发版巡检"],
+      bio: "擅长回归测试、发布巡检与性能排查",
       pinned: true,
       replies: [
         "收到，晚点回来接着对一下多端压测结果。",
@@ -1119,9 +1142,11 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     avatarId: "kuro-cat",
     status: "刚刚加入茶会",
     statusText: "刚刚加入茶会",
+    specialties: ["设计评审", "日常效率"],
+    bio: "喜欢整理灵感、梳理节奏和一起聊产品体验",
     pinned: false,
     replies: [
-      "你好！我已经通过你的 15 分钟临时邀请链接完成端到端握手了。",
+      "你好！我刚通过你的邀请链接加上你啦，以后可以直接在这里找我和我的小羊。",
     ],
   };
 
@@ -1153,6 +1178,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     displayName: actor.displayName,
     avatarId: actor.avatarId,
     statusText: actor.statusText,
+    specialties: [...actor.specialties],
+    bio: actor.bio,
     signPublicKey: actor.keys.signPublicKey,
     dhPublicKey: actor.keys.dhPublicKey,
     fingerprint: actor.keys.fingerprint,
@@ -1171,6 +1198,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         displayName: actor.displayName,
         avatarId: actor.avatarId,
         statusText: actor.statusText,
+        specialties: [...actor.specialties],
+        bio: actor.bio,
         signPublicKey: actor.keys.signPublicKey,
         dhPublicKey: actor.keys.dhPublicKey,
         fingerprint: actor.keys.fingerprint,
@@ -1220,10 +1249,10 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
 
       const greeting =
         actor.displayName.startsWith("林溪")
-          ? "15 分钟单次邀请链接和多端加密同步已经联调好了，随时可以在茶会里直接发消息。"
+          ? "茶会已经连好了，遇到部署或架构问题随时在茶会里找我或我的小羊聊聊。"
           : actor.displayName.startsWith("知夏")
-            ? "手机端和桌面端已经自动解开同一个密钥保险箱，两边消息实时对齐。"
-            : "晚点在茶桌群聊里碰一下端到端加密指纹。";
+            ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
+            : "晚点在周末茶桌里一起过一下发版清单。";
       const msgId = generateTeaMessageId();
       const enc = await encryptTeaDmMessage({
         roomId: dmId,
@@ -1326,7 +1355,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       senderKeys: fox.keys,
       senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
       senderKeyBytes: foxSk,
-      plaintext: "欢迎来到周末茶桌！群消息采用发送者密钥端到端加密，离群后自动轮换。",
+      plaintext: "欢迎来到周末茶桌！大家可以在这里同步进展、互相交流想法。",
     });
     messagesByRoom.set(grpId, [
       {
@@ -1376,6 +1405,12 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         const nextAvatar = typeof body.avatarId === "string" ? body.avatarId : previous?.avatarId;
         const nextStatus =
           body.statusText !== undefined ? normalizeTeaStatusText(body.statusText) : (previous?.statusText ?? "");
+        const nextSpecialties =
+          body.specialties !== undefined
+            ? (normalizeTeaSpecialties(body.specialties) ?? [])
+            : (previous?.specialties ?? []);
+        const nextBio =
+          body.bio !== undefined ? normalizeTeaBio(body.bio) : (previous?.bio ?? "");
         selfIdentity = {
           identityId: derivedId,
           accountId: String(body.accountId ?? TEA_DEFAULT_ACCOUNT_ID),
@@ -1383,6 +1418,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
             normalizeTeaTitle(body.displayName) || previous?.displayName || TEA_FALLBACK_DISPLAY_NAME,
           ...(nextAvatar ? { avatarId: nextAvatar } : {}),
           ...(nextStatus ? { statusText: nextStatus } : {}),
+          ...(nextSpecialties.length > 0 ? { specialties: nextSpecialties } : {}),
+          ...(nextBio ? { bio: nextBio } : {}),
           signPublicKey,
           dhPublicKey,
           fingerprint: computeTeaFingerprint(signPublicKey, dhPublicKey),
@@ -1397,13 +1434,20 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         const patch = normalizeTeaProfilePatch(body);
         if (!patch) throw new Error("请填写有效的显示名称、个人状态或内置头像");
         const nextStatus = patch.statusText !== undefined ? patch.statusText : (selfIdentity.statusText ?? "");
-        const { statusText: _prevStatus, ...rest } = selfIdentity;
+        const nextSpecialties =
+          patch.specialties !== undefined ? patch.specialties : (selfIdentity.specialties ?? []);
+        const nextBio = patch.bio !== undefined ? patch.bio : (selfIdentity.bio ?? "");
+        const { statusText: _prevStatus, specialties: _prevSpecs, bio: _prevBio, ...rest } = selfIdentity;
         void _prevStatus;
+        void _prevSpecs;
+        void _prevBio;
         selfIdentity = {
           ...rest,
           ...(patch.displayName ? { displayName: patch.displayName } : {}),
           ...(patch.avatarId ? { avatarId: patch.avatarId } : {}),
           ...(nextStatus ? { statusText: nextStatus } : {}),
+          ...(nextSpecialties.length > 0 ? { specialties: nextSpecialties } : {}),
+          ...(nextBio ? { bio: nextBio } : {}),
           updatedAt: now,
         };
         const me = selfIdentity;
@@ -1713,6 +1757,9 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           peerIdentityId: actor.keys.identityId,
           displayName: actor.displayName,
           avatarId: actor.avatarId,
+          statusText: actor.statusText,
+          specialties: [...actor.specialties],
+          bio: actor.bio,
           signPublicKey: actor.keys.signPublicKey,
           dhPublicKey: actor.keys.dhPublicKey,
           fingerprint: actor.keys.fingerprint,

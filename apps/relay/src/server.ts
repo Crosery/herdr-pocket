@@ -70,7 +70,17 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import { TeaHttpError, TeaStore } from "./teaStore.ts";
+import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
+import {
+  TEA_CONSULT_DEFAULT_WAIT_MS,
+  TEA_CONSULT_MAX_WAIT_MS,
+  TEA_CONSULT_POLL_INTERVAL_MS,
+  redactTeaConsultSecrets,
+  registerTeaToolsRuntime,
+  type TeaConsultResult,
+  type TeaPeerCircleEntry,
+  type TeaToolsRuntime,
+} from "./assistant/teaTools.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
@@ -403,6 +413,18 @@ export class Relay {
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly tea: TeaStore;
+  private unregisterTeaTools: (() => void) | null = null;
+  private teaPeerConsultHandler:
+    | ((req: {
+        consultId: string;
+        roomId: string;
+        requesterIdentityId: string;
+        requesterDisplayName: string;
+        targetIdentityId: string;
+        targetDisplayName: string;
+        question: string;
+      }) => Promise<string | null | undefined> | string | null | undefined)
+    | null = null;
   /** What is in force now. */
   private eff: EffectiveConfig;
   private dictation: TranscribeLimiter;
@@ -467,6 +489,7 @@ export class Relay {
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
     this.tea = this.store.tea();
+    this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
       targets: opts.assistant?.targets ?? [],
       name: opts.assistant?.name,
@@ -764,6 +787,8 @@ export class Relay {
   private closing = false;
 
   async close(): Promise<void> {
+    this.unregisterTeaTools?.();
+    this.unregisterTeaTools = null;
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
     this.syncHeartbeat();
@@ -887,6 +912,40 @@ export class Relay {
       const code = lm[1] === "p" && isPairCode(value) ? parsePairInput(value)?.code : undefined;
       const landing = code ? pairLanding(server, code) : lm[1] === "j" && isJoinId(value) ? joinLanding(server, value) : null;
       sendPage(res, landing ? 200 : 404, landing ?? notFoundLanding(), req.method === "HEAD");
+      return;
+    }
+
+    // Public clickable Tea House universal invite landing page (`GET /tea/invite/:token`).
+    // Zero-knowledge invariant: `#k=...` remains strictly in the browser fragment and NEVER reaches the server.
+    const teaInvitePageMatch = /^\/tea\/invite\/([^/]+)\/?$/.exec(path);
+    if (teaInvitePageMatch && (req.method === "GET" || req.method === "HEAD")) {
+      let token = "";
+      try {
+        token = decodeURIComponent(teaInvitePageMatch[1]!);
+      } catch {
+        token = "";
+      }
+      const server = this.publicUrl(req);
+      let status = 200;
+      let html: string;
+      try {
+        const preview = this.tea.previewInvite(token);
+        html = renderTeaInviteLandingHtml(server, preview);
+      } catch (err) {
+        status = err instanceof TeaHttpError ? err.status : 404;
+        const msg = err instanceof TeaHttpError ? err.message : "这条邀请链接已失效或不存在";
+        html = renderTeaInviteErrorHtml(server, msg);
+      }
+      res.writeHead(status, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+      });
+      res.end(req.method === "HEAD" ? undefined : html);
       return;
     }
 
@@ -2753,6 +2812,8 @@ export class Relay {
           fallbackDisplayName: auth.name,
           avatarId: typeof body.avatarId === "string" ? body.avatarId : undefined,
           statusText: typeof body.statusText === "string" ? body.statusText : undefined,
+          specialties: Array.isArray(body.specialties) ? body.specialties.filter((x): x is string => typeof x === "string") : undefined,
+          bio: typeof body.bio === "string" ? body.bio : undefined,
           signPublicKey: String(body.signPublicKey ?? ""),
           dhPublicKey: String(body.dhPublicKey ?? ""),
           proofSignature: String(body.proofSignature ?? ""),
@@ -2767,6 +2828,8 @@ export class Relay {
           ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
           ...(body.statusText !== undefined ? { statusText: body.statusText } : {}),
           ...(body.avatarId !== undefined ? { avatarId: body.avatarId } : {}),
+          ...(body.specialties !== undefined ? { specialties: body.specialties } : {}),
+          ...(body.bio !== undefined ? { bio: body.bio } : {}),
         });
         this.sendToViewerDevices(notifyDevices, {
           type: "tea_event",
@@ -2812,6 +2875,73 @@ export class Relay {
 
       if (path === "/v1/tea/bootstrap" && req.method === "GET") {
         sendJson(res, 200, this.tea.getBootstrap(auth.id));
+        return;
+      }
+
+      if (path === "/v1/tea/peers" && req.method === "GET") {
+        const caller = this.tea.requireBoundIdentity(auth.id);
+        const onlineDeviceIds = new Set(this.devices().filter((d) => d.online).map((d) => d.id));
+        const specialty = url.searchParams.get("specialty")?.trim().toLowerCase() ?? "";
+        let peers = this.tea.listPeersForIdentity(caller.identityId, onlineDeviceIds);
+        if (specialty) {
+          peers = peers.filter(
+            (p) =>
+              p.specialties.some((s) => s.toLowerCase().includes(specialty)) ||
+              (p.bio?.toLowerCase().includes(specialty) ?? false) ||
+              p.displayName.toLowerCase().includes(specialty),
+          );
+        }
+        sendJson(res, 200, { peers });
+        return;
+      }
+
+      if (path === "/v1/tea/consults") {
+        const caller = this.tea.requireBoundIdentity(auth.id);
+        if (req.method === "GET") {
+          const consults = this.tea.listPeerConsultsForIdentity(caller.identityId);
+          sendJson(res, 200, { consults });
+          return;
+        }
+        if (req.method === "POST") {
+          const body = (await readJson(req, 16 * 1024)) ?? {};
+          const rawQ = typeof body.question === "string" ? body.question : "";
+          const safeQ = redactTeaConsultSecrets(rawQ);
+          const peerIdentityId = typeof body.peerIdentityId === "string" ? body.peerIdentityId.trim() : undefined;
+          const peerName = typeof body.peerName === "string" ? body.peerName.trim() : undefined;
+          const waitMs = typeof body.waitMs === "number" ? body.waitMs : 0;
+          const result = await this.executePeerConsult({
+            requesterIdentityId: caller.identityId,
+            ...(peerIdentityId ? { peerIdentityId } : {}),
+            ...(peerName ? { peerName } : {}),
+            question: safeQ,
+            waitMs,
+          });
+          sendJson(res, 200, { consult: result });
+          return;
+        }
+      }
+
+      const consultReplyMatch = /^\/v1\/tea\/consults\/([^/]+)\/reply$/.exec(path);
+      if (consultReplyMatch && req.method === "POST") {
+        const caller = this.tea.requireBoundIdentity(auth.id);
+        const consultId = decodeURIComponent(consultReplyMatch[1]!);
+        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const safeReply = redactTeaConsultSecrets(typeof body.reply === "string" ? body.reply : "");
+        const { record, notifyDevices } = this.tea.answerPeerConsult(consultId, caller.identityId, safeReply);
+        this.sendToViewerDevices(notifyDevices, {
+          type: "tea_event",
+          event: {
+            kind: "peer_consult_reply",
+            consultId: record.consultId,
+            roomId: record.roomId,
+            requesterIdentityId: record.requesterIdentityId,
+            responderIdentityId: record.targetIdentityId,
+            responderDisplayName: record.targetDisplayName,
+            reply: record.reply ?? "",
+            repliedAt: record.repliedAt ?? Date.now(),
+          },
+        });
+        sendJson(res, 200, { consult: record });
         return;
       }
 
@@ -2982,6 +3112,165 @@ export class Relay {
       }
       throw err;
     }
+  }
+
+  /** Registers an optional server-side autonomous peer responder (used by peer-assistant bridges & E2E tests). */
+  setTeaPeerConsultHandler(
+    handler:
+      | ((req: {
+          consultId: string;
+          roomId: string;
+          requesterIdentityId: string;
+          requesterDisplayName: string;
+          targetIdentityId: string;
+          targetDisplayName: string;
+          question: string;
+        }) => Promise<string | null | undefined> | string | null | undefined)
+      | null,
+  ): void {
+    this.teaPeerConsultHandler = handler;
+  }
+
+  /** Builds a `TeaToolsRuntime` scoped to this Relay (and optionally a specific requester identity). */
+  createTeaToolsRuntime(requesterIdentityId?: string): TeaToolsRuntime {
+    const resolveOwnerId = (overrideId?: string): string | null => {
+      if (overrideId) return overrideId;
+      if (requesterIdentityId) return requesterIdentityId;
+      return this.tea.getPrimaryIdentity()?.identityId ?? null;
+    };
+    return {
+      isActive: () => {
+        const enabled = this.store.getSetting("assistant.tea_house_enabled") === true;
+        return enabled || this.tea.hasAnyPeers();
+      },
+      listPeers: (filter): TeaPeerCircleEntry[] => {
+        const ownerId = resolveOwnerId(filter?.requesterIdentityId);
+        if (!ownerId) return [];
+        const onlineDeviceIds = new Set(this.devices().filter((d) => d.online).map((d) => d.id));
+        let peers = this.tea.listPeersForIdentity(ownerId, onlineDeviceIds);
+        const q = filter?.specialty?.trim().toLowerCase() ?? "";
+        if (q) {
+          peers = peers.filter(
+            (p) =>
+              p.specialties.some((s) => s.toLowerCase().includes(q)) ||
+              (p.bio?.toLowerCase().includes(q) ?? false) ||
+              p.displayName.toLowerCase().includes(q),
+          );
+        }
+        return peers;
+      },
+      askPeer: async (params): Promise<TeaConsultResult> => {
+        const ownerId = resolveOwnerId(params.requesterIdentityId);
+        if (!ownerId) {
+          throw new TeaHttpError(400, "tea_identity_required", "请先在茶会初始化身份并添加好友");
+        }
+        return this.executePeerConsult({
+          requesterIdentityId: ownerId,
+          peerIdentityId: params.peerIdentityId,
+          peerName: params.peerName,
+          question: params.question,
+          waitMs: params.waitMs,
+        });
+      },
+    };
+  }
+
+  private async executePeerConsult(params: {
+    requesterIdentityId: string;
+    peerIdentityId?: string;
+    peerName?: string;
+    question: string;
+    waitMs?: number;
+  }): Promise<TeaConsultResult> {
+    const onlineDeviceIds = new Set(this.devices().filter((d) => d.online).map((d) => d.id));
+    const peers = this.tea.listPeersForIdentity(params.requesterIdentityId, onlineDeviceIds);
+    const target = params.peerIdentityId
+      ? peers.find((p) => p.peerIdentityId === params.peerIdentityId)
+      : params.peerName
+        ? peers.find((p) => p.displayName.toLowerCase().includes(params.peerName!.toLowerCase()))
+        : peers.length === 1
+          ? peers[0]
+          : undefined;
+    if (!target) {
+      throw new TeaHttpError(404, "peer_not_found", "未找到匹配的茶会好友，请先用 tea_list_peers 查看好友列表");
+    }
+
+    const safeQuestion = redactTeaConsultSecrets(params.question);
+    const { record, targetDevices, requesterDevices } = this.tea.createPeerConsult({
+      requesterIdentityId: params.requesterIdentityId,
+      targetIdentityId: target.peerIdentityId,
+      question: safeQuestion,
+    });
+
+    const eventDevices = [...new Set([...targetDevices, ...requesterDevices])];
+    this.sendToViewerDevices(eventDevices, {
+      type: "tea_event",
+      event: {
+        kind: "peer_consult_request",
+        consultId: record.consultId,
+        roomId: record.roomId,
+        requesterIdentityId: record.requesterIdentityId,
+        requesterDisplayName: record.requesterDisplayName,
+        targetIdentityId: record.targetIdentityId,
+        question: record.question,
+        createdAt: record.createdAt,
+      },
+    });
+
+    if (this.teaPeerConsultHandler) {
+      try {
+        const autoReply = await this.teaPeerConsultHandler({
+          consultId: record.consultId,
+          roomId: record.roomId,
+          requesterIdentityId: record.requesterIdentityId,
+          requesterDisplayName: record.requesterDisplayName,
+          targetIdentityId: record.targetIdentityId,
+          targetDisplayName: record.targetDisplayName,
+          question: record.question,
+        });
+        if (typeof autoReply === "string" && autoReply.trim()) {
+          const safeReply = redactTeaConsultSecrets(autoReply);
+          const answered = this.tea.answerPeerConsult(record.consultId, record.targetIdentityId, safeReply);
+          this.sendToViewerDevices(answered.notifyDevices, {
+            type: "tea_event",
+            event: {
+              kind: "peer_consult_reply",
+              consultId: answered.record.consultId,
+              roomId: answered.record.roomId,
+              requesterIdentityId: answered.record.requesterIdentityId,
+              responderIdentityId: answered.record.targetIdentityId,
+              responderDisplayName: answered.record.targetDisplayName,
+              reply: answered.record.reply ?? "",
+              repliedAt: answered.record.repliedAt ?? Date.now(),
+            },
+          });
+          return mapConsultRecordToResult(answered.record);
+        }
+      } catch {
+        // Fall through to bounded poll wait for remote peer reply.
+      }
+    }
+
+    const waitMs = Math.max(
+      0,
+      Math.min(
+        typeof params.waitMs === "number" && Number.isFinite(params.waitMs)
+          ? Math.round(params.waitMs)
+          : TEA_CONSULT_DEFAULT_WAIT_MS,
+        TEA_CONSULT_MAX_WAIT_MS,
+      ),
+    );
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      const latest = this.tea.getPeerConsult(record.consultId);
+      if (latest && latest.status === "answered") {
+        return mapConsultRecordToResult(latest);
+      }
+      await new Promise((r) => setTimeout(r, TEA_CONSULT_POLL_INTERVAL_MS));
+    }
+
+    const finalRecord = this.tea.getPeerConsult(record.consultId) ?? record;
+    return mapConsultRecordToResult(finalRecord);
   }
 
   /** Deletes a device, drops its live connection(s) and tells everyone. */
@@ -3758,6 +4047,321 @@ export class Relay {
 }
 
 // ---------------------------------------------------------------------------
+
+function mapConsultRecordToResult(rec: TeaPeerConsultRecord): TeaConsultResult {
+  return {
+    consultId: rec.consultId,
+    roomId: rec.roomId,
+    peerIdentityId: rec.targetIdentityId,
+    peerDisplayName: rec.targetDisplayName,
+    question: rec.question,
+    status: rec.status,
+    ...(rec.reply ? { reply: rec.reply, repliedBy: rec.targetDisplayName } : {}),
+    createdAt: rec.createdAt,
+    ...(rec.repliedAt ? { repliedAt: rec.repliedAt } : {}),
+  };
+}
+
+function escapeTeaHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderTeaInviteLandingHtml(
+  serverUrl: string,
+  preview: {
+    token: string;
+    kind: "dm" | "group";
+    roomTitle?: string;
+    expiresAt: number;
+    creator: {
+      displayName: string;
+      statusText?: string;
+      specialties?: string[];
+      bio?: string;
+    };
+  },
+): string {
+  const safeName = escapeTeaHtml(preview.creator.displayName);
+  const monogram = escapeTeaHtml([...preview.creator.displayName.trim()][0] ?? "茶");
+  const safeToken = encodeURIComponent(preview.token);
+  const deepBase = `herdrpocket://tea/invite/${safeToken}`;
+  const webBase = `${serverUrl.replace(/\/+$/, "")}/?teaInvite=${safeToken}`;
+  const specs = (preview.creator.specialties ?? []).slice(0, 6);
+  const bioLine = preview.creator.bio || preview.creator.statusText || "邀请你和你的小羊加入茶会";
+  const heading =
+    preview.kind === "group" && preview.roomTitle
+      ? `邀请你加入群聊「${escapeTeaHtml(preview.roomTitle)}」`
+      : "邀请你加为茶会好友";
+  const specTagsHtml = specs.length
+    ? `<div class="specs">${specs.map((s) => `<span class="spec">${escapeTeaHtml(s)}</span>`).join("")}</div>`
+    : "";
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName} 邀请你加入 Herdr Pocket 茶会</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: #f8f9fb;
+      color: #18181b;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 392px;
+      background: #ffffff;
+      border: 1px solid #eceef2;
+      border-radius: 22px;
+      padding: 28px 24px 24px;
+      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.06);
+      text-align: center;
+    }
+    .brand {
+      font-size: 12px;
+      font-weight: 600;
+      color: #db2777;
+      letter-spacing: 0.02em;
+      margin-bottom: 16px;
+    }
+    .avatar {
+      width: 68px;
+      height: 68px;
+      margin: 0 auto 14px;
+      border-radius: 22px;
+      background: #fdf2f8;
+      border: 1px solid rgba(219, 39, 119, 0.22);
+      color: #db2777;
+      font-size: 28px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      color: #18181b;
+    }
+    .sub {
+      margin: 6px 0 0;
+      font-size: 13.5px;
+      color: #52525b;
+      line-height: 1.5;
+    }
+    .bio {
+      margin: 10px 0 0;
+      font-size: 13px;
+      color: #71717a;
+      line-height: 1.55;
+    }
+    .specs {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 14px;
+    }
+    .spec {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #fdf2f8;
+      color: #be185d;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .timer {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #71717a;
+      font-variant-numeric: tabular-nums;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 22px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 44px;
+      padding: 0 16px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      font-size: 14.5px;
+      font-weight: 650;
+      text-decoration: none;
+      cursor: pointer;
+      transition: opacity 120ms ease, background-color 120ms ease;
+    }
+    .btn-primary {
+      background: #db2777;
+      color: #ffffff;
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-soft {
+      background: #f4f4f5;
+      color: #18181b;
+      border-color: #e4e4e7;
+    }
+    .btn-soft:hover { background: #e4e4e7; }
+    .btn-ghost {
+      background: #ffffff;
+      color: #52525b;
+      border-color: #e4e4e7;
+    }
+    .btn-ghost:hover { background: #fafafa; }
+    .hint {
+      margin-top: 14px;
+      font-size: 11.5px;
+      color: #a1a1aa;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">Herdr Pocket 茶会</div>
+    <div class="avatar" aria-hidden="true">${monogram}</div>
+    <h1>${safeName}</h1>
+    <p class="sub">${heading}</p>
+    <p class="bio">${escapeTeaHtml(bioLine)}</p>
+    ${specTagsHtml}
+    <div class="timer" id="tea-countdown" data-expires="${preview.expiresAt}">单次有效 · 正在计算剩余时间…</div>
+    <div class="actions">
+      <a class="btn btn-primary" id="btn-open-app" href="${escapeTeaHtml(deepBase)}">打开 Herdr Pocket 添加好友</a>
+      <a class="btn btn-soft" id="btn-open-web" href="${escapeTeaHtml(webBase)}">在网页版打开</a>
+      <button class="btn btn-ghost" id="btn-copy-link" type="button">复制链接</button>
+    </div>
+    <div class="hint" id="copy-status">打开应用后会弹出好友确认卡片，确认后即可开始交流。</div>
+  </main>
+  <script>
+    (function () {
+      var hash = window.location.hash || "";
+      var appLink = ${JSON.stringify(deepBase)} + hash;
+      var webLink = ${JSON.stringify(webBase)} + hash;
+      var appBtn = document.getElementById("btn-open-app");
+      var webBtn = document.getElementById("btn-open-web");
+      var copyBtn = document.getElementById("btn-copy-link");
+      var statusEl = document.getElementById("copy-status");
+      var cdEl = document.getElementById("tea-countdown");
+      if (appBtn) appBtn.setAttribute("href", appLink);
+      if (webBtn) webBtn.setAttribute("href", webLink);
+      var expiresAt = Number(cdEl && cdEl.getAttribute("data-expires")) || 0;
+      function updateCountdown() {
+        if (!cdEl || !expiresAt) return;
+        var remain = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+        if (remain <= 0) {
+          cdEl.textContent = "该邀请链接已过期，请联系好友重新发送";
+          return;
+        }
+        var m = String(Math.floor(remain / 60)).padStart(2, "0");
+        var s = String(remain % 60).padStart(2, "0");
+        cdEl.textContent = "单次有效 · 剩余 " + m + ":" + s;
+      }
+      updateCountdown();
+      setInterval(updateCountdown, 1000);
+      if (copyBtn) {
+        copyBtn.addEventListener("click", function () {
+          var full = window.location.href;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(full).then(function () {
+              if (statusEl) statusEl.textContent = "已复制完整邀请链接，粘贴到 Herdr Pocket 即可添加好友。";
+            }).catch(function () {
+              if (statusEl) statusEl.textContent = "请从浏览器地址栏复制完整链接。";
+            });
+          } else if (statusEl) {
+            statusEl.textContent = "请从浏览器地址栏复制完整链接。";
+          }
+        });
+      }
+      // Attempt automatic handoff to installed Herdr Pocket app while preserving #k= fragment strictly client-side.
+      try {
+        var iframe = document.createElement("iframe");
+        iframe.style.display = "none";
+        iframe.src = appLink;
+        document.body.appendChild(iframe);
+        setTimeout(function () { iframe.remove(); }, 1500);
+      } catch (e) {}
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
+  const safeMsg = escapeTeaHtml(message);
+  const homeUrl = escapeTeaHtml(serverUrl.replace(/\/+$/, "") || "/");
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>邀请链接已失效 · Herdr Pocket 茶会</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: #f8f9fb;
+      color: #18181b;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: #ffffff;
+      border: 1px solid #eceef2;
+      border-radius: 22px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.06);
+    }
+    h1 { margin: 0 0 8px; font-size: 18px; }
+    p { margin: 0 0 20px; font-size: 13.5px; color: #71717a; line-height: 1.55; }
+    a {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 42px;
+      padding: 0 20px;
+      border-radius: 12px;
+      background: #db2777;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 650;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>这条好友邀请已失效</h1>
+    <p>${safeMsg}</p>
+    <a href="${homeUrl}">打开 Herdr Pocket</a>
+  </main>
+</body>
+</html>`;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);

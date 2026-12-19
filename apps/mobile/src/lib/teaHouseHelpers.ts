@@ -8,7 +8,9 @@ import {
   TEA_PROFILE_AVATAR_IDS,
   deterministicTeaDmRoomId,
   isTeaProfileAvatarId,
+  normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
   type TeaDecryptedMessage,
@@ -100,8 +102,14 @@ export function resolveTeaProfileAvatarOption(raw: string | null | undefined): T
  * `TeaPublicIdentity`. Returns `null` when nothing valid changed.
  */
 export function buildTeaProfilePatch(
-  current: Pick<TeaPublicIdentity, "displayName" | "statusText" | "avatarId"> | null | undefined,
-  draft: { displayName: string; statusText: string; avatarId: TeaProfileAvatarId | null },
+  current: Pick<TeaPublicIdentity, "displayName" | "statusText" | "avatarId" | "specialties" | "bio"> | null | undefined,
+  draft: {
+    displayName: string;
+    statusText: string;
+    avatarId: TeaProfileAvatarId | null;
+    specialties?: string[];
+    bio?: string;
+  },
 ): TeaProfilePatch | null {
   const patch: TeaProfilePatch = {};
   const nextName = normalizeTeaTitle(draft.displayName);
@@ -117,6 +125,20 @@ export function buildTeaProfilePatch(
   const curAvatar = resolveTeaProfileAvatarId(current?.avatarId);
   if (draft.avatarId && draft.avatarId !== curAvatar) {
     patch.avatarId = draft.avatarId;
+  }
+  if (draft.specialties !== undefined) {
+    const nextSpecs = normalizeTeaSpecialties(draft.specialties) ?? [];
+    const curSpecs = normalizeTeaSpecialties(current?.specialties) ?? [];
+    if (nextSpecs.length !== curSpecs.length || nextSpecs.some((s, i) => s !== curSpecs[i])) {
+      patch.specialties = nextSpecs;
+    }
+  }
+  if (draft.bio !== undefined) {
+    const nextBio = normalizeTeaBio(draft.bio);
+    const curBio = normalizeTeaBio(current?.bio);
+    if (nextBio !== curBio) {
+      patch.bio = nextBio;
+    }
   }
   return normalizeTeaProfilePatch(patch);
 }
@@ -298,11 +320,11 @@ export function sumTeaUnreadCount(unreadByRoom: Readonly<Record<string, number>>
 
 /** Returns the latest decrypted message preview line for a room row. */
 export function formatTeaRoomPreview(messages: readonly TeaDecryptedMessage[] | undefined): string {
-  if (!messages || messages.length === 0) return "端到端加密会话已就绪";
+  if (!messages || messages.length === 0) return "打个招呼吧";
   const last = messages[messages.length - 1]!;
-  if (!last.verified) return "密文验签未通过";
+  if (!last.verified) return "新消息";
   const clean = last.text.replace(/\s+/g, " ").trim();
-  return clean || "端到端加密消息";
+  return clean || "新消息";
 }
 
 /** Formats epoch ms as `HH:MM` clock label. */

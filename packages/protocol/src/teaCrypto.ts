@@ -1632,3 +1632,28 @@ export function verifyTeaInviteHandshakeMac(
     return false;
   }
 }
+
+/**
+ * Builds a cross-platform clickable universal Tea House invite URL (`https://<relay>/tea/invite/<token>#k=<key>`),
+ * falling back to `herdrpocket://tea/invite/<token>#k=<key>` only when offline or no HTTP(S) relay base URL is available.
+ * The `#k=` handshake key stays strictly in the URL fragment and is never transmitted to the server.
+ */
+export function buildTeaUniversalInviteUrl(
+  relayBaseUrl: string | null | undefined,
+  token: string,
+  handshakeKey: string,
+): string {
+  const safeToken = encodeURIComponent(token.trim());
+  const safeKey = encodeURIComponent(handshakeKey.trim());
+  const trimmedBase = typeof relayBaseUrl === "string" ? relayBaseUrl.trim() : "";
+  if (trimmedBase && /^https?:\/\//i.test(trimmedBase)) {
+    try {
+      const parsed = new URL(trimmedBase);
+      const cleanPath = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.origin}${cleanPath}/tea/invite/${safeToken}#k=${safeKey}`;
+    } catch {
+      // Fall through to custom app scheme when base URL is malformed.
+    }
+  }
+  return `herdrpocket://tea/invite/${safeToken}#k=${safeKey}`;
+}

@@ -10,7 +10,6 @@ import {
   EyeOff,
   KeyRound,
   Link2,
-  Lock,
   LogOut,
   Maximize2,
   MessageCircle,
@@ -18,16 +17,19 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  ShieldCheck,
   User,
   UserPlus,
   Users,
 } from "lucide-react";
 import {
+  TEA_MAX_BIO_LEN,
+  TEA_MAX_SPECIALTIES,
   TEA_MAX_STATUS_LEN,
   TEA_MAX_TITLE_LEN,
   TEA_PROFILE_AVATAR_IDS,
+  TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
+  normalizeTeaSpecialties,
   type TeaDecryptedMessage,
   type TeaPeerView,
   type TeaPublicIdentity,
@@ -37,7 +39,6 @@ import {
   acceptPendingTeaInvite,
   applyTeaVaultSyncKey,
   closeTeaInviteModal,
-  computeActivePeerSasFingerprint,
   computeGroupMaxEpoch,
   createTeaGroup,
   dismissPendingTeaInvite,
@@ -60,13 +61,13 @@ import {
   setTeaCreateGroupOpen,
   setTeaE2eeModalOpen,
   setTeaRosterFilter,
+  setTeaSurfaceActive,
   teaHouseStore,
   triggerDemoIncomingTeaInvite,
   updateTeaProfile,
   type TeaRosterFilter,
 } from "../lib/teaHouse";
 import {
-  PocketBadge,
   PocketButton,
   PocketCheckbox,
   PocketIconButton,
@@ -111,6 +112,19 @@ function RoomAvatar({
   );
 }
 
+function formatProfileSpecialtyLine(
+  profile: Pick<TeaPublicIdentity, "specialties" | "bio" | "statusText"> | null | undefined,
+  fallback = "点右上角编辑，补充擅长方向与简介",
+): string {
+  if (!profile) return fallback;
+  if (profile.specialties && profile.specialties.length > 0) {
+    return profile.specialties.join(" · ");
+  }
+  if (profile.bio?.trim()) return profile.bio.trim();
+  if (profile.statusText?.trim()) return profile.statusText.trim();
+  return fallback;
+}
+
 function resolveRoomSubtitle(
   room: TeaRoomSummary,
   selfId: string | null | undefined,
@@ -118,12 +132,16 @@ function resolveRoomSubtitle(
 ): string {
   if (room.kind === "group") {
     const activeCount = room.members.filter((m) => m.leftAt === null).length;
-    return `${activeCount} 位成员 · 群端到端加密`;
+    return `${activeCount} 位成员 · 茶桌群聊`;
   }
   const member = room.members.find((m) => m.identityId !== selfId);
   const peerView = member ? peers.find((p) => p.peerIdentityId === member.identityId) : undefined;
+  if (peerView?.specialties && peerView.specialties.length > 0) {
+    return peerView.specialties.join(" · ");
+  }
   if (peerView?.statusText) return peerView.statusText;
-  return member ? `端到端加密 · 指纹 ${member.fingerprint.slice(0, 11)}` : "端到端加密私聊";
+  if (peerView?.bio) return peerView.bio;
+  return "茶会好友";
 }
 
 function MessageList({
@@ -148,8 +166,8 @@ function MessageList({
     return (
       <div className={className}>
         <div className="tea-empty-box">
-          <Lock size={17} />
-          <div style={{ fontSize: 12 }}>消息全部在设备本地加密后再经过中继转发</div>
+          <MessageCircle size={17} />
+          <div style={{ fontSize: 12 }}>打个招呼吧，你和对方的小羊都能在这里聊</div>
         </div>
       </div>
     );
@@ -169,10 +187,9 @@ function MessageList({
                 <span>{senderLabel}</span>
                 <span>·</span>
                 <span className="num">{formatTeaClock(m.createdAt)}</span>
-                {m.verified ? <Lock size={10} aria-label="端到端加密已核验" /> : null}
               </div>
               <div className="tea-bubble">
-                {m.verified ? m.text : "（密文核验未通过，已拒绝展示）"}
+                {m.verified ? m.text : "（这条消息暂不可读）"}
               </div>
             </div>
           </div>
@@ -193,6 +210,9 @@ function TeaAccountEditor({
   const toast = useToast();
   const [nameDraft, setNameDraft] = useState(() => resolveTeaSelfName(identity));
   const [statusDraft, setStatusDraft] = useState(() => identity?.statusText ?? "");
+  const [specialtiesDraft, setSpecialtiesDraft] = useState<string[]>(() => identity?.specialties ?? []);
+  const [specialtyInput, setSpecialtyInput] = useState("");
+  const [bioDraft, setBioDraft] = useState(() => identity?.bio ?? "");
   const [avatarDraft, setAvatarDraft] = useState<string>(() => identity?.avatarId || TEA_PROFILE_AVATAR_IDS[0]);
   const [saving, setSaving] = useState(false);
 
@@ -200,8 +220,24 @@ function TeaAccountEditor({
     if (!identity) return;
     setNameDraft(resolveTeaSelfName(identity));
     setStatusDraft(identity.statusText ?? "");
+    setSpecialtiesDraft(identity.specialties ?? []);
+    setBioDraft(identity.bio ?? "");
     if (identity.avatarId) setAvatarDraft(identity.avatarId);
   }, [identity?.identityId]);
+
+  const toggleSpecialty = (tag: string) => {
+    setSpecialtiesDraft((prev) => {
+      if (prev.includes(tag)) return prev.filter((item) => item !== tag);
+      if (prev.length >= TEA_MAX_SPECIALTIES) return prev;
+      return [...prev, tag];
+    });
+  };
+
+  const addCustomSpecialty = () => {
+    const merged = normalizeTeaSpecialties([...specialtiesDraft, specialtyInput]) ?? specialtiesDraft;
+    setSpecialtiesDraft(merged);
+    setSpecialtyInput("");
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -210,14 +246,20 @@ function TeaAccountEditor({
       toast("显示名称不能为空", true);
       return;
     }
+    const finalSpecialties = specialtyInput.trim()
+      ? (normalizeTeaSpecialties([...specialtiesDraft, specialtyInput]) ?? specialtiesDraft)
+      : specialtiesDraft;
     setSaving(true);
     try {
       await updateTeaProfile({
         displayName: cleanName,
         statusText: statusDraft.trim(),
+        specialties: finalSpecialties,
+        bio: bioDraft.trim(),
         avatarId: avatarDraft,
       });
-      toast("资料已保存并同步");
+      setSpecialtyInput("");
+      toast("名片资料已保存并同步");
       onDone();
     } catch {
       toast("保存资料失败，请稍后重试", true);
@@ -263,6 +305,59 @@ function TeaAccountEditor({
             </button>
           ))}
         </div>
+      </div>
+
+      <div className="tea-field">
+        <label className="tea-field-label" htmlFor="tea-profile-specialty-field">擅长方向（方便好友小羊按领域请教）</label>
+        <div className="tea-preset-chips">
+          {TEA_SPECIALTY_PRESETS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              className={`tea-preset-chip${specialtiesDraft.includes(preset) ? " is-active" : ""}`}
+              data-testid={`tea-specialty-preset-${preset}`}
+              onClick={() => toggleSpecialty(preset)}
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
+        <div className="row" style={{ gap: 5 }}>
+          <PocketInput
+            id="tea-profile-specialty-field"
+            data-testid="tea-profile-specialty-input"
+            value={specialtyInput}
+            onChange={(e) => setSpecialtyInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && specialtyInput.trim()) {
+                e.preventDefault();
+                addCustomSpecialty();
+              }
+            }}
+            placeholder="补充擅长标签，例如：Linux 打包"
+          />
+          <PocketButton
+            size="sm"
+            variant="soft"
+            type="button"
+            disabled={!specialtyInput.trim() || specialtiesDraft.length >= TEA_MAX_SPECIALTIES}
+            onClick={addCustomSpecialty}
+          >
+            添加
+          </PocketButton>
+        </div>
+      </div>
+
+      <div className="tea-field">
+        <label className="tea-field-label" htmlFor="tea-profile-bio-field">名片简介</label>
+        <PocketInput
+          id="tea-profile-bio-field"
+          data-testid="tea-profile-bio-input"
+          value={bioDraft}
+          maxLength={TEA_MAX_BIO_LEN}
+          onChange={(e) => setBioDraft(e.target.value)}
+          placeholder="一句话介绍你和小羊擅长什么"
+        />
       </div>
 
       <div className="tea-field">
@@ -324,7 +419,7 @@ function GroupMemberDrawer({
     <div className="tea-group-members-drawer" data-testid="tea-side-group-members">
       <div className="tea-group-members-hd">
         <span>群成员（{activeMembers.length}）</span>
-        <span className="tea-epoch-badge">群端到端加密</span>
+        <span className="tea-epoch-badge">茶桌群聊</span>
       </div>
       <div className="tea-group-members-list">
         {activeMembers.map((m) => (
@@ -335,9 +430,11 @@ function GroupMemberDrawer({
                 {m.displayName}
                 {m.identityId === selfIdentityId ? "（我）" : ""}
               </div>
-              <div className="mono truncate" style={{ fontSize: 10, color: "var(--faint)" }}>
-                {m.fingerprint.slice(0, 11)}
-              </div>
+              {m.specialties?.length || m.bio ? (
+                <div className="truncate" style={{ fontSize: 10.5, color: "var(--faint)" }}>
+                  {m.specialties?.length ? m.specialties.join(" · ") : m.bio}
+                </div>
+              ) : null}
             </div>
             {m.role === "owner" ? <span className="tea-role-tag">群主</span> : null}
           </div>
@@ -405,6 +502,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   useEffect(() => {
     void ensureTeaHouseStarted().catch(() => {});
+    setTeaSurfaceActive(true);
+    return () => setTeaSurfaceActive(false);
   }, []);
 
   // Countdown tick ONLY runs while an active unexpired invite is displayed (zero idle timers).
@@ -423,7 +522,6 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
   const threadRoom = state.sideThreadRoomId
     ? state.rooms.find((r) => r.id === state.sideThreadRoomId) ?? null
     : null;
-  const threadSas = computeActivePeerSasFingerprint(threadRoom, state.identity?.identityId);
 
   const dmRooms = useMemo(
     () => state.rooms.filter((r) => r.kind === "dm"),
@@ -527,7 +625,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     try {
       await sendTeaMessage(threadRoom.id, text);
     } catch {
-      toast("发送端到端加密消息失败", true);
+      toast("发送消息失败，请稍后重试", true);
       setDraft(text);
     } finally {
       setSending(false);
@@ -538,7 +636,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     if (!threadRoom || threadRoom.kind !== "group") return;
     try {
       await leaveTeaRoom(threadRoom.id);
-      toast("已退出群聊，群聊密钥将自动更新");
+      toast("已退出群聊");
     } catch {
       toast("退出群聊失败", true);
     }
@@ -560,20 +658,9 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           <RoomAvatar room={threadRoom} selfIdentityId={state.identity?.identityId} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="truncate" style={{ fontSize: 13, fontWeight: 700 }}>{threadRoom.title}</div>
-            <button
-              type="button"
-              className="tea-thread-sub-btn truncate"
-              data-testid="tea-side-thread-sas-btn"
-              title="点击查看端到端安全核验码"
-              onClick={() => setTeaE2eeModalOpen(true)}
-            >
-              <Lock size={10} />
-              <span className="truncate">
-                {threadRoom.kind === "dm" && threadSas
-                  ? `安全码 ${threadSas.slice(0, 11)}`
-                  : resolveRoomSubtitle(threadRoom, state.identity?.identityId, state.peers)}
-              </span>
-            </button>
+            <div className="truncate" style={{ fontSize: 11, color: "var(--muted)" }}>
+              {resolveRoomSubtitle(threadRoom, state.identity?.identityId, state.peers)}
+            </div>
           </div>
           {threadRoom.kind === "group" ? (
             <PocketIconButton
@@ -622,7 +709,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
             data-testid="tea-side-input"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="发送端到端加密消息…"
+            placeholder="发条消息给好友或对方小羊…"
             autoComplete="off"
           />
           <button
@@ -630,7 +717,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
             className="tea-side-send"
             data-testid="tea-side-send-btn"
             disabled={!draft.trim() || sending}
-            aria-label="发送加密消息"
+            aria-label="发送消息"
           >
             <ArrowUp size={14} />
           </button>
@@ -683,23 +770,14 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           />
         ) : null}
 
-        <div className="tea-fp-strip">
-          <Lock size={11} aria-hidden="true" />
-          <span className="mono truncate" data-testid="tea-account-fingerprint" title={state.identity?.fingerprint ?? ""}>
-            {state.identity ? state.identity.fingerprint : state.vaultLocked ? "等待同步密钥解锁" : "初始化加密身份中…"}
+        <div className="tea-fp-strip" data-testid="tea-account-fingerprint">
+          <span className="truncate">
+            {state.identity
+              ? formatProfileSpecialtyLine(state.identity, "编辑名片，展示你和小羊的擅长方向")
+              : state.vaultLocked
+                ? "等待从另一台设备导入同步密钥"
+                : "正在准备茶会名片…"}
           </span>
-          {state.identity ? (
-            <button
-              type="button"
-              className="tea-inline-icon-btn"
-              data-testid="tea-account-copy-fp-btn"
-              title="复制安全指纹"
-              aria-label="复制安全指纹"
-              onClick={() => void copyText(state.identity!.fingerprint, "已复制我的安全指纹")}
-            >
-              <Copy size={11} />
-            </button>
-          ) : null}
         </div>
 
         <div className="tea-vault-box" data-testid="tea-side-vault-section">
@@ -712,7 +790,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               onClick={() => setVaultExpanded((v) => !v)}
             >
               <KeyRound size={11.5} />
-              <span>{state.vaultLocked ? "云端密钥待解锁" : "多端同步密钥"}</span>
+              <span>{state.vaultLocked ? "多端同步待解锁" : "多端同步"}</span>
               {vaultExpanded || state.vaultLocked ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
             </button>
             <button
@@ -721,7 +799,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               data-testid="tea-side-e2ee-btn"
               onClick={() => setTeaE2eeModalOpen(true)}
             >
-              安全详情
+              多端同步设置
             </button>
           </div>
 
@@ -800,8 +878,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
         {dmRooms.length === 0 ? (
           <div className="tea-type-empty" data-testid="tea-dm-empty">
-            <div>还没有已添加的茶友</div>
-            <div className="faint">通过下方「临时邀请」发送或粘贴 15 分钟加密链接即可添加真实好友</div>
+            <div>还没有已添加的好友</div>
+            <div className="faint">点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊</div>
             <PocketButton
               size="sm"
               variant="soft"
@@ -809,7 +887,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               onClick={() => inviteCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })}
             >
               <Link2 size={12} />
-              <span>去生成临时邀请</span>
+              <span>邀请好友</span>
             </PocketButton>
           </div>
         ) : (
@@ -823,8 +901,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               const sub = last
                 ? last.verified
                   ? last.text
-                  : "端到端密文消息"
-                : peerView?.statusText || "已建立端到端加密私聊";
+                  : "新消息"
+                : formatProfileSpecialtyLine(peerView, "打个招呼吧");
               return (
                 <button
                   key={room.id}
@@ -876,7 +954,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
         {groupRooms.length === 0 ? (
           <div className="tea-type-empty" data-testid="tea-groups-empty">
             <div>还没有茶桌群聊</div>
-            <div className="faint">群聊端到端加密，成员退群后自动更新密钥</div>
+            <div className="faint">拉几位好友建个小桌，随时同步进展与想法</div>
           </div>
         ) : (
           <div className="tea-type-list">
@@ -900,12 +978,12 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                     <div className="tea-type-row-top">
                       <span className="tea-type-row-name truncate">{room.title}</span>
                       <span className="tea-epoch-badge" data-testid="tea-group-epoch-badge" data-epoch={epoch}>
-                        端到端
+                        {activeCount} 人
                       </span>
                     </div>
                     <div className="tea-type-row-bottom">
                       <span className="tea-type-row-sub truncate">
-                        {activeCount} 人 · {last ? (last.verified ? last.text : "加密消息") : "群端到端加密"}
+                        {last ? (last.verified ? last.text : "新消息") : "茶桌群聊已就绪"}
                       </span>
                       {unread > 0 ? <span className="tea-unread-pill num">{unread}</span> : null}
                     </div>
@@ -1006,8 +1084,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
             disabled={inviteBusy}
             onClick={() => void handleDemoIncoming()}
           >
-            <ShieldCheck size={12} />
-            <span>模拟好友发来邀请（核验指纹）</span>
+            <UserPlus size={12} />
+            <span>体验好友邀请小卡片</span>
           </PocketButton>
         ) : null}
       </section>
@@ -1121,7 +1199,9 @@ function RosterList({
       <div className="tea-empty-box">
         <Users size={18} />
         <div style={{ fontSize: 12.5 }}>
-          {filter === "group" ? "还没有茶桌群聊，点上方「建群」即可发起" : "点击「邀请茶友」生成 15 分钟单次加密邀请链接"}
+          {filter === "group"
+            ? "还没有茶桌群聊，点上方「建群」即可发起"
+            : "点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊"}
         </div>
       </div>
     );
@@ -1136,7 +1216,7 @@ function RosterList({
         const preview = last
           ? last.verified
             ? last.text
-            : "端到端密文消息"
+            : "新消息"
           : resolveRoomSubtitle(room, selfIdentityId, peers);
         return (
           <button
@@ -1186,6 +1266,8 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
 
   useEffect(() => {
     void ensureTeaHouseStarted().catch(() => {});
+    setTeaSurfaceActive(true);
+    return () => setTeaSurfaceActive(false);
   }, []);
 
   const activeRoom =
@@ -1204,7 +1286,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
     try {
       await sendTeaMessage(activeRoom.id, text);
     } catch {
-      toast("发送加密消息失败", true);
+      toast("发送消息失败，请稍后重试", true);
       setDraft(text);
     } finally {
       setSending(false);
@@ -1215,7 +1297,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
     if (!activeRoom || activeRoom.kind !== "group") return;
     try {
       await leaveTeaRoom(activeRoom.id);
-      toast("已退出群聊，其余成员将自动轮换群密钥");
+      toast("已退出群聊");
     } catch {
       toast("退出群聊失败", true);
     }
@@ -1226,13 +1308,10 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
       <div className="tea-rail">
         <div className="tea-hd">
           <span className="tea-title">茶会</span>
-          <PocketBadge tone="mint">
-            <Lock size={10} />
-            <span>端到端加密</span>
-          </PocketBadge>
+          <span className="tea-hd-sub">好友与小羊社交圈</span>
         </div>
 
-        {/* Real Editable Self User Profile Card */}
+        {/* Real Editable Self User Profile Card (Clean Human Profile + Specialties) */}
         <div className="tea-self-card-wrap">
           <div className="tea-self-card" data-testid="tea-self-card">
             <img className="tea-self-av" src={selfAvatarSrc} alt={selfName} />
@@ -1241,14 +1320,13 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                 <span className="truncate">{selfName}</span>
                 <span style={{ fontSize: 10.5, color: "var(--mint-text)", fontWeight: 650, flexShrink: 0 }}>在线</span>
               </div>
-              <div className="truncate" style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
-                {state.identity?.statusText ||
-                  (state.identity ? `指纹 ${state.identity.fingerprint.slice(0, 11)}` : "初始化密钥中…")}
+              <div className="truncate" style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }} data-testid="tea-self-specialty-line">
+                {formatProfileSpecialtyLine(state.identity, "日常研发 · 协作交流")}
               </div>
             </div>
             <PocketIconButton
               size="sm"
-              tooltip="编辑我的茶会资料"
+              tooltip="编辑名片与擅长方向"
               active={editingSelf}
               data-testid="tea-full-edit-profile-btn"
               disabled={state.vaultLocked}
@@ -1256,15 +1334,15 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             >
               <Pencil size={13} />
             </PocketIconButton>
-            <PocketIconButton
-              size="sm"
-              tooltip="查看安全指纹与多端同步密钥"
-              data-testid="tea-self-verify-btn"
-              onClick={() => setTeaE2eeModalOpen(true)}
-            >
-              <ShieldCheck size={14} />
-            </PocketIconButton>
           </div>
+
+          {state.identity?.specialties && state.identity.specialties.length > 0 && !editingSelf ? (
+            <div className="tea-spec-chips" data-testid="tea-self-specialties">
+              {state.identity.specialties.map((spec) => (
+                <span key={spec} className="tea-spec-chip">{spec}</span>
+              ))}
+            </div>
+          ) : null}
 
           {editingSelf && !state.vaultLocked ? (
             <div style={{ padding: "0 12px 10px" }}>
@@ -1282,7 +1360,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
           >
             <UserPlus size={12} />
-            <span>邀请茶友</span>
+            <span>邀请好友</span>
           </PocketButton>
           <PocketButton
             size="sm"
@@ -1302,9 +1380,9 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             data-testid="tea-full-vault-locked"
             style={{ margin: "0 12px 10px", textAlign: "left" }}
           >
-            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink)" }}>云端密钥保险箱待解锁</div>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink)" }}>多端同步待解锁</div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.5 }}>
-              中继无法读取私钥，请从已登录设备复制同步密钥并解锁。
+              请从已登录设备复制同步密钥并输入，以同步你的茶会好友与记录。
             </div>
             <PocketButton
               size="sm"
@@ -1389,15 +1467,6 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                 <PocketButton
                   size="sm"
                   variant="ghost"
-                  data-testid="tea-full-e2ee-btn"
-                  onClick={() => setTeaE2eeModalOpen(true)}
-                >
-                  <Lock size={12} />
-                  <span>安全核验</span>
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
                   data-testid="tea-shrink-to-sidecard-btn"
                   onClick={onShrinkToSideCard}
                 >
@@ -1438,7 +1507,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                   data-testid="tea-full-input"
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  placeholder="发送端到端加密消息…"
+                  placeholder="发条消息给好友或对方小羊…"
                   autoComplete="off"
                 />
                 <button
@@ -1458,7 +1527,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             <Users size={24} />
             <div style={{ fontSize: 14, fontWeight: 700, color: "var(--ink)" }}>欢迎来到茶会</div>
             <div style={{ fontSize: 12.5, maxWidth: 320 }}>
-              点击「邀请茶友」生成 15 分钟单次有效链接，或创建一个端到端加密的茶桌群聊。
+              点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊。
             </div>
             <div className="row" style={{ marginTop: 6 }}>
               <PocketButton
@@ -1467,7 +1536,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                 onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
               >
                 <UserPlus size={13} />
-                <span>邀请茶友</span>
+                <span>邀请好友</span>
               </PocketButton>
               <PocketButton size="sm" variant="ghost" onClick={onShrinkToSideCard}>
                 <Minimize2 size={13} />
@@ -1511,10 +1580,6 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, [state.inviteModalOpen, state.activeInvite]);
-
-  const activeRoom =
-    state.rooms.find((r) => r.id === state.activeRoomId) ?? state.rooms[0] ?? null;
-  const activePeerSas = computeActivePeerSasFingerprint(activeRoom, state.identity?.identityId);
 
   const handleCopyInvite = async () => {
     if (!state.activeInvite) return;
@@ -1562,18 +1627,6 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     }
   };
 
-  const handleAcceptInvite = async () => {
-    setBusyAction(true);
-    try {
-      const res = await acceptPendingTeaInvite();
-      toast(`${res.peer.displayName} 已加入茶会，原临时链接已自动作废`);
-    } catch {
-      toast("接受邀请失败", true);
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
   const handleCreateGroup = async () => {
     if (!groupTitle.trim()) {
       toast("请先填写茶桌群聊名称", true);
@@ -1584,7 +1637,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
       const room = await createTeaGroup(groupTitle.trim(), pickedMembers);
       setGroupTitle("");
       setPickedMembers([]);
-      toast(`已创建端到端加密群聊「${room.title}」`);
+      toast(`已创建茶桌群聊「${room.title}」`);
     } catch {
       toast("创建群聊失败", true);
     } finally {
@@ -1600,7 +1653,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     if (!state.vaultSyncKey) return;
     try {
       await navigator.clipboard.writeText(state.vaultSyncKey);
-      toast("已复制多端同步密钥，请在另一台设备的安全核验中粘贴解锁");
+      toast("已复制多端同步密钥，可在另一台设备导入解锁");
     } catch {
       toast("请点击显示后手动复制同步密钥", true);
     }
@@ -1616,7 +1669,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     try {
       await applyTeaVaultSyncKey(clean);
       setVaultKeyInput("");
-      toast(state.vaultLocked ? "多端加密密钥保险箱已解锁并同步" : "已用新同步密钥重新加密多端密钥保险箱");
+      toast(state.vaultLocked ? "多端同步已解锁" : "已更新多端同步密钥");
     } catch {
       toast("解锁或更新同步密钥失败", true);
     } finally {
@@ -1629,7 +1682,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     try {
       await regenerateTeaVaultSyncKey();
       setRevealVaultKey(true);
-      toast("已生成新的多端同步密钥并更新加密备份");
+      toast("已生成新的多端同步密钥");
     } catch {
       toast("重新生成同步密钥失败", true);
     } finally {
@@ -1639,15 +1692,15 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
 
   return (
     <>
-      {/* Modal 1: 15-Minute Ephemeral Single-Use Invite */}
+      {/* Modal 1: 15-Minute Clickable Universal Invite */}
       <PocketModal
         open={state.inviteModalOpen}
         onOpenChange={(open) => {
           if (!open) closeTeaInviteModal();
         }}
-        title={state.inviteModalKind === "group" ? "邀请茶友加入群聊" : "邀请茶友加入茶会"}
-        subtitle="每次仅生成 15 分钟内单次有效的临时链接，绝不保留永久入口"
-        width={448}
+        title={state.inviteModalKind === "group" ? "邀请好友加入群聊" : "邀请好友加入茶会"}
+        subtitle="发给对方即可直接点开，15 分钟内单次有效"
+        width={440}
       >
         <div className="stack" data-testid="tea-invite-modal">
           <div className="tea-invite-ticket">
@@ -1656,11 +1709,11 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
               {selfName} 邀你喝杯茶
             </div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
-              握手密钥仅保存在链接锚点中，不会上传到中继日志
+              微信、飞书或浏览器点开链接，会自动唤起 Herdr Pocket 弹出好友名片
             </div>
             <div className="tea-invite-url">
               <span className="truncate" data-testid="tea-invite-url-text">
-                {state.activeInvite ? state.activeInvite.url : "正在生成临时加密链接…"}
+                {state.activeInvite ? state.activeInvite.url : "正在生成好友邀请链接…"}
               </span>
               <span
                 className="num"
@@ -1673,7 +1726,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             <div className="tea-invite-pills">
               <span className="tea-invite-pill">单次有效</span>
               <span className="tea-invite-pill">15 分钟自动过期</span>
-              <span className="tea-invite-pill">端到端加密握手</span>
+              <span className="tea-invite-pill">点击直达应用</span>
             </div>
           </div>
 
@@ -1686,7 +1739,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
               onClick={() => void handleCopyInvite()}
             >
               <Copy size={13} />
-              <span>复制临时链接</span>
+              <span>复制可点击链接</span>
             </PocketButton>
             <PocketButton
               variant="ghost"
@@ -1701,14 +1754,14 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
 
           <div style={{ borderTop: "1px solid var(--divider)", paddingTop: 12 }} className="stack">
             <div style={{ fontSize: 12, fontWeight: 650, color: "var(--muted)" }}>
-              收到好友发来的临时链接？粘贴核验后添加
+              收到好友发来的邀请链接？粘贴即可添加
             </div>
             <div className="row">
               <PocketInput
                 data-testid="tea-paste-invite-input"
                 value={pasteLink}
                 onChange={(e) => setPasteLink(e.target.value)}
-                placeholder="粘贴 herdr://tea/invite/...#k=... 链接"
+                placeholder="粘贴 https://.../tea/invite/... 或应用链接"
               />
               <PocketButton
                 variant="soft"
@@ -1716,7 +1769,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 disabled={!pasteLink.trim() || busyAction}
                 onClick={() => void handlePreviewPasted()}
               >
-                校验
+                打开名片
               </PocketButton>
             </div>
             {state.isDemoMode ? (
@@ -1726,72 +1779,22 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 disabled={busyAction}
                 onClick={() => void handleDemoIncoming()}
               >
-                模拟对方发来邀请（查看添加确认窗）
+                预览好友邀请小卡片
               </PocketButton>
             ) : null}
           </div>
         </div>
       </PocketModal>
 
-      {/* Modal 2: Confirm Incoming Invite */}
-      <PocketModal
-        open={Boolean(state.confirmInvite)}
-        onOpenChange={(open) => {
-          if (!open) dismissPendingTeaInvite();
-        }}
-        title={state.confirmInvite?.preview.kind === "group" ? "确认加入群聊" : "确认添加茶友"}
-        width={420}
-      >
-        {state.confirmInvite ? (
-          <div className="stack" style={{ alignItems: "center", textAlign: "center" }} data-testid="tea-confirm-invite-modal">
-            <img
-              className="tea-invite-av"
-              src={resolveTeaAvatarSrc(state.confirmInvite.preview.creator.avatarId)}
-              alt={state.confirmInvite.preview.creator.displayName}
-            />
-            <div>
-              <div style={{ fontSize: 16, fontWeight: 750 }}>
-                {state.confirmInvite.preview.creator.displayName}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
-                {state.confirmInvite.preview.kind === "group"
-                  ? `邀请你加入加密群聊「${state.confirmInvite.preview.roomTitle || "茶桌群聊"}」`
-                  : "通过 15 分钟临时邀请链接发起端到端握手"}
-              </div>
-            </div>
-            <div className="tea-fp-box" style={{ textAlign: "left" }}>
-              <div style={{ fontSize: 11, color: "var(--faint)" }}>双向公钥安全指纹（核对无误后加入）</div>
-              <div className="tea-fp-code" data-testid="tea-confirm-fingerprint">
-                {state.confirmInvite.pairwiseFingerprint}
-              </div>
-              <div style={{ fontSize: 11, color: "var(--mint-text)" }}>
-                确认后原临时链接立即作废 · 中继仅转发密文
-              </div>
-            </div>
-            <div className="row" style={{ width: "100%" }}>
-              <PocketButton variant="ghost" style={{ flex: 1 }} onClick={dismissPendingTeaInvite}>
-                忽略
-              </PocketButton>
-              <PocketButton
-                variant="primary"
-                style={{ flex: 1 }}
-                data-testid="tea-accept-invite-btn"
-                disabled={busyAction}
-                onClick={() => void handleAcceptInvite()}
-              >
-                {state.confirmInvite.preview.kind === "group" ? "确认加入群聊" : "确认加入茶会"}
-              </PocketButton>
-            </div>
-          </div>
-        ) : null}
-      </PocketModal>
+      {/* Modal 2: Compact Friend Invite Confirmation Card */}
+      <TeaHouseFriendConfirmModal />
 
       {/* Modal 3: Create Group Chat */}
       <PocketModal
         open={state.createGroupOpen}
         onOpenChange={setTeaCreateGroupOpen}
         title="新建茶桌群聊"
-        subtitle="群聊端到端加密，成员退群后自动更新密钥"
+        subtitle="邀请几位好友和他们的小羊一起交流"
         width={436}
       >
         <div className="stack" data-testid="tea-create-group-modal">
@@ -1802,7 +1805,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             placeholder="给茶桌起个名字，例如：周五发版茶桌"
           />
           <div style={{ fontSize: 12, fontWeight: 650, color: "var(--muted)" }}>
-            选择首批加入的茶友（已选 {pickedMembers.length} 位）
+            选择首批加入的好友（已选 {pickedMembers.length} 位）
           </div>
           <div className="tea-member-pick-list">
             {state.peers.map((peer) => {
@@ -1826,15 +1829,15 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div className="truncate" style={{ fontSize: 13, fontWeight: 650 }}>{peer.displayName}</div>
-                    <div className="mono truncate" style={{ fontSize: 10.5, color: "var(--faint)" }}>
-                      {peer.fingerprint}
+                    <div className="truncate" style={{ fontSize: 11, color: "var(--faint)" }}>
+                      {formatProfileSpecialtyLine(peer, "茶会好友")}
                     </div>
                   </div>
                 </div>
               );
             })}
             {state.peers.length === 0 ? (
-              <div className="faint" style={{ padding: "8px 0" }}>暂无茶友，也可以先创建空群再生成入群邀请链接</div>
+              <div className="faint" style={{ padding: "8px 0" }}>暂无好友，也可以先创建空群再生成入群邀请链接</div>
             ) : null}
           </div>
           <div className="row" style={{ justifyContent: "flex-end" }}>
@@ -1845,37 +1848,24 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
               disabled={!groupTitle.trim() || busyAction}
               onClick={() => void handleCreateGroup()}
             >
-              创建加密群聊
+              创建茶桌群聊
             </PocketButton>
           </div>
         </div>
       </PocketModal>
 
-      {/* Modal 4: E2EE Fingerprint & Architecture Verification */}
+      {/* Modal 4: Multi-Device Sync Settings (accessible on demand from account card) */}
       <PocketModal
         open={state.e2eeModalOpen}
         onOpenChange={setTeaE2eeModalOpen}
-        title="茶会端到端加密"
+        title="多端同步设置"
+        subtitle="让你的电脑和手机保持同一茶会名片与聊天记录"
         width={436}
       >
         <div className="stack" data-testid="tea-e2ee-modal">
           <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.6 }}>
-            私聊与群聊均在设备本地加密，中继无法读取内容，同账号多端自动同步。
+            在另一台设备打开茶会时，粘贴这串同步密钥即可无缝同步好友与消息，私密内容默认仅在你的设备本地可读。
           </div>
-          <div className="tea-fp-box">
-            <div style={{ fontSize: 11, color: "var(--faint)" }}>安全指纹</div>
-            <div className="tea-fp-code" data-testid="tea-own-fingerprint">
-              {state.identity?.fingerprint ?? "初始化中…"}
-            </div>
-          </div>
-          {activePeerSas && activeRoom ? (
-            <div className="tea-fp-box">
-              <div style={{ fontSize: 11, color: "var(--faint)" }}>
-                与「{activeRoom.title}」的双向安全核验码（双方核对一致）
-              </div>
-              <div className="tea-fp-code">{activePeerSas}</div>
-            </div>
-          ) : null}
 
           <div className="tea-fp-box" data-testid="tea-vault-sync-section">
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
@@ -1908,8 +1898,8 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.5 }}>
               {state.isDemoMode
-                ? "当前为演示模式，仅在内存中生成临时密钥；连接真实中继后自动同步到同账号多端。"
-                : "同步密钥仅存本机并经本地加密后同步，中继无法读取。"}
+                ? "当前为本地演示模式；连接个人中继后会自动同步到同账号各端。"
+                : "密钥仅保存在本机，换机或新增设备时可用于恢复同步。"}
             </div>
             {!state.vaultLocked && state.vaultSyncKey ? (
               <div
@@ -1937,7 +1927,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 placeholder={
                   state.vaultLocked
                     ? "粘贴主设备的同步密钥或口令以解锁"
-                    : "输入其他设备同步密钥或设置自定义口令（至少 8 位）"
+                    : "输入其他设备同步密钥或自定义口令（至少 8 位）"
                 }
               />
               <PocketButton
@@ -1965,35 +1955,96 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
               </div>
             ) : null}
           </div>
-          <svg
-            viewBox="0 0 380 78"
-            width="100%"
-            height="78"
-            style={{
-              display: "block",
-              borderRadius: 14,
-              background: "var(--surface-2)",
-              border: "1px solid var(--line-soft)",
-            }}
-            aria-label="端到端加密传输链路"
-          >
-            <rect x="14" y="18" width="88" height="42" rx="11" fill="var(--surface)" stroke="var(--divider)" />
-            <text x="58" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">你的设备</text>
-            <text x="58" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">本地签名加密</text>
-            <path d="M108 39h34" stroke="var(--mint-text)" strokeWidth="1.8" strokeDasharray="3 3" />
-            <rect x="146" y="18" width="88" height="42" rx="11" fill="var(--surface)" stroke="var(--divider)" />
-            <text x="190" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">加密中继</text>
-            <text x="190" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">仅转发密文</text>
-            <path d="M238 39h34" stroke="var(--mint-text)" strokeWidth="1.8" strokeDasharray="3 3" />
-            <rect x="278" y="18" width="88" height="42" rx="11" fill="var(--surface)" stroke="var(--divider)" />
-            <text x="322" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">茶友设备</text>
-            <text x="322" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">本地验签解密</text>
-          </svg>
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <PocketButton variant="primary" onClick={() => setTeaE2eeModalOpen(false)}>我知道了</PocketButton>
+            <PocketButton variant="primary" onClick={() => setTeaE2eeModalOpen(false)}>完成</PocketButton>
           </div>
         </div>
       </PocketModal>
     </>
+  );
+});
+
+/**
+ * Compact Friend Invite Confirmation Card (`好友邀请小卡片`).
+ * Uses `PocketModal` (wired into `modalStackStore` so `visibleModalCount <= 1`).
+ * Exported standalone so `App.tsx` can also present it when an invite link arrives from any screen.
+ */
+export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal() {
+  const toast = useToast();
+  const confirmInvite = teaHouseStore.use((s) => s.confirmInvite);
+  const [busy, setBusy] = useState(false);
+
+  const handleAccept = async () => {
+    setBusy(true);
+    try {
+      const res = await acceptPendingTeaInvite();
+      toast(
+        res.room.kind === "group"
+          ? `已加入群聊「${res.room.title}」`
+          : `已添加 ${res.peer.displayName} 为茶会好友`,
+      );
+    } catch {
+      toast("添加好友失败，请确认邀请链接未过期", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const creator = confirmInvite?.preview.creator;
+  const specs = creator?.specialties ?? [];
+  const bioLine = creator?.bio || creator?.statusText || "邀请你和你的小羊加入茶会";
+
+  return (
+    <PocketModal
+      open={Boolean(confirmInvite)}
+      onOpenChange={(open) => {
+        if (!open) dismissPendingTeaInvite();
+      }}
+      title={confirmInvite?.preview.kind === "group" ? "群聊邀请" : "好友邀请"}
+      width={384}
+    >
+      {confirmInvite && creator ? (
+        <div className="tea-friend-card" data-testid="tea-confirm-invite-modal">
+          <img
+            className="tea-invite-av"
+            src={resolveTeaAvatarSrc(creator.avatarId)}
+            alt={creator.displayName}
+          />
+          <div className="tea-friend-card-name">{creator.displayName}</div>
+          <div className="tea-friend-card-sub">
+            {confirmInvite.preview.kind === "group"
+              ? `邀请你加入群聊「${confirmInvite.preview.roomTitle || "茶桌群聊"}」`
+              : bioLine}
+          </div>
+          {specs.length > 0 ? (
+            <div className="tea-spec-chips is-center" data-testid="tea-confirm-specialties">
+              {specs.map((spec) => (
+                <span key={spec} className="tea-spec-chip">{spec}</span>
+              ))}
+            </div>
+          ) : null}
+          <div className="tea-friend-card-actions">
+            <PocketButton
+              variant="ghost"
+              style={{ flex: 1 }}
+              data-testid="tea-dismiss-invite-btn"
+              disabled={busy}
+              onClick={dismissPendingTeaInvite}
+            >
+              暂不添加
+            </PocketButton>
+            <PocketButton
+              variant="primary"
+              style={{ flex: 1 }}
+              data-testid="tea-accept-invite-btn"
+              disabled={busy}
+              onClick={() => void handleAccept()}
+            >
+              {confirmInvite.preview.kind === "group" ? "确认加入群聊" : "确认添加"}
+            </PocketButton>
+          </div>
+        </div>
+      ) : null}
+    </PocketModal>
   );
 });
