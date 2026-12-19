@@ -13,6 +13,8 @@
  */
 import { create } from "zustand";
 import {
+  isLiveAvatarId,
+  normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
@@ -23,6 +25,7 @@ import {
   type AssistantSettings,
   type AssistantState,
   type AssistantWebhookTool,
+  type LiveAvatarRigConfigV1,
   type Reminder,
   type ServerFrame,
   type StatusIndicatorSkin,
@@ -505,6 +508,8 @@ export interface GlobalAppearanceSettingsPatch {
   customName?: string;
   statusIndicatorSkin?: StatusIndicatorSkin;
   agentIconTheme?: string;
+  liveAvatarDiyEnabled?: boolean;
+  liveAvatarRig?: LiveAvatarRigConfigV1 | null;
 }
 
 /**
@@ -532,12 +537,27 @@ export function applySyncedAppearanceSettings(
     assistantCustomName: string;
     statusIndicatorSkin: StatusIndicatorSkin;
     agentIconTheme: string;
+    liveAvatarDiyEnabled: boolean;
+    liveAvatarRig: LiveAvatarRigConfigV1 | null;
   }> = {};
+
+  if (typeof settings.liveAvatarDiyEnabled === "boolean" && settings.liveAvatarDiyEnabled !== cur.liveAvatarDiyEnabled) {
+    patch.liveAvatarDiyEnabled = settings.liveAvatarDiyEnabled;
+  }
+
+  if (settings.liveAvatarRig !== undefined) {
+    const normalizedRig = normalizeLiveAvatarRigConfig(settings.liveAvatarRig);
+    if (normalizedRig !== undefined && JSON.stringify(normalizedRig) !== JSON.stringify(cur.liveAvatarRig)) {
+      patch.liveAvatarRig = normalizedRig;
+    }
+  }
 
   if (settings.avatarId !== undefined) {
     const normalizedAvatar = normalizeSyncedAvatarId(settings.avatarId);
     if (normalizedAvatar) {
-      const resolvedId = resolveMobileCompanionCharacter(normalizedAvatar).id;
+      const resolvedId = isLiveAvatarId(normalizedAvatar)
+        ? normalizedAvatar
+        : resolveMobileCompanionCharacter(normalizedAvatar).id;
       if (resolvedId !== cur.companionId) {
         patch.companionId = resolvedId;
       }
@@ -593,6 +613,13 @@ export async function pushGlobalAppearanceSettings(
   if (patch.agentIconTheme !== undefined) {
     const normalizedTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
     if (normalizedTheme) body.agentIconTheme = normalizedTheme;
+  }
+  if (typeof patch.liveAvatarDiyEnabled === "boolean") {
+    body.liveAvatarDiyEnabled = patch.liveAvatarDiyEnabled;
+  }
+  if (patch.liveAvatarRig !== undefined) {
+    const normalizedRig = normalizeLiveAvatarRigConfig(patch.liveAvatarRig);
+    if (normalizedRig !== undefined) body.liveAvatarRig = normalizedRig;
   }
   if (Object.keys(body).length === 0) return;
 

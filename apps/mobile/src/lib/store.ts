@@ -4,11 +4,14 @@ import { createJSONStorage, persist, type StateStorage } from "zustand/middlewar
 import {
   DEFAULT_AGENT_ICON_THEME_ID,
   DEFAULT_STATUS_INDICATOR_SKIN,
+  isLiveAvatarId,
   normalizeAgentIconThemeId,
+  normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   type Agent,
   type ChatDisplayMode,
   type Device,
+  type LiveAvatarRigConfigV1,
   type PortalDisplayMode,
   type StatusIndicatorSkin,
   type TutorialStatus,
@@ -125,8 +128,14 @@ interface SettingsState {
   tutorialStatus: TutorialStatus;
   /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, assistant pulse). */
   mobileUiV3: boolean;
-  /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`). */
+  /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`, or `live-rig:*`). */
   companionId: string;
+  /** Preserved built-in static companion ID for clean fallback when experimental dynamic studio is OFF. */
+  lastBuiltInCompanionId: string;
+  /** Experimental 2.5D pure-white-background dynamic avatar studio flag (default false). */
+  liveAvatarDiyEnabled: boolean;
+  /** Synced 2.5D dynamic avatar rig descriptor (active when `liveAvatarDiyEnabled === true`). */
+  liveAvatarRig: LiveAvatarRigConfigV1 | null;
   /** Optional user-customizable assistant display name (empty string defaults to `"小羊"`). */
   assistantCustomName: string;
   /** Selected visual skin for live agent status indicators (default `"equalizer"`). */
@@ -175,6 +184,9 @@ export const useSettings = create<SettingsState>()(
       tutorialStatus: 0,
       mobileUiV3: false,
       companionId: "xiaoyang-color",
+      lastBuiltInCompanionId: "xiaoyang-color",
+      liveAvatarDiyEnabled: false,
+      liveAvatarRig: null,
       assistantCustomName: "",
       statusIndicatorSkin: DEFAULT_STATUS_INDICATOR_SKIN,
       agentIconTheme: DEFAULT_AGENT_ICON_THEME_ID,
@@ -182,6 +194,20 @@ export const useSettings = create<SettingsState>()(
       set: (patch) =>
         set({
           ...patch,
+          ...("companionId" in patch &&
+          typeof patch.companionId === "string" &&
+          patch.companionId &&
+          !isLiveAvatarId(patch.companionId)
+            ? { lastBuiltInCompanionId: patch.companionId }
+            : {}),
+          ...("liveAvatarRig" in patch
+            ? {
+                liveAvatarRig:
+                  patch.liveAvatarRig === null
+                    ? null
+                    : (normalizeLiveAvatarRigConfig(patch.liveAvatarRig) ?? null),
+              }
+            : {}),
           ...("statusIndicatorSkin" in patch
             ? { statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
             : {}),
@@ -205,6 +231,11 @@ export const useSettings = create<SettingsState>()(
       onRehydrateStorage: () => (rehydrated) => {
         useSettings.setState({
           hydrated: true,
+          liveAvatarDiyEnabled: rehydrated?.liveAvatarDiyEnabled === true,
+          liveAvatarRig:
+            rehydrated?.liveAvatarRig !== undefined
+              ? (normalizeLiveAvatarRigConfig(rehydrated.liveAvatarRig) ?? null)
+              : null,
           statusIndicatorSkin: normalizeStatusIndicatorSkin(rehydrated?.statusIndicatorSkin),
           agentIconTheme: normalizeAgentIconThemeId(rehydrated?.agentIconTheme),
         });

@@ -1,3 +1,8 @@
+import {
+  isLiveAvatarId,
+  normalizeLiveAvatarRigConfig,
+  type LiveAvatarRigConfigV1,
+} from "@herdr-pocket/protocol";
 import { createStore } from "./store";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
@@ -32,9 +37,14 @@ export interface AssistantAvatarOption {
 }
 
 const STORAGE_KEY = "herdr.assistantAvatarId";
+const LAST_BUILTIN_STORAGE_KEY = "herdr.assistantLastBuiltInAvatarId";
 const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
 const CUSTOM_NAME_STORAGE_KEY = "herdr.assistantCustomName";
 const CUSTOM_AVATARS_STORAGE_KEY = "herdr.assistantCustomAvatars";
+const LIVE_AVATAR_DIY_ENABLED_KEY = "herdr.liveAvatarDiyEnabled";
+const LIVE_AVATAR_RIG_STORAGE_KEY = "herdr.liveAvatarRig";
+const LIVE_AVATAR_SNAPSHOT_STORAGE_KEY = "herdr.liveAvatarSnapshot";
+const LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY = "herdr.liveAvatarCustomSrc";
 const MAX_CUSTOM_AVATARS = 8;
 
 export interface CustomAvatarItem {
@@ -308,10 +318,58 @@ function loadCustomAvatars(): CustomAvatarItem[] {
   }
 }
 
-function loadSavedAvatarId(customAvatars: readonly CustomAvatarItem[]): string {
+function loadLiveAvatarDiyEnabled(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(LIVE_AVATAR_DIY_ENABLED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function loadLiveAvatarRig(): LiveAvatarRigConfigV1 | null {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(LIVE_AVATAR_RIG_STORAGE_KEY) : null;
+    if (!raw) return null;
+    const normalized = normalizeLiveAvatarRigConfig(JSON.parse(raw));
+    return normalized ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function loadSafeDataUrlKey(key: string): string | null {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+    return isSafeImageDataUrl(raw) ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadLastBuiltInAvatarId(): string {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(LAST_BUILTIN_STORAGE_KEY) : null;
+    if (raw && OPTION_BY_ID.has(raw)) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_ASSISTANT_AVATAR_ID;
+}
+
+function loadSavedAvatarId(
+  customAvatars: readonly CustomAvatarItem[],
+  liveRig: LiveAvatarRigConfigV1 | null,
+): string {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
-    if (raw && (OPTION_BY_ID.has(raw) || customAvatars.some((c) => c.id === raw))) return raw;
+    if (
+      raw &&
+      (OPTION_BY_ID.has(raw) ||
+        customAvatars.some((c) => c.id === raw) ||
+        (isLiveAvatarId(raw) && liveRig !== null))
+    ) {
+      return raw;
+    }
   } catch {
     // ignore storage errors
   }
@@ -365,7 +423,13 @@ function loadSavedCustomName(): string {
 }
 
 const initialCustomAvatars = loadCustomAvatars();
-const initialAvatarId = loadSavedAvatarId(initialCustomAvatars);
+const initialLiveAvatarDiyEnabled = loadLiveAvatarDiyEnabled();
+const initialLiveAvatarRig = loadLiveAvatarRig();
+const initialAvatarId = loadSavedAvatarId(initialCustomAvatars, initialLiveAvatarRig);
+const initialLastBuiltIn =
+  !initialAvatarId.startsWith("custom:") && !isLiveAvatarId(initialAvatarId) && OPTION_BY_ID.has(initialAvatarId)
+    ? initialAvatarId
+    : loadLastBuiltInAvatarId();
 
 export const assistantAvatarStore = createStore<{
   avatarId: string;
@@ -373,16 +437,146 @@ export const assistantAvatarStore = createStore<{
   customName: string;
   customMotionPacks: CustomMotionPacks;
   customAvatars: CustomAvatarItem[];
+  liveAvatarDiyEnabled: boolean;
+  liveAvatarRig: LiveAvatarRigConfigV1 | null;
+  liveAvatarSnapshotDataUrl: string | null;
+  liveAvatarCustomSourceDataUrl: string | null;
 }>({
   avatarId: initialAvatarId,
-  lastBuiltInAvatarId: initialAvatarId.startsWith("custom:") ? DEFAULT_ASSISTANT_AVATAR_ID : initialAvatarId,
+  lastBuiltInAvatarId: initialLastBuiltIn,
   customName: loadSavedCustomName(),
   customMotionPacks: loadCustomMotionPacks(),
   customAvatars: initialCustomAvatars,
+  liveAvatarDiyEnabled: initialLiveAvatarDiyEnabled,
+  liveAvatarRig: initialLiveAvatarRig,
+  liveAvatarSnapshotDataUrl: loadSafeDataUrlKey(LIVE_AVATAR_SNAPSHOT_STORAGE_KEY),
+  liveAvatarCustomSourceDataUrl: loadSafeDataUrlKey(LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY),
 });
+
+export function isLiveAvatarActive(
+  avatarId?: string | null,
+  diyEnabled?: boolean,
+  rig?: LiveAvatarRigConfigV1 | null,
+): boolean {
+  const st = assistantAvatarStore.get();
+  const enabled = diyEnabled !== undefined ? diyEnabled : st.liveAvatarDiyEnabled;
+  const activeId = avatarId !== undefined ? avatarId : st.avatarId;
+  const activeRig = rig !== undefined ? rig : st.liveAvatarRig;
+  return enabled === true && isLiveAvatarId(activeId) && activeRig !== null;
+}
+
+/**
+ * Resolves the effective static fallback avatar ID when experimental dynamic avatar DIY
+ * is turned OFF so disabling the flag cleanly restores the user's preserved static preset.
+ */
+export function resolveEffectiveAvatarId(
+  avatarId?: string | null,
+  diyEnabled?: boolean,
+  rig?: LiveAvatarRigConfigV1 | null,
+): string {
+  const st = assistantAvatarStore.get();
+  const id = (avatarId ?? st.avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  if (isLiveAvatarId(id)) {
+    if (isLiveAvatarActive(id, diyEnabled, rig)) return id;
+    return OPTION_BY_ID.has(st.lastBuiltInAvatarId) ? st.lastBuiltInAvatarId : DEFAULT_ASSISTANT_AVATAR_ID;
+  }
+  return id || DEFAULT_ASSISTANT_AVATAR_ID;
+}
+
+export function setLiveAvatarDiyEnabled(
+  enabled: boolean,
+  opts?: AssistantAppearanceMutationOptions,
+): boolean {
+  const next = Boolean(enabled);
+  const changed = assistantAvatarStore.get().liveAvatarDiyEnabled !== next;
+  assistantAvatarStore.set((prev) =>
+    prev.liveAvatarDiyEnabled === next ? prev : { ...prev, liveAvatarDiyEnabled: next },
+  );
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (next) localStorage.setItem(LIVE_AVATAR_DIY_ENABLED_KEY, "1");
+      else localStorage.removeItem(LIVE_AVATAR_DIY_ENABLED_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (!opts?.fromRemote && changed) {
+    emitLocalAppearanceChange({ liveAvatarDiyEnabled: next }, { immediate: true });
+  }
+  return next;
+}
+
+export function setLiveAvatarRig(
+  rig: LiveAvatarRigConfigV1 | null,
+  opts?: AssistantAppearanceMutationOptions & {
+    activate?: boolean;
+    snapshotDataUrl?: string | null;
+    customSourceDataUrl?: string | null;
+  },
+): LiveAvatarRigConfigV1 | null {
+  const normalized = rig === null ? null : (normalizeLiveAvatarRigConfig(rig) ?? null);
+  if (rig !== null && normalized === null) return assistantAvatarStore.get().liveAvatarRig;
+  const prevState = assistantAvatarStore.get();
+  const nextSnapshot =
+    opts?.snapshotDataUrl !== undefined
+      ? isSafeImageDataUrl(opts.snapshotDataUrl)
+        ? opts.snapshotDataUrl.trim()
+        : null
+      : prevState.liveAvatarSnapshotDataUrl;
+  const nextCustomSrc =
+    opts?.customSourceDataUrl !== undefined
+      ? isSafeImageDataUrl(opts.customSourceDataUrl)
+        ? opts.customSourceDataUrl.trim()
+        : null
+      : prevState.liveAvatarCustomSourceDataUrl;
+
+  const shouldActivate = Boolean(opts?.activate && normalized);
+  const nextAvatarId = shouldActivate
+    ? normalized!.id
+    : normalized === null && isLiveAvatarId(prevState.avatarId)
+      ? (OPTION_BY_ID.has(prevState.lastBuiltInAvatarId) ? prevState.lastBuiltInAvatarId : DEFAULT_ASSISTANT_AVATAR_ID)
+      : prevState.avatarId;
+
+  const rigChanged = JSON.stringify(prevState.liveAvatarRig) !== JSON.stringify(normalized);
+  const idChanged = prevState.avatarId !== nextAvatarId;
+
+  assistantAvatarStore.set((prev) => ({
+    ...prev,
+    liveAvatarRig: normalized,
+    avatarId: nextAvatarId,
+    liveAvatarSnapshotDataUrl: nextSnapshot,
+    liveAvatarCustomSourceDataUrl: nextCustomSrc,
+  }));
+
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (normalized) localStorage.setItem(LIVE_AVATAR_RIG_STORAGE_KEY, JSON.stringify(normalized));
+      else localStorage.removeItem(LIVE_AVATAR_RIG_STORAGE_KEY);
+      if (nextSnapshot) localStorage.setItem(LIVE_AVATAR_SNAPSHOT_STORAGE_KEY, nextSnapshot);
+      else if (opts?.snapshotDataUrl !== undefined) localStorage.removeItem(LIVE_AVATAR_SNAPSHOT_STORAGE_KEY);
+      if (nextCustomSrc) localStorage.setItem(LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY, nextCustomSrc);
+      else if (opts?.customSourceDataUrl !== undefined) localStorage.removeItem(LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY);
+      if (idChanged) localStorage.setItem(STORAGE_KEY, nextAvatarId);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  if (!opts?.fromRemote && (rigChanged || idChanged)) {
+    emitLocalAppearanceChange(
+      {
+        ...(rigChanged ? { liveAvatarRig: normalized } : {}),
+        ...(idChanged ? { avatarId: nextAvatarId } : {}),
+      },
+      { immediate: true },
+    );
+  }
+  return normalized;
+}
 
 export function hasAssistantAvatarOption(id?: string | null): boolean {
   if (!id) return false;
+  if (isLiveAvatarId(id)) return true;
   return OPTION_BY_ID.has(id) || assistantAvatarStore.get().customAvatars.some((c) => c.id === id);
 }
 
@@ -490,6 +684,21 @@ export function setAssistantAvatarId(
     }
     return { id: customHit.id, label: "自定义头像", tagline: "自定义上传", asset: customHit.dataUrl };
   }
+  if (isLiveAvatarId(nextId)) {
+    const changed = assistantAvatarStore.get().avatarId !== nextId;
+    assistantAvatarStore.set((prev) => (prev.avatarId === nextId ? prev : { ...prev, avatarId: nextId }));
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, nextId);
+    } catch {
+      // ignore storage errors
+    }
+    if (!opts?.fromRemote && changed) {
+      emitLocalAppearanceChange({ avatarId: nextId }, { immediate: true });
+    }
+    const rig = assistantAvatarStore.get().liveAvatarRig;
+    const preset = rig && rig.presetId !== "custom-upload" ? rig.presetId : "cloud-lamb";
+    return { id: nextId, label: "动态形象", tagline: "纯白底动态形象", asset: `live-rigs/${preset}/preview.webp` };
+  }
   const chosen = OPTION_BY_ID.get(nextId) ?? DEFAULT_OPTION;
   const changed = assistantAvatarStore.get().avatarId !== chosen.id;
   assistantAvatarStore.set((prev) =>
@@ -498,7 +707,10 @@ export function setAssistantAvatarId(
       : { ...prev, avatarId: chosen.id, lastBuiltInAvatarId: chosen.id },
   );
   try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, chosen.id);
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY, chosen.id);
+      localStorage.setItem(LAST_BUILTIN_STORAGE_KEY, chosen.id);
+    }
   } catch {
     // ignore storage errors
   }
@@ -583,14 +795,24 @@ export function resolveSidebarAssistantAvatarSrc(
   resolveAssetUrl: (rel: string) => string,
   customDataUrlOverride?: string | null,
 ): string {
+  const st = assistantAvatarStore.get();
+  const effectiveId = resolveEffectiveAvatarId(avatarId);
+  if (isLiveAvatarId(effectiveId) && st.liveAvatarDiyEnabled && st.liveAvatarRig) {
+    if (st.liveAvatarSnapshotDataUrl) return st.liveAvatarSnapshotDataUrl;
+    if (st.liveAvatarRig.presetId === "custom-upload" && st.liveAvatarCustomSourceDataUrl) {
+      return st.liveAvatarCustomSourceDataUrl;
+    }
+    const preset = st.liveAvatarRig.presetId === "custom-upload" ? "cloud-lamb" : st.liveAvatarRig.presetId;
+    return resolveAssetUrl(`live-rigs/${preset}/preview.webp`);
+  }
   const customUrl =
     customDataUrlOverride !== undefined
       ? customDataUrlOverride
-      : resolveCustomAvatarDataUrl(avatarId);
-  if (avatarId?.startsWith("custom:") && customUrl) {
+      : resolveCustomAvatarDataUrl(effectiveId);
+  if (effectiveId.startsWith("custom:") && customUrl) {
     return customUrl;
   }
-  return resolveAssetUrl(resolveAssistantAvatarAsset(avatarId));
+  return resolveAssetUrl(resolveAssistantAvatarAsset(effectiveId));
 }
 
 export function resolveAssistantMotionAsset(

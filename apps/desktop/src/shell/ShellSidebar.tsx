@@ -47,7 +47,7 @@ import {
   subscribeSpaceDrag,
 } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
-import { assistantAvatarStore, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
+import { assistantAvatarStore, isLiveAvatarActive, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
@@ -1007,12 +1007,15 @@ export const ShellSidebar = memo(function ShellSidebar({
   const assistantUnread = assistantStore.use((s) => s.unread);
   const assistantAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const assistantCustomAvatars = assistantAvatarStore.use((s) => s.customAvatars);
+  const liveAvatarDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
+  const liveAvatarRig = assistantAvatarStore.use((s) => s.liveAvatarRig);
+  const liveAvatarSnapshotDataUrl = assistantAvatarStore.use((s) => s.liveAvatarSnapshotDataUrl);
   const sidebarAssistantAvatarSrc = useMemo(() => {
     const customUrl = assistantAvatarId.startsWith("custom:")
       ? (assistantCustomAvatars.find((c) => c.id === assistantAvatarId)?.dataUrl ?? resolveCustomAvatarDataUrl(assistantAvatarId))
       : null;
     return resolveSidebarAssistantAvatarSrc(assistantAvatarId, assetUrl, customUrl);
-  }, [assistantAvatarId, assistantCustomAvatars]);
+  }, [assistantAvatarId, assistantCustomAvatars, liveAvatarDiyEnabled, liveAvatarRig, liveAvatarSnapshotDataUrl]);
   const activeSpaceDrag = useSyncExternalStore(subscribeSpaceDrag, getActiveSpaceDrag, () => null);
   const [folderDropOverId, setFolderDropOverId] = useState<string | null>(null);
   const [dragOutOverMachineId, setDragOutOverMachineId] = useState<string | null>(null);
@@ -1667,7 +1670,15 @@ export const ShellSidebar = memo(function ShellSidebar({
           title={collapsed ? "助理" : "打开助理（左侧边栏保持常驻）"}
           onClick={() => setWorkbenchMode("assistant")}
         >
-          <span className="v3-primary-mascot" aria-hidden="true">
+          <span
+            className="v3-primary-mascot"
+            aria-hidden="true"
+            style={
+              isLiveAvatarActive(assistantAvatarId, liveAvatarDiyEnabled, liveAvatarRig)
+                ? { backgroundColor: "#FFFFFF" }
+                : undefined
+            }
+          >
             <img src={sidebarAssistantAvatarSrc} alt="" width={18} height={18} draggable={false} decoding="sync" />
           </span>
           {collapsed ? null : <span className="grow truncate">助理</span>}

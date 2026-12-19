@@ -16,9 +16,11 @@ import {
   isJoinId,
   isPairCode,
   joinLink,
+  normalizeLiveAvatarRigConfig,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  parseLiveAvatarRigConfig,
   pairLink,
   parsePairInput,
   parseVersion,
@@ -1929,6 +1931,8 @@ export class Relay {
         const hasCustomName = Object.hasOwn(body, "customName");
         const hasStatusIndicatorSkin = Object.hasOwn(body, "statusIndicatorSkin");
         const hasAgentIconTheme = Object.hasOwn(body, "agentIconTheme");
+        const hasLiveAvatarDiyEnabled = Object.hasOwn(body, "liveAvatarDiyEnabled");
+        const hasLiveAvatarRig = Object.hasOwn(body, "liveAvatarRig");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -1966,6 +1970,23 @@ export class Relay {
           sendError(res, 400, "bad_request", "agentIconTheme 格式无效");
           return;
         }
+        if (hasLiveAvatarDiyEnabled && typeof body.liveAvatarDiyEnabled !== "boolean") {
+          sendError(res, 400, "bad_request", "liveAvatarDiyEnabled 需要是布尔值");
+          return;
+        }
+        let normalizedLiveAvatarRig: ReturnType<typeof normalizeLiveAvatarRigConfig> = undefined;
+        if (hasLiveAvatarRig) {
+          if (body.liveAvatarRig === null) {
+            normalizedLiveAvatarRig = null;
+          } else {
+            const parsedRig = parseLiveAvatarRigConfig(body.liveAvatarRig);
+            if (!parsedRig.ok) {
+              sendError(res, 400, "bad_request", `liveAvatarRig 格式无效：${parsedRig.error}`);
+              return;
+            }
+            normalizedLiveAvatarRig = parsedRig.value;
+          }
+        }
         if (
           !hasConfirm &&
           !hasPlugins &&
@@ -1973,9 +1994,11 @@ export class Relay {
           !hasAvatarId &&
           !hasCustomName &&
           !hasStatusIndicatorSkin &&
-          !hasAgentIconTheme
+          !hasAgentIconTheme &&
+          !hasLiveAvatarDiyEnabled &&
+          !hasLiveAvatarRig
         ) {
-          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin 或 agentIconTheme");
+          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin、agentIconTheme、liveAvatarDiyEnabled 或 liveAvatarRig");
           return;
         }
         sendJson(
@@ -1990,6 +2013,8 @@ export class Relay {
               ...(hasCustomName ? { customName: normalizedCustomName } : {}),
               ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
               ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
+              ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}),
+              ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
             },
             auth === "admin" ? "admin" : auth.name,
           ),

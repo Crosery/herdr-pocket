@@ -356,6 +356,8 @@ export default function SettingsScreen() {
         <SectionHeader title="实验室" />
         <Card style={{ paddingVertical: space.xs }}>
           <MobileUiV3Row />
+          <Divider />
+          <LiveAvatarDiyRow />
         </Card>
 
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
@@ -456,6 +458,28 @@ function MobileUiV3Row() {
       title="实验性新版界面（v3）"
       sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏和助理状态提示，随时可切回"}
       right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
+    />
+  );
+}
+
+function LiveAvatarDiyRow() {
+  const enabled = useSettings((x) => x.liveAvatarDiyEnabled);
+  const set = useSettings((x) => x.set);
+  return (
+    <Row
+      icon="face-woman-shimmer-outline"
+      title="动态形象工坊（实验性）"
+      sub="开启后可在助理头像页创建并编辑纯白底 2.5D 实时动态形象，不影响已有头像。"
+      right={
+        <Toggle
+          label="动态形象工坊（实验性）"
+          value={enabled}
+          onChange={(v) => {
+            set({ liveAvatarDiyEnabled: v });
+            void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v });
+          }}
+        />
+      }
     />
   );
 }
