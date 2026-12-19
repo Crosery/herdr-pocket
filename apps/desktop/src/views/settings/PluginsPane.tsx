@@ -165,8 +165,8 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
   },
   {
     id: "auto-resume-guard",
-    title: "临时错误自动续跑（默认开启）",
-    about: "默认对所有会话开启：识别 429 / 5xx / 网络波动 / 断流并按指数退避续跑，阻断鉴权与欠费误重试",
+    title: "临时错误自动续跑",
+    about: "遇到限流或断网自动重试，登录或欠费错误立即停下",
     icon: RefreshCw,
     defaultOn: true,
   },
@@ -1257,7 +1257,6 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
                           <span className="ts-ver mono faint">v{item.version}</span>
                         </div>
-                        <div className="ts-uni-sub truncate">{catLabel}{statusBadge ? ` · ${statusBadge.label}` : ""}</div>
                       </div>
                     </div>
                     <div className="ts-card-desc faint" title={item.descriptionZh}>{item.descriptionZh}</div>
@@ -1656,7 +1655,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 );
               })}
 
-              <SetHeading>Agent 与 Harness 协同插件</SetHeading>
+              <SetHeading>智能体协同插件</SetHeading>
               <div data-testid="agent-workflow-plugins">
                 {AGENT_WORKFLOW_PLUGINS.filter((item) => matchesQuery(`${item.id} ${item.title} ${item.about}`)).map((item) => {
                   const Icon = item.icon;
@@ -1829,7 +1828,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 </PocketButton>
               </div>
               <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
-                OpenCU 是由社区维护的开源 MIT 跨平台桌面与 Android 应用操控引擎，以独立外部运行时按需下载，不内嵌于 Herdr Pocket 源码中。
+                开源桌面与 Android 操控引擎，按需独立下载运行。
               </div>
               <div
                 className="mono"
@@ -1989,7 +1988,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 <div style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
                   {cuSetupNote ||
                     (cuStatus.platform === "macos"
-                      ? "首次安装 OpenCU 后需在「系统设置 › 隐私与安全性」为 OpenCU.app 授予「辅助功能」和「屏幕录制」权限；点击下方一键运行 Setup 即可拉起授权向导，授权后状态会自动刷新变绿。"
+                      ? "请在系统设置中为 OpenCU.app 开启「辅助功能」和「屏幕录制」，点击下方按钮即可打开授权。"
                       : cuStatus.platform === "windows"
                         ? "如需使用 Windows 独立虚拟桌面隔离操控，点击下方按钮执行一次性 Agent Desktop UAC 初始化向导。"
                         : "请结合下方环境诊断结果完成系统权限设置。")}
@@ -2169,7 +2168,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             </span>
             <div className="ext-detail-head-copy">
               <h3>AI 浏览器详情</h3>
-              <p>内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill</p>
+              <p>内置 CEF 158 引擎与可选命令行技能</p>
             </div>
           </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -2265,7 +2264,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                可选：hrp CLI 与动态索引 Skill
+                可选：命令行技能
               </span>
               <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
                 纯按需使用，不安装也不影响桌面端 AI 浏览器

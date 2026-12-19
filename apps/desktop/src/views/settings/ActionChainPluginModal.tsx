@@ -54,7 +54,7 @@ export interface ActionChainPluginModalProps {
 }
 
 const ACTION_CHAIN_HUMAN_SUBTITLE =
-  "结合视觉与桌面辅助树快速执行多步操作，人工移动鼠标即可随时接管。";
+  "结合屏幕识别快速执行桌面多步操作，移动鼠标即可随时接管。";
 
 export function ActionChainPluginPanel({
   installed,
@@ -174,9 +174,9 @@ export function ActionChainPluginPanel({
               <div className="ac-modal-sub">
                 {pluginState.installed
                   ? pluginState.enabled
-                    ? "已同步到中继与在线电脑，小羊可在原生桌面执行低延迟行动链；移动鼠标或双击 Esc 立即让权。"
-                    : "插件已安装但处于停用状态，不会向小羊暴露行动链工具，也不会占用后台资源。"
-                  : "默认未安装，零后台与零界面占用；点击安装后即可设置快决策模型并随时卸载。"}
+                    ? "已启用，移动鼠标或双击 Esc 可随时接管。"
+                    : "已停用，小羊不会调用此功能。"
+                  : "未安装，安装后可设置模型并随时卸载。"}
               </div>
             </div>
           </div>
@@ -241,7 +241,7 @@ export function ActionChainPluginPanel({
                 }}
                 options={providerOptions}
               />
-              <span className="ac-field-hint">选择快决策后端使用的响应协议格式</span>
+              <span className="ac-field-hint">选择接口兼容格式</span>
             </div>
 
             <div className="ac-field">
@@ -311,7 +311,7 @@ export function ActionChainPluginPanel({
           <div className="ac-card-foot">
             <span className="ac-foot-note">
               <ShieldCheck size={13} />
-              <span>参数实时同步到中继与多端，绝不保存明文密钥，也不重置助理对话</span>
+              <span>多端同步，仅存环境变量名，不重置对话</span>
             </span>
             <PocketButton
               size="sm"
@@ -330,8 +330,8 @@ export function ActionChainPluginPanel({
           <div className="ac-section-head">
             <div className="ac-section-title">
               <Gauge size={14} />
-              <span>桌面操控基准评测与护栏</span>
-              <PocketBadge tone="mint">D01–D12 12/12</PocketBadge>
+              <span>桌面安全与自检</span>
+              <PocketBadge tone="mint">12 项校验</PocketBadge>
             </div>
             <PocketButton
               size="sm"
@@ -341,7 +341,7 @@ export function ActionChainPluginPanel({
               onClick={() => void handleRunSelfTest()}
             >
               {selfTestBusy ? <RefreshCw size={12} className="pk-spin" /> : <Play size={12} />}
-              <span>{selfTestBusy ? "核验中…" : "运行桌面自检 / 基准核验"}</span>
+              <span>{selfTestBusy ? "自检中…" : "运行自检"}</span>
             </PocketButton>
           </div>
 
@@ -400,7 +400,7 @@ export function ActionChainPluginPanel({
           </div>
 
           <div className="ac-bench-footnote faint">
-            内置 12 项确定性桌面离线基准可通过 <span className="mono">node scripts/verify/bench-action-chain.mjs</span> 复现。
+            内置 12 项安全与定位校验，自检不会移动鼠标或键盘。
           </div>
         </PocketCard>
       </div>

@@ -37,7 +37,7 @@ export const ACTION_CHAIN_PLUGIN_PACK: PluginPackV1 = {
   description:
     "Native desktop fast decision executor: 4-rung grounding, two-argument { goal, actions } contract, O(1) frame slot, instant yield when the user moves the mouse.",
   descriptionZh:
-    "结合视觉与桌面辅助树快速执行多步操作，人工移动鼠标即可随时接管。",
+    "结合屏幕识别快速执行桌面多步操作，移动鼠标即可随时接管。",
   tags: ["action-chain", "desktop", "decision", "automation", "benchmark"],
   platforms: ["desktop", "h5", "mobile"],
   optional: true,
@@ -186,18 +186,18 @@ export interface ActionChainBenchmarkScenario {
 }
 
 export const ACTION_CHAIN_DESKTOP_BENCHMARK: readonly ActionChainBenchmarkScenario[] = [
-  { id: "D01", benchName: "AX_Explosion_Electron650", titleZh: "AX 650 节点剪枝", verifiesZh: "超大无障碍树剪枝后候选 ≤ 23，一步命中" },
-  { id: "D02", benchName: "ZeroAX_Canvas_AutoSoM", titleZh: "Auto-SoM 轮廓 + OCR", verifiesZh: "无 AX 画布靠轮廓自动标号一次命中" },
-  { id: "D03", benchName: "Sudden_Modal_Sheet_Override", titleZh: "突发弹窗抢占", verifiesZh: "弹窗出现后优先处理，排进前 5" },
-  { id: "D04", benchName: "Focus_Drift_Guard", titleZh: "焦点守卫", verifiesZh: "焦点漂移时零字符外泄并自动回焦" },
-  { id: "D05", benchName: "CJK_Clipboard_Safe_Restore", titleZh: "全 UTI 中文剪贴板", verifiesZh: "中文粘贴完整，原剪贴板全格式还原" },
-  { id: "D06", benchName: "Shortcut_Combo_And_Cleanup", titleZh: "快捷键组合与清理", verifiesZh: "组合键中途异常也不残留修饰键" },
-  { id: "D07", benchName: "Destructive_And_SecureInput_Gate", titleZh: "安全硬闸门", verifiesZh: "删除 / 支付 / 密码输入 100% 拦截" },
-  { id: "D08", benchName: "StateHash_Loop_And_Oscillation", titleZh: "确定性环检测", verifiesZh: "状态哈希识别来回振荡并屏蔽" },
-  { id: "D09", benchName: "FrameDiff_EarlyExit_CaretFilter", titleZh: "双相帧差早退", verifiesZh: "光标闪烁不误判，画面稳定即早退" },
-  { id: "D10", benchName: "MultiDisplay_Retina_NegativeCoords", titleZh: "多屏 Retina 负坐标", verifiesZh: "跨 3 屏坐标换算误差 < 0.5pt" },
-  { id: "D11", benchName: "MouseWins_And_EscEsc_Takeover", titleZh: "人工动鼠让权 + 双 Esc 急停", verifiesZh: "人一动鼠标立即让权，双击 Esc 立即终止" },
-  { id: "D12", benchName: "TwoArg_CustomSchema_And_OOD", titleZh: "两参数自定义词表 + 微批", verifiesZh: "自定义动作词表、微批合并步数、越界升级" },
+  { id: "D01", benchName: "AX_Explosion_Electron650", titleZh: "复杂界面精准定位", verifiesZh: "元素密集界面快速筛选候选，一步命中" },
+  { id: "D02", benchName: "ZeroAX_Canvas_AutoSoM", titleZh: "画布与识字定位", verifiesZh: "无标签画布靠图像与识字一次命中" },
+  { id: "D03", benchName: "Sudden_Modal_Sheet_Override", titleZh: "突发弹窗优先处理", verifiesZh: "弹窗出现时优先响应，不错点背景" },
+  { id: "D04", benchName: "Focus_Drift_Guard", titleZh: "焦点保护", verifiesZh: "窗口焦点切走时不误输入并自动回焦" },
+  { id: "D05", benchName: "CJK_Clipboard_Safe_Restore", titleZh: "中文剪贴板无损还原", verifiesZh: "中文粘贴完整，原剪贴板内容无损还原" },
+  { id: "D06", benchName: "Shortcut_Combo_And_Cleanup", titleZh: "快捷键自动复位", verifiesZh: "组合键中途异常也不残留按键状态" },
+  { id: "D07", benchName: "Destructive_And_SecureInput_Gate", titleZh: "高危操作拦截", verifiesZh: "删除、支付、密码输入 100% 拦截" },
+  { id: "D08", benchName: "StateHash_Loop_And_Oscillation", titleZh: "防死循环保护", verifiesZh: "识别界面来回重复操作并自动停止" },
+  { id: "D09", benchName: "FrameDiff_EarlyExit_CaretFilter", titleZh: "画面稳定即继续", verifiesZh: "忽略光标闪烁，画面稳定后立即响应" },
+  { id: "D10", benchName: "MultiDisplay_Retina_NegativeCoords", titleZh: "多屏高分屏校准", verifiesZh: "跨多屏与高分屏坐标精准校准" },
+  { id: "D11", benchName: "MouseWins_And_EscEsc_Takeover", titleZh: "动鼠接管与急停", verifiesZh: "移动鼠标立即让权，双击 Esc 立即终止" },
+  { id: "D12", benchName: "TwoArg_CustomSchema_And_OOD", titleZh: "批量动作与越界保护", verifiesZh: "合并连续动作，超出边界自动停下" },
 ];
 
 /** Reference metrics verified by the offline `bench-action-chain.mjs` suite (see the regression test that re-runs it). */
@@ -220,13 +220,11 @@ export interface ActionChainBenchmarkMetric {
 
 export function actionChainBenchmarkMetrics(): ActionChainBenchmarkMetric[] {
   const r = ACTION_CHAIN_BENCHMARK_REFERENCE;
-  const first = ACTION_CHAIN_DESKTOP_BENCHMARK[0]?.id ?? "";
-  const last = ACTION_CHAIN_DESKTOP_BENCHMARK[ACTION_CHAIN_DESKTOP_BENCHMARK.length - 1]?.id ?? "";
   return [
-    { id: "scenarios", label: `${first}–${last} 场景`, value: `${r.scenarioCount}/${r.scenarioCount}` },
-    { id: "frame-slot", label: "O(1) 帧槽读取", value: `<${r.frameSlotPeekBoundMs}ms` },
-    { id: "early-exit", label: "双相帧差早退", value: `${r.earlyExitMs}ms` },
-    { id: "safety-gate", label: "安全硬闸门拦截", value: `${r.safetyGateBlockPercent}%` },
+    { id: "scenarios", label: "安全与定位校验", value: `${r.scenarioCount}/${r.scenarioCount}` },
+    { id: "frame-slot", label: "画面读取延迟", value: `<${r.frameSlotPeekBoundMs}ms` },
+    { id: "early-exit", label: "画面稳定响应", value: `${r.earlyExitMs}ms` },
+    { id: "safety-gate", label: "高危操作拦截", value: `${r.safetyGateBlockPercent}%` },
   ];
 }
 
@@ -259,23 +257,23 @@ export function runActionChainBuiltInSelfCheck(): ActionChainSelfCheckResult[] {
 
   let contractOk = false;
   let safetyOk = false;
-  let contractDetail = "两参数契约解析失败";
-  let safetyDetail = "安全默认值未生效";
+  let contractDetail = "动作参数格式解析失败";
+  let safetyDetail = "默认安全拦截未生效";
   try {
-    const run = validateAndNormalizeActionChainParams({ goal: "自检：确认两参数契约可解析" });
+    const run = validateAndNormalizeActionChainParams({ goal: "自检：确认动作参数格式可解析" });
     contractOk = run.target.mode === "desktop" && run.actions.length > 0 && run.backend.provider === "mock";
     contractDetail = contractOk
-      ? `goal 解析正常，默认桌面动作词表 ${run.actions.length} 项`
-      : "默认动作词表或目标模式异常";
+      ? `参数格式有效，内置桌面动作 ${run.actions.length} 项`
+      : "默认动作列表或目标模式异常";
     const sp = run.goal.safetyPolicy;
     safetyOk =
       sp.blockDestructive && sp.blockPayment && sp.blockAuthOrPassword && sp.blockExternalSend && sp.mouseWinsAbort && !sp.allowDestructive;
-    safetyDetail = safetyOk ? "删除 / 支付 / 密码 / 外发默认拦截，人工动鼠即刻让权" : safetyDetail;
+    safetyDetail = safetyOk ? "删除 / 支付 / 密码 / 外发默认拦截，移动鼠标即刻让权" : safetyDetail;
   } catch {
     // keep failure details
   }
-  out.push({ id: "contract", label: "两参数契约 { goal, actions }", ok: contractOk, detail: contractDetail });
-  out.push({ id: "safety-defaults", label: "安全硬闸门默认值", ok: safetyOk, detail: safetyDetail });
+  out.push({ id: "contract", label: "动作参数格式", ok: contractOk, detail: contractDetail });
+  out.push({ id: "safety-defaults", label: "默认安全拦截", ok: safetyOk, detail: safetyDetail });
 
   const unknownKindRejected = expectRejected(() =>
     validateAndNormalizeActionChainParams({ goal: "自检", actions: [{ id: "probe", kind: "shell_exec", label: "probe" }] }),

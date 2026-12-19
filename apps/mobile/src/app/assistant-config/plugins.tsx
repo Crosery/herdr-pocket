@@ -1273,7 +1273,7 @@ export default function PluginsScreen() {
           <Card style={{ padding: space.md, gap: space.sm }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                桌面操控基准（D01–D12）
+                桌面安全与自检（12 项校验）
               </Text>
               <PocketButton
                 size="sm"
@@ -1282,7 +1282,7 @@ export default function PluginsScreen() {
                   const res = runActionChainBuiltInSelfCheck();
                   setAcChecks(res);
                   const passed = res.filter((c) => c.ok).length;
-                  setToast(`安全与契约自检完成：${passed}/${res.length} 项通过`);
+                  setToast(`自检完成：${passed}/${res.length} 项通过`);
                 }}
               >
                 <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>运行自检</Text>
@@ -1304,7 +1304,7 @@ export default function PluginsScreen() {
               </View>
             ) : null}
             <Text style={{ fontSize: 11.5, color: p.muted }}>
-              覆盖 {ACTION_CHAIN_DESKTOP_BENCHMARK.map((s) => `${s.id} ${s.titleZh}`).slice(0, 6).join("、")} 等 {ACTION_CHAIN_DESKTOP_BENCHMARK.length} 项原生桌面护栏场景。
+              覆盖 {ACTION_CHAIN_DESKTOP_BENCHMARK.map((s) => s.titleZh).slice(0, 6).join("、")} 等 {ACTION_CHAIN_DESKTOP_BENCHMARK.length} 项安全与定位校验。
             </Text>
           </Card>
         </View>

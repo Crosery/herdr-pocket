@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, Pencil, Plus, Sparkles, X } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
@@ -28,6 +28,14 @@ import {
 } from "../lib/assistantAvatarStore";
 import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
 import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
+import {
+  isModalSuspended,
+  modalStackStore,
+  overlayStore,
+  registerOpenModal,
+  unregisterOpenModal,
+  useIsTopModal,
+} from "./PocketUI";
 
 const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS;
 
@@ -357,6 +365,34 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   }, [effectiveMood, playPop]);
 
   // Silky double-rAF two-phase fade/scale presence for the Avatar & Name Picker overlay (zero transitioncancel).
+  const pickerReactId = useId();
+  const pickerModalId = `avatar-picker:${pickerReactId}`;
+  const isPickerTopModal = useIsTopModal(pickerModalId);
+  const isPickerInStack = modalStackStore.use((s) => s.stack.includes(pickerModalId));
+  const pickerSuspended = pickerMounted && isPickerInStack && !isPickerTopModal;
+  const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+  useIsomorphicLayoutEffect(() => {
+    if (!pickerMounted) return;
+    registerOpenModal(pickerModalId);
+    return () => {
+      unregisterOpenModal(pickerModalId);
+    };
+  }, [pickerMounted, pickerModalId]);
+
+  useEffect(() => {
+    if (!pickerMounted) return;
+    overlayStore.set((p) => ({ open: p.open + 1 }));
+    return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
+  }, [pickerMounted]);
+
+  const openLiveAvatarDiy = useCallback(() => {
+    pickerMountedRef.current = false;
+    setPickerMounted(false);
+    setOpen(false);
+    setDiyOpen(true);
+  }, []);
+
   useEffect(() => {
     if (open) {
       pickerMountedRef.current = true;
@@ -384,6 +420,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isModalSuspended(pickerModalId)) return;
         e.stopPropagation();
         setOpen(false);
       }
@@ -392,7 +429,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open]);
+  }, [open, pickerModalId]);
 
   const handleToggle = () => {
     playPop();
@@ -521,13 +558,15 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       {pickerMounted && typeof document !== "undefined"
         ? createPortal(
             <div
-              className="asst-avatar-picker-backdrop"
+              className={`asst-avatar-picker-backdrop${pickerSuspended ? " pk-modal-suspended" : ""}`}
               data-motion={pickerPhase}
+              data-modal-suspended={pickerSuspended ? "true" : undefined}
               data-testid="assistant-avatar-picker-modal"
               role="dialog"
               aria-modal="true"
               aria-label="更换助理头像与名称"
               onPointerDown={(e) => {
+                if (isModalSuspended(pickerModalId)) return;
                 if (e.target === e.currentTarget) setOpen(false);
               }}
             >
@@ -751,8 +790,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         data-testid="assistant-live-avatar-edit-btn"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setOpen(false);
-                          setDiyOpen(true);
+                          openLiveAvatarDiy();
                         }}
                       >
                         <Pencil size={10} />
@@ -767,8 +805,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     className="asst-live-avatar-diy-btn"
                     data-testid="assistant-open-live-avatar-diy"
                     onClick={() => {
-                      setOpen(false);
-                      setDiyOpen(true);
+                      openLiveAvatarDiy();
                     }}
                   >
                     <Sparkles size={14} aria-hidden="true" />

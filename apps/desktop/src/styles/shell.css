@@ -4749,13 +4749,13 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 .v3-palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 170;
   background: color-mix(in srgb, var(--ink) 8%, transparent);
 }
 
 .v3-palette {
   position: fixed;
-  z-index: 81;
+  z-index: 171;
   top: 56px;
   left: 50%;
   transform: translateX(-50%);
@@ -4871,7 +4871,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 
 /* Yield cleanly below the top-center quota banner when both are active simultaneously. */
 .v3-root ~ .toast-viewport.has-top-banner {
-  top: 58px;
+  top: 92px;
 }
 
 .v3-root:has(.is-assistant-mode) ~ .toast-viewport {
@@ -4879,6 +4879,10 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   transform: none;
   align-items: flex-start;
   max-width: min(360px, calc(50vw - 70px));
+}
+.v3-root:has(.is-assistant-mode) ~ .toast-viewport.is-assistant-banner {
+  top: 202px;
+  max-width: min(320px, calc(50vw - 70px));
 }
 .v3-root:has(.is-assistant-mode) ~ .toast-viewport .toast-item {
   max-width: 100%;
@@ -4889,6 +4893,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 }
 @media (max-width: 840px) {
   .v3-root:has(.is-assistant-mode) ~ .toast-viewport,
+  .v3-root:has(.is-assistant-mode) ~ .toast-viewport.is-assistant-banner,
   .v3-root:has(.is-assistant-mode .v3-dot-drawer) ~ .toast-viewport {
     top: auto;
     bottom: calc(120px + var(--safe-bottom));

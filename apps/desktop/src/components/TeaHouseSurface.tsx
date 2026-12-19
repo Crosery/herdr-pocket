@@ -118,8 +118,7 @@ function resolveRoomSubtitle(
 ): string {
   if (room.kind === "group") {
     const activeCount = room.members.filter((m) => m.leftAt === null).length;
-    const epoch = computeGroupMaxEpoch(room);
-    return epoch > 0 ? `${activeCount} 位成员 · 纪元 E${epoch}` : `${activeCount} 位成员 · 群端到端加密`;
+    return `${activeCount} 位成员 · 群端到端加密`;
   }
   const member = room.members.find((m) => m.identityId !== selfId);
   const peerView = member ? peers.find((p) => p.peerIdentityId === member.identityId) : undefined;
@@ -321,12 +320,11 @@ function GroupMemberDrawer({
   onLeaveGroup: () => void;
 }) {
   const activeMembers = room.members.filter((m) => m.leftAt === null);
-  const maxEpoch = computeGroupMaxEpoch(room);
   return (
     <div className="tea-group-members-drawer" data-testid="tea-side-group-members">
       <div className="tea-group-members-hd">
         <span>群成员（{activeMembers.length}）</span>
-        <span className="tea-epoch-badge num">纪元 E{maxEpoch}</span>
+        <span className="tea-epoch-badge">群端到端加密</span>
       </div>
       <div className="tea-group-members-list">
         {activeMembers.map((m) => (
@@ -338,7 +336,7 @@ function GroupMemberDrawer({
                 {m.identityId === selfIdentityId ? "（我）" : ""}
               </div>
               <div className="mono truncate" style={{ fontSize: 10, color: "var(--faint)" }}>
-                E{m.keyEpoch} · {m.fingerprint.slice(0, 11)}
+                {m.fingerprint.slice(0, 11)}
               </div>
             </div>
             {m.role === "owner" ? <span className="tea-role-tag">群主</span> : null}
@@ -363,7 +361,7 @@ function GroupMemberDrawer({
           onClick={onLeaveGroup}
         >
           <LogOut size={12} />
-          <span>退群并轮换密钥</span>
+          <span>退出群聊</span>
         </PocketButton>
       </div>
     </div>
@@ -463,7 +461,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     try {
       await applyTeaVaultSyncKey(clean);
       setVaultKeyInput("");
-      toast(state.vaultLocked ? "多端密钥保险箱已解锁并同步" : "已更新多端零知识同步密钥");
+      toast(state.vaultLocked ? "多端密钥保险箱已解锁并同步" : "已更新多端同步密钥");
     } catch {
       toast("同步密钥校验失败，请核对后重试", true);
     } finally {
@@ -540,7 +538,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     if (!threadRoom || threadRoom.kind !== "group") return;
     try {
       await leaveTeaRoom(threadRoom.id);
-      toast("已退出群聊，其余成员将自动轮换新纪元密钥");
+      toast("已退出群聊，群聊密钥将自动更新");
     } catch {
       toast("退出群聊失败", true);
     }
@@ -572,7 +570,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               <Lock size={10} />
               <span className="truncate">
                 {threadRoom.kind === "dm" && threadSas
-                  ? `SAS ${threadSas.slice(0, 11)}`
+                  ? `安全码 ${threadSas.slice(0, 11)}`
                   : resolveRoomSubtitle(threadRoom, state.identity?.identityId, state.peers)}
               </span>
             </button>
@@ -580,7 +578,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           {threadRoom.kind === "group" ? (
             <PocketIconButton
               size="sm"
-              tooltip="群成员与密钥纪元"
+              tooltip="群成员"
               active={membersOpen}
               data-testid="tea-side-group-members-toggle"
               onClick={() => setMembersOpen((v) => !v)}
@@ -695,8 +693,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               type="button"
               className="tea-inline-icon-btn"
               data-testid="tea-account-copy-fp-btn"
-              title="复制 Ed25519 + X25519 公钥指纹"
-              aria-label="复制公钥指纹"
+              title="复制安全指纹"
+              aria-label="复制安全指纹"
               onClick={() => void copyText(state.identity!.fingerprint, "已复制我的安全指纹")}
             >
               <Copy size={11} />
@@ -750,7 +748,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                       variant="soft"
                       style={{ flex: 1 }}
                       data-testid="tea-side-copy-vault-key-btn"
-                      onClick={() => void copyText(state.vaultSyncKey!, "已复制多端零知识同步密钥")}
+                      onClick={() => void copyText(state.vaultSyncKey!, "已复制多端同步密钥")}
                     >
                       <Copy size={11.5} />
                       <span>复制</span>
@@ -878,7 +876,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
         {groupRooms.length === 0 ? (
           <div className="tea-type-empty" data-testid="tea-groups-empty">
             <div>还没有茶桌群聊</div>
-            <div className="faint">采用发送者密钥端到端加密，离群自动轮换新纪元密钥</div>
+            <div className="faint">群聊端到端加密，成员退群后自动更新密钥</div>
           </div>
         ) : (
           <div className="tea-type-list">
@@ -901,8 +899,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                   <div className="tea-type-row-body">
                     <div className="tea-type-row-top">
                       <span className="tea-type-row-name truncate">{room.title}</span>
-                      <span className="tea-epoch-badge num" data-testid="tea-group-epoch-badge">
-                        E{epoch}
+                      <span className="tea-epoch-badge" data-testid="tea-group-epoch-badge" data-epoch={epoch}>
+                        端到端
                       </span>
                     </div>
                     <div className="tea-type-row-bottom">
@@ -1631,7 +1629,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     try {
       await regenerateTeaVaultSyncKey();
       setRevealVaultKey(true);
-      toast("已生成新的 256 位随机同步密钥并重新加密云端保险箱");
+      toast("已生成新的多端同步密钥并更新加密备份");
     } catch {
       toast("重新生成同步密钥失败", true);
     } finally {
@@ -1767,7 +1765,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 {state.confirmInvite.pairwiseFingerprint}
               </div>
               <div style={{ fontSize: 11, color: "var(--mint-text)" }}>
-                确认后原临时链接立即作废 · 中继零知识转发
+                确认后原临时链接立即作废 · 中继仅转发密文
               </div>
             </div>
             <div className="row" style={{ width: "100%" }}>
@@ -1793,7 +1791,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
         open={state.createGroupOpen}
         onOpenChange={setTeaCreateGroupOpen}
         title="新建茶桌群聊"
-        subtitle="群聊采用发送者密钥端到端加密，离群后自动轮换新纪元密钥"
+        subtitle="群聊端到端加密，成员退群后自动更新密钥"
         width={436}
       >
         <div className="stack" data-testid="tea-create-group-modal">
@@ -1862,10 +1860,10 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
       >
         <div className="stack" data-testid="tea-e2ee-modal">
           <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.6 }}>
-            茶会里每条 1 对 1 私聊与茶桌群聊消息均在设备端本地加密封包并签名，中继仅透传密文信封，无法读取正文或伪造身份。同一账号的桌面端与移动端共享加密密钥保险箱，自动解密对齐。
+            私聊与群聊均在设备本地加密，中继无法读取内容，同账号多端自动同步。
           </div>
           <div className="tea-fp-box">
-            <div style={{ fontSize: 11, color: "var(--faint)" }}>本机身份公钥指纹（Ed25519 + X25519）</div>
+            <div style={{ fontSize: 11, color: "var(--faint)" }}>安全指纹</div>
             <div className="tea-fp-code" data-testid="tea-own-fingerprint">
               {state.identity?.fingerprint ?? "初始化中…"}
             </div>
@@ -1883,7 +1881,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink)", display: "flex", alignItems: "center", gap: 5 }}>
                 <KeyRound size={12} />
-                <span>多端同步密钥（零知识加密库）</span>
+                <span>多端同步密钥</span>
               </div>
               {!state.vaultLocked && state.vaultSyncKey ? (
                 <div className="row" style={{ gap: 4 }}>
@@ -1910,8 +1908,8 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.5 }}>
               {state.isDemoMode
-                ? "当前处于本地演示模式，仅在内存中生成临时随机密钥；连接个人中继后会使用本机 256 位随机同步密钥或自定义口令经 100,000 次 PBKDF2 加密后同步。"
-                : "同步密钥仅保存在本机并经 100,000 次 PBKDF2-HMAC-SHA256 派生后加密上传，中继服务器无法读取私钥。"}
+                ? "当前为演示模式，仅在内存中生成临时密钥；连接真实中继后自动同步到同账号多端。"
+                : "同步密钥仅存本机并经本地加密后同步，中继无法读取。"}
             </div>
             {!state.vaultLocked && state.vaultSyncKey ? (
               <div
@@ -1962,7 +1960,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                   onClick={() => void handleRegenerateVaultKey()}
                 >
                   <RefreshCw size={11.5} />
-                  <span>生成新的 256 位随机密钥</span>
+                  <span>生成新的同步密钥</span>
                 </PocketButton>
               </div>
             ) : null}
@@ -1984,8 +1982,8 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
             <text x="58" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">本地签名加密</text>
             <path d="M108 39h34" stroke="var(--mint-text)" strokeWidth="1.8" strokeDasharray="3 3" />
             <rect x="146" y="18" width="88" height="42" rx="11" fill="var(--surface)" stroke="var(--divider)" />
-            <text x="190" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">零知识中继</text>
-            <text x="190" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">仅透传密文</text>
+            <text x="190" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">加密中继</text>
+            <text x="190" y="50" textAnchor="middle" fontSize="9.5" fill="var(--faint)">仅转发密文</text>
             <path d="M238 39h34" stroke="var(--mint-text)" strokeWidth="1.8" strokeDasharray="3 3" />
             <rect x="278" y="18" width="88" height="42" rx="11" fill="var(--surface)" stroke="var(--divider)" />
             <text x="322" y="36" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ink)">茶友设备</text>
