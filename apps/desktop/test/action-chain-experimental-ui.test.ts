@@ -6,10 +6,12 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import ts from "typescript";
 
 registerHooks({
   load(url, context, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "export default {};", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -20,31 +22,57 @@ registerHooks({
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXP_PANE_PATH = resolve(HERE, "../src/views/settings/ExperimentalPane.tsx");
+const SETTINGS_FRAME_PATH = resolve(HERE, "../src/views/settings/SettingsFrame.tsx");
+const PLUGINS_PANE_PATH = resolve(HERE, "../src/views/settings/PluginsPane.tsx");
+const AC_MODAL_PATH = resolve(HERE, "../src/views/settings/ActionChainPluginModal.tsx");
 
-describe("Action-Chain Experimental UI (Desktop & HarmonyOS)", () => {
-  test("default OFF shows compact toggle with zero expanded backend clutter", async () => {
+describe("Action-Chain Marketplace Relocation UI (Desktop & HarmonyOS)", () => {
+  test("ExperimentalPane contains ZERO Action-Chain card or switch", async () => {
     const { assistantStore } = await import("../src/lib/assistant.ts");
     const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
     const prev = assistantStore.get();
     try {
       assistantStore.set({
-        settings: { confirm: "never", plugins: prev.settings.plugins },
+        settings: { confirm: "never", plugins: prev.settings.plugins, actionChainEnabled: true },
       });
       const html = renderToStaticMarkup(createElement(ExperimentalPane));
-      assert.match(html, /data-testid="exp-card-action-chain"/);
-      assert.match(html, /data-testid="exp-action-chain-switch"/);
-      assert.match(html, /行动链快决策插件（实验性）/);
-      assert.equal(html.includes('data-testid="exp-action-chain-backend-panel"'), false);
+      assert.equal(html.includes('data-testid="exp-card-action-chain"'), false);
+      assert.equal(html.includes('data-testid="exp-action-chain-switch"'), false);
+      assert.equal(html.includes("行动链"), false);
     } finally {
       assistantStore.set({ settings: prev.settings });
     }
   });
 
-  test("inbound assistant_settings WS frame toggles actionChainEnabled ON and reveals Pocket controls", async () => {
+  test("SettingsFrame routes 行动链 / 快决策 search keywords to 扩展市场 instead of 实验性功能", () => {
+    const src = readFileSync(SETTINGS_FRAME_PATH, "utf8");
+    const pluginsLine = src.split("\n").find((l) => l.includes('id: "plugins"')) ?? "";
+    const expLine = src.split("\n").find((l) => l.includes('id: "experimental"')) ?? "";
+    assert.match(pluginsLine, /行动链/, "扩展市场 nav entry must index 行动链");
+    assert.match(pluginsLine, /快决策/, "扩展市场 nav entry must index 快决策");
+    assert.equal(/行动链|action-chain|快决策/.test(expLine), false, "实验性功能 nav entry must not list 行动链");
+  });
+
+  test("PluginsPane lists 行动链快决策 as NOT installed by default and syncs ON via assistant_settings frame", async () => {
     const { assistantStore, onAssistantFrame } = await import("../src/lib/assistant.ts");
-    const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
-    const prev = assistantStore.get();
+    const { pluginStore, uninstallPlugin } = await import("../src/lib/extensions.ts");
+    const { PluginsPane } = await import("../src/views/settings/PluginsPane.tsx");
+    const prevAssistant = assistantStore.get();
+    const prevInstalled = pluginStore.get().installed;
     try {
+      uninstallPlugin("action-chain");
+      assistantStore.set({
+        settings: { confirm: "never", plugins: prevAssistant.settings.plugins },
+      });
+
+      const defaultHtml = renderToStaticMarkup(
+        createElement(Tooltip.Provider, null, createElement(PluginsPane, { initialTab: "plugins" })),
+      );
+      assert.match(defaultHtml, /data-testid="ext-plugin-card-action-chain"/);
+      assert.match(defaultHtml, /行动链快决策/);
+      assert.match(defaultHtml, /未安装/);
+      assert.match(defaultHtml, /data-testid="action-chain-card-install-btn"/);
+
       const handled = onAssistantFrame({
         type: "assistant_settings",
         settings: {
@@ -60,20 +88,39 @@ describe("Action-Chain Experimental UI (Desktop & HarmonyOS)", () => {
       });
       assert.equal(handled, true);
       assert.equal(assistantStore.get().settings.actionChainEnabled, true);
-      assert.equal(assistantStore.get().settings.actionChainBackend?.provider, "systemone");
 
-      const html = renderToStaticMarkup(createElement(ExperimentalPane));
-      assert.match(html, /data-testid="exp-action-chain-backend-panel"/);
-      assert.match(html, /data-testid="exp-action-chain-save-btn"/);
+      const enabledHtml = renderToStaticMarkup(
+        createElement(Tooltip.Provider, null, createElement(PluginsPane, { initialTab: "plugins" })),
+      );
+      assert.match(enabledHtml, /已安装 · 已启用/);
+      assert.match(enabledHtml, /data-testid="action-chain-card-config-btn"/);
+      assert.match(enabledHtml, /data-testid="action-chain-card-uninstall-btn"/);
     } finally {
-      assistantStore.set({ settings: prev.settings });
+      assistantStore.set({ settings: prevAssistant.settings });
+      if (!prevInstalled.some((p) => p.pack.id === "action-chain")) {
+        uninstallPlugin("action-chain");
+      }
     }
   });
 
-  test("ExperimentalPane obeys ui-component-rules and brand purity (no native select/checkbox, no retired copy)", () => {
-    const src = readFileSync(EXP_PANE_PATH, "utf8");
-    assert.equal(/<select\b/i.test(src), false, "Must use PocketSelect, never native <select>");
-    assert.equal(/<input[^>]+type=["']checkbox["']/i.test(src), false, "Must use PocketSwitch, never native checkbox");
-    assert.equal(/配置/.test(src), false, "Client UI copy must avoid retired wording");
+  test("ExperimentalPane, PluginsPane & ActionChainPluginModal obey Pocket primitive & CSS guardrails", () => {
+    for (const [label, path] of [
+      ["ExperimentalPane.tsx", EXP_PANE_PATH],
+      ["PluginsPane.tsx", PLUGINS_PANE_PATH],
+      ["ActionChainPluginModal.tsx", AC_MODAL_PATH],
+    ] as const) {
+      const src = readFileSync(path, "utf8");
+      assert.equal(/<select\b/i.test(src), false, `${label}: must use PocketSelect, never native <select>`);
+      assert.equal(/<input[^>]+type=["']checkbox["']/i.test(src), false, `${label}: must use PocketSwitch, never native checkbox`);
+      assert.equal(/\bwindow\.confirm\b/.test(src), false, `${label}: must never call window.confirm`);
+      assert.equal(/:has\(/.test(src), false, `${label}: must not use :has()`);
+    }
+    const modalSrc = readFileSync(AC_MODAL_PATH, "utf8");
+    assert.match(modalSrc, /data-testid="action-chain-plugin-config-modal"/);
+    assert.match(modalSrc, /data-testid="action-chain-run-selftest-btn"/);
+    assert.match(modalSrc, /PocketModal/);
+    assert.match(modalSrc, /PocketSelect/);
+    assert.match(modalSrc, /PocketInput/);
+    assert.match(modalSrc, /PocketSwitch/);
   });
 });

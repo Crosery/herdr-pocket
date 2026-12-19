@@ -4,7 +4,17 @@ import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
+  ACTION_CHAIN_DESKTOP_BENCHMARK,
+  ACTION_CHAIN_PLUGIN_ID,
+  ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
+  actionChainBenchmarkMetrics,
+  actionChainDraftFromBackend,
+  actionChainProviderOptionsFor,
   isNewerSemver,
+  resolveActionChainPluginState,
+  runActionChainBuiltInSelfCheck,
+  validateActionChainBackendDraft,
+  type ActionChainSelfCheckResult,
   type AssistantPluginId,
   type AssistantWebhookTool,
   type PluginCapabilityBinding,
@@ -13,10 +23,11 @@ import {
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
-import { PocketButton, PocketSegmented, RowAction } from "../../components/pocket";
-import { loadAssistant, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
+import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
+import { loadAssistant, updateActionChainSettings, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
 import {
   DEFAULT_MOBILE_THEME_ID,
+  MOBILE_BUILTIN_ACTION_CHAIN_PACK,
   MOBILE_BUILTIN_COMPUTER_USE_PACK,
   OFFICIAL_EXT_SOURCE_ID,
   OPENCU_UPSTREAM_ATTRIBUTION,
@@ -24,6 +35,7 @@ import {
   getMobilePluginWebhookPresets,
   getMobileStorePlugins,
   getMobileStoreThemes,
+  isActionChainPlugin,
   isAiBrowserPlugin,
   isComputerUsePlugin,
   isThemeUpdateAvailable,
@@ -153,6 +165,8 @@ export default function PluginsScreen() {
   const plugins = useAssistant((s) => s.plugins);
   const webhooks = useAssistant((s) => s.webhooks);
   const loaded = useAssistant((s) => s.loaded);
+  const actionChainEnabled = useAssistant((s) => s.actionChainEnabled);
+  const actionChainBackend = useAssistant((s) => s.actionChainBackend);
 
   const ext = useExtensions();
   const [tab, setTab] = useState<MarketTab>(() => parseTabParam(params.tab));
@@ -166,6 +180,42 @@ export default function PluginsScreen() {
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
   const [newSourceUrl, setNewSourceUrl] = useState("");
+  const [actionChainSheetOpen, setActionChainSheetOpen] = useState(false);
+  const initialAcDraft = useMemo(() => actionChainDraftFromBackend(actionChainBackend), [actionChainBackend]);
+  const [acProvider, setAcProvider] = useState(initialAcDraft.provider);
+  const [acModel, setAcModel] = useState(initialAcDraft.model);
+  const [acBaseUrl, setAcBaseUrl] = useState(initialAcDraft.baseUrl);
+  const [acKeyEnv, setAcKeyEnv] = useState(initialAcDraft.apiKeyEnv);
+  const [acError, setAcError] = useState<string | null>(null);
+  const [acSaving, setAcSaving] = useState(false);
+  const [acChecks, setAcChecks] = useState<ActionChainSelfCheckResult[] | null>(null);
+
+  useEffect(() => {
+    setAcProvider(initialAcDraft.provider);
+    setAcModel(initialAcDraft.model);
+    setAcBaseUrl(initialAcDraft.baseUrl);
+    setAcKeyEnv(initialAcDraft.apiKeyEnv);
+    setAcError(null);
+  }, [initialAcDraft]);
+
+  const actionChainLocalInstalled = useMemo(
+    () => ext.installedPlugins.some((inst) => inst.pack.id === ACTION_CHAIN_PLUGIN_ID),
+    [ext.installedPlugins],
+  );
+  const actionChainState = useMemo(
+    () =>
+      resolveActionChainPluginState({
+        localInstalled: actionChainLocalInstalled,
+        enabled: actionChainEnabled,
+        backend: actionChainBackend,
+      }),
+    [actionChainBackend, actionChainEnabled, actionChainLocalInstalled],
+  );
+  const acMetrics = useMemo(() => actionChainBenchmarkMetrics(), []);
+  const acProviders = useMemo(
+    () => actionChainProviderOptionsFor(actionChainBackend?.provider),
+    [actionChainBackend?.provider],
+  );
 
   useEffect(() => {
     if (params.tab) setTab(parseTabParam(params.tab));
@@ -251,6 +301,7 @@ export default function PluginsScreen() {
   const pluginCards = useMemo(() => {
     const seen = new Set<string>();
     let hasComputerUse = false;
+    let hasActionChain = false;
     const computerUseEnabled = ext.plugins.computerUse;
     const list: Array<{
       id: string;
@@ -264,6 +315,8 @@ export default function PluginsScreen() {
       capability?: PluginCapabilityBinding;
       isAiBrowser: boolean;
       isComputerUse: boolean;
+      isActionChain: boolean;
+      statusLabel?: string;
       installed: boolean;
       enabled: boolean;
       store?: (typeof storePlugins)[number];
@@ -274,7 +327,9 @@ export default function PluginsScreen() {
       seen.add(inst.pack.id);
       const aiBrowser = isAiBrowserPlugin(inst.pack);
       const computerUse = isComputerUsePlugin(inst.pack);
+      const actionChain = isActionChainPlugin(inst.pack);
       if (computerUse) hasComputerUse = true;
+      if (actionChain) hasActionChain = true;
       const remote = storePluginById.get(inst.pack.id);
       const canUpdate = remote && isNewerSemver(remote.entry.version, inst.pack.version);
       list.push({
@@ -289,12 +344,16 @@ export default function PluginsScreen() {
         capability: inst.pack.capability,
         isAiBrowser: aiBrowser,
         isComputerUse: computerUse,
-        installed: true,
+        isActionChain: actionChain,
+        ...(actionChain ? { statusLabel: actionChainState.label } : {}),
+        installed: actionChain ? actionChainState.installed : true,
         enabled: aiBrowser
           ? inst.enabled && plugins.browser
           : computerUse
             ? inst.enabled && computerUseEnabled
-            : inst.enabled,
+            : actionChain
+              ? actionChainState.enabled
+              : inst.enabled,
         ...(remote ? { store: remote } : {}),
         ...(canUpdate && remote ? { updateVersion: remote.entry.version } : {}),
       });
@@ -306,8 +365,13 @@ export default function PluginsScreen() {
         const e = remote.entry;
         const aiBrowser = isAiBrowserPlugin(e);
         const computerUse = isComputerUsePlugin(e);
+        const actionChain = isActionChainPlugin(e);
         if (computerUse) hasComputerUse = true;
-        const legacyInstalled = (aiBrowser && plugins.browser) || (computerUse && computerUseEnabled);
+        if (actionChain) hasActionChain = true;
+        const legacyInstalled =
+          (aiBrowser && plugins.browser) ||
+          (computerUse && computerUseEnabled) ||
+          (actionChain && actionChainState.installed);
         list.push({
           id: e.id,
           name: e.name,
@@ -320,8 +384,10 @@ export default function PluginsScreen() {
           capability: e.capability,
           isAiBrowser: aiBrowser,
           isComputerUse: computerUse,
+          isActionChain: actionChain,
+          ...(actionChain ? { statusLabel: actionChainState.label } : {}),
           installed: legacyInstalled,
-          enabled: legacyInstalled,
+          enabled: actionChain ? actionChainState.enabled : legacyInstalled,
           store: remote,
         });
       }
@@ -336,6 +402,7 @@ export default function PluginsScreen() {
         descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
         isAiBrowser: true,
         isComputerUse: false,
+        isActionChain: false,
         installed: true,
         enabled: true,
       });
@@ -354,16 +421,35 @@ export default function PluginsScreen() {
         capability: cu.capability,
         isAiBrowser: false,
         isComputerUse: true,
+        isActionChain: false,
         installed: computerUseEnabled,
         enabled: computerUseEnabled,
       });
     }
+    if (!hasActionChain && (tab !== "installed" || actionChainState.installed)) {
+      const ac = MOBILE_BUILTIN_ACTION_CHAIN_PACK;
+      list.push({
+        id: ac.id,
+        name: ac.name,
+        nameZh: ac.nameZh,
+        version: ac.version,
+        category: ac.category,
+        icon: ac.icon,
+        descriptionZh: ac.descriptionZh,
+        isAiBrowser: false,
+        isComputerUse: false,
+        isActionChain: true,
+        statusLabel: actionChainState.label,
+        installed: actionChainState.installed,
+        enabled: actionChainState.enabled,
+      });
+    }
     return list.filter((item) =>
       matches(
-        `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.descriptionZh} ${item.upstream?.name ?? ""} ${item.capability?.cli ?? ""}`,
+        `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.descriptionZh} ${item.upstream?.name ?? ""} ${item.capability?.cli ?? ""} ${item.isActionChain ? ACTION_CHAIN_PLUGIN_SEARCH_TEXT : ""}`,
       ),
     );
-  }, [ext.installedPlugins, ext.plugins.computerUse, plugins.browser, queryWords, storePluginById, storePlugins, tab]);
+  }, [actionChainState.enabled, actionChainState.installed, actionChainState.label, ext.installedPlugins, ext.plugins.computerUse, plugins.browser, queryWords, storePluginById, storePlugins, tab]);
 
   const filteredBasePlugins = useMemo(
     () => BASE_ASSISTANT_PLUGINS.filter((item) => matches(`${item.id} ${item.title} ${item.sub}`)),
@@ -439,6 +525,77 @@ export default function PluginsScreen() {
       setToast((e as Error).message);
     } finally {
       setSaving(null);
+    }
+  };
+
+  const handleInstallActionChain = async () => {
+    setBusyId(ACTION_CHAIN_PLUGIN_ID);
+    try {
+      ext.installBuiltinPlugin(MOBILE_BUILTIN_ACTION_CHAIN_PACK);
+      await updateActionChainSettings({ actionChainEnabled: true });
+      setActionChainSheetOpen(true);
+      setToast("已安装「行动链快决策」，可在此设置决策模型");
+    } catch (e) {
+      setToast((e as Error).message || "安装失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleActionChain = async (next: boolean) => {
+    setBusyId(ACTION_CHAIN_PLUGIN_ID);
+    try {
+      if (!ext.installedPlugins.some((inst) => inst.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
+        ext.installBuiltinPlugin(MOBILE_BUILTIN_ACTION_CHAIN_PACK);
+      }
+      ext.setPluginEnabled(ACTION_CHAIN_PLUGIN_ID, next);
+      await updateActionChainSettings({ actionChainEnabled: next });
+      setToast(next ? "已启用「行动链快决策」" : "已停用「行动链快决策」");
+    } catch (e) {
+      setToast((e as Error).message || "切换失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUninstallActionChain = async () => {
+    setBusyId(ACTION_CHAIN_PLUGIN_ID);
+    try {
+      ext.uninstallPlugin(ACTION_CHAIN_PLUGIN_ID);
+      await updateActionChainSettings({ actionChainEnabled: false, actionChainBackend: null });
+      setActionChainSheetOpen(false);
+      setToast("已卸载「行动链快决策」");
+    } catch (e) {
+      setToast((e as Error).message || "卸载失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveActionChainBackend = async () => {
+    const validated = validateActionChainBackendDraft(
+      { provider: acProvider, model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+      actionChainBackend,
+    );
+    if (!validated.ok) {
+      setAcError(validated.message);
+      setToast(validated.message);
+      return;
+    }
+    setAcError(null);
+    setAcSaving(true);
+    try {
+      if (!ext.installedPlugins.some((inst) => inst.pack.id === ACTION_CHAIN_PLUGIN_ID)) {
+        ext.installBuiltinPlugin(MOBILE_BUILTIN_ACTION_CHAIN_PACK);
+      }
+      await updateActionChainSettings({ actionChainBackend: validated.backend });
+      setToast("已保存行动链决策模型参数");
+    } catch (e) {
+      const msg = (e as Error).message || "保存失败";
+      setAcError(msg);
+      setToast(msg);
+    } finally {
+      setAcSaving(false);
     }
   };
 
@@ -614,80 +771,108 @@ export default function PluginsScreen() {
                   <View key={item.id}>
                     {idx > 0 ? <RowDivider /> : null}
                     <Row
-                      icon={PLUGIN_ICON_MAP[item.icon] ?? "puzzle-outline"}
+                      icon={item.isActionChain ? "lightning-bolt-outline" : PLUGIN_ICON_MAP[item.icon] ?? "puzzle-outline"}
                       title={`${item.nameZh} · v${item.version}`}
-                      sub={item.descriptionZh}
+                      sub={item.statusLabel ? `${item.statusLabel} · ${item.descriptionZh}` : item.descriptionZh}
                       right={
                         item.installed ? (
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                             <Toggle
                               value={item.enabled}
                               label={item.nameZh}
-                                onChange={async (v) => {
-                                  if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
-                                    ext.setPluginEnabled(item.id, v);
-                                  }
-                                  if (item.isAiBrowser) {
-                                    ext.setPocketPluginEnabled("ai-browser", v);
-                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
-                                  }
-                                  if (item.isComputerUse) {
-                                    ext.setPocketPluginEnabled("computer-use", v);
-                                  }
-                                  setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
-                                }}
-                              />
-                              <RowAction
-                                icon="trash-can-outline"
-                                danger
-                                a11y={`卸载 ${item.nameZh}`}
-                                onPress={async () => {
-                                  ext.uninstallPlugin(item.id);
-                                  if (item.isAiBrowser) {
-                                    ext.setPocketPluginEnabled("ai-browser", false);
-                                    if (plugins.browser) {
-                                      await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
-                                    }
-                                  }
-                                  if (item.isComputerUse) {
-                                    ext.setPocketPluginEnabled("computer-use", false);
-                                  }
-                                  setToast(`已卸载「${item.nameZh}」`);
-                                }}
-                              />
-                            </View>
-                          ) : (
-                            <PocketButton
-                              size="sm"
-                              variant="primary"
-                              loading={busyId === item.id}
-                              onPress={async () => {
-                                if (!item.store && !item.isComputerUse) return;
-                                setBusyId(item.id);
-                                try {
-                                  const pack = item.store
-                                    ? await ext.installPlugin(item.store.sourceId, item.store.entry)
-                                    : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
-                                  if (item.isAiBrowser) {
-                                    ext.setPocketPluginEnabled("ai-browser", true);
-                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
-                                  }
-                                  if (item.isComputerUse) {
-                                    ext.setPocketPluginEnabled("computer-use", true);
-                                  }
-                                  setToast(`已安装「${pack.nameZh}」`);
-                                } catch (e) {
-                                  setToast((e as Error).message);
-                                } finally {
-                                  setBusyId(null);
+                              onChange={async (v) => {
+                                if (item.isActionChain) {
+                                  await handleToggleActionChain(v);
+                                  return;
                                 }
+                                if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
+                                  ext.setPluginEnabled(item.id, v);
+                                }
+                                if (item.isAiBrowser) {
+                                  ext.setPocketPluginEnabled("ai-browser", v);
+                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
+                                }
+                                if (item.isComputerUse) {
+                                  ext.setPocketPluginEnabled("computer-use", v);
+                                }
+                                setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
                               }}
-                            >
-                              <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
-                            </PocketButton>
-                          )
+                            />
+                            <RowAction
+                              icon="trash-can-outline"
+                              danger
+                              a11y={`卸载 ${item.nameZh}`}
+                              onPress={async () => {
+                                if (item.isActionChain) {
+                                  await handleUninstallActionChain();
+                                  return;
+                                }
+                                ext.uninstallPlugin(item.id);
+                                if (item.isAiBrowser) {
+                                  ext.setPocketPluginEnabled("ai-browser", false);
+                                  if (plugins.browser) {
+                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                                  }
+                                }
+                                if (item.isComputerUse) {
+                                  ext.setPocketPluginEnabled("computer-use", false);
+                                }
+                                setToast(`已卸载「${item.nameZh}」`);
+                              }}
+                            />
+                          </View>
+                        ) : (
+                          <PocketButton
+                            size="sm"
+                            variant="primary"
+                            loading={busyId === item.id}
+                            onPress={async () => {
+                              if (item.isActionChain) {
+                                await handleInstallActionChain();
+                                return;
+                              }
+                              if (!item.store && !item.isComputerUse) return;
+                              setBusyId(item.id);
+                              try {
+                                const pack = item.store
+                                  ? await ext.installPlugin(item.store.sourceId, item.store.entry)
+                                  : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
+                                if (item.isAiBrowser) {
+                                  ext.setPocketPluginEnabled("ai-browser", true);
+                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
+                                }
+                                if (item.isComputerUse) {
+                                  ext.setPocketPluginEnabled("computer-use", true);
+                                }
+                                setToast(`已安装「${pack.nameZh}」`);
+                              } catch (e) {
+                                setToast((e as Error).message);
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                          >
+                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
+                          </PocketButton>
+                        )
                       }
                     >
+                      {item.isActionChain ? (
+                        <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm }}>
+                          <PocketButton
+                            size="sm"
+                            variant="soft"
+                            onPress={() => setActionChainSheetOpen(true)}
+                          >
+                            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                              模型参数与自检
+                            </Text>
+                          </PocketButton>
+                          {actionChainBackend?.model ? (
+                            <Pill text={actionChainBackend.model} tone="soft" />
+                          ) : null}
+                        </View>
+                      ) : null}
                       {item.upstream ? (
                         <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                           <Pressable
@@ -951,6 +1136,161 @@ export default function PluginsScreen() {
           </>
         ) : null}
       </ScrollView>
+
+      <PocketSheet
+        visible={actionChainSheetOpen}
+        onDismiss={() => setActionChainSheetOpen(false)}
+        title="行动链快决策"
+        sub="原生桌面 4 级定位 · 决策模型参数 · D01–D12 基准"
+      >
+        <View style={{ gap: space.md, paddingBottom: space.lg }}>
+          <Card style={{ padding: space.md, gap: space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                  状态：{actionChainState.label}
+                </Text>
+                <Text style={{ fontSize: 12, color: p.muted }}>
+                  未安装或停用时零后台占用；安装后多端同步参数，移动鼠标即刻让权。
+                </Text>
+              </View>
+              {actionChainState.installed ? (
+                <Toggle
+                  label="启用行动链快决策"
+                  value={actionChainState.enabled}
+                  disabled={busyId === ACTION_CHAIN_PLUGIN_ID}
+                  onChange={(v) => void handleToggleActionChain(v)}
+                />
+              ) : (
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  loading={busyId === ACTION_CHAIN_PLUGIN_ID}
+                  onPress={() => void handleInstallActionChain()}
+                >
+                  <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
+                </PocketButton>
+              )}
+            </View>
+            {actionChainState.installed ? (
+              <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                <PocketButton
+                  size="sm"
+                  variant="danger"
+                  disabled={busyId === ACTION_CHAIN_PLUGIN_ID}
+                  onPress={() => void handleUninstallActionChain()}
+                >
+                  <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 12 }}>卸载插件</Text>
+                </PocketButton>
+              </View>
+            ) : null}
+          </Card>
+
+          <Card style={{ padding: space.md, gap: space.md }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>决策模型与协议设置</Text>
+            <Field title="决策协议">
+              <PocketChips>
+                {acProviders.map((opt) => (
+                  <PocketChip
+                    key={opt.value}
+                    label={opt.label}
+                    on={acProvider === opt.value}
+                    onPress={() => {
+                      setAcProvider(opt.value);
+                      setAcError(null);
+                    }}
+                  />
+                ))}
+              </PocketChips>
+            </Field>
+            <Field title="决策模型名称" hint="可选；留空时使用中继或宿主机默认快决策模型">
+              <Input
+                value={acModel}
+                onChangeText={(v) => {
+                  setAcModel(v);
+                  setAcError(null);
+                }}
+                placeholder="例如 ui-decision-4b / gpt-4.1-mini"
+                autoCapitalize="none"
+              />
+            </Field>
+            <Field title="决策服务地址 URL" hint="仅支持 http:// 或 https://，拒绝内嵌账号密码">
+              <Input
+                value={acBaseUrl}
+                onChangeText={(v) => {
+                  setAcBaseUrl(v);
+                  setAcError(null);
+                }}
+                placeholder="https://decision.example.com/v1"
+                autoCapitalize="none"
+              />
+            </Field>
+            <Field title="凭据环境变量名" hint="仅保存大写环境变量名，严禁填写明文密钥">
+              <Input
+                value={acKeyEnv}
+                onChangeText={(v) => {
+                  setAcKeyEnv(v);
+                  setAcError(null);
+                }}
+                placeholder="例如 DECISION_API_KEY"
+                autoCapitalize="characters"
+              />
+            </Field>
+            {acError ? (
+              <Text style={{ color: p.error, fontSize: 12.5 }}>{acError}</Text>
+            ) : null}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                loading={acSaving}
+                onPress={() => void handleSaveActionChainBackend()}
+              >
+                <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>保存模型参数</Text>
+              </PocketButton>
+            </View>
+          </Card>
+
+          <Card style={{ padding: space.md, gap: space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                桌面操控基准（D01–D12）
+              </Text>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onPress={() => {
+                  const res = runActionChainBuiltInSelfCheck();
+                  setAcChecks(res);
+                  const passed = res.filter((c) => c.ok).length;
+                  setToast(`安全与契约自检完成：${passed}/${res.length} 项通过`);
+                }}
+              >
+                <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>运行自检</Text>
+              </PocketButton>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+              {acMetrics.map((m) => (
+                <Pill key={m.id} text={`${m.label} ${m.value}`} tone="good" />
+              ))}
+            </View>
+            {acChecks ? (
+              <View style={{ gap: 6, paddingTop: space.xs }}>
+                {acChecks.map((chk) => (
+                  <View key={chk.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ flex: 1, fontSize: 12, color: p.ink }}>{`${chk.label}：${chk.detail}`}</Text>
+                    <Pill text={chk.ok ? "通过" : "异常"} tone={chk.ok ? "good" : "plain"} />
+                  </View>
+                ))}
+              </View>
+            ) : null}
+            <Text style={{ fontSize: 11.5, color: p.muted }}>
+              覆盖 {ACTION_CHAIN_DESKTOP_BENCHMARK.map((s) => `${s.id} ${s.titleZh}`).slice(0, 6).join("、")} 等 {ACTION_CHAIN_DESKTOP_BENCHMARK.length} 项原生桌面护栏场景。
+            </Text>
+          </Card>
+        </View>
+      </PocketSheet>
+
       <ConfigSnackbar message={toast} onDismiss={() => setToast(null)} />
     </PageBackground>
   );

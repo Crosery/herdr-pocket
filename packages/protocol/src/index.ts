@@ -4,6 +4,7 @@ import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
 import type { ActionChainRunParams, ActionChainRunResult, DecisionBackendConfig } from "./actionChain.ts";
 export * from "./actionChain.ts";
+export * from "./actionChainPlugin.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *

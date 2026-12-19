@@ -7,6 +7,9 @@
  */
 import { useSyncExternalStore } from "react";
 import {
+  ACTION_CHAIN_PLUGIN_ID,
+  ACTION_CHAIN_PLUGIN_PACK,
+  resolveActionChainPluginState,
   isNewerSemver,
   validatePluginPack,
   type PluginPackV1,
@@ -172,6 +175,22 @@ export function uninstallPlugin(id: string): void {
   setState({ installed: next });
 }
 
+/**
+ * Installs a first-party pack that ships inside the app (no network fetch), validated with the
+ * same `validatePluginPack` contract as downloaded packs.
+ */
+export function installBuiltInPluginPack(pack: PluginPackV1, enabled = true): PluginPackV1 {
+  const r = validatePluginPack(pack);
+  if (!r.ok) throw new Error(`插件校验失败：${r.errors.slice(0, 3).join("；")}`);
+  upsertInstalledPlugin({
+    pack: r.value,
+    source: "store",
+    enabled,
+    installedAt: Date.now(),
+  });
+  return r.value;
+}
+
 /** The 5 built-in Xiaoyang assistant capability manifests (already managed under 基础插件). */
 export const BUILT_IN_XIAOYANG_IDS: ReadonlySet<string> = new Set([
   "xiaoyang-herdr",
@@ -258,6 +277,32 @@ export function isComputerUsePlugin(item: Pick<PluginMarketplaceItem, "id" | "ca
   return item.id === COMPUTER_USE_PLUGIN_ID || item.capability?.pocketPluginId === "computer-use";
 }
 
+/** Action-Chain fast decision plugin (installed from 扩展市场, synced with relay `actionChainEnabled`). */
+export function isActionChainPlugin(item: Pick<PluginMarketplaceItem, "id">): boolean {
+  return item.id === ACTION_CHAIN_PLUGIN_ID;
+}
+
+/** Marketplace card for Action-Chain, listed even when no extension source is reachable. */
+export function buildActionChainMarketplaceItem(state: { installed: boolean; enabled: boolean }): PluginMarketplaceItem {
+  const pack = ACTION_CHAIN_PLUGIN_PACK;
+  return {
+    id: pack.id,
+    name: pack.name,
+    nameZh: pack.nameZh,
+    version: pack.version,
+    category: pack.category,
+    icon: pack.icon,
+    descriptionZh: pack.descriptionZh,
+    tags: [...pack.tags],
+    platforms: [...pack.platforms],
+    optional: true,
+    requiresRelay: true,
+    installed: state.installed,
+    enabled: state.installed && state.enabled,
+    source: "store",
+  };
+}
+
 export function resolvePluginUpstream(
   item: Pick<PluginMarketplaceItem, "id" | "capability" | "upstream">,
 ): ExtensionUpstreamAttribution | undefined {
@@ -289,9 +334,17 @@ export interface PluginCardRuntimeSummary {
  * Always returns at most one compact pill so every card stays within the 2-badge single-line budget.
  */
 export function resolvePluginCardStatusBadge(
-  item: Pick<PluginMarketplaceItem, "id" | "capability" | "installed" | "source">,
+  item: Pick<PluginMarketplaceItem, "id" | "capability" | "installed" | "source"> & { enabled?: boolean },
   runtime: PluginCardRuntimeSummary = {},
 ): PluginCardStatusBadge | null {
+  if (isActionChainPlugin(item)) {
+    const st = resolveActionChainPluginState({
+      localInstalled: item.installed,
+      enabled: item.installed && item.enabled === true,
+      backend: null,
+    });
+    return { tone: st.status === "enabled" ? "mint" : "neutral", label: st.label };
+  }
   if (isAiBrowserPlugin(item)) {
     const cef = runtime.cefStatus;
     if (cef?.needsUpdate) return { tone: "warn", label: "内核需更新" };

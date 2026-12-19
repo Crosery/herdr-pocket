@@ -7,6 +7,8 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
+  ACTION_CHAIN_PLUGIN_ID,
+  ACTION_CHAIN_PLUGIN_PACK,
   EXTENSIONS_REPO_URL,
   OFFICIAL_EXTENSIONS_SOURCE_URL,
   isNewerSemver,
@@ -86,6 +88,14 @@ export function isAiBrowserPlugin(
   entry: Pick<PluginRegistryEntryV1, "id" | "capability"> | Pick<PluginPackV1, "id" | "capability">,
 ): boolean {
   return resolvePocketPluginId(entry) === "ai-browser";
+}
+
+export const MOBILE_BUILTIN_ACTION_CHAIN_PACK: PluginPackV1 = ACTION_CHAIN_PLUGIN_PACK;
+
+export function isActionChainPlugin(
+  entry: Pick<PluginRegistryEntryV1, "id"> | Pick<PluginPackV1, "id">,
+): boolean {
+  return entry.id === ACTION_CHAIN_PLUGIN_ID;
 }
 
 export function resolvePluginDisplayIcon(
