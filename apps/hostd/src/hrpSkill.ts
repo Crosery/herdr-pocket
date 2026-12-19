@@ -809,6 +809,28 @@ function isFileOrSymlink(candidate: string): boolean {
  * Checks whether `hrp` (or legacy `herdr-pocket`) CLI binary is reachable via `PATH` or
  * standard user-relative install folders derived strictly from `homeDir` / `env`.
  */
+function splitPathEntries(rawPath: string, targetPlatform: NodeJS.Platform): string[] {
+  if (!rawPath) return [];
+  if (targetPlatform === "win32") return rawPath.split(";");
+  const parts = rawPath.split(":");
+  const entries: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const cur = parts[i] ?? "";
+    const next = parts[i + 1];
+    if (
+      /^[A-Za-z]$/.test(cur) &&
+      typeof next === "string" &&
+      (next.startsWith("\\") || (process.platform === "win32" && next.startsWith("/")))
+    ) {
+      entries.push(`${cur}:${next}`);
+      i += 1;
+      continue;
+    }
+    entries.push(cur);
+  }
+  return entries;
+}
+
 export function detectHrpCliBinary(opts?: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -821,7 +843,6 @@ export function detectHrpCliBinary(opts?: {
   const env = opts?.env ?? process.env;
   const targetPlatform = opts?.platform ?? process.platform;
   const homeDir = resolveSkillHome(opts?.homeDir);
-  const sep = targetPlatform === "win32" ? ";" : ":";
   const exts = targetPlatform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
   const rawPath = env.PATH ?? env.Path ?? "";
   const searchDirs: string[] = [];
@@ -833,7 +854,7 @@ export function detectHrpCliBinary(opts?: {
     searchDirs.push(trimmed);
   };
 
-  for (const dir of rawPath.split(sep)) addDir(dir);
+  for (const dir of splitPathEntries(rawPath, targetPlatform)) addDir(dir);
   addDir(join(homeDir, ".local", "bin"));
   addDir(join(homeDir, ".herdr-pocket", "bin"));
   if (targetPlatform === "win32" && env.LOCALAPPDATA) {
