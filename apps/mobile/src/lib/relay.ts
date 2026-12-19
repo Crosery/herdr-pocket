@@ -22,10 +22,18 @@ import {
   type RpcResult,
   type ServerFrame,
   type StreamKind,
+  type SyncedUiStatePatchV1,
+  type SyncedUiStateV1,
   type TutorialStatus,
   type UserLifecycleState,
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
+import {
+  applyMobileRemoteUiState,
+  hydrateMobileServerUiStateFallback,
+  resetMobileUiStateSyncSession,
+  setMobileUiStateSyncTransport,
+} from "./uiStateSync";
 import { isMockServer, mockLink, mockApi } from "./mock";
 import { currentVersion, notifyReleaseAvailable } from "./update";
 import { loadAssistant, onAssistantFrame } from "./assistant";
@@ -747,6 +755,11 @@ class SocketLink implements Link {
         } else {
           void hydrateMobileLifecycleFallback(this.server, this.token);
         }
+        if (f.uiState) {
+          applyMobileRemoteUiState(f.uiState, { selfDeviceId: f.device.id });
+        } else {
+          void hydrateMobileServerUiStateFallback();
+        }
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         // Catch up on anything the assistant said, config, and settings immediately on welcome
         // regardless of the active tab, so post-update onboarding and reminders fire on launch.
@@ -767,6 +780,10 @@ class SocketLink implements Link {
       }
       case "lifecycle_state": {
         applyMobileLifecycleState(f.lifecycle);
+        break;
+      }
+      case "ui_state": {
+        applyMobileRemoteUiState(f.uiState);
         break;
       }
       case "release_update":
@@ -1267,6 +1284,8 @@ const PONG_WAIT_MS = 9000;
 export const REVOKED_CLOSE_CODE = 4001;
 
 let current: Link | null = null;
+let currentServerUrl: string | null = null;
+let currentAuthToken: string | null = null;
 // A replacement pairing can reuse both the relay URL and device id. Network reconnects keep this link.
 let linkLifetime = new AbortController();
 let linkGeneration = 0;
@@ -1276,6 +1295,8 @@ export function currentLinkLifetime() {
 
 export function startLink(server: string, token: string) {
   stopLink();
+  currentServerUrl = server;
+  currentAuthToken = token;
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
   if (isMockServer(server)) {
     void loadAssistant();
@@ -1292,8 +1313,35 @@ export function stopLink() {
   linkGeneration++;
   current?.close();
   current = null;
+  currentServerUrl = null;
+  currentAuthToken = null;
+  resetMobileUiStateSyncSession();
   useLive.getState().reset();
 }
+
+setMobileUiStateSyncTransport({
+  isMockServer,
+  getAuth: () => ({
+    server: currentServerUrl ?? useSettings.getState().server,
+    token: currentAuthToken,
+    deviceId: useSettings.getState().deviceId,
+  }),
+  fetchUiState: async (server, token) => {
+    const r = await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
+      method: "GET",
+      token,
+    });
+    return r?.uiState ?? null;
+  },
+  patchUiState: async (server, token, patch: SyncedUiStatePatchV1) => {
+    const r = await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(patch),
+    });
+    return r?.uiState ?? null;
+  },
+});
 
 export function subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription {
   if (!current) {

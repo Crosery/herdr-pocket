@@ -1,10 +1,27 @@
 import { omitPreviewLocation } from "../lib/htmlPreview";
-import type { HerdrDoc, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
+import {
+  surfaceModeToPaneMode,
+  type Agent,
+  type HerdrDoc,
+  type SpaceInfo,
+  type SubSession,
+  type SyncedFocusPositionV1,
+  type SyncedUiStateV1,
+} from "@herdr-pocket/protocol";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { logAction } from "../lib/log";
 import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
+import {
+  isOutboundUiStateSyncSuppressed,
+  recordLocalAgentViewMode,
+  recordLocalFocusPosition,
+  resolveSyncedAgentPaneMode,
+  syncedUiStateStore,
+  withoutOutboundUiStateSync,
+} from "../lib/uiStateSync";
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "../lib/workspacePersist";
 import type { SettingsSection } from "../views/SettingsView";
+import { canUseChatUi } from "./agentInfo";
 import { herdrRootToSplitNode, splitNodeToHerdrRoot, syncedHerdrTabId } from "./herdrDoc";
 import {
   computeSplitLayout,
@@ -1135,6 +1152,16 @@ export function setSelectedSpace(
       ...panelPatch,
     };
   });
+  if (opts?.trigger !== "auto" && !isOutboundUiStateSyncSuppressed()) {
+    const after = shellStore.get();
+    const activeTab = after.active ? after.tabs.find((t) => t.id === after.active) : undefined;
+    const focused = activeTab ? focusedLeafOfTab(activeTab) : null;
+    recordLocalFocusPosition({
+      workbenchMode: "work",
+      selectedSpaceKey: selectedSpace,
+      ...(focused?.content.kind === "agent" ? { selectedAgentKey: focused.content.agentKey } : {}),
+    });
+  }
 }
 
 function standaloneTabIdForContent(content: PaneContent, existingIds: ReadonlySet<string>): string {
@@ -1439,6 +1466,13 @@ export function openAgentTab(
       { baseActiveBySpace: activeBySpace },
     );
     set({ ...nextState, selectedSpace: nextSpace, ...panelPatch });
+    if (opts?.trigger !== "auto" && !isOutboundUiStateSyncSuppressed()) {
+      recordLocalFocusPosition({
+        workbenchMode: "work",
+        selectedAgentKey: agentKey,
+        selectedSpaceKey: nextSpace,
+      });
+    }
     logAction("ui", "ui.tab.focus", {
       kind: hit.tab.kind,
       mode: mode ?? (hit.leaf.content.kind === "agent" ? hit.leaf.content.mode : undefined),
@@ -1458,16 +1492,29 @@ export function openAgentTab(
         ...(opts.docMeta.docTabId ? { docTabId: opts.docMeta.docTabId } : {}),
       }
     : {};
+  const liveAgentForMode = getAgentByKeyIndex(liveStore.get().agents).get(agentKey);
+  const uiStateSnap = syncedUiStateStore.get().state;
+  const hasSyncedModeHint = Boolean(uiStateSnap.agentViewModes?.[agentKey] || uiStateSnap.defaultAgentViewMode);
+  const resolvedInitialMode: AgentPaneMode | undefined =
+    mode ??
+    (hasSyncedModeHint
+      ? resolveSyncedAgentPaneMode(
+          agentKey,
+          liveAgentForMode ? canUseChatUi(liveAgentForMode) : true,
+          undefined,
+          "term",
+        )
+      : undefined);
   const tab: AgentTab = {
     id: docCanonicalId ?? `a:${agentKey}`,
     kind: "agent",
     agentKey,
-    ...(mode ? { mode } : {}),
+    ...(resolvedInitialMode ? { mode: resolvedInitialMode } : {}),
     ...docFields,
   };
   logAction("ui", "ui.tab.open", {
     kind: "agent",
-    mode: mode ?? "default",
+    mode: resolvedInitialMode ?? "default",
     tabsAfter: s.tabs.length + 1,
     trigger: opts?.trigger ?? "user",
   });
@@ -1477,6 +1524,13 @@ export function openAgentTab(
     ...activationTransition(s, tab.id, nextSpace, lookup, spacesMap, { baseActiveBySpace: activeBySpace }),
     ...panelPatch,
   });
+  if (opts?.trigger !== "auto" && !isOutboundUiStateSyncSuppressed()) {
+    recordLocalFocusPosition({
+      workbenchMode: "work",
+      selectedAgentKey: agentKey,
+      selectedSpaceKey: nextSpace,
+    });
+  }
 }
 
 /**
@@ -1541,15 +1595,33 @@ export function setAgentTabMode(tabId: string, mode: AgentPaneMode): void {
   setPaneAgentMode(tabId, focused.id, mode);
 }
 
-export function setPaneAgentMode(tabId: string, paneId: string, mode: AgentPaneMode): void {
+export function setPaneAgentMode(
+  tabId: string,
+  paneId: string,
+  mode: AgentPaneMode,
+  opts?: { sync?: boolean; isShell?: boolean },
+): void {
+  let targetAgentKey: string | null = null;
   set((s) => ({
     ...s,
     tabs: s.tabs.map((t) => {
       if (t.id !== tabId) return t;
-      const root = updateLeafContent(tabRootNode(t), paneId, (c) => (c.kind === "agent" ? { ...c, mode } : c));
+      const root = updateLeafContent(tabRootNode(t), paneId, (c) => {
+        if (c.kind === "agent") {
+          targetAgentKey = c.agentKey;
+          return { ...c, mode };
+        }
+        return c;
+      });
       return applyRootToTab(t, root);
     }),
   }));
+  if (opts?.sync !== false && targetAgentKey && !isOutboundUiStateSyncSuppressed()) {
+    const liveAgent = getAgentByKeyIndex(liveStore.get().agents).get(targetAgentKey);
+    recordLocalAgentViewMode(targetAgentKey, mode, {
+      isShell: opts?.isShell ?? liveAgent?.isShell,
+    });
+  }
 }
 
 export function openFileTab(
@@ -1713,11 +1785,127 @@ export function openTasksTab(): void {
   });
 }
 
-export function setWorkbenchMode(mode: WorkbenchMode): void {
+export function setWorkbenchMode(mode: WorkbenchMode, opts?: { sync?: boolean }): void {
   set({
     workbenchMode: mode,
     ...(mode === "assistant" ? { returnToAssistantFromAgent: null } : {}),
   });
+  if (opts?.sync !== false && !isOutboundUiStateSyncSuppressed()) {
+    recordLocalFocusPosition({ workbenchMode: mode });
+  }
+}
+
+/**
+ * Applies synced cross-device `agentViewModes` to all currently open agent tabs/panes
+ * without emitting outbound sync patches or breaking referential stability on no-ops.
+ */
+export function applySyncedAgentViewModes(
+  uiState: SyncedUiStateV1,
+  canChatLookup?: (agentKey: string) => boolean,
+): boolean {
+  const modes = uiState.agentViewModes;
+  if (!modes || Object.keys(modes).length === 0) return false;
+  let anyChanged = false;
+  const liveByKey = canChatLookup ? null : getAgentByKeyIndex(liveStore.get().agents);
+  const canChat = (agentKey: string): boolean => {
+    if (canChatLookup) return canChatLookup(agentKey);
+    const agent = liveByKey?.get(agentKey);
+    return agent ? canUseChatUi(agent) : true;
+  };
+
+  withoutOutboundUiStateSync(() => {
+    set((s) => {
+      let tabsChanged = false;
+      const nextTabs = s.tabs.map((t) => {
+        const leaves = tabLeaves(t);
+        let tabModified = false;
+        let root = tabRootNode(t);
+        for (const leaf of leaves) {
+          if (leaf.content.kind !== "agent") continue;
+          const syncedSurface = modes[leaf.content.agentKey];
+          if (!syncedSurface) continue;
+          const desiredPane = surfaceModeToPaneMode(syncedSurface);
+          if (desiredPane === "chat" && !canChat(leaf.content.agentKey)) continue;
+          if (leaf.content.mode === desiredPane) continue;
+          root = updateLeafContent(root, leaf.id, (c) =>
+            c.kind === "agent" ? { ...c, mode: desiredPane } : c,
+          );
+          tabModified = true;
+        }
+        if (!tabModified) return t;
+        tabsChanged = true;
+        return applyRootToTab(t, root);
+      });
+      if (!tabsChanged) return s;
+      anyChanged = true;
+      return { ...s, tabs: nextTabs };
+    });
+  });
+  return anyChanged;
+}
+
+/**
+ * Hydrates remote `lastFocus` (`workbenchMode`, `selectedSpaceKey`, `selectedAgentKey`)
+ * cleanly onto Desktop shell only when referenced agents/spaces actually exist.
+ */
+export function applyRemoteFocusPositionToShell(
+  focus: SyncedFocusPositionV1,
+  deps?: {
+    agentsByKey?: ReadonlyMap<string, Agent>;
+    spacesMap?: Record<string, readonly SpaceInfo[]>;
+    canChat?: (agent: Agent) => boolean;
+  },
+): boolean {
+  const agentsByKey = deps?.agentsByKey ?? getAgentByKeyIndex(liveStore.get().agents);
+  const spacesMap = deps?.spacesMap ?? liveStore.get().spaces;
+  const canChat = deps?.canChat ?? ((a: Agent) => canUseChatUi(a));
+  let applied = false;
+
+  const spaceExists = (spaceKey: string): boolean => {
+    const sep = spaceKey.indexOf("\u0000");
+    if (sep <= 0) return false;
+    const hostId = spaceKey.slice(0, sep);
+    const spaceName = spaceKey.slice(sep + 1);
+    if (!spaceName) return false;
+    const hostSpaces = spacesMap[hostId];
+    if (hostSpaces?.some((sp) => sp.name === spaceName || sp.id === spaceName)) return true;
+    for (const agent of agentsByKey.values()) {
+      if (agent.deviceId === hostId && resolveAgentSpaceKey(agent, spacesMap) === spaceKey) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  withoutOutboundUiStateSync(() => {
+    if (focus.selectedSpaceKey === null) {
+      setSelectedSpace(null, (k) => agentsByKey.get(k), spacesMap, { trigger: "auto" });
+      applied = true;
+    } else if (typeof focus.selectedSpaceKey === "string" && spaceExists(focus.selectedSpaceKey)) {
+      setSelectedSpace(focus.selectedSpaceKey, (k) => agentsByKey.get(k), spacesMap, { trigger: "auto" });
+      applied = true;
+    }
+
+    if (typeof focus.selectedAgentKey === "string" && focus.selectedAgentKey) {
+      const target = agentsByKey.get(focus.selectedAgentKey);
+      if (target) {
+        const mode = resolveSyncedAgentPaneMode(target.key, canChat(target), undefined, "term");
+        openAgentTab(target.key, mode, {
+          lookupAgent: (k) => agentsByKey.get(k),
+          spacesMap,
+          trigger: "auto",
+        });
+        applied = true;
+      }
+    }
+
+    if (focus.workbenchMode === "assistant" || focus.workbenchMode === "work") {
+      setWorkbenchMode(focus.workbenchMode, { sync: false });
+      applied = true;
+    }
+  });
+
+  return applied;
 }
 
 export function jumpFromAssistantToAgent(agentKey: string): void {
@@ -2985,6 +3173,18 @@ export function setActiveTab(id: string, opts?: { trigger?: "click" | "shortcut"
       ...panelPatch,
     };
   });
+  if (!isOutboundUiStateSyncSuppressed()) {
+    const after = shellStore.get();
+    const target = after.tabs.find((t) => t.id === id);
+    const focused = target ? focusedLeafOfTab(target) : null;
+    if (focused?.content.kind === "agent") {
+      recordLocalFocusPosition({
+        workbenchMode: "work",
+        selectedAgentKey: focused.content.agentKey,
+        selectedSpaceKey: after.selectedSpace,
+      });
+    }
+  }
 }
 
 /** Moves the active tab by `step` (wraps around within `visibleTabs`, or all tabs if omitted). */

@@ -4,15 +4,23 @@ import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   aggregateMultiHostQuotas,
   evaluateQuotaAlerts,
+  filterEligibleQuotaAlerts,
   type AgentQuotaBar,
   type AggregatedMultiHostQuotas,
   type HostQuotasResult,
   type HostSubscriptionAccount,
   type MultiHostQuotaInput,
   type QuotaAlertItem,
+  type SyncedQuotaAlertAckV1,
 } from "@herdr-pocket/protocol";
 import { rpcCall } from "./relay";
 import { createStore } from "./store";
+import {
+  clearSyncedUiStateForTest,
+  getAcknowledgedQuotaAlerts,
+  recordLocalQuotaAlertAcks,
+  syncedUiStateStore,
+} from "./uiStateSync";
 
 export type QuotaAlertWarnPct = (typeof QUOTA_ALERT_THRESHOLD_OPTIONS)[number];
 
@@ -177,6 +185,7 @@ export function setQuotaAlertsEnabled(enabled: boolean): void {
     schedulePersistQuotaPrefs(next);
     return next;
   });
+  reconcileQuotaAlertCenter();
 }
 
 export function setQuotaAlertWarnPct(pct: QuotaAlertWarnPct): void {
@@ -187,11 +196,115 @@ export function setQuotaAlertWarnPct(pct: QuotaAlertWarnPct): void {
     schedulePersistQuotaPrefs(next);
     return next;
   });
+  reconcileQuotaAlertCenter();
 }
 
 // ---------------------------------------------------------------------------
 // Deterministic alert deduplication (no magic time windows)
 // ---------------------------------------------------------------------------
+
+export interface QuotaAlertCenterState {
+  /** Currently active, unacknowledged, deduplicated multi-host quota alerts to display as one coalesced card. */
+  alerts: QuotaAlertItem[];
+  /** Total active quota alerts across all cached hosts (including already-acknowledged ones). */
+  totalActiveCount: number;
+}
+
+export const quotaAlertCenterStore = createStore<QuotaAlertCenterState>({
+  alerts: [],
+  totalActiveCount: 0,
+});
+
+/** Pure deterministic filter computing unacknowledged quota alerts ready to notify. */
+export function reconcileActiveQuotaAlerts(
+  allAlerts: readonly QuotaAlertItem[],
+  acknowledged: Readonly<SyncedQuotaAlertAckV1> | undefined,
+  enabled: boolean,
+): QuotaAlertItem[] {
+  if (!enabled || allAlerts.length === 0) return [];
+  return filterEligibleQuotaAlerts(allAlerts, acknowledged);
+}
+
+function buildQuotaAlertsSignature(alerts: readonly QuotaAlertItem[]): string {
+  if (alerts.length === 0) return "";
+  let sig = "";
+  for (let i = 0; i < alerts.length; i += 1) {
+    const a = alerts[i]!;
+    if (i > 0) sig += "\u0001";
+    sig += `${a.alertKey}\u0000${a.headline}\u0000${(a.hostNames ?? []).join(",")}`;
+  }
+  return sig;
+}
+
+let lastQuotaAlertCenterSig = "";
+
+function reconcileQuotaAlertCenter(): void {
+  const prefs = quotaAlertPrefsStore.get();
+  if (entriesByHostId.size === 0) {
+    lastQuotaAlertCenterSig = "";
+    const cur = quotaAlertCenterStore.get();
+    if (cur.alerts.length > 0 || cur.totalActiveCount > 0) {
+      quotaAlertCenterStore.set({ alerts: [], totalActiveCount: 0 });
+    }
+    return;
+  }
+  const inputs: MultiHostQuotaInput[] = [];
+  for (const [hostId, entry] of entriesByHostId) {
+    const firstHostName =
+      entry.quotas.find((q) => typeof q.hostName === "string" && q.hostName.trim())?.hostName ??
+      entry.accounts.find((a) => typeof a.hostName === "string" && a.hostName.trim())?.hostName ??
+      hostId;
+    inputs.push({
+      hostId,
+      hostName: firstHostName,
+      quotas: entry.quotas,
+      accounts: entry.accounts,
+      updatedAt: entry.updatedAt,
+      sources: entry.sources,
+    });
+  }
+  const aggregated = aggregateMultiHostQuotas(inputs, { warnRemainingPct: prefs.warnRemainingPct });
+  const visible = reconcileActiveQuotaAlerts(
+    aggregated.alerts,
+    getAcknowledgedQuotaAlerts(),
+    prefs.alertsEnabled,
+  );
+  const nextSig = buildQuotaAlertsSignature(visible);
+  const prev = quotaAlertCenterStore.get();
+  if (nextSig === lastQuotaAlertCenterSig && prev.totalActiveCount === aggregated.alerts.length) {
+    return;
+  }
+  lastQuotaAlertCenterSig = nextSig;
+  quotaAlertCenterStore.set({
+    alerts: visible,
+    totalActiveCount: aggregated.alerts.length,
+  });
+}
+
+/**
+ * Acknowledges all provided quota alert windows at their current severity tier,
+ * immediately suppressing them locally and syncing across devices via `/v1/ui-state`.
+ */
+export function acknowledgeQuotaAlerts(
+  alerts: readonly QuotaAlertItem[],
+  opts?: { flush?: boolean; nowMs?: number },
+): boolean {
+  if (!alerts.length) return false;
+  const changed = recordLocalQuotaAlertAcks(alerts, opts);
+  reconcileQuotaAlertCenter();
+  return changed;
+}
+
+/** Acknowledges and dismisses every quota alert currently shown in the coalesced notification card. */
+export function acknowledgeVisibleQuotaAlerts(opts?: { flush?: boolean; nowMs?: number }): boolean {
+  const current = quotaAlertCenterStore.get().alerts;
+  if (!current.length) return false;
+  return acknowledgeQuotaAlerts(current, { flush: opts?.flush ?? true, nowMs: opts?.nowMs });
+}
+
+syncedUiStateStore.subscribe(() => {
+  reconcileQuotaAlertCenter();
+});
 
 const notifiedAlertKeys = new Set<string>();
 const quotaAlertToastListeners = new Set<(alert: QuotaAlertItem) => void>();
@@ -345,6 +458,7 @@ export function setHostQuotasSnapshot(
     if (!entriesByHostId.delete(hostId)) return;
     notifyHostListeners(hostId);
     bumpAllHostsRevision();
+    reconcileQuotaAlertCenter();
     return;
   }
   const cleanHostName = typeof hostName === "string" && hostName.trim() ? hostName.trim() : undefined;
@@ -388,8 +502,14 @@ export function setHostQuotasSnapshot(
 
   const prefs = quotaAlertPrefsStore.get();
   const alerts = evaluateQuotaAlerts(quotas, { warnRemainingPct: prefs.warnRemainingPct });
-  const fresh = collectNewQuotaAlerts(alerts, notifiedAlertKeys, prefs.alertsEnabled);
+  const eligible = reconcileActiveQuotaAlerts(
+    alerts,
+    getAcknowledgedQuotaAlerts(),
+    prefs.alertsEnabled,
+  );
+  const fresh = collectNewQuotaAlerts(eligible, notifiedAlertKeys, prefs.alertsEnabled);
   dispatchQuotaAlertNotifications(fresh);
+  reconcileQuotaAlertCenter();
 }
 
 /**
@@ -717,6 +837,9 @@ export function clearHostQuotasStoreForTest(): void {
   allHostsListeners.clear();
   allHostsRevision = 0;
   storeResetEpoch += 1;
+  lastQuotaAlertCenterSig = "";
+  clearSyncedUiStateForTest();
+  quotaAlertCenterStore.set({ alerts: [], totalActiveCount: 0 });
   quotaAlertPrefsStore.set({
     alertsEnabled: true,
     warnRemainingPct: DEFAULT_QUOTA_WARN_REMAINING_PCT,

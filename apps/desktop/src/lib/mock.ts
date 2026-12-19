@@ -2179,6 +2179,8 @@ export const mockApi = {
       const WINDOW_5H_MIN = 300;
       const WINDOW_7D_MIN = 10_080;
       const WINDOW_30D_MIN = 43_200;
+      // Anchor demo reset boundaries to the current UTC hour so reloads stay inside the same quota window.
+      const anchorHour = Math.floor(ts / HOUR_MS) * HOUR_MS;
 
       if (to === "dev-linux") {
         const hostId = "dev-linux";
@@ -2244,7 +2246,7 @@ export const mockApi = {
               label: "5 小时滑动窗口",
               usedPct: 35.0,
               windowMinutes: WINDOW_5H_MIN,
-              resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+              resetAt: anchorHour + 3 * HOUR_MS + 18 * MIN_MS,
               hostId,
               hostName,
             },
@@ -2255,7 +2257,7 @@ export const mockApi = {
               label: "7 天周额度",
               usedPct: 18.0,
               windowMinutes: WINDOW_7D_MIN,
-              resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+              resetAt: anchorHour + 4 * DAY_MS + 6 * HOUR_MS,
               hostId,
               hostName,
             },
@@ -2266,7 +2268,7 @@ export const mockApi = {
               label: "30 天月度额度",
               usedPct: 22.0,
               windowMinutes: WINDOW_30D_MIN,
-              resetAt: ts + 18 * DAY_MS,
+              resetAt: anchorHour + 18 * DAY_MS,
               hostId,
               hostName,
             },
@@ -2359,7 +2361,7 @@ export const mockApi = {
             label: "5 小时滑动窗口",
             usedPct: 35.0,
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+            resetAt: anchorHour + 3 * HOUR_MS + 18 * MIN_MS,
             hostId,
             hostName,
           },
@@ -2370,7 +2372,7 @@ export const mockApi = {
             label: "7 天周额度",
             usedPct: 18.0,
             windowMinutes: WINDOW_7D_MIN,
-            resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+            resetAt: anchorHour + 4 * DAY_MS + 6 * HOUR_MS,
             hostId,
             hostName,
           },
@@ -2381,7 +2383,7 @@ export const mockApi = {
             label: "5 小时滑动窗口",
             usedPct: 84.0,
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+            resetAt: anchorHour + 2 * HOUR_MS + 42 * MIN_MS,
             hostId,
             hostName,
           },
@@ -2392,7 +2394,7 @@ export const mockApi = {
             label: "7 天周额度",
             usedPct: 24.0,
             windowMinutes: WINDOW_7D_MIN,
-            resetAt: ts + 5 * DAY_MS + 3 * HOUR_MS,
+            resetAt: anchorHour + 5 * DAY_MS + 3 * HOUR_MS,
             hostId,
             hostName,
           },
@@ -2403,7 +2405,7 @@ export const mockApi = {
             label: "5h · Gemini",
             usedPct: 5.0,
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+            resetAt: anchorHour + 5 * HOUR_MS + 49 * MIN_MS,
             hostId,
             hostName,
           },
@@ -2414,7 +2416,7 @@ export const mockApi = {
             label: "7d · Gemini",
             usedPct: 3.0,
             windowMinutes: WINDOW_7D_MIN,
-            resetAt: ts + 6 * DAY_MS + 20 * HOUR_MS,
+            resetAt: anchorHour + 6 * DAY_MS + 20 * HOUR_MS,
             hostId,
             hostName,
           },
@@ -2425,7 +2427,7 @@ export const mockApi = {
             label: "5h · Claude/GPT",
             usedPct: 0.0,
             windowMinutes: WINDOW_5H_MIN,
-            resetAt: ts + 4 * HOUR_MS + 55 * MIN_MS,
+            resetAt: anchorHour + 5 * HOUR_MS + 55 * MIN_MS,
             hostId,
             hostName,
           },

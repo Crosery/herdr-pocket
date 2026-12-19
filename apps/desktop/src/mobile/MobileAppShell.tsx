@@ -2,7 +2,13 @@ import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
+import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
+import {
+  clearPendingRemoteFocus,
+  recordLocalFocusPosition,
+  syncedUiStateStore,
+} from "../lib/uiStateSync";
 import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { TeaHouseFullStage, TeaHouseModals } from "../components/TeaHouseSurface";
@@ -57,7 +63,29 @@ export function MobileAppShell({
   const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
+  const hasSnapshot = liveStore.use((s) => s.hasSnapshot);
+  const pendingRemoteFocus = syncedUiStateStore.use((s) => s.pendingRemoteFocus);
   const [mobileAssistantSub, setMobileAssistantSub] = useState<"chat" | "teahouse">("chat");
+
+  useEffect(() => {
+    if (!pendingRemoteFocus || !hasSnapshot) return;
+    if (pendingRemoteFocus.workbenchMode === "assistant") {
+      onSelectAgent(null);
+      onTab("assistant");
+      if (pendingRemoteFocus.assistantSection === "teahouse" && teaHouseEnabled) {
+        setMobileAssistantSub("teahouse");
+      }
+    } else if (pendingRemoteFocus.selectedAgentKey) {
+      const target = allAgents(agentsMap).find((a) => a.key === pendingRemoteFocus.selectedAgentKey);
+      if (target) {
+        onTab("agents");
+        onSelectAgent(target.key);
+      }
+    } else if (pendingRemoteFocus.workbenchMode === "work") {
+      onTab("agents");
+    }
+    clearPendingRemoteFocus();
+  }, [agentsMap, hasSnapshot, onSelectAgent, onTab, pendingRemoteFocus, teaHouseEnabled]);
   useEffect(() => {
     if (!teaHouseEnabled) {
       setMobileAssistantSub("chat");
@@ -287,6 +315,11 @@ export function MobileAppShell({
                   if (item.id === "agents" && tab === "agents") {
                     onSelectAgent(null);
                   }
+                  if (item.id === "assistant") {
+                    recordLocalFocusPosition({ workbenchMode: "assistant" });
+                  } else if (item.id === "agents") {
+                    recordLocalFocusPosition({ workbenchMode: "work" });
+                  }
                   onTab(item.id);
                 }}
               >
@@ -306,6 +339,7 @@ export function MobileAppShell({
         </nav>
       ) : null}
 
+      <QuotaAlertDock variant="mobile" onOpenQuotas={() => onTab("settings")} />
       {overlays}
     </div>
   );

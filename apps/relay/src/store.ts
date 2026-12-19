@@ -4,7 +4,12 @@ import { Sealer } from "./assistant/configstore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-import type { Device, DeviceKind } from "@herdr-pocket/protocol";
+import {
+  sanitizeSyncedUiState,
+  type Device,
+  type DeviceKind,
+  type SyncedUiStateV1,
+} from "@herdr-pocket/protocol";
 
 /** Device tokens are stored hashed; the plain token is shown once at pairing. */
 export function hashToken(token: string): string {
@@ -175,6 +180,17 @@ export class Store {
 
   putSetting(key: string, value: unknown): void {
     this.db.prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)").run(key, JSON.stringify(value));
+  }
+
+  getUiState(): SyncedUiStateV1 {
+    const saved = this.getSetting<SyncedUiStateV1>("ui_state_v1");
+    return sanitizeSyncedUiState(saved);
+  }
+
+  putUiState(state: SyncedUiStateV1): SyncedUiStateV1 {
+    const clean = sanitizeSyncedUiState(state);
+    this.putSetting("ui_state_v1", clean);
+    return clean;
   }
 
   // Event log (see eventlog.ts): rows are already redacted and clipped.
