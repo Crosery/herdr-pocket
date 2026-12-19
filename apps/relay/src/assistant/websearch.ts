@@ -198,22 +198,32 @@ function unwrapDuckDuckGoHref(rawHref: string): string {
   return decoded;
 }
 
+const DUCKDUCKGO_SNIPPET_PROXIMITY_CHARS = 1200;
+
 export function parseDuckDuckGoHtml(html: string, limit: number): WebSearchHit[] {
   const hits: WebSearchHit[] = [];
   const seen = new Set<string>();
-  const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  const snippetRe = /<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const resultClassRe = /\bclass=(?:"[^"]*\bresult__a\b[^"]*"|'[^']*\bresult__a\b[^']*')/i;
+  const hrefAttrRe = /\bhref=(?:"([^"]+)"|'([^']+)')/i;
+  const snippetRe = /<(?:a|div|span)[^>]*class=(?:"[^"]*result__snippet[^"]*"|'[^']*result__snippet[^']*')[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
   const snippets: Array<{ idx: number; text: string }> = [];
   for (const sm of html.matchAll(snippetRe)) {
     snippets.push({ idx: sm.index ?? 0, text: cleanSnippet(sm[1] ?? "") });
   }
-  for (const lm of html.matchAll(linkRe)) {
-    const url = unwrapDuckDuckGoHref(lm[1] ?? "");
-    const title = cleanSnippet(lm[2] ?? "");
+  for (const am of html.matchAll(anchorRe)) {
+    const attrs = am[1] ?? "";
+    if (!resultClassRe.test(attrs)) continue;
+    const hrefMatch = hrefAttrRe.exec(attrs);
+    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2] ?? "";
+    const url = unwrapDuckDuckGoHref(rawHref);
+    const title = cleanSnippet(am[2] ?? "");
     if (!url || !/^https?:\/\//i.test(url) || !title || seen.has(url)) continue;
     seen.add(url);
-    const linkEnd = (lm.index ?? 0) + lm[0].length;
-    const nearby = snippets.find((s) => s.idx > linkEnd && s.idx - linkEnd < 1200);
+    const linkEnd = (am.index ?? 0) + am[0].length;
+    const nearby = snippets.find(
+      (s) => s.idx > linkEnd && s.idx - linkEnd < DUCKDUCKGO_SNIPPET_PROXIMITY_CHARS,
+    );
     hits.push({ title, url, snippet: nearby?.text ?? "" });
     if (hits.length >= limit) break;
   }
@@ -536,6 +546,20 @@ export async function runWebSearch(
       tried.push({ provider, error: "无搜索结果" });
     } catch (err) {
       tried.push({ provider, error: (err as Error)?.message || String(err) });
+    }
+  }
+
+  // If no configured provider in `order` had credentials (zero attempted) and `duckduckgo`
+  // was omitted from a custom order, fall back to keyless DuckDuckGo so web search stays usable.
+  if (tried.length === 0 && !order.includes("duckduckgo")) {
+    try {
+      const hits = await searchDuckDuckGo(query, limit, io);
+      if (hits.length > 0) {
+        return { provider: "duckduckgo", query, hits, tried };
+      }
+      tried.push({ provider: "duckduckgo", error: "无搜索结果" });
+    } catch (err) {
+      tried.push({ provider: "duckduckgo", error: (err as Error)?.message || String(err) });
     }
   }
 

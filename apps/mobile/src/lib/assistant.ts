@@ -42,6 +42,22 @@ import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer, mockAssistant } from "./mock";
 import { onAssistantConfigFrame, onAssistantMemoriesFrame } from "./assistantConfig";
+import {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
+  bindLocalOnboardingDismissalStorage,
+  clearLocalAssistantOnboardingDismissed,
+  isLocalAssistantOnboardingDismissed,
+  markLocalAssistantOnboardingDismissed,
+} from "./mobileAssistantOnboarding";
+
+bindLocalOnboardingDismissalStorage(safeAsyncStorage);
+
+export {
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
+  clearLocalAssistantOnboardingDismissed,
+  isLocalAssistantOnboardingDismissed,
+  markLocalAssistantOnboardingDismissed,
+};
 
 export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
   herdr: true,
@@ -254,8 +270,12 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     a.role === b.role &&
     a.text === b.text &&
     Boolean(a.error) === Boolean(b.error) &&
+    Boolean(a.streaming) === Boolean(b.streaming) &&
+    a.thinking === b.thinking &&
+    Boolean(a.thinkingStreaming) === Boolean(b.thinkingStreaming) &&
     a.via === b.via &&
     equalOptionalStringArray(a.steps, b.steps) &&
+    equalOptionalJson(a.traceSteps, b.traceSteps) &&
     equalOptionalJson(a.action, b.action) &&
     equalOptionalJson(a.notice, b.notice) &&
     equalOptionalJson(a.sourceDevice, b.sourceDevice)

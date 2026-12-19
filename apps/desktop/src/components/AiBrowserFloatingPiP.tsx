@@ -13,7 +13,12 @@ import {
   Smartphone,
   X,
 } from "lucide-react";
-import type { BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import type { BrowserSpaceOwnership, PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import {
+  RESIZE_HYSTERESIS_PX,
+  createFrameDimensionGuard,
+  shouldCommitResizedMeasurement,
+} from "../lib/browserPreviewGuard";
 import {
   PIP_DEFAULT,
   PIP_PORTRAIT,
@@ -149,10 +154,43 @@ function releaseFloatingAibPipClass(mainEl: Element | null, token: symbol): void
 
 /** Frame traffic and cursor expiry should only invalidate the preview, not the whole window. */
 function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden: boolean; streamFps: number }) {
-  const frame = portalStore.use((s) => s.framesById[item.id]);
-  const cu = item.computerUse;
-  const cursor = cu ? cu.cursor : item.aiBrowserCursor;
-  const rawOwnership = cu ? cu.ownership : item.aiBrowserOwnership;
+  const rawFrame = portalStore.use((s) => s.framesById[item.id]);
+  const frameGuardRef = useRef<ReturnType<typeof createFrameDimensionGuard> | null>(null);
+  const guardPortalIdRef = useRef<string>(item.id);
+  const stableFrameRef = useRef<PortalFramePayload | undefined>(undefined);
+  if (!frameGuardRef.current || guardPortalIdRef.current !== item.id) {
+    frameGuardRef.current = createFrameDimensionGuard();
+    guardPortalIdRef.current = item.id;
+    stableFrameRef.current = undefined;
+  }
+
+  let frame = stableFrameRef.current;
+  if (rawFrame) {
+    const incomingW = rawFrame.logicalWidth && rawFrame.logicalWidth > 0 ? rawFrame.logicalWidth : rawFrame.width;
+    const incomingH = rawFrame.logicalHeight && rawFrame.logicalHeight > 0 ? rawFrame.logicalHeight : rawFrame.height;
+    const decision = frameGuardRef.current.evaluate({ width: incomingW, height: incomingH });
+    if (decision.accept || !stableFrameRef.current) {
+      stableFrameRef.current = rawFrame;
+      frame = rawFrame;
+    }
+  } else {
+    frame = undefined;
+  }
+
+  const committedDims = frameGuardRef.current.getCommitted();
+  const guardedItem = useMemo<PortalItem>(() => {
+    if (!committedDims) return item;
+    if (item.width === committedDims.width && item.height === committedDims.height) return item;
+    return {
+      ...item,
+      width: committedDims.width,
+      height: committedDims.height,
+    };
+  }, [committedDims?.height, committedDims?.width, item]);
+
+  const cu = guardedItem.computerUse;
+  const cursor = cu ? cu.cursor : guardedItem.aiBrowserCursor;
+  const rawOwnership = cu ? cu.ownership : guardedItem.aiBrowserOwnership;
   const ownership: BrowserSpaceOwnership | undefined = rawOwnership === "stoppedByPerson" ? "user" : rawOwnership;
   const showCursor = isAiCursorOverlayVisible({ cursor, ownership, hidden });
   const [, refreshCursor] = useState(0);
@@ -170,17 +208,17 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
       ownership={ownership}
       stageRect={stageRect}
       surface="pip"
-      spaceId={item.aiBrowserSpaceId ?? cu?.sessionId}
-      portalId={item.id}
-      pageKey={item.aiBrowserPageLabel}
+      spaceId={guardedItem.aiBrowserSpaceId ?? cu?.sessionId}
+      portalId={guardedItem.id}
+      pageKey={guardedItem.aiBrowserPageLabel}
       hidden={hidden}
     />
-  ), [cu?.sessionId, cursor, hidden, item.aiBrowserPageLabel, item.aiBrowserSpaceId, item.id, ownership]);
+  ), [cu?.sessionId, cursor, guardedItem.aiBrowserPageLabel, guardedItem.aiBrowserSpaceId, guardedItem.id, hidden, ownership]);
 
   const Icon = !cu ? Globe : cu.platform === "android" ? Smartphone : Monitor;
   return (
     <PortalRemoteStage
-      item={item}
+      item={guardedItem}
       frame={frame}
       controlMode="view"
       showRemoteCursor={false}
@@ -468,14 +506,31 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     [items],
   );
   const streamFps = previewFps(activeItem?.hostId, localHostId);
+  const portraitGuardRef = useRef<{ portalId: string | null; guard: ReturnType<typeof createFrameDimensionGuard> }>({
+    portalId: null,
+    guard: createFrameDimensionGuard(),
+  });
   const isPortraitCu = portalStore.use((s) => {
     if (!activeItem?.computerUse) return false;
+    if (portraitGuardRef.current.portalId !== activeItem.id) {
+      portraitGuardRef.current = {
+        portalId: activeItem.id,
+        guard: createFrameDimensionGuard(),
+      };
+    }
     const frame = s.framesById[activeItem.id];
-    return isPortraitComputerUseFrame(
-      activeItem.computerUse.platform,
-      frame && frame.width > 0 ? frame.width : activeItem.width,
-      frame && frame.height > 0 ? frame.height : activeItem.height,
-    );
+    const rawW = frame && frame.width > 0 ? frame.width : activeItem.width;
+    const rawH = frame && frame.height > 0 ? frame.height : activeItem.height;
+    let effW = rawW;
+    let effH = rawH;
+    if (typeof rawW === "number" && typeof rawH === "number" && rawW > 0 && rawH > 0) {
+      const decision = portraitGuardRef.current.guard.evaluate({ width: rawW, height: rawH });
+      if (decision.committed) {
+        effW = decision.committed.width;
+        effH = decision.committed.height;
+      }
+    }
+    return isPortraitComputerUseFrame(activeItem.computerUse.platform, effW, effH);
   });
   const anchored = box.x === null || box.y === null;
   const preferred = box.resized ? box : isPortraitCu ? PIP_PORTRAIT : PIP_DEFAULT;
@@ -532,21 +587,33 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     const el = rootRef.current;
     const parent = el?.parentElement;
     if (!el || !parent) return;
-    let lastWidth = -1;
-    let lastHeight = -1;
+    let lastPane: { width: number; height: number } | null = null;
     let lastBox: FloatingPipBox | undefined;
     const measure = () => {
       const { width, height, rect } = readPipLayout(el, parent, box);
-      if (lastWidth === width && lastHeight === height && lastBox?.w === rect.w && lastBox.h === rect.h) return;
+      const paneChanged = shouldCommitResizedMeasurement(lastPane, { width, height }, RESIZE_HYSTERESIS_PX);
+      const boxChanged = shouldCommitResizedMeasurement(
+        lastBox ? { width: lastBox.w, height: lastBox.h } : null,
+        { width: rect.w, height: rect.h },
+        RESIZE_HYSTERESIS_PX,
+      );
+      if (!paneChanged && !boxChanged) return;
       cancelGesture.current?.();
-      lastWidth = width;
-      lastHeight = height;
+      lastPane = { width, height };
       lastBox = rect;
       // Own the two offsets only here. No React commit is needed to keep a shrinking pane safe.
       el.style.left = anchored ? "" : `${rect.x}px`;
       el.style.top = anchored ? "" : `${rect.y}px`;
-      setDockSize((prev) => prev?.paneWidth === width && prev.height === rect.h
-        ? prev : { paneWidth: width, height: rect.h });
+      setDockSize((prev) =>
+        prev &&
+        !shouldCommitResizedMeasurement(
+          { width: prev.paneWidth, height: prev.height },
+          { width, height: rect.h },
+          RESIZE_HYSTERESIS_PX,
+        )
+          ? prev
+          : { paneWidth: width, height: rect.h },
+      );
     };
     measure();
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);

@@ -30,7 +30,11 @@ export function shouldRescanStartupIdleAgent(opts: {
   }
   return false;
 }
-import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
+import {
+  ensureExperimentalHrpCollabSkill,
+  getHrpSkillStatusReport,
+  installHrpSkillForDetectedHarnesses,
+} from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
@@ -304,6 +308,7 @@ const MUTATING = new Set([
   "cu.install",
   "cu.setup",
   "cu.setEnabled",
+  "skill.install",
   "acp.prompt",
   "acp.cancel",
   "actionChain.run",
@@ -8204,6 +8209,24 @@ export class Host {
         throw err;
       }
     },
+    "skill.status": async () => {
+      return getHrpSkillStatusReport({ configPath: this.settings.path });
+    },
+    "skill.install": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (from !== this.deviceId && caller?.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅本机或人类操控端 (viewer) 允许一键同步 hrp 技能");
+      }
+      try {
+        return installHrpSkillForDetectedHarnesses({
+          configPath: this.settings.path,
+          ...(typeof p?.harness === "string" && p.harness.trim() ? { harness: p.harness } : {}),
+        });
+      } catch (err) {
+        throw new RpcFailure("bad_request", err instanceof Error ? err.message : String(err));
+      }
+    },
     "acp.harnesses": async (p) => {
       const refresh = p?.refresh === true;
       const harnesses = await this.acpRunner.discoverAcpHarnesses({
@@ -8296,6 +8319,8 @@ export class Host {
                     ...(step.title ? { title: step.title } : {}),
                     ...(step.kind ? { toolKind: step.kind } : {}),
                     ...(step.status ? { status: step.status } : {}),
+                    ...(step.detail ? { detail: step.detail } : {}),
+                    ...(step.toolName ? { toolName: step.toolName } : {}),
                   },
                 });
               },

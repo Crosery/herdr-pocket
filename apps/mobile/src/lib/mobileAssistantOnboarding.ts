@@ -27,6 +27,166 @@ export const MOBILE_ONBOARDING_QUICK_SUGGESTIONS: readonly string[] = [
   "今天有哪些待办需要跟进",
 ] as const;
 
+export const LEGACY_RELAY_ONBOARDING_LOCAL_TOAST =
+  "当前中继版本较旧，引导完成状态已保存在本机，建议升级中继";
+
+export const MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY =
+  "herdr.mobile.assistantOnboardingDismissedByServer.v1";
+const MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS = 64;
+
+export type MobileLocalOnboardingDismissalStatus = "completed" | "skipped";
+
+interface MobileLocalOnboardingDismissalRecord {
+  status: MobileLocalOnboardingDismissalStatus;
+  flowVersion: number;
+  updatedAt: number;
+}
+
+interface OnboardingStorageLike {
+  getItem: (key: string) => PromiseLike<string | null> | string | null;
+  setItem: (key: string, value: string) => PromiseLike<unknown> | unknown;
+  removeItem?: (key: string) => PromiseLike<unknown> | unknown;
+}
+
+const mobileOnboardingDismissedByServer = new Map<string, MobileLocalOnboardingDismissalRecord>();
+const dismissalListeners = new Set<() => void>();
+let boundStorage: OnboardingStorageLike | null = null;
+let storageHydrated = false;
+
+function normalizeOnboardingServerKey(server?: string | null): string {
+  const trimmed = (server ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^mock:|^demo$/i.test(trimmed)) return trimmed.toLowerCase();
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return withScheme.toLowerCase();
+}
+
+function notifyDismissalListeners(): void {
+  for (const fn of dismissalListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeLocalOnboardingDismissals(listener: () => void): () => void {
+  dismissalListeners.add(listener);
+  return () => {
+    dismissalListeners.delete(listener);
+  };
+}
+
+function persistMobileDismissals(): void {
+  const entries = [...mobileOnboardingDismissedByServer.entries()].slice(-MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS);
+  const obj: Record<string, MobileLocalOnboardingDismissalRecord> = {};
+  for (const [k, v] of entries) obj[k] = v;
+  const serialized = JSON.stringify(obj);
+  if (boundStorage) {
+    void Promise.resolve(boundStorage.setItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY, serialized)).catch(() => {});
+  } else if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY, serialized);
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+function ingestSerializedDismissals(raw: string | null | undefined): void {
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    let changed = false;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== "object") continue;
+      const rec = v as { status?: unknown; flowVersion?: unknown; updatedAt?: unknown };
+      if (rec.status !== "completed" && rec.status !== "skipped") continue;
+      const key = normalizeOnboardingServerKey(k);
+      if (!key || mobileOnboardingDismissedByServer.has(key)) continue;
+      mobileOnboardingDismissedByServer.set(key, {
+        status: rec.status,
+        flowVersion:
+          typeof rec.flowVersion === "number" && Number.isFinite(rec.flowVersion)
+            ? rec.flowVersion
+            : ASSISTANT_ONBOARDING_FLOW_VERSION,
+        updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : Date.now(),
+      });
+      changed = true;
+    }
+    if (changed) notifyDismissalListeners();
+  } catch {
+    // ignore malformed storage payload
+  }
+}
+
+export function bindLocalOnboardingDismissalStorage(storage: OnboardingStorageLike): void {
+  boundStorage = storage;
+  if (storageHydrated) return;
+  storageHydrated = true;
+  void Promise.resolve(storage.getItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY))
+    .then((raw) => ingestSerializedDismissals(raw))
+    .catch(() => {});
+}
+
+export function isLocalAssistantOnboardingDismissed(server?: string | null): boolean {
+  const key = normalizeOnboardingServerKey(server);
+  if (!key) return false;
+  let rec = mobileOnboardingDismissedByServer.get(key);
+  if (!rec && !boundStorage && typeof localStorage !== "undefined") {
+    try {
+      ingestSerializedDismissals(localStorage.getItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY));
+      rec = mobileOnboardingDismissedByServer.get(key);
+    } catch {
+      // ignore
+    }
+  }
+  return Boolean(rec && rec.flowVersion >= ASSISTANT_ONBOARDING_FLOW_VERSION);
+}
+
+export function markLocalAssistantOnboardingDismissed(
+  server: string | null | undefined,
+  status: MobileLocalOnboardingDismissalStatus = "completed",
+): void {
+  const key = normalizeOnboardingServerKey(server);
+  if (!key) return;
+  if (!mobileOnboardingDismissedByServer.has(key) && mobileOnboardingDismissedByServer.size >= MAX_LOCAL_ONBOARDING_DISMISSED_SERVERS) {
+    const oldest = mobileOnboardingDismissedByServer.keys().next().value;
+    if (oldest !== undefined) mobileOnboardingDismissedByServer.delete(oldest);
+  }
+  mobileOnboardingDismissedByServer.set(key, {
+    status,
+    flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+    updatedAt: Date.now(),
+  });
+  persistMobileDismissals();
+  notifyDismissalListeners();
+}
+
+export function clearLocalAssistantOnboardingDismissed(server?: string | null): void {
+  if (server === undefined || server === null) {
+    mobileOnboardingDismissedByServer.clear();
+    if (boundStorage?.removeItem) {
+      void Promise.resolve(boundStorage.removeItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY)).catch(() => {});
+    } else if (typeof localStorage !== "undefined") {
+      try {
+        localStorage.removeItem(MOBILE_LOCAL_ONBOARDING_DISMISSED_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    notifyDismissalListeners();
+    return;
+  }
+  const key = normalizeOnboardingServerKey(server);
+  if (!key) return;
+  mobileOnboardingDismissedByServer.delete(key);
+  persistMobileDismissals();
+  notifyDismissalListeners();
+}
+
 export function mobileOnboardingStepIndex(step: AssistantOnboardingStepId): number {
   const idx = MOBILE_ONBOARDING_STEPS.indexOf(step);
   return idx >= 0 ? idx : 0;
@@ -45,7 +205,26 @@ export function prevMobileOnboardingStep(step: AssistantOnboardingStepId): Assis
 }
 
 /**
+ * Returns true strictly when the active Expo Router route is the Assistant tab (`(tabs)/index`),
+ * and strictly false on `agents`, `devices`, `settings`, or detail/auth routes.
+ */
+export function isMobileAssistantTabRoute(
+  pathname: string | null | undefined,
+  segments: readonly string[] | null | undefined,
+): boolean {
+  const segs = Array.isArray(segments) ? segments.filter(Boolean) : [];
+  if (segs.length > 0) {
+    if (segs[0] !== "(tabs)") return false;
+    if (segs.length === 1) return true;
+    return segs.length === 2 && segs[1] === "index";
+  }
+  const clean = (pathname ?? "").trim().replace(/\/+$/, "") || "/";
+  return clean === "/" || clean === "/index" || clean === "/(tabs)" || clean === "/(tabs)/index";
+}
+
+/**
  * Deterministic gate (zero magic timers) for auto-opening the Mobile 3-step Assistant onboarding modal.
+ * Never auto-opens outside the Assistant tab (`inAssistantView === false`) or after local dismissal.
  */
 export function shouldAutoOpenMobileAssistantOnboarding(params: {
   hydrated: boolean;
@@ -55,9 +234,14 @@ export function shouldAutoOpenMobileAssistantOnboarding(params: {
   lifecycleLegacyFallback: boolean;
   configLoaded: boolean;
   legacyOnboardingCompleted?: boolean;
+  server?: string | null;
+  inAssistantView?: boolean;
+  localDismissed?: boolean;
 }): boolean {
   if (!params.hydrated || !params.hasServer) return false;
+  if (params.inAssistantView === false || params.localDismissed === true) return false;
   if (!params.lifecycleServerSynced) return false;
+  if (params.server && isLocalAssistantOnboardingDismissed(params.server)) return false;
   if (params.lifecycle) {
     return shouldEnterAssistantOnboarding(params.lifecycle.onboarding, ASSISTANT_ONBOARDING_FLOW_VERSION);
   }

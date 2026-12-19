@@ -815,7 +815,23 @@ function isAntigravityGroupBar(bar: AgentQuotaBar): boolean {
 
 const CLAUDE_GPT_SECONDARY_LABEL_RE = /claude\s*(?:\/|&|\band\b)\s*gpt/i;
 const ANTIGRAVITY_SOURCE_RE = /^(?:agy|antigravity)(?:$|[/:_-])/i;
+const ANTIGRAVITY_PROVIDER_RE = /(?:^|[-_/:])(?:agy|antigravity)(?:$|[-_/:])/i;
+const ANTIGRAVITY_SECONDARY_TOKEN_RE = /(?:^|[^a-z0-9])(?:claude|gpt|anthropic|openai|3p|third[\s_-]?party)(?:$|[^a-z0-9])/i;
 const GEMINI_LABEL_RE = /\bgemini\b/i;
+
+function isStalePostResetExhaustedBar(
+  remainPct: number,
+  resetAt: number | undefined,
+  nowMs: number,
+): boolean {
+  return (
+    remainPct <= PCT_MIN &&
+    typeof resetAt === "number" &&
+    Number.isFinite(resetAt) &&
+    resetAt > 0 &&
+    resetAt <= nowMs
+  );
+}
 
 function isLegacySecondaryAntigravityBar(
   bar:
@@ -825,6 +841,7 @@ function isLegacySecondaryAntigravityBar(
         sourceId?: string;
         originProvider?: string;
         provider?: string;
+        note?: string;
       }
     | null
     | undefined,
@@ -836,11 +853,35 @@ function isLegacySecondaryAntigravityBar(
   }
   const originLow = normalizeSourceKey(bar.originProvider);
   const sourceRaw = normalizeSourceKey(bar.source ?? bar.sourceId);
-  const isAgyOrigin =
+  const providerLow = typeof bar.provider === "string" ? bar.provider.trim().toLowerCase() : "";
+  const noteLow = typeof bar.note === "string" ? bar.note.trim().toLowerCase() : "";
+  const isAgySourceOrOrigin =
     originLow === "antigravity" ||
     originLow === "agy" ||
     ANTIGRAVITY_SOURCE_RE.test(sourceRaw);
-  if (isAgyOrigin && !GEMINI_LABEL_RE.test(label)) {
+  const isAgyProvider =
+    providerLow.includes("antigravity") ||
+    ANTIGRAVITY_PROVIDER_RE.test(providerLow);
+  const isAgyNote = noteLow.includes("antigravity") || /\bagy\b/.test(noteLow);
+
+  // Compound Antigravity third-party provider IDs (e.g. `antigravity-claude`, `antigravity-gpt`, `antigravity-3p`)
+  // from ANY source (`agy`, `omp`, `pi`, legacy `hostd`) are always secondary.
+  if (isAgyProvider && ANTIGRAVITY_SECONDARY_TOKEN_RE.test(providerLow)) {
+    return true;
+  }
+  // Any Antigravity-origin bar (including `provider: "google-antigravity"` via `omp`/`pi`)
+  // whose label or note names a non-Gemini third-party pool (`claude`, `gpt`, `3p`, etc.) is secondary.
+  if ((isAgySourceOrOrigin || isAgyProvider || isAgyNote) && label && !GEMINI_LABEL_RE.test(label)) {
+    if (ANTIGRAVITY_SECONDARY_TOKEN_RE.test(label)) {
+      return true;
+    }
+  }
+  if ((isAgySourceOrOrigin || isAgyProvider) && noteLow && !GEMINI_LABEL_RE.test(label)) {
+    if (CLAUDE_GPT_SECONDARY_LABEL_RE.test(noteLow) || /(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])/i.test(noteLow)) {
+      return true;
+    }
+  }
+  if (isAgySourceOrOrigin && !GEMINI_LABEL_RE.test(label)) {
     return true;
   }
   return false;
@@ -1604,6 +1645,11 @@ export function evaluateQuotaAlerts(
 
     const usedPct = roundTenths(clampPct(bar.usedPct));
     const remainPct = roundTenths(clampPct(PCT_MAX - usedPct));
+    const resetAt =
+      typeof bar.resetAt === "number" && Number.isFinite(bar.resetAt) && bar.resetAt > 0
+        ? bar.resetAt
+        : undefined;
+    if (isStalePostResetExhaustedBar(remainPct, resetAt, effectiveNow)) continue;
     const severity = classifyQuotaAlertSeverity(remainPct, thresholds);
     if (!severity) continue;
 
@@ -1625,10 +1671,6 @@ export function evaluateQuotaAlerts(
     const hostNames = hostName ? [hostName] : undefined;
     const win = classifyQuotaWindow(bar.label);
     const windowLabel = resolveAlertWindowLabel(bar.label, win);
-    const resetAt =
-      typeof bar.resetAt === "number" && Number.isFinite(bar.resetAt) && bar.resetAt > 0
-        ? bar.resetAt
-        : undefined;
     const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
     const windowMinutes = inferQuotaWindowMinutes(bar);
     const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
@@ -1861,8 +1903,11 @@ export function groupHostQuotasForStatusBar(
       const hostId = normalizeHostField(entry.bar.hostId);
       const hostName = normalizeHostField(entry.bar.hostName);
       const hostNames = hostName ? [hostName] : undefined;
+      const stalePostResetExhausted = isStalePostResetExhaustedBar(remainPct, resetAt, effectiveNow);
       const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
-      const alertSeverity = classifyQuotaAlertSeverity(remainPct, thresholds);
+      const alertSeverity = stalePostResetExhausted
+        ? null
+        : classifyQuotaAlertSeverity(remainPct, thresholds);
       const cleanLabel = (entry.bar.label ?? "").trim() || entry.win.tooltipLabel;
       const windowShort = resolveGroupBarWindowShort(
         bucket.descriptor.id,
@@ -1871,7 +1916,7 @@ export function groupHostQuotasForStatusBar(
         entry.win,
       );
 
-      const barStale = Boolean((entry.bar as { stale?: boolean }).stale);
+      const barStale = Boolean((entry.bar as { stale?: boolean }).stale) || stalePostResetExhausted;
       const focusTier =
         entry.bar.focusTier === "primary" || entry.bar.focusTier === "secondary"
           ? entry.bar.focusTier
@@ -2518,8 +2563,11 @@ export function aggregateMultiHostQuotas(
         const resetAt = rec.bar.resetAt;
         const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
         const windowMinutes = inferQuotaWindowMinutes(rec.bar);
+        const stalePostResetExhausted = isStalePostResetExhaustedBar(remainPct, resetAt, effectiveNow);
         const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
-        const alertSeverity = classifyQuotaAlertSeverity(remainPct, thresholds);
+        const alertSeverity = stalePostResetExhausted
+          ? null
+          : classifyQuotaAlertSeverity(remainPct, thresholds);
         const cleanLabel = (rec.bar.label ?? "").trim() || rec.win.tooltipLabel;
         const windowShort = resolveGroupBarWindowShort(
           baseId,
@@ -2528,7 +2576,7 @@ export function aggregateMultiHostQuotas(
           rec.win,
         );
 
-        const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale);
+        const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale) || stalePostResetExhausted;
         const rawFocusTier =
           rec.bar.focusTier === "primary" || rec.bar.focusTier === "secondary"
             ? rec.bar.focusTier
@@ -2644,6 +2692,7 @@ export function aggregateMultiHostQuotas(
   for (let idx = 0; idx < mergedRecords.length; idx += 1) {
     const rec = mergedRecords[idx]!;
     if (!includeSecondary && !isPrimaryQuotaBar(rec.bar)) continue;
+    if (isStalePostResetExhaustedBar(rec.remainPct, rec.bar.resetAt, effectiveNow)) continue;
     const severity = classifyQuotaAlertSeverity(rec.remainPct, thresholds);
     if (!severity) continue;
 
@@ -3479,10 +3528,19 @@ function classifyStatusChipWindowKind(bar: HostQuotaGroupBar): {
   return { kind: "other", tag: rawShort || "窗口" };
 }
 
+function isStalePostResetGroupBar(bar: HostQuotaGroupBar): boolean {
+  return bar.stale === true && bar.remainPct <= PCT_MIN && bar.resetText === "即将重置";
+}
+
 function shouldPreferTighterWindowBar(
   current: HostQuotaGroupBar,
   candidate: HostQuotaGroupBar,
 ): boolean {
+  const curStaleReset = isStalePostResetGroupBar(current);
+  const candStaleReset = isStalePostResetGroupBar(candidate);
+  if (curStaleReset !== candStaleReset) {
+    return curStaleReset;
+  }
   if (candidate.remainPct !== current.remainPct) {
     return candidate.remainPct < current.remainPct;
   }
@@ -3543,6 +3601,7 @@ export function selectStatusChipWindows(
   return selected.map(([kind, { tag, bar }]) => {
     const remainPct = roundTenths(clampPct(bar.remainPct));
     const usedPct = roundTenths(clampPct(bar.usedPct));
+    const stalePostReset = isStalePostResetGroupBar(bar);
     return {
       kind,
       tag,
@@ -3551,7 +3610,7 @@ export function selectStatusChipWindows(
       usedPct,
       remainText: bar.remainText || formatPctClean(remainPct),
       tone: toneForMinRemain(remainPct),
-      exhausted: remainPct <= 0 || Math.round(remainPct) <= 0,
+      exhausted: !stalePostReset && (remainPct <= 0 || Math.round(remainPct) <= 0),
       resetText: bar.resetText || "",
       alertSeverity: bar.alertSeverity,
     };

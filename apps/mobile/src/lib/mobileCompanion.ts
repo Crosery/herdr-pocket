@@ -99,13 +99,268 @@ export function normalizeMobileThinkingLabel(label?: string | null): string {
   return clean;
 }
 
+export const DEFAULT_MOBILE_LIVE_PLANNING_LABEL = "正在分析结果并规划下一步…";
+export const DEFAULT_MOBILE_LIVE_FOOTER_LABEL = "正在思考并执行…";
+
 /**
- * Formats the collapsible ChatUI-parity execution chain header shown ABOVE an assistant reply.
+ * Formats elapsed active-turn time on Mobile (`0s`, `12s`, `1m 05s`).
  */
-export function formatMobileExecStepsSummary(steps: readonly string[]): string {
-  if (steps.length === 0) return "";
+export function formatMobileLiveElapsed(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return `${mins}m ${secs}s`;
+}
+
+/**
+ * Normalizes the live planning / execution phase label shown on Mobile during active turns.
+ */
+export function normalizeMobileLivePhaseLabel(
+  label?: string | null,
+  fallback = DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
+): string {
+  const clean = (label ?? "").trim();
+  if (!clean || TERSE_THINKING_LABELS.has(clean.replace(/[…\.]+$/, ""))) {
+    return fallback;
+  }
+  return clean;
+}
+
+/**
+ * Determines whether a Mobile assistant chat item is actively in-flight (explicitly streaming
+ * or the latest pending assistant message while `busy` is true).
+ */
+export function resolveMobileAssistantTurnActive(
+  item: {
+    role?: string;
+    streaming?: boolean;
+    error?: boolean;
+    action?: unknown;
+    notice?: unknown;
+    via?: string;
+  },
+  opts?: { busy?: boolean; isLatestPending?: boolean },
+): boolean {
+  if (
+    item.role !== "assistant" ||
+    item.error ||
+    item.action ||
+    item.notice ||
+    item.via === "voice"
+  ) {
+    return false;
+  }
+  return Boolean(item.streaming) || Boolean(opts?.busy && opts?.isLatestPending);
+}
+
+/**
+ * Formats the collapsible compact execution stream header shown ABOVE an assistant reply.
+ * NEVER renders past-tense `已执行` while `opts.isTurnActive === true`.
+ */
+export function formatMobileExecStepsSummary(
+  steps: readonly string[],
+  opts?: {
+    isTurnActive?: boolean;
+    runningTitle?: string | null;
+    busyLabel?: string | null;
+    totalCount?: number;
+  },
+): string {
+  const count = opts?.totalCount ?? steps.length;
+  if (count === 0) return "";
+  if (opts?.runningTitle) {
+    return `正在调用工具 · ${opts.runningTitle.trim()}`;
+  }
+  if (opts?.isTurnActive) {
+    const planning = normalizeMobileLivePhaseLabel(opts.busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL);
+    return `已调用工具，正在思考下一步 · ${planning}`;
+  }
   const latest = (steps[steps.length - 1] ?? "").trim();
-  return latest ? `已执行 ${steps.length} 步 · ${latest}` : `已执行 ${steps.length} 步`;
+  return latest ? `已执行 ${count} 步 · ${latest}` : `已执行 ${count} 步`;
+}
+
+/**
+ * Formats the live bottom phase text for Mobile's compact execution stream viewport.
+ */
+export function formatMobileExecFooterPhase(opts: {
+  isTurnActive: boolean;
+  hasRunningStep: boolean;
+  totalCount: number;
+  elapsedMs?: number;
+}): string {
+  if (opts.isTurnActive) {
+    const dur = formatMobileLiveElapsed(Math.max(1000, opts.elapsedMs ?? 1000));
+    return opts.hasRunningStep ? `调用工具中，用时 ${dur} …` : `深度推演中，用时 ${dur} …`;
+  }
+  return `已完成，共 ${Math.max(1, opts.totalCount)} 步`;
+}
+
+export const MOBILE_THINKING_PREVIEW_MAX_CHARS = 96;
+
+export interface MobileTraceStepInput {
+  id: string;
+  title: string;
+  kind?: string;
+  status: "running" | "done" | "error";
+  detail?: string;
+  content?: string;
+  startedAt?: number;
+  durationMs?: number;
+}
+
+export interface MobileTraceTimelineEntry {
+  id: string;
+  kind: "thinking" | "tool";
+  title: string;
+  preview: string;
+  fullText: string;
+  status: "running" | "done" | "error";
+  expandable: boolean;
+}
+
+export interface MobileTraceTimelineSummary {
+  entries: MobileTraceTimelineEntry[];
+  hasInterleavedThinking: boolean;
+  toolLabels: string[];
+  toolCount: number;
+  thinkingCount: number;
+  runningToolTitle: string | null;
+  hasRunningThinking: boolean;
+  showTailPlanning: boolean;
+}
+
+function clipMobilePreview(raw: string, maxChars = MOBILE_THINKING_PREVIEW_MAX_CHARS): string {
+  const singleLine = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  const compact = (singleLine ?? raw).replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
+}
+
+/**
+ * Returns true when `traceSteps` already includes chronological interleaved thinking segments.
+ */
+export function hasMobileInterleavedThinking(
+  traceSteps?: readonly MobileTraceStepInput[] | null,
+): boolean {
+  return Boolean(traceSteps?.some((s) => s.kind === "thinking"));
+}
+
+/**
+ * Builds the exact chronological interleaved thinking + tool timeline for Mobile's
+ * compact execution trace viewport, suppressing the legacy squashed top `thinking` block
+ * whenever `traceSteps` already carries interleaved `kind === "thinking"` segments.
+ */
+export function buildMobileInterleavedTraceTimeline(params: {
+  steps: readonly string[];
+  traceSteps?: readonly MobileTraceStepInput[];
+  thinking?: string;
+  isTurnActive?: boolean;
+  formatStep?: (raw: string) => string;
+}): MobileTraceTimelineSummary {
+  const formatStep = params.formatStep ?? ((raw: string) => raw.trim());
+  const traceSteps = params.traceSteps ?? [];
+  const hasStructured = traceSteps.length > 0;
+  const cleanThinking = (params.thinking ?? "").trim();
+  const hasInterleavedThinking = hasMobileInterleavedThinking(traceSteps);
+  const isTurnActive = Boolean(params.isTurnActive);
+
+  const entries: MobileTraceTimelineEntry[] = [];
+  const toolLabels: string[] = [];
+  let thinkingCount = 0;
+  let runningToolTitle: string | null = null;
+  let hasRunningThinking = false;
+
+  if (cleanThinking && !hasInterleavedThinking) {
+    const runningNonThinking = traceSteps.some((s) => s.kind !== "thinking" && s.status === "running");
+    const isThinkingRunning = Boolean(isTurnActive && !runningNonThinking && !hasStructured && params.steps.length === 0);
+    thinkingCount += 1;
+    if (isThinkingRunning) hasRunningThinking = true;
+    entries.push({
+      id: "legacy-thinking",
+      kind: "thinking",
+      title: isThinkingRunning ? "思考中…" : "思考过程",
+      preview: clipMobilePreview(cleanThinking),
+      fullText: cleanThinking,
+      status: isThinkingRunning ? "running" : "done",
+      expandable: true,
+    });
+  }
+
+  if (hasStructured) {
+    for (const st of traceSteps) {
+      if (st.kind === "thinking") {
+        const fullText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
+        const preview = clipMobilePreview((st.detail ?? "").trim() || fullText);
+        const isRunning = st.status === "running";
+        thinkingCount += 1;
+        if (isRunning) hasRunningThinking = true;
+        entries.push({
+          id: st.id,
+          kind: "thinking",
+          title: isRunning ? "思考中…" : "思考过程",
+          preview,
+          fullText,
+          status: st.status,
+          expandable: Boolean(fullText),
+        });
+      } else {
+        const label = formatStep(st.title);
+        const detail = (st.detail ?? "").trim();
+        toolLabels.push(label);
+        if (st.status === "running" && !runningToolTitle) {
+          runningToolTitle = label;
+        }
+        entries.push({
+          id: st.id,
+          kind: "tool",
+          title: label,
+          preview: detail ? clipMobilePreview(detail) : "",
+          fullText: detail,
+          status: st.status,
+          expandable: Boolean(detail),
+        });
+      }
+    }
+  } else {
+    const grouped: Array<{ label: string; count: number }> = [];
+    for (const raw of params.steps) {
+      const label = formatStep(raw);
+      toolLabels.push(label);
+      const prev = grouped[grouped.length - 1];
+      if (prev && prev.label === label) prev.count += 1;
+      else grouped.push({ label, count: 1 });
+    }
+    grouped.forEach((g, idx) => {
+      const title = g.count > 1 ? `${g.label} ×${g.count}` : g.label;
+      entries.push({
+        id: `legacy-${idx}:${g.label}`,
+        kind: "tool",
+        title,
+        preview: "",
+        fullText: "",
+        status: "done",
+        expandable: false,
+      });
+    });
+  }
+
+  const showTailPlanning = Boolean(isTurnActive && !runningToolTitle && !hasRunningThinking);
+
+  return {
+    entries,
+    hasInterleavedThinking,
+    toolLabels,
+    toolCount: toolLabels.length,
+    thinkingCount,
+    runningToolTitle,
+    hasRunningThinking,
+    showTailPlanning,
+  };
 }
 
 /**

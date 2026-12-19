@@ -23,7 +23,9 @@ import {
   deriveTeaIdentityId,
   deterministicTeaDmRoomId,
   normalizeTeaAccountId,
+  normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
   verifyTeaDeviceBindProof,
@@ -60,6 +62,8 @@ interface IdentityRow {
   display_name: string;
   avatar_id: string | null;
   status_text: string | null;
+  specialties_json: string | null;
+  bio: string | null;
   sign_public_key: string;
   dh_public_key: string;
   fingerprint: string;
@@ -113,9 +117,37 @@ interface RoomMemberRow {
   sender_key_wraps_json: string;
   display_name: string;
   avatar_id: string | null;
+  specialties_json: string | null;
+  bio: string | null;
   sign_public_key: string;
   dh_public_key: string;
   fingerprint: string;
+}
+
+export interface TeaPeerConsultRecord {
+  consultId: string;
+  roomId: string;
+  requesterIdentityId: string;
+  requesterDisplayName: string;
+  targetIdentityId: string;
+  targetDisplayName: string;
+  question: string;
+  reply: string | null;
+  status: "pending" | "answered";
+  createdAt: number;
+  repliedAt: number | null;
+}
+
+interface ConsultRow {
+  consult_id: string;
+  room_id: string;
+  requester_identity_id: string;
+  target_identity_id: string;
+  question: string;
+  reply: string | null;
+  status: string;
+  created_at: number;
+  replied_at: number | null;
 }
 
 interface MessageRow {
@@ -248,14 +280,30 @@ export class TeaStore {
         UNIQUE (room_id, msg_id)
       );
       CREATE INDEX IF NOT EXISTS tea_messages_expires ON tea_messages (expires_at);
+
+      CREATE TABLE IF NOT EXISTS tea_consults (
+        consult_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        requester_identity_id TEXT NOT NULL,
+        target_identity_id TEXT NOT NULL,
+        question TEXT NOT NULL,
+        reply TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        replied_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS tea_consults_participants ON tea_consults (requester_identity_id, target_identity_id, created_at);
     `);
 
-    // Idempotent schema migrations for databases created before kdf/handshake_mac columns existed.
+    // Idempotent schema migrations for databases created before kdf/handshake_mac/profile columns existed.
     this.ensureColumn("tea_device_vault", "kdf", "TEXT NOT NULL DEFAULT 'pbkdf2-sha256'");
     this.ensureColumn("tea_device_vault", "kdf_iterations", `INTEGER NOT NULL DEFAULT ${TEA_VAULT_PBKDF2_ITERATIONS}`);
     this.ensureColumn("tea_invites", "handshake_mac", "TEXT NOT NULL DEFAULT ''");
     // User-authored personal status / signature line (Wave 7 real user profile).
     this.ensureColumn("tea_identities", "status_text", "TEXT NOT NULL DEFAULT ''");
+    // Public privacy-safe capability card for Assistant Social Consultation Circle.
+    this.ensureColumn("tea_identities", "specialties_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("tea_identities", "bio", "TEXT NOT NULL DEFAULT ''");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -281,13 +329,27 @@ export class TeaStore {
     }
   }
 
+  private parseSpecialtiesJson(raw: string | null | undefined): string[] {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return normalizeTeaSpecialties(parsed) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   private mapIdentity(row: IdentityRow): TeaPublicIdentity {
+    const specialties = this.parseSpecialtiesJson(row.specialties_json);
+    const bio = row.bio ? normalizeTeaBio(row.bio) : "";
     return {
       identityId: row.identity_id,
       accountId: row.account_id,
       displayName: row.display_name,
       ...(row.avatar_id ? { avatarId: row.avatar_id } : {}),
       ...(row.status_text ? { statusText: row.status_text } : {}),
+      ...(specialties.length > 0 ? { specialties } : {}),
+      ...(bio ? { bio } : {}),
       signPublicKey: row.sign_public_key,
       dhPublicKey: row.dh_public_key,
       fingerprint: row.fingerprint,
@@ -381,6 +443,8 @@ export class TeaStore {
     fallbackDisplayName?: string;
     avatarId?: string;
     statusText?: string;
+    specialties?: string[];
+    bio?: string;
     signPublicKey: string;
     dhPublicKey: string;
     proofSignature: string;
@@ -409,6 +473,9 @@ export class TeaStore {
     const insertName =
       explicitName || normalizeTeaTitle(params.fallbackDisplayName) || TEA_FALLBACK_DISPLAY_NAME;
     const statusText = params.statusText !== undefined ? normalizeTeaStatusText(params.statusText) : null;
+    const specialtiesJson =
+      params.specialties !== undefined ? JSON.stringify(normalizeTeaSpecialties(params.specialties) ?? []) : null;
+    const bio = params.bio !== undefined ? normalizeTeaBio(params.bio) : null;
     const avatarId = typeof params.avatarId === "string" && params.avatarId.trim() ? params.avatarId.trim().slice(0, 64) : null;
     const fingerprint = computeTeaFingerprint(params.signPublicKey, params.dhPublicKey);
     const now = Date.now();
@@ -422,16 +489,17 @@ export class TeaStore {
           .prepare(
             `UPDATE tea_identities
              SET display_name = COALESCE(?, display_name), avatar_id = COALESCE(?, avatar_id),
-                 status_text = COALESCE(?, status_text), updated_at = ?
+                 status_text = COALESCE(?, status_text), specialties_json = COALESCE(?, specialties_json),
+                 bio = COALESCE(?, bio), updated_at = ?
              WHERE identity_id = ?`,
           )
-          .run(explicitName, avatarId, statusText, now, identityId);
+          .run(explicitName, avatarId, statusText, specialtiesJson, bio, now, identityId);
       } else {
         this.db
           .prepare(
             `INSERT INTO tea_identities
-             (identity_id, account_id, display_name, avatar_id, status_text, sign_public_key, dh_public_key, fingerprint, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (identity_id, account_id, display_name, avatar_id, status_text, specialties_json, bio, sign_public_key, dh_public_key, fingerprint, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             identityId,
@@ -439,6 +507,8 @@ export class TeaStore {
             insertName,
             avatarId,
             statusText ?? "",
+            specialtiesJson ?? "[]",
+            bio ?? "",
             params.signPublicKey,
             params.dhPublicKey,
             fingerprint,
@@ -482,16 +552,27 @@ export class TeaStore {
     if (!patch) {
       throw new TeaHttpError(400, "invalid_profile", "请填写有效的显示名称、个人状态或内置头像");
     }
+    const specialtiesJson = patch.specialties !== undefined ? JSON.stringify(patch.specialties) : null;
+    const bio = patch.bio !== undefined ? patch.bio : null;
     const now = Date.now();
     return this.runInTx(() => {
       this.db
         .prepare(
           `UPDATE tea_identities
            SET display_name = COALESCE(?, display_name), avatar_id = COALESCE(?, avatar_id),
-               status_text = COALESCE(?, status_text), updated_at = ?
+               status_text = COALESCE(?, status_text), specialties_json = COALESCE(?, specialties_json),
+               bio = COALESCE(?, bio), updated_at = ?
            WHERE identity_id = ?`,
         )
-        .run(patch.displayName ?? null, patch.avatarId ?? null, patch.statusText ?? null, now, caller.identityId);
+        .run(
+          patch.displayName ?? null,
+          patch.avatarId ?? null,
+          patch.statusText ?? null,
+          specialtiesJson,
+          bio,
+          now,
+          caller.identityId,
+        );
       const row = this.db
         .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
         .get(caller.identityId) as unknown as IdentityRow;
@@ -623,7 +704,7 @@ export class TeaStore {
     const memberRows = this.db
       .prepare(
         `SELECT m.room_id, m.identity_id, m.role, m.joined_at, m.left_at, m.key_epoch, m.sender_key_wraps_json,
-                i.display_name, i.avatar_id, i.sign_public_key, i.dh_public_key, i.fingerprint
+                i.display_name, i.avatar_id, i.specialties_json, i.bio, i.sign_public_key, i.dh_public_key, i.fingerprint
          FROM tea_room_members m
          JOIN tea_identities i ON i.identity_id = m.identity_id
          WHERE m.room_id = ?
@@ -662,10 +743,14 @@ export class TeaStore {
           // ignore corrupted json
         }
       }
+      const specialties = this.parseSpecialtiesJson(m.specialties_json);
+      const bio = m.bio ? normalizeTeaBio(m.bio) : "";
       return {
         identityId: m.identity_id,
         displayName: m.display_name,
         ...(m.avatar_id ? { avatarId: m.avatar_id } : {}),
+        ...(specialties.length > 0 ? { specialties } : {}),
+        ...(bio ? { bio } : {}),
         signPublicKey: m.sign_public_key,
         dhPublicKey: m.dh_public_key,
         fingerprint: m.fingerprint,
@@ -703,7 +788,7 @@ export class TeaStore {
     const peerRows = this.db
       .prepare(
         `SELECT p.peer_identity_id, p.pinned, p.status, p.created_at, p.updated_at,
-                i.display_name, i.avatar_id, i.status_text, i.sign_public_key, i.dh_public_key, i.fingerprint
+                i.display_name, i.avatar_id, i.status_text, i.specialties_json, i.bio, i.sign_public_key, i.dh_public_key, i.fingerprint
          FROM tea_peers p
          JOIN tea_identities i ON i.identity_id = p.peer_identity_id
          WHERE p.owner_identity_id = ?
@@ -718,24 +803,32 @@ export class TeaStore {
       display_name: string;
       avatar_id: string | null;
       status_text: string | null;
+      specialties_json: string | null;
+      bio: string | null;
       sign_public_key: string;
       dh_public_key: string;
       fingerprint: string;
     }>;
 
-    const peers: TeaPeerView[] = peerRows.map((p) => ({
-      peerIdentityId: p.peer_identity_id,
-      displayName: p.display_name,
-      ...(p.avatar_id ? { avatarId: p.avatar_id } : {}),
-      ...(p.status_text ? { statusText: p.status_text } : {}),
-      signPublicKey: p.sign_public_key,
-      dhPublicKey: p.dh_public_key,
-      fingerprint: p.fingerprint,
-      pinned: Boolean(p.pinned),
-      status: p.status,
-      createdAt: p.created_at,
-      updatedAt: p.updated_at,
-    }));
+    const peers: TeaPeerView[] = peerRows.map((p) => {
+      const specialties = this.parseSpecialtiesJson(p.specialties_json);
+      const bio = p.bio ? normalizeTeaBio(p.bio) : "";
+      return {
+        peerIdentityId: p.peer_identity_id,
+        displayName: p.display_name,
+        ...(p.avatar_id ? { avatarId: p.avatar_id } : {}),
+        ...(p.status_text ? { statusText: p.status_text } : {}),
+        ...(specialties.length > 0 ? { specialties } : {}),
+        ...(bio ? { bio } : {}),
+        signPublicKey: p.sign_public_key,
+        dhPublicKey: p.dh_public_key,
+        fingerprint: p.fingerprint,
+        pinned: Boolean(p.pinned),
+        status: p.status,
+        createdAt: p.created_at,
+        updatedAt: p.updated_at,
+      };
+    });
 
     const roomRows = this.db
       .prepare(
@@ -1303,5 +1396,177 @@ export class TeaStore {
       lastSeq: room.last_seq,
       hasMore,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Assistant-to-Assistant Social Consultation Circle Queries & Persistence
+  // -------------------------------------------------------------------------
+
+  hasAnyPeers(): boolean {
+    const row = this.db.prepare("SELECT 1 AS ok FROM tea_peers LIMIT 1").get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  getPrimaryIdentity(): TeaPublicIdentity | null {
+    const row = this.db
+      .prepare("SELECT * FROM tea_identities ORDER BY created_at ASC LIMIT 1")
+      .get() as IdentityRow | undefined;
+    return row ? this.mapIdentity(row) : null;
+  }
+
+  listPeersForIdentity(
+    ownerIdentityId: string,
+    onlineDeviceIds?: ReadonlySet<string>,
+  ): Array<{
+    peerIdentityId: string;
+    displayName: string;
+    online: boolean;
+    statusText?: string;
+    specialties: string[];
+    bio?: string;
+    roomId: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT p.peer_identity_id, i.display_name, i.status_text, i.specialties_json, i.bio
+         FROM tea_peers p
+         JOIN tea_identities i ON i.identity_id = p.peer_identity_id
+         WHERE p.owner_identity_id = ?
+         ORDER BY p.pinned DESC, p.updated_at DESC`,
+      )
+      .all(ownerIdentityId) as Array<{
+      peer_identity_id: string;
+      display_name: string;
+      status_text: string | null;
+      specialties_json: string | null;
+      bio: string | null;
+    }>;
+
+    return rows.map((r) => {
+      const devices = this.devicesForIdentities([r.peer_identity_id]);
+      const online = onlineDeviceIds
+        ? devices.some((d) => onlineDeviceIds.has(d))
+        : devices.length > 0;
+      const specialties = this.parseSpecialtiesJson(r.specialties_json);
+      const bio = r.bio ? normalizeTeaBio(r.bio) : "";
+      return {
+        peerIdentityId: r.peer_identity_id,
+        displayName: r.display_name,
+        online,
+        ...(r.status_text ? { statusText: r.status_text } : {}),
+        specialties,
+        ...(bio ? { bio } : {}),
+        roomId: deterministicTeaDmRoomId(ownerIdentityId, r.peer_identity_id),
+      };
+    });
+  }
+
+  private mapConsult(row: ConsultRow): TeaPeerConsultRecord {
+    const reqId = this.getIdentityById(row.requester_identity_id);
+    const tgtId = this.getIdentityById(row.target_identity_id);
+    return {
+      consultId: row.consult_id,
+      roomId: row.room_id,
+      requesterIdentityId: row.requester_identity_id,
+      requesterDisplayName: reqId?.displayName ?? "茶友",
+      targetIdentityId: row.target_identity_id,
+      targetDisplayName: tgtId?.displayName ?? "茶友",
+      question: row.question,
+      reply: row.reply,
+      status: row.status === "answered" ? "answered" : "pending",
+      createdAt: row.created_at,
+      repliedAt: row.replied_at,
+    };
+  }
+
+  createPeerConsult(params: {
+    requesterIdentityId: string;
+    targetIdentityId: string;
+    question: string;
+  }): { record: TeaPeerConsultRecord; targetDevices: string[]; requesterDevices: string[] } {
+    const requester = this.getIdentityById(params.requesterIdentityId);
+    const target = this.getIdentityById(params.targetIdentityId);
+    if (!requester || !target) {
+      throw new TeaHttpError(404, "peer_not_found", "未找到对应的茶会好友");
+    }
+    const peerLink = this.db
+      .prepare("SELECT 1 AS ok FROM tea_peers WHERE owner_identity_id = ? AND peer_identity_id = ?")
+      .get(requester.identityId, target.identityId) as { ok: number } | undefined;
+    if (!peerLink) {
+      throw new TeaHttpError(403, "not_peer", "只能向已添加的茶会好友发起请教");
+    }
+    const cleanQ = params.question.trim().slice(0, 2000);
+    if (!cleanQ) {
+      throw new TeaHttpError(400, "invalid_question", "请教问题不能为空");
+    }
+    const now = Date.now();
+    const consultId = `tc_${bytesToBase64Url(randomBytes(12))}`;
+    const roomId = deterministicTeaDmRoomId(requester.identityId, target.identityId);
+    this.db
+      .prepare(
+        `INSERT INTO tea_consults
+         (consult_id, room_id, requester_identity_id, target_identity_id, question, reply, status, created_at, replied_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'pending', ?, NULL)`,
+      )
+      .run(consultId, roomId, requester.identityId, target.identityId, cleanQ, now);
+    const row = this.db
+      .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
+      .get(consultId) as unknown as ConsultRow;
+    return {
+      record: this.mapConsult(row),
+      targetDevices: this.devicesForIdentities([target.identityId]),
+      requesterDevices: this.devicesForIdentities([requester.identityId]),
+    };
+  }
+
+  answerPeerConsult(
+    consultId: string,
+    responderIdentityId: string,
+    reply: string,
+  ): { record: TeaPeerConsultRecord; notifyDevices: string[] } {
+    const existing = this.db
+      .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
+      .get(consultId) as ConsultRow | undefined;
+    if (!existing) {
+      throw new TeaHttpError(404, "consult_not_found", "未找到该请教记录");
+    }
+    if (existing.target_identity_id !== responderIdentityId) {
+      throw new TeaHttpError(403, "forbidden", "仅受邀方可以回复该请教");
+    }
+    const cleanReply = reply.trim().slice(0, 2000);
+    if (!cleanReply) {
+      throw new TeaHttpError(400, "invalid_reply", "回复内容不能为空");
+    }
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE tea_consults SET reply = ?, status = 'answered', replied_at = ? WHERE consult_id = ?")
+      .run(cleanReply, now, consultId);
+    const updated = this.db
+      .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
+      .get(consultId) as unknown as ConsultRow;
+    return {
+      record: this.mapConsult(updated),
+      notifyDevices: this.devicesForIdentities([existing.requester_identity_id, existing.target_identity_id]),
+    };
+  }
+
+  getPeerConsult(consultId: string): TeaPeerConsultRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
+      .get(consultId) as ConsultRow | undefined;
+    return row ? this.mapConsult(row) : null;
+  }
+
+  listPeerConsultsForIdentity(identityId: string, limit = 50): TeaPeerConsultRecord[] {
+    const safeLimit = Math.max(1, Math.min(limit, 200));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tea_consults
+         WHERE requester_identity_id = ? OR target_identity_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(identityId, identityId, safeLimit) as unknown as ConsultRow[];
+    return rows.map((r) => this.mapConsult(r));
   }
 }

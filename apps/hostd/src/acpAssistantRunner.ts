@@ -11,6 +11,7 @@ import {
   isDangerousToolForFullAuto,
   pickAutoAllowOptionId,
 } from "./acpToolPolicy.ts";
+import { extractAcpToolStepMeta, mergeAcpToolStep } from "./acpToolStepMeta.ts";
 export { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId };
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
@@ -235,7 +236,14 @@ export interface AcpRunnerDeps {
   sessions?: readonly AcpSavedSession[];
   onSessionsChange?: (sessions: AcpSavedSession[]) => void;
 }
-export interface AcpToolStep { toolCallId: string; title?: string; kind?: string; status?: string }
+export interface AcpToolStep {
+  toolCallId: string;
+  title?: string;
+  kind?: string;
+  status?: string;
+  detail?: string;
+  toolName?: string;
+}
 export interface AcpStatus {
   type: "attempt" | "cooldown" | "fallback" | "ready" | "update" | "permission_required" | "done";
   harness: AcpHarnessId;
@@ -914,17 +922,32 @@ class AcpWire {
   private fragments: Buffer[] = [];
   private bytes = 0;
   private killTimer?: NodeJS.Timeout;
+  private spawned = false;
+  private readonly spawnListeners: Array<() => void> = [];
 
   constructor(child: ChildProcessWithoutNullStreams, limits: Limits) {
     this.child = child;
     this.limits = limits;
-    const failed = () => this.stop(new Failure("process_exit"));
+    const markSpawned = () => {
+      if (this.spawned) return;
+      this.spawned = true;
+      const listeners = this.spawnListeners.splice(0);
+      for (const fn of listeners) fn();
+    };
+    const failed = () => {
+      markSpawned();
+      this.stop(new Failure("process_exit"));
+    };
+    child.once("spawn", markSpawned);
     this.closed = new Promise((done) => child.once("close", () => {
       failed();
       clearTimeout(this.killTimer);
       done();
     }));
-    child.once("error", () => this.stop(new Failure("harness_unavailable")));
+    child.once("error", () => {
+      markSpawned();
+      this.stop(new Failure("harness_unavailable"));
+    });
     child.once("exit", () => {
       failed();
       // A grandchild can still hold the stdio pipes after the group leader has exited.
@@ -933,8 +956,21 @@ class AcpWire {
     child.stdin.on("error", failed);
     child.stderr.on("error", failed).resume();
     child.stdout.on("error", failed).on("end", failed).on("data", (chunk: Buffer) => {
+      markSpawned();
       try { this.read(chunk); } catch { this.stop(new Failure("protocol_error")); }
     });
+  }
+
+  onSpawned(cb: () => void): () => void {
+    if (this.spawned || this.dead) {
+      cb();
+      return () => {};
+    }
+    this.spawnListeners.push(cb);
+    return () => {
+      const idx = this.spawnListeners.indexOf(cb);
+      if (idx >= 0) this.spawnListeners.splice(idx, 1);
+    };
   }
 
   private killGroup() {
@@ -1033,15 +1069,24 @@ class AcpWire {
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const abort = () => this.interrupt("cancelled", string(params.sessionId));
-      const timer = setTimeout(() => this.interrupt("timeout", string(params.sessionId)), timeoutMs);
+      let timer: NodeJS.Timeout | undefined;
+      let cancelSpawnHook = () => {};
+      let settled = false;
+      const armRpcTimer = () => {
+        if (settled || timer) return;
+        timer = setTimeout(() => this.interrupt("timeout", string(params.sessionId)), timeoutMs);
+      };
       this.pending = { id, method, finish: (error, value) => {
-        clearTimeout(timer);
+        settled = true;
+        cancelSpawnHook();
+        if (timer) clearTimeout(timer);
         signal.removeEventListener("abort", abort);
         this.pending = undefined;
         if (error) reject(error);
         else resolve(value ?? {});
       } };
       signal.addEventListener("abort", abort, { once: true });
+      cancelSpawnHook = this.onSpawned(armRpcTimer);
       this.send({ id, method, params });
     });
   }
@@ -1444,7 +1489,7 @@ async function probeCliModelsFallback(
 }
 
 function toolStep(tool: Json): AcpToolStep {
-  return { toolCallId: string(tool.toolCallId) ?? "", kind: string(tool.kind), title: string(tool.title), status: string(tool.status) };
+  return extractAcpToolStepMeta(tool);
 }
 
 function withinProject(path: unknown, cwd: string): boolean {
@@ -1479,6 +1524,8 @@ interface Turn {
   text: string;
   bytes: number;
   steps: string[];
+  toolStepsById: Map<string, AcpToolStep>;
+  recordedStepIds: Set<string>;
   unsafeToRetry: boolean;
   permission?: AcpToolStep;
   firstToken?: NodeJS.Timeout;
@@ -1828,11 +1875,21 @@ class AcpSession {
     } else if (kind === "tool_call" || kind === "tool_call_update") {
       clearTimeout(turn.firstToken);
       if (!safeTool(update, this.cwd)) turn.unsafeToRetry = true;
-      const step = toolStep(update);
-      if (step.title && turn.steps.length < this.wire.limits.maxSteps) {
-        turn.bytes += Buffer.byteLength(step.title);
+      const incoming = toolStep(update);
+      const stepId = incoming.toolCallId;
+      const step = mergeAcpToolStep(stepId ? turn.toolStepsById.get(stepId) : undefined, incoming);
+      if (stepId) {
+        turn.toolStepsById.set(stepId, step);
+      }
+      const stepLabel =
+        step.title && step.detail && !step.title.includes(step.detail)
+          ? `${step.title}: ${step.detail}`
+          : (step.title ?? step.toolName);
+      if (stepLabel && (!stepId || !turn.recordedStepIds.has(stepId)) && turn.steps.length < this.wire.limits.maxSteps) {
+        turn.bytes += Buffer.byteLength(stepLabel);
         if (turn.bytes > this.wire.limits.maxOutputBytes) return this.wire.interrupt("output_limit", this.sessionId);
-        turn.steps.push(step.title);
+        turn.steps.push(stepLabel);
+        if (stepId) turn.recordedStepIds.add(stepId);
       }
       turn.request.onToolStep?.(step);
     } else turn.notify({ type: "update", update: kind });
@@ -2059,10 +2116,17 @@ export class AcpAssistantRunner {
 
   /**
    * Dedicated bounded probe pool isolated from warm conversation slots.
-   * Starts the per-probe timeout at spawn time (when a probe worker acquires a slot),
-   * never while waiting in the queue.
+   * Starts the per-probe timeout at OS process spawn time (never while waiting in the queue
+   * or during pre-spawn process creation) and allows refreshing per-RPC-phase deadlines
+   * while clearing the watchdog before teardown (`session.close()`).
    */
-  private scheduleProbe<T>(timeoutMs: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private scheduleProbe<T>(
+    timeoutMs: number,
+    work: (
+      signal: AbortSignal,
+      deadline: { armOnSpawn: (wire: AcpWire) => void; reset: () => void; clear: () => void },
+    ) => Promise<T>,
+  ): Promise<T> {
     if (this.closing) return Promise.reject(new Failure("closed"));
     if (this.probeWaiting.length >= this.limits.maxProbeQueue && this.probeActive >= this.limits.maxProbeConcurrency) {
       return Promise.reject(new Failure("queue_full"));
@@ -2078,16 +2142,44 @@ export class AcpAssistantRunner {
           this.probeActive += 1;
           const controller = new AbortController();
           this.probeControllers.add(controller);
-          const timer = setTimeout(() => {
-            controller.abort(new Failure("timeout"));
-          }, timeoutMs);
-          timer.unref?.();
+          let timer: NodeJS.Timeout | undefined;
+          let cancelSpawnHook: (() => void) | undefined;
+          let cleared = false;
+          const clearTimer = () => {
+            cleared = true;
+            cancelSpawnHook?.();
+            cancelSpawnHook = undefined;
+            if (timer) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+          };
+          const armTimer = () => {
+            if (cleared || controller.signal.aborted) return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+              controller.abort(new Failure("timeout"));
+            }, timeoutMs);
+            timer.unref?.();
+          };
+          const deadline = {
+            armOnSpawn: (wire: AcpWire) => {
+              if (cleared || controller.signal.aborted) return;
+              cancelSpawnHook?.();
+              cancelSpawnHook = wire.onSpawned(armTimer);
+            },
+            reset: () => {
+              if (cleared || controller.signal.aborted) return;
+              armTimer();
+            },
+            clear: clearTimer,
+          };
           const task = Promise.resolve()
             .then(async () => {
               if (controller.signal.aborted) {
                 throw controller.signal.reason instanceof Failure ? controller.signal.reason : new Failure("cancelled");
               }
-              return work(controller.signal);
+              return work(controller.signal, deadline);
             })
             .catch((err) => {
               if (controller.signal.aborted && controller.signal.reason instanceof Failure) {
@@ -2100,7 +2192,7 @@ export class AcpAssistantRunner {
             })
             .then(done, reject)
             .finally(() => {
-              clearTimeout(timer);
+              clearTimer();
               this.probeControllers.delete(controller);
               this.probeRunning.delete(task);
               this.probeActive -= 1;
@@ -2223,11 +2315,13 @@ export class AcpAssistantRunner {
     const preResolved: PreparedHarnessLaunch = { resolved, env: launchEnv };
     const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
     let sessionOpenTransientFailure = false;
-    const probe = this.scheduleProbe(probeBudgetMs, async (signal) => {
+    const probe = this.scheduleProbe(probeBudgetMs, async (signal, deadline) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true, undefined, preResolved);
+      deadline.armOnSpawn(launched.wire);
       const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
       try {
         await session.initialize(signal, probeBudgetMs);
+        deadline.reset();
         info.available = true;
         info.probeStatus = "installed";
         info.version = session.version;
@@ -2252,6 +2346,7 @@ export class AcpAssistantRunner {
           }
         }
         if (!models.length && !cursorListed) {
+          deadline.reset();
           // Some adapters only reveal choices in session/new, others require login first.
           await session.open(signal, undefined, undefined, probeBudgetMs).catch((err) => {
             const reason = reasonOf(err);
@@ -2265,6 +2360,7 @@ export class AcpAssistantRunner {
             }
           });
           if (session.sessionId && session.supports("delete")) {
+            deadline.reset();
             await session.wire.call("session/delete", { sessionId: session.sessionId }, signal, probeBudgetMs)
               .then(() => { session.sessionId = undefined; }, () => {});
           }
@@ -2276,6 +2372,7 @@ export class AcpAssistantRunner {
           !this.deps.spawn &&
           !resolved.displayArgs.includes("(builtin-acp)")
         ) {
+          deadline.reset();
           const cliFallback = await probeCliModelsFallback(
             config,
             resolved.bin,
@@ -2292,6 +2389,7 @@ export class AcpAssistantRunner {
         info.supportsModelSelect = session.canSelect || models.length > 0;
         return info;
       } finally {
+        deadline.clear();
         await session.close();
         launched.cleanup?.();
       }
@@ -2420,7 +2518,18 @@ export class AcpAssistantRunner {
           }
           this.cooling.delete(key);
           notify({ type: attempted.length ? "fallback" : "attempt", reason: fallbackReason });
-          const turn: Turn = { id: randomUUID(), request, signal, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
+          const turn: Turn = {
+            id: randomUUID(),
+            request,
+            signal,
+            notify,
+            text: "",
+            bytes: 0,
+            steps: [],
+            toolStepsById: new Map(),
+            recordedStepIds: new Set(),
+            unsafeToRetry: false,
+          };
           try {
             const session = await this.attach(slot, {
               ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,

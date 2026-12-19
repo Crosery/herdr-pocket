@@ -1381,6 +1381,71 @@ export interface TerminalSendResult {
 }
 
 // ---------------------------------------------------------------------------
+// Local `hrp` CLI & Dynamic Index Skill readiness / 1-click provisioning
+// ---------------------------------------------------------------------------
+
+export interface HrpSkillIndexedPlugin {
+  id: string;
+  cliName: string;
+  prefix: string;
+  enabled: boolean;
+}
+
+export interface HrpSkillTargetReport {
+  /** Harness identifier (`agents` | `claude` | `codex` | `gemini` | `dsh` | `omp`). */
+  harness: string;
+  /** Full path to `<harness-skills-dir>/hrp/SKILL.md`. */
+  path: string;
+  /** True when the harness root directory exists on this host. */
+  detected: boolean;
+  /** True when a `SKILL.md` file exists at `path`. */
+  installed: boolean;
+  /** True when the installed `SKILL.md` is managed by Herdr Pocket (not a hand-written custom skill). */
+  managed: boolean;
+  /** True when a hand-written user `SKILL.md` exists at `path` and must never be overwritten. */
+  custom: boolean;
+  /** True when `SKILL.md` and all `reference/*.md` files match the current generated bundle. */
+  upToDate: boolean;
+}
+
+export interface HrpSkillStatusReport {
+  name: string;
+  lines: number;
+  /** True when `hrp` (or legacy `herdr-pocket`) binary is reachable in PATH or standard user bin dirs. */
+  cliReachable: boolean;
+  cliPath?: string;
+  legacyCliPath?: string;
+  detectedCount: number;
+  installedCount: number;
+  readyCount: number;
+  pendingCount: number;
+  allDetectedReady: boolean;
+  referenceFiles: string[];
+  indexedPlugins: HrpSkillIndexedPlugin[];
+  targets: HrpSkillTargetReport[];
+}
+
+export interface HrpSkillInstallTargetOutcome {
+  harness: string;
+  path: string;
+  status: "installed" | "updated" | "unchanged" | "skipped_custom" | "error";
+  error?: string;
+}
+
+export interface HrpSkillInstallResult {
+  ok: boolean;
+  name: string;
+  lines: number;
+  installedCount: number;
+  updatedCount: number;
+  skippedCustomCount: number;
+  referenceFiles: string[];
+  indexedPlugins: HrpSkillIndexedPlugin[];
+  targets: HrpSkillInstallTargetOutcome[];
+  status: HrpSkillStatusReport;
+}
+
+// ---------------------------------------------------------------------------
 // RPC methods a host serves (callable by viewers and by other hosts)
 // ---------------------------------------------------------------------------
 
@@ -2373,6 +2438,16 @@ export interface RpcMethods {
   "cu.stop": {
     params: { sessionId?: string; all?: boolean; reason?: string; actor: "user" };
     result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
+  };
+  /** Inspect `hrp` CLI reachability, detected coding-agent harnesses, and dynamic Skill index readiness. */
+  "skill.status": {
+    params: Record<string, never>;
+    result: HrpSkillStatusReport;
+  };
+  /** Explicitly install or refresh the `hrp` dynamic index Skill across detected harnesses (skips hand-written custom skills). */
+  "skill.install": {
+    params: { harness?: string; actor?: "user" };
+    result: HrpSkillInstallResult;
   };
   /** Discover installed ACP-capable agent harnesses on a host computer (ACP dual-mode). */
   "acp.harnesses": {
@@ -3654,6 +3729,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "portal.bundleHtml",
   "browser.status",
   "browser.net",
+  "skill.status",
   "restore.list",
   "restore.settings.get",
 ]);
@@ -4552,6 +4628,8 @@ export interface AssistantTraceStep {
   kind?: string;
   status: "running" | "done" | "error";
   detail?: string;
+  /** Full reasoning text for inline chronological thinking segments (`kind === "thinking"`). */
+  content?: string;
   startedAt?: number;
   durationMs?: number;
 }
@@ -4559,7 +4637,7 @@ export interface AssistantTraceStep {
 export type AcpPromptStreamEvent =
   | { kind: "reasoning"; delta: string }
   | { kind: "delta"; delta: string }
-  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string }
+  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string; detail?: string; toolName?: string }
   | { kind: "status"; phase: string; detail?: string };
 
 export const ASSISTANT_CLIENT_KINDS = ["desktop", "mobile", "harmony", "web"] as const;

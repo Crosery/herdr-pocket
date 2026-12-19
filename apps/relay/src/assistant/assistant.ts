@@ -123,6 +123,7 @@ import {
   type GoalModeRequest,
   type GoalPhase,
 } from "./goalLoop.ts";
+import { AdaptiveStrategyTracker } from "./adaptiveStrategy.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
@@ -2262,7 +2263,16 @@ export class Assistant {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         });
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: failReply, error: true, via: "text" });
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: failReply,
+          thinkingStreaming: false,
+          streaming: false,
+          error: true,
+          via: "text",
+        });
         return failReply;
       } finally {
         this.setBusy(false);
@@ -2458,6 +2468,8 @@ export class Assistant {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         }),
+        thinkingStreaming: false,
+        streaming: false,
         error: true,
       });
     } finally {
@@ -2826,13 +2838,54 @@ export class Assistant {
     let thinkingStreaming = false;
     let currentLiveText = "";
     let lastLiveDraftPush = -Infinity;
+    const GENERIC_FALLBACK_STEP_TITLE = "执行操作步骤";
+    const THINKING_TRACE_STEP_TITLE = "思考过程";
+    const THINKING_TRACE_DETAIL_MAX_CHARS = 96;
+    let activeThinkingStepId: string | null = null;
+    let activeThinkingText = "";
+    let activeThinkingStartedAt = 0;
+    let thinkingSeq = 0;
     const upsertTraceStep = (step: AssistantTraceStep) => {
       const idx = traceSteps.findIndex((s) => s.id === step.id);
       if (idx >= 0) {
-        traceSteps[idx] = { ...traceSteps[idx]!, ...step };
+        const prev = traceSteps[idx]!;
+        const prevTitle = typeof prev.title === "string" ? prev.title.trim() : "";
+        const incomingTitle = typeof step.title === "string" ? step.title.trim() : "";
+        const keepPrevTitle =
+          Boolean(prevTitle) &&
+          prevTitle !== GENERIC_FALLBACK_STEP_TITLE &&
+          (!incomingTitle || incomingTitle === GENERIC_FALLBACK_STEP_TITLE);
+        const merged: AssistantTraceStep = { ...prev };
+        if (step.status) merged.status = step.status;
+        merged.title = keepPrevTitle ? prev.title : (incomingTitle || prev.title);
+        if (typeof step.kind === "string" && step.kind.trim()) merged.kind = step.kind;
+        if (typeof step.detail === "string" && step.detail.trim()) merged.detail = step.detail;
+        if (typeof step.content === "string" && step.content) merged.content = step.content;
+        if (typeof step.startedAt === "number") merged.startedAt = step.startedAt;
+        if (typeof step.durationMs === "number") merged.durationMs = step.durationMs;
+        traceSteps[idx] = merged;
       } else {
         traceSteps.push({ ...step });
       }
+    };
+    const closeActiveThinkingStep = () => {
+      if (!activeThinkingStepId) return;
+      const finalizedText = activeThinkingText.trim();
+      const durationMs = Math.max(0, this.now() - activeThinkingStartedAt);
+      upsertTraceStep({
+        id: activeThinkingStepId,
+        title: THINKING_TRACE_STEP_TITLE,
+        kind: "thinking",
+        status: "done",
+        detail: clip(oneLine(finalizedText), THINKING_TRACE_DETAIL_MAX_CHARS),
+        content: finalizedText || activeThinkingText,
+        startedAt: activeThinkingStartedAt,
+        durationMs,
+      });
+      activeThinkingStepId = null;
+      activeThinkingText = "";
+      activeThinkingStartedAt = 0;
+      thinkingStreaming = false;
     };
     const emitLiveDraft = (force = false) => {
       if (!opts.onDraft) return;
@@ -2947,6 +3000,7 @@ export class Assistant {
     }
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
+      closeActiveThinkingStep();
       thinkingStreaming = false;
       for (const ts of traceSteps) {
         if (ts.status === "running") ts.status = "done";
@@ -3007,9 +3061,16 @@ export class Assistant {
               }
             },
             onAcpToolStep: (step) => {
+              const isNewToolStep = !traceSteps.some((s) => s.id === step.id);
+              if (step.status === "running" || isNewToolStep) {
+                closeActiveThinkingStep();
+              }
               upsertTraceStep(step);
               if (step.status === "done" && step.title && !steps.includes(step.title)) {
                 steps.push(step.title);
+              }
+              if (reportBusy && step.status !== "running" && !traceSteps.some((s) => s.status === "running")) {
+                this.setBusy(true, "正在分析结果，规划下一步…");
               }
               emitLiveDraft(true);
             },
@@ -3025,6 +3086,7 @@ export class Assistant {
       currentLiveText = "";
       let lastDraft = -Infinity;
       let notedReasoning = false;
+      let roundStreamedReasoning = false;
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
       const compacted = compactRes ? compactRes.messages : messages;
       if (compactRes && (compactRes.compactedImages > 0 || compactRes.compactedSnapshots > 0)) {
@@ -3060,37 +3122,94 @@ export class Assistant {
           onReasoning: (delta) => {
             if (!live && !notedReasoning && reportBusy) {
               notedReasoning = true;
-              this.setBusy(true, currentRound > 0 ? "正在汇总结果…" : "正在思考…");
+              this.setBusy(
+                true,
+                currentRound > 0
+                  ? override?.toolChoice === "none"
+                    ? "正在汇总结果…"
+                    : "正在分析结果，规划下一步…"
+                  : "正在思考…",
+              );
             }
             if (typeof delta === "string" && delta) {
               const wasEmpty = fullThinking.length === 0;
+              const wasOpen = activeThinkingStepId !== null;
               if (fullThinking && !thinkingStreaming) {
                 fullThinking += `\n${delta}`;
               } else {
                 fullThinking += delta;
               }
+              roundStreamedReasoning = true;
               thinkingStreaming = true;
-              emitLiveDraft(wasEmpty);
+              if (!activeThinkingStepId) {
+                if (delta.trim()) {
+                  const startedAt = this.now();
+                  activeThinkingStepId = `think_${++thinkingSeq}`;
+                  activeThinkingText = delta;
+                  activeThinkingStartedAt = startedAt;
+                  upsertTraceStep({
+                    id: activeThinkingStepId,
+                    title: THINKING_TRACE_STEP_TITLE,
+                    kind: "thinking",
+                    status: "running",
+                    detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
+                    content: activeThinkingText,
+                    startedAt,
+                  });
+                }
+              } else {
+                activeThinkingText += delta;
+                upsertTraceStep({
+                  id: activeThinkingStepId,
+                  title: THINKING_TRACE_STEP_TITLE,
+                  kind: "thinking",
+                  status: "running",
+                  detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
+                  content: activeThinkingText,
+                  startedAt: activeThinkingStartedAt,
+                });
+              }
+              emitLiveDraft(wasEmpty || (!wasOpen && activeThinkingStepId !== null));
             }
           },
           onText: (d) => {
+            const closedThinking = activeThinkingStepId !== null;
+            closeActiveThinkingStep();
             thinkingStreaming = false;
             live += d;
             currentLiveText = live;
             const t = this.now();
-            if (opts.onDraft && (t - lastDraft > 60 || live.length === d.length)) {
+            if (opts.onDraft && (closedThinking || t - lastDraft > 60 || live.length === d.length)) {
               lastDraft = t;
               emitLiveDraft(true);
             }
           },
         });
+        closeActiveThinkingStep();
         thinkingStreaming = false;
-        if (!fullThinking && out.reasoning) {
+        if (!roundStreamedReasoning && typeof out.reasoning === "string" && out.reasoning.trim()) {
+          const nonStreamReasoning = out.reasoning.trim();
+          fullThinking = fullThinking ? `${fullThinking}\n${nonStreamReasoning}` : nonStreamReasoning;
+          const nowTs = this.now();
+          upsertTraceStep({
+            id: `think_${++thinkingSeq}`,
+            title: THINKING_TRACE_STEP_TITLE,
+            kind: "thinking",
+            status: "done",
+            detail: clip(oneLine(nonStreamReasoning), THINKING_TRACE_DETAIL_MAX_CHARS),
+            content: nonStreamReasoning,
+            startedAt: nowTs,
+            durationMs: 0,
+          });
+          emitLiveDraft(true);
+        } else if (!fullThinking && out.reasoning) {
           fullThinking = out.reasoning;
         }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;
       } catch (err) {
+        closeActiveThinkingStep();
+        thinkingStreaming = false;
         modelSpan.end(opts.signal?.aborted ? "aborted" : "error", err);
         throw err;
       }
@@ -3101,6 +3220,9 @@ export class Assistant {
     let identicalCallStreak = 0;
     const oscillationSignatures: string[] = [];
     let stagnated = false;
+    const adaptiveStrategy = new AdaptiveStrategyTracker({
+      availableTools: tools.map((t) => t.name),
+    });
     for (let round = 0; round < rounds; round++) {
       if (opts.signal?.aborted) {
         rootSpan.end("aborted");
@@ -3169,6 +3291,7 @@ export class Assistant {
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
         const stepTraceId = `relay_${round}_${call.id}`;
         const runningTitle = this.describeRelayToolRunningTitle(call.name, input);
+        closeActiveThinkingStep();
         upsertTraceStep({
           id: stepTraceId,
           title: runningTitle,
@@ -3199,15 +3322,20 @@ export class Assistant {
           isError = true;
           toolSpan.end("error", e);
         }
+        const elapsedMs = Math.max(1, Date.now() - t0);
         upsertTraceStep({
           id: stepTraceId,
           title: step || runningTitle,
           kind: toolMod,
           status: isError ? "error" : "done",
+          durationMs: elapsedMs,
           ...(isError ? { detail: clip(oneLine(out), 120) } : {}),
         });
+        if (reportBusy && !traceSteps.some((s) => s.status === "running")) {
+          this.setBusy(true, "正在分析结果，规划下一步…");
+        }
         emitLiveDraft(true);
-        return { call, input, out, step, images, isError, ms: Date.now() - t0 };
+        return { call, input, out, step, images, isError, ms: elapsedMs };
       };
       const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
         if (READ_ONLY_TOOLS.has(c.name)) return true;
@@ -3347,19 +3475,44 @@ export class Assistant {
       }
       const periodicStagnated =
         osc.oscillating && (osc.kind === "identical_streak" || osc.streak >= 4);
-      if (
+      const isInteractiveOscillation =
         (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS || periodicStagnated) &&
-        calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))
-      ) {
+        calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name));
+      const adaptiveDecision = adaptiveStrategy.observeRound({
+        round,
+        calls: outcomes.map((o) => ({
+          name: o.call.name,
+          input: o.input,
+          out: o.out,
+          isError: o.isError,
+        })),
+        oscillating: isInteractiveOscillation,
+        oscillationKind: isInteractiveOscillation
+          ? osc.kind === "periodic_loop"
+            ? "periodic_loop"
+            : "identical_streak"
+          : "none",
+        oscillationPeriod: osc.period,
+      });
+      if (adaptiveDecision.nudges.length > 0) {
+        for (const nudge of adaptiveDecision.nudges) {
+          results.push({ type: "text", text: nudge });
+        }
+        this.event({
+          kind: "guard",
+          level: adaptiveDecision.shouldHardBreak ? "warn" : "info",
+          msg: `adaptive.${adaptiveDecision.reason} (stage=${adaptiveDecision.stage}, round=${round + 1}/${rounds})`,
+          data: {
+            traceId: rootSpan.traceId,
+            ...(goalId ? { goalId } : {}),
+            stage: adaptiveDecision.stage,
+            reason: adaptiveDecision.reason,
+          },
+        });
+      }
+      if (adaptiveDecision.shouldHardBreak) {
         stagnated = true;
         if (goalLedger) goalLedger.oscillationDetected = true;
-        results.push({
-          type: "text",
-          text:
-            osc.kind === "periodic_loop"
-              ? `（检测到周期性原地循环（周期=${osc.period}），画面和状态均无进展；请停止重复，改用其他定位/visual_tags，或直接汇报当前阻塞点。）`
-              : "（同样的操作已连续重复 3 次，不要再原地重复；换一个还没点过的入口/往下滚，或者直接把已经看到的结果自然告诉我。）",
-        });
       }
       if (opts.maxRounds === undefined && opts.occasion === "text") {
         const targetBudget = resolveTurnRoundBudget({
@@ -3375,7 +3528,9 @@ export class Assistant {
           rounds = round + 2;
         }
       }
-      if (reportBusy) this.setBusy(true, "在整理");
+      if (reportBusy) {
+        this.setBusy(true, round === rounds - 2 ? "正在汇总结果…" : "正在分析结果，规划下一步…");
+      }
       // The round after next does not exist: say so, so the answer comes instead of another look.
       if (round === rounds - 2) results.push({ type: "text", text: opts.occasion === "woken" ? "（这是最后一次查看，下一条直接按格式回。）" : "（这是最后一次查看。下一条就回答，别再调工具。）" });
       messages.push({ role: "user", content: results });

@@ -1,0 +1,450 @@
+import type { AssistantItem, AssistantTraceStep } from "@herdr-pocket/protocol";
+import type { ToolCategory, ToolStep, TurnEntry } from "./chatFold";
+import type { ActivityGroupRow } from "./compactTraceMode";
+
+export const DEFAULT_LIVE_PLANNING_LABEL = "正在分析结果并规划下一步…";
+export const DEFAULT_LIVE_FOOTER_LABEL = "正在思考并执行…";
+
+const TERSE_PLANNING_LABELS = new Set(["在想", "正在想", "正在思考", "正在思考…"]);
+
+/**
+ * Returns true when `traceSteps` already carries chronological inline thinking segments
+ * (`kind === "thinking"`). Callers suppress the legacy squashed top `item.thinking` block
+ * whenever interleaved segments are present.
+ */
+export function hasInterleavedThinkingTraceSteps(
+  traceSteps?: readonly AssistantTraceStep[] | null,
+): boolean {
+  return Boolean(traceSteps?.some((s) => s.kind === "thinking"));
+}
+
+/**
+ * Finds the ID of the latest non-errored assistant message that can own an active busy turn.
+ * Matches Desktop/Mobile pending-tail semantics so completed history bubbles never flip live.
+ */
+export function findLatestPendingAssistantItemId(
+  items: readonly AssistantItem[],
+  busy: boolean,
+): string | null {
+  if (!busy || items.length === 0) return null;
+  const last = items[items.length - 1]!;
+  if (
+    last.role === "assistant" &&
+    !last.error &&
+    !last.action &&
+    !last.notice &&
+    last.via !== "voice"
+  ) {
+    return last.id;
+  }
+  return null;
+}
+
+/**
+ * Determines whether a given assistant chat item is currently in-flight (either explicitly
+ * streaming from Relay or the latest pending assistant item while the turn is still busy).
+ */
+export function resolveIsAssistantTurnActive(
+  item: Pick<AssistantItem, "role" | "streaming" | "error" | "action" | "notice" | "via">,
+  opts?: { busy?: boolean; isLatestPendingAssistantItem?: boolean },
+): boolean {
+  if (
+    item.role !== "assistant" ||
+    item.error ||
+    item.action ||
+    item.notice ||
+    item.via === "voice"
+  ) {
+    return false;
+  }
+  return Boolean(item.streaming) || Boolean(opts?.busy && opts?.isLatestPendingAssistantItem);
+}
+
+/**
+ * Normalizes a live inter-step planning label; terse placeholders fall back to a clear
+ * planning description so the user always sees what the assistant is doing between tool calls.
+ */
+export function normalizeLivePlanningLabel(busyLabel?: string | null): string {
+  const clean = (busyLabel ?? "").trim();
+  if (!clean || TERSE_PLANNING_LABELS.has(clean)) {
+    return DEFAULT_LIVE_PLANNING_LABEL;
+  }
+  return clean;
+}
+
+/**
+ * Normalizes the calm live footer phase text shown in place of a static timestamp on active turns.
+ */
+export function normalizeLiveFooterLabel(busyLabel?: string | null): string {
+  const clean = (busyLabel ?? "").trim();
+  if (!clean || clean === "在想" || clean === "正在想") {
+    return DEFAULT_LIVE_FOOTER_LABEL;
+  }
+  return clean;
+}
+
+/**
+ * Formats an active turn's elapsed time cleanly (`0s`, `12s`, `1m 05s`).
+ */
+export function formatLiveElapsedDuration(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return `${mins}m ${secs}s`;
+}
+
+/**
+ * Maps an assistant trace step's kind/title to a `CompactTraceViewport` tool name and category
+ * so browser, shell, search, read, edit, and agent steps display exact semantic icons & verbs.
+ */
+export function inferAssistantStepToolMeta(
+  rawTitle: string,
+  rawKind?: string,
+): { name: string; category: ToolCategory } {
+  const kind = (rawKind ?? "").toLowerCase();
+  if (kind === "browser" || /浏览器|网页|页面|标签页|打开网页|点击元素|滚动页面|截取画面|视觉地标|校验画面|联网|web|fetch|http/i.test(rawTitle)) {
+    return { name: "browser_act", category: "web" };
+  }
+  if (kind === "command" || /终端|命令|脚本|运行|执行|桌面操控|OpenCU|bash|exec|shell/i.test(rawTitle)) {
+    return { name: "run_command", category: "run" };
+  }
+  if (kind === "search" || /搜|检索|查会话|查日志|回忆|recall/i.test(rawTitle)) {
+    return { name: "search", category: "search" };
+  }
+  if (kind === "read" || /读|查看|检查|列表|设备|在线|日程|提醒/i.test(rawTitle)) {
+    return { name: "read_file", category: "read" };
+  }
+  if (kind === "edit" || /写|改|编辑|创建|添加任务|记下|记忆|更新/i.test(rawTitle)) {
+    return { name: "edit_file", category: "edit" };
+  }
+  if (/Agent|智能体|传话|发送给|派发|子任务/i.test(rawTitle)) {
+    return { name: "subagent", category: "agent" };
+  }
+  return { name: "tool", category: "other" };
+}
+
+export interface BuildAssistantActivityGroupOptions {
+  isTurnActive: boolean;
+  busyLabel?: string | null;
+  startedAt?: number;
+  formatStep?: (raw: string) => string;
+}
+
+/**
+ * Pure adapter mapping an Assistant chat item's live `thinking`, `traceSteps` / `steps`,
+ * `isTurnActive`, and `busyLabel` into a `CompactTraceViewport` stream `ActivityGroupRow`.
+ *
+ * Guarantees:
+ * 1. During active execution (including inter-step planning gaps where all prior tool steps are
+ *    `done` and the next LLM round is planning), `running` is `true`, a live tail planning
+ *    thinking entry is appended when no tool is currently running, and `hasFollowingAssistant`
+ *    stays `false` so the 276px compact trace viewport remains open and auto-following.
+ * 2. Once `isTurnActive` flips `false`, the adapter omits the tail planning entry, marks
+ *    `hasFollowingAssistant: true` (when final text or error settled) so the viewport collapses
+ *    smoothly, and supplies a clean settled `headline` + duration span (`ts` -> `endTs`).
+ */
+export function buildAssistantActivityGroupRow(
+  item: AssistantItem,
+  opts: BuildAssistantActivityGroupOptions,
+): ActivityGroupRow {
+  const formatStep = opts.formatStep ?? ((raw: string) => raw.trim());
+  const traceSteps = item.traceSteps ?? [];
+  const legacySteps = item.steps ?? [];
+  const hasStructured = traceSteps.length > 0;
+  const totalToolDurationsMs = traceSteps.reduce(
+    (acc, s) => acc + (typeof s.durationMs === "number" && Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0),
+    0,
+  );
+
+  const rawEndTs = typeof item.ts === "number" && Number.isFinite(item.ts) && item.ts > 0 ? item.ts : Date.now();
+  const baseStartTs =
+    typeof opts.startedAt === "number" && Number.isFinite(opts.startedAt) && opts.startedAt > 0
+      ? Math.min(opts.startedAt, rawEndTs)
+      : totalToolDurationsMs > 0
+        ? Math.max(1, rawEndTs - totalToolDurationsMs)
+        : rawEndTs;
+  const endTs = Math.max(baseStartTs, rawEndTs);
+
+  const tools: ToolStep[] = [];
+  const entries: TurnEntry[] = [];
+  const thoughts: string[] = [];
+
+  const cleanThinking = item.thinking?.trim() ?? "";
+  const hasInterleavedThinking = hasInterleavedThinkingTraceSteps(traceSteps);
+  const runningTraceStep = traceSteps.find((s) => s.status === "running") ?? null;
+
+  // Keep the legacy top thinking entry ONLY when traceSteps does not already carry
+  // chronological interleaved thinking segments (e.g., historical turns or pure-thinking turns).
+  if (cleanThinking && !hasInterleavedThinking) {
+    thoughts.push(cleanThinking);
+    entries.push({
+      kind: "thinking",
+      id: `${item.id}-thinking`,
+      text: cleanThinking,
+      ts: baseStartTs,
+      streaming: Boolean(
+        item.thinkingStreaming || (opts.isTurnActive && !runningTraceStep && !hasStructured && legacySteps.length === 0),
+      ),
+    });
+  }
+
+  let runningStep: ToolStep | undefined;
+  let runningThinkingStep: AssistantTraceStep | undefined;
+  let failedCount = 0;
+
+  if (hasStructured) {
+    let cursorTs = baseStartTs;
+    for (let idx = 0; idx < traceSteps.length; idx += 1) {
+      const st = traceSteps[idx]!;
+      const stepDuration = typeof st.durationMs === "number" && st.durationMs > 0 ? st.durationMs : 0;
+      const stepTs =
+        typeof st.startedAt === "number" && Number.isFinite(st.startedAt) && st.startedAt > 0
+          ? st.startedAt
+          : cursorTs;
+      cursorTs = Math.max(cursorTs, stepTs) + stepDuration;
+
+      if (st.kind === "thinking") {
+        const thinkingText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
+        const isRunningThinking = st.status === "running";
+        const stepId = st.id || `${item.id}-thinking-${idx}`;
+        thoughts.push(thinkingText);
+        entries.push({
+          kind: "thinking",
+          id: stepId,
+          text: thinkingText,
+          ts: stepTs,
+          streaming: isRunningThinking,
+        });
+        if (isRunningThinking) runningThinkingStep = st;
+        continue;
+      }
+
+      const label = formatStep(st.title);
+      const meta = inferAssistantStepToolMeta(label, st.kind);
+      const isRunning = st.status === "running";
+      const isError = st.status === "error";
+      if (isError) failedCount += 1;
+      const stepId = st.id || `${item.id}-step-${idx}`;
+      const toolStep: ToolStep = {
+        id: stepId,
+        callId: stepId,
+        name: meta.name,
+        category: meta.category,
+        summary: label,
+        input: st.detail ?? "",
+        result: isRunning
+          ? undefined
+          : {
+              kind: "tool_result",
+              id: `${stepId}-res`,
+              session: "assistant",
+              call_id: stepId,
+              name: meta.name,
+              output: st.detail || (stepDuration > 0 ? `耗时 ${stepDuration}ms` : "已完成"),
+              is_error: isError,
+              ts: stepTs + stepDuration,
+            },
+        ts: stepTs,
+        running: isRunning,
+        isError,
+      };
+      tools.push(toolStep);
+      entries.push({ kind: "tool", id: toolStep.id, step: toolStep, ts: stepTs });
+      if (isRunning) runningStep = toolStep;
+    }
+  } else {
+    for (let idx = 0; idx < legacySteps.length; idx += 1) {
+      const raw = legacySteps[idx]!;
+      const label = formatStep(raw);
+      const meta = inferAssistantStepToolMeta(label);
+      const legacyId = `${item.id}-legacy-${idx}`;
+      const toolStep: ToolStep = {
+        id: legacyId,
+        callId: legacyId,
+        name: meta.name,
+        category: meta.category,
+        summary: label,
+        input: "",
+        result: {
+          kind: "tool_result",
+          id: `${legacyId}-res`,
+          session: "assistant",
+          call_id: legacyId,
+          name: meta.name,
+          output: "已完成",
+          is_error: false,
+          ts: endTs,
+        },
+        ts: baseStartTs,
+        running: false,
+        isError: false,
+      };
+      tools.push(toolStep);
+      entries.push({ kind: "tool", id: toolStep.id, step: toolStep, ts: baseStartTs });
+    }
+  }
+
+  const planningLabel = normalizeLivePlanningLabel(opts.busyLabel);
+  const isPlanningGap = Boolean(opts.isTurnActive && !runningStep && !runningThinkingStep && tools.length > 0);
+  if (isPlanningGap) {
+    thoughts.push(planningLabel);
+    entries.push({
+      kind: "thinking",
+      id: `${item.id}-planning-next`,
+      text: planningLabel,
+      ts: endTs,
+      streaming: true,
+    });
+  }
+
+  const seriesMap = new Map<
+    string,
+    { name: string; category: ToolCategory; count: number; running: boolean; error: boolean }
+  >();
+  for (const t of tools) {
+    const prev = seriesMap.get(t.name);
+    if (prev) {
+      prev.count += 1;
+      if (t.running) prev.running = true;
+      if (t.isError) prev.error = true;
+    } else {
+      seriesMap.set(t.name, {
+        name: t.name,
+        category: t.category,
+        count: 1,
+        running: Boolean(t.running),
+        error: Boolean(t.isError),
+      });
+    }
+  }
+
+  const settledCount = tools.length;
+  const headline = opts.isTurnActive
+    ? runningStep
+      ? `正在执行第 ${settledCount} 步`
+      : settledCount > 0
+        ? `已调用工具，正在思考下一步`
+        : "正在深度思考与规划"
+    : settledCount > 0
+      ? `已执行 ${settledCount} 个步骤`
+      : "已完成深度思考";
+
+  const detailLine = opts.isTurnActive
+    ? runningStep
+      ? runningStep.summary
+      : runningThinkingStep
+        ? (runningThinkingStep.detail ?? runningThinkingStep.content ?? planningLabel).trim() || planningLabel
+        : planningLabel
+    : tools.length > 0
+      ? tools[tools.length - 1]!.summary
+      : thoughts[thoughts.length - 1] ?? cleanThinking;
+
+  const hasFollowingAssistant = !opts.isTurnActive && Boolean(item.text?.trim() || item.error);
+
+  return {
+    kind: "activity_group",
+    id: `asst-trace-${item.id}`,
+    ts: baseStartTs,
+    endTs,
+    tools,
+    thoughts,
+    notes: [],
+    entries,
+    latestThought: thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined,
+    running: Boolean(opts.isTurnActive || runningStep || runningThinkingStep),
+    streamingThinking: Boolean(item.thinkingStreaming || runningThinkingStep || isPlanningGap),
+    failedCount,
+    headline,
+    detailLine,
+    activeStep: runningStep,
+    series: [...seriesMap.values()],
+    defaultOpen: Boolean(opts.isTurnActive || runningStep || runningThinkingStep),
+    hasFollowingAssistant,
+  };
+}
+
+export interface AssistantExecChainResolvedState {
+  hasStructured: boolean;
+  totalCount: number;
+  runningStep: AssistantTraceStep | null;
+  /** True whenever either a tool step is actively running OR the overall turn is still in-flight. */
+  isLive: boolean;
+  /** True during the inter-step LLM planning gap (turn active, all prior steps finished, next step not yet started). */
+  isPlanningGap: boolean;
+  /** Whether the step list is expanded (defaults open while live, collapses cleanly when done unless user toggled). */
+  open: boolean;
+  title: string;
+  preview: string;
+  showTailPlanningStep: boolean;
+  tailPlanningLabel: string;
+}
+
+/**
+ * Pure presentation state machine for execution chain summaries (shared with tests & helpers).
+ * Guarantees past-tense `已执行 N 个步骤` is NEVER shown while `isTurnActive === true`.
+ */
+export function resolveAssistantExecChainState(params: {
+  steps: readonly string[];
+  traceSteps?: readonly AssistantTraceStep[];
+  isTurnActive: boolean;
+  busyLabel?: string | null;
+  userToggled: boolean | null;
+  formatStep: (raw: string) => string;
+  summarizeSteps: (labels: readonly string[]) => string;
+}): AssistantExecChainResolvedState {
+  const hasStructured = Boolean(params.traceSteps && params.traceSteps.length > 0);
+  const totalCount = hasStructured ? params.traceSteps!.length : params.steps.length;
+  const runningStep = params.traceSteps?.find((s) => s.status === "running") ?? null;
+  const isLive = Boolean(runningStep || params.isTurnActive);
+  const isPlanningGap = Boolean(params.isTurnActive && !runningStep);
+  const open = params.userToggled !== null ? params.userToggled : isLive;
+
+  const normalizedLabels = hasStructured
+    ? params.traceSteps!.map((s) => params.formatStep(s.title))
+    : params.steps;
+
+  if (runningStep) {
+    return {
+      hasStructured,
+      totalCount,
+      runningStep,
+      isLive: true,
+      isPlanningGap: false,
+      open,
+      title: `正在执行第 ${totalCount} 步`,
+      preview: params.formatStep(runningStep.title),
+      showTailPlanningStep: false,
+      tailPlanningLabel: "",
+    };
+  }
+
+  if (params.isTurnActive) {
+    const planningLabel = normalizeLivePlanningLabel(params.busyLabel);
+    return {
+      hasStructured,
+      totalCount,
+      runningStep: null,
+      isLive: true,
+      isPlanningGap: true,
+      open,
+      title: `正在执行（已完成 ${totalCount} 步）`,
+      preview: planningLabel,
+      showTailPlanningStep: true,
+      tailPlanningLabel: planningLabel,
+    };
+  }
+
+  return {
+    hasStructured,
+    totalCount,
+    runningStep: null,
+    isLive: false,
+    isPlanningGap: false,
+    open,
+    title: `已执行 ${totalCount} 个步骤`,
+    preview: params.summarizeSteps(normalizedLabels),
+    showTailPlanningStep: false,
+    tailPlanningLabel: "",
+  };
+}

@@ -694,6 +694,38 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
     }
 }
 
+/// Builds CLI launch arguments for the standalone CEF 158 AI Browser engine.
+/// Enforces `--mute-audio` by default so background AI browser operations stay silent
+/// unless the user explicitly sets `HERDR_POCKET_BROWSER_UNMUTE=1`.
+pub fn build_cef_engine_launch_args(
+    cfg_dir: &Path,
+    data_dir: &Path,
+    bridge_path: &Path,
+    profile_dir: &Path,
+    shm_dir: &Path,
+    parent_pid: u32,
+    unmute_env: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--config-dir".to_string(),
+        cfg_dir.to_string_lossy().into_owned(),
+        "--data-dir".to_string(),
+        data_dir.to_string_lossy().into_owned(),
+        "--bridge-file".to_string(),
+        bridge_path.to_string_lossy().into_owned(),
+        "--profile-dir".to_string(),
+        profile_dir.to_string_lossy().into_owned(),
+        "--shm-dir".to_string(),
+        shm_dir.to_string_lossy().into_owned(),
+        "--parent-pid".to_string(),
+        parent_pid.to_string(),
+    ];
+    if unmute_env.map(str::trim) != Some("1") {
+        args.push("--mute-audio".to_string());
+    }
+    args
+}
+
 async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     if let Some(b) = read_bridge_cached() {
         if fetch_health(&b).await.is_some() {
@@ -731,20 +763,18 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     let _ = fs::create_dir_all(&shm_dir);
 
     let log_file = File::create(data_dir.join("cef-engine.log")).ok();
+    let unmute_env = std::env::var("HERDR_POCKET_BROWSER_UNMUTE").ok();
+    let launch_args = build_cef_engine_launch_args(
+        &cfg_dir,
+        &data_dir,
+        &bridge_path,
+        &profile_dir,
+        &shm_dir,
+        std::process::id(),
+        unmute_env.as_deref(),
+    );
     let mut cmd = Command::new(&bin);
-    cmd.arg("--config-dir")
-        .arg(&cfg_dir)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--bridge-file")
-        .arg(&bridge_path)
-        .arg("--profile-dir")
-        .arg(&profile_dir)
-        .arg("--shm-dir")
-        .arg(&shm_dir)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::null());
+    cmd.args(&launch_args).stdin(Stdio::null());
     if let Some(f) = log_file {
         let err_f = f.try_clone().ok();
         cmd.stdout(Stdio::from(f));
@@ -3889,6 +3919,52 @@ mod tests {
         backoff.reset_backoff();
         assert_eq!(backoff.consecutive_failures, 0);
         assert!(backoff.check_cooldown(t0).is_ok());
+    }
+
+    #[test]
+    fn cef_engine_launch_args_enforce_mute_audio_by_default_unless_explicitly_unmuted() {
+        let base = std::env::temp_dir().join("hp-cef-args-test");
+        let default_args = build_cef_engine_launch_args(
+            &base.join("cfg"),
+            &base.join("data"),
+            &base.join("cfg/cef-bridge.json"),
+            &base.join("profile"),
+            &base.join("shm"),
+            4242,
+            None,
+        );
+        assert!(
+            default_args.iter().any(|a| a == "--mute-audio"),
+            "CEF AI browser engine must pass --mute-audio by default"
+        );
+
+        let falsy_env_args = build_cef_engine_launch_args(
+            &base.join("cfg"),
+            &base.join("data"),
+            &base.join("cfg/cef-bridge.json"),
+            &base.join("profile"),
+            &base.join("shm"),
+            4242,
+            Some("0"),
+        );
+        assert!(
+            falsy_env_args.iter().any(|a| a == "--mute-audio"),
+            "non-'1' HERDR_POCKET_BROWSER_UNMUTE must keep --mute-audio enabled"
+        );
+
+        let unmuted_args = build_cef_engine_launch_args(
+            &base.join("cfg"),
+            &base.join("data"),
+            &base.join("cfg/cef-bridge.json"),
+            &base.join("profile"),
+            &base.join("shm"),
+            4242,
+            Some("1"),
+        );
+        assert!(
+            !unmuted_args.iter().any(|a| a == "--mute-audio"),
+            "explicit HERDR_POCKET_BROWSER_UNMUTE=1 must omit --mute-audio"
+        );
     }
 }
 

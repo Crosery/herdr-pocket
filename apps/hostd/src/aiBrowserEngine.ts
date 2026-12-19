@@ -26,6 +26,7 @@ import {
   CdpSession,
   clampMaxBodyBytes,
   findChromiumBinary,
+  releaseAllHeldInputs,
   sanitizeNetworkUrl,
   type CdpPageEvent,
   type PopupTargetInfo,
@@ -73,9 +74,100 @@ const WORK_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const MAX_TIMELINE_ENTRIES = 200;
 const MAX_TIMELINE_NETWORK_SAMPLE = 8;
 const AUTH_HANDOFF_REASON_RE = /(?:login|log[\s-]*in|sign[\s-]*in|mfa|2fa|otp|captcha|auth|sso|登录|认证|验证|扫码|二次验证)/i;
-/** Declarative batch step count bounds (1..16 actions in a single RPC). */
+/** Declarative batch step count bounds (1..32 actions in a single RPC). */
 const BATCH_MIN_ACTIONS = 1;
-const BATCH_MAX_ACTIONS = 16;
+export const MAX_BROWSER_BATCH_ACTIONS = 32;
+/** Maximum per-step `repeat` expansion multiplier inside `op: "batch"`. */
+const MAX_BATCH_STEP_REPEAT = 16;
+/** Hard cap on total expanded sub-actions across one `op: "batch"` invocation. */
+const MAX_BATCH_EXPANDED_ACTIONS = 64;
+/** Maximum delay between repeated sub-step iterations inside `op: "batch"` (milliseconds). */
+const MAX_BATCH_REPEAT_INTERVAL_MS = 5_000;
+/** Default wait timeout when neither `durationMs`, `ms`, nor `timeoutMs` is supplied (milliseconds). */
+const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
+/** Lower and upper bounds for `op: "wait"` durations and timeouts (milliseconds). */
+const MIN_WAIT_MS = 16;
+const MAX_WAIT_TIMEOUT_MS = 60_000;
+const MAX_WAIT_SLEEP_MS = 15_000;
+/** Default multi-key chord hold duration and upper bound for sustained holds (milliseconds). */
+const DEFAULT_MULTI_KEY_HOLD_MS = 120;
+const MAX_HOLD_INPUT_MS = 15_000;
+/** Default JPEG quality for single-RPC post-chain `screenshotAfter` captures. */
+const DEFAULT_POST_CHAIN_SCREENSHOT_QUALITY = 72;
+/** Post-drag settle delay for standalone drags outside fast batch chains (milliseconds). */
+const STANDALONE_DRAG_SETTLE_MS = 150;
+/** Rapid non-navigating input ops eligible for fast-batch mode (skips redundant per-step auth-gate & capture). */
+const FAST_BATCH_INPUT_OPS = new Set<string>([
+  "press",
+  "key_down",
+  "key_up",
+  "mouse_move",
+  "mouse_down",
+  "mouse_up",
+  "drag",
+  "wait",
+  "scroll",
+  "click",
+  "dblclick",
+  "hover",
+]);
+/** Batch ops that navigate or change document lifecycle and therefore invalidate cached auth-gate URL checks. */
+const NAVIGATING_BATCH_OPS = new Set<string>(["open", "navigate", "back", "forward", "reload"]);
+/** Mutating agent ops protected by `detectAuthGate()` before input dispatch. */
+const AUTH_GATE_GUARDED_OPS = new Set<string>([
+  "click",
+  "dblclick",
+  "drag",
+  "press",
+  "key_down",
+  "key_up",
+  "mouse_down",
+  "mouse_up",
+  "select",
+]);
+/** Numeric parameter keys that may arrive as numeric strings from LLM callers and must be coerced cleanly. */
+const NUMERIC_BROWSER_STEP_KEYS = [
+  "x",
+  "y",
+  "toX",
+  "toY",
+  "holdMs",
+  "durationMs",
+  "ms",
+  "timeoutMs",
+  "steps",
+  "deltaX",
+  "deltaY",
+  "quality",
+  "maxChars",
+  "limit",
+] as const;
+
+function coerceFiniteNumber(raw: unknown): number | undefined {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function coerceNumericStepFields(step: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...step };
+  for (const key of NUMERIC_BROWSER_STEP_KEYS) {
+    if (key in out) {
+      const coerced = coerceFiniteNumber(out[key]);
+      if (coerced !== undefined) {
+        out[key] = coerced;
+      } else {
+        delete out[key];
+      }
+    }
+  }
+  return out;
+}
 /** Bounded per-page RGB555 evidence ring used by `visual_diff` baseline digest lookup. */
 const MAX_STORED_VISUAL_EVIDENCE_PER_PAGE = 8;
 /** Snapshot budget below which interactive `@eN` refs get a guaranteed 55% floor before readable prose. */
@@ -220,7 +312,17 @@ interface ManagedSpace {
 }
 
 // Additive options for the host bridge and the in-process script API.
-type BrowserActParams = RpcMethods["browser.act"]["params"] & { extractText?: boolean; snapshotAfter?: boolean };
+type BrowserActParams = RpcMethods["browser.act"]["params"] & {
+  extractText?: boolean;
+  snapshotAfter?: boolean;
+  screenshotAfter?: boolean;
+  visualDiffAfter?: boolean;
+  ms?: number;
+  /** Internal fast-batch flags set only by `op: "batch"` on rapid non-navigating micro-steps. */
+  __fastBatch?: boolean;
+  __skipAuthGate?: boolean;
+  __skipCapture?: boolean;
+};
 type SnapshotOptions = Pick<BrowserActParams, "scope" | "root" | "detail" | "diff" | "maxChars" | "extractText">;
 type ScrollOptions = SnapshotOptions & { snapshotAfter?: boolean };
 const DEFAULT_SNAPSHOT_CHARS = 16_000;
@@ -2962,6 +3064,24 @@ export class AiBrowserEngine {
     };
   }
 
+  private async capturePostChainScreenshotBase64(
+    curSess: CdpSession,
+    params: BrowserActParams,
+  ): Promise<string> {
+    const shotFormat: "png" | "jpeg" = params.format === "png" ? "png" : "jpeg";
+    const quality = coerceFiniteNumber(params.quality) ?? DEFAULT_POST_CHAIN_SCREENSHOT_QUALITY;
+    if (typeof curSess.captureScreenshot === "function") {
+      return curSess.captureScreenshot({
+        format: shotFormat,
+        ...(shotFormat === "jpeg" ? { quality } : {}),
+        ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
+      });
+    }
+    return curSess.capturePng({
+      ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
+    });
+  }
+
   private async attachOptionalSnapshot(
     base: RpcResult<"browser.act">,
     sp: ManagedSpace,
@@ -2969,23 +3089,52 @@ export class AiBrowserEngine {
     curSess: CdpSession | undefined,
     params: BrowserActParams,
   ): Promise<RpcResult<"browser.act">> {
-    if (params.snapshotAfter !== true || !curPg || !curSess) return base;
+    if (!curPg || !curSess) return base;
     if (base.dialog || base.popups?.length || base.ownership === "agentHandoff") return base;
-    try {
-      const snap = await this.captureSnapshotForPage(sp, curPg, curSess, params);
-      return {
-        ...base,
-        url: snap.url ?? base.url,
-        title: snap.title ?? base.title,
-        revision: snap.revision ?? base.revision,
-        documentGeneration: snap.documentGeneration ?? base.documentGeneration,
-        snapshotId: snap.snapshotId,
-        snapshot: snap.snapshot,
-        ...(snap.omittedCount !== undefined ? { omittedCount: snap.omittedCount } : {}),
-      };
-    } catch {
-      return base;
+    let out = base;
+    if (params.snapshotAfter === true) {
+      try {
+        const snap = await this.captureSnapshotForPage(sp, curPg, curSess, params);
+        out = {
+          ...out,
+          url: snap.url ?? out.url,
+          title: snap.title ?? out.title,
+          revision: snap.revision ?? out.revision,
+          documentGeneration: snap.documentGeneration ?? out.documentGeneration,
+          snapshotId: snap.snapshotId,
+          snapshot: snap.snapshot,
+          ...(snap.omittedCount !== undefined ? { omittedCount: snap.omittedCount } : {}),
+        };
+      } catch {
+        // Never fail the action receipt if optional post-action snapshot errors.
+      }
     }
+    if (params.visualDiffAfter === true) {
+      try {
+        const rawPngB64 = await this.captureSessionPngBase64(curSess);
+        const { rgba, width, height } = decodePngToRgba(Buffer.from(rawPngB64, "base64"));
+        const evidence = buildVisualEvidence(rgba, width, height);
+        const requestedDigest = params.baselineDigest?.trim() || undefined;
+        const matchedBaseline = requestedDigest ? curPg.visualEvidenceByDigest?.get(requestedDigest) : undefined;
+        const baseline = matchedBaseline ?? (!requestedDigest ? curPg.lastVisualEvidence : undefined);
+        const visualDiff = compareVisualEvidence(baseline, evidence);
+        this.storePageVisualEvidence(curPg, evidence);
+        out = { ...out, visualDiff };
+      } catch {
+        // Best-effort post-action visual diff.
+      }
+    }
+    if (params.screenshotAfter === true) {
+      try {
+        const screenshotBase64 = await this.capturePostChainScreenshotBase64(curSess, params);
+        if (screenshotBase64) {
+          out = { ...out, screenshotBase64 };
+        }
+      } catch {
+        // Best-effort post-action screenshot.
+      }
+    }
+    return out;
   }
 
   private async captureSessionPngBase64(curSess: CdpSession): Promise<string> {
@@ -2999,10 +3148,10 @@ export class AiBrowserEngine {
 
     if (op === "batch") {
       const rawActions = Array.isArray(params.actions) ? params.actions : [];
-      if (rawActions.length < BATCH_MIN_ACTIONS || rawActions.length > BATCH_MAX_ACTIONS) {
+      if (rawActions.length < BATCH_MIN_ACTIONS || rawActions.length > MAX_BROWSER_BATCH_ACTIONS) {
         throw makeEngineError(
           "bad_request",
-          `batch 需要提供 ${BATCH_MIN_ACTIONS}..${BATCH_MAX_ACTIONS} 个子动作（收到 ${rawActions.length} 个）`,
+          `batch 需要提供 ${BATCH_MIN_ACTIONS}..${MAX_BROWSER_BATCH_ACTIONS} 个子动作（收到 ${rawActions.length} 个）`,
         );
       }
       const stopOnError = params.stopOnError !== false;
@@ -3026,121 +3175,323 @@ export class AiBrowserEngine {
         if (freezeErr) return freezeErr;
       }
 
+      // Expand per-step `repeat` & `intervalMs` safely within `MAX_BATCH_EXPANDED_ACTIONS`.
+      const expandedSteps: Array<{ step: Record<string, unknown>; delayBeforeMs: number }> = [];
+      for (const rawStep of rawActions) {
+        if (expandedSteps.length >= MAX_BATCH_EXPANDED_ACTIONS) break;
+        const stepObj =
+          rawStep && typeof rawStep === "object" && !Array.isArray(rawStep)
+            ? (rawStep as Record<string, unknown>)
+            : {};
+        const coercedStep = coerceNumericStepFields(stepObj);
+        const rawRepeat = coerceFiniteNumber(stepObj.repeat);
+        const requestedRepeat =
+          rawRepeat !== undefined && rawRepeat > 1
+            ? Math.min(MAX_BATCH_STEP_REPEAT, Math.floor(rawRepeat))
+            : 1;
+        const rawInterval = coerceFiniteNumber(stepObj.intervalMs);
+        const intervalMs =
+          rawInterval !== undefined && rawInterval > 0
+            ? Math.min(MAX_BATCH_REPEAT_INTERVAL_MS, Math.round(rawInterval))
+            : 0;
+        const allowedRepeat = Math.min(requestedRepeat, MAX_BATCH_EXPANDED_ACTIONS - expandedSteps.length);
+        for (let r = 0; r < allowedRepeat; r += 1) {
+          expandedSteps.push({
+            step: coercedStep,
+            delayBeforeMs: r > 0 ? intervalMs : 0,
+          });
+        }
+      }
+
+      // If caller asks for `visualDiffAfter` on a page with no stored visual baseline yet, seed one pre-batch.
+      if (params.visualDiffAfter === true && !params.baselineDigest && currentSpaceId && this.spaces.has(currentSpaceId)) {
+        const preSp = this.spaces.get(currentSpaceId)!;
+        const preLabel = currentPage || preSp.activePage || "p1";
+        const prePg = preSp.pages.find((p) => p.label === preLabel);
+        const preSess = prePg ? preSp.pool.get(prePg.portalKey) : undefined;
+        if (prePg && preSess && !prePg.lastVisualEvidence) {
+          try {
+            const basePngB64 = await this.captureSessionPngBase64(preSess);
+            const { rgba, width, height } = decodePngToRgba(Buffer.from(basePngB64, "base64"));
+            this.storePageVisualEvidence(prePg, buildVisualEvidence(rgba, width, height));
+          } catch {
+            // Best-effort pre-batch visual baseline; post-batch visualDiff still runs.
+          }
+        }
+      }
+
+      const resolveBatchSession = (spaceId?: string, pageLabel?: string): CdpSession | undefined => {
+        if (!spaceId) return undefined;
+        const sp = this.spaces.get(spaceId);
+        if (!sp) return undefined;
+        const lbl = pageLabel || sp.activePage || "p1";
+        const pg = sp.pages.find((p) => p.label === lbl) ?? sp.pages[0];
+        return pg ? sp.pool.get(pg.portalKey) : undefined;
+      };
+
       const batchResults: NonNullable<RpcResult<"browser.act">["batchResults"]> = [];
       let lastResult: RpcResult<"browser.act"> | null = null;
+      const touchedSessions = new Set<CdpSession>();
+      let authGateVerifiedUrl: string | null = null;
+      let ranMutatingStep = false;
+      let batchEndedCleanly = false;
 
-      for (let i = 0; i < rawActions.length; i += 1) {
-        const rawStep = rawActions[i];
-        const step = rawStep && typeof rawStep === "object" && !Array.isArray(rawStep) ? rawStep : {};
-        const subOp = typeof step.op === "string" ? step.op.trim() : "";
-        if (!subOp || subOp === "batch" || subOp === "import_cookies") {
-          const badNote = !subOp
-            ? `第 ${i + 1} 步缺少 op`
-            : `batch 不允许嵌套执行 ${subOp}`;
-          batchResults.push({ index: i, op: subOp || "invalid", ok: false, code: "bad_request", note: badNote });
-          if (stopOnError) break;
-          continue;
-        }
-        const subParams: BrowserActParams = {
-          ...(step as Partial<BrowserActParams>),
-          op: subOp as BrowserActParams["op"],
-          ...(typeof step.spaceId === "string" && step.spaceId.trim()
-            ? { spaceId: step.spaceId.trim() }
-            : currentSpaceId
-              ? { spaceId: currentSpaceId }
-              : {}),
-          ...(typeof step.page === "string" && step.page.trim()
-            ? { page: step.page.trim() }
-            : currentPage
-              ? { page: currentPage }
-              : {}),
-          actor: params.actor,
-          ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
-          ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
-          ...(params.traceId ? { traceId: params.traceId } : {}),
-          ...(params.goalId ? { goalId: params.goalId } : {}),
-          snapshotAfter: step.snapshotAfter === true,
-        };
-        let stepRes: RpcResult<"browser.act">;
-        try {
-          stepRes = await this.act(subParams);
-        } catch (err) {
-          const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "ACTION_FAILED";
-          const errMsg = err instanceof Error ? err.message : String(err);
-          stepRes = {
-            ok: false,
-            code: errCode,
-            spaceId: currentSpaceId ?? "none",
-            page: currentPage ?? "p1",
-            ownership: lastResult?.ownership ?? "agentWorking",
-            note: errMsg,
+      try {
+        for (let i = 0; i < expandedSteps.length; i += 1) {
+          const { step, delayBeforeMs } = expandedSteps[i]!;
+          if (delayBeforeMs > 0) {
+            await delay(delayBeforeMs);
+          }
+          const subOp = typeof step.op === "string" ? step.op.trim() : "";
+          if (!subOp || subOp === "batch" || subOp === "import_cookies") {
+            const badNote = !subOp
+              ? `第 ${i + 1} 步缺少 op`
+              : `batch 不允许嵌套执行 ${subOp}`;
+            batchResults.push({ index: i, op: subOp || "invalid", ok: false, code: "bad_request", note: badNote });
+            if (stopOnError) break;
+            continue;
+          }
+
+          const stepSpaceId =
+            typeof step.spaceId === "string" && step.spaceId.trim()
+              ? step.spaceId.trim()
+              : currentSpaceId;
+          const stepPageLabel =
+            typeof step.page === "string" && step.page.trim()
+              ? step.page.trim()
+              : currentPage;
+          const stepSessBefore = resolveBatchSession(stepSpaceId, stepPageLabel);
+          if (stepSessBefore) touchedSessions.add(stepSessBefore);
+          const urlBefore = stepSessBefore?.url ?? "";
+          const isFastInputOp = FAST_BATCH_INPUT_OPS.has(subOp);
+          const canSkipAuthGate =
+            !isUserActor &&
+            isFastInputOp &&
+            authGateVerifiedUrl !== null &&
+            urlBefore === authGateVerifiedUrl;
+
+          const subParams: BrowserActParams = {
+            ...(step as Partial<BrowserActParams>),
+            op: subOp as BrowserActParams["op"],
+            ...(stepSpaceId ? { spaceId: stepSpaceId } : {}),
+            ...(stepPageLabel ? { page: stepPageLabel } : {}),
+            ...(step.coordSpace === undefined && params.coordSpace ? { coordSpace: params.coordSpace } : {}),
+            actor: params.actor,
+            ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
+            ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+            ...(params.traceId ? { traceId: params.traceId } : {}),
+            ...(params.goalId ? { goalId: params.goalId } : {}),
+            snapshotAfter: step.snapshotAfter === true,
+            screenshotAfter: step.screenshotAfter === true,
+            visualDiffAfter: step.visualDiffAfter === true,
+            ...(isFastInputOp ? { __fastBatch: true, __skipCapture: true } : {}),
+            ...(canSkipAuthGate ? { __skipAuthGate: true } : {}),
           };
+
+          let stepRes: RpcResult<"browser.act">;
+          try {
+            stepRes = await this.act(subParams);
+          } catch (err) {
+            const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "ACTION_FAILED";
+            const errMsg = err instanceof Error ? err.message : String(err);
+            stepRes = {
+              ok: false,
+              code: errCode,
+              spaceId: currentSpaceId ?? "none",
+              page: currentPage ?? "p1",
+              ownership: lastResult?.ownership ?? "agentWorking",
+              note: errMsg,
+            };
+          }
+          lastResult = stepRes;
+          if (stepRes.spaceId && stepRes.spaceId !== "none") currentSpaceId = stepRes.spaceId;
+          if (stepRes.page) currentPage = stepRes.page;
+
+          const stepSessAfter = resolveBatchSession(currentSpaceId, currentPage);
+          if (stepSessAfter) touchedSessions.add(stepSessAfter);
+          const urlAfter = stepSessAfter?.url ?? stepRes.url ?? "";
+
+          if (!isReadOnlyBrowserAct(subParams)) {
+            ranMutatingStep = true;
+          }
+          if (NAVIGATING_BATCH_OPS.has(subOp) || urlAfter !== urlBefore) {
+            authGateVerifiedUrl = null;
+          } else if (
+            !canSkipAuthGate &&
+            stepRes.ok &&
+            stepRes.ownership !== "agentHandoff" &&
+            AUTH_GATE_GUARDED_OPS.has(subOp)
+          ) {
+            authGateVerifiedUrl = urlAfter;
+          }
+
+          batchResults.push({
+            index: i,
+            op: subOp,
+            ok: stepRes.ok,
+            ...(stepRes.code ? { code: stepRes.code } : {}),
+            ...(stepRes.note ? { note: stepRes.note } : {}),
+            ...(stepRes.url ? { url: stepRes.url } : {}),
+          });
+          if (stepRes.ownership === "agentHandoff") {
+            break;
+          }
+          if (!stepRes.ok && stopOnError) {
+            break;
+          }
         }
-        lastResult = stepRes;
-        if (stepRes.spaceId && stepRes.spaceId !== "none") currentSpaceId = stepRes.spaceId;
-        if (stepRes.page) currentPage = stepRes.page;
-        batchResults.push({
-          index: i,
-          op: subOp,
-          ok: stepRes.ok,
-          ...(stepRes.code ? { code: stepRes.code } : {}),
-          ...(stepRes.note ? { note: stepRes.note } : {}),
-          ...(stepRes.url ? { url: stepRes.url } : {}),
-        });
-        if (stepRes.ownership === "agentHandoff") {
-          break;
+
+        // Run one final auth-gate verification at batch end when mutating agent actions completed cleanly.
+        const hadStepFailure = batchResults.some((b) => !b.ok);
+        if (
+          !hadStepFailure &&
+          !isUserActor &&
+          ranMutatingStep &&
+          currentSpaceId &&
+          this.spaces.has(currentSpaceId) &&
+          lastResult?.ownership !== "agentHandoff"
+        ) {
+          const endSp = this.spaces.get(currentSpaceId)!;
+          const endLabel = currentPage || endSp.activePage || "p1";
+          const endPg = endSp.pages.find((p) => p.label === endLabel);
+          const endSess = endPg ? endSp.pool.get(endPg.portalKey) : undefined;
+          if (endSess) touchedSessions.add(endSess);
+          if (endPg && endSess && typeof endSess.evalJson === "function") {
+            const endGateReason = await endSess
+              .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
+              .catch(() => null);
+            if (typeof endGateReason === "string" && endGateReason.trim()) {
+              const prevOwnership = endSp.ownership;
+              endSp.ownership = "agentHandoff";
+              endSp.handoffOriginated = true;
+              endSp.handoffReason = endGateReason;
+              endSp.statusText = "需要你协助完成验证/登录";
+              this.clearSpaceCursors(endSp);
+              if (typeof endSess.setCursorOverlay === "function") endSess.setCursorOverlay(null);
+              await this.flushPendingViewport(endSp, endSess);
+              endSp.revision += 1;
+              endSp.updatedAt = Date.now();
+              this.emitOwnershipTransitionLog("handoff", endSp, prevOwnership, "agentHandoff", {
+                actor: "agent",
+                trigger: "auth_gate",
+                reason: endGateReason,
+              });
+              this.emitSpaceChanged(endSp);
+              lastResult = {
+                ok: false,
+                code: "AUTH_GATE_HANDOFF",
+                spaceId: endSp.id,
+                page: endPg.label,
+                portalId: endSp.portalId,
+                url: endSess.url,
+                title: endSess.title,
+                ownership: "agentHandoff",
+                revision: endSp.revision,
+                documentGeneration: endPg.documentGeneration,
+                handoffReason: endGateReason,
+                note: endGateReason,
+              };
+            }
+          }
         }
-        if (!stepRes.ok && stopOnError) {
-          break;
+
+        const firstFailedCheck = batchResults.find((b) => !b.ok);
+        batchEndedCleanly =
+          batchResults.length > 0 && !firstFailedCheck && lastResult?.ownership !== "agentHandoff";
+      } finally {
+        if (!batchEndedCleanly) {
+          for (const sess of touchedSessions) {
+            await releaseAllHeldInputs(sess).catch(() => {});
+          }
+        } else if (ranMutatingStep && !params.screenshotAfter) {
+          for (const sess of touchedSessions) {
+            if (sess.hasActiveWatchers?.()) {
+              void sess.captureOnce(true).catch(() => {});
+            }
+          }
         }
       }
 
       const firstFailed = batchResults.find((b) => !b.ok);
       const allOk = batchResults.length > 0 && !firstFailed && lastResult?.ownership !== "agentHandoff";
       let snapRes: RpcResult<"browser.act"> | null = null;
-      if (params.snapshotAfter === true && currentSpaceId && this.spaces.has(currentSpaceId) && lastResult?.ownership !== "agentHandoff") {
-        try {
-          snapRes = await this.act({
-            op: "snapshot",
-            spaceId: currentSpaceId,
-            page: currentPage,
-            actor: params.actor,
-            ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
-            scope: params.scope,
-            root: params.root,
-            detail: params.detail,
-            diff: params.diff,
-            maxChars: params.maxChars,
-            extractText: params.extractText,
-          });
-        } catch {
-          // Actions already executed; never fail the batch receipt if the final snapshot errors.
+      let diffRes: RpcResult<"browser.act"> | null = null;
+      let postScreenshotBase64: string | undefined;
+
+      if (currentSpaceId && this.spaces.has(currentSpaceId) && lastResult?.ownership !== "agentHandoff") {
+        if (params.snapshotAfter === true) {
+          try {
+            snapRes = await this.act({
+              op: "snapshot",
+              spaceId: currentSpaceId,
+              page: currentPage,
+              actor: params.actor,
+              ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
+              scope: params.scope,
+              root: params.root,
+              detail: params.detail,
+              diff: params.diff,
+              maxChars: params.maxChars,
+              extractText: params.extractText,
+            });
+          } catch {
+            // Actions already executed; never fail the batch receipt if the final snapshot errors.
+          }
+        }
+        if (params.visualDiffAfter === true) {
+          try {
+            diffRes = await this.act({
+              op: "visual_diff",
+              spaceId: currentSpaceId,
+              page: currentPage,
+              actor: params.actor,
+              ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
+              ...(params.baselineDigest ? { baselineDigest: params.baselineDigest } : {}),
+              ...(params.x !== undefined && params.y !== undefined
+                ? { x: params.x, y: params.y, ...(params.coordSpace ? { coordSpace: params.coordSpace } : {}) }
+                : {}),
+            });
+          } catch {
+            // Best-effort post-batch visual diff.
+          }
+        }
+        if (params.screenshotAfter === true) {
+          try {
+            const finalSess = resolveBatchSession(currentSpaceId, currentPage);
+            if (finalSess) {
+              postScreenshotBase64 = await this.capturePostChainScreenshotBase64(finalSess, params);
+            }
+          } catch {
+            // Best-effort post-batch screenshot.
+          }
         }
       }
 
-      const resolvedRevision = snapRes?.revision ?? lastResult?.revision;
-      const resolvedDocGen = snapRes?.documentGeneration ?? lastResult?.documentGeneration;
+      const resolvedRevision = snapRes?.revision ?? diffRes?.revision ?? lastResult?.revision;
+      const resolvedDocGen = snapRes?.documentGeneration ?? diffRes?.documentGeneration ?? lastResult?.documentGeneration;
       const resolvedSnapshot = snapRes?.snapshot ?? lastResult?.snapshot;
       const resolvedSnapshotId = snapRes?.snapshotId ?? lastResult?.snapshotId;
       const resolvedOmitted = snapRes?.omittedCount ?? lastResult?.omittedCount;
-      const resolvedViewport = snapRes?.viewport ?? lastResult?.viewport;
+      const resolvedViewport = snapRes?.viewport ?? diffRes?.viewport ?? lastResult?.viewport;
       const resolvedDialog = snapRes?.dialog ?? lastResult?.dialog;
+      const resolvedVisualDiff = diffRes?.visualDiff ?? lastResult?.visualDiff;
+      const resolvedScreenshotBase64 = postScreenshotBase64 ?? lastResult?.screenshotBase64;
       return {
         ok: allOk,
-        spaceId: snapRes?.spaceId ?? currentSpaceId ?? "none",
-        page: snapRes?.page ?? currentPage ?? "p1",
+        spaceId: snapRes?.spaceId ?? diffRes?.spaceId ?? currentSpaceId ?? "none",
+        page: snapRes?.page ?? diffRes?.page ?? currentPage ?? "p1",
         ...(lastResult?.portalId ? { portalId: lastResult.portalId } : {}),
-        ...(snapRes?.url ?? lastResult?.url ? { url: snapRes?.url ?? lastResult?.url } : {}),
-        ...(snapRes?.title ?? lastResult?.title ? { title: snapRes?.title ?? lastResult?.title } : {}),
+        ...(snapRes?.url ?? diffRes?.url ?? lastResult?.url ? { url: snapRes?.url ?? diffRes?.url ?? lastResult?.url } : {}),
+        ...(snapRes?.title ?? diffRes?.title ?? lastResult?.title ? { title: snapRes?.title ?? diffRes?.title ?? lastResult?.title } : {}),
         ownership: lastResult?.ownership ?? "agentWorking",
         ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
         ...(resolvedDocGen !== undefined ? { documentGeneration: resolvedDocGen } : {}),
         ...(lastResult?.handoffReason ? { handoffReason: lastResult.handoffReason } : {}),
         ...(allOk ? {} : { code: firstFailed?.code ?? lastResult?.code ?? "BATCH_STEP_FAILED" }),
         ...(lastResult?.verified !== undefined ? { verified: lastResult.verified } : {}),
-        ...(lastResult?.visualDiff ? { visualDiff: lastResult.visualDiff } : {}),
+        ...(resolvedVisualDiff ? { visualDiff: resolvedVisualDiff } : {}),
         ...(lastResult?.visualTags ? { visualTags: lastResult.visualTags } : {}),
-        ...(lastResult?.screenshotBase64 ? { screenshotBase64: lastResult.screenshotBase64 } : {}),
+        ...(resolvedScreenshotBase64 ? { screenshotBase64: resolvedScreenshotBase64 } : {}),
         ...(lastResult?.resolvedPoint ? { resolvedPoint: lastResult.resolvedPoint } : {}),
         ...(resolvedViewport ? { viewport: resolvedViewport } : {}),
         ...(resolvedDialog ? { dialog: resolvedDialog } : {}),
@@ -3154,7 +3505,7 @@ export class AiBrowserEngine {
           : {}),
         batchResults,
         note: allOk
-          ? `批量执行完成（${batchResults.length}/${rawActions.length} 步成功）`
+          ? `批量执行完成（${batchResults.length}/${expandedSteps.length} 步成功）`
           : `批量执行在第 ${(firstFailed?.index ?? Math.max(0, batchResults.length - 1)) + 1} 步（${firstFailed?.op ?? "unknown"}）中止：${firstFailed?.note ?? lastResult?.note ?? firstFailed?.code ?? "失败"}`,
       };
     }
@@ -4396,11 +4747,13 @@ export class AiBrowserEngine {
       }
 
       const resolveActionPoint = (
-        rawX: number,
-        rawY: number,
+        rawXInput: unknown,
+        rawYInput: unknown,
       ): { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds: boolean } => {
-        if (typeof rawX !== "number" || typeof rawY !== "number" || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
-          throw makeEngineError("bad_request", `无效坐标 (${String(rawX)}, ${String(rawY)})：x 和 y 必须为有限数值`);
+        const rawX = coerceFiniteNumber(rawXInput);
+        const rawY = coerceFiniteNumber(rawYInput);
+        if (rawX === undefined || rawY === undefined) {
+          throw makeEngineError("bad_request", `无效坐标 (${String(rawXInput)}, ${String(rawYInput)})：x 和 y 必须为有限数值`);
         }
         const vw = Math.max(1, Math.round(curSess.viewportW || 1280));
         const vh = Math.max(1, Math.round(curSess.viewportH || 720));
@@ -4724,9 +5077,14 @@ export class AiBrowserEngine {
 
       if (op === "wait") {
         const kind = params.waitKind ?? (params.filter ? "response" : params.url ? "url" : params.target ? "selector" : params.expression ? "function" : "timeout");
-        const timeoutMs = Math.max(100, Math.min(60_000, params.timeoutMs ?? 10_000));
+        const requestedWaitMs =
+          coerceFiniteNumber(params.durationMs) ??
+          coerceFiniteNumber(params.ms) ??
+          coerceFiniteNumber(params.timeoutMs) ??
+          DEFAULT_WAIT_TIMEOUT_MS;
+        const timeoutMs = Math.max(MIN_WAIT_MS, Math.min(MAX_WAIT_TIMEOUT_MS, Math.round(requestedWaitMs)));
         if (kind === "timeout") {
-          await delay(Math.min(timeoutMs, 15_000));
+          await delay(Math.min(timeoutMs, MAX_WAIT_SLEEP_MS));
         } else if (kind === "load") {
           const wantState: BrowserLoadState =
             params.loadState === "domcontentloaded" || params.loadState === "networkidle"
@@ -4818,19 +5176,27 @@ export class AiBrowserEngine {
             note: resolved ? "用户已完成操作" : "等待用户操作超时",
           };
         }
-        await curSess.refreshNavState();
-        this.observePageUrl(curPg, curSess.url, curSess.title);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curSess.url,
-          title: curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-        };
+        if (!(params.__fastBatch === true && kind === "timeout")) {
+          await curSess.refreshNavState();
+          this.observePageUrl(curPg, curSess.url, curSess.title);
+        }
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "verify") {
@@ -4980,22 +5346,12 @@ export class AiBrowserEngine {
       }
 
       // Enforce auth/login/captcha gate before ANY mutating agent action (including raw coordinate clicks/keys/drags).
-      const AUTH_GATE_GUARDED_OPS = new Set([
-        "click",
-        "dblclick",
-        "drag",
-        "press",
-        "key_down",
-        "key_up",
-        "mouse_down",
-        "mouse_up",
-        "select",
-      ]);
-      if (!isUserActor && AUTH_GATE_GUARDED_OPS.has(op) && typeof curSess.evalJson === "function") {
+      if (!isUserActor && !params.__skipAuthGate && AUTH_GATE_GUARDED_OPS.has(op) && typeof curSess.evalJson === "function") {
         const authGateReason = await curSess
           .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
           .catch(() => null);
         if (typeof authGateReason === "string" && authGateReason.trim()) {
+          await releaseAllHeldInputs(curSess).catch(() => {});
           const prevOwnership = sp.ownership;
           sp.ownership = "agentHandoff";
           sp.handoffOriginated = true;
@@ -5037,21 +5393,31 @@ export class AiBrowserEngine {
         if (!key) throw new Error(`${op} 需要提供 key`);
         const actionLabel = params.label || `${op === "key_down" ? "按住键" : "松开键"} ${key}`;
         sp.statusText = actionLabel;
-        this.emitSpaceChanged(sp);
-        await dispatchInput(() => curSess.keyHalf(op === "key_down" ? "down" : "up", key));
-        void curSess.captureOnce(true).catch(() => {});
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curSess.url,
-          title: curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          viewport: { width: curSess.viewportW, height: curSess.viewportH },
-        };
+        if (!params.__fastBatch) this.emitSpaceChanged(sp);
+        if (params.__fastBatch) {
+          await curSess.keyHalf(op === "key_down" ? "down" : "up", key);
+        } else {
+          await dispatchInput(() => curSess.keyHalf(op === "key_down" ? "down" : "up", key));
+        }
+        if (!params.__skipCapture) void curSess.captureOnce(true).catch(() => {});
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            viewport: { width: curSess.viewportW, height: curSess.viewportH },
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "mouse_down" || op === "mouse_up" || op === "mouse_move") {
@@ -5061,48 +5427,64 @@ export class AiBrowserEngine {
         const pt = resolveActionPoint(params.x, params.y);
         const actionLabel = params.label || `${op} (${pt.x}, ${pt.y})`;
         recordCursor(pt.x, pt.y, curSess.viewportW, curSess.viewportH, actionLabel, undefined, { op });
-        await dispatchInput(() =>
-          op === "mouse_move"
-            ? curSess.hoverPoint(pt.x, pt.y)
-            : curSess.mouseButton(op === "mouse_down" ? "down" : "up", pt.x, pt.y, actionButton),
+        if (params.__fastBatch) {
+          if (op === "mouse_move") {
+            await curSess.hoverPoint(pt.x, pt.y);
+          } else {
+            await curSess.mouseButton(op === "mouse_down" ? "down" : "up", pt.x, pt.y, actionButton);
+          }
+        } else {
+          await dispatchInput(() =>
+            op === "mouse_move"
+              ? curSess.hoverPoint(pt.x, pt.y)
+              : curSess.mouseButton(op === "mouse_down" ? "down" : "up", pt.x, pt.y, actionButton),
+          );
+        }
+        if (!params.__skipCapture) void curSess.captureOnce(true).catch(() => {});
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            cursor: sp.cursor,
+            viewport: { width: curSess.viewportW, height: curSess.viewportH },
+            resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
+            ...(pt.outOfBounds
+              ? {
+                  note: `坐标 (${params.x}, ${params.y}) 超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若你传入的是 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`,
+                }
+              : {}),
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
         );
-        void curSess.captureOnce(true).catch(() => {});
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curSess.url,
-          title: curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          cursor: sp.cursor,
-          viewport: { width: curSess.viewportW, height: curSess.viewportH },
-          resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
-          ...(pt.outOfBounds
-            ? {
-                note: `坐标 (${params.x}, ${params.y}) 超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若你传入的是 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`,
-              }
-            : {}),
-        };
       }
 
       if (op === "drag") {
         if (params.x !== undefined && params.y !== undefined && params.toX !== undefined && params.toY !== undefined) {
           const fromPt = resolveActionPoint(params.x, params.y);
           const toPt = resolveActionPoint(params.toX, params.toY);
+          const dragSteps = coerceFiniteNumber(params.steps) ?? 8;
+          const dragDurationMs = coerceFiniteNumber(params.durationMs);
           recordCursor(toPt.x, toPt.y, curSess.viewportW, curSess.viewportH, params.label || "拖拽元素", undefined, {
             fromX: fromPt.x,
             fromY: fromPt.y,
             op: "drag",
           });
-          await curSess.dragPoints(fromPt.x, fromPt.y, toPt.x, toPt.y, params.steps ?? 8, {
+          await curSess.dragPoints(fromPt.x, fromPt.y, toPt.x, toPt.y, dragSteps, {
             button: actionButton,
-            durationMs: params.durationMs,
+            ...(dragDurationMs !== undefined ? { durationMs: dragDurationMs } : {}),
           });
-          await delay(150);
-          void curSess.captureOnce(true).catch(() => {});
+          if (!params.__fastBatch) await delay(STANDALONE_DRAG_SETTLE_MS);
+          if (!params.__skipCapture) void curSess.captureOnce(true).catch(() => {});
           const oob = fromPt.outOfBounds || toPt.outOfBounds;
           return this.attachOptionalSnapshot(
             {
@@ -5228,41 +5610,47 @@ export class AiBrowserEngine {
           ? params.keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
           : [];
         const key = params.key || keyList[0] || "Enter";
+        const coercedHoldMs = coerceFiniteNumber(params.holdMs);
         const holdMs =
-          typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
-            ? Math.min(15_000, Math.round(params.holdMs))
+          coercedHoldMs !== undefined && coercedHoldMs > 0
+            ? Math.min(MAX_HOLD_INPUT_MS, Math.round(coercedHoldMs))
             : 0;
         const actionLabel =
           params.label ||
           (holdMs > 0
             ? `长按 ${keyList.length ? keyList.join("+") : key} ${holdMs}ms`
             : `按键 ${keyList.length ? keyList.join("+") : key}`);
-        const activeGeo = await this.locateActiveElementGeo(curSess);
-        const cx = activeGeo?.x ?? sp.cursor?.x;
-        const cy = activeGeo?.y ?? sp.cursor?.y;
-        if (typeof cx === "number" && typeof cy === "number") {
-          recordCursor(
-            cx,
-            cy,
-            activeGeo?.viewportW ?? sp.cursor?.viewportW ?? curSess.viewportW,
-            activeGeo?.viewportH ?? sp.cursor?.viewportH ?? curSess.viewportH,
-            actionLabel,
-            activeGeo?.box ?? sp.cursor?.box,
-            { op: "press" },
-          );
-        } else {
+        if (params.__fastBatch && (holdMs > 0 || keyList.length > 1)) {
           sp.statusText = actionLabel;
-          this.emitSpaceChanged(sp);
+          await curSess.holdKeys(keyList.length ? keyList : [key], holdMs || DEFAULT_MULTI_KEY_HOLD_MS);
+        } else {
+          const activeGeo = await this.locateActiveElementGeo(curSess);
+          const cx = activeGeo?.x ?? sp.cursor?.x;
+          const cy = activeGeo?.y ?? sp.cursor?.y;
+          if (typeof cx === "number" && typeof cy === "number") {
+            recordCursor(
+              cx,
+              cy,
+              activeGeo?.viewportW ?? sp.cursor?.viewportW ?? curSess.viewportW,
+              activeGeo?.viewportH ?? sp.cursor?.viewportH ?? curSess.viewportH,
+              actionLabel,
+              activeGeo?.box ?? sp.cursor?.box,
+              { op: "press" },
+            );
+          } else {
+            sp.statusText = actionLabel;
+            if (!params.__fastBatch) this.emitSpaceChanged(sp);
+          }
+          await dispatchInput(() =>
+            holdMs > 0 || keyList.length > 1
+              ? curSess.holdKeys(keyList.length ? keyList : [key], holdMs || DEFAULT_MULTI_KEY_HOLD_MS)
+              : curSess.pressKey(key),
+          );
         }
-        await dispatchInput(() =>
-          holdMs > 0 || keyList.length > 1
-            ? curSess.holdKeys(keyList.length ? keyList : [key], holdMs || 120)
-            : curSess.pressKey(key),
-        );
         this.observePageUrl(curPg, curSess.url, curSess.title);
-        void curSess.captureOnce(true).catch(() => {});
+        if (!params.__skipCapture) void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
-        this.emitSpaceChanged(sp);
+        if (!params.__fastBatch) this.emitSpaceChanged(sp);
         return this.attachOptionalSnapshot(
           {
             ok: true,
@@ -5289,9 +5677,10 @@ export class AiBrowserEngine {
       // Coordinate click/hover shortcut when x & y provided without target
       if ((op === "click" || op === "dblclick" || op === "hover") && !params.target && params.x !== undefined && params.y !== undefined) {
         const pt = resolveActionPoint(params.x, params.y);
+        const coercedHoldMs = coerceFiniteNumber(params.holdMs);
         const holdMs =
-          typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
-            ? Math.min(15_000, Math.round(params.holdMs))
+          coercedHoldMs !== undefined && coercedHoldMs > 0
+            ? Math.min(MAX_HOLD_INPUT_MS, Math.round(coercedHoldMs))
             : undefined;
         const actionLabel = params.label || `${op} (${pt.x}, ${pt.y})`;
         recordCursor(pt.x, pt.y, curSess.viewportW, curSess.viewportH, actionLabel);
@@ -5305,42 +5694,35 @@ export class AiBrowserEngine {
               }),
         );
         this.observePageUrl(curPg, curSess.url, curSess.title);
-        void curSess.captureOnce(true).catch(() => {});
+        if (!params.__skipCapture) void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
         const dialog = curSess.getDialog();
         const oobNote = pt.outOfBounds
           ? `坐标 (${params.x}, ${params.y}) 超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若你传入的是 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`
           : undefined;
-        if (params.snapshotAfter === true && !dialog && !popups?.length) {
-          try {
-            return {
-              ...(await readSnapshot()),
-              cursor: sp.cursor,
-              viewport: { width: curSess.viewportW, height: curSess.viewportH },
-              resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
-              ...(oobNote ? { note: oobNote } : {}),
-            };
-          } catch {
-            // The click already ran; never suggest repeating it.
-          }
-        }
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: popups?.[0]?.label ?? curPg.label,
-          portalId: sp.portalId,
-          url: curSess.url,
-          title: curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          cursor: sp.cursor,
-          viewport: { width: curSess.viewportW, height: curSess.viewportH },
-          resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
-          ...(oobNote ? { note: oobNote } : {}),
-          ...(popups ? { popups } : {}),
-          ...(dialog ? { dialog } : {}),
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: popups?.[0]?.label ?? curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            cursor: sp.cursor,
+            viewport: { width: curSess.viewportW, height: curSess.viewportH },
+            resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
+            ...(oobNote ? { note: oobNote } : {}),
+            ...(popups ? { popups } : {}),
+            ...(dialog ? { dialog } : {}),
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       // Element-targeted real CDP interactions: click, dblclick, hover, fill, type, press
@@ -5366,6 +5748,7 @@ export class AiBrowserEngine {
         };
       }
       if (loc?.handoff) {
+        await releaseAllHeldInputs(curSess).catch(() => {});
         const prevOwnership = sp.ownership;
         sp.ownership = "agentHandoff";
         sp.handoffOriginated = true;
@@ -5425,9 +5808,10 @@ export class AiBrowserEngine {
       recordCursor(loc.x, loc.y, loc.viewportW ?? curSess.viewportW, loc.viewportH ?? curSess.viewportH, actionLabel, loc.box);
 
       const { x, y } = loc;
+      const coercedElemHoldMs = coerceFiniteNumber(params.holdMs);
       const elemHoldMs =
-        typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
-          ? Math.min(15_000, Math.round(params.holdMs))
+        coercedElemHoldMs !== undefined && coercedElemHoldMs > 0
+          ? Math.min(MAX_HOLD_INPUT_MS, Math.round(coercedElemHoldMs))
           : undefined;
       await dispatchInput(async () => {
         if (op === "hover") {
@@ -5466,7 +5850,7 @@ export class AiBrowserEngine {
               : [];
           const key = params.key || keyList[0] || "Enter";
           if (elemHoldMs || keyList.length > 1) {
-            await curSess.holdKeys(keyList.length ? keyList : [key], elemHoldMs || 120);
+            await curSess.holdKeys(keyList.length ? keyList : [key], elemHoldMs || DEFAULT_MULTI_KEY_HOLD_MS);
           } else {
             await curSess.pressKey(key);
           }
@@ -5475,36 +5859,31 @@ export class AiBrowserEngine {
       this.observePageUrl(curPg, curSess.url, curSess.title);
       curPg.snapshotId = undefined;
       sp.updatedAt = Date.now();
-      this.captureThumbnailAsync(sp, curSess);
+      if (!params.__skipCapture) this.captureThumbnailAsync(sp, curSess);
       const popups = this.takeRecentPopups(sp.id);
       const dialog = curSess.getDialog();
-      this.emitSpaceChanged(sp);
-      if (params.snapshotAfter === true && !dialog && !popups?.length) {
-        try {
-          return {
-            ...(await readSnapshot()),
-            targetId: curPg.targetId,
-            cursor: sp.cursor,
-          };
-        } catch {
-          // The interaction already ran; return normal receipt rather than failing.
-        }
-      }
-      return {
-        ok: true,
-        spaceId: sp.id,
-        page: popups?.[0]?.label ?? curPg.label,
-        targetId: curPg.targetId,
-        portalId: sp.portalId,
-        url: curPg.url,
-        title: curPg.title,
-        ownership: sp.ownership,
-        revision: sp.revision,
-        documentGeneration: curPg.documentGeneration,
-        cursor: sp.cursor,
-        ...(popups ? { popups } : {}),
-        ...(dialog ? { dialog } : {}),
-      };
+      if (!params.__fastBatch) this.emitSpaceChanged(sp);
+      return this.attachOptionalSnapshot(
+        {
+          ok: true,
+          spaceId: sp.id,
+          page: popups?.[0]?.label ?? curPg.label,
+          targetId: curPg.targetId,
+          portalId: sp.portalId,
+          url: curPg.url,
+          title: curPg.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          cursor: sp.cursor,
+          ...(popups ? { popups } : {}),
+          ...(dialog ? { dialog } : {}),
+        },
+        sp,
+        curPg,
+        curSess,
+        params,
+      );
     };
 
     const shouldTrackTimeline =

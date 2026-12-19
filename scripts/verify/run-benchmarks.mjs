@@ -40,6 +40,12 @@ const SUITES = [
     title: "任务完成自动划掉全链路 + 404 容错 + 零误判防线基准（36 场景）",
     file: "tests/e2e/task-completion-lifecycle.bench.test.ts",
   },
+  {
+    id: "adaptive-problem-solving",
+    title: "通用自适应策略切换与主动检索容错基准（6 场景）",
+    file: "scripts/verify/bench-adaptive-problem-solving.mjs",
+    mode: "script",
+  },
 ];
 
 const { values } = parseArgs({
@@ -54,9 +60,13 @@ let failed = 0;
 
 for (const suite of SUITES) {
   const t0 = performance.now();
+  const args =
+    suite.mode === "script"
+      ? ["--experimental-strip-types", resolve(REPO_ROOT, suite.file)]
+      : ["--experimental-strip-types", "--test", resolve(REPO_ROOT, suite.file)];
   const proc = spawnSync(
     process.execPath,
-    ["--experimental-strip-types", "--test", resolve(REPO_ROOT, suite.file)],
+    args,
     { cwd: REPO_ROOT, encoding: "utf8", env: process.env },
   );
   const ms = Math.round(performance.now() - t0);

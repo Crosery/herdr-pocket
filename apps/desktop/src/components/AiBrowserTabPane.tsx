@@ -42,6 +42,7 @@ import type {
   BrowserNetworkBodyResult,
   BrowserNetworkEntry,
   BrowserSpaceSummary,
+  PortalFramePayload,
   PortalInputAction,
   PortalItem,
 } from "@herdr-pocket/protocol";
@@ -133,8 +134,14 @@ import {
   type CefTabSummary,
 } from "../lib/native";
 import {
+  RESIZE_HYSTERESIS_PX,
+  createFrameDimensionGuard,
+  shouldCommitResizedMeasurement,
+} from "../lib/browserPreviewGuard";
+import {
   portalStore,
   subscribeHostPortals,
+  subscribePortalFrameDirect,
   subscribePortalFrames,
 } from "../lib/portalClient";
 import {
@@ -815,6 +822,17 @@ export function AiBrowserTabPane({
   const [stageBox, setStageBox] = useState({ width: 960, height: 540 });
   const [stageRect, setStageRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const lastViewportRef = useRef<{ width: number; height: number; dpr: number } | null>(null);
+  const lastPushedViewportRef = useRef<{ width: number; height: number; dpr: number } | null>(null);
+  const frameGuardRef = useRef<ReturnType<typeof createFrameDimensionGuard>>(createFrameDimensionGuard());
+  const frameGuardPortalKeyRef = useRef<string>(`${hostId}\u0000${resolvedPortalId}`);
+  const stableFrameRef = useRef<PortalFramePayload | null>(null);
+  const [stablePortalDims, setStablePortalDims] = useState<{ width: number; height: number } | null>(null);
+  if (frameGuardPortalKeyRef.current !== `${hostId}\u0000${resolvedPortalId}`) {
+    frameGuardPortalKeyRef.current = `${hostId}\u0000${resolvedPortalId}`;
+    frameGuardRef.current.reset();
+    stableFrameRef.current = null;
+    lastPushedViewportRef.current = null;
+  }
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Responsive toolbar overflow observer with hysteresis
@@ -839,9 +857,27 @@ export function AiBrowserTabPane({
     if (!el) return;
     const measure = () => {
       const r = el.getBoundingClientRect();
-      setStageRect({ x: r.left, y: r.top, width: r.width, height: r.height });
+      setStageRect((prev) => {
+        if (
+          prev &&
+          Math.abs(Math.round(r.left) - Math.round(prev.x)) < RESIZE_HYSTERESIS_PX &&
+          Math.abs(Math.round(r.top) - Math.round(prev.y)) < RESIZE_HYSTERESIS_PX &&
+          !shouldCommitResizedMeasurement(
+            { width: prev.width, height: prev.height },
+            { width: r.width, height: r.height },
+            RESIZE_HYSTERESIS_PX,
+          )
+        ) {
+          return prev;
+        }
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
       if (r.width > 0 && r.height > 0) {
-        setStageBox({ width: r.width, height: r.height });
+        setStageBox((prev) =>
+          shouldCommitResizedMeasurement(prev, { width: r.width, height: r.height }, RESIZE_HYSTERESIS_PX)
+            ? { width: Math.round(r.width), height: Math.round(r.height) }
+            : prev,
+        );
       }
     };
     measure();
@@ -985,9 +1021,17 @@ export function AiBrowserTabPane({
   const activeViewportPresetRef = useRef<ReturnType<typeof resolveViewportPreset>>(null);
 
   const pushViewportToHost = useCallback(
-    (vp: { width: number; height: number; dpr: number }) => {
+    (vp: { width: number; height: number; dpr: number }, opts?: { force?: boolean }) => {
       const clamped = aiBrowserViewport(vp, isLocalHost, isDirectLink);
       if (!hasLiveSessionRef.current) return;
+      if (
+        !opts?.force &&
+        !shouldCommitResizedMeasurement(lastPushedViewportRef.current, clamped, RESIZE_HYSTERESIS_PX)
+      ) {
+        return;
+      }
+      lastPushedViewportRef.current = clamped;
+      frameGuardRef.current.setExpectedTarget({ width: clamped.width, height: clamped.height });
       void rpcCall(
         hostId,
         "portal.input",
@@ -1018,6 +1062,8 @@ export function AiBrowserTabPane({
     const activePreset = resolveViewportPreset(viewportPresetId);
     if (!active || !hasLiveSession || !lastViewportRef.current || activePreset) return;
     const clamped = aiBrowserViewport(lastViewportRef.current, isLocalHost, isDirectLink);
+    lastPushedViewportRef.current = clamped;
+    frameGuardRef.current.setExpectedTarget({ width: clamped.width, height: clamped.height });
     void rpcCall(
       hostId,
       "portal.input",
@@ -1028,6 +1074,26 @@ export function AiBrowserTabPane({
       4_000,
     ).catch(() => {});
   }, [active, livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership, viewportPresetId]);
+
+  // Guard incoming direct portal frames against 1-frame aspect/scale echoes (zero per-frame React re-renders).
+  useEffect(() => {
+    setStablePortalDims(null);
+    return subscribePortalFrameDirect(hostId, resolvedPortalId, (incoming) => {
+      const incomingW = incoming.logicalWidth && incoming.logicalWidth > 0 ? incoming.logicalWidth : incoming.width;
+      const incomingH = incoming.logicalHeight && incoming.logicalHeight > 0 ? incoming.logicalHeight : incoming.height;
+      const decision = frameGuardRef.current.evaluate({ width: incomingW, height: incomingH });
+      if (decision.accept || !stableFrameRef.current) {
+        stableFrameRef.current = incoming;
+      }
+      if (decision.committed) {
+        const nextW = decision.committed.width;
+        const nextH = decision.committed.height;
+        setStablePortalDims((prev) =>
+          prev && prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+        );
+      }
+    });
+  }, [hostId, resolvedPortalId]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
@@ -1590,7 +1656,7 @@ export function AiBrowserTabPane({
         width: activeViewportPreset.width,
         height: activeViewportPreset.height,
         dpr: activeViewportPreset.mobile ? 2 : 1,
-      });
+      }, { force: true });
       trackBrowserToolAction({
         engine: cefTab ? "cef" : "cdp",
         tool: "viewport",
@@ -1606,7 +1672,7 @@ export function AiBrowserTabPane({
         width: Math.max(320, Math.round(stageBox.width)),
         height: Math.max(240, Math.round(stageBox.height)),
         dpr,
-      });
+      }, { force: true });
       trackBrowserToolAction({
         engine: cefTab ? "cef" : "cdp",
         tool: "viewport",
@@ -1682,7 +1748,7 @@ export function AiBrowserTabPane({
       }
     }
 
-    const frame = portalStore.get().framesById[resolvedPortalId];
+    const frame = stableFrameRef.current ?? portalStore.get().framesById[resolvedPortalId];
     if (frame) {
       const mime = frame.mime || "image/jpeg";
       if (frame.data) {
@@ -1711,17 +1777,29 @@ export function AiBrowserTabPane({
     return null;
   }, [hostId, resolvedPortalId, spaceId]);
 
+  const guardedPortalDims = useMemo(() => {
+    if (stablePortalDims) return stablePortalDims;
+    if (portalItem?.width && portalItem?.height && portalItem.width > 0 && portalItem.height > 0) {
+      const decision = frameGuardRef.current.evaluate({
+        width: portalItem.width,
+        height: portalItem.height,
+      });
+      if (decision.committed) return decision.committed;
+    }
+    return null;
+  }, [portalItem?.height, portalItem?.width, stablePortalDims]);
+
   const cdpStageMetrics: StageFrameMetrics = useMemo(
     () => ({
       stageWidth: Math.max(1, stageBox.width),
       stageHeight: Math.max(1, stageBox.height),
       contentWidth: Math.max(
         1,
-        portalItem?.width ?? activeViewportPreset?.width ?? Math.round(stageBox.width),
+        guardedPortalDims?.width ?? portalItem?.width ?? activeViewportPreset?.width ?? Math.round(stageBox.width),
       ),
       contentHeight: Math.max(
         1,
-        portalItem?.height ?? activeViewportPreset?.height ?? Math.round(stageBox.height),
+        guardedPortalDims?.height ?? portalItem?.height ?? activeViewportPreset?.height ?? Math.round(stageBox.height),
       ),
       zoom,
       panX: pan.x,
@@ -1730,6 +1808,8 @@ export function AiBrowserTabPane({
     [
       activeViewportPreset?.height,
       activeViewportPreset?.width,
+      guardedPortalDims?.height,
+      guardedPortalDims?.width,
       pan.x,
       pan.y,
       portalItem?.height,
@@ -3025,24 +3105,34 @@ export function AiBrowserTabPane({
 
   const syntheticItem: PortalItem = useMemo(
     () =>
-      portalItem ?? {
-        id: resolvedPortalId,
-        hostId,
-        kind: "browser",
-        title: space?.name || title || "浏览器空间",
-        url: currentUrl || "about:blank",
-        canInteract: true,
-        width: Math.max(320, Math.round(stageBox.width)),
-        height: Math.max(240, Math.round(stageBox.height)),
-        createdAt: space?.createdAt ?? Date.now(),
-        updatedAt: space?.updatedAt ?? Date.now(),
-        aiBrowserSpaceId: spaceId,
-        aiBrowserPageLabel: activePage?.label ?? "p1",
-        aiBrowserOwnership: ownership,
-      },
+      portalItem
+        ? guardedPortalDims &&
+          (portalItem.width !== guardedPortalDims.width || portalItem.height !== guardedPortalDims.height)
+          ? {
+              ...portalItem,
+              width: guardedPortalDims.width,
+              height: guardedPortalDims.height,
+            }
+          : portalItem
+        : {
+            id: resolvedPortalId,
+            hostId,
+            kind: "browser",
+            title: space?.name || title || "浏览器空间",
+            url: currentUrl || "about:blank",
+            canInteract: true,
+            width: Math.max(320, Math.round(stageBox.width)),
+            height: Math.max(240, Math.round(stageBox.height)),
+            createdAt: space?.createdAt ?? Date.now(),
+            updatedAt: space?.updatedAt ?? Date.now(),
+            aiBrowserSpaceId: spaceId,
+            aiBrowserPageLabel: activePage?.label ?? "p1",
+            aiBrowserOwnership: ownership,
+          },
     [
       activePage?.label,
       currentUrl,
+      guardedPortalDims,
       hostId,
       ownership,
       portalItem,
