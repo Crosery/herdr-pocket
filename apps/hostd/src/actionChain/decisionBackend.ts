@@ -10,6 +10,7 @@
  */
 import http from "node:http";
 import https from "node:https";
+import tls from "node:tls";
 import { performance } from "node:perf_hooks";
 import {
   ACTION_CHAIN_API_TIMEOUT_MS,
@@ -286,11 +287,14 @@ export function buildParallelDecisionPrompt(req: DecisionRequest): {
   return { stateText: stateParts.join("\n"), questions };
 }
 
-function resolveEndpointUrl(config: DecisionBackendConfig): string {
+export function resolveEndpointUrl(config: DecisionBackendConfig, env: NodeJS.ProcessEnv = process.env): string {
   if (config.provider === "gemini_decisions") {
-    const raw = config.baseUrl?.trim();
+    const raw = config.baseUrl?.trim() || env.GOOGLE_GEMINI_BASE_URL?.trim();
     if (!raw) return DEFAULT_GEMINI_DECISIONS_URL;
-    return /\/decisions$/i.test(raw) ? raw : `${raw.replace(/\/+$/, "")}/v1beta/decisions`;
+    const clean = raw.replace(/\/+$/, "");
+    if (/\/decisions$/i.test(clean)) return clean;
+    if (/\/v1beta$/i.test(clean)) return `${clean}/decisions`;
+    return `${clean}/v1beta/decisions`;
   }
   const raw = config.baseUrl?.trim();
   if (!raw) {
@@ -308,27 +312,77 @@ function resolveEndpointUrl(config: DecisionBackendConfig): string {
   return `${clean}/v1/systemone`;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0" || h.endsWith(".local");
+}
+
+function matchesNoProxy(hostname: string, noProxyRaw: string | undefined): boolean {
+  if (!noProxyRaw) return false;
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  for (const entry of noProxyRaw.split(",")) {
+    const pattern = entry.trim().toLowerCase().replace(/:\d+$/, "");
+    if (!pattern) continue;
+    if (pattern === "*") return true;
+    const clean = pattern.startsWith(".") ? pattern.slice(1) : pattern;
+    if (host === clean || host.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+export function resolveProxyUrlForTarget(
+  targetUrl: URL,
+  config: DecisionBackendConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): URL | null {
+  if (config.bypassProxy === true) return null;
+  if (isLoopbackHost(targetUrl.hostname)) return null;
+  if (matchesNoProxy(targetUrl.hostname, env.NO_PROXY || env.no_proxy)) return null;
+  const rawProxy =
+    targetUrl.protocol === "https:"
+      ? env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy
+      : env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
+  if (!rawProxy || !rawProxy.trim()) return null;
+  try {
+    const candidate = /^https?:\/\//i.test(rawProxy.trim()) ? rawProxy.trim() : `http://${rawProxy.trim()}`;
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Keep-Alive HTTP/HTTPS JSON POST helper.
  * Uses Node's native `http`/`https` modules directly with persistent `Agent({ keepAlive: true })`,
- * which naturally bypasses `HTTP_PROXY`/`HTTPS_PROXY` when `bypassProxy !== false` and enforces
+ * supports native HTTP `CONNECT` + TLS proxy tunneling unless `bypassProxy === true`, and enforces
  * a strict hard circuit-breaker timeout via `AbortSignal`.
  */
 export class KeepAliveHttpDecisionBackend implements DecisionBackend {
   readonly provider: DecisionBackendConfig["provider"];
+  readonly endpointUrl: string;
+  readonly viaProxy: boolean;
   private readonly config: DecisionBackendConfig;
   private readonly apiKey: string;
+  private readonly proxyUrl: URL | null;
   private readonly httpAgent: http.Agent;
   private readonly httpsAgent: https.Agent;
-  private readonly endpointUrl: string;
 
-  constructor(config: DecisionBackendConfig, opts?: { apiKey?: string }) {
+  constructor(config: DecisionBackendConfig, opts?: { apiKey?: string; env?: NodeJS.ProcessEnv }) {
+    const env = opts?.env ?? process.env;
     this.config = config;
     this.provider = config.provider;
-    this.endpointUrl = resolveEndpointUrl(config);
-    this.apiKey =
-      opts?.apiKey ??
-      (config.apiKeyEnv ? (process.env[config.apiKeyEnv]?.trim() ?? "") : "");
+    this.endpointUrl = resolveEndpointUrl(config, env);
+    this.proxyUrl = resolveProxyUrlForTarget(new URL(this.endpointUrl), config, env);
+    this.viaProxy = this.proxyUrl !== null;
+    const explicitKey = opts?.apiKey?.trim();
+    const envVarKey = config.apiKeyEnv ? (env[config.apiKeyEnv]?.trim() ?? "") : "";
+    const geminiFallbackKey =
+      config.provider === "gemini_decisions"
+        ? (env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim() || "")
+        : "";
+    this.apiKey = explicitKey || envVarKey || geminiFallbackKey;
     this.httpAgent = new http.Agent({
       keepAlive: true,
       keepAliveMsecs: KEEPALIVE_MSECS,
@@ -470,12 +524,35 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
   ): Promise<{ status: number; text: string }> {
     const parsedUrl = new URL(urlStr);
     const isHttps = parsedUrl.protocol === "https:";
-    const mod = isHttps ? https : http;
-    const agent = isHttps ? this.httpsAgent : this.httpAgent;
+    const targetPort = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
+    const proxyUrl = this.proxyUrl;
     const started = performance.now();
+    const contentLength = String(Buffer.byteLength(body));
 
     return new Promise((resolve, reject) => {
       let finished = false;
+      let activeReq: http.ClientRequest | null = null;
+      let activeConnectReq: http.ClientRequest | null = null;
+      let activeSocket: { destroy(): void } | null = null;
+
+      const destroyActive = () => {
+        try {
+          activeReq?.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          activeConnectReq?.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          activeSocket?.destroy();
+        } catch {
+          // ignore
+        }
+      };
+
       const done = (err: Error | null, value?: { status: number; text: string }) => {
         if (finished) return;
         finished = true;
@@ -485,56 +562,40 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
         else resolve(value!);
       };
 
-      const req = mod.request(
-        {
-          protocol: parsedUrl.protocol,
-          hostname: parsedUrl.hostname,
-          port: parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80,
-          path: `${parsedUrl.pathname}${parsedUrl.search}`,
-          method: "POST",
-          agent,
-          headers: {
-            ...headers,
-            "Content-Length": String(Buffer.byteLength(body)),
-          },
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          res.on("data", (c: Buffer) => {
-            totalBytes += c.length;
-            if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
-              req.destroy();
-              done(
-                new DecisionBackendHttpError(
-                  413,
-                  `decision backend response exceeded ${MAX_HTTP_RESPONSE_BYTES} bytes`,
-                ),
-              );
-              return;
-            }
-            chunks.push(c);
+      const attachResponse = (req: http.ClientRequest, res: http.IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (c: Buffer) => {
+          totalBytes += c.length;
+          if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+            req.destroy();
+            done(
+              new DecisionBackendHttpError(
+                413,
+                `decision backend response exceeded ${MAX_HTTP_RESPONSE_BYTES} bytes`,
+              ),
+            );
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("end", () => {
+          done(null, {
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
           });
-          res.on("end", () => {
-            done(null, {
-              status: res.statusCode ?? 0,
-              text: Buffer.concat(chunks).toString("utf8"),
-            });
-          });
-          res.on("error", (err) => done(err));
-        },
-      );
-
-      req.on("error", (err) => done(err));
+        });
+        res.on("error", (err) => done(err));
+      };
 
       const timer = setTimeout(() => {
-        req.destroy();
+        destroyActive();
         done(new DecisionBackendTimeoutError(timeoutMs, performance.now() - started));
       }, timeoutMs);
       timer.unref?.();
 
       const onAbort = () => {
-        req.destroy();
+        destroyActive();
         done(new Error("aborted"));
       };
       if (externalSignal) {
@@ -545,6 +606,124 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
         externalSignal.addEventListener("abort", onAbort, { once: true });
       }
 
+      const proxyAuthHeader =
+        proxyUrl && (proxyUrl.username || proxyUrl.password)
+          ? `Basic ${Buffer.from(
+              `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`,
+            ).toString("base64")}`
+          : undefined;
+
+      if (proxyUrl && isHttps) {
+        const proxyIsHttps = proxyUrl.protocol === "https:";
+        const proxyMod = proxyIsHttps ? https : http;
+        const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : proxyIsHttps ? 443 : 80;
+        const authority = `${parsedUrl.hostname}:${targetPort}`;
+        const connectReq = proxyMod.request({
+          hostname: proxyUrl.hostname,
+          port: proxyPort,
+          method: "CONNECT",
+          path: authority,
+          headers: {
+            Host: authority,
+            ...(proxyAuthHeader ? { "Proxy-Authorization": proxyAuthHeader } : {}),
+          },
+        });
+        activeConnectReq = connectReq;
+        connectReq.on("error", (err) => done(err));
+        connectReq.on("connect", (proxyRes, socket) => {
+          activeSocket = socket;
+          if (finished) {
+            socket.destroy();
+            return;
+          }
+          if ((proxyRes.statusCode ?? 0) !== 200) {
+            socket.destroy();
+            done(
+              new DecisionBackendHttpError(
+                proxyRes.statusCode ?? 502,
+                `HTTP proxy CONNECT ${authority} failed (${proxyRes.statusCode ?? 0})`,
+              ),
+            );
+            return;
+          }
+          const tlsSocket = tls.connect({
+            socket,
+            servername: parsedUrl.hostname,
+          });
+          activeSocket = tlsSocket;
+          tlsSocket.on("error", (err) => done(err));
+          const req = https.request(
+            {
+              protocol: "https:",
+              hostname: parsedUrl.hostname,
+              port: targetPort,
+              path: `${parsedUrl.pathname}${parsedUrl.search}`,
+              method: "POST",
+              agent: false,
+              createConnection: () => tlsSocket,
+              headers: {
+                ...headers,
+                "Content-Length": contentLength,
+                Connection: "close",
+              },
+            },
+            (res) => attachResponse(req, res),
+          );
+          activeReq = req;
+          req.on("error", (err) => done(err));
+          req.write(body);
+          req.end();
+        });
+        connectReq.end();
+        return;
+      }
+
+      if (proxyUrl && !isHttps) {
+        const proxyIsHttps = proxyUrl.protocol === "https:";
+        const proxyMod = proxyIsHttps ? https : http;
+        const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : proxyIsHttps ? 443 : 80;
+        const req = proxyMod.request(
+          {
+            hostname: proxyUrl.hostname,
+            port: proxyPort,
+            path: parsedUrl.toString(),
+            method: "POST",
+            agent: false,
+            headers: {
+              ...headers,
+              Host: parsedUrl.host,
+              "Content-Length": contentLength,
+              ...(proxyAuthHeader ? { "Proxy-Authorization": proxyAuthHeader } : {}),
+            },
+          },
+          (res) => attachResponse(req, res),
+        );
+        activeReq = req;
+        req.on("error", (err) => done(err));
+        req.write(body);
+        req.end();
+        return;
+      }
+
+      const mod = isHttps ? https : http;
+      const agent = isHttps ? this.httpsAgent : this.httpAgent;
+      const req = mod.request(
+        {
+          protocol: parsedUrl.protocol,
+          hostname: parsedUrl.hostname,
+          port: targetPort,
+          path: `${parsedUrl.pathname}${parsedUrl.search}`,
+          method: "POST",
+          agent,
+          headers: {
+            ...headers,
+            "Content-Length": contentLength,
+          },
+        },
+        (res) => attachResponse(req, res),
+      );
+      activeReq = req;
+      req.on("error", (err) => done(err));
       req.write(body);
       req.end();
     });
@@ -609,10 +788,10 @@ function defaultHeuristicMockPolicy(req: DecisionRequest): DecisionResponse {
 
 export function createDecisionBackend(
   config: DecisionBackendConfig,
-  opts?: { apiKey?: string; mockPolicy?: MockDecisionPolicyFn },
+  opts?: { apiKey?: string; env?: NodeJS.ProcessEnv; mockPolicy?: MockDecisionPolicyFn },
 ): DecisionBackend {
   if (config.provider === "mock") {
     return new MockDecisionBackend(opts?.mockPolicy);
   }
-  return new KeepAliveHttpDecisionBackend(config, { apiKey: opts?.apiKey });
+  return new KeepAliveHttpDecisionBackend(config, { apiKey: opts?.apiKey, env: opts?.env });
 }

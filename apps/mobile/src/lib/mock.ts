@@ -2626,6 +2626,7 @@ export const mockAssistant = {
   setActionChainSettings(patch: {
     actionChainEnabled?: boolean;
     actionChainBackend?: AssistantSettings["actionChainBackend"];
+    actionChainApiKey?: string | null;
   }): AssistantSettings {
     if (typeof patch.actionChainEnabled === "boolean") {
       assistantActionChainEnabled = patch.actionChainEnabled;
@@ -2634,6 +2635,7 @@ export const mockAssistant = {
       assistantActionChainBackend = patch.actionChainBackend ? { ...patch.actionChainBackend } : null;
     }
     const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
+    const hasKey = typeof patch.actionChainApiKey === "string" && patch.actionChainApiKey.trim().length > 0;
     return {
       confirm: assistantConfirm,
       ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
@@ -2647,6 +2649,7 @@ export const mockAssistant = {
       ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
       ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
       ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
+      ...(hasKey ? { actionChainHasApiKey: true, actionChainKeyPreview: "已设置" } : {}),
     };
   },
 };

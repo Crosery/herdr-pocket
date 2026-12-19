@@ -15,7 +15,10 @@ import {
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
+  type ActionChainDiscoverResult,
+  type ActionChainProbeResult,
   type AssistantAcpConfig,
+  type DecisionBackendConfig,
   type AssistantClientKind,
   type AssistantConfigChange,
   type AssistantConfigView,
@@ -112,6 +115,11 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
   const teaHouseEnabled = normalizeTeaHouseEnabled(s?.teaHouseEnabled);
   const actionChainEnabled = s?.actionChainEnabled === true;
   const actionChainBackend = sanitizeDecisionBackendConfig(s?.actionChainBackend);
+  const actionChainHasApiKey = s?.actionChainHasApiKey === true;
+  const actionChainKeyPreview =
+    typeof s?.actionChainKeyPreview === "string" && s.actionChainKeyPreview.trim()
+      ? s.actionChainKeyPreview.trim()
+      : undefined;
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -125,6 +133,12 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
     ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
     ...(actionChainBackend ? { actionChainBackend } : {}),
+    ...(actionChainHasApiKey
+      ? {
+          actionChainHasApiKey: true,
+          ...(actionChainKeyPreview ? { actionChainKeyPreview } : {}),
+        }
+      : {}),
   };
 }
 
@@ -2354,7 +2368,11 @@ export async function loadAssistantSettings(): Promise<AssistantSettings> {
   return s;
 }
 
-export async function updateAssistantSettings(patch: Partial<AssistantSettings>): Promise<AssistantSettings> {
+export type AssistantSettingsUpdatePatch = Partial<AssistantSettings> & {
+  actionChainApiKey?: string | null;
+};
+
+export async function updateAssistantSettings(patch: AssistantSettingsUpdatePatch): Promise<AssistantSettings> {
   const server = settingsStore.get().server;
   const hasAppearancePatch =
     patch.avatarId !== undefined ||
@@ -2384,6 +2402,28 @@ export async function updateAssistantSettings(patch: Partial<AssistantSettings>)
   assistantStore.set({ settings: next });
   if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
   return next;
+}
+
+export async function discoverActionChainModels(deviceId?: string): Promise<ActionChainDiscoverResult> {
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    return mockApi.discoverActionChainModels();
+  }
+  const q = deviceId?.trim() ? `?deviceId=${encodeURIComponent(deviceId.trim())}` : "";
+  return await assistantApi<ActionChainDiscoverResult>(`/v1/assistant/action-chain/discover${q}`);
+}
+
+export async function probeActionChainBackend(opts: {
+  deviceId?: string;
+  backend: DecisionBackendConfig;
+  apiKey?: string;
+  timeoutMs?: number;
+}): Promise<ActionChainProbeResult> {
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    return mockApi.probeActionChainBackend(opts.backend);
+  }
+  return await assistantApi<ActionChainProbeResult>("/v1/assistant/action-chain/probe", { body: opts });
 }
 
 export interface AssistantWebSearchProviderView {

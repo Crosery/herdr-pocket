@@ -2,7 +2,14 @@ import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
 import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
-import type { ActionChainRunParams, ActionChainRunResult, DecisionBackendConfig } from "./actionChain.ts";
+import type {
+  ActionChainDiscoverResult,
+  ActionChainProbeParams,
+  ActionChainProbeResult,
+  ActionChainRunParams,
+  ActionChainRunResult,
+  DecisionBackendConfig,
+} from "./actionChain.ts";
 export * from "./actionChain.ts";
 export * from "./actionChainPlugin.ts";
 import type { SyncedUiStateV1 } from "./uiState.ts";
@@ -2515,6 +2522,16 @@ export interface RpcMethods {
     params: { runId?: string };
     result: { ok: boolean; cancelled: number };
   };
+  /** Discover ready decision models & local auth sources (OMP, Pi, Google Gemini Decision 2, local SystemOne) on a host. */
+  "actionChain.discover": {
+    params: { probeLocal?: boolean };
+    result: ActionChainDiscoverResult;
+  };
+  /** Non-intrusive live connectivity & latency probe against a decision backend from a host. */
+  "actionChain.probe": {
+    params: ActionChainProbeParams;
+    result: ActionChainProbeResult;
+  };
   /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */
   "restore.list": {
     params: RestoreListParams;
@@ -3855,6 +3872,10 @@ export interface AssistantSettings {
   actionChainEnabled?: boolean;
   /** Optional synced decision backend parameters when `actionChainEnabled` is active (never stores raw keys). */
   actionChainBackend?: DecisionBackendConfig | null;
+  /** True when the relay holds an AES-GCM sealed API key for the action-chain decision backend (plaintext is never returned). */
+  actionChainHasApiKey?: boolean;
+  /** Masked preview of the sealed action-chain API key (e.g. `sk-…4f9a`), safe for display. */
+  actionChainKeyPreview?: string;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----

@@ -882,9 +882,9 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
             <div className="faint">点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊</div>
             <PocketButton
               size="sm"
-              variant="soft"
+              variant="primary"
               data-testid="tea-dm-empty-jump-invite-btn"
-              onClick={() => inviteCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })}
+              onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
             >
               <Link2 size={12} />
               <span>邀请好友</span>
@@ -2005,11 +2005,26 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
     >
       {confirmInvite && creator ? (
         <div className="tea-friend-card" data-testid="tea-confirm-invite-modal">
-          <img
-            className="tea-invite-av"
-            src={resolveTeaAvatarSrc(creator.avatarId)}
-            alt={creator.displayName}
-          />
+          <div className="tea-friend-card-hero">
+            <div className="tea-friend-av-ring">
+              <img
+                className="tea-invite-av"
+                src={resolveTeaAvatarSrc(creator.avatarId)}
+                alt={creator.displayName}
+              />
+            </div>
+            <div className="tea-friend-beam" aria-hidden="true">
+              <span className="tea-friend-beam-line" />
+              <span className="tea-friend-beam-node"><Link2 size={12} /></span>
+            </div>
+            <div className="tea-friend-av-ring is-self">
+              <img
+                className="tea-invite-av"
+                src={resolveTeaAvatarSrc(teaHouseStore.get().identity?.avatarId)}
+                alt="你的小羊"
+              />
+            </div>
+          </div>
           <div className="tea-friend-card-name">{creator.displayName}</div>
           <div className="tea-friend-card-sub">
             {confirmInvite.preview.kind === "group"

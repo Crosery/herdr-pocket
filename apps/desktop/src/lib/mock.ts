@@ -4460,9 +4460,15 @@ export const mockApi = {
       ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
       ...(cur.actionChainEnabled ? { actionChainEnabled: true } : {}),
       ...(cur.actionChainBackend ? { actionChainBackend: { ...cur.actionChainBackend } } : {}),
+      ...(cur.actionChainHasApiKey
+        ? {
+            actionChainHasApiKey: true,
+            ...(cur.actionChainKeyPreview ? { actionChainKeyPreview: cur.actionChainKeyPreview } : {}),
+          }
+        : {}),
     };
   },
-  saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
+  saveAssistantSettings(patch: Partial<AssistantSettings> & { actionChainApiKey?: string | null }): AssistantSettings {
     const cur: AssistantSettings = demoAssistantState.settings ?? { confirm: "never" };
     const nextPlugins = patch.plugins ? { ...(cur.plugins ?? {}), ...patch.plugins } : cur.plugins;
     const nextWebhooks = patch.webhooks !== undefined ? patch.webhooks.map((w) => ({ ...w })) : cur.webhooks;
@@ -4507,6 +4513,18 @@ export const mockApi = {
       typeof patch.actionChainEnabled === "boolean" ? patch.actionChainEnabled : Boolean(cur.actionChainEnabled);
     const nextActionChainBackend =
       patch.actionChainBackend !== undefined ? patch.actionChainBackend : cur.actionChainBackend;
+    let nextHasApiKey = Boolean(cur.actionChainHasApiKey);
+    let nextKeyPreview = cur.actionChainKeyPreview;
+    if (patch.actionChainApiKey !== undefined) {
+      const k = typeof patch.actionChainApiKey === "string" ? patch.actionChainApiKey.trim() : "";
+      if (k) {
+        nextHasApiKey = true;
+        nextKeyPreview = k.length > 8 ? `${k.slice(0, 3)}…${k.slice(-4)}` : "已设置";
+      } else {
+        nextHasApiKey = false;
+        nextKeyPreview = undefined;
+      }
+    }
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4522,9 +4540,64 @@ export const mockApi = {
         ...(nextTeaHouseEnabled !== undefined ? { teaHouseEnabled: nextTeaHouseEnabled } : {}),
         ...(nextActionChainEnabled ? { actionChainEnabled: true } : {}),
         ...(nextActionChainBackend ? { actionChainBackend: { ...nextActionChainBackend } } : {}),
+        ...(nextHasApiKey
+          ? {
+              actionChainHasApiKey: true,
+              ...(nextKeyPreview ? { actionChainKeyPreview: nextKeyPreview } : {}),
+            }
+          : {}),
       },
     };
     return mockApi.assistantSettings();
+  },
+  discoverActionChainModels() {
+    return {
+      hostId: "demo-mac",
+      hostName: "Demo Mac",
+      hasProxy: false,
+      models: [
+        {
+          id: "omp:demo:ui-decision-4b",
+          label: "ui-decision-4b",
+          source: "omp" as const,
+          sourceLabel: "OMP · decision",
+          provider: "openai_json" as const,
+          model: "ui-decision-4b",
+          baseUrl: "https://decision.example.com/v1/chat/completions",
+          localAuthSource: "omp:decision",
+          bypassProxy: true,
+          supportsImages: false,
+          ready: true,
+          authHint: "自动复用本机 OMP 凭据",
+        },
+        {
+          id: "google:gemini-decision-2",
+          label: "Google Gemini Decision 2",
+          source: "google" as const,
+          sourceLabel: "Google 官方",
+          provider: "gemini_decisions" as const,
+          model: "gemini-decision-2",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+          apiKeyEnv: "GEMINI_API_KEY",
+          bypassProxy: false,
+          supportsImages: true,
+          ready: true,
+          authHint: "支持图像与文本联合快决策",
+        },
+      ],
+    };
+  },
+  probeActionChainBackend(backend: { provider: "systemone" | "openai_json" | "gemini_decisions" | "mock"; model?: string; baseUrl?: string }) {
+    return {
+      ok: true,
+      latencyMs: 128,
+      provider: backend.provider,
+      model: backend.model || "demo-decision",
+      endpointHost: backend.baseUrl ? new URL(backend.baseUrl).host : "generativelanguage.googleapis.com",
+      viaProxy: false,
+      authMode: "demo",
+      detail: "模拟连通成功（128ms）",
+    };
   },
   configView: (): AssistantConfigView => ({ ...demoConfig, providers: demoConfig.providers.map((p) => ({ ...p })), models: demoConfig.models.map((m) => ({ ...m })) }),
   saveConfig(patch: AssistantConfigChange): AssistantConfigView {

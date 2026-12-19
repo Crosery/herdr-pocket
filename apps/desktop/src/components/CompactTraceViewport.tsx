@@ -10,9 +10,14 @@ import {
 } from "react";
 import {
   AlertCircle,
+  AppWindow,
   ArrowDown,
+  ArrowUpDown,
   Atom,
+  BookOpen,
   Bot,
+  CalendarCheck,
+  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -22,9 +27,15 @@ import {
   GitFork,
   Globe,
   Info,
+  Keyboard,
+  MessageCircle,
+  MousePointerClick,
+  ScanEye,
   Search,
   SquareX,
   Terminal,
+  Timer,
+  Wifi,
   Wrench,
 } from "lucide-react";
 import {
@@ -73,6 +84,28 @@ function TraceActionIcon({ kind, size = 13 }: { kind: TraceActionIconKind; size?
       return <SquareX size={size} />;
     case "web":
       return <Globe size={size} />;
+    case "screenshot":
+      return <Camera size={size} />;
+    case "click":
+      return <MousePointerClick size={size} />;
+    case "wait":
+      return <Timer size={size} />;
+    case "input":
+      return <Keyboard size={size} />;
+    case "scroll":
+      return <ArrowUpDown size={size} />;
+    case "inspect":
+      return <ScanEye size={size} />;
+    case "tabs":
+      return <AppWindow size={size} />;
+    case "network":
+      return <Wifi size={size} />;
+    case "memory":
+      return <BookOpen size={size} />;
+    case "schedule":
+      return <CalendarCheck size={size} />;
+    case "social":
+      return <MessageCircle size={size} />;
     case "subagent":
       return <Bot size={size} />;
     case "note":
@@ -195,21 +228,23 @@ function InlineToolDetail({
   const diffLines = useMemo(() => extractInlineEditDiff(step), [step]);
   const formattedInput = useMemo(() => prettyMaybeJson(step.input), [step.input]);
   const formattedOutput = useMemo(() => (step.result ? prettyMaybeJson(step.result.output) : ""), [step.result]);
+  // Avoid repeating identical strings across IN and OUT when host/relay detail mirrors output
+  const showInput = Boolean(formattedInput && formattedInput !== formattedOutput);
+  const showOutput = Boolean(formattedOutput);
 
   return (
-    <div className="ctv-ds-detail" data-testid="compact-trace-expanded-detail">
-      <div className="ctv-ds-detail-head">
-        <span className="mono truncate">{step.name}</span>
-        {filePath && onOpenFile ? (
+    <div className="ctv-ds-detail is-tool" data-testid="compact-trace-expanded-detail">
+      {filePath && onOpenFile ? (
+        <div className="ctv-ds-detail-head">
           <button
             type="button"
             className="ctv-ds-open-file-btn"
             onClick={() => onOpenFile(filePath)}
           >
-            打开文件
+            打开文件 · {filePath.split(/[\\/]/).pop() || filePath}
           </button>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
       {diffLines.length > 0 ? (
         <div className="chat-edit-diff mono">
           {diffLines.slice(0, 60).map((dl, idx) => (
@@ -220,15 +255,29 @@ function InlineToolDetail({
           ))}
         </div>
       ) : null}
-      {formattedInput ? (
-        <pre className="ctv-ds-detail-pre">{truncateTraceIo(formattedInput)}</pre>
-      ) : null}
-      {formattedOutput ? (
-        <pre className={`ctv-ds-detail-pre${step.isError ? " is-error" : ""}`}>
-          {truncateTraceIo(formattedOutput)}
-        </pre>
-      ) : step.running ? (
-        <div className="ctv-ds-detail-head">正在执行…</div>
+      {showInput || showOutput || step.running ? (
+        <div className="ctv-ds-io-card">
+          {showInput ? (
+            <div className="ctv-ds-io-section">
+              <span className="ctv-ds-io-label">IN</span>
+              <pre className="ctv-ds-io-text">{truncateTraceIo(formattedInput)}</pre>
+            </div>
+          ) : null}
+          {showInput && (showOutput || step.running) ? <div className="ctv-ds-io-divider" /> : null}
+          {showOutput ? (
+            <div className="ctv-ds-io-section">
+              <span className="ctv-ds-io-label">OUT</span>
+              <pre className={`ctv-ds-io-text${step.isError ? " is-error" : ""}`}>
+                {truncateTraceIo(formattedOutput)}
+              </pre>
+            </div>
+          ) : step.running ? (
+            <div className="ctv-ds-io-section">
+              <span className="ctv-ds-io-label">OUT</span>
+              <span className="ctv-ds-io-text is-running">正在执行…</span>
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -567,14 +616,18 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                     aria-expanded={isItemOpen}
                     onClick={() => toggleEntry(item.id)}
                   >
-                    <span className="ctv-ds-ic" aria-hidden="true">
+                    <span className="ctv-ds-ic" data-icon-kind={item.iconKind} aria-hidden="true">
                       <TraceActionIcon kind={item.iconKind} size={13} />
                     </span>
                     <span className="ctv-ds-verb">
                       {isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb}
                     </span>
-                    <span className="ctv-ds-sep" aria-hidden="true">·</span>
-                    <span className="ctv-ds-summary">{item.summary}</span>
+                    {item.summary && item.summary.trim() !== item.verb.trim() ? (
+                      <>
+                        <span className="ctv-ds-sep" aria-hidden="true">·</span>
+                        <span className="ctv-ds-summary">{item.summary}</span>
+                      </>
+                    ) : null}
                     {item.running || isLiveThinking ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
                     <ChevronRight size={12} className={`ctv-t3-chev${isItemOpen ? " is-open" : ""}`} aria-hidden="true" />
                   </button>
@@ -596,7 +649,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     );
   }
 
-  // Default: DeepSeek Harness 精简流 (faithful to image-52.png)
+  // Default: DeepSeek Harness 精简流 (1:1 DisclosureRow + TurnProcessNodeView + RunningStatus craft)
   const fadeCls =
     fadeMask === "both"
       ? " has-fade-both"
@@ -605,18 +658,23 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
         : fadeMask === "bottom"
           ? " has-fade-bottom"
           : "";
+  const settledCollapsed = !groupActive && !open;
+  const latestActivityIcon: TraceActionIconKind =
+    row.activeStep
+      ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
+      : classified[classified.length - 1]?.iconKind ?? "thinking";
 
   return (
     <div
       data-chat-pos={row.pos}
       data-testid="compact-trace-root"
       data-trace-style="deepseek"
-      className={`ctv-root mode-deepseek${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
+      className={`ctv-root mode-deepseek${groupActive ? " is-live" : " is-settled"}${row.failedCount > 0 ? " is-error" : ""}${open ? " is-open" : ""}`}
     >
-      <div className="ctv-ds-head-bar">
+      <div className={`ctv-ds-head-bar${settledCollapsed ? " is-turn-process" : ""}`}>
         <button
           type="button"
-          className={`ctv-ds-head-btn${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
+          className={`ctv-ds-head-btn${settledCollapsed ? " is-settled-trigger" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
           data-testid="compact-trace-deepseek-header"
           aria-expanded={open}
           onClick={() => {
@@ -624,20 +682,40 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             setOpen((v) => !v);
           }}
         >
-          {open ? (
-            <ChevronUp size={14} className="ctv-ds-head-chev" aria-hidden="true" />
-          ) : (
-            <ChevronDown size={14} className="ctv-ds-head-chev" aria-hidden="true" />
-          )}
-          <span className="ctv-ds-head-lead">{dsHeader.leadText}</span>
-          {dsHeader.snippet ? (
+          {settledCollapsed ? (
             <>
-              <span className="ctv-ds-head-dot" aria-hidden="true">·</span>
-              <span className="ctv-ds-head-snippet" title={dsHeader.snippet}>
-                {dsHeader.snippet}
+              <span className="ctv-ds-head-lead">{dsHeader.leadText}</span>
+              <span className="ctv-ds-sep" aria-hidden="true" />
+              <span
+                className={`ctv-ds-settled-meta${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
+                data-testid="compact-trace-deepseek-footer"
+                data-phase={dsFooter.phaseKind}
+              >
+                {dsFooter.text}
               </span>
+              <ChevronDown size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
             </>
-          ) : null}
+          ) : (
+            <>
+              <span className="ctv-ds-head-leading" aria-hidden="true">
+                <span className="ctv-ds-head-act-ic" data-icon-kind={latestActivityIcon}>
+                  <TraceActionIcon kind={latestActivityIcon} size={13} />
+                </span>
+                <span className="ctv-ds-head-chev-swap">
+                  {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </span>
+              </span>
+              <span className={`ctv-ds-head-lead${groupActive ? " is-shimmer" : ""}`}>{dsHeader.leadText}</span>
+              {dsHeader.snippet && dsHeader.snippet.trim() !== dsHeader.leadText.trim() ? (
+                <>
+                  <span className="ctv-ds-sep" aria-hidden="true" />
+                  <span className="ctv-ds-head-snippet" title={dsHeader.snippet}>
+                    {dsHeader.snippet}
+                  </span>
+                </>
+              ) : null}
+            </>
+          )}
         </button>
       </div>
 
@@ -657,6 +735,10 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               const isLiveThinking =
                 item.kind === "thinking" &&
                 (item.running || (groupActive && !row.activeStep && idx === classified.length - 1));
+              const rowRunning = Boolean(item.running || isLiveThinking);
+              const displayVerb = isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb;
+              const displaySummary =
+                item.summary && item.summary.trim() !== displayVerb.trim() ? item.summary : "";
               return (
                 <div
                   key={item.id}
@@ -667,25 +749,38 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                 >
                   <button
                     type="button"
-                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${item.running || isLiveThinking ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
+                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${rowRunning ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
                     aria-expanded={isItemOpen}
                     onClick={() => toggleEntry(item.id)}
                   >
-                    <span className="ctv-ds-ic" aria-hidden="true">
-                      {isItemOpen ? <ChevronDown size={13} /> : <TraceActionIcon kind={item.iconKind} size={13} />}
+                    <span className="ctv-ds-leading" aria-hidden="true">
+                      <span className="ctv-ds-ic ctv-ds-ic-idle" data-icon-kind={item.iconKind}>
+                        <TraceActionIcon kind={item.iconKind} size={13} />
+                      </span>
+                      <span className="ctv-ds-ic-chev">
+                        {isItemOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </span>
                     </span>
-                    <span className="ctv-ds-verb">
-                      {isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb}
+                    <span className={`ctv-ds-verb${rowRunning ? " is-shimmer" : ""}`}>
+                      {displayVerb}
                     </span>
-                    {item.summary ? (
+                    {displaySummary ? (
                       <>
-                        <span className="ctv-ds-sep" aria-hidden="true">·</span>
-                        <span className="ctv-ds-summary" title={item.summary}>
-                          {item.summary}
+                        <span className="ctv-ds-sep" aria-hidden="true" />
+                        <span
+                          className={`ctv-ds-summary${rowRunning ? " is-shimmer" : ""}`}
+                          title={`${displayVerb} · ${displaySummary}`}
+                        >
+                          {displaySummary}
                         </span>
                       </>
                     ) : null}
-                    {item.running || isLiveThinking ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
+                    {item.isError ? (
+                      <span className="ctv-ds-err-pill" title="该步骤未成功">
+                        异常
+                      </span>
+                    ) : null}
+                    {rowRunning ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
                   </button>
                   {isItemOpen && rawEntry ? (
                     <InlineEntryDetail
@@ -714,22 +809,24 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
 
       {renderExtras}
 
-      <div
-        className={`ctv-ds-footer${groupActive ? " is-live" : ""}${dsFooter.phaseKind === "error" ? " is-error" : ""}`}
-        data-testid="compact-trace-deepseek-footer"
-        data-phase={dsFooter.phaseKind}
-      >
-        <span className="ctv-ds-footer-ic" aria-hidden="true">
-          {groupActive ? (
-            <GitFork size={13} />
-          ) : dsFooter.phaseKind === "error" ? (
-            <AlertCircle size={13} />
-          ) : (
-            <CheckCircle2 size={13} />
-          )}
-        </span>
-        <span className="truncate">{dsFooter.text}</span>
-      </div>
+      {!settledCollapsed ? (
+        <div
+          className={`ctv-ds-footer${groupActive ? " is-live" : " is-settled-open"}${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
+          data-testid="compact-trace-deepseek-footer"
+          data-phase={dsFooter.phaseKind}
+        >
+          <span className="ctv-ds-footer-ic" aria-hidden="true">
+            {groupActive ? (
+              <GitFork size={13} />
+            ) : dsFooter.phaseKind === "error" ? (
+              <AlertCircle size={12.5} />
+            ) : (
+              <CheckCircle2 size={12.5} />
+            )}
+          </span>
+          <span className={`truncate${groupActive ? " is-shimmer" : ""}`}>{dsFooter.text}</span>
+        </div>
+      ) : null}
     </div>
   );
 });

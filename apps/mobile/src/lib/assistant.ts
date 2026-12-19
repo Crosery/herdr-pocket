@@ -97,6 +97,8 @@ interface AssistantStore {
   teaHouseEnabled: boolean;
   actionChainEnabled: boolean;
   actionChainBackend: DecisionBackendConfig | null;
+  actionChainHasApiKey: boolean;
+  actionChainKeyPreview?: string;
   loaded: boolean;
   error: string | null;
   /** Things the assistant brought up on its own while its screen was not in view. */
@@ -117,6 +119,8 @@ export const useAssistant = create<AssistantStore>()(() => ({
   teaHouseEnabled: false,
   actionChainEnabled: false,
   actionChainBackend: null,
+  actionChainHasApiKey: false,
+  actionChainKeyPreview: undefined,
   loaded: false,
   error: null,
   unread: 0,
@@ -841,6 +845,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       teaHouseEnabled: nextTeaHouseEnabled,
       actionChainEnabled: nextActionChainEnabled,
       actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
+      actionChainHasApiKey: s.settings?.actionChainHasApiKey === true,
+      actionChainKeyPreview: s.settings?.actionChainKeyPreview,
       loaded: true,
       error: null,
     };
@@ -1011,6 +1017,8 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           teaHouseEnabled: nextTeaHouseEnabled,
           actionChainEnabled: nextActionChainEnabled,
           actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
+          actionChainHasApiKey: f.settings.actionChainHasApiKey === true,
+          actionChainKeyPreview: f.settings.actionChainKeyPreview,
         };
       });
       return true;
@@ -1386,6 +1394,8 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       teaHouseEnabled: nextTea,
       actionChainEnabled: nextActionChainEnabled,
       actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
+      actionChainHasApiKey: r.actionChainHasApiKey === true,
+      actionChainKeyPreview: r.actionChainKeyPreview,
     };
   });
   return r;
@@ -1457,6 +1467,7 @@ export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
 export async function updateActionChainSettings(patch: {
   actionChainEnabled?: boolean;
   actionChainBackend?: DecisionBackendConfig | null;
+  actionChainApiKey?: string | null;
 }): Promise<AssistantSettings> {
   const prevEnabled = useAssistant.getState().actionChainEnabled;
   const prevBackend = useAssistant.getState().actionChainBackend;
@@ -1473,6 +1484,8 @@ export async function updateActionChainSettings(patch: {
       useAssistant.setState({
         actionChainEnabled: saved.actionChainEnabled === true,
         actionChainBackend: sanitizeDecisionBackendConfig(saved.actionChainBackend),
+        actionChainHasApiKey: saved.actionChainHasApiKey === true,
+        actionChainKeyPreview: saved.actionChainKeyPreview,
       });
       return saved;
     }
@@ -1480,12 +1493,27 @@ export async function updateActionChainSettings(patch: {
     useAssistant.setState({
       actionChainEnabled: r.actionChainEnabled === true,
       actionChainBackend: sanitizeDecisionBackendConfig(r.actionChainBackend),
+      actionChainHasApiKey: r.actionChainHasApiKey === true,
+      actionChainKeyPreview: r.actionChainKeyPreview,
     });
     return r;
   } catch (e) {
     useAssistant.setState({ actionChainEnabled: prevEnabled, actionChainBackend: prevBackend });
     throw e;
   }
+}
+
+export async function probeActionChainBackend(opts: {
+  backend: DecisionBackendConfig;
+  apiKey?: string;
+}): Promise<{ ok: boolean; latencyMs: number; model?: string; error?: string }> {
+  if (isMockServer(useSettings.getState().server)) {
+    return { ok: true, latencyMs: 128, model: opts.backend.model || "demo-decision" };
+  }
+  return await api<{ ok: boolean; latencyMs: number; model?: string; error?: string }>(
+    "/v1/assistant/action-chain/probe",
+    { body: opts },
+  );
 }
 
 export { api as assistantRequest };

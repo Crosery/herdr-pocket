@@ -505,6 +505,12 @@ export class Relay {
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
       webSearch: () => this.config.webSearch().effective,
+      actionChainSecrets: {
+        getKey: () => this.config.getActionChainApiKey(),
+        setKey: (plain) => this.config.sealActionChainApiKey(plain),
+        listAssistantModels: () => this.config.listAssistantDecisionCandidates(),
+        getProviderKey: (providerId) => this.config.getAssistantProviderApiKey(providerId),
+      },
       llm: this.buildLlm(),
       subLlm: this.buildSubLlm(),
       executionMode: this.eff.executionMode,
@@ -2079,6 +2085,7 @@ export class Relay {
         const hasTeaHouseEnabled = Object.hasOwn(body, "teaHouseEnabled");
         const hasActionChainEnabled = Object.hasOwn(body, "actionChainEnabled");
         const hasActionChainBackend = Object.hasOwn(body, "actionChainBackend");
+        const hasActionChainApiKey = Object.hasOwn(body, "actionChainApiKey");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -2158,6 +2165,22 @@ export class Relay {
             }
           }
         }
+        let normalizedActionChainApiKey: string | null | undefined;
+        if (hasActionChainApiKey) {
+          if (body.actionChainApiKey === null || body.actionChainApiKey === "") {
+            normalizedActionChainApiKey = null;
+          } else if (typeof body.actionChainApiKey === "string") {
+            const trimmed = body.actionChainApiKey.trim();
+            if (trimmed.length > 512 || /\s/.test(trimmed)) {
+              sendError(res, 400, "bad_request", "actionChainApiKey 格式无效");
+              return;
+            }
+            normalizedActionChainApiKey = trimmed || null;
+          } else {
+            sendError(res, 400, "bad_request", "actionChainApiKey 需要是字符串或 null");
+            return;
+          }
+        }
         if (
           !hasConfirm &&
           !hasPlugins &&
@@ -2170,39 +2193,87 @@ export class Relay {
           !hasLiveAvatarRig &&
           !hasTeaHouseEnabled &&
           !hasActionChainEnabled &&
-          !hasActionChainBackend
+          !hasActionChainBackend &&
+          !hasActionChainApiKey
         ) {
           sendError(
             res,
             400,
             "bad_request",
-            "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin、agentIconTheme、liveAvatarDiyEnabled、liveAvatarRig、teaHouseEnabled、actionChainEnabled 或 actionChainBackend",
+            "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin、agentIconTheme、liveAvatarDiyEnabled、liveAvatarRig、teaHouseEnabled、actionChainEnabled、actionChainBackend 或 actionChainApiKey",
           );
           return;
         }
-        sendJson(
-          res,
-          200,
-          this.assistant.updateSettings(
-            {
-              ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}),
-              ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}),
-              ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
-              ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
-              ...(hasCustomName ? { customName: normalizedCustomName } : {}),
-              ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
-              ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
-              ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}),
-              ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
-              ...(hasTeaHouseEnabled ? { teaHouseEnabled: normalizedTeaHouseEnabled } : {}),
-              ...(hasActionChainEnabled ? { actionChainEnabled: body.actionChainEnabled as boolean } : {}),
-              ...(hasActionChainBackend ? { actionChainBackend: normalizedActionChainBackend ?? null } : {}),
-            },
-            auth === "admin" ? "admin" : auth.name,
-          ),
-        );
+        try {
+          sendJson(
+            res,
+            200,
+            this.assistant.updateSettings(
+              {
+                ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}),
+                ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}),
+                ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
+                ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
+                ...(hasCustomName ? { customName: normalizedCustomName } : {}),
+                ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
+                ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
+                ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}),
+                ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
+                ...(hasTeaHouseEnabled ? { teaHouseEnabled: normalizedTeaHouseEnabled } : {}),
+                ...(hasActionChainEnabled ? { actionChainEnabled: body.actionChainEnabled as boolean } : {}),
+                ...(hasActionChainBackend ? { actionChainBackend: normalizedActionChainBackend ?? null } : {}),
+                ...(hasActionChainApiKey ? { actionChainApiKey: normalizedActionChainApiKey ?? null } : {}),
+              },
+              auth === "admin" ? "admin" : auth.name,
+            ),
+          );
+        } catch (err) {
+          if (err instanceof ConfigError) {
+            sendError(res, err.status, err.code, err.message);
+            return;
+          }
+          throw err;
+        }
         return;
       }
+    }
+    if (path === "/v1/assistant/action-chain/discover" && req.method === "GET") {
+      const deviceId = new URL(req.url ?? "/", "http://relay").searchParams.get("deviceId") ?? undefined;
+      sendJson(res, 200, await this.assistant.discoverActionChainModels(deviceId));
+      return;
+    }
+    if (path === "/v1/assistant/action-chain/probe" && req.method === "POST") {
+      const body = await readJson(req);
+      if (!body || typeof body !== "object" || !body.backend) {
+        sendError(res, 400, "bad_request", "需要提供 backend 参数");
+        return;
+      }
+      let cleanBackend: DecisionBackendConfig | null = null;
+      try {
+        cleanBackend = sanitizeDecisionBackendConfig(body.backend, { strict: true });
+      } catch (err) {
+        const msg = err instanceof ActionChainValidationError ? err.message : "backend 格式无效";
+        sendError(res, 400, "bad_request", msg);
+        return;
+      }
+      if (!cleanBackend) {
+        sendError(res, 400, "bad_request", "backend 格式无效");
+        return;
+      }
+      const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : undefined;
+      const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : undefined;
+      const timeoutMs = typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
+      sendJson(
+        res,
+        200,
+        await this.assistant.probeActionChainBackend({
+          deviceId,
+          backend: cleanBackend,
+          apiKey,
+          timeoutMs,
+        }),
+      );
+      return;
     }
     const am = /^\/v1\/assistant\/actions\/([A-Za-z0-9_-]{1,40})$/.exec(path);
     if (am && req.method === "POST") {
@@ -4108,64 +4179,267 @@ function renderTeaInviteLandingHtml(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${safeName} 邀请你加入 Herdr Pocket 茶会</title>
   <style>
-    :root { color-scheme: light; }
+    :root {
+      color-scheme: light dark;
+      --bg-0: #fff7fb;
+      --bg-1: #f5f3ff;
+      --bg-2: #fdf2f8;
+      --card-bg: rgba(255, 255, 255, 0.88);
+      --card-border: rgba(219, 39, 119, 0.14);
+      --card-shadow: 0 28px 70px rgba(15, 23, 42, 0.11), 0 4px 18px rgba(219, 39, 119, 0.08);
+      --ink: #111827;
+      --sub: #4b5563;
+      --muted: #6b7280;
+      --faint: #9ca3af;
+      --rose: #db2777;
+      --rose-2: #f43f5e;
+      --rose-soft: rgba(219, 39, 119, 0.08);
+      --rose-line: rgba(219, 39, 119, 0.22);
+      --surface-2: rgba(244, 244, 245, 0.92);
+      --line: rgba(17, 24, 39, 0.09);
+      --quote-bg: rgba(253, 242, 248, 0.65);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-0: #0c0a12;
+        --bg-1: #141022;
+        --bg-2: #1c1020;
+        --card-bg: rgba(24, 21, 33, 0.86);
+        --card-border: rgba(244, 114, 182, 0.2);
+        --card-shadow: 0 32px 80px rgba(0, 0, 0, 0.52), 0 4px 20px rgba(219, 39, 119, 0.16);
+        --ink: #f8fafc;
+        --sub: #cbd5e1;
+        --muted: #94a3b8;
+        --faint: #64748b;
+        --rose: #f472b6;
+        --rose-2: #fb7185;
+        --rose-soft: rgba(244, 114, 182, 0.14);
+        --rose-line: rgba(244, 114, 182, 0.28);
+        --surface-2: rgba(39, 36, 52, 0.9);
+        --line: rgba(255, 255, 255, 0.1);
+        --quote-bg: rgba(244, 114, 182, 0.09);
+      }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
       display: grid;
       place-items: center;
-      padding: 20px;
-      background: #f8f9fb;
-      color: #18181b;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      padding: 24px 18px;
+      overflow-x: hidden;
+      position: relative;
+      background:
+        radial-gradient(640px 420px at 14% 12%, rgba(244, 114, 182, 0.22), transparent 62%),
+        radial-gradient(560px 440px at 88% 18%, rgba(167, 139, 250, 0.2), transparent 64%),
+        radial-gradient(520px 380px at 50% 94%, rgba(251, 113, 133, 0.15), transparent 65%),
+        linear-gradient(155deg, var(--bg-0) 0%, var(--bg-1) 52%, var(--bg-2) 100%);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .aura {
+      position: fixed;
+      inset: -12%;
+      pointer-events: none;
+      background:
+        radial-gradient(circle at 28% 28%, rgba(219, 39, 119, 0.14), transparent 36%),
+        radial-gradient(circle at 74% 68%, rgba(129, 140, 248, 0.14), transparent 40%);
+      filter: blur(42px);
+      animation: auraDrift 11s ease-in-out infinite alternate;
+    }
+    @keyframes auraDrift {
+      0% { transform: translate3d(-1.5%, -1%, 0) scale(1); }
+      100% { transform: translate3d(1.5%, 1.5%, 0) scale(1.06); }
     }
     .card {
+      position: relative;
+      z-index: 1;
       width: 100%;
-      max-width: 392px;
-      background: #ffffff;
-      border: 1px solid #eceef2;
-      border-radius: 22px;
-      padding: 28px 24px 24px;
-      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.06);
+      max-width: 432px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 28px;
+      padding: 28px 26px 24px;
+      box-shadow: var(--card-shadow);
+      backdrop-filter: blur(24px) saturate(150%);
+      -webkit-backdrop-filter: blur(24px) saturate(150%);
       text-align: center;
+      overflow: hidden;
+      animation: cardSpringIn 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
     }
-    .brand {
+    .card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: linear-gradient(90deg, transparent, var(--rose), var(--rose-2), #a78bfa, transparent);
+      opacity: 0.85;
+    }
+    @keyframes cardSpringIn {
+      from { opacity: 0; transform: translateY(18px) scale(0.965); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .brand-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px 5px 8px;
+      border-radius: 999px;
+      background: var(--rose-soft);
+      border: 1px solid var(--rose-line);
       font-size: 12px;
-      font-weight: 600;
-      color: #db2777;
-      letter-spacing: 0.02em;
-      margin-bottom: 16px;
-    }
-    .avatar {
-      width: 68px;
-      height: 68px;
-      margin: 0 auto 14px;
-      border-radius: 22px;
-      background: #fdf2f8;
-      border: 1px solid rgba(219, 39, 119, 0.22);
-      color: #db2777;
-      font-size: 28px;
       font-weight: 700;
+      color: var(--rose);
+      letter-spacing: 0.02em;
+    }
+    .brand-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--rose);
+      box-shadow: 0 0 0 0 rgba(219, 39, 119, 0.5);
+      animation: dotPulse 2.2s ease-out infinite;
+    }
+    @keyframes dotPulse {
+      0% { box-shadow: 0 0 0 0 rgba(219, 39, 119, 0.48); }
+      70% { box-shadow: 0 0 0 8px rgba(219, 39, 119, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(219, 39, 119, 0); }
+    }
+    /* Two-assistant luminous connection bridge */
+    .bridge {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      margin: 22px auto 16px;
+    }
+    .medallion-wrap {
+      position: relative;
+      width: 76px;
+      height: 76px;
       display: grid;
       place-items: center;
     }
-    h1 {
-      margin: 0;
-      font-size: 20px;
+    .medallion-ring {
+      position: absolute;
+      inset: -4px;
+      border-radius: 26px;
+      background: conic-gradient(from 0deg, var(--rose), #fb7185, #a78bfa, var(--rose));
+      opacity: 0.42;
+      animation: ringSpin 9s linear infinite;
+    }
+    .medallion-ring.is-peer {
+      animation-direction: reverse;
+      opacity: 0.24;
+    }
+    @keyframes ringSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .avatar {
+      position: relative;
+      z-index: 1;
+      width: 72px;
+      height: 72px;
+      border-radius: 24px;
+      background: #ffffff;
+      border: 2px solid #ffffff;
+      box-shadow: 0 10px 24px rgba(219, 39, 119, 0.16);
+      color: #db2777;
+      font-size: 28px;
+      font-weight: 800;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+    .avatar.is-you {
+      background: linear-gradient(145deg, #fff1f2, #ffffff);
+      color: #be185d;
+      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+    }
+    .avatar-caption {
+      position: absolute;
+      bottom: -8px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      font-size: 10px;
       font-weight: 700;
-      color: #18181b;
+      color: var(--sub);
+      white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+    }
+    .beam {
+      position: relative;
+      width: 76px;
+      height: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .beam-track {
+      width: 100%;
+      height: 2px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(219, 39, 119, 0.18), rgba(219, 39, 119, 0.55), rgba(167, 139, 250, 0.25));
+      position: relative;
+      overflow: hidden;
+    }
+    .beam-spark {
+      position: absolute;
+      top: -2px;
+      left: -24px;
+      width: 28px;
+      height: 6px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, transparent, var(--rose), #ffffff);
+      animation: beamFlow 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    @keyframes beamFlow {
+      0% { transform: translateX(0); opacity: 0; }
+      20% { opacity: 1; }
+      80% { opacity: 1; }
+      100% { transform: translateX(102px); opacity: 0; }
+    }
+    .beam-node {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: #ffffff;
+      border: 1px solid var(--rose-line);
+      box-shadow: 0 4px 12px rgba(219, 39, 119, 0.18);
+      display: grid;
+      place-items: center;
+      color: #db2777;
+    }
+    h1 {
+      margin: 12px 0 0;
+      font-size: 23px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--ink);
     }
     .sub {
       margin: 6px 0 0;
-      font-size: 13.5px;
-      color: #52525b;
-      line-height: 1.5;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--rose);
+      line-height: 1.45;
     }
     .bio {
-      margin: 10px 0 0;
+      margin: 14px 0 0;
+      padding: 11px 14px;
+      border-radius: 14px;
+      background: var(--quote-bg);
+      border: 1px solid var(--rose-line);
       font-size: 13px;
-      color: #71717a;
+      color: var(--sub);
       line-height: 1.55;
     }
     .specs {
@@ -4176,17 +4450,34 @@ function renderTeaInviteLandingHtml(
       margin-top: 14px;
     }
     .spec {
-      padding: 4px 10px;
+      padding: 4px 11px;
       border-radius: 999px;
-      background: #fdf2f8;
-      color: #be185d;
+      background: var(--rose-soft);
+      border: 1px solid var(--rose-line);
+      color: var(--rose);
+      font-size: 12px;
+      font-weight: 650;
+      animation: chipRise 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .spec:nth-child(2) { animation-delay: 50ms; }
+    .spec:nth-child(3) { animation-delay: 100ms; }
+    .spec:nth-child(4) { animation-delay: 150ms; }
+    @keyframes chipRise {
+      from { opacity: 0; transform: translateY(6px) scale(0.95); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .timer-wrap {
+      margin-top: 16px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
       font-size: 12px;
       font-weight: 600;
-    }
-    .timer {
-      margin-top: 14px;
-      font-size: 12px;
-      color: #71717a;
+      color: var(--muted);
       font-variant-numeric: tabular-nums;
     }
     .actions {
@@ -4195,61 +4486,127 @@ function renderTeaInviteLandingHtml(
       gap: 10px;
       margin-top: 22px;
     }
+    .actions-secondary {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
     .btn {
+      position: relative;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      gap: 7px;
       width: 100%;
-      height: 44px;
+      height: 46px;
       padding: 0 16px;
-      border-radius: 12px;
+      border-radius: 14px;
       border: 1px solid transparent;
       font-size: 14.5px;
-      font-weight: 650;
+      font-weight: 700;
       text-decoration: none;
       cursor: pointer;
-      transition: opacity 120ms ease, background-color 120ms ease;
+      overflow: hidden;
+      transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, background-color 140ms ease, border-color 140ms ease;
     }
+    .btn:active { transform: scale(0.98); }
     .btn-primary {
-      background: #db2777;
+      background: linear-gradient(135deg, #db2777 0%, #f43f5e 100%);
       color: #ffffff;
+      box-shadow: 0 10px 24px rgba(219, 39, 119, 0.3);
     }
-    .btn-primary:hover { opacity: 0.92; }
+    .btn-primary::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.26) 50%, transparent 75%);
+      transform: translateX(-110%);
+      animation: btnSweep 3.4s ease-in-out infinite;
+    }
+    @keyframes btnSweep {
+      0%, 58% { transform: translateX(-110%); }
+      100% { transform: translateX(110%); }
+    }
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 14px 30px rgba(219, 39, 119, 0.38);
+    }
     .btn-soft {
-      background: #f4f4f5;
-      color: #18181b;
-      border-color: #e4e4e7;
+      height: 41px;
+      font-size: 13px;
+      font-weight: 650;
+      background: var(--surface-2);
+      color: var(--ink);
+      border-color: var(--line);
     }
-    .btn-soft:hover { background: #e4e4e7; }
+    .btn-soft:hover { border-color: var(--rose-line); }
     .btn-ghost {
-      background: #ffffff;
-      color: #52525b;
-      border-color: #e4e4e7;
+      height: 41px;
+      font-size: 13px;
+      font-weight: 650;
+      background: transparent;
+      color: var(--sub);
+      border-color: var(--line);
     }
-    .btn-ghost:hover { background: #fafafa; }
+    .btn-ghost:hover { background: var(--surface-2); color: var(--ink); }
     .hint {
       margin-top: 14px;
-      font-size: 11.5px;
-      color: #a1a1aa;
-      line-height: 1.5;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
   </style>
 </head>
 <body>
+  <div class="aura" aria-hidden="true"></div>
   <main class="card">
-    <div class="brand">Herdr Pocket 茶会</div>
-    <div class="avatar" aria-hidden="true">${monogram}</div>
+    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket 茶会邀请</div>
+    <div class="bridge" aria-hidden="true">
+      <div class="medallion-wrap">
+        <div class="medallion-ring"></div>
+        <div class="avatar">${monogram}</div>
+        <span class="avatar-caption">${safeName}</span>
+      </div>
+      <div class="beam">
+        <div class="beam-track"><div class="beam-spark"></div></div>
+        <div class="beam-node">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </div>
+      </div>
+      <div class="medallion-wrap">
+        <div class="medallion-ring is-peer"></div>
+        <div class="avatar is-you">
+          <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <circle cx="18" cy="18" r="14" fill="#fff1f2" stroke="#f472b6" stroke-width="1.6"/>
+            <path d="M11 16c0-4.2 3.1-7.2 7-7.2s7 3 7 7.2c0 4.3-3.1 7.8-7 7.8s-7-3.5-7-7.8Z" fill="#ffffff" stroke="#18181b" stroke-width="1.7"/>
+            <circle cx="15.2" cy="16.4" r="1.35" fill="#18181b"/>
+            <circle cx="20.8" cy="16.4" r="1.35" fill="#18181b"/>
+            <path d="M16.2 19.6c.55.65 1.15.95 1.8.95s1.25-.3 1.8-.95" stroke="#db2777" stroke-width="1.5" stroke-linecap="round"/>
+            <path d="M9.6 13.5c-1.4.4-2.1 1.7-1.6 3.1.4 1.1 1.6 1.5 2.7 1.1M26.4 13.5c1.4.4 2.1 1.7 1.6 3.1-.4 1.1-1.6 1.5-2.7 1.1" stroke="#18181b" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <span class="avatar-caption">你的小羊</span>
+      </div>
+    </div>
     <h1>${safeName}</h1>
     <p class="sub">${heading}</p>
     <p class="bio">${escapeTeaHtml(bioLine)}</p>
     ${specTagsHtml}
-    <div class="timer" id="tea-countdown" data-expires="${preview.expiresAt}">单次有效 · 正在计算剩余时间…</div>
+    <div class="timer-wrap">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+      <span id="tea-countdown" data-expires="${preview.expiresAt}">单次有效 · 正在计算剩余时间…</span>
+    </div>
     <div class="actions">
       <a class="btn btn-primary" id="btn-open-app" href="${escapeTeaHtml(deepBase)}">打开 Herdr Pocket 添加好友</a>
-      <a class="btn btn-soft" id="btn-open-web" href="${escapeTeaHtml(webBase)}">在网页版打开</a>
-      <button class="btn btn-ghost" id="btn-copy-link" type="button">复制链接</button>
+      <div class="actions-secondary">
+        <a class="btn btn-soft" id="btn-open-web" href="${escapeTeaHtml(webBase)}">在网页版打开</a>
+        <button class="btn btn-ghost" id="btn-copy-link" type="button">复制邀请链接</button>
+      </div>
     </div>
-    <div class="hint" id="copy-status">打开应用后会弹出好友确认卡片，确认后即可开始交流。</div>
+    <div class="hint" id="copy-status">打开应用后会弹出好友确认卡片，确认后两只小羊即可互相交流与请教。</div>
   </main>
   <script>
     (function () {

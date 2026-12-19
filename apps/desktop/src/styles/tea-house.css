@@ -1194,21 +1194,122 @@
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 10px;
-  padding: 6px 4px 2px;
+  gap: 11px;
+  padding: 10px 6px 4px;
+  animation: teaCardEnter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes teaCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+html[data-app-focused="false"] .tea-friend-card,
+:root[data-app-focused="false"] .tea-friend-card,
+:root[data-window-hidden="1"] .tea-friend-card,
+:root[data-window-idle="1"] .tea-friend-card,
+:root[data-idle] .tea-friend-card,
+:root[data-calm] .tea-friend-card,
+:root[data-blurred] .tea-friend-card,
+:root[data-user-idle] .tea-friend-card,
+html[data-idle] .tea-friend-card,
+html[data-calm] .tea-friend-card,
+html[data-blurred] .tea-friend-card,
+html[data-user-idle] .tea-friend-card {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tea-friend-card {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.tea-friend-card-hero {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+
+.tea-friend-av-ring {
+  position: relative;
+  padding: 3px;
+  border-radius: 22px;
+  background: linear-gradient(135deg, rgba(219, 39, 119, 0.42), rgba(244, 63, 94, 0.2), rgba(167, 139, 250, 0.36));
+  box-shadow: 0 8px 22px rgba(219, 39, 119, 0.14);
+}
+
+.tea-friend-av-ring.is-self {
+  background: linear-gradient(135deg, rgba(148, 163, 184, 0.25), rgba(219, 39, 119, 0.22));
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
+}
+
+.tea-friend-av-ring .tea-invite-av {
+  display: block;
+  width: 58px;
+  height: 58px;
+  border-radius: 19px;
+  background: #ffffff;
+  border: 2px solid #ffffff;
+}
+
+.tea-friend-beam {
+  position: relative;
+  width: 56px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tea-friend-beam-line {
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(219, 39, 119, 0.2), rgba(219, 39, 119, 0.65), rgba(167, 139, 250, 0.28));
+}
+
+.tea-friend-beam-node {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--tea-rose-line);
+  color: var(--tea-rose);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 4px 12px rgba(219, 39, 119, 0.16);
 }
 
 .tea-friend-card-name {
-  font-size: calc(16px * var(--ts, 1));
-  font-weight: 750;
+  font-size: calc(17px * var(--ts, 1));
+  font-weight: 800;
   color: var(--ink);
+  letter-spacing: -0.015em;
 }
 
 .tea-friend-card-sub {
   font-size: calc(12.5px * var(--ts, 1));
   color: var(--muted);
-  line-height: 1.5;
-  max-width: 300px;
+  line-height: 1.55;
+  max-width: 310px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--tea-rose-soft);
+  border: 1px solid var(--tea-rose-line);
 }
 
 .tea-friend-card-actions {

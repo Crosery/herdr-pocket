@@ -859,6 +859,30 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  margin-top: 8px;
+}
+
+.asst-prose-body {
+  padding: 0;
+  font-size: calc(14px * var(--ts, 1));
+  line-height: 1.72;
+  color: var(--ink);
+}
+
+.asst-prose-body .md-root {
+  gap: 10px;
+}
+
+.asst-prose-body .md-p {
+  line-height: 1.72;
+}
+
+.bubble.assistant.has-trace-above {
+  margin-top: 8px;
+}
+
+.asst-save-task-link.is-copied {
+  color: var(--accent-text);
 }
 
 .asst-save-task-link {
@@ -4570,10 +4594,20 @@ html[data-app-focused="false"] .asst-think-pill,
 
 .asst-exec-chain.is-chatui .ctv-ds-detail.is-thinking {
   margin: 2px 0 6px 22px;
-  padding: 7px 11px;
-  border-left: 2px solid color-mix(in srgb, var(--accent-text) 34%, var(--divider));
-  background: color-mix(in srgb, var(--surface-2) 54%, transparent);
-  border-radius: 0 8px 8px 0;
+  padding: 4px 0 4px 12px;
+  border-left: 1.5px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  background: transparent;
+  border-radius: 0;
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-detail.is-thinking .md-root {
+  gap: 6px;
+  font-size: calc(12.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-detail.is-thinking .md-p {
+  line-height: 1.62;
 }
 
 .ctv-ds-thinking-body {

@@ -129,6 +129,17 @@ export type TraceActionIconKind =
   | "search"
   | "cancel"
   | "web"
+  | "screenshot"
+  | "click"
+  | "wait"
+  | "input"
+  | "scroll"
+  | "inspect"
+  | "tabs"
+  | "network"
+  | "memory"
+  | "schedule"
+  | "social"
   | "subagent"
   | "tool"
   | "note";
@@ -146,22 +157,81 @@ export interface ClassifiedTraceEntry {
 
 const CANCEL_TOOL_NAME_RE = /(?:cancel|kill|stop|abort|terminate|manage_task)/i;
 const SHELL_TOOL_NAME_RE = /(?:^|[_-])(?:bash|shell|exec|run_command|command|terminal|cmd|sh|zsh|powershell)(?:$|[_-])/i;
-const READ_TOOL_NAME_RE = /(?:^|[_-])(?:read|view|cat|open|inspect|list_dir|ls|stat)(?:$|[_-])/i;
+const READ_TOOL_NAME_RE = /(?:^|[_-])(?:read|view|cat|open|list_dir|ls|stat)(?:$|[_-])/i;
 const EDIT_TOOL_NAME_RE = /(?:^|[_-])(?:edit|write|patch|replace|multi_replace|create_file|save|apply)(?:$|[_-])/i;
 const SEARCH_TOOL_NAME_RE = /(?:^|[_-])(?:grep|find|glob|search|ripgrep|rg|locate|symbol)(?:$|[_-])/i;
 const WEB_TOOL_NAME_RE = /(?:^|[_-])(?:web|fetch|http|curl|browser|search_web|read_url)(?:$|[_-])/i;
 const SUBAGENT_TOOL_NAME_RE = /(?:^|[_-])(?:subagent|agent|swarm|spawn|delegate|invoke_subagent)(?:$|[_-])/i;
+
+const SCREENSHOT_STEP_RE = /(?:截取画面|截屏|屏幕截图|screenshot|capture_screen|visual_diff|视觉校验|校验画面)/i;
+const CLICK_STEP_RE = /(?:点击元素|点击坐标|双击|右键|拖拽|悬停|移动鼠标|操作桌面|桌面操控|行动链|批量操作|click|dblclick|hover|drag|mouse|opencu_click|run_action_chain|action_chain|computer_act|\bbatch\b)/i;
+const WAIT_STEP_RE = /(?:等待页面|等待就绪|等待加载|等待稳定|等待\s*\d|wait_for|browser_wait|\bwait\b|sleep)/i;
+const INPUT_STEP_RE = /(?:输入文本|输入文字|填写输入|填写表单|发送按键|按键|按住按键|松开按键|快捷键|粘贴|选择下拉|fill|type_text|\btype\b|press|hotkey|key_down|key_up|select_option|paste)/i;
+const SCROLL_STEP_RE = /(?:滚动页面|向上滚|向下滚|滚轮|scroll|wheel)/i;
+const INSPECT_STEP_RE = /(?:读取页面|页面快照|页面结构|视觉地标|定位元素|检查元素|snapshot|visual_tags|dom_inspect|inspect|a11y|ax_tree)/i;
+const TABS_STEP_RE = /(?:标签页|切换标签|新建标签|关闭标签|窗口列表|\btabs\b|new_tab|switch_tab|close_tab)/i;
+const NETWORK_STEP_RE = /(?:网络抓包|抓包|网络请求|接口请求|browser_net|\bnetwork\b|fetch_webpage|web_fetch|\bfetch\b|\bhttp\b|\bcurl\b)/i;
+const MEMORY_STEP_RE = /(?:记忆|回忆|memory_|recall|remember)/i;
+const SCHEDULE_STEP_RE = /(?:日程|日历|提醒|待办|定时任务|calendar|reminder|schedule|task_)/i;
+const SOCIAL_STEP_RE = /(?:茶会|好友请教|请教好友|tea_ask_peer|tea_list_peers|tea_)/i;
+const WEB_SEARCH_STEP_RE = /(?:联网搜索|联网检索|网络搜索|网页搜索|搜索了|web_search|search_web)/i;
+
+function stripInlineMarkdownNoise(text: string): string {
+  return text
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/^#+\s*/, "")
+    .replace(/^[-*]\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function latestCompletedParagraphFirstLine(raw: string): string {
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  let summary = "";
+  let start = 0;
+  const sep = /\n(?:[\t ]*\n)+/g;
+  while (true) {
+    const match = sep.exec(normalized);
+    const paraEnd = match === null ? normalized.length : match.index;
+    const nl = normalized.indexOf("\n", start);
+    if (nl !== -1 && nl <= paraEnd) {
+      const candidate = stripInlineMarkdownNoise(normalized.slice(start, nl));
+      if (candidate) summary = candidate;
+    }
+    if (match === null) break;
+    start = match.index + match[0].length;
+  }
+  return summary;
+}
 
 function truncateInline(raw: string, maxChars = COMPACT_TRACE_SNIPPET_MAX_CHARS): string {
   const singleLine = raw
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
+    .map((line) => stripInlineMarkdownNoise(line))
     .find((line) => line.length > 0);
-  const compact = (singleLine ?? raw).replace(/\s+/g, " ").trim();
+  const compact = singleLine ?? stripInlineMarkdownNoise(raw);
   if (!compact) return "";
   return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
+}
+
+function stripRedundantVerbPrefix(verb: string, rawSummary: string): string {
+  const clean = truncateInline(rawSummary);
+  if (!clean) return "";
+  if (clean === verb) return "";
+  const escaped = verb.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixed = new RegExp(`^${escaped}\\s*(?:[·•:：—-]\\s*|\\s+)`).exec(clean);
+  if (prefixed) return clean.slice(prefixed[0].length).trim();
+  // Also dedupe synonym prefixes like "点击元素 · (100, 200)" when verb is "点击元素" or "等待页面就绪"
+  const dotIdx = clean.indexOf(" · ");
+  if (dotIdx > 0) {
+    const head = clean.slice(0, dotIdx).trim();
+    const tail = clean.slice(dotIdx + 3).trim();
+    if (head === verb) return tail;
+  }
+  return clean;
 }
 
 function looksLikeCancelTaskTool(step: ToolStep): boolean {
@@ -198,6 +268,37 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
     return { iconKind: "cancel", verb: "取消后台任务" };
   }
   const name = step.name.trim();
+  const summary = (step.summary ?? "").trim();
+  const signal = `${name} ${summary}`;
+
+  // Fine-grained semantic icons so browser, desktop, memory, schedule, and social steps
+  // each display their own distinct visual cue rather than collapsing into one generic icon.
+  if (SOCIAL_STEP_RE.test(signal)) return { iconKind: "social", verb: "茶会协作" };
+  if (MEMORY_STEP_RE.test(signal)) return { iconKind: "memory", verb: "查阅记忆" };
+  if (SCHEDULE_STEP_RE.test(signal)) return { iconKind: "schedule", verb: "处理日程" };
+  if (WEB_SEARCH_STEP_RE.test(signal)) return { iconKind: "search", verb: "联网搜索" };
+  if (SCREENSHOT_STEP_RE.test(signal)) {
+    return { iconKind: "screenshot", verb: /视觉校验|校验画面|visual_diff/i.test(signal) ? "校验画面" : "截取画面" };
+  }
+  if (CLICK_STEP_RE.test(signal)) {
+    if (/批量操作|\bbatch\b/i.test(signal)) return { iconKind: "click", verb: "批量操作" };
+    if (/行动链|action_chain/i.test(signal)) return { iconKind: "click", verb: "行动链执行" };
+    if (/操作桌面|桌面操控|computer_act/i.test(signal)) return { iconKind: "click", verb: "操控桌面" };
+    if (/拖拽|drag/i.test(signal)) return { iconKind: "click", verb: "拖拽元素" };
+    return { iconKind: "click", verb: "点击元素" };
+  }
+  if (WAIT_STEP_RE.test(signal)) return { iconKind: "wait", verb: "等待页面就绪" };
+  if (INPUT_STEP_RE.test(signal)) {
+    return { iconKind: "input", verb: /按键|快捷键|press|hotkey|key_/i.test(signal) ? "发送按键" : "输入文字" };
+  }
+  if (SCROLL_STEP_RE.test(signal)) return { iconKind: "scroll", verb: "滚动页面" };
+  if (TABS_STEP_RE.test(signal)) return { iconKind: "tabs", verb: "查看标签页" };
+  if (NETWORK_STEP_RE.test(signal)) return { iconKind: "network", verb: "网络请求" };
+  if (INSPECT_STEP_RE.test(signal)) {
+    return { iconKind: "inspect", verb: /视觉地标|visual_tags/i.test(signal) ? "视觉地标" : "读取页面" };
+  }
+  if (/打开网页|goto|navigate/i.test(signal)) return { iconKind: "web", verb: "打开网页" };
+
   if (SHELL_TOOL_NAME_RE.test(name)) return { iconKind: "shell", verb: "运行命令" };
   if (EDIT_TOOL_NAME_RE.test(name)) return { iconKind: "edit", verb: "编辑文件" };
   if (READ_TOOL_NAME_RE.test(name)) return { iconKind: "read", verb: "读取文件" };
@@ -210,12 +311,13 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
 
 export function classifyTraceEntry(entry: TurnEntry): ClassifiedTraceEntry {
   if (entry.kind === "thinking") {
+    const streamed = entry.streaming ? latestCompletedParagraphFirstLine(entry.text) : "";
     return {
       id: entry.id,
       kind: "thinking",
       iconKind: "thinking",
       verb: "思考",
-      summary: truncateInline(entry.text) || "分析上下文与下一步计划",
+      summary: truncateInline(streamed || entry.text) || "分析上下文与下一步计划",
       running: Boolean(entry.streaming),
       isError: false,
       ts: entry.ts,
@@ -240,7 +342,7 @@ export function classifyTraceEntry(entry: TurnEntry): ClassifiedTraceEntry {
     kind: "tool",
     iconKind,
     verb,
-    summary: truncateInline(rawSummary),
+    summary: stripRedundantVerbPrefix(verb, rawSummary),
     running: Boolean(entry.step.running),
     isError: Boolean(entry.step.isError),
     ts: entry.ts,
@@ -283,7 +385,12 @@ export function buildDeepSeekHeaderSummary(
   if (groupActive) {
     if (row.activeStep) {
       const activeAction = classifyToolStepAction(row.activeStep);
-      leadText = `正在${activeAction.verb}`;
+      const headerVerb =
+        row.activeStep.category === "web" &&
+        (activeAction.iconKind === "inspect" || activeAction.iconKind === "web")
+          ? "查阅网页"
+          : activeAction.verb;
+      leadText = `正在${headerVerb}`;
     } else if (hasShell && hasOtherTool) {
       leadText = "执行了命令并已调用工具，正在思考下一步";
     } else if (hasShell) {
@@ -333,7 +440,15 @@ export function buildDeepSeekFooterPhase(
       const action = classifyToolStepAction(row.activeStep);
       if (action.iconKind === "shell") return { phaseKind: "shell", text: `执行命令中，用时 ${dur} …` };
       if (action.iconKind === "edit") return { phaseKind: "edit", text: `修改代码中，用时 ${dur} …` };
-      if (action.iconKind === "read" || action.iconKind === "search" || action.iconKind === "web") {
+      if (
+        action.iconKind === "read" ||
+        action.iconKind === "search" ||
+        action.iconKind === "web" ||
+        action.iconKind === "inspect" ||
+        action.iconKind === "screenshot" ||
+        action.iconKind === "network" ||
+        action.iconKind === "memory"
+      ) {
         return { phaseKind: "read", text: `检索分析中，用时 ${dur} …` };
       }
       return { phaseKind: "tool", text: `调用工具中，用时 ${dur} …` };
