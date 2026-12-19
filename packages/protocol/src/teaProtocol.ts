@@ -78,8 +78,12 @@ export interface TeaRoomMemberView {
   joinedAt: number;
   leftAt: number | null;
   keyEpoch: number;
-  /** All active Sender Key wraps authored by this member addressed to the requesting member (epoch -> wrap). */
-  senderKeyWraps?: Array<{ keyEpoch: number; wrap: TeaSenderKeyWrapEnvelope }>;
+  /** All active Sender Key wraps authored by this member addressed to the requesting member (epoch -> wrap + exact wrapped recipients). */
+  senderKeyWraps?: Array<{
+    keyEpoch: number;
+    wrap: TeaSenderKeyWrapEnvelope;
+    recipientIdentityIds: string[];
+  }>;
 }
 
 export interface TeaRoomSummary {
@@ -130,6 +134,7 @@ export interface TeaInviteCreated {
   kind: TeaInviteKind;
   roomId?: string;
   roomTitle?: string;
+  handshakeMac: string;
   createdAt: number;
   expiresAt: number;
   ttlMs: number;
@@ -141,6 +146,7 @@ export interface TeaInvitePreview {
   kind: TeaInviteKind;
   roomId?: string;
   roomTitle?: string;
+  handshakeMac: string;
   createdAt: number;
   expiresAt: number;
   creator: TeaPublicIdentity;

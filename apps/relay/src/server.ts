@@ -2616,7 +2616,7 @@ export class Relay {
       if (path === "/v1/tea/vault") {
         if (req.method === "GET") {
           const accountId = url.searchParams.get("accountId") ?? undefined;
-          sendJson(res, 200, this.tea.getVault(accountId));
+          sendJson(res, 200, this.tea.getVault(auth.id, accountId));
           return;
         }
         if (req.method === "PUT" || req.method === "POST") {
@@ -2629,6 +2629,8 @@ export class Relay {
             iv: String(body.iv ?? ""),
             ciphertext: String(body.ciphertext ?? ""),
             aad: String(body.aad ?? ""),
+            kdf: typeof body.kdf === "string" ? body.kdf : undefined,
+            kdfIterations: typeof body.kdfIterations === "number" ? body.kdfIterations : undefined,
           });
           this.sendToViewerDevices(notifyDevices, {
             type: "tea_event",
@@ -2674,6 +2676,7 @@ export class Relay {
           kind,
           roomId: typeof body.roomId === "string" ? body.roomId : undefined,
           ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : undefined,
+          handshakeMac: typeof body.handshakeMac === "string" ? body.handshakeMac : "",
         });
         sendJson(res, 200, invite);
         return;

@@ -4,6 +4,9 @@ import {
   ArrowUp,
   ChevronRight,
   Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
   Lock,
   LogOut,
   Maximize2,
@@ -18,6 +21,7 @@ import type { TeaDecryptedMessage, TeaPeerView, TeaRoomSummary } from "@herdr-po
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import {
   acceptPendingTeaInvite,
+  applyTeaVaultSyncKey,
   closeTeaInviteModal,
   computeActivePeerSasFingerprint,
   createTeaGroup,
@@ -27,9 +31,11 @@ import {
   formatTeaCountdown,
   getTotalTeaUnread,
   leaveTeaRoom,
+  maskTeaVaultSyncKey,
   openTeaFloatThread,
   openTeaInviteModal,
   previewTeaInviteLink,
+  regenerateTeaVaultSyncKey,
   resolveTeaAvatarSrc,
   rotateTeaInvite,
   selectPinnedTeaPeers,
@@ -479,6 +485,26 @@ export const TeaHouseFloatOverlay = memo(function TeaHouseFloatOverlay({
             </button>
           </form>
         </div>
+      ) : state.vaultLocked ? (
+        <div
+          className="stack"
+          data-testid="tea-float-vault-locked"
+          style={{ padding: 14, flex: 1, justifyContent: "center", alignItems: "center", textAlign: "center" }}
+        >
+          <KeyRound size={22} style={{ color: "var(--tea-rose)" }} />
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>需要输入多端同步密钥</div>
+          <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
+            检测到云端已有加密密钥保险箱，请输入主设备的同步密钥或口令解锁。
+          </div>
+          <PocketButton
+            size="sm"
+            variant="primary"
+            data-testid="tea-float-unlock-vault-btn"
+            onClick={() => setTeaE2eeModalOpen(true)}
+          >
+            输入同步密钥解锁
+          </PocketButton>
+        </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
           <PinnedFriendsStrip
@@ -594,6 +620,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             size="sm"
             variant="primary"
             data-testid="tea-full-invite-btn"
+            disabled={state.vaultLocked}
             onClick={() => void openTeaInviteModal("dm").catch((err) => toast((err as Error).message, true))}
           >
             <UserPlus size={12} />
@@ -603,12 +630,35 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             size="sm"
             variant="ghost"
             data-testid="tea-full-create-group-btn"
+            disabled={state.vaultLocked}
             onClick={() => setTeaCreateGroupOpen(true)}
           >
             <Users size={12} />
             <span>建群</span>
           </PocketButton>
         </div>
+
+        {state.vaultLocked ? (
+          <div
+            className="tea-fp-box"
+            data-testid="tea-full-vault-locked"
+            style={{ margin: "0 12px 10px", textAlign: "left" }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink)" }}>云端密钥保险箱待解锁</div>
+            <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.5 }}>
+              中继无法读取私钥，请从已登录设备复制同步密钥并解锁。
+            </div>
+            <PocketButton
+              size="sm"
+              variant="primary"
+              data-testid="tea-full-unlock-vault-btn"
+              onClick={() => setTeaE2eeModalOpen(true)}
+            >
+              <KeyRound size={12} />
+              <span>输入多端同步密钥</span>
+            </PocketButton>
+          </div>
+        ) : null}
 
         <PinnedFriendsStrip
           peers={state.peers}
@@ -771,6 +821,11 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
   const [groupTitle, setGroupTitle] = useState("");
   const [pickedMembers, setPickedMembers] = useState<string[]>([]);
 
+  // Zero-knowledge multi-device vault sync key state
+  const [vaultKeyInput, setVaultKeyInput] = useState("");
+  const [revealVaultKey, setRevealVaultKey] = useState(false);
+  const [vaultKeyBusy, setVaultKeyBusy] = useState(false);
+
   useEffect(() => {
     if (!state.inviteModalOpen || !state.activeInvite) return;
     setNow(Date.now());
@@ -860,6 +915,47 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
 
   const toggleMember = (id: string) => {
     setPickedMembers((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleCopyVaultKey = async () => {
+    if (!state.vaultSyncKey) return;
+    try {
+      await navigator.clipboard.writeText(state.vaultSyncKey);
+      toast("已复制多端同步密钥，请在另一台设备的安全核验中粘贴解锁");
+    } catch {
+      toast("请点击显示后手动复制同步密钥", true);
+    }
+  };
+
+  const handleApplyVaultKey = async () => {
+    const clean = vaultKeyInput.trim();
+    if (clean.length < 8) {
+      toast("同步密钥或口令至少需要 8 个字符", true);
+      return;
+    }
+    setVaultKeyBusy(true);
+    try {
+      await applyTeaVaultSyncKey(clean);
+      setVaultKeyInput("");
+      toast(state.vaultLocked ? "多端加密密钥保险箱已解锁并同步" : "已用新同步密钥重新加密多端密钥保险箱");
+    } catch (err) {
+      toast((err as Error).message || "解锁或更新同步密钥失败", true);
+    } finally {
+      setVaultKeyBusy(false);
+    }
+  };
+
+  const handleRegenerateVaultKey = async () => {
+    setVaultKeyBusy(true);
+    try {
+      await regenerateTeaVaultSyncKey();
+      setRevealVaultKey(true);
+      toast("已生成新的 256 位随机同步密钥并重新加密云端保险箱");
+    } catch (err) {
+      toast((err as Error).message || "重新生成同步密钥失败", true);
+    } finally {
+      setVaultKeyBusy(false);
+    }
   };
 
   return (
@@ -1101,6 +1197,96 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
               <div className="tea-fp-code">{activePeerSas}</div>
             </div>
           ) : null}
+
+          {/* Zero-Knowledge Multi-Device Vault Sync Key / Passphrase Controls */}
+          <div className="tea-fp-box" data-testid="tea-vault-sync-section">
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink)", display: "flex", alignItems: "center", gap: 5 }}>
+                <KeyRound size={12} />
+                <span>多端同步密钥（零知识加密库）</span>
+              </div>
+              {!state.vaultLocked && state.vaultSyncKey ? (
+                <div className="row" style={{ gap: 4 }}>
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    data-testid="tea-toggle-vault-key-btn"
+                    onClick={() => setRevealVaultKey((v) => !v)}
+                  >
+                    {revealVaultKey ? <EyeOff size={12} /> : <Eye size={12} />}
+                    <span>{revealVaultKey ? "隐藏" : "显示"}</span>
+                  </PocketButton>
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    data-testid="tea-copy-vault-key-btn"
+                    onClick={() => void handleCopyVaultKey()}
+                  >
+                    <Copy size={12} />
+                    <span>复制</span>
+                  </PocketButton>
+                </div>
+              ) : null}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.5 }}>
+              {state.isDemoMode
+                ? "当前处于本地演示模式，仅在内存中生成临时随机密钥；连接个人中继后会使用本机 256 位随机同步密钥或自定义口令经 100,000 次 PBKDF2 加密后同步。"
+                : "同步密钥仅保存在本机并经 100,000 次 PBKDF2-HMAC-SHA256 派生后加密上传，中继服务器无法读取私钥。"}
+            </div>
+            {!state.vaultLocked && state.vaultSyncKey ? (
+              <div
+                className="mono"
+                data-testid="tea-vault-key-display"
+                style={{
+                  fontSize: 11.5,
+                  padding: "6px 8px",
+                  borderRadius: 8,
+                  background: "var(--surface)",
+                  border: "1px solid var(--line-soft)",
+                  wordBreak: "break-all",
+                  userSelect: revealVaultKey ? "all" : "none",
+                }}
+              >
+                {revealVaultKey ? state.vaultSyncKey : maskTeaVaultSyncKey(state.vaultSyncKey)}
+              </div>
+            ) : null}
+            <div className="row" style={{ gap: 6 }}>
+              <PocketInput
+                type="password"
+                data-testid="tea-vault-key-input"
+                value={vaultKeyInput}
+                onChange={(e) => setVaultKeyInput(e.target.value)}
+                placeholder={
+                  state.vaultLocked
+                    ? "粘贴主设备的同步密钥或口令以解锁"
+                    : "输入其他设备同步密钥或设置自定义口令（至少 8 位）"
+                }
+              />
+              <PocketButton
+                size="sm"
+                variant="primary"
+                data-testid="tea-apply-vault-key-btn"
+                disabled={vaultKeyBusy || vaultKeyInput.trim().length < 8}
+                onClick={() => void handleApplyVaultKey()}
+              >
+                {state.vaultLocked ? "解锁" : "应用"}
+              </PocketButton>
+            </div>
+            {!state.vaultLocked && !state.isDemoMode ? (
+              <div className="row" style={{ justifyContent: "flex-start" }}>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="tea-regen-vault-key-btn"
+                  disabled={vaultKeyBusy}
+                  onClick={() => void handleRegenerateVaultKey()}
+                >
+                  <RefreshCw size={11.5} />
+                  <span>生成新的 256 位随机密钥</span>
+                </PocketButton>
+              </div>
+            ) : null}
+          </div>
           <svg
             viewBox="0 0 380 78"
             width="100%"

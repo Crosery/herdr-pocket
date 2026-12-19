@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  TEA_DEFAULT_ACCOUNT_ID,
   TEA_DEFAULT_CATCHUP_LIMIT,
   TEA_INVITE_MIN_TTL_MS,
   TEA_INVITE_TTL_MS,
@@ -15,6 +16,7 @@ import {
   TEA_MAX_CIPHERTEXT_BYTES,
   TEA_MAX_GROUP_MEMBERS,
   TEA_MESSAGE_RETENTION_MS,
+  TEA_VAULT_PBKDF2_ITERATIONS,
   bytesToBase64Url,
   computeTeaFingerprint,
   deriveTeaIdentityId,
@@ -69,6 +71,8 @@ interface VaultRow {
   iv: string;
   ciphertext: string;
   aad: string;
+  kdf: string;
+  kdf_iterations: number;
   updated_at: number;
 }
 
@@ -77,6 +81,7 @@ interface InviteRow {
   kind: string;
   room_id: string | null;
   room_title: string | null;
+  handshake_mac: string;
   creator_identity_id: string;
   created_at: number;
   expires_at: number;
@@ -162,6 +167,8 @@ export class TeaStore {
         iv TEXT NOT NULL,
         ciphertext TEXT NOT NULL,
         aad TEXT NOT NULL,
+        kdf TEXT NOT NULL DEFAULT 'pbkdf2-sha256',
+        kdf_iterations INTEGER NOT NULL DEFAULT 100000,
         updated_at INTEGER NOT NULL
       );
 
@@ -178,6 +185,7 @@ export class TeaStore {
         kind TEXT NOT NULL,
         room_id TEXT,
         room_title TEXT,
+        handshake_mac TEXT NOT NULL DEFAULT '',
         creator_identity_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
@@ -237,6 +245,18 @@ export class TeaStore {
       );
       CREATE INDEX IF NOT EXISTS tea_messages_expires ON tea_messages (expires_at);
     `);
+
+    // Idempotent schema migrations for databases created before kdf/handshake_mac columns existed.
+    this.ensureColumn("tea_device_vault", "kdf", "TEXT NOT NULL DEFAULT 'pbkdf2-sha256'");
+    this.ensureColumn("tea_device_vault", "kdf_iterations", `INTEGER NOT NULL DEFAULT ${TEA_VAULT_PBKDF2_ITERATIONS}`);
+    this.ensureColumn("tea_invites", "handshake_mac", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -278,6 +298,11 @@ export class TeaStore {
       iv: row.iv,
       ciphertext: row.ciphertext,
       aad: row.aad,
+      kdf: "pbkdf2-sha256",
+      kdfIterations:
+        Number.isInteger(row.kdf_iterations) && row.kdf_iterations >= TEA_VAULT_PBKDF2_ITERATIONS
+          ? row.kdf_iterations
+          : TEA_VAULT_PBKDF2_ITERATIONS,
       updatedAt: row.updated_at,
     };
   }
@@ -426,12 +451,27 @@ export class TeaStore {
     });
   }
 
-  getVault(accountIdRaw?: string): { vault: TeaDeviceVaultRecord | null; identity: TeaPublicIdentity | null } {
-    const accountId = normalizeTeaAccountId(accountIdRaw);
+  getVault(
+    deviceId: string,
+    accountIdRaw?: string,
+  ): { vault: TeaDeviceVaultRecord | null; identity: TeaPublicIdentity | null } {
+    const binding = this.db
+      .prepare("SELECT account_id, identity_id FROM tea_device_bindings WHERE device_id = ?")
+      .get(deviceId) as { account_id: string; identity_id: string } | undefined;
+    const accountId =
+      accountIdRaw !== undefined
+        ? normalizeTeaAccountId(accountIdRaw)
+        : (binding?.account_id ?? TEA_DEFAULT_ACCOUNT_ID);
+    if (binding && binding.account_id !== accountId) {
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止读取该密钥保险箱");
+    }
     const vaultRow = this.db
       .prepare("SELECT * FROM tea_device_vault WHERE account_id = ?")
       .get(accountId) as VaultRow | undefined;
     if (!vaultRow) return { vault: null, identity: null };
+    if (binding && vaultRow.identity_id !== binding.identity_id) {
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他茶会身份，禁止读取该密钥保险箱");
+    }
     const idRow = this.db
       .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
       .get(vaultRow.identity_id) as IdentityRow | undefined;
@@ -451,12 +491,26 @@ export class TeaStore {
       iv: string;
       ciphertext: string;
       aad: string;
+      kdf?: string;
+      kdfIterations?: number;
     },
   ): { vault: TeaDeviceVaultRecord; notifyDevices: string[] } {
     const caller = this.requireBoundIdentity(deviceId);
     const accountId = normalizeTeaAccountId(params.accountId ?? caller.accountId);
+    if (caller.accountId !== accountId) {
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备无权写入其他账号的密钥保险箱");
+    }
     if (caller.identityId !== params.identityId) {
       throw new TeaHttpError(403, "identity_mismatch", "当前设备无权更新其他身份的密钥保险箱");
+    }
+    const kdf = params.kdf ?? "pbkdf2-sha256";
+    const kdfIterations = params.kdfIterations ?? TEA_VAULT_PBKDF2_ITERATIONS;
+    if (
+      kdf !== "pbkdf2-sha256" ||
+      !Number.isInteger(kdfIterations) ||
+      kdfIterations < TEA_VAULT_PBKDF2_ITERATIONS
+    ) {
+      throw new TeaHttpError(400, "invalid_vault_kdf", "加密密钥保险箱 KDF 强度不足");
     }
     if (
       !Number.isInteger(params.version) ||
@@ -481,10 +535,21 @@ export class TeaStore {
       this.db
         .prepare(
           `INSERT OR REPLACE INTO tea_device_vault
-           (account_id, identity_id, version, salt, iv, ciphertext, aad, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (account_id, identity_id, version, salt, iv, ciphertext, aad, kdf, kdf_iterations, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(accountId, caller.identityId, params.version, params.salt, params.iv, params.ciphertext, params.aad, now);
+        .run(
+          accountId,
+          caller.identityId,
+          params.version,
+          params.salt,
+          params.iv,
+          params.ciphertext,
+          params.aad,
+          kdf,
+          kdfIterations,
+          now,
+        );
       const saved = this.db
         .prepare("SELECT * FROM tea_device_vault WHERE account_id = ?")
         .get(accountId) as unknown as VaultRow;
@@ -507,16 +572,26 @@ export class TeaStore {
       .all(roomRow.id) as unknown as RoomMemberRow[];
 
     const members: TeaRoomMemberView[] = memberRows.map((m) => {
-      let wrapsForViewer: Array<{ keyEpoch: number; wrap: TeaSenderKeyWrapEnvelope }> | undefined;
+      let wrapsForViewer:
+        | Array<{ keyEpoch: number; wrap: TeaSenderKeyWrapEnvelope; recipientIdentityIds: string[] }>
+        | undefined;
       if (roomRow.kind === "group" && m.sender_key_wraps_json && m.sender_key_wraps_json !== "{}") {
         try {
           const parsed = JSON.parse(m.sender_key_wraps_json) as StoredSenderKeyWrapsByEpoch;
-          const matched: Array<{ keyEpoch: number; wrap: TeaSenderKeyWrapEnvelope }> = [];
+          const matched: Array<{
+            keyEpoch: number;
+            wrap: TeaSenderKeyWrapEnvelope;
+            recipientIdentityIds: string[];
+          }> = [];
           for (const [epochStr, byRecipient] of Object.entries(parsed)) {
             const epoch = Number(epochStr);
             const wrap = byRecipient?.[viewerIdentityId];
             if (Number.isInteger(epoch) && epoch > 0 && wrap) {
-              matched.push({ keyEpoch: epoch, wrap });
+              matched.push({
+                keyEpoch: epoch,
+                wrap,
+                recipientIdentityIds: Object.keys(byRecipient).sort(),
+              });
             }
           }
           if (matched.length > 0) {
@@ -634,9 +709,12 @@ export class TeaStore {
 
   createInvite(
     deviceId: string,
-    params: { kind: TeaInviteKind; roomId?: string; ttlMs?: number },
+    params: { kind: TeaInviteKind; roomId?: string; ttlMs?: number; handshakeMac: string },
   ): TeaInviteCreated {
     const caller = this.requireBoundIdentity(deviceId);
+    if (!isBase64UrlToken(params.handshakeMac, 40, 64)) {
+      throw new TeaHttpError(400, "invalid_handshake_mac", "缺少有效的邀请握手校验码");
+    }
     const kind: TeaInviteKind = params.kind === "group" ? "group" : "dm";
     let roomId: string | null = null;
     let roomTitle: string | null = null;
@@ -669,16 +747,17 @@ export class TeaStore {
     this.db
       .prepare(
         `INSERT INTO tea_invites
-         (token_hash, kind, room_id, room_title, creator_identity_id, created_at, expires_at, consumed_at, consumed_by_identity_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+         (token_hash, kind, room_id, room_title, handshake_mac, creator_identity_id, created_at, expires_at, consumed_at, consumed_by_identity_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
-      .run(tokenHash, kind, roomId, roomTitle, caller.identityId, now, expiresAt);
+      .run(tokenHash, kind, roomId, roomTitle, params.handshakeMac, caller.identityId, now, expiresAt);
 
     return {
       token,
       kind,
       ...(roomId ? { roomId } : {}),
       ...(roomTitle ? { roomTitle } : {}),
+      handshakeMac: params.handshakeMac,
       createdAt: now,
       expiresAt,
       ttlMs,
@@ -711,6 +790,7 @@ export class TeaStore {
       kind: row.kind as TeaInviteKind,
       ...(row.room_id ? { roomId: row.room_id } : {}),
       ...(row.room_title ? { roomTitle: row.room_title } : {}),
+      handshakeMac: row.handshake_mac,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
       creator,
@@ -1051,7 +1131,14 @@ export class TeaStore {
         throw new TeaHttpError(403, "not_room_member", "非房间成员禁止发送消息");
       }
 
-      // Deterministic idempotent msgId deduplication (zero magic time windows).
+      const kindMatchesRoom =
+        (room.kind === "dm" && params.kind === "dm") ||
+        (room.kind === "group" && (params.kind === "group" || params.kind === "sender_key_dist"));
+      if (!kindMatchesRoom) {
+        throw new TeaHttpError(400, "kind_mismatch", "消息加密类型与房间类型不匹配");
+      }
+
+      // Deterministic idempotent msgId deduplication (strictly scoped to the original sender).
       const existing = this.db
         .prepare("SELECT * FROM tea_messages WHERE room_id = ? AND msg_id = ?")
         .get(roomId, params.msgId) as MessageRow | undefined;
@@ -1061,6 +1148,9 @@ export class TeaStore {
       const affectedIdentityIds = activeMembers.map((m) => m.identity_id);
 
       if (existing) {
+        if (existing.sender_identity_id !== caller.identityId) {
+          throw new TeaHttpError(409, "msg_id_conflict", "msgId 已被其他成员占用");
+        }
         return {
           message: this.mapMessage(existing),
           deduplicated: true,

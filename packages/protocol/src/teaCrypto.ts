@@ -20,6 +20,11 @@ export const TEA_ED25519_PUBLIC_BYTES = 32;
 export const TEA_ED25519_SIG_BYTES = 64;
 export const TEA_X25519_KEY_BYTES = 32;
 export const TEA_VAULT_SALT_BYTES = 16;
+export const TEA_VAULT_SYNC_KEY_BYTES = 32;
+/** Mandatory PBKDF2-HMAC-SHA256 work factor for sealing/opening multi-device key vaults. */
+export const TEA_VAULT_PBKDF2_ITERATIONS = 100_000;
+/** Domain separation tag for invite `#k=` fragment HMAC authentication. */
+export const TEA_INVITE_AUTH_DOMAIN = "herdr-tea-invite-auth-v1";
 export const TEA_SENDER_KEY_BYTES = 32;
 
 const UTF8_ENC = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
@@ -318,6 +323,117 @@ export function hkdfSha256(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, 
     off += take;
   }
   return out;
+}
+
+/**
+ * Pure TypeScript RFC 2898 PBKDF2-HMAC-SHA256 fallback (Hermes / non-WebCrypto runtimes).
+ * Precomputes HMAC key pads once and reuses scratch buffers for minimal GC overhead.
+ */
+export function pbkdf2Sha256Pure(
+  password: Uint8Array,
+  salt: Uint8Array,
+  iterations: number,
+  dkLen: number = TEA_AES_KEY_BYTES,
+): Uint8Array {
+  if (!Number.isInteger(iterations) || iterations < 1) {
+    throw new RangeError("PBKDF2 iterations must be a positive integer");
+  }
+  if (!Number.isInteger(dkLen) || dkLen < 1) {
+    throw new RangeError("PBKDF2 dkLen must be a positive integer");
+  }
+  const blockSize = 64;
+  const kBlock = new Uint8Array(blockSize);
+  if (password.length > blockSize) {
+    kBlock.set(sha256(password));
+  } else {
+    kBlock.set(password);
+  }
+  const iPad = new Uint8Array(blockSize);
+  const oPad = new Uint8Array(blockSize);
+  for (let i = 0; i < blockSize; i += 1) {
+    iPad[i] = kBlock[i]! ^ 0x36;
+    oPad[i] = kBlock[i]! ^ 0x5c;
+  }
+
+  const innerBuf = new Uint8Array(blockSize + 32);
+  innerBuf.set(iPad, 0);
+  const outerBuf = new Uint8Array(blockSize + 32);
+  outerBuf.set(oPad, 0);
+
+  const hmac32 = (msg32: Uint8Array): Uint8Array => {
+    innerBuf.set(msg32, blockSize);
+    const inner = sha256(innerBuf);
+    outerBuf.set(inner, blockSize);
+    return sha256(outerBuf);
+  };
+
+  const blocks = Math.ceil(dkLen / 32);
+  const out = new Uint8Array(dkLen);
+  const firstInput = new Uint8Array(blockSize + salt.length + 4);
+  firstInput.set(iPad, 0);
+  firstInput.set(salt, blockSize);
+
+  let off = 0;
+  for (let blockIdx = 1; blockIdx <= blocks; blockIdx += 1) {
+    const pos = blockSize + salt.length;
+    firstInput[pos] = (blockIdx >>> 24) & 0xff;
+    firstInput[pos + 1] = (blockIdx >>> 16) & 0xff;
+    firstInput[pos + 2] = (blockIdx >>> 8) & 0xff;
+    firstInput[pos + 3] = blockIdx & 0xff;
+
+    const firstInner = sha256(firstInput);
+    outerBuf.set(firstInner, blockSize);
+    let u = sha256(outerBuf);
+    const t = new Uint8Array(u);
+
+    for (let iter = 2; iter <= iterations; iter += 1) {
+      u = hmac32(u);
+      for (let j = 0; j < 32; j += 1) {
+        t[j] = t[j]! ^ u[j]!;
+      }
+    }
+    const take = Math.min(32, dkLen - off);
+    out.set(t.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
+
+/**
+ * RFC 2898 PBKDF2-HMAC-SHA256 using hardware-accelerated WebCrypto `crypto.subtle`
+ * when available, falling back transparently to bit-identical `pbkdf2Sha256Pure`.
+ */
+export async function pbkdf2Sha256(
+  password: Uint8Array,
+  salt: Uint8Array,
+  iterations: number,
+  dkLen: number = TEA_AES_KEY_BYTES,
+): Promise<Uint8Array> {
+  if (!Number.isInteger(iterations) || iterations < 1) {
+    throw new RangeError("PBKDF2 iterations must be a positive integer");
+  }
+  if (!Number.isInteger(dkLen) || dkLen < 1) {
+    throw new RangeError("PBKDF2 dkLen must be a positive integer");
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      const pwCopy = new Uint8Array(password.length);
+      pwCopy.set(password);
+      const saltCopy = new Uint8Array(salt.length);
+      saltCopy.set(salt);
+      const baseKey = await subtle.importKey("raw", pwCopy, "PBKDF2", false, ["deriveBits"]);
+      const bits = await subtle.deriveBits(
+        { name: "PBKDF2", hash: "SHA-256", salt: saltCopy, iterations },
+        baseKey,
+        dkLen * 8,
+      );
+      return new Uint8Array(bits);
+    } catch {
+      // Fall back to pure-TS implementation on restricted WebViews / Hermes.
+    }
+  }
+  return pbkdf2Sha256Pure(password, salt, iterations, dkLen);
 }
 
 // ============================================================================
@@ -1030,6 +1146,8 @@ export interface TeaSealedVaultEnvelope {
   iv: string;
   ciphertext: string;
   aad: string;
+  kdf?: "pbkdf2-sha256";
+  kdfIterations?: number;
 }
 
 export interface TeaVaultSecretPayload {
@@ -1124,24 +1242,42 @@ export function verifyTeaDeviceBindProof(
   }
 }
 
+/**
+ * Generates a 256-bit cryptographically random client-only vault sync key (43 base64url chars).
+ * Stored exclusively on user devices and NEVER transmitted to the Relay.
+ */
+export function generateTeaVaultSyncKey(): string {
+  return bytesToBase64Url(teaRandomBytes(TEA_VAULT_SYNC_KEY_BYTES));
+}
+
+function assertNotPublicRelayDefaultSecret(pairSecret: string): void {
+  if (/^herdr-tea-vault-default::/i.test(pairSecret.trim())) {
+    throw new Error("Refusing to seal zero-knowledge vault with a public Relay URL-derived secret");
+  }
+}
+
 export async function sealTeaDeviceVault(
   pairSecret: string,
   accountId: string,
   keys: TeaIdentityKeys,
   version = 1,
+  iterations = TEA_VAULT_PBKDF2_ITERATIONS,
 ): Promise<TeaSealedVaultEnvelope> {
   if (!pairSecret || pairSecret.trim().length < 8) {
     throw new Error("Vault pair secret must be at least 8 characters");
   }
+  assertNotPublicRelayDefaultSecret(pairSecret);
+  if (!Number.isInteger(iterations) || iterations < TEA_VAULT_PBKDF2_ITERATIONS) {
+    throw new Error(`Vault PBKDF2 iterations must be at least ${TEA_VAULT_PBKDF2_ITERATIONS}`);
+  }
   const salt = teaRandomBytes(TEA_VAULT_SALT_BYTES);
   const iv = teaRandomBytes(TEA_AES_IV_BYTES);
-  const aadStr = `herdr-tea-vault-v1:${accountId}:${keys.identityId}:v${version}`;
-  const key = hkdfSha256(
-    teaUtf8Encode(pairSecret),
+  const aadStr = `herdr-tea-vault-v2:${accountId}:${keys.identityId}:v${version}:pbkdf2-${iterations}`;
+  const pbkdf2Salt = concatBytes(
     salt,
-    teaUtf8Encode(`herdr-tea-vault-key-v1:${accountId}:${keys.identityId}`),
-    TEA_AES_KEY_BYTES,
+    teaUtf8Encode(`|herdr-tea-vault-key-v2|${accountId}|${keys.identityId}`),
   );
+  const key = await pbkdf2Sha256(teaUtf8Encode(pairSecret), pbkdf2Salt, iterations, TEA_AES_KEY_BYTES);
   const payload: TeaVaultSecretPayload = {
     identityId: keys.identityId,
     signPublicKey: keys.signPublicKey,
@@ -1158,6 +1294,8 @@ export async function sealTeaDeviceVault(
     iv: bytesToBase64Url(iv),
     ciphertext: bytesToBase64Url(ct),
     aad: aadStr,
+    kdf: "pbkdf2-sha256",
+    kdfIterations: iterations,
   };
 }
 
@@ -1167,17 +1305,21 @@ export async function openTeaDeviceVault(
   envelope: TeaSealedVaultEnvelope,
 ): Promise<TeaIdentityKeys | null> {
   try {
+    if (!pairSecret || pairSecret.trim().length < 8) return null;
     const salt = base64UrlToBytes(envelope.salt);
     const iv = base64UrlToBytes(envelope.iv);
     const ct = base64UrlToBytes(envelope.ciphertext);
-    const expectedAad = `herdr-tea-vault-v1:${accountId}:${envelope.identityId}:v${envelope.version}`;
+    const iterations = envelope.kdfIterations ?? TEA_VAULT_PBKDF2_ITERATIONS;
+    if (!Number.isInteger(iterations) || iterations < TEA_VAULT_PBKDF2_ITERATIONS) {
+      return null;
+    }
+    const expectedAad = `herdr-tea-vault-v2:${accountId}:${envelope.identityId}:v${envelope.version}:pbkdf2-${iterations}`;
     if (envelope.aad !== expectedAad) return null;
-    const key = hkdfSha256(
-      teaUtf8Encode(pairSecret),
+    const pbkdf2Salt = concatBytes(
       salt,
-      teaUtf8Encode(`herdr-tea-vault-key-v1:${accountId}:${envelope.identityId}`),
-      TEA_AES_KEY_BYTES,
+      teaUtf8Encode(`|herdr-tea-vault-key-v2|${accountId}|${envelope.identityId}`),
     );
+    const key = await pbkdf2Sha256(teaUtf8Encode(pairSecret), pbkdf2Salt, iterations, TEA_AES_KEY_BYTES);
     const plain = await aes256GcmDecrypt(key, iv, ct, teaUtf8Encode(expectedAad));
     if (!plain) return null;
     const parsed = JSON.parse(teaUtf8Decode(plain)) as Partial<TeaVaultSecretPayload>;
@@ -1440,5 +1582,53 @@ export function generateTeaMessageId(): string {
 }
 
 export function generateTeaInviteHandshakeKey(): string {
-  return bytesToBase64Url(teaRandomBytes(16));
+  return bytesToBase64Url(teaRandomBytes(24));
+}
+
+export interface TeaInviteAuthParams {
+  identityId: string;
+  signPublicKey: string;
+  dhPublicKey: string;
+  kind: "dm" | "group";
+  roomId?: string;
+}
+
+/**
+ * Computes the fragment-authenticated invite MAC binding the creator's identity keys and
+ * invite scope to the client-only `#k=` handshake secret so a compromised Relay cannot
+ * swap creator public keys or forge invite previews.
+ */
+export function computeTeaInviteHandshakeMac(handshakeKey: string, params: TeaInviteAuthParams): string {
+  const keyBytes = base64UrlToBytes(handshakeKey);
+  if (keyBytes.length < 12) {
+    throw new Error("Invite handshake key must be at least 12 bytes");
+  }
+  const msg = teaUtf8Encode(
+    `${TEA_INVITE_AUTH_DOMAIN}:${params.identityId}:${params.signPublicKey}:${params.dhPublicKey}:${params.kind}:${params.roomId ?? ""}`,
+  );
+  return bytesToBase64Url(hmacSha256(keyBytes, msg));
+}
+
+/**
+ * Verifies an invite's `handshakeMac` in constant time against the `#k=` URL fragment secret.
+ * Fails closed whenever `#k=` or `handshakeMac` is missing, malformed, or mismatched.
+ */
+export function verifyTeaInviteHandshakeMac(
+  handshakeKey: string | undefined,
+  expectedMac: string | undefined,
+  params: TeaInviteAuthParams,
+): boolean {
+  if (!handshakeKey || !expectedMac) return false;
+  try {
+    const keyBytes = base64UrlToBytes(handshakeKey);
+    const expectedBytes = base64UrlToBytes(expectedMac);
+    if (keyBytes.length < 12 || expectedBytes.length !== 32) return false;
+    const msg = teaUtf8Encode(
+      `${TEA_INVITE_AUTH_DOMAIN}:${params.identityId}:${params.signPublicKey}:${params.dhPublicKey}:${params.kind}:${params.roomId ?? ""}`,
+    );
+    const actualBytes = hmacSha256(keyBytes, msg);
+    return constantTimeEqual(actualBytes, expectedBytes);
+  } catch {
+    return false;
+  }
 }

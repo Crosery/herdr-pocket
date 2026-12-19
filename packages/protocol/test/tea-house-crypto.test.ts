@@ -5,6 +5,7 @@ import {
   createPublicKey,
   diffieHellman,
   hkdfSync,
+  pbkdf2Sync,
   sign as nodeSign,
   verify as nodeVerify,
 } from "node:crypto";
@@ -12,6 +13,7 @@ import test from "node:test";
 import {
   TEA_INVITE_TTL_MS,
   TEA_MESSAGE_RETENTION_MS,
+  TEA_VAULT_PBKDF2_ITERATIONS,
   aes256GcmDecrypt,
   aes256GcmDecryptSync,
   aes256GcmEncrypt,
@@ -21,6 +23,7 @@ import {
   bytesToBase64Url,
   bytesToHex,
   computePairwiseSasFingerprint,
+  computeTeaInviteHandshakeMac,
   createDemoTeaTransport,
   decryptTeaDmMessage,
   decryptTeaGroupMessage,
@@ -31,10 +34,14 @@ import {
   encryptTeaGroupMessage,
   generateGroupSenderKey,
   generateTeaIdentityKeys,
+  generateTeaInviteHandshakeKey,
   generateTeaMessageId,
+  generateTeaVaultSyncKey,
   hkdfSha256,
   openTeaDeviceVault,
   parseTeaInviteLink,
+  pbkdf2Sha256,
+  pbkdf2Sha256Pure,
   sealTeaDeviceVault,
   sha256,
   sha512,
@@ -44,6 +51,7 @@ import {
   teaUtf8Encode,
   unwrapGroupSenderKey,
   verifyTeaDeviceBindProof,
+  verifyTeaInviteHandshakeMac,
   wrapGroupSenderKey,
   x25519GetPublicKey,
   x25519ScalarMult,
@@ -503,8 +511,13 @@ test("DemoTeaTransport + TeaHouseEngine runs full real E2EE init, DM, group crea
     assert.equal(sent.verified, true);
     assert.equal(sent.text, "茶桌测试消息");
 
-    // Incoming ephemeral demo invite -> preview -> accept -> single-use rejects replay
+    // Incoming ephemeral demo invite -> tampered #k= MUST fail closed -> valid preview -> accept -> single-use rejects replay
     const incoming = await demo.createIncomingDemoInvite();
+    const tamperedUrl = incoming.url.replace(/#k=.*$/, "#k=COMPLETELY_WRONG_SECRET_9999");
+    await assert.rejects(() => engine.previewInvite(tamperedUrl), /校验失败/);
+    await assert.rejects(() => engine.acceptInvite(tamperedUrl), /校验失败/);
+    await assert.rejects(() => engine.previewInvite(incoming.token), /缺少端到端握手密钥/);
+
     const preview = await engine.previewInvite(incoming.url);
     assert.equal(preview.preview.creator.displayName, "星野 · 团子");
     assert.match(preview.pairwiseFingerprint, /^[0-9A-F]{4} · [0-9A-F]{4} · [0-9A-F]{4} · [0-9A-F]{4}$/);
@@ -514,4 +527,105 @@ test("DemoTeaTransport + TeaHouseEngine runs full real E2EE init, DM, group crea
   } finally {
     unsub();
   }
+});
+
+test("PBKDF2-HMAC-SHA256 matches OpenSSL bit-for-bit, vault rejects public serverUrl secret & KDF downgrade, and invite #k= MAC rejects MITM", async () => {
+  assert.equal(TEA_VAULT_PBKDF2_ITERATIONS, 100_000);
+
+  // Cross-verify pure-TS & WebCrypto PBKDF2-HMAC-SHA256 against Node OpenSSL (RFC 6070-style vectors + multi-block)
+  for (const [pw, salt, iter, len] of [
+    ["password", "salt", 1, 32],
+    ["password", "salt", 2, 32],
+    ["password", "salt", 4096, 32],
+    ["herdr-tea-high-entropy-passphrase-2026", "saltsalt12345678", 128, 48],
+  ] as const) {
+    const pwBytes = teaUtf8Encode(pw);
+    const saltBytes = teaUtf8Encode(salt);
+    const expected = new Uint8Array(pbkdf2Sync(pwBytes, saltBytes, iter, len, "sha256"));
+    const actualPure = pbkdf2Sha256Pure(pwBytes, saltBytes, iter, len);
+    const actualAsync = await pbkdf2Sha256(pwBytes, saltBytes, iter, len);
+    assert.deepEqual(actualPure, expected, `pure PBKDF2 mismatch for iter=${iter}`);
+    assert.deepEqual(actualAsync, expected, `async PBKDF2 mismatch for iter=${iter}`);
+  }
+
+  // Verify 100,000-iteration PBKDF2 WebCrypto matches OpenSSL
+  const hiPw = teaUtf8Encode(generateTeaVaultSyncKey());
+  const hiSalt = teaRandomBytes(16);
+  const expected100k = new Uint8Array(pbkdf2Sync(hiPw, hiSalt, TEA_VAULT_PBKDF2_ITERATIONS, 32, "sha256"));
+  const actual100k = await pbkdf2Sha256(hiPw, hiSalt, TEA_VAULT_PBKDF2_ITERATIONS, 32);
+  assert.deepEqual(actual100k, expected100k);
+
+  // Client-only sync key generator produces distinct 256-bit base64url strings
+  const k1 = generateTeaVaultSyncKey();
+  const k2 = generateTeaVaultSyncKey();
+  assert.notEqual(k1, k2);
+  assert.equal(base64UrlToBytes(k1).length, 32);
+
+  // Vault MUST refuse public serverUrl-derived default secret & KDF downgrades
+  const keys = generateTeaIdentityKeys();
+  await assert.rejects(
+    () => sealTeaDeviceVault("herdr-tea-vault-default::https://pocket.example.com", "default", keys),
+    /public Relay URL-derived secret/i,
+  );
+  await assert.rejects(
+    () => sealTeaDeviceVault(k1, "default", keys, 1, 1000),
+    /at least 100000/i,
+  );
+  const sealed = await sealTeaDeviceVault(k1, "default", keys);
+  assert.equal(sealed.kdf, "pbkdf2-sha256");
+  assert.equal(sealed.kdfIterations, TEA_VAULT_PBKDF2_ITERATIONS);
+  assert.equal(await openTeaDeviceVault(k1, "default", { ...sealed, kdfIterations: 1 }), null);
+  const opened = await openTeaDeviceVault(k1, "default", sealed);
+  assert.deepEqual(opened, keys);
+
+  // Invite #k= MAC authenticates creator public keys & room scope, defeating Relay MITM
+  const handshakeKey = generateTeaInviteHandshakeKey();
+  const mac = computeTeaInviteHandshakeMac(handshakeKey, {
+    identityId: keys.identityId,
+    signPublicKey: keys.signPublicKey,
+    dhPublicKey: keys.dhPublicKey,
+    kind: "group",
+    roomId: "grp_test_123",
+  });
+  assert.equal(
+    verifyTeaInviteHandshakeMac(handshakeKey, mac, {
+      identityId: keys.identityId,
+      signPublicKey: keys.signPublicKey,
+      dhPublicKey: keys.dhPublicKey,
+      kind: "group",
+      roomId: "grp_test_123",
+    }),
+    true,
+  );
+  assert.equal(
+    verifyTeaInviteHandshakeMac("COMPLETELY_WRONG_SECRET_9999", mac, {
+      identityId: keys.identityId,
+      signPublicKey: keys.signPublicKey,
+      dhPublicKey: keys.dhPublicKey,
+      kind: "group",
+      roomId: "grp_test_123",
+    }),
+    false,
+  );
+  const mitm = generateTeaIdentityKeys();
+  assert.equal(
+    verifyTeaInviteHandshakeMac(handshakeKey, mac, {
+      identityId: mitm.identityId,
+      signPublicKey: mitm.signPublicKey,
+      dhPublicKey: mitm.dhPublicKey,
+      kind: "group",
+      roomId: "grp_test_123",
+    }),
+    false,
+  );
+  assert.equal(
+    verifyTeaInviteHandshakeMac(undefined, mac, {
+      identityId: keys.identityId,
+      signPublicKey: keys.signPublicKey,
+      dhPublicKey: keys.dhPublicKey,
+      kind: "group",
+      roomId: "grp_test_123",
+    }),
+    false,
+  );
 });

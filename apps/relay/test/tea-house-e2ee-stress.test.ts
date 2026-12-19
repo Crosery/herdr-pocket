@@ -7,14 +7,19 @@ import test from "node:test";
 import { WebSocket } from "ws";
 import {
   TEA_INVITE_TTL_MS,
+  TEA_VAULT_PBKDF2_ITERATIONS,
   TeaHouseEngine,
   decryptTeaGroupMessage,
   generateTeaIdentityKeys,
   generateTeaMessageId,
+  generateTeaVaultSyncKey,
+  openTeaDeviceVault,
   signTeaDeviceBindProof,
+  unwrapGroupSenderKey,
   type ServerFrame,
   type TeaIncomingServerFrame,
   type TeaTransport,
+  type TeaTransportRequestOptions,
 } from "@herdr-pocket/protocol";
 import { Relay } from "../src/server.ts";
 
@@ -167,11 +172,18 @@ test("Ephemeral 15-min invite CAS concurrency race (16 concurrent accepts -> str
   });
   await creatorEngine.init();
 
-  const { invite } = await creatorEngine.createInvite("dm", undefined, TEA_INVITE_TTL_MS);
+  const { invite, url } = await creatorEngine.createInvite("dm", undefined, TEA_INVITE_TTL_MS);
   assert.equal(invite.ttlMs, TEA_INVITE_TTL_MS);
+  assert.ok(invite.handshakeMac && invite.handshakeMac.length >= 40);
 
-  // Self-accept must fail
-  await assert.rejects(() => creatorEngine.acceptInvite(invite.token), /自己/);
+  // Missing #k= fragment or tampered #k= MUST fail closed before hitting /accept
+  await assert.rejects(() => creatorEngine.acceptInvite(invite.token), /缺少端到端握手密钥/);
+  const tamperedUrl = url.replace(/#k=.*$/, "#k=COMPLETELY_WRONG_SECRET_9999");
+  await assert.rejects(() => creatorEngine.previewInvite(tamperedUrl), /校验失败/);
+  await assert.rejects(() => creatorEngine.acceptInvite(tamperedUrl), /校验失败/);
+
+  // Self-accept with valid #k= must still fail on Relay
+  await assert.rejects(() => creatorEngine.acceptInvite(url), /自己/);
 
   // Create 16 distinct contender devices + identities
   const contenders: TeaHouseEngine[] = [];
@@ -189,7 +201,7 @@ test("Ephemeral 15-min invite CAS concurrency race (16 concurrent accepts -> str
   }
 
   // Fire 16 concurrent accept requests simultaneously!
-  const results = await Promise.allSettled(contenders.map((eng) => eng.acceptInvite(invite.token)));
+  const results = await Promise.allSettled(contenders.map((eng) => eng.acceptInvite(url)));
   const winners = results.filter((r) => r.status === "fulfilled");
   const losers = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
 
@@ -201,7 +213,7 @@ test("Ephemeral 15-min invite CAS concurrency race (16 concurrent accepts -> str
 
   // Previewing a consumed invite also returns 410
   await assert.rejects(
-    () => contenders[0]!.previewInvite(invite.token),
+    () => contenders[0]!.previewInvite(url),
     (err: { status?: number }) => err.status === 410,
   );
 
@@ -576,4 +588,298 @@ test("Multi-device E2EE sync storm (PC+Mobile x2 + Carol): 100 DM + 100 Group co
   wsAliceMob.ws.close();
   wsBobMob.ws.close();
   wsCarolPc.ws.close();
+});
+
+test("QA Round-1 Security Regressions: Cold-boot PCS (2A) & new-member join (2B), Zero-Knowledge Vault scoping + PBKDF2, Invite #k= MITM defense, and Cross-sender msgId/kind guards", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pocket-tea-sec-reg-"));
+  const dbPath = join(dir, "relay.db");
+  const relay = new Relay({ dbPath, log: () => {}, releasePollIntervalMs: 0 });
+  const port = await relay.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await relay.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const alicePcDev = relay.store.createDevice({ kind: "viewer", name: "Alice-PC" });
+  const aliceMobDev = relay.store.createDevice({ kind: "viewer", name: "Alice-Mobile" });
+  const bobDev = relay.store.createDevice({ kind: "viewer", name: "Bob-PC" });
+  const carolDev = relay.store.createDevice({ kind: "viewer", name: "Carol-PC" });
+  const daveDev = relay.store.createDevice({ kind: "viewer", name: "Dave-PC" });
+
+  // High-entropy client-only sync keys (NEVER derived from serverUrl!)
+  const aliceVaultKey = generateTeaVaultSyncKey();
+  const bobVaultKey = generateTeaVaultSyncKey();
+  const carolVaultKey = generateTeaVaultSyncKey();
+  const daveVaultKey = generateTeaVaultSyncKey();
+
+  const alicePc = new TeaHouseEngine({
+    transport: makeHttpTransport(port, alicePcDev.token),
+    deviceId: alicePcDev.device.id,
+    accountId: "alice",
+    pairSecret: aliceVaultKey,
+    displayName: "Alice",
+  });
+  const bob = new TeaHouseEngine({
+    transport: makeHttpTransport(port, bobDev.token),
+    deviceId: bobDev.device.id,
+    accountId: "bob",
+    pairSecret: bobVaultKey,
+    displayName: "Bob",
+  });
+  const carol = new TeaHouseEngine({
+    transport: makeHttpTransport(port, carolDev.token),
+    deviceId: carolDev.device.id,
+    accountId: "carol",
+    pairSecret: carolVaultKey,
+    displayName: "Carol",
+  });
+  const dave = new TeaHouseEngine({
+    transport: makeHttpTransport(port, daveDev.token),
+    deviceId: daveDev.device.id,
+    accountId: "dave",
+    pairSecret: daveVaultKey,
+    displayName: "Dave",
+  });
+
+  const [aliceId, bobId, carolId, daveId] = await Promise.all([
+    alicePc.init(),
+    bob.init(),
+    carol.init(),
+    dave.init(),
+  ]);
+
+  // --- Regression 2: Zero-Knowledge Vault (PBKDF2-100k, public URL rejected, scoped GET /v1/tea/vault, locked unlock) ---
+  const aliceVaultRes = relay.tea.getVault(alicePcDev.device.id, "alice");
+  assert.ok(aliceVaultRes.vault);
+  assert.equal(aliceVaultRes.vault.kdf, "pbkdf2-sha256");
+  assert.equal(aliceVaultRes.vault.kdfIterations, TEA_VAULT_PBKDF2_ITERATIONS);
+  // Relay attempting to open Alice's vault using its own public URL MUST fail!
+  assert.equal(
+    await openTeaDeviceVault("herdr-tea-vault-default::https://pocket.example.com", "alice", aliceVaultRes.vault),
+    null,
+  );
+  // Bob's device (already bound to account "bob") requesting Alice's vault MUST get 403 vault_account_mismatch!
+  const crossVaultHttp = await fetch(`http://127.0.0.1:${port}/v1/tea/vault?accountId=alice`, {
+    headers: { authorization: `Bearer ${bobDev.token}` },
+  });
+  assert.equal(crossVaultHttp.status, 403);
+  const crossVaultBody = (await crossVaultHttp.json()) as { error?: { code?: string } };
+  assert.equal(crossVaultBody.error?.code, "vault_account_mismatch");
+
+  // Alice-Mobile booting with a different local key enters vaultLocked=true without overwriting Alice's cloud vault,
+  // then unlocks exact same identity via rekeyVault(aliceVaultKey).
+  const aliceMobLocked = new TeaHouseEngine({
+    transport: makeHttpTransport(port, aliceMobDev.token),
+    deviceId: aliceMobDev.device.id,
+    accountId: "alice",
+    pairSecret: generateTeaVaultSyncKey(),
+    displayName: "Alice",
+  });
+  await assert.rejects(() => aliceMobLocked.init(), /密钥库/);
+  assert.equal(aliceMobLocked.getSnapshot().vaultLocked, true);
+  const unlockedId = await aliceMobLocked.rekeyVault(aliceVaultKey);
+  assert.equal(unlockedId.identityId, aliceId.identityId);
+  assert.equal(aliceMobLocked.getSnapshot().vaultLocked, false);
+
+  // --- Regression 1A: Group Sender Key Post-Compromise Secrecy on Sibling Cold Boot ---
+  const grp = await alicePc.createGroup("PCS 回归茶桌", [bobId.identityId, carolId.identityId]);
+  await Promise.all([bob.syncAll(), carol.syncAll()]);
+  const epoch1Msg = await alicePc.sendMessage(grp.id, "EPOCH_1_WITH_CAROL");
+  assert.equal(epoch1Msg.keyEpoch, 1);
+
+  // Save Carol's real epoch-1 Sender Key bytes before Carol leaves!
+  await carol.syncAll();
+  const carolRoomBeforeLeave = carol.getSnapshot().rooms.find((r) => r.id === grp.id)!;
+  const aliceWrapForCarol = carolRoomBeforeLeave.members
+    .find((m) => m.identityId === aliceId.identityId)!
+    .senderKeyWraps!.find((w) => w.keyEpoch === 1)!;
+  assert.deepEqual(
+    aliceWrapForCarol.recipientIdentityIds,
+    [aliceId.identityId, bobId.identityId, carolId.identityId].sort(),
+  );
+  const carolRealEpoch1Key = await unwrapGroupSenderKey({
+    roomId: grp.id,
+    keyEpoch: 1,
+    senderIdentityId: aliceId.identityId,
+    senderSignPublicKey: aliceId.signPublicKey,
+    senderDhPublicKey: aliceId.dhPublicKey,
+    localIdentityId: carolId.identityId,
+    localDhPrivateKey: carol.getIdentityKeys()!.dhPrivateKey,
+    wrap: aliceWrapForCarol.wrap,
+  });
+  assert.ok(carolRealEpoch1Key, "Carol legitimately holds Alice's epoch-1 Sender Key before leaving");
+
+  // Carol leaves!
+  await carol.leaveRoom(grp.id);
+
+  // Now Alice-Mobile COLD BOOTS fresh (completely empty in-memory caches) & calls syncAll() & sends!
+  const aliceMobColdA = new TeaHouseEngine({
+    transport: makeHttpTransport(port, aliceMobDev.token),
+    deviceId: aliceMobDev.device.id,
+    accountId: "alice",
+    pairSecret: aliceVaultKey,
+    displayName: "Alice",
+  });
+  await aliceMobColdA.init();
+  const postLeaveSecret = "TOP_SECRET_AFTER_CAROL_LEFT";
+  const postLeaveSent = await aliceMobColdA.sendMessage(grp.id, postLeaveSecret);
+  assert.ok(
+    postLeaveSent.keyEpoch >= 2,
+    `Cold-boot Alice-Mobile MUST rotate to epoch >= 2 after Carol left, got epoch ${postLeaveSent.keyEpoch}`,
+  );
+  await bob.syncAll();
+  const bobPostLeave = (bob.getSnapshot().messagesByRoom[grp.id] ?? []).find((m) => m.msgId === postLeaveSent.msgId);
+  assert.ok(bobPostLeave && bobPostLeave.verified && bobPostLeave.text === postLeaveSecret);
+
+  // Verify Carol CANNOT decrypt postLeaveSent even with her real epoch-1 Sender Key and direct SQLite ciphertext!
+  const dbAudit = new DatabaseSync(dbPath, { readOnly: true });
+  t.after(() => dbAudit.close());
+  const postLeaveRow = dbAudit
+    .prepare("SELECT * FROM tea_messages WHERE msg_id = ?")
+    .get(postLeaveSent.msgId) as {
+    room_id: string;
+    key_epoch: number;
+    msg_id: string;
+    sender_identity_id: string;
+    sender_device_id: string;
+    nonce: string;
+    ciphertext: string;
+    signature: string;
+    aad: string;
+  };
+  assert.ok(postLeaveRow.key_epoch >= 2);
+  const carolAttemptWithEpoch1Key = await decryptTeaGroupMessage({
+    roomId: postLeaveRow.room_id,
+    keyEpoch: postLeaveRow.key_epoch,
+    msgId: postLeaveRow.msg_id,
+    senderIdentityId: postLeaveRow.sender_identity_id,
+    senderDeviceId: postLeaveRow.sender_device_id,
+    senderSignPublicKey: aliceId.signPublicKey,
+    senderKeyBytes: carolRealEpoch1Key,
+    nonce: postLeaveRow.nonce,
+    ciphertext: postLeaveRow.ciphertext,
+    signature: postLeaveRow.signature,
+    aad: postLeaveRow.aad,
+  });
+  assert.equal(carolAttemptWithEpoch1Key, null, "Ex-member Carol must NEVER decrypt post-leave message");
+
+  // --- Regression 3: Invite #k= Fragment Tampering & Compromised Relay Key-Swap MITM ---
+  const grpInv = await alicePc.createInvite("group", grp.id);
+  const badHashUrl = grpInv.url.replace(/#k=.*$/, "#k=COMPLETELY_WRONG_SECRET_9999");
+  await assert.rejects(() => dave.previewInvite(badHashUrl), /校验失败/);
+  await assert.rejects(() => dave.acceptInvite(badHashUrl), /校验失败/);
+
+  // Simulate a compromised Relay returning a different attacker's public keys for GET /v1/tea/invites/:token
+  const mitmKeys = generateTeaIdentityKeys();
+  const baseDaveTransport = makeHttpTransport(port, daveDev.token);
+  const mitmTransport: TeaTransport = {
+    async request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T> {
+      const res = await baseDaveTransport.request<T>(path, opts);
+      if (path.startsWith("/v1/tea/invites/") && (!opts?.method || opts.method === "GET")) {
+        const tampered = res as { creator: { identityId: string; signPublicKey: string; dhPublicKey: string } };
+        return {
+          ...tampered,
+          creator: {
+            ...tampered.creator,
+            identityId: mitmKeys.identityId,
+            signPublicKey: mitmKeys.signPublicKey,
+            dhPublicKey: mitmKeys.dhPublicKey,
+          },
+        } as T;
+      }
+      return res;
+    },
+  };
+  const daveUnderMitm = new TeaHouseEngine({
+    transport: mitmTransport,
+    deviceId: daveDev.device.id,
+    accountId: "dave",
+    pairSecret: daveVaultKey,
+    displayName: "Dave",
+  });
+  await daveUnderMitm.init();
+  await assert.rejects(() => daveUnderMitm.previewInvite(grpInv.url), /校验失败/);
+  await assert.rejects(() => daveUnderMitm.acceptInvite(grpInv.url), /校验失败/);
+
+  // --- Regression 1B: New Member (Dave) Joins While Alice-Mobile Offline -> Cold Boot Rotates So Dave Decrypts ---
+  await dave.acceptInvite(grpInv.url);
+  const aliceMobColdB = new TeaHouseEngine({
+    transport: makeHttpTransport(port, aliceMobDev.token),
+    deviceId: aliceMobDev.device.id,
+    accountId: "alice",
+    pairSecret: aliceVaultKey,
+    displayName: "Alice",
+  });
+  await aliceMobColdB.init();
+  const welcomeDaveText = "WELCOME_DAVE_AFTER_COLD_BOOT";
+  const welcomeDaveMsg = await aliceMobColdB.sendMessage(grp.id, welcomeDaveText);
+  assert.ok(
+    welcomeDaveMsg.keyEpoch > postLeaveSent.keyEpoch,
+    `Cold-boot Alice-Mobile MUST rotate after Dave joined (prev=${postLeaveSent.keyEpoch}, got=${welcomeDaveMsg.keyEpoch})`,
+  );
+  await dave.syncAll();
+  const daveSeen = (dave.getSnapshot().messagesByRoom[grp.id] ?? []).find((m) => m.msgId === welcomeDaveMsg.msgId);
+  assert.ok(daveSeen && daveSeen.verified && daveSeen.text === welcomeDaveText, "Dave must cleanly decrypt post-join message");
+
+  // --- Regression 4: Cross-Sender msgId Collision (409 msg_id_conflict) & Room-Kind Mismatch (400 kind_mismatch) ---
+  const bobMsg = await bob.sendMessage(grp.id, "BOB_ORIGINAL_MSG");
+  const hijackAttempt = await fetch(`http://127.0.0.1:${port}/v1/tea/rooms/${encodeURIComponent(grp.id)}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${daveDev.token}` },
+    body: JSON.stringify({
+      msgId: bobMsg.msgId,
+      kind: "group",
+      keyEpoch: 1,
+      nonce: "AAAAAAAAAAAAAAAA",
+      ciphertext: "AAAAAAAAAAAAAAAAAAAAAA",
+      signature: "A".repeat(86),
+      aad: "grp:v1:hijack",
+    }),
+  });
+  assert.equal(hijackAttempt.status, 409, "Cross-sender msgId collision must return 409 msg_id_conflict");
+  const hijackBody = (await hijackAttempt.json()) as { error?: { code?: string } };
+  assert.equal(hijackBody.error?.code, "msg_id_conflict");
+
+  // Posting kind="dm" to a group room MUST return 400 kind_mismatch
+  const wrongKindGroup = await fetch(`http://127.0.0.1:${port}/v1/tea/rooms/${encodeURIComponent(grp.id)}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bobDev.token}` },
+    body: JSON.stringify({
+      msgId: generateTeaMessageId(),
+      kind: "dm",
+      keyEpoch: 0,
+      nonce: "AAAAAAAAAAAAAAAA",
+      ciphertext: "AAAAAAAAAAAAAAAAAAAAAA",
+      signature: "A".repeat(86),
+      aad: "dm:v1:wrong-kind",
+    }),
+  });
+  assert.equal(wrongKindGroup.status, 400);
+  const wrongKindGroupBody = (await wrongKindGroup.json()) as { error?: { code?: string } };
+  assert.equal(wrongKindGroupBody.error?.code, "kind_mismatch");
+
+  // Posting kind="group" or "sender_key_dist" to a dm room MUST return 400 kind_mismatch
+  const dmInv2 = await alicePc.createInvite("dm");
+  const dmAccepted2 = await bob.acceptInvite(dmInv2.url);
+  for (const badKind of ["group", "sender_key_dist"] as const) {
+    const wrongKindDm = await fetch(
+      `http://127.0.0.1:${port}/v1/tea/rooms/${encodeURIComponent(dmAccepted2.room.id)}/messages`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${bobDev.token}` },
+        body: JSON.stringify({
+          msgId: generateTeaMessageId(),
+          kind: badKind,
+          keyEpoch: 1,
+          nonce: "AAAAAAAAAAAAAAAA",
+          ciphertext: "AAAAAAAAAAAAAAAAAAAAAA",
+          signature: "A".repeat(86),
+          aad: "grp:v1:wrong-dm",
+        }),
+      },
+    );
+    assert.equal(wrongKindDm.status, 400);
+    const body = (await wrongKindDm.json()) as { error?: { code?: string } };
+    assert.equal(body.error?.code, "kind_mismatch");
+  }
 });

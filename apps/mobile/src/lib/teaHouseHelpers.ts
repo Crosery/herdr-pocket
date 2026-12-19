@@ -14,12 +14,13 @@ import {
 export type TeaRosterFilter = "all" | "dm" | "group";
 
 /**
- * Derives the deterministic Relay-scoped default vault secret shared with Desktop
- * so PC and Mobile paired to the same personal Relay automatically unlock the same
- * AES-256-GCM encrypted `tea_device_vault`.
+ * Masks a client-only high-entropy vault sync key for safe display in the E2EE verification sheet.
  */
-export function deriveDefaultPairSecret(serverUrl: string): string {
-  return `herdr-tea-vault-default::${serverUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
+export function maskTeaVaultSyncKey(secret: string | null | undefined): string {
+  const s = secret?.trim() ?? "";
+  if (!s) return "未生成";
+  if (s.length <= 10) return "••••••••";
+  return `${s.slice(0, 6)} · •••••• · ${s.slice(-6)}`;
 }
 
 /**

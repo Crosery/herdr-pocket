@@ -405,11 +405,9 @@ describe("Tea House Mobile: Flag, Zero Footprint, E2EE Store, UI & Hygiene", () 
     useSettings.getState().set({ server: "mock://demo", deviceId: "dev_demo_mobile", deviceName: "测试手机" });
     resetAssistantThreadFences("server-switch");
 
-    // Verify canonical Desktop-shared vault pair secret derivation & SecureStore key sanitization
-    assert.equal(
-      teaHelpers.deriveDefaultPairSecret("https://Relay.Example.COM///"),
-      "herdr-tea-vault-default::https://relay.example.com",
-    );
+    // Verify SecureStore key sanitization & masked client-only vault sync key display (ZERO serverUrl-derived vault keys!)
+    assert.equal("deriveDefaultPairSecret" in teaHelpers, false);
+    assert.ok(teaHelpers.maskTeaVaultSyncKey("A1B2C3D4E5F6G7H8I9J0K1L2M3N4").includes("••••••"));
     const safeKey = teaHelpers.toSafeSecureStoreKey("https://relay.example.com:8443/v1?x=1::herdr.tea.keys.v1.default");
     assert.match(safeKey, /^[A-Za-z0-9._-]+$/);
 
@@ -423,6 +421,12 @@ describe("Tea House Mobile: Flag, Zero Footprint, E2EE Store, UI & Hygiene", () 
     const snap = useTeaHouse.getState();
     assert.equal(snap.ready, true);
     assert.equal(snap.isDemo, true);
+    assert.ok(snap.vaultSyncKey && snap.vaultSyncKey.length >= 40);
+    assert.equal(/^herdr-tea-vault-default::/i.test(snap.vaultSyncKey), false);
+    await assert.rejects(
+      () => useTeaHouse.getState().setCustomPairSecret("herdr-tea-vault-default::https://relay.example.com"),
+      /禁止使用/,
+    );
     assert.ok(snap.identity?.fingerprint);
     assert.ok(snap.peers.length >= 3);
     assert.ok(snap.rooms.some((r) => r.kind === "dm"));

@@ -26,8 +26,11 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
   const { settingsStore } = await import("../src/lib/store.ts");
   const {
     acceptPendingTeaInvite,
+    applyTeaVaultSyncKey,
     createTeaGroup,
     ensureTeaHouseStarted,
+    getOrCreateLocalTeaVaultSyncKey,
+    maskTeaVaultSyncKey,
     openTeaInviteModal,
     selectPinnedTeaPeers,
     sendTeaMessage,
@@ -158,6 +161,18 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
   const accepted = await acceptPendingTeaInvite();
   assert.equal(accepted.peer.displayName, "星野 · 团子");
 
+  // Zero-knowledge vault sync key must NEVER derive from serverUrl and must reject public URL defaults
+  const realKey = getOrCreateLocalTeaVaultSyncKey("https://pocket.example.com", false);
+  assert.equal(realKey.includes("pocket.example.com"), false);
+  assert.equal(/^herdr-tea-vault-default::/i.test(realKey), false);
+  assert.ok(realKey.length >= 40);
+  assert.ok(maskTeaVaultSyncKey(realKey).includes("••••••"));
+  await assert.rejects(
+    () => applyTeaVaultSyncKey("herdr-tea-vault-default::https://pocket.example.com"),
+    /禁止使用/,
+  );
+  await assert.rejects(() => applyTeaVaultSyncKey("short"), /8 个字符/);
+
   // 3. Toggle OFF -> completely tears down Tea House state
   await updateAssistantSettings({ teaHouseEnabled: false });
   stopTeaHouse();
@@ -183,4 +198,13 @@ test("Tea House Desktop CSS & TSX adhere strictly to zero :has(), zero emojis, a
     assert.deepEqual(findings, [], `Brand hygiene finding in ${rel}: ${JSON.stringify(findings)}`);
     assert.equal(/\p{Extended_Pictographic}/u.test(src), false, `Found forbidden emoji in ${rel}`);
   }
+
+  // Verify Desktop E2EE modal exposes vault sync key copy/reveal/unlock controls & zero public URL default derivation
+  const surfaceSrc = readFileSync(new URL("../src/components/TeaHouseSurface.tsx", import.meta.url), "utf8");
+  assert.ok(surfaceSrc.includes("tea-vault-sync-section"));
+  assert.ok(surfaceSrc.includes("tea-copy-vault-key-btn"));
+  assert.ok(surfaceSrc.includes("tea-vault-key-input"));
+  assert.ok(surfaceSrc.includes("tea-apply-vault-key-btn"));
+  const libSrc = readFileSync(new URL("../src/lib/teaHouse.ts", import.meta.url), "utf8");
+  assert.equal(libSrc.includes("deriveDefaultTeaPairSecret"), false);
 });

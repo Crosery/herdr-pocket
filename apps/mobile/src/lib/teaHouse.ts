@@ -6,9 +6,10 @@
  *   NEVER initializes crypto keys, NEVER calls `/v1/tea/*`, NEVER polls, and ignores all `tea_*` frames.
  * - When `teaHouseEnabled === true`:
  *   Uses real Relay HTTP + WS push OR `createDemoTeaTransport` on `mock://` servers,
- *   persists identity keys via SecureStore/AsyncStorage, unlocks the same AES-256-GCM
- *   `tea_device_vault` as Desktop via `deriveDefaultPairSecret(serverUrl)` (plus optional override),
- *   and triggers deterministic monotonic `sinceSeq` catch-up (`syncAll()`) on WS reconnect.
+ *   persists identity keys and a client-only 256-bit vault sync key via SecureStore/AsyncStorage
+ *   (NEVER derived from `serverUrl` and NEVER sent to the Relay), seals/opens `tea_device_vault`
+ *   with PBKDF2-HMAC-SHA256 (100,000 iterations) + AES-256-GCM, and triggers deterministic
+ *   monotonic `sinceSeq` catch-up (`syncAll()`) on WS reconnect.
  */
 import * as SecureStore from "expo-secure-store";
 import { create } from "zustand";
@@ -16,6 +17,7 @@ import {
   TEA_INVITE_TTL_MS,
   TeaHouseEngine,
   createDemoTeaTransport,
+  generateTeaVaultSyncKey,
   normalizeTeaTitle,
   parseTeaInviteLink,
   type DemoTeaTransportHandle,
@@ -43,16 +45,14 @@ import { isMockServer } from "./mock";
 import { resolveAssistantDisplayName } from "./mobileCompanion";
 import { safeAsyncStorage, useLive, useSettings } from "./store";
 import {
-  deriveDefaultPairSecret,
   normalizeMobileTeaInviteUrl,
   sumTeaUnreadCount,
   toSafeSecureStoreKey,
 } from "./teaHouseHelpers";
 
-export { deriveDefaultPairSecret };
-
 const TEA_API_TIMEOUT_MS = 15_000;
-const CUSTOM_PAIR_SECRET_PREFIX = "herdr.tea.pair_secret.v1.";
+const VAULT_SYNC_KEY_PREFIX = "herdr.tea.vault_sync_key.v1.";
+let ephemeralDemoVaultSecret: string | null = null;
 
 export interface TeaActiveInvite {
   invite: TeaInviteCreated;
@@ -70,6 +70,7 @@ export interface TeaPendingInvitePreview {
 export interface TeaHouseStoreState {
   ready: boolean;
   initializing: boolean;
+  vaultLocked: boolean;
   error: string | null;
   isDemo: boolean;
   identity: TeaPublicIdentity | null;
@@ -82,6 +83,7 @@ export interface TeaHouseStoreState {
   activeInvite: TeaActiveInvite | null;
   pendingInvitePreview: TeaPendingInvitePreview | null;
   queuedInviteLink: string | null;
+  vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
@@ -101,6 +103,7 @@ export interface TeaHouseStoreState {
   computePeerFingerprint: (peer: { signPublicKey: string; dhPublicKey: string }) => string;
   setCustomPairSecret: (secret: string) => Promise<boolean>;
   clearCustomPairSecret: () => Promise<boolean>;
+  regenerateVaultSyncKey: () => Promise<string>;
   reset: () => void;
 }
 
@@ -108,6 +111,7 @@ function emptyStoreData() {
   return {
     ready: false,
     initializing: false,
+    vaultLocked: false,
     error: null as string | null,
     isDemo: false,
     identity: null as TeaPublicIdentity | null,
@@ -120,6 +124,7 @@ function emptyStoreData() {
     activeInvite: null as TeaActiveInvite | null,
     pendingInvitePreview: null as TeaPendingInvitePreview | null,
     queuedInviteLink: null as string | null,
+    vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
   };
 }
@@ -131,8 +136,25 @@ let activeDemoUnsub: (() => void) | null = null;
 let initInFlight: Promise<boolean> | null = null;
 let engineGeneration = 0;
 
-function customPairSecretStorageKey(server: string): string {
-  return toSafeSecureStoreKey(`${CUSTOM_PAIR_SECRET_PREFIX}${server.trim().replace(/\/+$/, "").toLowerCase()}`);
+function vaultSyncKeyStorageKey(server: string): string {
+  return toSafeSecureStoreKey(`${VAULT_SYNC_KEY_PREFIX}${server.trim().replace(/\/+$/, "").toLowerCase()}`);
+}
+
+async function getOrCreateLocalVaultSyncKey(server: string, isDemo: boolean): Promise<string> {
+  if (isDemo) {
+    if (!ephemeralDemoVaultSecret) {
+      ephemeralDemoVaultSecret = generateTeaVaultSyncKey();
+    }
+    return ephemeralDemoVaultSecret;
+  }
+  const keyName = vaultSyncKeyStorageKey(server);
+  const existing = (await readSecretWithFallback(keyName))?.trim();
+  if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) {
+    return existing;
+  }
+  const generated = generateTeaVaultSyncKey();
+  await writeSecretWithFallback(keyName, generated);
+  return generated;
 }
 
 async function readSecretWithFallback(key: string): Promise<string | null> {
@@ -261,6 +283,7 @@ function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
   useTeaHouse.setState({
     ready: snap.ready,
     initializing: snap.initializing,
+    vaultLocked: snap.vaultLocked,
     error: snap.error,
     identity: snap.identity,
     peers: snap.peers,
@@ -339,12 +362,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
         }
-        const customSecret = await readSecretWithFallback(customPairSecretStorageKey(server));
+        const pairSecret = await getOrCreateLocalVaultSyncKey(server, isDemo);
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
         }
-        const pairSecret = customSecret || deriveDefaultPairSecret(server);
-        set({ hasCustomPairSecret: Boolean(customSecret) });
+        set({ vaultSyncKey: pairSecret, hasCustomPairSecret: !isDemo });
 
         let transport: TeaTransport;
         let demoHandle: DemoTeaTransportHandle | null = null;
@@ -566,24 +588,42 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   async setCustomPairSecret(secret: string): Promise<boolean> {
     const server = useSettings.getState().server;
     const clean = secret.trim();
-    if (!server || !clean) {
-      throw new Error("请输入有效的同步口令");
+    if (!server || clean.length < 8) {
+      throw new Error("同步密钥或口令至少需要 8 个字符");
     }
-    await writeSecretWithFallback(customPairSecretStorageKey(server), clean);
-    teardownEngine(true);
-    set({ hasCustomPairSecret: true });
+    if (/^herdr-tea-vault-default::/i.test(clean)) {
+      throw new Error("禁止使用服务器地址派生的公开默认口令");
+    }
+    const isDemo = isMockServer(server);
+    if (isDemo) {
+      ephemeralDemoVaultSecret = clean;
+    } else {
+      await writeSecretWithFallback(vaultSyncKeyStorageKey(server), clean);
+    }
+    set({ vaultSyncKey: clean, hasCustomPairSecret: true });
     if (useAssistant.getState().teaHouseEnabled !== true) return false;
+    if (activeEngine) {
+      await activeEngine.rekeyVault(clean);
+      applyEngineSnapshot(engineGeneration, activeEngine.getSnapshot());
+      return true;
+    }
+    teardownEngine(true);
+    set({ vaultSyncKey: clean, hasCustomPairSecret: true });
     return get().ensureInitialized();
+  },
+
+  async regenerateVaultSyncKey(): Promise<string> {
+    const fresh = generateTeaVaultSyncKey();
+    await get().setCustomPairSecret(fresh);
+    return fresh;
   },
 
   async clearCustomPairSecret(): Promise<boolean> {
     const server = useSettings.getState().server;
     if (!server) return false;
-    await removeSecretWithFallback(customPairSecretStorageKey(server));
-    teardownEngine(true);
-    set({ hasCustomPairSecret: false });
-    if (useAssistant.getState().teaHouseEnabled !== true) return false;
-    return get().ensureInitialized();
+    const fresh = generateTeaVaultSyncKey();
+    await get().setCustomPairSecret(fresh);
+    return get().ready;
   },
 
   reset(): void {

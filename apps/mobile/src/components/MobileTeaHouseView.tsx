@@ -37,6 +37,7 @@ import {
   formatInviteCountdownMmSs,
   formatTeaClock,
   formatTeaRoomPreview,
+  maskTeaVaultSyncKey,
   resolveTeaDmCounterpart,
   resolveTeaDmRoomId,
   resolveTeaMonogram,
@@ -69,6 +70,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const ready = useTeaHouse((s) => s.ready);
   const initializing = useTeaHouse((s) => s.initializing);
+  const vaultLocked = useTeaHouse((s) => s.vaultLocked);
   const error = useTeaHouse((s) => s.error);
   const isDemo = useTeaHouse((s) => s.isDemo);
   const identity = useTeaHouse((s) => s.identity);
@@ -80,7 +82,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const activeInvite = useTeaHouse((s) => s.activeInvite);
   const pendingInvitePreview = useTeaHouse((s) => s.pendingInvitePreview);
   const queuedInviteLink = useTeaHouse((s) => s.queuedInviteLink);
-  const hasCustomPairSecret = useTeaHouse((s) => s.hasCustomPairSecret);
+  const vaultSyncKey = useTeaHouse((s) => s.vaultSyncKey);
 
   const [filter, setFilter] = useState<TeaRosterFilter>("all");
   const [refreshing, setRefreshing] = useState(false);
@@ -102,6 +104,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const [verifySheetOpen, setVerifySheetOpen] = useState(false);
   const [pairSecretInput, setPairSecretInput] = useState("");
+  const [revealVaultKey, setRevealVaultKey] = useState(false);
   const [pairSecretBusy, setPairSecretBusy] = useState(false);
 
   const [leaveConfirmRoom, setLeaveConfirmRoom] = useState<TeaRoomSummary | null>(null);
@@ -369,32 +372,34 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const handleApplyCustomPairSecret = useCallback(async () => {
     const clean = pairSecretInput.trim();
-    if (!clean) {
-      onToast("请输入同步口令");
+    if (clean.length < 8) {
+      onToast("同步密钥或口令至少需要 8 个字符");
       return;
     }
     setPairSecretBusy(true);
     try {
+      const wasLocked = useTeaHouse.getState().vaultLocked;
       const ok = await useTeaHouse.getState().setCustomPairSecret(clean);
       setPairSecretInput("");
       if (ok) {
-        onToast("已使用自定义同步口令解锁茶会密钥保险箱");
+        onToast(wasLocked ? "多端加密密钥保险箱已解锁并同步" : "已用新同步密钥重新加密多端密钥保险箱");
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "更新同步口令失败");
+      onToast(err instanceof Error ? err.message : "解锁或更新同步密钥失败");
     } finally {
       setPairSecretBusy(false);
     }
   }, [pairSecretInput, onToast]);
 
-  const handleClearCustomPairSecret = useCallback(async () => {
+  const handleRegenerateVaultKey = useCallback(async () => {
     setPairSecretBusy(true);
     try {
-      await useTeaHouse.getState().clearCustomPairSecret();
+      await useTeaHouse.getState().regenerateVaultSyncKey();
       setPairSecretInput("");
-      onToast("已恢复默认同中继自动解锁");
+      setRevealVaultKey(true);
+      onToast("已生成新的 256 位随机同步密钥并重新加密云端保险箱");
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "恢复默认同步失败");
+      onToast(err instanceof Error ? err.message : "重新生成同步密钥失败");
     } finally {
       setPairSecretBusy(false);
     }
@@ -1588,23 +1593,62 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           )}
         </View>
 
-        {/* Optional Custom Pair Secret Override */}
+        {/* Zero-Knowledge Multi-Device Vault Sync Key / Passphrase Controls */}
         <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="key-outline" size={16} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-              多端密钥保险箱口令（可选）
-            </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+              <MaterialCommunityIcons name="key-outline" size={16} color={p.accentText} />
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                多端同步密钥（零知识加密库）
+              </Text>
+            </View>
+            {!vaultLocked && vaultSyncKey ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={revealVaultKey ? "隐藏同步密钥" : "显示同步密钥"}
+                  onPress={() => setRevealVaultKey((v) => !v)}
+                  hitSlop={8}
+                >
+                  <MaterialCommunityIcons
+                    name={revealVaultKey ? "eye-off-outline" : "eye-outline"}
+                    size={17}
+                    color={p.muted}
+                  />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="复制同步密钥"
+                  onPress={() => void copyText(vaultSyncKey, "已复制多端同步密钥，请在电脑端安全核验中粘贴解锁")}
+                  hitSlop={8}
+                >
+                  <MaterialCommunityIcons name="content-copy" size={17} color={p.accentText} />
+                </Pressable>
+              </View>
+            ) : null}
           </View>
           <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 18, color: p.muted }}>
-            默认由当前中继自动派生同步口令，无需手动输入；若您在其他端设置了自定义口令，可在此输入以同步解锁。
+            {isDemo
+              ? "演示模式仅在内存中生成临时随机密钥；连接个人中继后使用本机 256 位随机同步密钥或自定义口令经 100,000 次 PBKDF2 加密后同步。"
+              : "同步密钥仅保存在本机并经 100,000 次 PBKDF2-HMAC-SHA256 派生后加密上传，中继服务器无法读取私钥。"}
           </Text>
+          {!vaultLocked && vaultSyncKey ? (
+            <Card flat style={{ padding: space.sm, backgroundColor: p.surface }}>
+              <Text selectable={revealVaultKey} style={{ fontFamily: fonts.mono, fontSize: 12, color: p.ink }}>
+                {revealVaultKey ? vaultSyncKey : maskTeaVaultSyncKey(vaultSyncKey)}
+              </Text>
+            </Card>
+          ) : null}
           <PocketInput
             icon="lock-outline"
             secureTextEntry
             value={pairSecretInput}
             onChangeText={setPairSecretInput}
-            placeholder={hasCustomPairSecret ? "已使用自定义口令，可输入新口令替换" : "输入自定义同步口令"}
+            placeholder={
+              vaultLocked
+                ? "粘贴主设备的同步密钥或口令以解锁"
+                : "粘贴其他设备同步密钥或输入自定义口令（至少 8 位）"
+            }
             autoCapitalize="none"
           />
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
@@ -1612,19 +1656,19 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               size="sm"
               variant="soft"
               loading={pairSecretBusy}
-              disabled={!pairSecretInput.trim()}
+              disabled={pairSecretInput.trim().length < 8}
               onPress={() => void handleApplyCustomPairSecret()}
             >
-              更新同步口令
+              {vaultLocked ? "解锁保险箱" : "应用同步密钥"}
             </PocketButton>
-            {hasCustomPairSecret ? (
+            {!vaultLocked && !isDemo ? (
               <PocketButton
                 size="sm"
                 variant="ghost"
                 loading={pairSecretBusy}
-                onPress={() => void handleClearCustomPairSecret()}
+                onPress={() => void handleRegenerateVaultKey()}
               >
-                恢复默认同步
+                生成新的 256 位随机密钥
               </PocketButton>
             ) : null}
           </View>

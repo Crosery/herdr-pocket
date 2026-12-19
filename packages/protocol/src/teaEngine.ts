@@ -12,6 +12,7 @@
 import {
   computePairwiseSasFingerprint,
   computeTeaFingerprint,
+  computeTeaInviteHandshakeMac,
   decryptTeaDmMessage,
   decryptTeaGroupMessage,
   deriveTeaIdentityId,
@@ -25,6 +26,7 @@ import {
   sealTeaDeviceVault,
   signTeaDeviceBindProof,
   unwrapGroupSenderKey,
+  verifyTeaInviteHandshakeMac,
   wrapGroupSenderKey,
   type TeaIdentityKeys,
   type TeaSenderKeyWrapEnvelope,
@@ -72,6 +74,7 @@ export interface TeaKeyStorage {
 export interface TeaEngineSnapshot {
   ready: boolean;
   initializing: boolean;
+  vaultLocked: boolean;
   error: string | null;
   identity: TeaPublicIdentity | null;
   peers: TeaPeerView[];
@@ -112,7 +115,7 @@ export class TeaHouseEngine {
   private readonly transport: TeaTransport;
   private readonly deviceId: string;
   private readonly accountId: string;
-  private readonly pairSecret: string;
+  private pairSecret: string;
   private readonly webOrigin?: string;
   private readonly storage?: TeaKeyStorage;
   private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
@@ -134,6 +137,8 @@ export class TeaHouseEngine {
   private ownGroupKeys = new Map<string, OwnedSenderKeyRecord>();
   private ready = false;
   private initializing = false;
+  private vaultLocked = false;
+  private vaultVersion = 0;
   private error: string | null = null;
   private initPromise: Promise<TeaPublicIdentity> | null = null;
   private catchUpInFlight = new Map<string, Promise<void>>();
@@ -168,6 +173,7 @@ export class TeaHouseEngine {
     return {
       ready: this.ready,
       initializing: this.initializing,
+      vaultLocked: this.vaultLocked,
       error: this.error,
       identity: this.identity,
       peers: this.peers,
@@ -203,6 +209,7 @@ export class TeaHouseEngine {
     if (this.initPromise) return this.initPromise;
 
     this.initializing = true;
+    this.vaultLocked = false;
     this.error = null;
     this.emit();
 
@@ -218,10 +225,13 @@ export class TeaHouseEngine {
 
         if (vaultResp.vault) {
           vaultExistsOnRelay = true;
+          this.vaultVersion = vaultResp.vault.version;
           keys = await openTeaDeviceVault(this.pairSecret, this.accountId, vaultResp.vault);
           if (!keys) {
-            throw new Error("无法解密多端茶会密钥保险箱，请核对配对密钥");
+            this.vaultLocked = true;
+            throw new Error("检测到云端零知识加密密钥库，请在安全核验中输入主设备同步密钥或口令解锁");
           }
+          this.vaultLocked = false;
         }
 
         // 2. Fallback to local persisted keys if Relay had no vault yet.
@@ -277,17 +287,21 @@ export class TeaHouseEngine {
         // 5. Upload client-encrypted vault if Relay does not yet store it.
         if (!vaultExistsOnRelay && !regResp.vault) {
           const sealed = await sealTeaDeviceVault(this.pairSecret, this.accountId, keys, 1);
-          await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
+          const putResp = await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
             method: "PUT",
             body: {
               accountId: this.accountId,
               ...sealed,
             },
           });
+          this.vaultVersion = putResp.vault?.version ?? 1;
+        } else if (regResp.vault) {
+          this.vaultVersion = regResp.vault.version;
         }
 
         this.ready = true;
         this.initializing = false;
+        this.vaultLocked = false;
         await this.syncAll();
         return this.identity;
       } catch (err) {
@@ -302,6 +316,36 @@ export class TeaHouseEngine {
 
     this.initPromise = run;
     return run;
+  }
+
+  /**
+   * Unlocks a locked remote vault with a sync key/passphrase from the primary device, OR
+   * re-encrypts & uploads the current identity vault under a new sync key/passphrase.
+   */
+  async rekeyVault(newPairSecret: string): Promise<TeaPublicIdentity> {
+    const clean = newPairSecret.trim();
+    if (clean.length < 8) {
+      throw new Error("同步密钥或口令至少需要 8 个字符");
+    }
+    this.pairSecret = clean;
+    if (!this.ready || !this.keys || this.vaultLocked) {
+      this.vaultLocked = false;
+      this.error = null;
+      return this.init();
+    }
+    const nextVersion = Math.max(1, this.vaultVersion + 1);
+    const sealed = await sealTeaDeviceVault(clean, this.accountId, this.keys, nextVersion);
+    const putResp = await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
+      method: "PUT",
+      body: {
+        accountId: this.accountId,
+        ...sealed,
+      },
+    });
+    this.vaultVersion = putResp.vault?.version ?? nextVersion;
+    this.error = null;
+    this.emit();
+    return this.identity!;
   }
 
   async syncProfile(displayName: string, avatarId?: string): Promise<void> {
@@ -364,30 +408,38 @@ export class TeaHouseEngine {
       if (!member.senderKeyWraps?.length) continue;
       for (const entry of member.senderKeyWraps) {
         const cacheKey = `${room.id}:${member.identityId}:${entry.keyEpoch}`;
-        if (this.senderKeys.has(cacheKey)) continue;
-        const raw = await unwrapGroupSenderKey({
-          roomId: room.id,
-          keyEpoch: entry.keyEpoch,
-          senderIdentityId: member.identityId,
-          senderSignPublicKey: member.signPublicKey,
-          senderDhPublicKey: member.dhPublicKey,
-          localIdentityId: this.keys.identityId,
-          localDhPrivateKey: this.keys.dhPrivateKey,
-          wrap: entry.wrap,
-        });
-        if (raw) {
-          this.senderKeys.set(cacheKey, raw);
-          // Restore our own sender key on sibling devices (e.g. Mobile unwrapping PC's key).
-          if (member.identityId === this.keys.identityId) {
-            const cur = this.ownGroupKeys.get(room.id);
-            if (!cur || entry.keyEpoch > cur.keyEpoch) {
-              const activeSet = new Set(room.members.filter((m) => m.leftAt === null).map((m) => m.identityId));
-              this.ownGroupKeys.set(room.id, {
-                keyEpoch: entry.keyEpoch,
-                keyBytes: raw,
-                wrappedRecipients: activeSet,
-              });
-            }
+        let raw = this.senderKeys.get(cacheKey) ?? null;
+        if (!raw) {
+          raw = await unwrapGroupSenderKey({
+            roomId: room.id,
+            keyEpoch: entry.keyEpoch,
+            senderIdentityId: member.identityId,
+            senderSignPublicKey: member.signPublicKey,
+            senderDhPublicKey: member.dhPublicKey,
+            localIdentityId: this.keys.identityId,
+            localDhPrivateKey: this.keys.dhPrivateKey,
+            wrap: entry.wrap,
+          });
+          if (raw) {
+            this.senderKeys.set(cacheKey, raw);
+          }
+        }
+        if (raw && member.identityId === this.keys.identityId) {
+          // Restore our own sender key on sibling devices using the EXACT recipients wrapped in
+          // that epoch (NEVER approximating with the room's current active membership, which would
+          // skip rotation after a member leaves or joins while this device was offline).
+          const cur = this.ownGroupKeys.get(room.id);
+          const wrappedRecipients = new Set(
+            Array.isArray(entry.recipientIdentityIds) ? entry.recipientIdentityIds : [],
+          );
+          if (!cur || entry.keyEpoch > cur.keyEpoch) {
+            this.ownGroupKeys.set(room.id, {
+              keyEpoch: entry.keyEpoch,
+              keyBytes: raw,
+              wrappedRecipients,
+            });
+          } else if (entry.keyEpoch === cur.keyEpoch && Array.isArray(entry.recipientIdentityIds)) {
+            cur.wrappedRecipients = wrappedRecipients;
           }
         }
       }
@@ -833,15 +885,23 @@ export class TeaHouseEngine {
     ttlMs: number = TEA_INVITE_TTL_MS,
   ): Promise<{ invite: TeaInviteCreated; url: string; handshakeKey: string }> {
     if (!this.keys) await this.init();
+    const handshakeKey = generateTeaInviteHandshakeKey();
+    const handshakeMac = computeTeaInviteHandshakeMac(handshakeKey, {
+      identityId: this.keys!.identityId,
+      signPublicKey: this.keys!.signPublicKey,
+      dhPublicKey: this.keys!.dhPublicKey,
+      kind,
+      roomId,
+    });
     const invite = await this.transport.request<TeaInviteCreated>("/v1/tea/invites", {
       method: "POST",
       body: {
         kind,
         ...(roomId ? { roomId } : {}),
         ttlMs,
+        handshakeMac,
       },
     });
-    const handshakeKey = generateTeaInviteHandshakeKey();
     const url = buildTeaInviteUrl(invite.token, handshakeKey, this.webOrigin);
     return { invite, url, handshakeKey };
   }
@@ -849,19 +909,32 @@ export class TeaHouseEngine {
   async previewInvite(linkOrToken: string): Promise<{
     preview: TeaInvitePreview;
     pairwiseFingerprint: string;
-    handshakeKey?: string;
+    handshakeKey: string;
   }> {
     if (!this.keys) await this.init();
     const parsed = parseTeaInviteLink(linkOrToken);
     if (!parsed) throw new Error("邀请链接格式无效");
+    if (!parsed.handshakeKey) {
+      throw new Error("邀请链接缺少端到端握手密钥（#k=），已拒绝连接");
+    }
     const preview = await this.transport.request<TeaInvitePreview>(
       `/v1/tea/invites/${encodeURIComponent(parsed.token)}`,
     );
+    const macValid = verifyTeaInviteHandshakeMac(parsed.handshakeKey, preview.handshakeMac, {
+      identityId: preview.creator.identityId,
+      signPublicKey: preview.creator.signPublicKey,
+      dhPublicKey: preview.creator.dhPublicKey,
+      kind: preview.kind,
+      roomId: preview.roomId,
+    });
+    if (!macValid) {
+      throw new Error("邀请链接安全校验失败：握手密钥无效或发起方公钥不匹配");
+    }
     const pairwiseFingerprint = computePairwiseSasFingerprint(this.keys!, preview.creator);
     return {
       preview,
       pairwiseFingerprint,
-      ...(parsed.handshakeKey ? { handshakeKey: parsed.handshakeKey } : {}),
+      handshakeKey: parsed.handshakeKey,
     };
   }
 
@@ -869,10 +942,20 @@ export class TeaHouseEngine {
     if (!this.keys) await this.init();
     const parsed = parseTeaInviteLink(linkOrToken);
     if (!parsed) throw new Error("邀请链接格式无效");
+    // Fail closed: authenticate creator public keys against `#k=` handshake secret BEFORE consuming.
+    const verified = await this.previewInvite(linkOrToken);
     const resp = await this.transport.request<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>(
       `/v1/tea/invites/${encodeURIComponent(parsed.token)}/accept`,
       { method: "POST" },
     );
+    if (
+      resp.peer.identityId !== verified.preview.creator.identityId ||
+      resp.peer.signPublicKey !== verified.preview.creator.signPublicKey ||
+      resp.peer.dhPublicKey !== verified.preview.creator.dhPublicKey ||
+      (verified.preview.kind === "group" && verified.preview.roomId && resp.room.id !== verified.preview.roomId)
+    ) {
+      throw new Error("中继返回的茶友身份与已核验邀请不匹配，已中止加入");
+    }
     this.rooms.set(resp.room.id, resp.room);
     await this.syncAll();
     // If joining a group, publish our initial sender key wrap for all members immediately.
@@ -1010,6 +1093,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       kind: TeaInviteKind;
       roomId?: string;
       roomTitle?: string;
+      handshakeMac: string;
       creator: TeaPublicIdentity;
       creatorActor?: DemoPeerActor;
       createdAt: number;
@@ -1165,7 +1249,13 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           joinedAt: now - 1_800_000,
           leftAt: null,
           keyEpoch: 1,
-          senderKeyWraps: [{ keyEpoch: 1, wrap: foxWrapForOwner }],
+          senderKeyWraps: [
+            {
+              keyEpoch: 1,
+              wrap: foxWrapForOwner,
+              recipientIdentityIds: [owner.identityId, fox.keys.identityId, shiba.keys.identityId].sort(),
+            },
+          ],
         },
         {
           identityId: shiba.keys.identityId,
@@ -1227,6 +1317,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           iv: String(body.iv),
           ciphertext: String(body.ciphertext),
           aad: String(body.aad),
+          ...(body.kdf === "pbkdf2-sha256" ? { kdf: "pbkdf2-sha256" as const } : {}),
+          ...(typeof body.kdfIterations === "number" ? { kdfIterations: body.kdfIterations } : {}),
           updatedAt: now,
         };
         return { vault: selfVault } as T;
@@ -1312,6 +1404,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         if (!room || !selfIdentity) throw new Error("房间不存在");
         const keyEpoch = Number(body.keyEpoch ?? 1);
         const wraps = Array.isArray(body.wraps) ? (body.wraps as TeaSenderKeyWrapEnvelope[]) : [];
+        const recipientIdentityIds = [...new Set(wraps.map((w) => w.recipientIdentityId))].sort();
         const ownWrap = wraps.find((w) => w.recipientIdentityId === selfIdentity!.identityId);
         const updatedMembers = room.members.map((m) =>
           m.identityId === selfIdentity!.identityId
@@ -1319,7 +1412,10 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
                 ...m,
                 keyEpoch,
                 senderKeyWraps: ownWrap
-                  ? [...(m.senderKeyWraps ?? []).filter((w) => w.keyEpoch !== keyEpoch), { keyEpoch, wrap: ownWrap }]
+                  ? [
+                      ...(m.senderKeyWraps ?? []).filter((w) => w.keyEpoch !== keyEpoch),
+                      { keyEpoch, wrap: ownWrap, recipientIdentityIds },
+                    ]
                   : m.senderKeyWraps,
               }
             : m,
@@ -1355,9 +1451,21 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           } as T;
         }
         if (method === "POST") {
+          const msgKind = (body.kind as "dm" | "group" | "sender_key_dist") ?? room.kind;
+          const kindMatches =
+            (room.kind === "dm" && msgKind === "dm") ||
+            (room.kind === "group" && (msgKind === "group" || msgKind === "sender_key_dist"));
+          if (!kindMatches) {
+            throw Object.assign(new Error("消息加密类型与房间类型不匹配"), { status: 400, code: "kind_mismatch" });
+          }
           const msgId = String(body.msgId);
           const dup = list.find((m) => m.msgId === msgId);
-          if (dup) return { message: dup, deduplicated: true } as T;
+          if (dup) {
+            if (dup.senderIdentityId !== selfIdentity.identityId) {
+              throw Object.assign(new Error("msgId 已被其他成员占用"), { status: 409, code: "msg_id_conflict" });
+            }
+            return { message: dup, deduplicated: true } as T;
+          }
           const nextSeq = room.lastSeq + 1;
           const env: TeaEncryptedMessageEnvelope = {
             roomId,
@@ -1365,7 +1473,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
             msgId,
             senderIdentityId: selfIdentity.identityId,
             senderDeviceId: ownerDeviceId,
-            kind: (body.kind as "dm" | "group") ?? room.kind,
+            kind: msgKind,
             keyEpoch: Number(body.keyEpoch ?? 0),
             nonce: String(body.nonce),
             ciphertext: String(body.ciphertext),
@@ -1433,7 +1541,17 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
                         ? {
                             ...m,
                             keyEpoch: nextEpoch,
-                            senderKeyWraps: [...(m.senderKeyWraps ?? []), { keyEpoch: nextEpoch, wrap }],
+                            senderKeyWraps: [
+                              ...(m.senderKeyWraps ?? []),
+                              {
+                                keyEpoch: nextEpoch,
+                                wrap,
+                                recipientIdentityIds: curRoom.members
+                                  .filter((mem) => mem.leftAt === null)
+                                  .map((mem) => mem.identityId)
+                                  .sort(),
+                              },
+                            ],
                           }
                         : m,
                     ),
@@ -1479,6 +1597,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         const kind = (body.kind === "group" ? "group" : "dm") as TeaInviteKind;
         const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
         const roomTitle = roomId ? rooms.get(roomId)?.title : undefined;
+        const handshakeMac = typeof body.handshakeMac === "string" ? body.handshakeMac : "";
+        if (!handshakeMac) throw new Error("缺少有效的邀请握手校验码");
         const ttlMs = Math.min(Math.max(Number(body.ttlMs ?? TEA_INVITE_TTL_MS), 1_000), TEA_INVITE_TTL_MS);
         const token = `t_${generateTeaMessageId().slice(3)}`;
         invites.set(token, {
@@ -1486,6 +1606,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           kind,
           roomId,
           roomTitle,
+          handshakeMac,
           creator: selfIdentity,
           createdAt: now,
           expiresAt: now + ttlMs,
@@ -1496,6 +1617,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           kind,
           ...(roomId ? { roomId } : {}),
           ...(roomTitle ? { roomTitle } : {}),
+          handshakeMac,
           createdAt: now,
           expiresAt: now + ttlMs,
           ttlMs,
@@ -1607,6 +1729,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           kind: rec.kind,
           ...(rec.roomId ? { roomId: rec.roomId } : {}),
           ...(rec.roomTitle ? { roomTitle: rec.roomTitle } : {}),
+          handshakeMac: rec.handshakeMac,
           createdAt: rec.createdAt,
           expiresAt: rec.expiresAt,
           creator: rec.creator,
@@ -1632,16 +1755,23 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       const now = Date.now();
       const token = `t_${generateTeaMessageId().slice(3)}`;
       const creator = toPublicIdentity(incomingDemoPeer, now);
+      const k = generateTeaInviteHandshakeKey();
+      const handshakeMac = computeTeaInviteHandshakeMac(k, {
+        identityId: creator.identityId,
+        signPublicKey: creator.signPublicKey,
+        dhPublicKey: creator.dhPublicKey,
+        kind: "dm",
+      });
       invites.set(token, {
         token,
         kind: "dm",
+        handshakeMac,
         creator,
         creatorActor: incomingDemoPeer,
         createdAt: now,
         expiresAt: now + TEA_INVITE_TTL_MS,
         consumedAt: null,
       });
-      const k = generateTeaInviteHandshakeKey();
       return {
         token,
         url: buildTeaInviteUrl(token, k),

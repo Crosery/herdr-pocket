@@ -9,6 +9,7 @@ import {
   TEA_INVITE_TTL_MS,
   TeaHouseEngine,
   createDemoTeaTransport,
+  generateTeaVaultSyncKey,
   parseTeaInviteLink,
   type DemoTeaTransportHandle,
   type ServerFrame,
@@ -66,11 +67,14 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   createGroupOpen: boolean;
   e2eeModalOpen: boolean;
   isDemoMode: boolean;
+  /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
+  vaultSyncKey: string | null;
 }
 
 const INITIAL_TEA_STATE: TeaHouseStoreState = {
   ready: false,
   initializing: false,
+  vaultLocked: false,
   error: null,
   identity: null,
   peers: [],
@@ -89,29 +93,53 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   createGroupOpen: false,
   e2eeModalOpen: false,
   isDemoMode: false,
+  vaultSyncKey: null,
 };
 
 export const teaHouseStore = createStore<TeaHouseStoreState>({ ...INITIAL_TEA_STATE });
 
-const PAIR_SECRET_STORAGE_KEY = "herdr.tea.pairSecretOverride.v1";
+const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
+let ephemeralDemoVaultSecret: string | null = null;
 
-/**
- * Deterministic Relay-scoped vault pair secret shared by Desktop, HarmonyOS, and Mobile
- * paired to the same personal Relay unless the user explicitly sets a custom vault secret.
- */
-export function deriveDefaultTeaPairSecret(serverUrl: string): string {
-  const normalized = serverUrl.trim().replace(/\/+$/, "").toLowerCase() || "demo://local";
-  return `herdr-tea-vault-default::${normalized}`;
+function vaultSyncKeyStorageKey(serverUrl: string): string {
+  const normalized = serverUrl.trim().replace(/\/+$/, "").toLowerCase() || "default";
+  return `${VAULT_SYNC_KEY_STORAGE_PREFIX}${normalized}`;
 }
 
-function getEffectivePairSecret(serverUrl: string): string {
-  try {
-    const custom = typeof localStorage !== "undefined" ? localStorage.getItem(PAIR_SECRET_STORAGE_KEY)?.trim() : null;
-    if (custom && custom.length >= 8) return custom;
-  } catch {
-    // ignore storage errors
+/**
+ * Returns a client-only high-entropy 256-bit vault sync key (stored strictly locally,
+ * NEVER derived from `serverUrl` and NEVER sent to the Relay).
+ * Only local `demo://` / `mock://` mode uses an ephemeral in-memory random secret.
+ */
+export function getOrCreateLocalTeaVaultSyncKey(serverUrl: string, demoMode: boolean): string {
+  if (demoMode) {
+    if (!ephemeralDemoVaultSecret) {
+      ephemeralDemoVaultSecret = generateTeaVaultSyncKey();
+    }
+    return ephemeralDemoVaultSecret;
   }
-  return deriveDefaultTeaPairSecret(serverUrl);
+  const keyName = vaultSyncKeyStorageKey(serverUrl);
+  try {
+    if (typeof localStorage !== "undefined") {
+      const existing = localStorage.getItem(keyName)?.trim();
+      if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) {
+        return existing;
+      }
+      const generated = generateTeaVaultSyncKey();
+      localStorage.setItem(keyName, generated);
+      return generated;
+    }
+  } catch {
+    // Fall back to in-memory random key if storage is unavailable.
+  }
+  return generateTeaVaultSyncKey();
+}
+
+export function maskTeaVaultSyncKey(secret: string | null | undefined): string {
+  const s = secret?.trim() ?? "";
+  if (!s) return "未生成";
+  if (s.length <= 10) return "••••••••";
+  return `${s.slice(0, 6)} · •••••• · ${s.slice(-6)}`;
 }
 
 const webKeyStorage: TeaKeyStorage = {
@@ -250,11 +278,13 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
       ? window.location.origin
       : undefined;
 
+  const pairSecret = getOrCreateLocalTeaVaultSyncKey(server, demoMode);
+
   const engine = new TeaHouseEngine({
     transport,
     deviceId,
     accountId: TEA_DEFAULT_ACCOUNT_ID,
-    pairSecret: getEffectivePairSecret(server),
+    pairSecret,
     displayName,
     avatarId,
     webOrigin,
@@ -262,7 +292,11 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
     onChange: applyEngineSnapshot,
   });
   activeEngine = engine;
-  teaHouseStore.set((prev) => ({ ...prev, isDemoMode: demoMode }));
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    isDemoMode: demoMode,
+    vaultSyncKey: pairSecret,
+  }));
 
   if (demoMode && activeDemoHandle) {
     unsubDemoFrames = activeDemoHandle.onFrame((f) => {
@@ -459,6 +493,50 @@ export function setTeaCreateGroupOpen(open: boolean): void {
 
 export function setTeaE2eeModalOpen(open: boolean): void {
   teaHouseStore.set((prev) => ({ ...prev, e2eeModalOpen: open }));
+}
+
+/**
+ * Applies a sync recovery key or custom sync passphrase (>= 8 chars) from another device
+ * (unlocking an existing zero-knowledge cloud vault) or re-seals the current unlocked vault.
+ */
+export async function applyTeaVaultSyncKey(secret: string): Promise<boolean> {
+  const clean = secret.trim();
+  if (clean.length < 8) {
+    throw new Error("同步密钥或口令至少需要 8 个字符");
+  }
+  if (/^herdr-tea-vault-default::/i.test(clean)) {
+    throw new Error("禁止使用服务器地址派生的公开默认口令");
+  }
+  const st = settingsStore.get();
+  const server = st.server || "demo://local";
+  const demoMode = isMockServer(server);
+  if (demoMode) {
+    ephemeralDemoVaultSecret = clean;
+  } else {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(vaultSyncKeyStorageKey(server), clean);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  teaHouseStore.set((prev) => ({ ...prev, vaultSyncKey: clean }));
+  if (activeEngine) {
+    await activeEngine.rekeyVault(clean);
+    return true;
+  }
+  const eng = await ensureTeaHouseStarted();
+  return Boolean(eng?.getSnapshot().ready);
+}
+
+/**
+ * Generates a fresh 256-bit client-only random sync key and re-seals the vault.
+ */
+export async function regenerateTeaVaultSyncKey(): Promise<string> {
+  const fresh = generateTeaVaultSyncKey();
+  await applyTeaVaultSyncKey(fresh);
+  return fresh;
 }
 
 export function computeActivePeerSasFingerprint(room: TeaRoomSummary | null, selfId?: string | null): string | null {
