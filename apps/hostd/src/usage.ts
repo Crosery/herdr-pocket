@@ -873,6 +873,13 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
 
       for (const rawBucket of buckets) {
         if (!isRecord(rawBucket)) continue;
+        if (
+          rawBucket.disabled === true ||
+          rawBucket.enabled === false ||
+          (typeof rawBucket.status === "string" && rawBucket.status.trim().toLowerCase() === "disabled")
+        ) {
+          continue;
+        }
         const usedPct = parseAgyBucketUsedPct(rawBucket);
         if (usedPct === undefined) continue;
 

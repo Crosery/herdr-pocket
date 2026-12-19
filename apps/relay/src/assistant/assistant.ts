@@ -123,6 +123,7 @@ import {
   type GoalModeRequest,
   type GoalPhase,
 } from "./goalLoop.ts";
+import { AdaptiveStrategyTracker } from "./adaptiveStrategy.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
@@ -3122,6 +3123,9 @@ export class Assistant {
     let identicalCallStreak = 0;
     const oscillationSignatures: string[] = [];
     let stagnated = false;
+    const adaptiveStrategy = new AdaptiveStrategyTracker({
+      availableTools: tools.map((t) => t.name),
+    });
     for (let round = 0; round < rounds; round++) {
       if (opts.signal?.aborted) {
         rootSpan.end("aborted");
@@ -3373,19 +3377,44 @@ export class Assistant {
       }
       const periodicStagnated =
         osc.oscillating && (osc.kind === "identical_streak" || osc.streak >= 4);
-      if (
+      const isInteractiveOscillation =
         (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS || periodicStagnated) &&
-        calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))
-      ) {
+        calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name));
+      const adaptiveDecision = adaptiveStrategy.observeRound({
+        round,
+        calls: outcomes.map((o) => ({
+          name: o.call.name,
+          input: o.input,
+          out: o.out,
+          isError: o.isError,
+        })),
+        oscillating: isInteractiveOscillation,
+        oscillationKind: isInteractiveOscillation
+          ? osc.kind === "periodic_loop"
+            ? "periodic_loop"
+            : "identical_streak"
+          : "none",
+        oscillationPeriod: osc.period,
+      });
+      if (adaptiveDecision.nudges.length > 0) {
+        for (const nudge of adaptiveDecision.nudges) {
+          results.push({ type: "text", text: nudge });
+        }
+        this.event({
+          kind: "guard",
+          level: adaptiveDecision.shouldHardBreak ? "warn" : "info",
+          msg: `adaptive.${adaptiveDecision.reason} (stage=${adaptiveDecision.stage}, round=${round + 1}/${rounds})`,
+          data: {
+            traceId: rootSpan.traceId,
+            ...(goalId ? { goalId } : {}),
+            stage: adaptiveDecision.stage,
+            reason: adaptiveDecision.reason,
+          },
+        });
+      }
+      if (adaptiveDecision.shouldHardBreak) {
         stagnated = true;
         if (goalLedger) goalLedger.oscillationDetected = true;
-        results.push({
-          type: "text",
-          text:
-            osc.kind === "periodic_loop"
-              ? `（检测到周期性原地循环（周期=${osc.period}），画面和状态均无进展；请停止重复，改用其他定位/visual_tags，或直接汇报当前阻塞点。）`
-              : "（同样的操作已连续重复 3 次，不要再原地重复；换一个还没点过的入口/往下滚，或者直接把已经看到的结果自然告诉我。）",
-        });
       }
       if (opts.maxRounds === undefined && opts.occasion === "text") {
         const targetBudget = resolveTurnRoundBudget({
