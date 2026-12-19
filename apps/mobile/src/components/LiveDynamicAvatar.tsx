@@ -40,6 +40,7 @@ import type { MobileCompanionMood } from "../lib/mobileCompanion";
 import { usePalette } from "../theme/theme";
 
 const LIVE_BG_WHITE = "#FFFFFF";
+export const MOBILE_STATIC_AVATAR_MAX_PX = 44;
 const BREATH_HALF_PERIOD_MS = 1650;
 const BLINK_WAIT_MS = 3200;
 const BLINK_CLOSE_MS = 70;
@@ -90,15 +91,26 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
   const isSmileEye = layer.role === "eye_smile";
   const isStarryEye = layer.role === "eye_starry";
 
-  const happyEye = mood === "happy" || mood === "greeting" || rig.appearance.defaultExpression === "happy";
-  const starryEye = rig.appearance.defaultExpression === "starry" || mood === "alert";
-  const winkLeft = rig.appearance.defaultExpression === "wink" && mood === "idle" && layer.eyeSide === "L";
+  const happyEye = mood === "happy" || mood === "greeting" || (mood === "idle" && rig.appearance.defaultExpression === "happy");
+  const alertMood = mood === "alert";
+  const starryExpr = mood === "idle" && rig.appearance.defaultExpression === "starry";
+  const starryEye = starryExpr || alertMood;
+  const winkMode = rig.appearance.defaultExpression === "wink" && mood === "idle";
+  const winkLeft = winkMode && layer.eyeSide === "L";
+  const focusedMode = rig.appearance.defaultExpression === "focused" && mood === "idle";
+  const isMouth =
+    layer.role === "mouth_closed" ||
+    layer.role === "mouth_smile" ||
+    layer.role === "mouth_open" ||
+    layer.role === "mouth_o";
+  const openMouth = happyEye || winkMode || starryExpr;
+  const oMouth = !openMouth && (mood === "thinking" || alertMood || mood === "searching");
 
   let visible = true;
   if (layer.role === "accessory") {
     visible = Boolean(layer.accessoryId && rig.appearance.accessories.includes(layer.accessoryId));
   } else if (isSmileEye) {
-    visible = happyEye;
+    visible = happyEye || winkMode;
   } else if (layer.role === "eye_closed") {
     visible = false;
   } else if (isStarryEye) {
@@ -106,45 +118,53 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
   } else if (isSclera || isIris || isHighlight || isLashes) {
     visible = !happyEye && !winkLeft;
   } else if (layer.role === "mouth_open") {
-    visible = happyEye;
+    visible = openMouth;
   } else if (layer.role === "mouth_o") {
-    visible = !happyEye && (mood === "thinking" || mood === "alert" || mood === "searching");
+    visible = oMouth;
   } else if (layer.role === "mouth_closed") {
-    visible = !happyEye && mood !== "thinking" && mood !== "alert" && mood !== "searching";
+    visible = !openMouth && !oMouth;
   } else if (layer.role === "mouth_smile") {
     visible = false;
   }
 
   const depthFactor = 0.45 + layer.depth * 0.9;
   const animStyle = useAnimatedStyle(() => {
-    const px = headX.value * size * 0.04 * depthFactor;
-    const py = headY.value * size * 0.028 * depthFactor;
-    const bobY = (breath.value * 0.011 + hopY.value * 0.036) * size * (isBody ? 0.5 : 1);
+    const px = isBody ? 0 : headX.value * size * 0.04 * depthFactor;
+    const py = isBody ? 0 : headY.value * size * 0.028 * depthFactor;
+    const bobY = (breath.value * 0.009 + hopY.value * 0.032) * size * (isBody ? 0.55 : 1);
     const swayX = isFrontHair
-      ? hairLagX.value * size * 0.018
+      ? hairLagX.value * size * 0.02
       : isBackHair
-        ? hairLagX.value * size * 0.026
+        ? hairLagX.value * size * 0.028
         : 0;
     const gx = isIris ? gazeX.value * size * 0.022 : isHighlight ? gazeX.value * size * 0.026 : 0;
     const gy = isIris ? gazeY.value * size * 0.016 : isHighlight ? gazeY.value * size * 0.019 : 0;
     const rotDeg = isBody
-      ? headX.value * 1.2
+      ? headX.value * 0.8
       : isEarL
         ? headX.value * 4.5 - earBounce.value * 8
         : isEarR
           ? headX.value * 4.5 + earBounce.value * 8
-          : headX.value * 4.8;
-    const scaleY = isSclera || isIris || isHighlight ? Math.max(0.08, blink.value) : 1;
+          : headX.value * 4.8 + (winkMode ? -4.5 : 0);
+    const focusSqueeze = focusedMode && (isSclera || isLashes) ? 0.78 : 1;
+    const scaleX = focusedMode && isMouth ? 0.68 : 1;
+    const scaleY =
+      isSclera || isIris || isHighlight
+        ? Math.max(0.08, blink.value * focusSqueeze)
+        : focusedMode && isMouth
+          ? 0.45
+          : 1;
 
     return {
       transform: [
         { translateX: px + swayX + gx },
         { translateY: py + bobY + gy },
         { rotate: `${rotDeg}deg` },
+        { scaleX },
         { scaleY },
       ],
     };
-  }, [depthFactor, isBackHair, isBody, isEarL, isEarR, isFrontHair, isHighlight, isIris, isSclera, size]);
+  }, [depthFactor, focusedMode, isBackHair, isBody, isEarL, isEarR, isFrontHair, isHighlight, isIris, isLashes, isMouth, isSclera, size, winkMode]);
 
   if (!visible || !source) return null;
 
@@ -155,6 +175,9 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
         ? rig.appearance.irisTintHex
         : null;
 
+  // Clip combined two-eye smile arc to the left half only when rendering a playful one-eye wink
+  const clipLeftHalfWink = isSmileEye && winkMode && !happyEye;
+
   return (
     <Animated.View
       pointerEvents="none"
@@ -163,9 +186,9 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
           position: "absolute",
           left: rx * size,
           top: ry * size,
-          width: rw * size,
+          width: clipLeftHalfWink ? (rw * size) / 2 : rw * size,
           height: rh * size,
-          overflow: isIris || isHighlight ? "hidden" : "visible",
+          overflow: isIris || isHighlight || clipLeftHalfWink ? "hidden" : "visible",
         },
         animStyle,
       ]}
@@ -174,7 +197,7 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
         source={source}
         resizeMode="stretch"
         fadeDuration={0}
-        style={{ width: "100%", height: "100%" }}
+        style={{ width: clipLeftHalfWink ? rw * size : "100%", height: "100%" }}
       />
       {tintHex && layer.tintGroup === "iris" ? (
         <Svg
@@ -196,17 +219,7 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
   );
 });
 
-export const LiveDynamicAvatar = memo(function LiveDynamicAvatar({
-  rig,
-  size = 64,
-  mood = "idle",
-  busy = false,
-  staticOnly = false,
-  interactive = true,
-  shape = "circle",
-  onPress,
-  accessibilityLabel,
-}: {
+interface LiveDynamicAvatarProps {
   rig: LiveAvatarRigConfigV1;
   size?: number;
   mood?: MobileCompanionMood;
@@ -216,7 +229,18 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar({
   shape?: "circle" | "rounded";
   onPress?: () => void;
   accessibilityLabel?: string;
-}) {
+}
+
+const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
+  rig,
+  size = 64,
+  mood = "idle",
+  busy = false,
+  interactive = true,
+  shape = "circle",
+  onPress,
+  accessibilityLabel,
+}: Omit<LiveDynamicAvatarProps, "staticOnly">) {
   const p = usePalette();
   const isFocused = useIsFocused();
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
@@ -256,7 +280,7 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar({
     };
   }, []);
 
-  const canAnimate = !staticOnly && appActive && isFocused && !reducedMotion;
+  const canAnimate = appActive && isFocused && !reducedMotion;
 
   useEffect(() => {
     if (!canAnimate || !rig.motion.autoBreath) {
@@ -397,4 +421,66 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar({
       {content}
     </Pressable>
   );
+});
+
+/**
+ * Performance-gated mobile live avatar entry:
+ * - Small slots (`size <= 44`) and `staticOnly` render a single static pure-white `<Image>`
+ *   (zero Reanimated `useSharedValue` hooks, zero `<Animated.View>` layer stacks, zero worklets).
+ * - Larger stage / studio / onboarding slots mount `LiveDynamicAvatarAnimated` running on the
+ *   UI thread with automatic `AppState` / `useIsFocused` / `reduceMotion` cancellation.
+ */
+export const LiveDynamicAvatar = memo(function LiveDynamicAvatar(props: LiveDynamicAvatarProps) {
+  const {
+    rig,
+    size = 64,
+    busy = false,
+    staticOnly = false,
+    shape = "circle",
+    onPress,
+    accessibilityLabel,
+  } = props;
+  const p = usePalette();
+
+  if (staticOnly || size <= MOBILE_STATIC_AVATAR_MAX_PX) {
+    const manifest = resolveMobileLiveAvatarPreset(rig.presetId);
+    const previewSrc = MOBILE_LIVE_AVATAR_ASSETS[manifest.previewAsset];
+    const radiusPx = shape === "circle" ? size / 2 : Math.round(size * 0.16);
+    const staticView = (
+      <View
+        testID="mobile-live-dynamic-avatar-static"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radiusPx,
+          backgroundColor: LIVE_BG_WHITE,
+          borderWidth: busy ? 1.5 : 1,
+          borderColor: busy ? p.primary : p.divider,
+          overflow: "hidden",
+        }}
+      >
+        {previewSrc ? (
+          <Image
+            source={previewSrc}
+            resizeMode="cover"
+            fadeDuration={0}
+            style={{ width: size, height: size, backgroundColor: LIVE_BG_WHITE }}
+          />
+        ) : null}
+      </View>
+    );
+    if (!onPress) return staticView;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? "动态助理形象"}
+        onPress={onPress}
+        hitSlop={6}
+      >
+        {staticView}
+      </Pressable>
+    );
+  }
+
+  return <LiveDynamicAvatarAnimated {...props} />;
 });

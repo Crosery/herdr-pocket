@@ -113,7 +113,7 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
     "previewAsset": "live-rigs/cloud-lamb/preview.webp",
     "headPivot": [
       0.5,
-      0.68
+      0.7324
     ],
     "eyeCenters": {
       "L": [
@@ -201,10 +201,10 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
         "role": "body_collar",
         "asset": "live-rigs/cloud-lamb/body_collar.webp",
         "rect": [
-          0.1514,
-          0.6787,
+          0.1523,
+          0.6582,
           0.6914,
-          0.3213
+          0.3398
         ],
         "z": 2,
         "depth": -0.26,
@@ -220,10 +220,10 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
         "role": "face_base",
         "asset": "live-rigs/cloud-lamb/face_base.webp",
         "rect": [
-          0.2666,
+          0.2656,
           0.207,
           0.457,
-          0.5234
+          0.5137
         ],
         "z": 3,
         "depth": 0.12,
@@ -642,8 +642,8 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
     "tagline": "银白短发 · 灵动狐耳",
     "previewAsset": "live-rigs/snow-fox/preview.webp",
     "headPivot": [
-      0.5,
-      0.68
+      0.499,
+      0.8086
     ],
     "eyeCenters": {
       "L": [
@@ -732,9 +732,9 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
         "asset": "live-rigs/snow-fox/body_collar.webp",
         "rect": [
           0.1836,
-          0.7227,
+          0.7344,
           0.6309,
-          0.2773
+          0.2656
         ],
         "z": 2,
         "depth": -0.26,
@@ -750,10 +750,10 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
         "role": "face_base",
         "asset": "live-rigs/snow-fox/face_base.webp",
         "rect": [
-          0.2588,
+          0.2598,
           0.2617,
-          0.4756,
-          0.5127
+          0.4766,
+          0.5449
         ],
         "z": 3,
         "depth": 0.12,
@@ -1173,7 +1173,7 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
     "previewAsset": "live-rigs/star-cat/preview.webp",
     "headPivot": [
       0.5,
-      0.68
+      0.8008
     ],
     "eyeCenters": {
       "L": [
@@ -1262,9 +1262,9 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
         "asset": "live-rigs/star-cat/body_collar.webp",
         "rect": [
           0.1797,
-          0.7344,
+          0.7266,
           0.6406,
-          0.2656
+          0.2734
         ],
         "z": 2,
         "depth": -0.26,
@@ -1283,7 +1283,7 @@ export const MOBILE_LIVE_AVATAR_MANIFESTS: Readonly<Record<LiveAvatarBuiltinPres
           0.2812,
           0.2871,
           0.4336,
-          0.499
+          0.502
         ],
         "z": 3,
         "depth": 0.12,

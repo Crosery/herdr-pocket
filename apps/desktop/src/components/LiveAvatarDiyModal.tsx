@@ -344,7 +344,7 @@ export function LiveAvatarDiyModal({
     return assetUrl(activeManifest.previewAsset);
   }, [activeManifest.previewAsset, customSourceUrl, draft.presetId]);
 
-  // Keep the 22px / 58px / 88px clarity previews synchronized with live shader tints, accessories & mood
+  // Keep the 22px / 58px / 88px clarity previews synchronized with live shader tints, accessories, overrides & mood
   useEffect(() => {
     if (!open || stats.loadedLayers === 0) return;
     let raf1 = 0;
@@ -364,6 +364,7 @@ export function LiveAvatarDiyModal({
     draft,
     hiddenLayerIds,
     open,
+    overrides,
     soloLayerId,
     speaking,
     stageMood,
@@ -813,7 +814,8 @@ export function LiveAvatarDiyModal({
                             aria-checked={active}
                             data-testid={`live-avatar-expr-${expr.id}`}
                             className={`la-option-chip${active ? " is-active" : ""}`}
-                            onClick={() =>
+                            onClick={() => {
+                              setStageMood("idle");
                               setDraft((p) => ({
                                 ...p,
                                 appearance: {
@@ -821,8 +823,8 @@ export function LiveAvatarDiyModal({
                                   defaultExpression: expr.id as LiveAvatarExpressionId,
                                 },
                                 updatedAt: Date.now(),
-                              }))
-                            }
+                              }));
+                            }}
                           >
                             {expr.label}
                           </button>
