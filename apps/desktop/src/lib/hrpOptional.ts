@@ -1,12 +1,22 @@
 /**
- * Purely opt-in CLI & dynamic index Skill helper snippets for Herdr Pocket (`hrp`).
+ * Purely opt-in CLI & dynamic index Skill helper snippets and 1-click readiness helpers for Herdr Pocket (`hrp`).
  *
  * Design rules:
  * - Never auto-installs any CLI or Skill; never nags.
  * - Pure TypeScript (zero DOM/Tauri imports) so Node tests can import directly.
  */
+import type {
+  HrpSkillInstallResult,
+  HrpSkillStatusReport,
+  RpcMethods,
+} from "@herdr-pocket/protocol";
 
 export const AI_BROWSER_CLI_HINT_DISMISSED_KEY = "herdr-pocket-ai-browser-cli-hint-dismissed-v1";
+
+/** Default RPC timeout for querying host `hrp` skill readiness status. */
+export const SKILL_STATUS_RPC_TIMEOUT_MS = 8_000;
+/** Default RPC timeout for one-click `hrp` skill installation across detected local tools. */
+export const SKILL_INSTALL_RPC_TIMEOUT_MS = 12_000;
 
 export const HRP_NO_SERVICE_INSTALL_POSIX =
   "curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --no-service";
@@ -98,4 +108,161 @@ export function resetAiBrowserCliHint(store: MinimalStorage | null = defaultStor
 
 export function shouldShowAiBrowserCliHelper(opts: { installed: boolean; dismissed: boolean }): boolean {
   return opts.installed && !opts.dismissed;
+}
+
+export type HrpSkillReadinessTone = "ready" | "pending" | "partial" | "unavailable";
+
+export interface HrpSkillReadinessSummary {
+  ready: boolean;
+  tone: HrpSkillReadinessTone;
+  /** Short plain-language Chinese headline for the 1-click strip. */
+  headline: string;
+  /** Short plain-language Chinese explanation of active plugins or next click. */
+  detail: string;
+  /** Primary 1-click button label. */
+  actionLabel: string;
+  /** True when one click will install or refresh at least one local tool. */
+  needsSync: boolean;
+  detectedCount: number;
+  readyCount: number;
+  pendingCount: number;
+  customCount: number;
+  cliReachable: boolean;
+  enabledPlugins: string[];
+}
+
+function humanPluginLabel(id: string, fallback: string): string {
+  if (id === "ai-browser") return "AI 浏览器";
+  if (id === "computer-use") return "电脑与手机操作";
+  return fallback;
+}
+
+/**
+ * Produces a plain-language Chinese readiness summary for Desktop plugin panels so
+ * users can understand and trigger 1-click Agent Skill indexing without terminal commands.
+ */
+export function summarizeHrpSkillReadiness(
+  status: HrpSkillStatusReport | null | undefined,
+): HrpSkillReadinessSummary {
+  if (!status) {
+    return {
+      ready: false,
+      tone: "unavailable",
+      headline: "正在检测本地 Agent 技能状态",
+      detail: "连接主机后即可一键同步，无需手动输入终端命令",
+      actionLabel: "一键同步技能",
+      needsSync: true,
+      detectedCount: 0,
+      readyCount: 0,
+      pendingCount: 0,
+      customCount: 0,
+      cliReachable: false,
+      enabledPlugins: [],
+    };
+  }
+
+  const customCount = status.targets.filter((t) => t.detected && t.custom).length;
+  const enabledPlugins = status.indexedPlugins
+    .filter((p) => p.enabled)
+    .map((p) => humanPluginLabel(p.id, p.cliName));
+  const customSuffix = customCount > 0 ? `，已保留 ${customCount} 份手动编写文件` : "";
+
+  if (status.allDetectedReady) {
+    const headline =
+      status.readyCount > 0
+        ? `Agent 技能已就绪（已同步 ${status.readyCount} 个本地工具）`
+        : `已保留本机自定义 Agent 技能（${customCount} 个本地工具）`;
+    const detail =
+      enabledPlugins.length > 0
+        ? `已接入 ${enabledPlugins.join("、")}${customSuffix}`
+        : `基础协同与插件索引已就绪，启用插件后自动刷新${customSuffix}`;
+    return {
+      ready: true,
+      tone: "ready",
+      headline,
+      detail,
+      actionLabel: "重新同步",
+      needsSync: false,
+      detectedCount: status.detectedCount,
+      readyCount: status.readyCount,
+      pendingCount: status.pendingCount,
+      customCount,
+      cliReachable: status.cliReachable,
+      enabledPlugins,
+    };
+  }
+
+  if (status.detectedCount === 0) {
+    return {
+      ready: false,
+      tone: "pending",
+      headline: "待一键启用（将写入通用技能目录）",
+      detail: "无需终端命令，点一次即可让本地 AI 编程工具自动发现已启用插件",
+      actionLabel: "一键启用技能",
+      needsSync: true,
+      detectedCount: 0,
+      readyCount: status.readyCount,
+      pendingCount: status.pendingCount,
+      customCount,
+      cliReachable: status.cliReachable,
+      enabledPlugins,
+    };
+  }
+
+  const isPartial = status.readyCount > 0;
+  const headline = isPartial
+    ? `部分本地工具待同步（已就绪 ${status.readyCount}/${status.detectedCount}）`
+    : `待一键同步（检测到 ${status.detectedCount} 个本地工具）`;
+  const detail =
+    enabledPlugins.length > 0
+      ? `点一次即可同步 ${enabledPlugins.join("、")} 索引，不会覆盖手动编写文件`
+      : "点一次即可同步到全部已检测到的本地工具，不会覆盖手动编写文件";
+
+  return {
+    ready: false,
+    tone: isPartial ? "partial" : "pending",
+    headline,
+    detail,
+    actionLabel: "一键同步技能",
+    needsSync: true,
+    detectedCount: status.detectedCount,
+    readyCount: status.readyCount,
+    pendingCount: status.pendingCount,
+    customCount,
+    cliReachable: status.cliReachable,
+    enabledPlugins,
+  };
+}
+
+export type SkillRpcInvoker = <M extends "skill.status" | "skill.install">(
+  hostId: string,
+  method: M,
+  params: RpcMethods[M]["params"],
+  timeoutMs?: number,
+) => Promise<RpcMethods[M]["result"]>;
+
+/** Queries a host's live `hrp` CLI & Agent Skill readiness status over RPC. */
+export async function fetchHostHrpSkillStatus(
+  invokeRpc: SkillRpcInvoker,
+  hostId: string,
+  timeoutMs = SKILL_STATUS_RPC_TIMEOUT_MS,
+): Promise<HrpSkillStatusReport> {
+  return await invokeRpc(hostId, "skill.status", {}, timeoutMs);
+}
+
+/** Triggers explicit 1-click installation/refresh of the `hrp` Skill across detected harnesses on a host. */
+export async function installHostHrpSkillOneClick(
+  invokeRpc: SkillRpcInvoker,
+  hostId: string,
+  opts?: { harness?: string; timeoutMs?: number },
+): Promise<HrpSkillInstallResult> {
+  return await invokeRpc(
+    hostId,
+    "skill.install",
+    {
+      ...(opts?.harness ? { harness: opts.harness } : {}),
+      actor: "user",
+    },
+    opts?.timeoutMs ?? SKILL_INSTALL_RPC_TIMEOUT_MS,
+  );
 }
