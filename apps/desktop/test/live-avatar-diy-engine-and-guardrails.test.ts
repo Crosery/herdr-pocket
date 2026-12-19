@@ -19,7 +19,13 @@ import {
   setLiveAvatarRig,
 } from "../src/lib/assistantAvatarStore.ts";
 import { deformLayerMeshVertices, evaluateLiveAvatarPose } from "../src/lib/liveAvatar/deform.ts";
-import { removeSolidEdgeBackground } from "../src/lib/liveAvatar/localSplitter.ts";
+import {
+  MAX_LIVE_AVATAR_UPLOAD_BYTES,
+  isSafeRasterImageDataUrl,
+  removeSolidEdgeBackground,
+  splitUploadedImageDataUrl,
+  validateLiveAvatarUploadFile,
+} from "../src/lib/liveAvatar/localSplitter.ts";
 import { buildLayerMesh } from "../src/lib/liveAvatar/mesh.ts";
 import {
   createLiveAvatarPhysicsState,
@@ -319,5 +325,55 @@ describe("Experimental Live Avatar DIY Studio — immutability, zero-footprint &
     assert.equal(rgba[((h - 1) * w + (w - 1)) * 4 + 3], 0);
     // Center subject stays opaque
     assert.equal(rgba[(16 * w + 16) * 4 + 3], 255);
+  });
+
+  test("QA-R1 regression: Dark-mode active pills use var(--on-primary), 2x2 IO grid & live clarity previews wired", () => {
+    const css = readFileSync(resolve(DESKTOP_ROOT, "src/styles/live-avatar.css"), "utf8");
+    const modalTsx = readFileSync(resolve(DESKTOP_ROOT, "src/components/LiveAvatarDiyModal.tsx"), "utf8");
+
+    // Every block with `background: var(--primary)` must NEVER pair with hardcoded white ink;
+    // every text-bearing primary pill/badge block must explicitly use `color: var(--on-primary)`.
+    const blocks = css.split("}");
+    let primaryTextBlocks = 0;
+    for (const block of blocks) {
+      if (/background\s*:\s*var\(--primary\)/.test(block)) {
+        assert.doesNotMatch(block, /(?:^|[\s;])color\s*:\s*#(?:fff|ffffff)\b/i, `primary block uses hardcoded white ink:\n${block}`);
+        if (/(?:^|[\s;])color\s*:/.test(block)) {
+          primaryTextBlocks += 1;
+          assert.match(block, /(?:^|[\s;])color\s*:\s*var\(--on-primary\)/, `primary pill block missing var(--on-primary):\n${block}`);
+        }
+      }
+    }
+    assert.ok(primaryTextBlocks >= 4, `expected >= 4 primary pill/badge CSS blocks with var(--on-primary), found ${primaryTextBlocks}`);
+
+    // Clean 2x2 IO button grid & accurate labels
+    assert.match(css, /\.la-io-row\s*\{[^}]*display\s*:\s*grid[^}]*grid-template-columns\s*:\s*repeat\(2,/s);
+    assert.match(modalTsx, /<span>导入参数<\/span>/);
+    assert.match(modalTsx, /<span>导出 JSON<\/span>/);
+    assert.match(modalTsx, /captureCompactPureWhiteSnapshot\(stageCanvasRef\.current\)/);
+    assert.match(modalTsx, /src=\{clarityPreviewSrc\}/);
+  });
+
+  test("QA-R1 regression: single-image upload strictly enforces <= 10 MB cap and raster-only MIME/data-URL", async () => {
+    assert.equal(validateLiveAvatarUploadFile({ size: 0, type: "image/png" }).ok, false);
+    assert.equal(
+      validateLiveAvatarUploadFile({ size: MAX_LIVE_AVATAR_UPLOAD_BYTES + 1, type: "image/png" }).ok,
+      false,
+    );
+    assert.equal(validateLiveAvatarUploadFile({ size: 2048, type: "image/svg+xml" }).ok, false);
+    assert.equal(validateLiveAvatarUploadFile({ size: 2048, type: "text/html" }).ok, false);
+    assert.equal(validateLiveAvatarUploadFile({ size: 2048, type: "image/png" }).ok, true);
+    assert.equal(validateLiveAvatarUploadFile({ size: 2048, type: "image/webp" }).ok, true);
+    assert.equal(validateLiveAvatarUploadFile({ size: 2048, type: "image/jpeg" }).ok, true);
+
+    assert.equal(isSafeRasterImageDataUrl("data:image/svg+xml;base64,PHN2Zy8+"), false);
+    assert.equal(isSafeRasterImageDataUrl("data:text/html;base64,PHNjcmlwdD4="), false);
+    assert.equal(isSafeRasterImageDataUrl("data:image/png;base64,iVBORw0KGgo="), true);
+    assert.equal(isSafeRasterImageDataUrl("data:image/webp;base64,UklGRg=="), true);
+
+    await assert.rejects(
+      () => splitUploadedImageDataUrl("data:image/svg+xml;base64,PHN2Zy8+"),
+      /PNG \/ WebP \/ JPG/,
+    );
   });
 });

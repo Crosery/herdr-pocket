@@ -131,6 +131,7 @@ export function LiveAvatarDiyModal({
   const [soloLayerId, setSoloLayerId] = useState<string | null>(null);
   const [customLayers, setCustomLayers] = useState<LiveAvatarCustomUploadLayers | null>(null);
   const [customSourceUrl, setCustomSourceUrl] = useState<string | null>(savedCustomSrc);
+  const [liveThumbUrl, setLiveThumbUrl] = useState<string | null>(null);
   const [stats, setStats] = useState<LiveAvatarRenderStats & { fps: number }>({
     backend: "webgl2",
     totalTriangles: 0,
@@ -343,6 +344,34 @@ export function LiveAvatarDiyModal({
     return assetUrl(activeManifest.previewAsset);
   }, [activeManifest.previewAsset, customSourceUrl, draft.presetId]);
 
+  // Keep the 22px / 58px / 88px clarity previews synchronized with live shader tints, accessories & mood
+  useEffect(() => {
+    if (!open || stats.loadedLayers === 0) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const snap = captureCompactPureWhiteSnapshot(stageCanvasRef.current);
+        if (snap) setLiveThumbUrl(snap);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [
+    customLayers,
+    draft,
+    hiddenLayerIds,
+    open,
+    soloLayerId,
+    speaking,
+    stageMood,
+    stats.loadedLayers,
+  ]);
+
+  const clarityPreviewSrc = liveThumbUrl ?? previewImgUrl;
+
   const hasOverrides = Object.keys(overrides).length > 0;
 
   return (
@@ -535,19 +564,19 @@ export function LiveAvatarDiyModal({
               <div className="la-multi-size-row" data-testid="live-avatar-multisize-preview">
                 <div className="la-size-item">
                   <span className="la-size-circle" style={{ width: 24, height: 24, backgroundColor: "#FFFFFF" }}>
-                    <img src={previewImgUrl} alt="侧栏 22px 预览" width={22} height={22} />
+                    <img src={clarityPreviewSrc} alt="侧栏 22px 预览" width={22} height={22} />
                   </span>
                   <span className="la-size-cap">22px 侧栏</span>
                 </div>
                 <div className="la-size-item">
                   <span className="la-size-circle" style={{ width: 58, height: 58, backgroundColor: "#FFFFFF" }}>
-                    <img src={previewImgUrl} alt="舞台 58px 预览" width={58} height={58} />
+                    <img src={clarityPreviewSrc} alt="舞台 58px 预览" width={58} height={58} />
                   </span>
                   <span className="la-size-cap">58px 舞台</span>
                 </div>
                 <div className="la-size-item">
                   <span className="la-size-circle" style={{ width: 72, height: 72, backgroundColor: "#FFFFFF" }}>
-                    <img src={previewImgUrl} alt="名片 88px 预览" width={72} height={72} />
+                    <img src={clarityPreviewSrc} alt="名片 88px 预览" width={72} height={72} />
                   </span>
                   <span className="la-size-cap">88px 名片</span>
                 </div>
@@ -581,12 +610,12 @@ export function LiveAvatarDiyModal({
               </PocketButton>
               <PocketButton
                 size="sm"
-                variant="ghost"
+                variant="soft"
                 data-testid="live-avatar-import-json-btn"
                 onClick={() => importJsonInputRef.current?.click()}
               >
                 <FolderInput size={13} />
-                <span>导入分层包</span>
+                <span>导入参数</span>
               </PocketButton>
               <PocketButton
                 size="sm"
@@ -604,7 +633,7 @@ export function LiveAvatarDiyModal({
                 onClick={handleExportJson}
               >
                 <Download size={13} />
-                <span>JSON</span>
+                <span>导出 JSON</span>
               </PocketButton>
             </div>
           </section>

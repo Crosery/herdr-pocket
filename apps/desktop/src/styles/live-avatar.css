@@ -49,7 +49,7 @@
   font-weight: 700;
   line-height: 1.3;
   background: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
   pointer-events: none;
 }
 
@@ -258,7 +258,7 @@
 .la-mood-pill.is-active {
   background: var(--primary);
   border-color: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
 }
 
 .la-multi-size-row {
@@ -302,11 +302,14 @@
 
 .la-io-row {
   width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
+}
+
+.la-io-row .pk-btn {
+  width: 100%;
+  justify-content: center;
 }
 
 /* Right Controls Column */
@@ -504,7 +507,7 @@
 .la-option-chip.is-active {
   background: var(--primary);
   border-color: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
 }
 
 /* Custom Pocket Slider */
@@ -644,7 +647,7 @@
 .la-layer-btn.is-on {
   background: var(--primary);
   border-color: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
 }
 
 .la-box-tuner {

@@ -14,6 +14,32 @@ import type { LiveAvatarCustomUploadLayers, LiveAvatarLayerSpec } from "./types"
 const SPLIT_CANVAS_SIZE = 512;
 const BG_COLOR_TOLERANCE = 34;
 const BG_FEATHER_TOLERANCE = 58;
+export const MAX_LIVE_AVATAR_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_LIVE_AVATAR_DATA_URL_CHARS = Math.ceil((MAX_LIVE_AVATAR_UPLOAD_BYTES * 4) / 3) + 128;
+const ALLOWED_RASTER_MIME_RE = /^image\/(?:png|webp|jpeg)$/i;
+const ALLOWED_RASTER_DATA_URL_RE = /^data:image\/(?:png|webp|jpeg);base64,[A-Za-z0-9+/=]+$/i;
+
+export function isSafeRasterImageDataUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_LIVE_AVATAR_DATA_URL_CHARS) return false;
+  return ALLOWED_RASTER_DATA_URL_RE.test(trimmed);
+}
+
+export function validateLiveAvatarUploadFile(
+  file: Pick<File, "size" | "type">,
+): { ok: true } | { ok: false; error: string } {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, error: "图片文件为空" };
+  }
+  if (file.size > MAX_LIVE_AVATAR_UPLOAD_BYTES) {
+    return { ok: false, error: "图片不能超过 10 MB，请压缩后再试" };
+  }
+  if (file.type && !ALLOWED_RASTER_MIME_RE.test(file.type.trim())) {
+    return { ok: false, error: "仅支持 PNG / WebP / JPG 静态位图，不支持 SVG 等格式" };
+  }
+  return { ok: true };
+}
 
 export const DEFAULT_CUSTOM_SPLIT_LAYOUT: LiveAvatarCustomLayoutV1 = {
   face: [0.27, 0.25, 0.46, 0.50],
@@ -339,6 +365,9 @@ export async function splitUploadedImageDataUrl(
   sourceDataUrl: string,
   overrideLayout?: LiveAvatarCustomLayoutV1,
 ): Promise<LiveAvatarCustomUploadLayers> {
+  if (!isSafeRasterImageDataUrl(sourceDataUrl)) {
+    throw new Error("仅支持 PNG / WebP / JPG 格式位图，且大小不超过 10 MB");
+  }
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onerror = () => reject(new Error("无法解析上传的图片文件"));
@@ -367,14 +396,18 @@ export async function splitUploadedImageDataUrl(
 }
 
 export function readFileAsImageDataUrl(file: File): Promise<string> {
+  const check = validateLiveAvatarUploadFile(file);
+  if (!check.ok) {
+    return Promise.reject(new Error(check.error));
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error("读取图片失败"));
     reader.onload = () => {
-      if (typeof reader.result === "string" && reader.result.startsWith("data:image/")) {
-        resolve(reader.result);
+      if (isSafeRasterImageDataUrl(reader.result)) {
+        resolve(reader.result.trim());
       } else {
-        reject(new Error("请选择 PNG / WebP / JPG 格式图片"));
+        reject(new Error("仅支持 PNG / WebP / JPG 格式位图，不支持 SVG 等格式"));
       }
     };
     reader.readAsDataURL(file);
