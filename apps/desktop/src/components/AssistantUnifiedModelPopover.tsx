@@ -575,7 +575,9 @@ export function AssistantUnifiedModelPopover({
                     ? paneStatus.detailLabel
                     : activePaneHarness.available
                       ? [
-                          activePaneHarness.version ? `已就绪 · ${activePaneHarness.version}` : paneStatus.detailLabel,
+                          activePaneHarness.version && !/^builtin-/i.test(activePaneHarness.version)
+                            ? `已就绪 · ${activePaneHarness.version}`
+                            : paneStatus.detailLabel,
                           (effectiveLiveModelsByHarness[activePaneHarness.id]?.length ?? 0) > 0
                             ? `${activeModelChoices.length} 个模型`
                             : "",
