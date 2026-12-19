@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ACP_PROBE_TIMEOUT_MS, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
@@ -130,6 +130,12 @@ export const WINDOWS_CREATE_PROCESS_MAX_CMDLINE_CHARS = 32_767;
 export const BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME = "herdr-pocket-acp-bridge";
 /** Leading SHA-256 hex digest length (64 bits) naming each content-addressed bridge file. */
 export const BUILTIN_ACP_BRIDGE_HASH_HEX_LEN = 16;
+/** POSIX owner-only directory permission bits for the bridge script cache directory. */
+const POSIX_PRIVATE_DIR_MODE = 0o700;
+/** POSIX owner-only read/write permission bits for materialized bridge scripts. */
+const POSIX_PRIVATE_FILE_MODE = 0o600;
+/** POSIX group/other write permission bits forbidden on trusted cache directories and scripts. */
+const POSIX_GROUP_OTHER_WRITE_MASK = 0o022;
 /** Lower bound on default probe concurrency so a single hanging probe cannot stall discovery. */
 const ACP_MIN_PROBE_CONCURRENCY = 2;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
@@ -367,50 +373,159 @@ const BUILTIN_ACP_BRIDGE_SHA256_PREFIX = createHash("sha256")
   .slice(0, BUILTIN_ACP_BRIDGE_HASH_HEX_LEN);
 const BUILTIN_ACP_BRIDGE_FILENAME = `builtin-acp-bridge-${BUILTIN_ACP_BRIDGE_SHA256_PREFIX}.cjs`;
 const materializedBridgeCache = new Map<string, string>();
+const TRANSIENT_FILE_LOCK_CODES = new Set(["EBUSY", "EACCES", "EPERM"]);
+const CONCURRENT_RENAME_RACE_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 
-function hasValidMaterializedBridge(scriptPath: string): boolean {
+export type MaterializedBridgeVerification = "exact" | "locked_size_match" | "invalid";
+
+function resolveBridgeCacheDirName(): string {
+  return typeof process.getuid === "function"
+    ? `${BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME}-${process.getuid()}`
+    : BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME;
+}
+
+function isTrustedPosixOwnerAndMode(stat: { uid: number; mode: number }): boolean {
+  if (typeof process.getuid !== "function") return true;
+  return stat.uid === process.getuid() && (stat.mode & POSIX_GROUP_OTHER_WRITE_MASK) === 0;
+}
+
+function isTrustedBridgeCacheDir(dirPath: string): boolean {
   try {
-    const stat = statSync(scriptPath);
-    return stat.isFile() && stat.size === BUILTIN_ACP_BRIDGE_BYTES.length;
+    const stat = lstatSync(dirPath);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    return isTrustedPosixOwnerAndMode(stat);
   } catch {
     return false;
   }
 }
 
-function hasExactMaterializedBridge(scriptPath: string): boolean {
+function hasUntrustedBridgeEntry(scriptPath: string): boolean {
   try {
-    const stat = statSync(scriptPath);
-    if (!stat.isFile() || stat.size !== BUILTIN_ACP_BRIDGE_BYTES.length) return false;
-    return readFileSync(scriptPath).equals(BUILTIN_ACP_BRIDGE_BYTES);
+    const stat = lstatSync(scriptPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return true;
+    return !isTrustedPosixOwnerAndMode(stat);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code !== "ENOENT";
+  }
+}
+
+function createPrivateBridgeCacheDir(baseDir: string, cacheDirName: string): string {
+  mkdirSync(baseDir, { recursive: true });
+  const privateDir = mkdtempSync(join(baseDir, `${cacheDirName}-`));
+  if (typeof process.getuid === "function") {
+    chmodSync(privateDir, POSIX_PRIVATE_DIR_MODE);
+  }
+  return privateDir;
+}
+
+function resolveTrustedBridgeCacheDir(baseDir: string): string {
+  const cacheDirName = resolveBridgeCacheDirName();
+  const predictableDir = join(baseDir, cacheDirName);
+  mkdirSync(baseDir, { recursive: true });
+
+  let existed = false;
+  try {
+    mkdirSync(predictableDir, { mode: POSIX_PRIVATE_DIR_MODE });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      existed = true;
+    } else {
+      return createPrivateBridgeCacheDir(baseDir, cacheDirName);
+    }
+  }
+
+  if (!existed && typeof process.getuid === "function") {
+    try {
+      const freshStat = lstatSync(predictableDir);
+      if (freshStat.isDirectory() && !freshStat.isSymbolicLink() && freshStat.uid === process.getuid()) {
+        if ((freshStat.mode & POSIX_GROUP_OTHER_WRITE_MASK) !== 0) {
+          chmodSync(predictableDir, POSIX_PRIVATE_DIR_MODE);
+        }
+      }
+    } catch {
+      return createPrivateBridgeCacheDir(baseDir, cacheDirName);
+    }
+  }
+
+  if (!isTrustedBridgeCacheDir(predictableDir)) {
+    return createPrivateBridgeCacheDir(baseDir, cacheDirName);
+  }
+
+  const predictableScript = join(predictableDir, BUILTIN_ACP_BRIDGE_FILENAME);
+  if (hasUntrustedBridgeEntry(predictableScript)) {
+    return createPrivateBridgeCacheDir(baseDir, cacheDirName);
+  }
+
+  return predictableDir;
+}
+
+/**
+ * Verifies a materialized bridge script using `lstatSync` (never following symlinks),
+ * POSIX UID/mode trust checks, and exact byte comparison.
+ *
+ * Returns `"locked_size_match"` ONLY when `readFileSync` itself failed with a transient
+ * lock error (`EBUSY`/`EACCES`/`EPERM`) on an already-verified trusted non-symlink file
+ * with the exact expected byte length — never when readable bytes mismatch.
+ */
+export function verifyMaterializedBridgeFile(
+  scriptPath: string,
+  expectedBytes: Buffer = BUILTIN_ACP_BRIDGE_BYTES,
+  io: {
+    lstat?: typeof lstatSync;
+    readFile?: (filePath: string) => Buffer;
+  } = {},
+): MaterializedBridgeVerification {
+  const lstat = io.lstat ?? lstatSync;
+  const readFile = io.readFile ?? ((p: string) => readFileSync(p));
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstat(scriptPath);
   } catch {
-    return false;
+    return "invalid";
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return "invalid";
+  if (!isTrustedPosixOwnerAndMode(stat)) return "invalid";
+  if (stat.size !== expectedBytes.length) return "invalid";
+  try {
+    const actual = readFile(scriptPath);
+    return actual.equals(expectedBytes) ? "exact" : "invalid";
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code && TRANSIENT_FILE_LOCK_CODES.has(code) ? "locked_size_match" : "invalid";
   }
 }
 
 /**
  * Materializes `BUILTIN_CLI_ACP_BRIDGE_JS` to a content-addressed `.cjs` script under
- * `baseTmpDir` (default `os.tmpdir()`) so spawning built-in bridges stays far below
- * Windows's 32,767-char `CreateProcessW` command-line limit. Uses atomic temp-file
- * write + rename and tolerates concurrent writers racing onto the same target path.
+ * a UID-scoped (on POSIX) private cache directory beneath `baseTmpDir` (default `os.tmpdir()`)
+ * so spawning built-in bridges stays far below Windows's 32,767-char `CreateProcessW`
+ * command-line limit. Rejects symlinks, foreign-owned paths, and group/world-writable
+ * pre-squatted directories by isolating into a private `mkdtempSync` directory, uses atomic
+ * temp-file write + rename, and tolerates concurrent writers racing onto the same target.
  */
 export function materializeBuiltinAcpBridgeScript(baseTmpDir?: string): string {
   const baseDir = resolve(baseTmpDir ?? tmpdir());
   const cachedPath = materializedBridgeCache.get(baseDir);
-  if (cachedPath && hasValidMaterializedBridge(cachedPath)) {
+  if (
+    cachedPath &&
+    isTrustedBridgeCacheDir(dirname(cachedPath)) &&
+    verifyMaterializedBridgeFile(cachedPath) === "exact"
+  ) {
     return cachedPath;
   }
 
-  const cacheDir = join(baseDir, BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME);
+  const cacheDir = resolveTrustedBridgeCacheDir(baseDir);
   const scriptPath = join(cacheDir, BUILTIN_ACP_BRIDGE_FILENAME);
-  if (hasExactMaterializedBridge(scriptPath)) {
+  if (verifyMaterializedBridgeFile(scriptPath) === "exact") {
     remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
     return scriptPath;
   }
 
-  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   const tmpPath = join(cacheDir, `.${BUILTIN_ACP_BRIDGE_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    writeFileSync(tmpPath, BUILTIN_ACP_BRIDGE_BYTES, { mode: 0o600 });
+    writeFileSync(tmpPath, BUILTIN_ACP_BRIDGE_BYTES, { mode: POSIX_PRIVATE_FILE_MODE });
     renameSync(tmpPath, scriptPath);
   } catch (err) {
     try {
@@ -421,12 +536,12 @@ export function materializeBuiltinAcpBridgeScript(baseTmpDir?: string): string {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     // On Windows, concurrent renameSync onto an existing or AV-scanned target can throw
     // EEXIST/EPERM/EACCES/EBUSY even after another writer atomically materialized it.
-    if (
-      (code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
-      (hasExactMaterializedBridge(scriptPath) || hasValidMaterializedBridge(scriptPath))
-    ) {
-      remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
-      return scriptPath;
+    if (code && CONCURRENT_RENAME_RACE_CODES.has(code)) {
+      const verification = verifyMaterializedBridgeFile(scriptPath);
+      if (verification === "exact" || verification === "locked_size_match") {
+        remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
+        return scriptPath;
+      }
     }
     throw err;
   }

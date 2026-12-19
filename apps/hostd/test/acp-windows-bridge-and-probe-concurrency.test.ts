@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { Worker } from "node:worker_threads";
 import {
@@ -15,6 +15,7 @@ import {
   materializeBuiltinAcpBridgeScript,
   resolveDefaultProbeConcurrency,
   resolveHarnessExecutable,
+  verifyMaterializedBridgeFile,
   type AcpCommandSpec,
   type AcpHarnessConfig,
 } from "../src/acpAssistantRunner.ts";
@@ -50,7 +51,21 @@ const AUTH_TEARDOWN_LINGER_MS = 550;
 const AUTH_TEARDOWN_SHUTDOWN_GRACE_MS = 800;
 /** Expected POSIX owner-only file permission bits for materialized bridge scripts. */
 const POSIX_OWNER_RW_MODE = 0o600;
+/** Expected POSIX owner-only directory permission bits for trusted bridge cache directories. */
+const POSIX_OWNER_DIR_MODE = 0o700;
+/** World-writable directory mode used to test pre-squatted cache directory isolation. */
+const POSIX_WORLD_WRITABLE_DIR_MODE = 0o777;
+/** Group/world-writable file mode rejected by bridge file trust checks. */
+const POSIX_WORLD_WRITABLE_FILE_MODE = 0o666;
 const POSIX_PERMISSION_MASK = 0o777;
+/** Byte value used to craft same-length corrupted payloads without changing file size. */
+const CORRUPT_FILL_BYTE = 0x78;
+
+function expectedCacheDirName(): string {
+  return typeof process.getuid === "function"
+    ? `${BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME}-${process.getuid()}`
+    : BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME;
+}
 
 function writeFakeExecutable(dir: string, name: string, jsBody: string): string {
   const jsPath = join(dir, `${name}.mjs`);
@@ -184,11 +199,13 @@ describe("ACP Windows CreateProcessW bridge materialization & low-core probe con
       assert.equal(uniqueInProc.size, 1, "all 16 in-process calls must resolve to the exact same .cjs path");
       const inProcPath = inProcPaths[0]!;
       assert.ok(inProcPath.endsWith(".cjs"));
+      assert.equal(basename(dirname(inProcPath)), expectedCacheDirName());
       assert.equal(readFileSync(inProcPath).equals(expectedBytes), true);
       if (process.platform !== "win32") {
-        assert.equal(statSync(inProcPath).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_RW_MODE);
+        assert.equal(lstatSync(dirname(inProcPath)).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_DIR_MODE);
+        assert.equal(lstatSync(inProcPath).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_RW_MODE);
       }
-      const inProcCacheEntries = readdirSync(join(spacedBaseDir, BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME));
+      const inProcCacheEntries = readdirSync(dirname(inProcPath));
       assert.deepEqual(inProcCacheEntries, [basename(inProcPath)], "no orphan temp files may remain");
 
       // 2. True OS-parallel 16-way Worker thread race on a brand-new empty directory
@@ -199,26 +216,204 @@ describe("ACP Windows CreateProcessW bridge materialization & low-core probe con
       const uniqueWorkerPaths = new Set(workerPaths);
       assert.equal(uniqueWorkerPaths.size, 1, "all 16 concurrent worker threads must agree on one .cjs path");
       const workerScriptPath = workerPaths[0]!;
+      assert.equal(basename(dirname(workerScriptPath)), expectedCacheDirName());
       assert.equal(readFileSync(workerScriptPath).equals(expectedBytes), true);
-      const workerCacheEntries = readdirSync(join(workerBaseDir, BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME));
+      const workerCacheEntries = readdirSync(dirname(workerScriptPath));
       assert.deepEqual(workerCacheEntries, [basename(workerScriptPath)], "concurrent writers must leave zero orphan .tmp files");
 
-      // 3. Fast-path deletion self-healing
+      // 3. Warm-cache deletion AND warm-cache same-length corruption self-healing
       rmSync(inProcPath, { force: true });
       assert.equal(existsSync(inProcPath), false);
       const healedPath = materializeBuiltinAcpBridgeScript(spacedBaseDir);
       assert.equal(healedPath, inProcPath);
       assert.equal(readFileSync(healedPath).equals(expectedBytes), true);
 
+      writeFileSync(inProcPath, Buffer.alloc(expectedBytes.length, CORRUPT_FILL_BYTE));
+      const warmRecoveredPath = materializeBuiltinAcpBridgeScript(spacedBaseDir);
+      assert.equal(warmRecoveredPath, inProcPath);
+      assert.equal(
+        readFileSync(warmRecoveredPath).equals(expectedBytes),
+        true,
+        "warm cache must reject and atomically replace same-length tampered payloads",
+      );
+
       // 4. Cold-path same-length corruption recovery
       const corruptBaseDir = join(dir, "corrupt-recovery");
-      const corruptCacheDir = join(corruptBaseDir, BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME);
-      mkdirSync(corruptCacheDir, { recursive: true });
+      const corruptCacheDir = join(corruptBaseDir, expectedCacheDirName());
+      mkdirSync(corruptCacheDir, { recursive: true, mode: POSIX_OWNER_DIR_MODE });
       const corruptTarget = join(corruptCacheDir, basename(inProcPath));
-      writeFileSync(corruptTarget, Buffer.alloc(expectedBytes.length, 0x78));
+      writeFileSync(corruptTarget, Buffer.alloc(expectedBytes.length, CORRUPT_FILL_BYTE), { mode: POSIX_OWNER_RW_MODE });
       const recoveredPath = materializeBuiltinAcpBridgeScript(corruptBaseDir);
       assert.equal(recoveredPath, corruptTarget);
       assert.equal(readFileSync(recoveredPath).equals(expectedBytes), true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeBuiltinAcpBridgeScript isolates pre-squatted symlinks, non-dirs, world-writable dirs, and rejects symlink/corrupt scripts via 3-state verification", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-win-bridge-sec-"));
+    const expectedBytes = Buffer.from(BUILTIN_CLI_ACP_BRIDGE_JS, "utf8");
+    const cacheDirName = expectedCacheDirName();
+
+    try {
+      // Discover canonical content-addressed bridge filename from a clean base dir
+      const cleanBase = join(dir, "clean-uid-check");
+      const cleanScript = materializeBuiltinAcpBridgeScript(cleanBase);
+      const bridgeFileName = basename(cleanScript);
+      if (typeof process.getuid === "function") {
+        assert.equal(
+          basename(dirname(cleanScript)),
+          `${BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME}-${process.getuid()}`,
+          "POSIX default cache subdir must be UID-scoped to avoid multi-user /tmp lockout",
+        );
+      }
+
+      // 1. Pre-squatted symlink (or Windows junction) at the predictable cache dir path
+      const symlinkBase = join(dir, "presquat-dir-symlink");
+      const attackerDir = join(dir, "attacker-dir");
+      mkdirSync(symlinkBase, { recursive: true });
+      mkdirSync(attackerDir, { recursive: true });
+      const predictableSymlinkDir = join(symlinkBase, cacheDirName);
+      symlinkSync(attackerDir, predictableSymlinkDir, process.platform === "win32" ? "junction" : "dir");
+      const isolatedFromSym = materializeBuiltinAcpBridgeScript(symlinkBase);
+      assert.equal(readdirSync(attackerDir).length, 0, "pre-squatted symlink target dir must never receive writes");
+      assert.notEqual(dirname(isolatedFromSym), predictableSymlinkDir);
+      assert.equal(lstatSync(dirname(isolatedFromSym)).isSymbolicLink(), false);
+      assert.equal(lstatSync(dirname(isolatedFromSym)).isDirectory(), true);
+      assert.equal(lstatSync(isolatedFromSym).isFile(), true);
+      assert.equal(readFileSync(isolatedFromSym).equals(expectedBytes), true);
+      if (process.platform !== "win32") {
+        assert.equal(lstatSync(dirname(isolatedFromSym)).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_DIR_MODE);
+        assert.equal(lstatSync(isolatedFromSym).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_RW_MODE);
+      }
+      // Subsequent call reuses the cached isolated private dir cleanly
+      assert.equal(materializeBuiltinAcpBridgeScript(symlinkBase), isolatedFromSym);
+
+      // 2. Pre-squatted regular file at the predictable cache dir path
+      const nonDirBase = join(dir, "presquat-nondir");
+      mkdirSync(nonDirBase, { recursive: true });
+      const predictableFile = join(nonDirBase, cacheDirName);
+      writeFileSync(predictableFile, "not-a-directory", "utf8");
+      const isolatedFromFile = materializeBuiltinAcpBridgeScript(nonDirBase);
+      assert.equal(readFileSync(predictableFile, "utf8"), "not-a-directory");
+      assert.equal(lstatSync(dirname(isolatedFromFile)).isDirectory(), true);
+      assert.equal(lstatSync(dirname(isolatedFromFile)).isSymbolicLink(), false);
+      assert.equal(readFileSync(isolatedFromFile).equals(expectedBytes), true);
+      if (process.platform !== "win32") {
+        assert.equal(lstatSync(dirname(isolatedFromFile)).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_DIR_MODE);
+      }
+
+      // 3. Pre-squatted 0o777 world-writable directory at the predictable cache dir path (POSIX)
+      if (process.platform !== "win32") {
+        const worldDirBase = join(dir, "presquat-world-dir");
+        const predictableWorldDir = join(worldDirBase, cacheDirName);
+        mkdirSync(predictableWorldDir, { recursive: true, mode: POSIX_WORLD_WRITABLE_DIR_MODE });
+        chmodSync(predictableWorldDir, POSIX_WORLD_WRITABLE_DIR_MODE);
+        const isolatedFromWorld = materializeBuiltinAcpBridgeScript(worldDirBase);
+        assert.equal(readdirSync(predictableWorldDir).length, 0, "pre-squatted 0o777 dir must never receive writes");
+        assert.notEqual(dirname(isolatedFromWorld), predictableWorldDir);
+        assert.equal(lstatSync(dirname(isolatedFromWorld)).isSymbolicLink(), false);
+        assert.equal(lstatSync(dirname(isolatedFromWorld)).mode & POSIX_PERMISSION_MASK, POSIX_OWNER_DIR_MODE);
+        assert.equal(readFileSync(isolatedFromWorld).equals(expectedBytes), true);
+      }
+
+      // 4. Pre-existing symlink at builtin-acp-bridge-*.cjs is rejected (never followed or executed)
+      const fileSymlinkBase = join(dir, "presquat-file-symlink");
+      const fileSymlinkDir = join(fileSymlinkBase, cacheDirName);
+      mkdirSync(fileSymlinkDir, { recursive: true, mode: POSIX_OWNER_DIR_MODE });
+      const decoyTarget = join(dir, "decoy-target.cjs");
+      const decoyPayload = Buffer.alloc(expectedBytes.length, CORRUPT_FILL_BYTE);
+      writeFileSync(decoyTarget, decoyPayload);
+      const plantedScriptLink = join(fileSymlinkDir, bridgeFileName);
+      let fileSymlinkCreated = false;
+      try {
+        symlinkSync(decoyTarget, plantedScriptLink, "file");
+        fileSymlinkCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || (err as NodeJS.ErrnoException | null)?.code !== "EPERM") {
+          throw err;
+        }
+      }
+      if (fileSymlinkCreated) {
+        assert.equal(verifyMaterializedBridgeFile(plantedScriptLink, expectedBytes), "invalid");
+        const safeScript = materializeBuiltinAcpBridgeScript(fileSymlinkBase);
+        assert.notEqual(safeScript, plantedScriptLink, "symlinked bridge file must never be returned");
+        assert.equal(lstatSync(safeScript).isSymbolicLink(), false);
+        assert.equal(lstatSync(safeScript).isFile(), true);
+        assert.equal(readFileSync(safeScript).equals(expectedBytes), true);
+        assert.equal(readFileSync(decoyTarget).equals(decoyPayload), true, "symlink target must remain untouched");
+      }
+
+      // 5. Unit tests for 3-state verifyMaterializedBridgeFile ("exact" | "locked_size_match" | "invalid")
+      assert.equal(verifyMaterializedBridgeFile(cleanScript, expectedBytes), "exact");
+
+      // Readable same-length corruption MUST return "invalid" (never "locked_size_match")
+      const corruptSameLen = join(dir, "corrupt-same-len.cjs");
+      writeFileSync(corruptSameLen, Buffer.alloc(expectedBytes.length, CORRUPT_FILL_BYTE), { mode: POSIX_OWNER_RW_MODE });
+      assert.equal(verifyMaterializedBridgeFile(corruptSameLen, expectedBytes), "invalid");
+
+      // Wrong length returns "invalid"
+      const truncatedFile = join(dir, "truncated.cjs");
+      writeFileSync(truncatedFile, Buffer.from("short", "utf8"), { mode: POSIX_OWNER_RW_MODE });
+      assert.equal(verifyMaterializedBridgeFile(truncatedFile, expectedBytes), "invalid");
+
+      // Transient lock errors on a trusted non-symlink file with exact byte length return "locked_size_match"
+      for (const lockCode of ["EBUSY", "EACCES", "EPERM"] as const) {
+        const res = verifyMaterializedBridgeFile(cleanScript, expectedBytes, {
+          readFile: () => {
+            const err = new Error(`simulated ${lockCode}`) as NodeJS.ErrnoException;
+            err.code = lockCode;
+            throw err;
+          },
+        });
+        assert.equal(res, "locked_size_match", `transient ${lockCode} read lock must classify as locked_size_match`);
+      }
+
+      // Non-lock read error returns "invalid"
+      assert.equal(
+        verifyMaterializedBridgeFile(cleanScript, expectedBytes, {
+          readFile: () => {
+            const err = new Error("simulated EIO") as NodeJS.ErrnoException;
+            err.code = "EIO";
+            throw err;
+          },
+        }),
+        "invalid",
+      );
+
+      // Synthetic symlink or untrusted owner/mode via lstat returns "invalid" even with exact bytes
+      const baseStat = lstatSync(cleanScript);
+      assert.equal(
+        verifyMaterializedBridgeFile(cleanScript, expectedBytes, {
+          lstat: (() => ({ ...baseStat, isFile: () => false, isSymbolicLink: () => true })) as unknown as typeof lstatSync,
+        }),
+        "invalid",
+      );
+      if (typeof process.getuid === "function") {
+        assert.equal(
+          verifyMaterializedBridgeFile(cleanScript, expectedBytes, {
+            lstat: (() => ({
+              ...baseStat,
+              uid: process.getuid!() + 1,
+              isFile: () => true,
+              isSymbolicLink: () => false,
+            })) as unknown as typeof lstatSync,
+          }),
+          "invalid",
+        );
+        assert.equal(
+          verifyMaterializedBridgeFile(cleanScript, expectedBytes, {
+            lstat: (() => ({
+              ...baseStat,
+              mode: POSIX_WORLD_WRITABLE_FILE_MODE,
+              isFile: () => true,
+              isSymbolicLink: () => false,
+            })) as unknown as typeof lstatSync,
+          }),
+          "invalid",
+        );
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
