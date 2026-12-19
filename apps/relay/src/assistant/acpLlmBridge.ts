@@ -207,14 +207,15 @@ export function formatAcpRoundPrompt(
   messages: readonly Msg[],
   round: number,
   toolChoice?: "auto" | "none",
-  opts?: { statefulSession?: boolean },
+  opts?: { statefulSession?: boolean; senderDeviceContext?: string },
 ): string {
   if (messages.length === 0) return "";
   const latest = messages[messages.length - 1]!;
   const latestText = renderMessageContentText(latest.content);
 
   if (round === 0) {
-    if (messages.length <= 1 || opts?.statefulSession) return latestText;
+    const senderPrefix = opts?.senderDeviceContext?.trim() ? `${opts.senderDeviceContext.trim()}\n\n` : "";
+    if (messages.length <= 1 || opts?.statefulSession) return `${senderPrefix}${latestText}`;
     const recentPrior = messages.slice(Math.max(0, messages.length - 7), messages.length - 1);
     const historyLines: string[] = [];
     for (const m of recentPrior) {
@@ -222,8 +223,8 @@ export function formatAcpRoundPrompt(
       if (!rendered) continue;
       historyLines.push(`${m.role === "user" ? "用户" : "小羊"}:\n${rendered}`);
     }
-    if (!historyLines.length) return latestText;
-    return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n[当前用户消息]\n${latestText}`;
+    if (!historyLines.length) return `${senderPrefix}${latestText}`;
+    return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n[当前用户消息]\n${senderPrefix}${latestText}`;
   }
 
   const suffix =
@@ -324,6 +325,8 @@ export interface AcpBackedLlmDeps {
   registerStream?: (streamId: string, deviceId: string, onEvent: (event: AcpPromptStreamEvent) => void) => () => void;
   hasStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => boolean;
   markStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
+  /** Verified sender-device context injected on round 0 so stateful ACP sessions always know the exact sender device. */
+  senderDeviceContext?: string;
   fallbackLlm?: Llm;
   onBusy?: (label: string) => void;
   onAcpSteps?: (steps: string[]) => void;
@@ -371,7 +374,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const systemWithTools = buildAcpSystemWithRelayToolProtocol(req.system, req.tools);
     const statefulSession =
       currentRound === 0 && Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
-    const prompt = formatAcpRoundPrompt(req.messages, currentRound, req.toolChoice, { statefulSession });
+    const prompt = formatAcpRoundPrompt(req.messages, currentRound, req.toolChoice, {
+      statefulSession,
+      senderDeviceContext: deps.senderDeviceContext,
+    });
     const promptImages = extractAcpPromptImages(req.messages, currentRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
 

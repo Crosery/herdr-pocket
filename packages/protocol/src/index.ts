@@ -4507,6 +4507,160 @@ export type AcpPromptStreamEvent =
   | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string }
   | { kind: "status"; phase: string; detail?: string };
 
+export const ASSISTANT_CLIENT_KINDS = ["desktop", "mobile", "harmony", "web"] as const;
+export type AssistantClientKind = (typeof ASSISTANT_CLIENT_KINDS)[number];
+
+export const ASSISTANT_VIEWER_PLATFORMS = [
+  "macos",
+  "windows",
+  "linux",
+  "ios",
+  "android",
+  "harmony",
+  "web",
+  "unknown",
+] as const;
+export type AssistantViewerPlatform = (typeof ASSISTANT_VIEWER_PLATFORMS)[number];
+
+/** Bounded lengths for sanitized assistant sender-device metadata fields. */
+export const ASSISTANT_SOURCE_DEVICE_LIMITS = {
+  maxDeviceIdChars: 128,
+  maxDeviceNameChars: 120,
+  maxPlatformChars: 32,
+} as const;
+
+/** Verified sender-device metadata attached to user assistant turns (kept strictly outside visible `item.text`). */
+export interface AssistantSourceDevice {
+  /** Authenticated Relay viewer/client device id (verified by Relay from auth token). */
+  viewerDeviceId?: string;
+  /** Authenticated viewer/client display name (verified by Relay). */
+  viewerDeviceName?: string;
+  /** Client platform: macos | windows | linux | ios | android | harmony | web | unknown. */
+  viewerPlatform?: string;
+  /** Client form factor: desktop | mobile | harmony | web. */
+  clientKind?: AssistantClientKind;
+  /** Local computer host device id running on the same machine as the desktop client (verified against Relay host list). */
+  localHostId?: string;
+  /** Verified display name of that local computer host (resolved by Relay from live device registry). */
+  localHostName?: string;
+  /** Whether that local computer host is currently online in Relay. */
+  localHostOnline?: boolean;
+}
+
+/** Lightweight client-supplied sender hint; Relay always verifies viewer identity and localHostId server-side. */
+export interface AssistantSourceDeviceHint {
+  clientKind?: AssistantClientKind;
+  viewerPlatform?: string;
+  localHostId?: string;
+}
+
+const ASSISTANT_CLIENT_KIND_SET = new Set<string>(ASSISTANT_CLIENT_KINDS);
+const SOURCE_DEVICE_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
+
+function sanitizeSourceDeviceField(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(SOURCE_DEVICE_CONTROL_RE, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, maxChars);
+}
+
+function sanitizeSourceDevicePromptToken(raw: string | undefined, maxChars: number): string {
+  if (!raw) return "";
+  return raw
+    .replace(SOURCE_DEVICE_CONTROL_RE, " ")
+    .replace(/\s+/g, " ")
+    .replace(/"/g, "'")
+    .replace(/\[/g, "（")
+    .replace(/\]/g, "）")
+    .trim()
+    .slice(0, maxChars);
+}
+
+/** Normalizes raw client or OS platform tags (`darwin`, `h5-macos`, `openharmony`, `win32`, etc.) into a canonical viewerPlatform. */
+export function normalizeAssistantViewerPlatform(raw: unknown): AssistantViewerPlatform | undefined {
+  const s = sanitizeSourceDeviceField(raw, ASSISTANT_SOURCE_DEVICE_LIMITS.maxPlatformChars)?.toLowerCase();
+  if (!s) return undefined;
+  const stripped = s.startsWith("h5-") ? s.slice(3) : s;
+  if (stripped === "darwin" || stripped === "macos" || stripped === "mac") return "macos";
+  if (stripped === "win32" || stripped === "windows" || stripped === "win") return "windows";
+  if (stripped === "linux") return "linux";
+  if (stripped === "ios" || stripped === "ipados") return "ios";
+  if (stripped === "android") return "android";
+  if (stripped === "openharmony" || stripped === "harmony" || stripped === "harmonyos") return "harmony";
+  if (stripped === "web") return "web";
+  if (stripped === "unknown") return "unknown";
+  return "unknown";
+}
+
+/** Infers client form factor (`desktop | mobile | harmony | web`) from a Relay-registered Device platform string. */
+export function inferAssistantClientKindFromPlatform(raw: unknown): AssistantClientKind | undefined {
+  const s = sanitizeSourceDeviceField(raw, ASSISTANT_SOURCE_DEVICE_LIMITS.maxPlatformChars)?.toLowerCase();
+  if (!s) return undefined;
+  if (s.startsWith("h5-") || s === "web") return "web";
+  if (s === "openharmony" || s === "harmony" || s === "harmonyos") return "harmony";
+  if (s === "ios" || s === "ipados" || s === "android") return "mobile";
+  if (s === "darwin" || s === "macos" || s === "mac" || s === "windows" || s === "win32" || s === "win" || s === "linux") {
+    return "desktop";
+  }
+  return undefined;
+}
+
+/** Extracts ONLY safe client-hint fields (`clientKind`, `viewerPlatform`, `localHostId`), stripping any spoofed authority fields. */
+export function sanitizeAssistantSourceDeviceHint(raw: unknown): AssistantSourceDeviceHint | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const rawKind = typeof rec.clientKind === "string" ? rec.clientKind.trim().toLowerCase() : "";
+  const clientKind = ASSISTANT_CLIENT_KIND_SET.has(rawKind) ? (rawKind as AssistantClientKind) : undefined;
+  const viewerPlatform = normalizeAssistantViewerPlatform(rec.viewerPlatform);
+  const localHostId = sanitizeSourceDeviceField(rec.localHostId, ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceIdChars);
+  if (!clientKind && !viewerPlatform && !localHostId) return undefined;
+  return {
+    ...(clientKind ? { clientKind } : {}),
+    ...(viewerPlatform ? { viewerPlatform } : {}),
+    ...(localHostId ? { localHostId } : {}),
+  };
+}
+
+const ASSISTANT_CLIENT_KIND_ZH: Record<AssistantClientKind, string> = {
+  desktop: "桌面端",
+  mobile: "手机端",
+  harmony: "鸿蒙端",
+  web: "网页端",
+};
+
+/**
+ * Formats verified `AssistantSourceDevice` metadata as a single concise, high-signal context line
+ * for model/ACP prompt injection (never stored in visible `AssistantItem.text`).
+ */
+export function formatAssistantSourceDeviceContext(source: AssistantSourceDevice | undefined | null): string {
+  if (!source) return "";
+  const viewerName = sanitizeSourceDevicePromptToken(
+    source.viewerDeviceName || source.viewerDeviceId,
+    ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceNameChars,
+  );
+  const viewerPlatform = normalizeAssistantViewerPlatform(source.viewerPlatform) ?? "unknown";
+  const localHostId = sanitizeSourceDevicePromptToken(source.localHostId, ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceIdChars);
+  const localHostName = sanitizeSourceDevicePromptToken(
+    source.localHostName || source.localHostId,
+    ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceNameChars,
+  );
+  if (!viewerName && !localHostId && !source.clientKind) return "";
+
+  const effectiveKind: AssistantClientKind | undefined =
+    source.clientKind ?? (localHostId ? "desktop" : inferAssistantClientKindFromPlatform(source.viewerPlatform));
+  const kindLabel = effectiveKind ? ASSISTANT_CLIENT_KIND_ZH[effectiveKind] : "客户端";
+  const viewerLabel = viewerName || "未知设备";
+
+  if (localHostId) {
+    const statusLabel = source.localHostOnline === false ? "离线" : "在线";
+    return `[当前消息发送设备：${kindLabel} · viewer="${viewerLabel}"（${viewerPlatform}），所在本机电脑 hostId="${localHostId}"（名称="${localHostName}"，状态=${statusLabel}）。用户说「我目前正在用的电脑 / 本机 / 这台电脑」即指此 hostId]`;
+  }
+  if (effectiveKind === "desktop") {
+    return `[当前消息发送设备：桌面端 · viewer="${viewerLabel}"（${viewerPlatform}），未绑定本机电脑主机]`;
+  }
+  return `[当前消息发送设备：${kindLabel} · viewer="${viewerLabel}"（${viewerPlatform}），非电脑主机]`;
+}
+
 export interface AssistantItem {
   id: string;
   ts: number;
@@ -4514,6 +4668,8 @@ export interface AssistantItem {
   text: string;
   /** How it was said; voice items come from the live call transcript. */
   via?: "text" | "voice";
+  /** Verified sender-device metadata recorded by Relay for user turns (never injected into visible `text`). */
+  sourceDevice?: AssistantSourceDevice;
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
   /** Live or settled model thinking / reasoning trace for expandable inspection. */
@@ -5298,7 +5454,7 @@ export type LiveRelayEvent =
 // ---------------------------------------------------------------------------
 //
 // GET    /v1/assistant                        -> AssistantState
-// POST   /v1/assistant/messages  {text}       -> { item }   (answer arrives as assistant_item frames)
+// POST   /v1/assistant/messages  {text, sourceDevice?} -> { item }   (answer arrives as assistant_item frames)
 // POST   /v1/assistant/actions/:id {decision: "confirm"|"cancel"} -> { item }
 // DELETE /v1/assistant/thread                 -> { ok: true }  (starts a new conversation)
 // DELETE /v1/assistant/reminders/:id          -> { ok: true }

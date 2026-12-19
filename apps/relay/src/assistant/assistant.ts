@@ -20,6 +20,7 @@ import {
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
+  formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
@@ -54,6 +55,7 @@ import {
   type AssistantMemoryValidity,
   type AssistantPluginId,
   type AssistantSettings,
+  type AssistantSourceDevice,
   type AssistantState,
   type AssistantWebhookTool,
   type HostMetrics,
@@ -138,6 +140,7 @@ import {
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
 import { createAcpBackedLlm } from "./acpLlmBridge.ts";
+import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -330,6 +333,8 @@ interface Turn {
   traceId?: string;
   /** Correlated long-horizon goal ID when executing in persistent or background goal mode. */
   goalId?: string;
+  /** Verified sender-device metadata for this turn (derived by Relay from auth + host registry). */
+  sourceDevice?: AssistantSourceDevice;
   /** Latest user message belonging strictly to this turn (prevents cross-turn contamination with background goals). */
   userQuery?: string;
   /** Immutable snapshot of recent conversation items prior to this turn for handoff-resume attribution. */
@@ -1964,9 +1969,16 @@ export class Assistant {
   }
 
   /** A typed message: stored at once, answered in the background. */
-  say(text: string, from?: Asker): AssistantItem {
+  say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice): AssistantItem {
     this.preemptBackgroundWakes();
-    const item = this.put({ id: newId("u"), ts: this.now(), role: "user", text: text.slice(0, 4000), via: "text" });
+    const item = this.put({
+      id: newId("u"),
+      ts: this.now(),
+      role: "user",
+      text: text.slice(0, 4000),
+      via: "text",
+      ...(sourceDevice ? { sourceDevice } : {}),
+    });
     if (from) this.askers.push(from.name);
     this.schedule();
     return item;
@@ -2089,13 +2101,21 @@ export class Assistant {
   }
 
   /** Transcript lines from a voice call join the same thread. */
-  voiceLine(role: "user" | "assistant", text: string, key?: string, ts?: number): void {
+  voiceLine(role: "user" | "assistant", text: string, key?: string, ts?: number, sourceDevice?: AssistantSourceDevice): void {
     const clean = text.trim();
     if (!clean) return;
     const id = key ? `v-${role}-${key}` : newId(role === "user" ? "u" : "a");
     const old = this.items.find((x) => x.id === id);
     const itemTs = old?.ts ?? (typeof ts === "number" && Number.isFinite(ts) ? ts : this.now());
-    this.put({ id, ts: itemTs, role, text: clean.slice(0, 4000), via: "voice" });
+    const resolvedSource = role === "user" ? (sourceDevice ?? old?.sourceDevice) : undefined;
+    this.put({
+      id,
+      ts: itemTs,
+      role,
+      text: clean.slice(0, 4000),
+      via: "voice",
+      ...(resolvedSource ? { sourceDevice: resolvedSource } : {}),
+    });
     if (role === "user") {
       this.event({ kind: "live.heard", msg: clip(oneLine(clean), 200) });
       if (!old) {
@@ -2194,8 +2214,10 @@ export class Assistant {
     this.setBusy(true, "在想");
     const t0 = Date.now();
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
-    const asked = [...this.items].reverse().find((i) => i.role === "user")?.text ?? "";
-    const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId);
+    const latestUser = [...this.items].reverse().find((i) => i.role === "user");
+    const asked = latestUser?.text ?? "";
+    const turnSourceDevice = latestUser?.sourceDevice;
+    const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
     if (bgReply !== null) {
       this.setBusy(false);
       return;
@@ -2204,6 +2226,7 @@ export class Assistant {
       const run = await this.run(this.messagesFromThread(), {
         occasion: "text",
         reportBusy: true,
+        ...(turnSourceDevice ? { sourceDevice: turnSourceDevice } : {}),
         sourceContext: {
           kind: "chat",
           excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
@@ -2264,7 +2287,12 @@ export class Assistant {
    * Shared routing for explicit background-goal stop and detached background-goal launch requests,
    * applied consistently across app chat (`answer`) and external IM channels (`askFromChannel`).
    */
-  private tryHandleBackgroundGoalRouting(asked: string, who: string, draftId: string): string | null {
+  private tryHandleBackgroundGoalRouting(
+    asked: string,
+    who: string,
+    draftId: string,
+    sourceDevice?: AssistantSourceDevice,
+  ): string | null {
     if (isBackgroundGoalStopRequest(asked) && this.activeGoals.size > 0) {
       const stopped = this.stopBackgroundGoal();
       const summary = stopped.map((g) => `${g.id}（${clip(oneLine(g.objective), 40)}，已跑 ${g.round} 轮）`).join("；");
@@ -2280,7 +2308,7 @@ export class Assistant {
     }
     const bgParsed = parseBackgroundGoalRequest(asked);
     if (bgParsed.background && bgParsed.goal.active) {
-      const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal);
+      const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal, sourceDevice);
       const reply = launched.ok
         ? `已在后台启动长程任务 \`${launched.snapshot.id}\`（追踪 ID \`${launched.snapshot.traceId}\`）：${clip(oneLine(bgParsed.goal.objective), 80)}。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续执行并推送关键进展；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`
         : launched.reason;
@@ -2304,6 +2332,7 @@ export class Assistant {
     asked: string,
     who: string,
     goalReq: GoalModeRequest,
+    sourceDevice?: AssistantSourceDevice,
   ): { ok: true; snapshot: BackgroundGoalSnapshot } | { ok: false; reason: string } {
     if (this.activeGoals.size >= MAX_CONCURRENT_BACKGROUND_GOALS) {
       const running = [...this.activeGoals.values()].map((e) => e.snapshot.id).join("、");
@@ -2349,6 +2378,7 @@ export class Assistant {
           goalId,
           explicitTraceId: traceId,
           forceGoal: goalReq,
+          ...(sourceDevice ? { sourceDevice } : {}),
           sourceContext: {
             kind: "chat",
             excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
@@ -2460,7 +2490,12 @@ export class Assistant {
    * Work handed over by the voice call. The backend writes the line; the voice
    * says it as it is (4.2): `say` is spoken, `keep` is for follow-up questions.
    */
-  async delegate(objective: string, context: Array<{ role: string; content: string }>, signal: AbortSignal): Promise<Script> {
+  async delegate(
+    objective: string,
+    context: Array<{ role: string; content: string }>,
+    signal: AbortSignal,
+    sourceDevice?: AssistantSourceDevice,
+  ): Promise<Script> {
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
       return { say: "我现在只能陪你聊，查不了会话，后台模型和电脑智能体都还没配好。", keep: "" };
     }
@@ -2469,6 +2504,7 @@ export class Assistant {
       if (signal.aborted) return { say: "", keep: "" };
       const messages = this.messagesFromThread(VOICE_CONTEXT_ITEMS);
       pushUser(messages, delegateAsk(this.name, objective, context));
+      const turnSourceDevice = sourceDevice ?? [...this.items].reverse().find((i) => i.role === "user")?.sourceDevice;
       this.setBusy(true, "语音任务");
       const t0 = Date.now();
       const mergedAc = new AbortController();
@@ -2483,6 +2519,7 @@ export class Assistant {
         const run = await this.run(messages, {
           occasion: "call",
           reportBusy: false,
+          ...(turnSourceDevice ? { sourceDevice: turnSourceDevice } : {}),
           sourceContext: {
             kind: "voice",
             excerpt: clip(oneLine(objective), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
@@ -2549,6 +2586,8 @@ export class Assistant {
       occasion: Occasion;
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
       reportBusy?: boolean;
+      /** Verified sender-device metadata for this turn (injected ONLY into model/ACP prompt context). */
+      sourceDevice?: AssistantSourceDevice;
       /** Structured provenance automatically stamped onto memories saved in this run. */
       sourceContext?: AssistantMemorySource;
       signal?: AbortSignal;
@@ -2653,6 +2692,9 @@ export class Assistant {
       opts.sourceContext?.kind === "calendar_task" || opts.occasion === "woken",
     );
     const isBackgroundTask = Boolean(opts.goalId || requiresIsolatedBrowserOpen);
+    const liveSourceDevice = refreshLiveAssistantSourceDevice(opts.sourceDevice, this.host.devices());
+    const senderDeviceContext = formatAssistantSourceDeviceContext(liveSourceDevice);
+    const senderDevicePromptBlock = senderDeviceContext ? `\n\n${senderDeviceContext}` : "";
     const turn: Turn = {
       occasion: opts.occasion,
       facts: newFacts(),
@@ -2664,6 +2706,7 @@ export class Assistant {
       requiresIsolatedBrowserOpen,
       browserSpaces: opts.browserSpaces ?? new Map(),
       ...(goalId ? { goalId } : {}),
+      ...(liveSourceDevice ? { sourceDevice: liveSourceDevice } : {}),
     };
     const goalPromptBlock = goalLedger
       ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作；看截图估算画面位置点击/拖拽时务必附带 coordSpace="norm1000"（0..1000 比例坐标）避免点出视口外；游戏移动/蓄力可用 press(keys/holdMs) 与 drag(button/steps/durationMs)；遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
@@ -2673,6 +2716,7 @@ export class Assistant {
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
+      senderDevicePromptBlock +
       memoryPromptBlock +
       pluginPromptHints(plugins, { actionChainEnabled }) +
       goalPromptBlock;
@@ -2780,6 +2824,7 @@ export class Assistant {
           markStatefulSession: (deviceId, sessionKey, harness) => {
             this.statefulAcpSessions.add(`${deviceId}:${sessionKey}:${harness}`);
           },
+          ...(senderDeviceContext ? { senderDeviceContext } : {}),
           fallbackLlm: this.llm,
           onBusy: (busyLabel) => {
             if (reportBusy) this.setBusy(true, busyLabel);

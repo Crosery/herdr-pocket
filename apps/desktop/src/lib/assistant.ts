@@ -3,6 +3,7 @@ import {
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   STATUS_INDICATOR_SKINS,
   normalizeLiveAvatarRigConfig,
+  normalizeAssistantViewerPlatform,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
@@ -15,12 +16,14 @@ import {
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type AssistantAcpConfig,
+  type AssistantClientKind,
   type AssistantConfigChange,
   type AssistantConfigView,
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
   type AssistantOnboardingPatch,
+  type AssistantSourceDeviceHint,
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
   type UserLifecycleState,
@@ -62,6 +65,8 @@ import {
   setLiveAvatarRig,
 } from "./assistantAvatarStore";
 import { getActiveToken, restRequest } from "./relay";
+import { detectPlatform, isH5Web, isHarmony } from "./bridge";
+import { localHostIdStore } from "./fonts";
 import {
   addDaysToDateKey, computeTaskTriggerAt, createTaskCard, formatDateKey, syncTaskBoard, taskBoardStore,
   type TaskCard,
@@ -1058,11 +1063,24 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
   return awaitWithAbortSignal(entry.promise, opts.signal);
 }
 
+/** Builds the sanitized client-side sender-device hint attached to every desktop/Harmony/H5 assistant turn. */
+export function buildDesktopAssistantSourceDeviceHint(): AssistantSourceDeviceHint {
+  const clientKind: AssistantClientKind = isHarmony() ? "harmony" : isH5Web() ? "web" : "desktop";
+  const viewerPlatform = normalizeAssistantViewerPlatform(detectPlatform()) ?? "unknown";
+  const localHostId = clientKind === "desktop" ? localHostIdStore.get()?.trim() || undefined : undefined;
+  return {
+    clientKind,
+    viewerPlatform,
+    ...(localHostId ? { localHostId } : {}),
+  };
+}
+
 export async function sendToAssistant(text: string): Promise<void> {
   const server = settingsStore.get().server;
   if (!server) throw new Error("还没连上服务器");
+  const sourceDevice = buildDesktopAssistantSourceDeviceHint();
   if (isMockServer(server)) {
-    upsertAssistantItem(mockApi.say(text));
+    upsertAssistantItem(mockApi.say(text, sourceDevice));
     applyAssistantState(mockApi.assistantState());
     return;
   }
@@ -1105,7 +1123,9 @@ export async function sendToAssistant(text: string): Promise<void> {
     };
   });
   try {
-    const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
+    const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", {
+      body: { text, sourceDevice },
+    });
     pendingOptimisticSends.delete(optId);
     if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {
       // Thread cleared or server switched while POST was in flight — discard stale reply.

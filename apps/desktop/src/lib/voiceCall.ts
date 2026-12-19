@@ -1,5 +1,5 @@
 import { createStore, settingsStore } from "./store";
-import { assistantStore, loadAssistant } from "./assistant";
+import { assistantStore, buildDesktopAssistantSourceDeviceHint, loadAssistant } from "./assistant";
 import { getActiveToken, wsUrlFor } from "./relay";
 import { detectPlatform, requestMicrophonePermission } from "./bridge";
 import { isMockServer } from "./mock";
@@ -682,7 +682,13 @@ class WebVoiceSession {
       return null;
     }
 
-    const ws = new WebSocket(wsUrlFor(server, "/v1/assistant/live", token));
+    const sourceHint = buildDesktopAssistantSourceDeviceHint();
+    const liveQuery = new URLSearchParams();
+    if (sourceHint.clientKind) liveQuery.set("clientKind", sourceHint.clientKind);
+    if (sourceHint.viewerPlatform) liveQuery.set("viewerPlatform", sourceHint.viewerPlatform);
+    if (sourceHint.localHostId) liveQuery.set("localHostId", sourceHint.localHostId);
+    const livePath = liveQuery.size > 0 ? `/v1/assistant/live?${liveQuery.toString()}` : "/v1/assistant/live";
+    const ws = new WebSocket(wsUrlFor(server, livePath, token));
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     if (this.connectTimer) clearTimeout(this.connectTimer);
