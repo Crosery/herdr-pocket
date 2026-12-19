@@ -9,6 +9,7 @@ import {
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
   sanitizeAssistantBusyLabel,
+  sanitizeDecisionBackendConfig,
   sanitizeUserLifecycleState,
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
@@ -103,6 +104,8 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
   const liveAvatarRig =
     s?.liveAvatarRig !== undefined ? normalizeLiveAvatarRigConfig(s.liveAvatarRig) : undefined;
   const teaHouseEnabled = normalizeTeaHouseEnabled(s?.teaHouseEnabled);
+  const actionChainEnabled = s?.actionChainEnabled === true;
+  const actionChainBackend = sanitizeDecisionBackendConfig(s?.actionChainBackend);
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -114,6 +117,8 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled } : {}),
     ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
     ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
+    ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
+    ...(actionChainBackend ? { actionChainBackend } : {}),
   };
 }
 

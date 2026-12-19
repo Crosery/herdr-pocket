@@ -20,12 +20,14 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
+  sanitizeDecisionBackendConfig,
   type AssistantConfirm,
   type AssistantItem,
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantState,
   type AssistantWebhookTool,
+  type DecisionBackendConfig,
   type LiveAvatarRigConfigV1,
   type Reminder,
   type ServerFrame,
@@ -74,6 +76,8 @@ interface AssistantStore {
   webhooks: AssistantWebhookTool[];
   /** Experimental E2EE Tea House social flag (default OFF, synced via Relay assistant settings). */
   teaHouseEnabled: boolean;
+  actionChainEnabled: boolean;
+  actionChainBackend: DecisionBackendConfig | null;
   loaded: boolean;
   error: string | null;
   /** Things the assistant brought up on its own while its screen was not in view. */
@@ -92,6 +96,8 @@ export const useAssistant = create<AssistantStore>()(() => ({
   plugins: { ...DEFAULT_ASSISTANT_PLUGINS },
   webhooks: [],
   teaHouseEnabled: false,
+  actionChainEnabled: false,
+  actionChainBackend: null,
   loaded: false,
   error: null,
   unread: 0,
@@ -773,6 +779,9 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       meta?.startedTeaHouseSeq !== undefined && meta.startedTeaHouseSeq < localTeaHouseMutationSeq;
     const incomingTeaHouse = normalizeTeaHouseEnabled(s.settings?.teaHouseEnabled);
     const nextTeaHouseEnabled = isStaleTeaSnapshot ? prev.teaHouseEnabled : (incomingTeaHouse ?? false);
+    const nextActionChainEnabled = s.settings?.actionChainEnabled === true;
+    const nextActionChainBackend = sanitizeDecisionBackendConfig(s.settings?.actionChainBackend);
+    const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
 
     if (
       nextItems === prev.items &&
@@ -786,6 +795,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextPlugins === prev.plugins &&
       nextWebhooks === prev.webhooks &&
       nextTeaHouseEnabled === prev.teaHouseEnabled &&
+      nextActionChainEnabled === prev.actionChainEnabled &&
+      sameBackend &&
       prev.loaded === true &&
       prev.error === null
     ) {
@@ -804,6 +815,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       plugins: nextPlugins,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTeaHouseEnabled,
+      actionChainEnabled: nextActionChainEnabled,
+      actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
       loaded: true,
       error: null,
     };
@@ -954,11 +967,16 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
         const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
         const nextTeaHouseEnabled = incomingTeaHouse !== undefined ? incomingTeaHouse : prev.teaHouseEnabled;
+        const nextActionChainEnabled = f.settings.actionChainEnabled === true;
+        const nextActionChainBackend = sanitizeDecisionBackendConfig(f.settings.actionChainBackend);
+        const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
         if (
           nextConfirm === prev.confirm &&
           nextPlugins === prev.plugins &&
           nextWebhooks === prev.webhooks &&
-          nextTeaHouseEnabled === prev.teaHouseEnabled
+          nextTeaHouseEnabled === prev.teaHouseEnabled &&
+          nextActionChainEnabled === prev.actionChainEnabled &&
+          sameBackend
         ) {
           return prev;
         }
@@ -967,6 +985,8 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           plugins: nextPlugins,
           webhooks: nextWebhooks,
           teaHouseEnabled: nextTeaHouseEnabled,
+          actionChainEnabled: nextActionChainEnabled,
+          actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
         };
       });
       return true;
@@ -1268,14 +1288,30 @@ export async function updateAssistantPlugins(patch: {
   }
 }
 
-/** Hydrates assistant settings (including `teaHouseEnabled`) directly from `GET /v1/assistant/settings`. */
+/** Hydrates assistant settings (including `teaHouseEnabled` and `actionChain*`) directly from `GET /v1/assistant/settings`. */
 export async function loadAssistantSettings(): Promise<AssistantSettings | null> {
   const server = useSettings.getState().server;
   if (!server) return null;
   if (isMockServer(server)) {
     const s = mockAssistant.state().settings ?? { confirm: "never" };
     const nextTea = normalizeTeaHouseEnabled(s.teaHouseEnabled) ?? false;
-    useAssistant.setState((prev) => (prev.teaHouseEnabled === nextTea ? prev : { teaHouseEnabled: nextTea }));
+    const nextActionChainEnabled = s.actionChainEnabled === true;
+    const nextActionChainBackend = sanitizeDecisionBackendConfig(s.actionChainBackend);
+    useAssistant.setState((prev) => {
+      const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+      if (
+        prev.teaHouseEnabled === nextTea &&
+        prev.actionChainEnabled === nextActionChainEnabled &&
+        sameBackend
+      ) {
+        return prev;
+      }
+      return {
+        teaHouseEnabled: nextTea,
+        actionChainEnabled: nextActionChainEnabled,
+        actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
+      };
+    });
     return s;
   }
   const startedAppearanceSeq = localAppearanceMutationSeq;
@@ -1294,11 +1330,16 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       startedTeaHouseSeq < localTeaHouseMutationSeq
         ? prev.teaHouseEnabled
         : (incomingTea ?? false);
+    const nextActionChainEnabled = r.actionChainEnabled === true;
+    const nextActionChainBackend = sanitizeDecisionBackendConfig(r.actionChainBackend);
+    const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
     if (
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
       nextWebhooks === prev.webhooks &&
-      nextTea === prev.teaHouseEnabled
+      nextTea === prev.teaHouseEnabled &&
+      nextActionChainEnabled === prev.actionChainEnabled &&
+      sameBackend
     ) {
       return prev;
     }
@@ -1307,6 +1348,8 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       plugins: nextPlugins,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTea,
+      actionChainEnabled: nextActionChainEnabled,
+      actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
     };
   });
   return r;
@@ -1334,6 +1377,40 @@ export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
     return next;
   } catch (e) {
     useAssistant.setState({ teaHouseEnabled: before });
+    throw e;
+  }
+}
+
+export async function updateActionChainSettings(patch: {
+  actionChainEnabled?: boolean;
+  actionChainBackend?: DecisionBackendConfig | null;
+}): Promise<AssistantSettings> {
+  const prevEnabled = useAssistant.getState().actionChainEnabled;
+  const prevBackend = useAssistant.getState().actionChainBackend;
+  const nextEnabled = typeof patch.actionChainEnabled === "boolean" ? patch.actionChainEnabled : prevEnabled;
+  const nextBackend =
+    patch.actionChainBackend !== undefined ? sanitizeDecisionBackendConfig(patch.actionChainBackend) : prevBackend;
+  useAssistant.setState({
+    actionChainEnabled: nextEnabled,
+    actionChainBackend: nextBackend,
+  });
+  try {
+    if (isMockServer(useSettings.getState().server)) {
+      const saved = mockAssistant.setActionChainSettings(patch);
+      useAssistant.setState({
+        actionChainEnabled: saved.actionChainEnabled === true,
+        actionChainBackend: sanitizeDecisionBackendConfig(saved.actionChainBackend),
+      });
+      return saved;
+    }
+    const r = await api<AssistantSettings>("/v1/assistant/settings", { body: patch });
+    useAssistant.setState({
+      actionChainEnabled: r.actionChainEnabled === true,
+      actionChainBackend: sanitizeDecisionBackendConfig(r.actionChainBackend),
+    });
+    return r;
+  } catch (e) {
+    useAssistant.setState({ actionChainEnabled: prevEnabled, actionChainBackend: prevBackend });
     throw e;
   }
 }

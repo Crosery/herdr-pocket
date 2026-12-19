@@ -1,6 +1,16 @@
 import dns from "node:dns/promises";
 import net from "node:net";
-import type { AssistantPluginId, AssistantWebhookTool } from "@herdr-pocket/protocol";
+import {
+  ACTION_CHAIN_ACTION_KINDS,
+  ACTION_CHAIN_HANDOFF_SIGNAL,
+  ACTION_CHAIN_TARGET_MODES,
+  validateAndNormalizeActionChainParams,
+  type ActionChainRunParams,
+  type ActionChainRunResult,
+  type AssistantPluginId,
+  type AssistantWebhookTool,
+  type DecisionBackendConfig,
+} from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
 import {
   fetchWebpageSmart,
@@ -390,7 +400,11 @@ export function htmlToPlainText(raw: string, contentType: string): string {
     .slice(0, MAX_OUTPUT_CHARS);
 }
 
-export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantWebhookTool[]): ToolDef[] {
+export function pluginToolDefs(
+  plugins: AssistantPluginMap,
+  webhooks: AssistantWebhookTool[],
+  opts?: { actionChainEnabled?: boolean },
+): ToolDef[] {
   const defs: ToolDef[] = [];
 
   if (plugins.browser) {
@@ -614,15 +628,82 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
     }
   }
 
+  if (opts?.actionChainEnabled === true) {
+    defs.push({
+      name: "run_action_chain",
+      description:
+        "调用实验性「行动链快决策插件」在已连接电脑上以极低延迟闭环执行多步原生桌面（或可选浏览器）操作。" +
+        "只需传入 2 个核心参数：`goal`（目标字符串或含 objective / doneCriteria / antiCriteria / verifyExpect / textSlots / safetyPolicy 的结构化目标）与 `actions`（由你按当前任务动态编排的声明式动作词表，支持 desktop_click / desktop_type / desktop_hotkey / desktop_scroll / desktop_drag / desktop_focus_app / desktop_zoom_region / desktop_wait_stable / batch 等原语及原子 microBatch；省略时自动使用内置桌面动作集）。" +
+        "插件内置 4 级桌面定位（AX 剪枝 Top-23 → Auto-SoM → 像素定位 → 粗网格吸附）、双相帧差早退、Mouse Wins 人工优先及高风险安全拦截；遇到密码框/支付/删除会直接返回 [HANDOFF_RECOMMENDED] 转交人工，绝不越权点击。",
+      input_schema: {
+        type: "object",
+        properties: {
+          goal: {
+            description:
+              "任务目标：可传简短目标字符串，或结构化对象 { objective, doneCriteria?, antiCriteria?, verifyExpect?, textSlots?, maxSteps?, maxWallMs?, safetyPolicy? }。",
+          },
+          actions: {
+            type: "array",
+            description:
+              "调用方动态编排的声明式动作链词表（ActionChainActionDef[]，省略时使用内置原生桌面动作集）。",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", description: "唯一动作 ID（如 click_export / fill_and_submit）" },
+                kind: { type: "string", enum: [...ACTION_CHAIN_ACTION_KINDS] },
+                label: { type: "string", description: "供决策模型理解的动作短标签" },
+                description: { type: "string", description: "可选详细说明" },
+                targetMode: { type: "string", enum: [...ACTION_CHAIN_TARGET_MODES] },
+                slotKey: { type: "string", description: "关联 goal.textSlots 中的填表槽位键名" },
+                key: { type: "string", description: "按键名（如 Return / Tab / s / c / v）" },
+                modifiers: { type: "array", items: { type: "string" }, description: "修饰键（Meta / Control / Alt / Shift）" },
+                text: { type: "string", description: "固定输入文本（含中文自动走透明无损剪贴板事务）" },
+                appName: { type: "string", description: "目标应用名称" },
+                scrollDelta: { type: "object", properties: { dx: { type: "number" }, dy: { type: "number" } } },
+                dragDelta: { type: "object", properties: { dx: { type: "number" }, dy: { type: "number" } } },
+                waitMs: { type: "number" },
+                microBatch: {
+                  type: "array",
+                  description: "原子微批子步骤数组（1..8 步，一次闭环执行完并帧差早退）",
+                  items: { type: "object" },
+                },
+                risky: { type: "boolean", description: "高风险动作标记（触发人工确认移交）" },
+              },
+              required: ["id", "kind", "label"],
+            },
+          },
+          target: {
+            type: "object",
+            description: "可选目标表面（默认 mode='desktop'；可指定 appName / windowId）。",
+            properties: {
+              mode: { type: "string", enum: ["desktop", "browser"] },
+              appName: { type: "string" },
+              windowId: { type: "string" },
+            },
+          },
+          device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
+          confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
+        },
+        required: ["goal"],
+      },
+    });
+  }
+
   return defs;
 }
 
-export function pluginPromptHints(plugins: AssistantPluginMap): string {
+export function pluginPromptHints(
+  plugins: AssistantPluginMap,
+  opts?: { actionChainEnabled?: boolean },
+): string {
   const parts: string[] = [];
   if (plugins.browser) parts.push("browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包：登录/验证码必 handoff，不绕过）");
   if (plugins.workspace) parts.push("inspect_workspace（代码与 Git 只读巡检）");
   if (plugins.webfetch) parts.push("web_search / fetch_webpage（全网实时搜索与公开网页阅读）");
   if (plugins.webhooks) parts.push("webhook_*（自定义 Webhook 工具）");
+  if (opts?.actionChainEnabled) {
+    parts.push("run_action_chain（实验性行动链快决策插件：两参数 goal + actions 快速执行多步原生桌面任务，遇高风险/密码/人工接管立即返回 [HANDOFF_RECOMMENDED]）");
+  }
   return parts.length ? `\n\n## 已启用的扩展工具包\n${parts.join("；")}。` : "";
 }
 
@@ -655,6 +736,8 @@ export interface PluginExecDeps {
   fetchImpl?: typeof fetch;
   lookup?: LookupFn;
   webSearchConfig?: WebSearchConfig;
+  actionChainEnabled?: boolean;
+  actionChainBackend?: DecisionBackendConfig | null;
 }
 
 const OWNER_BROWSER_DELEGATION_RE =
@@ -1129,6 +1212,80 @@ export async function executePluginTool(
     return {
       out: `Webhook「${hook.name}」已响应（HTTP ${res.status}）：${res.text.slice(0, 2000)}`,
       step: `触发了 ${hook.name}`,
+    };
+  }
+
+  if (name === "run_action_chain") {
+    if (deps.actionChainEnabled !== true) {
+      throw new Error("行动链快决策插件（实验性）未开启，请先在「设置 › 实验性功能」启用");
+    }
+    const rawParams: ActionChainRunParams = {
+      goal: input.goal as ActionChainRunParams["goal"],
+      ...(input.actions !== undefined ? { actions: input.actions as ActionChainRunParams["actions"] } : {}),
+      ...(input.target !== undefined ? { target: input.target as ActionChainRunParams["target"] } : {}),
+      ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
+    };
+    const normalized = validateAndNormalizeActionChainParams(rawParams);
+    // Security invariant: an LLM tool caller may strengthen safety (additive extraRiskKeywords),
+    // but may NEVER disable or weaken core desktop safety gates or inject allowDestructive=true.
+    const hardenedActions = normalized.actions.map((act) => {
+      const { allowDestructive: _stripped, ...safeAct } = act;
+      return safeAct;
+    });
+    const hardenedParams: ActionChainRunParams = {
+      goal: {
+        objective: normalized.goal.objective,
+        doneCriteria: normalized.goal.doneCriteria,
+        antiCriteria: normalized.goal.antiCriteria,
+        ...(normalized.goal.verifyExpect ? { verifyExpect: normalized.goal.verifyExpect } : {}),
+        textSlots: normalized.goal.textSlots,
+        maxSteps: normalized.budgets.maxSteps,
+        maxWallMs: normalized.budgets.maxWallMs,
+        safetyPolicy: {
+          blockDestructive: true,
+          allowDestructive: false,
+          blockPayment: true,
+          blockAuthOrPassword: true,
+          blockExternalSend: true,
+          requireWindowFocusMatch: true,
+          mouseWinsAbort: true,
+          restoreCursorOnDone: normalized.goal.safetyPolicy.restoreCursorOnDone,
+          extraRiskKeywords: normalized.goal.safetyPolicy.extraRiskKeywords,
+        },
+      },
+      actions: hardenedActions,
+      target: normalized.target,
+      ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
+      budgets: normalized.budgets,
+    };
+    const id = deps.resolveDevice(input.device);
+    const gate = deps.requireConfirm(
+      `action_chain:${id}:${normalized.goal.objective.slice(0, 48)}`,
+      `在「${deps.deviceName(id)}」上执行行动链任务：${normalized.goal.objective.slice(0, 80)}`,
+      input.confirmed === true,
+    );
+    if (gate) return { out: gate, step: "等确认执行行动链" };
+
+    const rpcTimeoutMs = Math.max(30_000, normalized.budgets.maxWallMs + 10_000);
+    const res = await deps.callHost<ActionChainRunResult>(
+      id,
+      "actionChain.run",
+      hardenedParams as unknown as Record<string, unknown>,
+      rpcTimeoutMs,
+    );
+
+    const lines = [
+      `状态：${res.status}${res.handoffSignal ? ` ${res.handoffSignal}` : res.status === "handoff_required" ? ` ${ACTION_CHAIN_HANDOFF_SIGNAL}` : ""}`,
+      `结论：${res.summary}`,
+      `步数：${res.stepsExecuted} 步 · 耗时：${Math.round(res.elapsedMs)} ms` +
+        (res.metrics ? `（观测 P50 ${res.metrics.observeP50Ms}ms / 决策 P50 ${res.metrics.decisionP50Ms}ms / 稳定早退 ${res.metrics.earlyExitSettles} 次）` : ""),
+      res.finalApp || res.finalWindowTitle ? `当前窗口：${res.finalApp ?? ""} ${res.finalWindowTitle ?? ""}`.trim() : "",
+      res.reason ? `原因码：${res.reason}` : "",
+    ].filter(Boolean);
+
+    return {
+      out: lines.join("\n").slice(0, MAX_OUTPUT_CHARS),
+      step: res.status === "handoff_required" ? "行动链触发人工移交" : `执行行动链（${res.stepsExecuted} 步）`,
     };
   }
 

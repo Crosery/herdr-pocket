@@ -28,6 +28,8 @@ import {
   normalizeTeaHouseEnabled,
   noticeIdentity,
   sanitizeAssistantBusyLabel,
+  sanitizeDecisionBackendConfig,
+  type DecisionBackendConfig,
   type LiveAvatarRigConfigV1,
   type AcpPromptStreamEvent,
   type Agent,
@@ -360,6 +362,8 @@ const SETTING_AGENT_ICON_THEME = "agent_icon_theme";
 const SETTING_LIVE_AVATAR_DIY_ENABLED = "live_avatar_diy_enabled";
 const SETTING_LIVE_AVATAR_RIG = "live_avatar_rig";
 const SETTING_TEA_HOUSE_ENABLED = "assistant.tea_house_enabled";
+const SETTING_ACTION_CHAIN_ENABLED = "assistant.action_chain_enabled";
+const SETTING_ACTION_CHAIN_BACKEND = "assistant.action_chain_backend";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -1650,6 +1654,8 @@ export class Assistant {
     const rawLiveRig = this.store.getSetting(SETTING_LIVE_AVATAR_RIG);
     const liveAvatarRig = rawLiveRig !== undefined ? normalizeLiveAvatarRigConfig(rawLiveRig) : undefined;
     const teaHouseEnabled = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
+    const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
+    const actionChainBackend = sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND));
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1661,6 +1667,8 @@ export class Assistant {
       ...(liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled } : {}),
       ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
       ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
+      ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(actionChainBackend ? { actionChainBackend } : {}),
     };
   }
 
@@ -1685,6 +1693,8 @@ export class Assistant {
       liveAvatarDiyEnabled?: boolean;
       liveAvatarRig?: LiveAvatarRigConfigV1 | null;
       teaHouseEnabled?: boolean;
+      actionChainEnabled?: boolean;
+      actionChainBackend?: DecisionBackendConfig | null;
     },
     by: string,
   ): AssistantSettings {
@@ -1801,6 +1811,30 @@ export class Assistant {
           this.event({ kind: "settings", msg: `teaHouseEnabled changed ${before ?? false} -> ${nextTea} (by ${by})` });
           appearanceChanged = true;
         }
+      }
+    }
+    if (typeof patch.actionChainEnabled === "boolean") {
+      const before = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
+      this.store.putSetting(SETTING_ACTION_CHAIN_ENABLED, patch.actionChainEnabled);
+      if (before !== patch.actionChainEnabled) {
+        this.event({
+          kind: "settings",
+          msg: `actionChainEnabled changed ${before ? "on" : "off"} -> ${patch.actionChainEnabled ? "on" : "off"} (by ${by})`,
+        });
+        appearanceChanged = true;
+      }
+    }
+    if (patch.actionChainBackend !== undefined) {
+      const before = sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND));
+      const nextBackend =
+        patch.actionChainBackend === null ? null : sanitizeDecisionBackendConfig(patch.actionChainBackend);
+      this.store.putSetting(SETTING_ACTION_CHAIN_BACKEND, nextBackend);
+      if (JSON.stringify(before) !== JSON.stringify(nextBackend)) {
+        this.event({
+          kind: "settings",
+          msg: `actionChainBackend updated (${nextBackend?.provider ?? "none"}, by ${by})`,
+        });
+        appearanceChanged = true;
       }
     }
     const nextSettings = this.settings();
@@ -2636,12 +2670,16 @@ export class Assistant {
       : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const { block: memoryPromptBlock, memoryContext } = this.buildUserMemoryPrompt(currentUserQuery, recordRecall, opts.occasion);
+    const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
       memoryPromptBlock +
-      pluginPromptHints(plugins) +
+      pluginPromptHints(plugins, { actionChainEnabled }) +
       goalPromptBlock;
-    const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
+    const allTools = [
+      ...filterBuiltinToolsByPlugins(TOOLS, plugins),
+      ...pluginToolDefs(plugins, webhooks, { actionChainEnabled }),
+    ];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
     let rounds = resolveTurnRoundBudget({
       occasion: opts.occasion,
@@ -4492,6 +4530,8 @@ export class Assistant {
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
           webhooks: this.storedWebhooks(),
+          actionChainEnabled: this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true,
+          actionChainBackend: sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)),
           webSearchConfig: this.opts.webSearch?.(),
           resolveDevice: (ref) => this.resolveDevice(ref),
           deviceName: (id) => this.deviceName(id),

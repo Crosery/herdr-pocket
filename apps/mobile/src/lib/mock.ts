@@ -2169,6 +2169,8 @@ let assistantAgentIconTheme: string | undefined;
 let assistantLiveAvatarDiyEnabled: boolean | undefined;
 let assistantLiveAvatarRig: LiveAvatarRigConfigV1 | null | undefined;
 let assistantTeaHouseEnabled: boolean | undefined;
+let assistantActionChainEnabled = false;
+let assistantActionChainBackend: AssistantSettings["actionChainBackend"] = null;
 let assistantSink: AssistantSink | null = null;
 
 function aid(prefix: string) {
@@ -2203,6 +2205,8 @@ function demoState(): AssistantState {
       ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
       ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
       ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
+      ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
     },
   };
 }
@@ -2328,6 +2332,8 @@ export const mockAssistant = {
       ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
       ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
       ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
+      ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
     };
   },
   setAppearanceSettings(patch: {
@@ -2356,6 +2362,8 @@ export const mockAssistant = {
       ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
       ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
       ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
+      ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
     };
   },
   setTeaHouseEnabled(enabled: boolean): AssistantSettings {
@@ -2372,6 +2380,34 @@ export const mockAssistant = {
       ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
       ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
       teaHouseEnabled: assistantTeaHouseEnabled,
+      ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
+    };
+  },
+  setActionChainSettings(patch: {
+    actionChainEnabled?: boolean;
+    actionChainBackend?: AssistantSettings["actionChainBackend"];
+  }): AssistantSettings {
+    if (typeof patch.actionChainEnabled === "boolean") {
+      assistantActionChainEnabled = patch.actionChainEnabled;
+    }
+    if (patch.actionChainBackend !== undefined) {
+      assistantActionChainBackend = patch.actionChainBackend ? { ...patch.actionChainBackend } : null;
+    }
+    const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
+    return {
+      confirm: assistantConfirm,
+      ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
+      ...(assistantWebhooks?.length ? { webhooks: assistantWebhooks.map((w) => ({ ...w })) } : {}),
+      ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
+      ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
+      ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+      ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
+      ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
+      ...(assistantTeaHouseEnabled !== undefined ? { teaHouseEnabled: assistantTeaHouseEnabled } : {}),
+      ...(assistantActionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(assistantActionChainBackend ? { actionChainBackend: { ...assistantActionChainBackend } } : {}),
     };
   },
 };

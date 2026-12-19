@@ -4085,6 +4085,8 @@ export const mockApi = {
       ...(cur.liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: cur.liveAvatarDiyEnabled } : {}),
       ...(cur.liveAvatarRig !== undefined ? { liveAvatarRig: cur.liveAvatarRig } : {}),
       ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
+      ...(cur.actionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(cur.actionChainBackend ? { actionChainBackend: { ...cur.actionChainBackend } } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4128,6 +4130,10 @@ export const mockApi = {
         : cur.liveAvatarRig;
     const nextTeaHouseEnabled =
       typeof patch.teaHouseEnabled === "boolean" ? patch.teaHouseEnabled : cur.teaHouseEnabled;
+    const nextActionChainEnabled =
+      typeof patch.actionChainEnabled === "boolean" ? patch.actionChainEnabled : Boolean(cur.actionChainEnabled);
+    const nextActionChainBackend =
+      patch.actionChainBackend !== undefined ? patch.actionChainBackend : cur.actionChainBackend;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4141,6 +4147,8 @@ export const mockApi = {
         ...(nextLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: nextLiveAvatarDiyEnabled } : {}),
         ...(nextLiveAvatarRig !== undefined ? { liveAvatarRig: nextLiveAvatarRig } : {}),
         ...(nextTeaHouseEnabled !== undefined ? { teaHouseEnabled: nextTeaHouseEnabled } : {}),
+        ...(nextActionChainEnabled ? { actionChainEnabled: true } : {}),
+        ...(nextActionChainBackend ? { actionChainBackend: { ...nextActionChainBackend } } : {}),
       },
     };
     return mockApi.assistantSettings();
