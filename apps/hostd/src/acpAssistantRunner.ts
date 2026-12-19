@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ACP_PROBE_TIMEOUT_MS, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
@@ -124,6 +124,14 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 export const ACP_CLI_MODEL_FALLBACK_TIMEOUT_MS = 10_000;
 /** Max stdout bytes buffered for native CLI model-list fallbacks (supports 500+ verbose JSON entries). */
 export const ACP_CLI_MODEL_FALLBACK_MAX_BYTES = 8 * 1024 * 1024;
+/** Windows `CreateProcessW` hard command-line limit (chars, including NUL terminator). */
+export const WINDOWS_CREATE_PROCESS_MAX_CMDLINE_CHARS = 32_767;
+/** Subdirectory under `os.tmpdir()` storing content-addressed built-in ACP bridge `.cjs` scripts. */
+export const BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME = "herdr-pocket-acp-bridge";
+/** Leading SHA-256 hex digest length (64 bits) naming each content-addressed bridge file. */
+export const BUILTIN_ACP_BRIDGE_HASH_HEX_LEN = 16;
+/** Lower bound on default probe concurrency so a single hanging probe cannot stall discovery. */
+const ACP_MIN_PROBE_CONCURRENCY = 2;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
 const ACP_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
@@ -336,11 +344,147 @@ function findTrustedExecutable(bin: string, env: NodeJS.ProcessEnv, includeDefau
     });
 }
 
-function resolveHarnessExecutable(
+/**
+ * Selects the default bounded probe pool concurrency for the current host.
+ * On Windows, spawning 6 simultaneous `node.exe` probe processes on a low-core VM
+ * causes severe CPU and AV-scanner contention; capping by logical CPU count (floor 2)
+ * prevents startup starvation while keeping non-Windows defaults unchanged.
+ */
+export function resolveDefaultProbeConcurrency(
+  platform: NodeJS.Platform = process.platform,
+  parallelism: number = availableParallelism(),
+): number {
+  const safeParallelism = Number.isFinite(parallelism) ? Math.floor(parallelism) : ACP_MIN_PROBE_CONCURRENCY;
+  return platform === "win32"
+    ? Math.min(ACP_DEFAULT_LIMITS.maxProbeConcurrency, Math.max(ACP_MIN_PROBE_CONCURRENCY, safeParallelism))
+    : ACP_DEFAULT_LIMITS.maxProbeConcurrency;
+}
+
+const BUILTIN_ACP_BRIDGE_BYTES = Buffer.from(BUILTIN_CLI_ACP_BRIDGE_JS, "utf8");
+const BUILTIN_ACP_BRIDGE_SHA256_PREFIX = createHash("sha256")
+  .update(BUILTIN_ACP_BRIDGE_BYTES)
+  .digest("hex")
+  .slice(0, BUILTIN_ACP_BRIDGE_HASH_HEX_LEN);
+const BUILTIN_ACP_BRIDGE_FILENAME = `builtin-acp-bridge-${BUILTIN_ACP_BRIDGE_SHA256_PREFIX}.cjs`;
+const materializedBridgeCache = new Map<string, string>();
+
+function hasValidMaterializedBridge(scriptPath: string): boolean {
+  try {
+    const stat = statSync(scriptPath);
+    return stat.isFile() && stat.size === BUILTIN_ACP_BRIDGE_BYTES.length;
+  } catch {
+    return false;
+  }
+}
+
+function hasExactMaterializedBridge(scriptPath: string): boolean {
+  try {
+    const stat = statSync(scriptPath);
+    if (!stat.isFile() || stat.size !== BUILTIN_ACP_BRIDGE_BYTES.length) return false;
+    return readFileSync(scriptPath).equals(BUILTIN_ACP_BRIDGE_BYTES);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Materializes `BUILTIN_CLI_ACP_BRIDGE_JS` to a content-addressed `.cjs` script under
+ * `baseTmpDir` (default `os.tmpdir()`) so spawning built-in bridges stays far below
+ * Windows's 32,767-char `CreateProcessW` command-line limit. Uses atomic temp-file
+ * write + rename and tolerates concurrent writers racing onto the same target path.
+ */
+export function materializeBuiltinAcpBridgeScript(baseTmpDir?: string): string {
+  const baseDir = resolve(baseTmpDir ?? tmpdir());
+  const cachedPath = materializedBridgeCache.get(baseDir);
+  if (cachedPath && hasValidMaterializedBridge(cachedPath)) {
+    return cachedPath;
+  }
+
+  const cacheDir = join(baseDir, BUILTIN_ACP_BRIDGE_CACHE_DIR_NAME);
+  const scriptPath = join(cacheDir, BUILTIN_ACP_BRIDGE_FILENAME);
+  if (hasExactMaterializedBridge(scriptPath)) {
+    remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
+    return scriptPath;
+  }
+
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  const tmpPath = join(cacheDir, `.${BUILTIN_ACP_BRIDGE_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmpPath, BUILTIN_ACP_BRIDGE_BYTES, { mode: 0o600 });
+    renameSync(tmpPath, scriptPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    // On Windows, concurrent renameSync onto an existing or AV-scanned target can throw
+    // EEXIST/EPERM/EACCES/EBUSY even after another writer atomically materialized it.
+    if (
+      (code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+      (hasExactMaterializedBridge(scriptPath) || hasValidMaterializedBridge(scriptPath))
+    ) {
+      remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
+      return scriptPath;
+    }
+    throw err;
+  }
+
+  remember(materializedBridgeCache, baseDir, scriptPath, ACP_DEFAULT_LIMITS.maxCacheEntries);
+  return scriptPath;
+}
+
+export interface ResolvedHarnessExecutable {
+  bin: string;
+  args: string[];
+  displayCommand: string;
+  displayArgs: string[];
+}
+
+interface PreparedHarnessLaunch {
+  resolved: ResolvedHarnessExecutable;
+  env: NodeJS.ProcessEnv;
+}
+
+function finalizeHarnessLaunchEnv(
+  config: AcpHarnessConfig,
+  deps: AcpRunnerDeps,
+  baseEnv: NodeJS.ProcessEnv,
+  resolved: ResolvedHarnessExecutable,
+  probe: boolean,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!deps.spawn) {
+    // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
+    const existingDirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
+    const includeSystemBins = deps.env === undefined;
+    const extraDirs = includeSystemBins
+      ? [dirname(process.execPath), ...commonBins(env.HOME).filter(isAbsolute)]
+      : [dirname(process.execPath)];
+    env.PATH = [...new Set([...existingDirs, ...extraDirs.filter(isAbsolute)])].join(delimiter);
+  }
+  if (config.id === "gemini" && env.GEMINI_API_KEY && !env.GOOGLE_CLOUD_PROJECT) {
+    env.GOOGLE_CLOUD_PROJECT = "";
+  }
+  if (config.id === "antigravity" && !env.AGY_CLI_DISABLE_AUTO_UPDATE) {
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  }
+  if (config.id === "omp" && !env.PI_NO_PTY) {
+    env.PI_NO_PTY = "1";
+  }
+  if (resolved.displayArgs.includes("(builtin-acp)")) {
+    if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
+    else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
+  }
+  return env;
+}
+
+export function resolveHarnessExecutable(
   config: AcpHarnessConfig,
   deps: AcpRunnerDeps,
   env: NodeJS.ProcessEnv,
-): { bin: string; args: string[]; displayCommand: string; displayArgs: string[] } | null {
+): ResolvedHarnessExecutable | null {
   if (deps.spawn) {
     return {
       bin: config.command,
@@ -371,9 +515,10 @@ function resolveHarnessExecutable(
     for (const cliName of config.builtinBridge.cliCandidates) {
       const cliBin = findTrustedExecutable(cliName, env, includeSystemBins);
       if (!cliBin) continue;
+      const scriptPath = materializeBuiltinAcpBridgeScript();
       return {
         bin: process.execPath,
-        args: ["-e", BUILTIN_CLI_ACP_BRIDGE_JS, "--", config.builtinBridge.kind, cliBin],
+        args: [scriptPath, "--", config.builtinBridge.kind, cliBin],
         displayCommand: cliName,
         displayArgs: ["(builtin-acp)"],
       };
@@ -568,31 +713,19 @@ async function launch(
   signal: AbortSignal,
   probe = false,
   system?: string,
+  preResolved?: PreparedHarnessLaunch,
 ): Promise<{ wire: AcpWire; injectedSystem?: string; cleanup?: () => void }> {
-  const env = buildOmpChildEnv(deps.env ?? process.env);
-  if (!deps.spawn) {
-    // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
-    const existingDirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
-    const includeSystemBins = deps.env === undefined;
-    const extraDirs = includeSystemBins
-      ? [dirname(process.execPath), ...commonBins(env.HOME).filter(isAbsolute)]
-      : [dirname(process.execPath)];
-    env.PATH = [...new Set([...existingDirs, ...extraDirs.filter(isAbsolute)])].join(delimiter);
-  }
-  if (config.id === "gemini" && env.GEMINI_API_KEY && !env.GOOGLE_CLOUD_PROJECT) {
-    env.GOOGLE_CLOUD_PROJECT = "";
-  }
-  if (config.id === "antigravity" && !env.AGY_CLI_DISABLE_AUTO_UPDATE) {
-    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  }
-  if (config.id === "omp" && !env.PI_NO_PTY) {
-    env.PI_NO_PTY = "1";
-  }
-  const resolved = resolveHarnessExecutable(config, deps, env);
-  if (!resolved) throw new Failure("harness_unavailable");
-  if (resolved.displayArgs.includes("(builtin-acp)")) {
-    if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
-    else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
+  let env: NodeJS.ProcessEnv;
+  let resolved: ResolvedHarnessExecutable;
+  if (preResolved) {
+    env = preResolved.env;
+    resolved = preResolved.resolved;
+  } else {
+    const baseEnv = buildOmpChildEnv(deps.env ?? process.env);
+    const maybeResolved = resolveHarnessExecutable(config, deps, baseEnv);
+    if (!maybeResolved) throw new Failure("harness_unavailable");
+    resolved = maybeResolved;
+    env = finalizeHarnessLaunchEnv(config, deps, baseEnv, resolved, probe);
   }
   // Catalog probes do not authorize a project. Only prepare a real, selected session.
   if (signal.aborted) throw new Failure("cancelled");
@@ -1587,7 +1720,11 @@ export class AcpAssistantRunner {
   constructor(deps: AcpRunnerDeps = {}) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
-    this.limits = { ...ACP_DEFAULT_LIMITS, ...deps.limits };
+    this.limits = {
+      ...ACP_DEFAULT_LIMITS,
+      ...deps.limits,
+      maxProbeConcurrency: deps.limits?.maxProbeConcurrency ?? resolveDefaultProbeConcurrency(),
+    };
     for (const [key, value] of Object.entries(this.limits)) {
       const min = ["maxQueue", "maxProbeQueue", "cooldownMs", "catalogTtlMs", "idleMs", "failedProbeTtlMs", "transientProbeTtlMs"].includes(key) ? 0 : 1;
       if (!Number.isSafeInteger(value) || value < min || value > MAX_TIMER_MS) throw new Failure("invalid_request");
@@ -1736,7 +1873,10 @@ export class AcpAssistantRunner {
             })
             .catch((err) => {
               if (controller.signal.aborted && controller.signal.reason instanceof Failure) {
-                throw controller.signal.reason;
+                const errReason = reasonOf(err);
+                if (errReason === "cancelled" || errReason === "closed" || errReason === "process_exit") {
+                  throw controller.signal.reason;
+                }
               }
               throw err;
             })
@@ -1809,24 +1949,24 @@ export class AcpAssistantRunner {
       id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
       available: false, supportsModelSelect: false, supportsSessionResume: false,
     };
-    let resolvedForFallback: { bin: string; displayArgs: string[] } | null = null;
+    const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
+    const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
+    if (!resolved) {
+      info.probeStatus = "missing_binary";
+      info.probeError = "harness_unavailable";
+      if (!this.closing) remember(this.catalog, key, { info, expires: this.now() + this.limits.failedProbeTtlMs }, this.limits.maxCacheEntries);
+      return structuredClone(info);
+    }
     if (!this.deps.spawn) {
-      const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
-      const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
-      if (!resolved) {
-        info.probeStatus = "missing_binary";
-        info.probeError = "harness_unavailable";
-        if (!this.closing) remember(this.catalog, key, { info, expires: this.now() + this.limits.failedProbeTtlMs }, this.limits.maxCacheEntries);
-        return structuredClone(info);
-      }
       info.command = resolved.displayCommand;
       info.args = resolved.displayArgs;
-      resolvedForFallback = { bin: resolved.bin, displayArgs: resolved.displayArgs };
     }
+    const launchEnv = finalizeHarnessLaunchEnv(config, this.deps, preEnv, resolved, true);
+    const preResolved: PreparedHarnessLaunch = { resolved, env: launchEnv };
     const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
     let sessionOpenTransientFailure = false;
     const probe = this.scheduleProbe(probeBudgetMs, async (signal) => {
-      const launched = await launch(config, cwd, this.deps, this.limits, signal, true);
+      const launched = await launch(config, cwd, this.deps, this.limits, signal, true, undefined, preResolved);
       const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
       try {
         await session.initialize(signal, probeBudgetMs);
@@ -1876,17 +2016,12 @@ export class AcpAssistantRunner {
           !info.authRequired &&
           models.length === 0 &&
           !this.deps.spawn &&
-          resolvedForFallback &&
-          !resolvedForFallback.displayArgs.includes("(builtin-acp)")
+          !resolved.displayArgs.includes("(builtin-acp)")
         ) {
-          const fallbackEnv = buildOmpChildEnv(this.deps.env ?? process.env);
-          if (config.id === "antigravity" && !fallbackEnv.AGY_CLI_DISABLE_AUTO_UPDATE) {
-            fallbackEnv.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-          }
           const cliFallback = await probeCliModelsFallback(
             config,
-            resolvedForFallback.bin,
-            fallbackEnv,
+            resolved.bin,
+            launchEnv,
             signal,
             this.limits.maxModels,
           ).catch(() => []);

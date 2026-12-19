@@ -2,8 +2,10 @@
  * Zero-dependency stdio ACP v1 (JSON-RPC 2.0) bridge for local coding-agent CLIs
  * (`claude`, `codex`, `pi`) when standalone `*-acp` adapter packages are not installed.
  *
- * Spawned via `[process.execPath, "-e", BUILTIN_CLI_ACP_BRIDGE_JS, "--", bridgeKind, cliBinPath]`
- * with `shell: false`, speaking strict newline-delimited JSON-RPC 2.0 on stdin/stdout.
+ * Spawned via `[process.execPath, materializedBridgeCjsPath, "--", bridgeKind, cliBinPath]`
+ * (materialized to a content-addressed `.cjs` file to stay well under Windows's 32,767-char
+ * `CreateProcessW` command-line limit) with `shell: false`, speaking strict newline-delimited
+ * JSON-RPC 2.0 on stdin/stdout.
  */
 
 import { existsSync, readFileSync } from "node:fs";
