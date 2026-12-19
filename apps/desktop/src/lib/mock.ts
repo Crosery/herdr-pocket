@@ -16,6 +16,7 @@ import {
   findModelOptionForModel,
   getRewindCapabilityInfo,
   inferModelThinkingLevels,
+  normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSwitchHarness,
   normalizeSyncedAgentIconThemeId,
@@ -4081,6 +4082,8 @@ export const mockApi = {
       ...(cur.customName !== undefined ? { customName: cur.customName } : {}),
       ...(cur.statusIndicatorSkin !== undefined ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
       ...(cur.agentIconTheme !== undefined ? { agentIconTheme: cur.agentIconTheme } : {}),
+      ...(cur.liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: cur.liveAvatarDiyEnabled } : {}),
+      ...(cur.liveAvatarRig !== undefined ? { liveAvatarRig: cur.liveAvatarRig } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4114,6 +4117,14 @@ export const mockApi = {
       patch.agentIconTheme !== undefined
         ? (normalizeSyncedAgentIconThemeId(patch.agentIconTheme) ?? cur.agentIconTheme)
         : cur.agentIconTheme;
+    const nextLiveAvatarDiyEnabled =
+      typeof patch.liveAvatarDiyEnabled === "boolean"
+        ? patch.liveAvatarDiyEnabled
+        : cur.liveAvatarDiyEnabled;
+    const nextLiveAvatarRig =
+      patch.liveAvatarRig !== undefined
+        ? (normalizeLiveAvatarRigConfig(patch.liveAvatarRig) ?? cur.liveAvatarRig)
+        : cur.liveAvatarRig;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4124,6 +4135,8 @@ export const mockApi = {
         ...(nextCustomName !== undefined ? { customName: nextCustomName } : {}),
         ...(nextStatusSkin !== undefined ? { statusIndicatorSkin: nextStatusSkin } : {}),
         ...(nextAgentIconTheme !== undefined ? { agentIconTheme: nextAgentIconTheme } : {}),
+        ...(nextLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: nextLiveAvatarDiyEnabled } : {}),
+        ...(nextLiveAvatarRig !== undefined ? { liveAvatarRig: nextLiveAvatarRig } : {}),
       },
     };
     return mockApi.assistantSettings();

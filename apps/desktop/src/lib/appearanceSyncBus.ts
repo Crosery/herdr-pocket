@@ -1,10 +1,12 @@
-import type { StatusIndicatorSkin } from "@herdr-pocket/protocol";
+import type { LiveAvatarRigConfigV1, StatusIndicatorSkin } from "@herdr-pocket/protocol";
 
 export interface GlobalAppearanceSyncPatch {
   avatarId?: string;
   customName?: string;
   statusIndicatorSkin?: StatusIndicatorSkin;
   agentIconTheme?: string;
+  liveAvatarDiyEnabled?: boolean;
+  liveAvatarRig?: LiveAvatarRigConfigV1 | null;
 }
 
 export interface GlobalAppearanceSyncEmitOptions {

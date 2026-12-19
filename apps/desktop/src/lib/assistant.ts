@@ -2,6 +2,7 @@ import {
   ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   STATUS_INDICATOR_SKINS,
+  normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
@@ -55,6 +56,8 @@ import {
   hasAssistantAvatarOption,
   setAssistantAvatarId,
   setAssistantCustomName,
+  setLiveAvatarDiyEnabled,
+  setLiveAvatarRig,
 } from "./assistantAvatarStore";
 import { getActiveToken, restRequest } from "./relay";
 import {
@@ -94,6 +97,10 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
       ? normalizeStatusIndicatorSkin(s.statusIndicatorSkin)
       : undefined;
   const agentIconTheme = normalizeSyncedAgentIconThemeId(s?.agentIconTheme);
+  const liveAvatarDiyEnabled =
+    typeof s?.liveAvatarDiyEnabled === "boolean" ? s.liveAvatarDiyEnabled : undefined;
+  const liveAvatarRig =
+    s?.liveAvatarRig !== undefined ? normalizeLiveAvatarRigConfig(s.liveAvatarRig) : undefined;
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -102,6 +109,8 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(customName !== undefined ? { customName } : {}),
     ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
     ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
+    ...(liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled } : {}),
+    ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
   };
 }
 
@@ -237,6 +246,16 @@ export function applySyncedAppearanceSettings(
     return false;
   }
 
+  if (typeof settings.liveAvatarDiyEnabled === "boolean") {
+    setLiveAvatarDiyEnabled(settings.liveAvatarDiyEnabled, { fromRemote: true });
+  }
+  if (settings.liveAvatarRig !== undefined) {
+    const syncedRig = normalizeLiveAvatarRigConfig(settings.liveAvatarRig);
+    if (syncedRig !== undefined) {
+      setLiveAvatarRig(syncedRig, { fromRemote: true });
+    }
+  }
+
   const syncedAvatarId = normalizeSyncedAvatarId(settings.avatarId);
   if (syncedAvatarId !== undefined && hasAssistantAvatarOption(syncedAvatarId)) {
     setAssistantAvatarId(syncedAvatarId, { fromRemote: true });
@@ -298,6 +317,13 @@ export async function pushGlobalAppearanceSettings(
     const cleanTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
     if (cleanTheme !== undefined) body.agentIconTheme = cleanTheme;
   }
+  if (typeof patch.liveAvatarDiyEnabled === "boolean") {
+    body.liveAvatarDiyEnabled = patch.liveAvatarDiyEnabled;
+  }
+  if (patch.liveAvatarRig !== undefined) {
+    const cleanRig = normalizeLiveAvatarRigConfig(patch.liveAvatarRig);
+    if (cleanRig !== undefined) body.liveAvatarRig = cleanRig;
+  }
   if (Object.keys(body).length === 0) return;
 
   const pushSeq = ++localAppearanceSyncSeq;
@@ -338,7 +364,9 @@ function scheduleLocalAppearanceSync(
   const hasInstantField =
     patch.avatarId !== undefined ||
     patch.statusIndicatorSkin !== undefined ||
-    patch.agentIconTheme !== undefined;
+    patch.agentIconTheme !== undefined ||
+    patch.liveAvatarDiyEnabled !== undefined ||
+    patch.liveAvatarRig !== undefined;
   const hasCustomName = patch.customName !== undefined;
 
   if (!hasCustomName || hasInstantField || opts?.immediate || patch.customName === "") {

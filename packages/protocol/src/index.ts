@@ -3675,7 +3675,7 @@ export interface AssistantWebhookTool {
 
 export const MAX_SYNCED_AVATAR_ID_LEN = 64;
 export const MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN = 20;
-const SYNCED_AVATAR_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const SYNCED_AVATAR_ID_RE = /^(?:[a-z0-9][a-z0-9_-]{0,63}|live-rig:[a-z0-9][a-z0-9_-]{0,54})$/i;
 
 export function normalizeSyncedAvatarId(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -3703,6 +3703,10 @@ export interface AssistantSettings {
   statusIndicatorSkin?: StatusIndicatorSkin;
   /** Globally synced agent icon theme ID across Desktop, Mobile, and HarmonyOS (default: `"default"`). */
   agentIconTheme?: string;
+  /** Experimental 2.5D pure-white-background dynamic avatar DIY studio flag (default false). */
+  liveAvatarDiyEnabled?: boolean;
+  /** Globally synced 2.5D dynamic avatar rig descriptor (active when `liveAvatarDiyEnabled === true`). */
+  liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
@@ -8704,3 +8708,4 @@ export * from "./restoreSettings.ts";
 export * from "./toolUpdateClient.ts";
 export * from "./toolUpdateMock.ts";
 export * from "./antigravityUserText.ts";
+export * from "./liveAvatar.ts";

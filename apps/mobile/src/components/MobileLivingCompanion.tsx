@@ -29,6 +29,7 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { useIsFocused } from "expo-router";
+import { isLiveAvatarId } from "@herdr-pocket/protocol";
 import { PocketAnimatedImageView } from "../../modules/pocket-native";
 import {
   ASSISTANT_CUSTOM_NAME_MAX_LEN,
@@ -47,6 +48,8 @@ import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
+import { LiveAvatarDiySheet, LiveAvatarPickerSection } from "./LiveAvatarDiySheet";
+import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { PocketSheet } from "./pocket";
 
 const POSTER_BY_PATH: Readonly<Record<string, ImageSourcePropType>> = {
@@ -157,8 +160,13 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const p = usePalette();
   const isFocused = useIsFocused();
   const companionId = useSettings((s) => s.companionId);
+  const lastBuiltInCompanionId = useSettings((s) => s.lastBuiltInCompanionId);
+  const liveAvatarDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
+  const liveAvatarRig = useSettings((s) => s.liveAvatarRig);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
-  const character = useMemo(() => resolveMobileCompanionCharacter(companionId), [companionId]);
+  const liveRigActive = liveAvatarDiyEnabled && isLiveAvatarId(companionId) && liveAvatarRig !== null;
+  const effectiveStaticId = isLiveAvatarId(companionId) ? lastBuiltInCompanionId : companionId;
+  const character = useMemo(() => resolveMobileCompanionCharacter(effectiveStaticId), [effectiveStaticId]);
   const displayName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -324,6 +332,21 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
     () => (Platform.OS === "ios" && PocketAnimatedImageView && !staticOnly && motionClip ? resolveAssetUri(motionClip) : null),
     [motionClip, staticOnly],
   );
+  if (liveRigActive && liveAvatarRig) {
+    return (
+      <LiveDynamicAvatar
+        rig={liveAvatarRig}
+        size={size}
+        mood={mood}
+        busy={busy}
+        staticOnly={staticOnly}
+        onPress={onPress}
+        accessibilityLabel={
+          accessibilityLabel ?? `${displayName}，当前状态：${moodMeta.label}，点按切换助理形象与昵称`
+        }
+      />
+    );
+  }
   const useIosNativeAnimated = Platform.OS === "ios" && PocketAnimatedImageView !== null && nativeAnimatedUri !== null;
   const imgSource = playMotion && motionClip ? motionClip : staticPoster;
   const frameBg = character.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8";
@@ -417,9 +440,14 @@ export function CompanionPickerSheet({
 }) {
   const p = usePalette();
   const companionId = useSettings((s) => s.companionId);
+  const lastBuiltInCompanionId = useSettings((s) => s.lastBuiltInCompanionId);
+  const liveAvatarDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
+  const liveAvatarRig = useSettings((s) => s.liveAvatarRig);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
   const setSettings = useSettings((s) => s.set);
-  const active = resolveMobileCompanionCharacter(companionId);
+  const [diySheetOpen, setDiySheetOpen] = useState(false);
+  const liveRigSelected = liveAvatarDiyEnabled && isLiveAvatarId(companionId) && liveAvatarRig !== null;
+  const active = resolveMobileCompanionCharacter(isLiveAvatarId(companionId) ? lastBuiltInCompanionId : companionId);
   const hasCustomName = Boolean(assistantCustomName.trim());
   const nameSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingNameRef = useRef<string | null>(null);
@@ -540,7 +568,7 @@ export function CompanionPickerSheet({
         {/* Clean nameless 4×2 visual portrait grid */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", rowGap: space.md }}>
           {MOBILE_COMPANION_CHARACTERS.map((char, idx) => {
-            const selected = char.id === active.id;
+            const selected = !liveRigSelected && char.id === active.id;
             const poster = resolveStaticPoster(char.id, "idle");
             return (
               <Pressable
@@ -605,7 +633,23 @@ export function CompanionPickerSheet({
             );
           })}
         </View>
+
+        {liveAvatarDiyEnabled ? (
+          <LiveAvatarPickerSection
+            liveAvatarRig={liveAvatarRig}
+            selected={liveRigSelected}
+            onSelectLiveRig={(rigId) => {
+              Haptics.selectionAsync().catch(() => undefined);
+              setSettings({ companionId: rigId });
+              void pushGlobalAppearanceSettings({ avatarId: rigId });
+            }}
+            onOpenStudio={() => setDiySheetOpen(true)}
+          />
+        ) : null}
       </View>
+      {liveAvatarDiyEnabled && diySheetOpen ? (
+        <LiveAvatarDiySheet visible={diySheetOpen} onDismiss={() => setDiySheetOpen(false)} />
+      ) : null}
     </PocketSheet>
   );
 }

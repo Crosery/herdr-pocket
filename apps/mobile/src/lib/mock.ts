@@ -28,6 +28,7 @@ import {
   type AssistantItem,
   type AssistantSettings,
   type AssistantState,
+  type LiveAvatarRigConfigV1,
   type Reminder,
   type AgentStatus,
   type ConvEvent,
@@ -2165,6 +2166,8 @@ let assistantAvatarId: string | undefined;
 let assistantCustomName: string | undefined;
 let assistantStatusIndicatorSkin: StatusIndicatorSkin | undefined;
 let assistantAgentIconTheme: string | undefined;
+let assistantLiveAvatarDiyEnabled: boolean | undefined;
+let assistantLiveAvatarRig: LiveAvatarRigConfigV1 | null | undefined;
 let assistantSink: AssistantSink | null = null;
 
 function aid(prefix: string) {
@@ -2196,6 +2199,8 @@ function demoState(): AssistantState {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
+      ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
     },
   };
 }
@@ -2318,6 +2323,8 @@ export const mockAssistant = {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
+      ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
     };
   },
   setAppearanceSettings(patch: {
@@ -2325,11 +2332,15 @@ export const mockAssistant = {
     customName?: string;
     statusIndicatorSkin?: StatusIndicatorSkin;
     agentIconTheme?: string;
+    liveAvatarDiyEnabled?: boolean;
+    liveAvatarRig?: LiveAvatarRigConfigV1 | null;
   }): AssistantSettings {
     if (patch.avatarId !== undefined) assistantAvatarId = patch.avatarId;
     if (patch.customName !== undefined) assistantCustomName = patch.customName;
     if (patch.statusIndicatorSkin !== undefined) assistantStatusIndicatorSkin = patch.statusIndicatorSkin;
     if (patch.agentIconTheme !== undefined) assistantAgentIconTheme = patch.agentIconTheme;
+    if (patch.liveAvatarDiyEnabled !== undefined) assistantLiveAvatarDiyEnabled = patch.liveAvatarDiyEnabled;
+    if (patch.liveAvatarRig !== undefined) assistantLiveAvatarRig = patch.liveAvatarRig;
     const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
     return {
       confirm: assistantConfirm,
@@ -2339,6 +2350,8 @@ export const mockAssistant = {
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
       ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
+      ...(assistantLiveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: assistantLiveAvatarDiyEnabled } : {}),
+      ...(assistantLiveAvatarRig !== undefined ? { liveAvatarRig: assistantLiveAvatarRig } : {}),
     };
   },
 };

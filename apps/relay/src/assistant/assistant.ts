@@ -20,12 +20,14 @@ import {
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
+  normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   noticeIdentity,
   sanitizeAssistantBusyLabel,
+  type LiveAvatarRigConfigV1,
   type AcpPromptStreamEvent,
   type Agent,
   type AgentQuotaBar,
@@ -354,6 +356,8 @@ const SETTING_CUSTOM_NAME = "assistant_custom_name";
 const SETTING_STATUS_INDICATOR_SKIN = "status_indicator_skin";
 const VALID_STATUS_INDICATOR_SKINS = new Set<string>(STATUS_INDICATOR_SKINS);
 const SETTING_AGENT_ICON_THEME = "agent_icon_theme";
+const SETTING_LIVE_AVATAR_DIY_ENABLED = "live_avatar_diy_enabled";
+const SETTING_LIVE_AVATAR_RIG = "live_avatar_rig";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -1639,6 +1643,10 @@ export class Assistant {
         ? normalizeStatusIndicatorSkin(rawSkin)
         : undefined;
     const agentIconTheme = normalizeSyncedAgentIconThemeId(this.store.getSetting(SETTING_AGENT_ICON_THEME));
+    const rawLiveDiy = this.store.getSetting(SETTING_LIVE_AVATAR_DIY_ENABLED);
+    const liveAvatarDiyEnabled = typeof rawLiveDiy === "boolean" ? rawLiveDiy : undefined;
+    const rawLiveRig = this.store.getSetting(SETTING_LIVE_AVATAR_RIG);
+    const liveAvatarRig = rawLiveRig !== undefined ? normalizeLiveAvatarRigConfig(rawLiveRig) : undefined;
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1647,6 +1655,8 @@ export class Assistant {
       ...(customName !== undefined ? { customName } : {}),
       ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
       ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
+      ...(liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled } : {}),
+      ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
     };
   }
 
@@ -1668,6 +1678,8 @@ export class Assistant {
       customName?: string;
       statusIndicatorSkin?: StatusIndicatorSkin;
       agentIconTheme?: string;
+      liveAvatarDiyEnabled?: boolean;
+      liveAvatarRig?: LiveAvatarRigConfigV1 | null;
     },
     by: string,
   ): AssistantSettings {
@@ -1744,6 +1756,33 @@ export class Assistant {
         this.store.putSetting(SETTING_AGENT_ICON_THEME, nextTheme);
         if (before !== nextTheme) {
           this.event({ kind: "settings", msg: `agentIconTheme changed ${before ?? "(default)"} -> ${nextTheme} (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (typeof patch.liveAvatarDiyEnabled === "boolean") {
+      const before = this.store.getSetting(SETTING_LIVE_AVATAR_DIY_ENABLED) === true;
+      this.store.putSetting(SETTING_LIVE_AVATAR_DIY_ENABLED, patch.liveAvatarDiyEnabled);
+      if (before !== patch.liveAvatarDiyEnabled) {
+        this.event({
+          kind: "settings",
+          msg: `liveAvatarDiyEnabled changed ${before} -> ${patch.liveAvatarDiyEnabled} (by ${by})`,
+        });
+        appearanceChanged = true;
+      }
+    }
+    if (patch.liveAvatarRig !== undefined) {
+      const nextRig = normalizeLiveAvatarRigConfig(patch.liveAvatarRig);
+      if (nextRig !== undefined) {
+        const beforeRaw = this.store.getSetting(SETTING_LIVE_AVATAR_RIG);
+        const beforeJson = JSON.stringify(beforeRaw ?? null);
+        const nextJson = JSON.stringify(nextRig);
+        this.store.putSetting(SETTING_LIVE_AVATAR_RIG, nextRig);
+        if (beforeJson !== nextJson) {
+          this.event({
+            kind: "settings",
+            msg: `liveAvatarRig updated -> ${nextRig ? nextRig.id : "null"} (by ${by})`,
+          });
           appearanceChanged = true;
         }
       }

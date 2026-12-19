@@ -9,8 +9,10 @@ import {
   Monitor,
   RefreshCw,
   Sparkles,
+  Wand2,
   Waypoints,
 } from "lucide-react";
+import { assistantAvatarStore, setLiveAvatarDiyEnabled } from "../../lib/assistantAvatarStore";
 import { isTauri } from "../../lib/bridge";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { native, type HrpCliStatus } from "../../lib/native";
@@ -37,6 +39,7 @@ export function ExperimentalPane() {
   const openCuOn = Boolean(cfg.plugins?.computerUse);
   const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
   const spaceGroups = cfg.experimental?.spaceGroups !== false;
+  const liveAvatarDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
 
   // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
@@ -239,6 +242,33 @@ export function ExperimentalPane() {
             onCheckedChange={(v) => void handleToggleFlag("experimental.spaceGroups", v, "空间组合")}
             label="空间组合"
             data-testid="exp-space-groups-switch"
+          />
+        </div>
+      </div>
+
+      {/* 5. Experimental 2.5D Dynamic Avatar DIY Studio (default OFF) */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-live-avatar-diy">
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <Wand2 size={15} />
+              <span>动态形象工坊（实验性）</span>
+              <PocketBadge tone={liveAvatarDiyEnabled ? "mint" : "neutral"}>
+                {liveAvatarDiyEnabled ? "已开启" : "已关闭"}
+              </PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              开启后可在助理头像页创建并编辑纯白底 2.5D 实时动态形象，不影响已有头像。
+            </div>
+          </div>
+          <PocketSwitch
+            checked={liveAvatarDiyEnabled}
+            onCheckedChange={(v) => {
+              setLiveAvatarDiyEnabled(v);
+              toast(v ? "已开启「动态形象工坊（实验性）」" : "已关闭「动态形象工坊（实验性）」");
+            }}
+            label="动态形象工坊（实验性）"
+            data-testid="exp-live-avatar-diy-switch"
           />
         </div>
       </div>
