@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef, type ReactNode } from "react";
 import {
   FlatList,
+  Image,
   Keyboard,
   Pressable,
   RefreshControl,
@@ -13,11 +14,18 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import type {
-  TeaDecryptedMessage,
-  TeaInviteKind,
-  TeaPeerView,
-  TeaRoomSummary,
+import {
+  TEA_FALLBACK_DISPLAY_NAME,
+  TEA_MAX_STATUS_LEN,
+  TEA_MAX_TITLE_LEN,
+  TEA_STATUS_PRESETS,
+  normalizeTeaTitle,
+  type TeaDecryptedMessage,
+  type TeaInviteKind,
+  type TeaPeerView,
+  type TeaProfileAvatarId,
+  type TeaPublicIdentity,
+  type TeaRoomSummary,
 } from "@herdr-pocket/protocol";
 import { Card, SendPill } from "./ui";
 import {
@@ -28,36 +36,177 @@ import {
   PocketSpinner,
 } from "./pocket";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
+import { resolveMobileCompanionStaticPoster } from "./MobileLivingCompanion";
+import { useAssistant } from "../lib/assistant";
 import { relTime } from "../lib/format";
 import { useTeaHouse } from "../lib/teaHouse";
 import {
+  TEA_CARD_TEST_IDS,
+  TEA_INVITE_COUNTDOWN_TICK_MS,
+  TEA_INVITE_REUSE_BUFFER_MS,
+  TEA_INVITE_TTL_MINUTES,
+  TEA_MAX_UNREAD_BADGE,
+  TEA_MIN_VAULT_SECRET_LEN,
+  TEA_PROFILE_AVATAR_OPTIONS,
+  buildTeaProfilePatch,
   filterPeersExcludingSelf,
   filterPinnedPeersExcludingSelf,
-  filterTeaRooms,
   formatInviteCountdownMmSs,
   formatTeaClock,
   formatTeaRoomPreview,
   maskTeaVaultSyncKey,
   resolveTeaDmCounterpart,
   resolveTeaDmRoomId,
+  resolveTeaGroupKeyEpoch,
   resolveTeaMonogram,
+  resolveTeaPeerStatusLine,
+  resolveTeaProfileAvatarId,
+  resolveTeaProfileAvatarOption,
   resolveTeaRoomTitle,
-  type TeaRosterFilter,
+  splitTeaRoomsByKind,
 } from "../lib/teaHouseHelpers";
 import { usePalette } from "../theme/theme";
-import { fonts, radius, space } from "../theme/tokens";
-
-const ROSTER_FILTERS: readonly { key: TeaRosterFilter; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "dm", label: "茶友" },
-  { key: "group", label: "茶桌群聊" },
-];
+import { brand, fonts, radius, space } from "../theme/tokens";
 
 export interface MobileTeaHouseViewProps {
   padLeft: number;
   padRight: number;
   bottomPad: number;
   onToast: (message: string) => void;
+}
+
+function TeaAvatar({
+  avatarId,
+  label,
+  size = 44,
+}: {
+  avatarId?: string | null;
+  label: string;
+  size?: number;
+}) {
+  const p = usePalette();
+  const option = resolveTeaProfileAvatarOption(avatarId);
+  const half = size / 2;
+  if (option) {
+    const poster = resolveMobileCompanionStaticPoster(option.id, "idle");
+    const inner = size - 2;
+    return (
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: half,
+          backgroundColor: option.inkPlate ? brand.white : p.accentContainer,
+          borderWidth: 1,
+          borderColor: p.accentBorder,
+          overflow: "hidden",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Image
+          source={poster}
+          resizeMode="cover"
+          fadeDuration={0}
+          style={{ width: inner, height: inner, borderRadius: inner / 2 }}
+        />
+      </View>
+    );
+  }
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: half,
+        backgroundColor: p.accentContainer,
+        borderWidth: 1,
+        borderColor: p.accentBorder,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        style={{
+          fontFamily: fonts.bodyBold,
+          fontSize: Math.round(size * 0.38),
+          color: p.accentText,
+        }}
+      >
+        {resolveTeaMonogram(label)}
+      </Text>
+    </View>
+  );
+}
+
+function TypeCardHeader({
+  icon,
+  title,
+  count,
+  badge,
+  right,
+}: {
+  icon: ComponentProps<typeof MaterialCommunityIcons>["name"];
+  title: string;
+  count?: number;
+  badge?: ReactNode;
+  right?: ReactNode;
+}) {
+  const p = usePalette();
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: space.sm,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+        <View
+          style={{
+            width: 30,
+            height: 30,
+            borderRadius: radius.xs,
+            backgroundColor: p.accentContainer,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.accentBorder,
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+          }}
+        >
+          <MaterialCommunityIcons name={icon} size={17} color={p.accentText} />
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: p.ink, flexShrink: 1 }}
+        >
+          {title}
+        </Text>
+        {typeof count === "number" ? (
+          <View
+            style={{
+              backgroundColor: p.surface2,
+              borderRadius: radius.pill,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+              paddingHorizontal: 7,
+              paddingVertical: 1,
+            }}
+          >
+            <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.muted }}>
+              {String(count)}
+            </Text>
+          </View>
+        ) : null}
+        {badge}
+      </View>
+      {right ? <View style={{ flexShrink: 0 }}>{right}</View> : null}
+    </View>
+  );
 }
 
 export const MobileTeaHouseView = memo(function MobileTeaHouseView({
@@ -68,6 +217,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 }: MobileTeaHouseViewProps) {
   const p = usePalette();
 
+  const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const ready = useTeaHouse((s) => s.ready);
   const initializing = useTeaHouse((s) => s.initializing);
   const vaultLocked = useTeaHouse((s) => s.vaultLocked);
@@ -84,10 +234,24 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const queuedInviteLink = useTeaHouse((s) => s.queuedInviteLink);
   const vaultSyncKey = useTeaHouse((s) => s.vaultSyncKey);
 
-  const [filter, setFilter] = useState<TeaRosterFilter>("all");
   const [refreshing, setRefreshing] = useState(false);
 
-  // Sheet & dialog states
+  // Own profile editor state (strictly decoupled from assistant settings)
+  const [profileNameDraft, setProfileNameDraft] = useState("");
+  const [profileStatusDraft, setProfileStatusDraft] = useState("");
+  const [profileAvatarId, setProfileAvatarId] = useState<TeaProfileAvatarId | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const prevIdentityRef = useRef<TeaPublicIdentity | null>(null);
+  const lastIdentitySigRef = useRef<string>("");
+
+  // Vault sync key inline controls inside「我的账号」& Security Verification Sheet
+  const [vaultImportExpanded, setVaultImportExpanded] = useState(false);
+  const [verifySheetOpen, setVerifySheetOpen] = useState(false);
+  const [pairSecretInput, setPairSecretInput] = useState("");
+  const [revealVaultKey, setRevealVaultKey] = useState(false);
+  const [pairSecretBusy, setPairSecretBusy] = useState(false);
+
+  // Invite & Group sheet/dialog states
   const [inviteSheetOpen, setInviteSheetOpen] = useState(false);
   const [inviteScope, setInviteScope] = useState<{ kind: TeaInviteKind; roomId?: string; roomTitle?: string }>({
     kind: "dm",
@@ -102,43 +266,85 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
   const [creatingGroup, setCreatingGroup] = useState(false);
 
-  const [verifySheetOpen, setVerifySheetOpen] = useState(false);
-  const [pairSecretInput, setPairSecretInput] = useState("");
-  const [revealVaultKey, setRevealVaultKey] = useState(false);
-  const [pairSecretBusy, setPairSecretBusy] = useState(false);
-
   const [leaveConfirmRoom, setLeaveConfirmRoom] = useState<TeaRoomSummary | null>(null);
   const [leavingRoom, setLeavingRoom] = useState(false);
 
-  // Composer state for active room
+  // Composer & scroll refs
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const chatListRef = useRef<FlatList<TeaDecryptedMessage>>(null);
+  const rosterScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const inviteCardYRef = useRef(0);
 
-  // Ephemeral invite countdown clock (runs ONLY while Invite Sheet is open with an active invite).
+  // Hydrate own profile editor from Relay/Engine identity without clobbering unsaved edits.
+  useEffect(() => {
+    if (!identity) {
+      prevIdentityRef.current = null;
+      lastIdentitySigRef.current = "";
+      return;
+    }
+    const sig = `${identity.identityId}|${identity.displayName}|${identity.statusText ?? ""}|${identity.avatarId ?? ""}`;
+    if (sig === lastIdentitySigRef.current) return;
+    const prev = prevIdentityRef.current;
+    const sameIdentity = prev !== null && prev.identityId === identity.identityId;
+    const hadUnsavedEdits =
+      sameIdentity &&
+      buildTeaProfilePatch(prev, {
+        displayName: profileNameDraft,
+        statusText: profileStatusDraft,
+        avatarId: profileAvatarId,
+      }) !== null;
+    if (!hadUnsavedEdits) {
+      setProfileNameDraft(identity.displayName);
+      setProfileStatusDraft(identity.statusText ?? "");
+      setProfileAvatarId(resolveTeaProfileAvatarId(identity.avatarId));
+    }
+    prevIdentityRef.current = identity;
+    lastIdentitySigRef.current = sig;
+  }, [identity, profileNameDraft, profileStatusDraft, profileAvatarId]);
+
+  const activeRoom = useMemo(
+    () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) ?? null : null),
+    [rooms, activeRoomId],
+  );
+
+  // Ephemeral invite countdown clock: zero timers when disabled, when no invite is active,
+  // when neither the roster invite card nor the group invite sheet is visible, or after expiry.
+  const inviteVisible = Boolean(
+    teaHouseEnabled && activeInvite && (activeRoom === null || inviteSheetOpen),
+  );
   const [countdownNow, setCountdownNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!inviteSheetOpen || !activeInvite) return;
-    setCountdownNow(Date.now());
-    const timer = setInterval(() => setCountdownNow(Date.now()), 1_000);
+    if (!inviteVisible || !activeInvite) return;
+    const now = Date.now();
+    setCountdownNow(now);
+    if (now >= activeInvite.invite.expiresAt) return;
+    const timer = setInterval(() => {
+      const tick = Date.now();
+      setCountdownNow(tick);
+      if (tick >= activeInvite.invite.expiresAt) {
+        clearInterval(timer);
+      }
+    }, TEA_INVITE_COUNTDOWN_TICK_MS);
     return () => clearInterval(timer);
-  }, [inviteSheetOpen, activeInvite]);
+  }, [inviteVisible, activeInvite]);
 
-  // Lazily initialize Tea House ONLY when this view mounts (and teaHouseEnabled is true).
+  // Lazily initialize Tea House ONLY when this view mounts and teaHouseEnabled is true.
   useEffect(() => {
+    if (!teaHouseEnabled) return;
     void useTeaHouse.getState().ensureInitialized();
-  }, []);
+  }, [teaHouseEnabled]);
 
   // Automatically preview any queued deep-link invite once Tea House is ready.
   useEffect(() => {
-    if (!ready || !queuedInviteLink) return;
+    if (!teaHouseEnabled || !ready || !queuedInviteLink) return;
     void useTeaHouse
       .getState()
       .consumeQueuedInviteLink()
       .catch((err: unknown) => {
         onToast(err instanceof Error ? err.message : "邀请链接核验失败");
       });
-  }, [ready, queuedInviteLink, onToast]);
+  }, [teaHouseEnabled, ready, queuedInviteLink, onToast]);
 
   // Dismiss invite sheet before showing confirmation dialog (prevents iOS modal stacking conflict).
   useEffect(() => {
@@ -152,10 +358,6 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     setDraft("");
   }, [activeRoomId]);
 
-  const activeRoom = useMemo(
-    () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) ?? null : null),
-    [rooms, activeRoomId],
-  );
   const activeMessages = useMemo(
     () => (activeRoom ? messagesByRoom[activeRoom.id] ?? [] : []),
     [activeRoom, messagesByRoom],
@@ -168,13 +370,25 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     () => filterPeersExcludingSelf(peers, identity?.identityId),
     [peers, identity?.identityId],
   );
-  const filteredRooms = useMemo(() => filterTeaRooms(rooms, filter), [rooms, filter]);
+  const { dmRooms, groupRooms } = useMemo(() => splitTeaRoomsByKind(rooms), [rooms]);
 
   const peerById = useMemo(() => {
     const map = new Map<string, TeaPeerView>();
     for (const peer of peers) map.set(peer.peerIdentityId, peer);
     return map;
   }, [peers]);
+
+  const pendingProfilePatch = useMemo(
+    () =>
+      buildTeaProfilePatch(identity, {
+        displayName: profileNameDraft,
+        statusText: profileStatusDraft,
+        avatarId: profileAvatarId,
+      }),
+    [identity, profileNameDraft, profileStatusDraft, profileAvatarId],
+  );
+  const profileNameValid = Boolean(normalizeTeaTitle(profileNameDraft));
+  const profileCanSave = Boolean(ready && identity && profileNameValid && pendingProfilePatch !== null);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -183,46 +397,6 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       .syncAll()
       .finally(() => setRefreshing(false));
   }, []);
-
-  const openInviteSheet = useCallback(
-    async (kind: TeaInviteKind, roomId?: string, roomTitle?: string) => {
-      Keyboard.dismiss();
-      setInviteScope({ kind, roomId, roomTitle });
-      setInviteInput("");
-      setInviteSheetOpen(true);
-      const current = useTeaHouse.getState().activeInvite;
-      const matchesScope =
-        current &&
-        current.invite.kind === kind &&
-        (current.invite.roomId ?? undefined) === (roomId ?? undefined) &&
-        current.invite.expiresAt > Date.now() + 5_000;
-      if (!matchesScope) {
-        setInviteBusy(true);
-        try {
-          await useTeaHouse.getState().createInvite(kind, roomId);
-        } catch (err) {
-          onToast(err instanceof Error ? err.message : "生成邀请链接失败");
-        } finally {
-          setInviteBusy(false);
-        }
-      }
-    },
-    [onToast],
-  );
-
-  const regenerateInvite = useCallback(async () => {
-    setInviteBusy(true);
-    try {
-      await useTeaHouse.getState().revokeActiveInvite();
-      await useTeaHouse.getState().createInvite(inviteScope.kind, inviteScope.roomId);
-      setCountdownNow(Date.now());
-      void Haptics.selectionAsync().catch(() => {});
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "重新生成邀请失败");
-    } finally {
-      setInviteBusy(false);
-    }
-  }, [inviteScope.kind, inviteScope.roomId, onToast]);
 
   const copyText = useCallback(
     async (text: string, label: string) => {
@@ -237,12 +411,100 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     [onToast],
   );
 
+  const handleSaveProfile = useCallback(async () => {
+    if (!normalizeTeaTitle(profileNameDraft)) {
+      onToast("请填写有效的显示名称");
+      return;
+    }
+    if (!pendingProfilePatch) {
+      onToast("个人资料未发生变化");
+      return;
+    }
+    Keyboard.dismiss();
+    setSavingProfile(true);
+    try {
+      const updated = await useTeaHouse.getState().updateMobileTeaProfile(pendingProfilePatch);
+      prevIdentityRef.current = updated;
+      lastIdentitySigRef.current = `${updated.identityId}|${updated.displayName}|${updated.statusText ?? ""}|${updated.avatarId ?? ""}`;
+      setProfileNameDraft(updated.displayName);
+      setProfileStatusDraft(updated.statusText ?? "");
+      setProfileAvatarId(resolveTeaProfileAvatarId(updated.avatarId));
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      onToast("已保存茶会账号资料并同步到各端");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存账号资料失败");
+    } finally {
+      setSavingProfile(false);
+    }
+  }, [pendingProfilePatch, profileNameDraft, onToast]);
+
+  const handleGenerateDmInvite = useCallback(
+    async (forceNew = false) => {
+      setInviteBusy(true);
+      try {
+        if (forceNew && useTeaHouse.getState().activeInvite) {
+          await useTeaHouse.getState().revokeActiveInvite();
+        }
+        await useTeaHouse.getState().createInvite("dm");
+        setCountdownNow(Date.now());
+        void Haptics.selectionAsync().catch(() => {});
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "生成临时邀请链接失败");
+      } finally {
+        setInviteBusy(false);
+      }
+    },
+    [onToast],
+  );
+
+  const openGroupInviteSheet = useCallback(
+    async (roomId: string, roomTitle: string) => {
+      Keyboard.dismiss();
+      setInviteScope({ kind: "group", roomId, roomTitle });
+      setInviteInput("");
+      setInviteSheetOpen(true);
+      const current = useTeaHouse.getState().activeInvite;
+      const matchesScope =
+        current &&
+        current.invite.kind === "group" &&
+        current.invite.roomId === roomId &&
+        current.invite.expiresAt > Date.now() + TEA_INVITE_REUSE_BUFFER_MS;
+      if (!matchesScope) {
+        setInviteBusy(true);
+        try {
+          await useTeaHouse.getState().createInvite("group", roomId);
+          setCountdownNow(Date.now());
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "生成群聊邀请链接失败");
+        } finally {
+          setInviteBusy(false);
+        }
+      }
+    },
+    [onToast],
+  );
+
+  const regenerateScopedInvite = useCallback(async () => {
+    setInviteBusy(true);
+    try {
+      await useTeaHouse.getState().revokeActiveInvite();
+      await useTeaHouse.getState().createInvite(inviteScope.kind, inviteScope.roomId);
+      setCountdownNow(Date.now());
+      void Haptics.selectionAsync().catch(() => {});
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "重新生成邀请失败");
+    } finally {
+      setInviteBusy(false);
+    }
+  }, [inviteScope.kind, inviteScope.roomId, onToast]);
+
   const handlePreviewInviteInput = useCallback(async () => {
     const raw = inviteInput.trim();
     if (!raw) {
       onToast("请先粘贴对方发来的邀请链接或口令");
       return;
     }
+    Keyboard.dismiss();
     setInvitePreviewBusy(true);
     try {
       await useTeaHouse.getState().previewInvite(raw);
@@ -372,8 +634,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const handleApplyCustomPairSecret = useCallback(async () => {
     const clean = pairSecretInput.trim();
-    if (clean.length < 8) {
-      onToast("同步密钥或口令至少需要 8 个字符");
+    if (clean.length < TEA_MIN_VAULT_SECRET_LEN) {
+      onToast(`同步密钥或口令至少需要 ${TEA_MIN_VAULT_SECRET_LEN} 个字符`);
       return;
     }
     setPairSecretBusy(true);
@@ -382,6 +644,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       const ok = await useTeaHouse.getState().setCustomPairSecret(clean);
       setPairSecretInput("");
       if (ok) {
+        setVaultImportExpanded(false);
         onToast(wasLocked ? "多端加密密钥保险箱已解锁并同步" : "已用新同步密钥重新加密多端密钥保险箱");
       }
     } catch (err) {
@@ -404,6 +667,10 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       setPairSecretBusy(false);
     }
   }, [onToast]);
+
+  const scrollToInviteCard = useCallback(() => {
+    rosterScrollRef.current?.scrollTo({ y: inviteCardYRef.current, animated: true });
+  }, []);
 
   const inviteRemainingMs = activeInvite ? Math.max(0, activeInvite.invite.expiresAt - countdownNow) : 0;
   const inviteExpired = Boolean(activeInvite && inviteRemainingMs <= 0);
@@ -435,10 +702,16 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const renderChatView = (room: TeaRoomSummary) => {
     const roomTitle = resolveTeaRoomTitle(room, identity?.identityId);
     const activeMembersCount = room.members.filter((m) => m.leftAt === null).length;
+    const dmCounterpart = resolveTeaDmCounterpart(room, identity?.identityId);
+    const dmPeer = dmCounterpart ? peerById.get(dmCounterpart.identityId) : undefined;
+    const dmStatusLine = resolveTeaPeerStatusLine(dmPeer);
+    const groupKeyEpoch = room.kind === "group" ? resolveTeaGroupKeyEpoch(room) : 0;
     const subtitle =
       room.kind === "dm"
-        ? "端到端加密 · 已验签"
-        : `茶桌群聊 · ${activeMembersCount} 人 · 发送者密钥`;
+        ? dmStatusLine
+          ? `${dmStatusLine} · 端到端加密`
+          : "端到端加密 · 已验签"
+        : `茶桌群聊 · ${activeMembersCount} 人 · 密钥 E${groupKeyEpoch}`;
 
     return (
       <PocketKeyboardAvoidingView style={{ flex: 1 }}>
@@ -477,6 +750,14 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           >
             <MaterialCommunityIcons name="arrow-left" size={19} color={p.ink} />
           </Pressable>
+
+          {room.kind === "dm" ? (
+            <TeaAvatar
+              avatarId={dmPeer?.avatarId ?? dmCounterpart?.avatarId}
+              label={roomTitle}
+              size={34}
+            />
+          ) : null}
 
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text
@@ -524,7 +805,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 accessibilityRole="button"
                 accessibilityLabel="邀请新茶友入群"
                 hitSlop={6}
-                onPress={() => void openInviteSheet("group", room.id, room.title)}
+                onPress={() => void openGroupInviteSheet(room.id, room.title)}
                 style={({ pressed }) => ({
                   width: 36,
                   height: 36,
@@ -757,460 +1038,1248 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   };
 
   // -------------------------------------------------------------------------
-  // Roster View (Own Card, Pinned Strip, Filter Pills, DM & Group Room List)
+  // Roster View Organized into Four Clear TYPE Cards:
+  // (a) 我的账号  (b) 茶友私聊  (c) 茶桌群聊  (d) 临时邀请与添加好友
   // -------------------------------------------------------------------------
-  const renderRosterView = () => (
-    <ScrollView
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          tintColor={p.accentText}
-          colors={[p.primary]}
-        />
-      }
-      contentContainerStyle={{
-        paddingTop: space.md,
-        paddingLeft: padLeft,
-        paddingRight: padRight,
-        paddingBottom: bottomPad + space.lg,
-        gap: space.md,
-      }}
-    >
-      {/* Error / Unlock Banner */}
-      {error ? (
-        <Card
-          flat
-          style={{
-            padding: space.md,
-            backgroundColor: p.errorContainer,
-            borderWidth: 1,
-            borderColor: p.errorBorder,
-            gap: space.sm,
-          }}
-        >
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.error, lineHeight: 19 }}>
-            {error}
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              icon="refresh"
-              onPress={() => void useTeaHouse.getState().ensureInitialized()}
-            >
-              重试连接
-            </PocketButton>
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              icon="key-outline"
-              onPress={() => setVerifySheetOpen(true)}
-            >
-              核对同步口令
-            </PocketButton>
-          </View>
-        </Card>
-      ) : null}
+  const renderRosterView = () => {
+    const dmUnreadTotal = dmRooms.reduce((sum, r) => sum + (unreadByRoom[r.id] ?? 0), 0);
+    const groupUnreadTotal = groupRooms.reduce((sum, r) => sum + (unreadByRoom[r.id] ?? 0), 0);
+    const currentDisplayName =
+      identity?.displayName || (initializing ? "正在初始化加密身份…" : TEA_FALLBACK_DISPLAY_NAME);
+    const showVaultImportPanel = vaultLocked || vaultImportExpanded;
 
-      {/* Own Identity Card & Top Action Bar */}
-      <Card style={{ padding: space.md, gap: space.md }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
-          <View
+    return (
+      <ScrollView
+        ref={rosterScrollRef}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={p.accentText}
+            colors={[p.primary]}
+          />
+        }
+        contentContainerStyle={{
+          paddingTop: space.md,
+          paddingLeft: padLeft,
+          paddingRight: padRight,
+          paddingBottom: bottomPad + space.lg,
+          gap: space.md,
+        }}
+      >
+        {/* Error / Unlock Banner */}
+        {error ? (
+          <Card
+            flat
             style={{
-              width: 46,
-              height: 46,
-              borderRadius: 23,
-              backgroundColor: p.accentContainer,
+              padding: space.md,
+              backgroundColor: p.errorContainer,
               borderWidth: 1,
-              borderColor: p.accentBorder,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
+              borderColor: p.errorBorder,
+              gap: space.sm,
             }}
           >
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 18, color: p.accentText }}>
-              {resolveTeaMonogram(identity?.displayName ?? "茶")}
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.error, lineHeight: 19 }}>
+              {error}
             </Text>
-          </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                icon="refresh"
+                onPress={() => void useTeaHouse.getState().ensureInitialized()}
+              >
+                重试连接
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                icon="key-outline"
+                onPress={() => setVerifySheetOpen(true)}
+              >
+                核对同步口令
+              </PocketButton>
+            </View>
+          </Card>
+        ) : null}
 
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text
-                numberOfLines={1}
-                style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink, flexShrink: 1 }}
-              >
-                {identity?.displayName ?? (initializing ? "正在初始化加密身份…" : "茶会名片")}
-              </Text>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 3,
-                  backgroundColor: p.mintContainer,
-                  borderRadius: radius.pill,
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                }}
-              >
-                <MaterialCommunityIcons name="lock-check-outline" size={11.5} color={p.mint} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.mint }}>
-                  {isDemo ? "演示加密" : "端到端加密"}
+        {/* ===================================================================
+            TYPE Card (a): 我的账号
+           =================================================================== */}
+        <View testID={TEA_CARD_TEST_IDS.account}>
+          <Card style={{ padding: space.md, gap: space.md }}>
+            <TypeCardHeader
+              icon="account-circle-outline"
+              title="我的账号"
+              badge={
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 3,
+                    backgroundColor: p.mintContainer,
+                    borderRadius: radius.pill,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                  }}
+                >
+                  <MaterialCommunityIcons name="lock-check-outline" size={11.5} color={p.mint} />
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.mint }}>
+                    {isDemo ? "演示加密" : "端到端加密"}
+                  </Text>
+                </View>
+              }
+              right={
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  icon="shield-check-outline"
+                  disabled={!ready && !error}
+                  onPress={() => setVerifySheetOpen(true)}
+                >
+                  安全核验
+                </PocketButton>
+              }
+            />
+
+            {/* Identity Header: Avatar + Name + Current Status + Ed25519+X25519 Fingerprint */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
+              <TeaAvatar
+                avatarId={profileAvatarId ?? identity?.avatarId}
+                label={profileNameDraft || currentDisplayName}
+                size={50}
+              />
+              <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}
+                >
+                  {currentDisplayName}
                 </Text>
+                {identity?.statusText ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.accentText }}
+                  >
+                    {identity.statusText}
+                  </Text>
+                ) : initializing ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <PocketSpinner size={14} />
+                    <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
+                      正在解锁多端加密密钥保险箱…
+                    </Text>
+                  </View>
+                ) : (
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
+                    茶会个人资料独立于助理设置，各端自动同步
+                  </Text>
+                )}
+
+                {identity ? (
+                  <Pressable
+                    testID="tea-account-fingerprint"
+                    accessibilityRole="button"
+                    accessibilityLabel={`Ed25519 + X25519 指纹 ${identity.fingerprint}，点按复制`}
+                    onPress={() => void copyText(identity.fingerprint, "已复制我的 Ed25519+X25519 安全指纹")}
+                    style={({ pressed }) => ({
+                      alignSelf: "flex-start",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                      borderRadius: radius.pill,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: p.divider,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      maxWidth: "100%",
+                    })}
+                  >
+                    <MaterialCommunityIcons name="fingerprint" size={12.5} color={p.accentText} />
+                    <Text
+                      style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: p.muted }}
+                    >
+                      Ed25519+X25519
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink, flexShrink: 1 }}
+                    >
+                      {identity.fingerprint}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             </View>
 
-            {identity ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`我的安全指纹 ${identity.fingerprint}，点按复制`}
-                onPress={() => void copyText(identity.fingerprint, "已复制我的安全指纹")}
-                style={({ pressed }) => ({
-                  alignSelf: "flex-start",
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  backgroundColor: pressed ? p.surface3 : p.surface2,
-                  borderRadius: radius.pill,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  maxWidth: "100%",
-                })}
-              >
-                <MaterialCommunityIcons name="fingerprint" size={12.5} color={p.muted} />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted, flexShrink: 1 }}
-                >
-                  {identity.fingerprint}
-                </Text>
-              </Pressable>
-            ) : initializing ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <PocketSpinner size={14} />
-                <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
-                  正在解锁多端加密密钥保险箱…
-                </Text>
-              </View>
-            ) : null}
-          </View>
-        </View>
-
-        {/* Action Row: + 邀请 / + 建群 / 安全核验 */}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-          <PocketButton
-            size="sm"
-            variant="primary"
-            icon="plus"
-            disabled={!ready}
-            onPress={() => void openInviteSheet("dm")}
-          >
-            邀请
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            icon="account-multiple-plus-outline"
-            disabled={!ready}
-            onPress={() => {
-              setGroupTitle("");
-              setSelectedPeerIds([]);
-              setCreateGroupOpen(true);
-            }}
-          >
-            建群
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            icon="shield-check-outline"
-            disabled={!ready && !error}
-            onPress={() => setVerifySheetOpen(true)}
-          >
-            安全核验
-          </PocketButton>
-        </View>
-      </Card>
-
-      {/* Pinned Friends Horizontal Strip (strictly excludes self) */}
-      {pinnedPeers.length > 0 ? (
-        <View style={{ gap: space.xs }}>
-          <Text
-            style={{
-              fontFamily: fonts.bodySemi,
-              fontSize: 12.5,
-              color: p.muted,
-              paddingHorizontal: 2,
-            }}
-          >
-            置顶茶友
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: space.sm, paddingVertical: 2 }}
-          >
-            {pinnedPeers.map((peer) => (
-              <Pressable
-                key={peer.peerIdentityId}
-                accessibilityRole="button"
-                accessibilityLabel={`打开与 ${peer.displayName} 的加密私聊`}
-                onPress={() => handleOpenDmForPeer(peer)}
-                style={({ pressed }) => ({
-                  width: 82,
-                  alignItems: "center",
-                  gap: 6,
-                  paddingVertical: space.sm,
-                  paddingHorizontal: 6,
-                  borderRadius: radius.md,
-                  backgroundColor: pressed ? p.surface3 : p.surface,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                })}
-              >
-                <View
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 20,
-                    backgroundColor: p.accentContainer,
-                    borderWidth: 1,
-                    borderColor: p.accentBorder,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.accentText }}>
-                    {resolveTeaMonogram(peer.displayName)}
-                  </Text>
-                </View>
-                <Text
-                  numberOfLines={1}
-                  style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink, maxWidth: 70 }}
-                >
-                  {peer.displayName}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{ fontFamily: fonts.body, fontSize: 10.5, color: p.muted, maxWidth: 70 }}
-                >
-                  {peer.status || "已验签"}
-                </Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-        </View>
-      ) : null}
-
-      {/* Filter Pills: 全部 / 茶友 / 茶桌群聊 */}
-      <View
-        accessibilityRole="tablist"
-        style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}
-      >
-        {ROSTER_FILTERS.map((item) => {
-          const active = filter === item.key;
-          return (
-            <Pressable
-              key={item.key}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-              onPress={() => setFilter(item.key)}
-              style={({ pressed }) => ({
-                paddingHorizontal: 13,
-                paddingVertical: 7,
-                borderRadius: radius.pill,
-                backgroundColor: active ? p.primary : pressed ? p.surface3 : p.surface,
-                borderWidth: active ? 0 : 1,
-                borderColor: p.divider,
-              })}
-            >
-              <Text
-                style={{
-                  fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
-                  fontSize: 12.5,
-                  color: active ? p.onPrimary : p.muted,
-                }}
-              >
-                {item.label}
+            {/* Built-in Avatar Picker (TEA_PROFILE_AVATAR_IDS -> MOBILE_COMPANION_CHARACTERS) */}
+            <View style={{ gap: space.xs }}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
+                我的头像
               </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-
-      {/* Room List */}
-      {initializing && !ready && rooms.length === 0 ? (
-        <Card flat style={{ padding: space.xl, alignItems: "center", gap: space.sm }}>
-          <PocketSpinner size={24} />
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.muted }}>
-            正在同步茶会好友与端到端加密消息…
-          </Text>
-        </Card>
-      ) : filteredRooms.length === 0 ? (
-        <Card flat style={{ padding: space.xl, alignItems: "center", gap: space.sm }}>
-          <MaterialCommunityIcons name="tea-outline" size={32} color={p.muted} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
-            {filter === "group" ? "还没有茶桌群聊" : "暂无茶会会话"}
-          </Text>
-          <Text style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted, textAlign: "center", lineHeight: 19 }}>
-            {filter === "group"
-              ? "点击上方「建群」，挑选茶友组建发送者密钥端到端加密群聊。"
-              : "点击上方「邀请」生成 15 分钟单次有效链接，或粘贴对方发来的邀请口令。"}
-          </Text>
-        </Card>
-      ) : (
-        <Card style={{ overflow: "hidden", paddingVertical: space.xs }}>
-          {filteredRooms.map((room, idx) => {
-            const title = resolveTeaRoomTitle(room, identity?.identityId);
-            const roomMsgs = messagesByRoom[room.id];
-            const preview = formatTeaRoomPreview(roomMsgs);
-            const lastMsg = roomMsgs?.[roomMsgs.length - 1];
-            const unread = unreadByRoom[room.id] ?? 0;
-            const dmPeer = resolveTeaDmCounterpart(room, identity?.identityId);
-            const peerRecord = dmPeer ? peerById.get(dmPeer.identityId) : undefined;
-            const activeCount = room.members.filter((m) => m.leftAt === null).length;
-
-            return (
-              <View key={room.id}>
-                {idx > 0 ? (
-                  <View
-                    style={{
-                      height: StyleSheet.hairlineWidth,
-                      backgroundColor: p.divider,
-                      marginLeft: space.md + 44 + space.md,
-                      marginRight: space.md,
-                    }}
-                  />
-                ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`${title}，${preview}`}
-                  onPress={() => useTeaHouse.getState().setActiveRoom(room.id)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: space.md,
-                    paddingHorizontal: space.md,
-                    paddingVertical: 12,
-                    backgroundColor: pressed ? p.surface3 : "transparent",
-                  })}
-                >
-                  <View
-                    style={{
-                      width: 44,
-                      height: 44,
-                      borderRadius: room.kind === "group" ? radius.sm : 22,
-                      backgroundColor: room.kind === "group" ? p.lavenderContainer : p.accentContainer,
-                      borderWidth: 1,
-                      borderColor: room.kind === "group" ? p.divider : p.accentBorder,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {room.kind === "group" ? (
-                      <MaterialCommunityIcons name="account-group-outline" size={21} color={p.dusk} />
-                    ) : (
-                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.accentText }}>
-                        {resolveTeaMonogram(title)}
-                      </Text>
-                    )}
-                  </View>
-
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, flexShrink: 1 }}
-                      >
-                        {title}
-                      </Text>
-                      {room.kind === "group" ? (
+              <ScrollView
+                testID="tea-account-avatar-picker"
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: space.sm, paddingVertical: 2 }}
+              >
+                {TEA_PROFILE_AVATAR_OPTIONS.map((opt) => {
+                  const selected = profileAvatarId === opt.id;
+                  const poster = resolveMobileCompanionStaticPoster(opt.id, "idle");
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      testID={`tea-account-avatar-option-${opt.id}`}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={`选择头像：${opt.tagline}`}
+                      disabled={!ready}
+                      onPress={() => {
+                        void Haptics.selectionAsync().catch(() => {});
+                        setProfileAvatarId(opt.id);
+                      }}
+                      style={({ pressed }) => ({
+                        width: 48,
+                        height: 48,
+                        borderRadius: 24,
+                        backgroundColor: opt.inkPlate ? brand.white : p.accentContainer,
+                        borderWidth: selected ? 2 : 1,
+                        borderColor: selected ? p.primary : p.divider,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        opacity: !ready ? 0.5 : pressed ? 0.85 : 1,
+                      })}
+                    >
+                      <Image
+                        source={poster}
+                        resizeMode="cover"
+                        fadeDuration={0}
+                        style={{ width: 42, height: 42, borderRadius: 21 }}
+                      />
+                      {selected ? (
                         <View
                           style={{
-                            backgroundColor: p.surface2,
-                            borderRadius: radius.pill,
-                            paddingHorizontal: 6,
-                            paddingVertical: 1,
-                            borderWidth: StyleSheet.hairlineWidth,
-                            borderColor: p.divider,
+                            position: "absolute",
+                            right: -1,
+                            bottom: -1,
+                            width: 16,
+                            height: 16,
+                            borderRadius: 8,
+                            backgroundColor: p.primary,
+                            borderWidth: 1.5,
+                            borderColor: p.surface,
+                            alignItems: "center",
+                            justifyContent: "center",
                           }}
                         >
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>
-                            {activeCount}人
-                          </Text>
+                          <MaterialCommunityIcons name="check" size={10} color={p.onPrimary} />
                         </View>
                       ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            {/* Editable 我的显示名称 */}
+            <View style={{ gap: space.xs }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
+                  我的显示名称
+                </Text>
+                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
+                  {`${profileNameDraft.trim().length}/${TEA_MAX_TITLE_LEN}`}
+                </Text>
+              </View>
+              <PocketInput
+                testID="tea-account-display-name-input"
+                icon="account-edit-outline"
+                value={profileNameDraft}
+                onChangeText={setProfileNameDraft}
+                placeholder={TEA_FALLBACK_DISPLAY_NAME}
+                maxLength={TEA_MAX_TITLE_LEN}
+                editable={ready}
+                accessibilityLabel="我的显示名称"
+              />
+            </View>
+
+            {/* Editable 我的个人状态/签名 (Presets + Free Text) */}
+            <View style={{ gap: space.xs }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
+                  我的个人状态/签名
+                </Text>
+                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
+                  {`${profileStatusDraft.trim().length}/${TEA_MAX_STATUS_LEN}`}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                {TEA_STATUS_PRESETS.map((preset, idx) => {
+                  const active = profileStatusDraft.trim() === preset;
+                  return (
+                    <Pressable
+                      key={preset}
+                      testID={`tea-account-status-preset-${idx}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`快速设置状态：${preset}`}
+                      disabled={!ready}
+                      onPress={() => {
+                        void Haptics.selectionAsync().catch(() => {});
+                        setProfileStatusDraft(preset);
+                      }}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: radius.pill,
+                        backgroundColor: active
+                          ? p.accentContainer
+                          : pressed
+                            ? p.surface3
+                            : p.surface2,
+                        borderWidth: 1,
+                        borderColor: active ? p.primary : p.divider,
+                        opacity: !ready ? 0.5 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
+                          fontSize: 11.5,
+                          color: active ? p.accentText : p.muted,
+                        }}
+                      >
+                        {preset}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <PocketInput
+                testID="tea-account-status-input"
+                icon="text-short"
+                value={profileStatusDraft}
+                onChangeText={setProfileStatusDraft}
+                placeholder="输入个人状态或签名（留空即清除）"
+                maxLength={TEA_MAX_STATUS_LEN}
+                editable={ready}
+                accessibilityLabel="我的个人状态/签名"
+                trailing={
+                  profileStatusDraft.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="清空个人状态"
+                      onPress={() => setProfileStatusDraft("")}
+                      style={({ pressed }) => ({
+                        width: 34,
+                        height: 34,
+                        borderRadius: 17,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: pressed ? p.surface3 : "transparent",
+                      })}
+                    >
+                      <MaterialCommunityIcons name="close-circle-outline" size={17} color={p.muted} />
+                    </Pressable>
+                  ) : null
+                }
+              />
+            </View>
+
+            {/* Save Profile Button */}
+            <View
+              testID="tea-account-save-btn"
+              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}
+            >
+              <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted, flex: 1 }}>
+                {pendingProfilePatch ? "有未保存的资料改动" : "资料已与中继同步"}
+              </Text>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                icon="content-save-outline"
+                loading={savingProfile}
+                disabled={!profileCanSave}
+                onPress={() => void handleSaveProfile()}
+              >
+                保存资料
+              </PocketButton>
+            </View>
+
+            {/* Inline Multi-Device Vault Sync Key (Show / Copy / Import) */}
+            <View
+              testID="tea-account-vault-panel"
+              style={{
+                padding: space.sm,
+                borderRadius: radius.md,
+                backgroundColor: p.surface2,
+                borderWidth: 1,
+                borderColor: vaultLocked ? p.errorBorder : p.divider,
+                gap: space.sm,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                  <MaterialCommunityIcons
+                    name="key-outline"
+                    size={15}
+                    color={vaultLocked ? p.error : p.accentText}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontFamily: fonts.bodyBold,
+                      fontSize: 13,
+                      color: vaultLocked ? p.error : p.ink,
+                      flexShrink: 1,
+                    }}
+                  >
+                    {vaultLocked ? "多端同步密钥待解锁" : "多端同步密钥"}
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  {!vaultLocked && vaultSyncKey ? (
+                    <>
+                      <Pressable
+                        testID="tea-account-vault-reveal-btn"
+                        accessibilityRole="button"
+                        accessibilityLabel={revealVaultKey ? "隐藏同步密钥" : "显示同步密钥"}
+                        onPress={() => setRevealVaultKey((v) => !v)}
+                        hitSlop={8}
+                      >
+                        <MaterialCommunityIcons
+                          name={revealVaultKey ? "eye-off-outline" : "eye-outline"}
+                          size={17}
+                          color={p.muted}
+                        />
+                      </Pressable>
+                      <Pressable
+                        testID="tea-account-vault-copy-btn"
+                        accessibilityRole="button"
+                        accessibilityLabel="复制同步密钥"
+                        onPress={() =>
+                          void copyText(vaultSyncKey, "已复制多端同步密钥，可在其他设备导入解锁")
+                        }
+                        hitSlop={8}
+                      >
+                        <MaterialCommunityIcons name="content-copy" size={16} color={p.accentText} />
+                      </Pressable>
+                    </>
+                  ) : null}
+                  {!vaultLocked ? (
+                    <Pressable
+                      testID="tea-account-vault-import-toggle"
+                      accessibilityRole="button"
+                      accessibilityLabel={vaultImportExpanded ? "收起导入同步密钥" : "展开导入同步密钥"}
+                      onPress={() => setVaultImportExpanded((v) => !v)}
+                      hitSlop={8}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radius.pill,
+                        backgroundColor: p.surface,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
+                        {vaultImportExpanded ? "收起" : "导入"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+
+              {!vaultLocked && vaultSyncKey ? (
+                <View
+                  style={{
+                    paddingHorizontal: space.sm,
+                    paddingVertical: 6,
+                    borderRadius: radius.xs,
+                    backgroundColor: p.surface,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                  }}
+                >
+                  <Text
+                    selectable={revealVaultKey}
+                    style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}
+                  >
+                    {revealVaultKey ? vaultSyncKey : maskTeaVaultSyncKey(vaultSyncKey)}
+                  </Text>
+                </View>
+              ) : null}
+
+              {showVaultImportPanel ? (
+                <View style={{ gap: space.sm }}>
+                  <PocketInput
+                    testID="tea-account-vault-input"
+                    icon="lock-outline"
+                    secureTextEntry
+                    value={pairSecretInput}
+                    onChangeText={setPairSecretInput}
+                    placeholder={
+                      vaultLocked
+                        ? "粘贴主设备的同步密钥或口令以解锁"
+                        : `粘贴其他设备同步密钥或输入自定义口令（至少 ${TEA_MIN_VAULT_SECRET_LEN} 位）`
+                    }
+                    autoCapitalize="none"
+                  />
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      loading={pairSecretBusy}
+                      disabled={pairSecretInput.trim().length < TEA_MIN_VAULT_SECRET_LEN}
+                      onPress={() => void handleApplyCustomPairSecret()}
+                    >
+                      {vaultLocked ? "解锁保险箱" : "导入并应用密钥"}
+                    </PocketButton>
+                    {!vaultLocked && !isDemo ? (
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        loading={pairSecretBusy}
+                        onPress={() => void handleRegenerateVaultKey()}
+                      >
+                        重新生成 256 位密钥
+                      </PocketButton>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          </Card>
+        </View>
+
+        {/* ===================================================================
+            TYPE Card (b): 茶友私聊
+           =================================================================== */}
+        <View testID={TEA_CARD_TEST_IDS.dm}>
+          <Card style={{ padding: space.md, gap: space.sm }}>
+            <TypeCardHeader
+              icon="message-text-outline"
+              title="茶友私聊"
+              count={dmRooms.length}
+              badge={
+                dmUnreadTotal > 0 ? (
+                  <View
+                    style={{
+                      minWidth: 18,
+                      height: 18,
+                      borderRadius: 9,
+                      backgroundColor: p.primary,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      paddingHorizontal: 5,
+                    }}
+                  >
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: p.onPrimary }}>
+                      {dmUnreadTotal > TEA_MAX_UNREAD_BADGE
+                        ? `${TEA_MAX_UNREAD_BADGE}+`
+                        : String(dmUnreadTotal)}
+                    </Text>
+                  </View>
+                ) : null
+              }
+            />
+
+            {/* Pinned Friends Horizontal Strip (strictly excludes self) */}
+            {pinnedPeers.length > 0 ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+                  置顶茶友
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: space.sm, paddingVertical: 2 }}
+                >
+                  {pinnedPeers.map((peer) => {
+                    const statusLine = resolveTeaPeerStatusLine(peer);
+                    return (
+                      <Pressable
+                        key={peer.peerIdentityId}
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开与 ${peer.displayName} 的加密私聊`}
+                        onPress={() => handleOpenDmForPeer(peer)}
+                        style={({ pressed }) => ({
+                          width: 88,
+                          alignItems: "center",
+                          gap: 5,
+                          paddingVertical: space.sm,
+                          paddingHorizontal: 6,
+                          borderRadius: radius.md,
+                          backgroundColor: pressed ? p.surface3 : p.surface2,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: p.divider,
+                        })}
+                      >
+                        <TeaAvatar avatarId={peer.avatarId} label={peer.displayName} size={38} />
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink, maxWidth: 76 }}
+                        >
+                          {peer.displayName}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontFamily: fonts.body, fontSize: 10.5, color: p.muted, maxWidth: 76 }}
+                        >
+                          {statusLine || "已验签"}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null}
+
+            {/* Real DM Rooms List or Friendly Empty State */}
+            {initializing && !ready && dmRooms.length === 0 ? (
+              <View style={{ paddingVertical: space.lg, alignItems: "center", gap: space.sm }}>
+                <PocketSpinner size={22} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
+                  正在同步已验证茶友与加密私聊…
+                </Text>
+              </View>
+            ) : dmRooms.length === 0 ? (
+              <View
+                testID="tea-dm-empty"
+                style={{
+                  padding: space.md,
+                  borderRadius: radius.md,
+                  backgroundColor: p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: p.divider,
+                  alignItems: "center",
+                  gap: space.sm,
+                }}
+              >
+                <MaterialCommunityIcons name="tea-outline" size={28} color={p.accentText} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
+                  还没有已添加的茶友
+                </Text>
+                <Text
+                  style={{
+                    fontFamily: fonts.body,
+                    fontSize: 12.5,
+                    color: p.muted,
+                    textAlign: "center",
+                    lineHeight: 18,
+                  }}
+                >
+                  真实中继下仅显示已通过指纹核验的好友会话。前往下方「临时邀请与添加好友」生成临时链接或粘贴对方邀请即可开始端到端私聊。
+                </Text>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  icon="link-plus"
+                  onPress={scrollToInviteCard}
+                >
+                  前往临时邀请
+                </PocketButton>
+              </View>
+            ) : (
+              <View style={{ marginHorizontal: -space.xs }}>
+                {dmRooms.map((room, idx) => {
+                  const title = resolveTeaRoomTitle(room, identity?.identityId);
+                  const roomMsgs = messagesByRoom[room.id];
+                  const preview = formatTeaRoomPreview(roomMsgs);
+                  const lastMsg = roomMsgs?.[roomMsgs.length - 1];
+                  const unread = unreadByRoom[room.id] ?? 0;
+                  const dmPeer = resolveTeaDmCounterpart(room, identity?.identityId);
+                  const peerRecord = dmPeer ? peerById.get(dmPeer.identityId) : undefined;
+                  const peerStatusLine = resolveTeaPeerStatusLine(peerRecord);
+
+                  return (
+                    <View key={room.id}>
+                      {idx > 0 ? (
+                        <View
+                          style={{
+                            height: StyleSheet.hairlineWidth,
+                            backgroundColor: p.divider,
+                            marginLeft: space.xs + 44 + space.md,
+                            marginRight: space.xs,
+                          }}
+                        />
+                      ) : null}
+                      <Pressable
+                        testID={`tea-dm-row-${room.id}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${title}，${peerStatusLine ? `${peerStatusLine}，` : ""}${preview}`}
+                        onPress={() => useTeaHouse.getState().setActiveRoom(room.id)}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: space.md,
+                          paddingHorizontal: space.xs,
+                          paddingVertical: 10,
+                          borderRadius: radius.sm,
+                          backgroundColor: pressed ? p.surface3 : "transparent",
+                        })}
+                      >
+                        <TeaAvatar
+                          avatarId={peerRecord?.avatarId ?? dmPeer?.avatarId}
+                          label={title}
+                          size={44}
+                        />
+
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Text
+                              numberOfLines={1}
+                              style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, flexShrink: 1 }}
+                            >
+                              {title}
+                            </Text>
+                            {peerStatusLine ? (
+                              <View
+                                style={{
+                                  maxWidth: "52%",
+                                  backgroundColor: p.surface2,
+                                  borderRadius: radius.pill,
+                                  borderWidth: StyleSheet.hairlineWidth,
+                                  borderColor: p.divider,
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 1,
+                                }}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.accentText }}
+                                >
+                                  {peerStatusLine}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted }}>
+                            {preview}
+                          </Text>
+                        </View>
+
+                        <View style={{ alignItems: "flex-end", gap: 6, flexShrink: 0 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            {peerRecord ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={peerRecord.pinned ? `取消置顶 ${title}` : `置顶 ${title}`}
+                                hitSlop={8}
+                                onPress={(e) => {
+                                  e.stopPropagation?.();
+                                  void handleTogglePin(peerRecord.peerIdentityId, !peerRecord.pinned);
+                                }}
+                                style={{ padding: 2 }}
+                              >
+                                <MaterialCommunityIcons
+                                  name={peerRecord.pinned ? "pin" : "pin-outline"}
+                                  size={15}
+                                  color={peerRecord.pinned ? p.accentText : p.faint}
+                                />
+                              </Pressable>
+                            ) : null}
+                            <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
+                              {relTime(lastMsg?.createdAt ?? room.updatedAt)}
+                            </Text>
+                          </View>
+                          {unread > 0 ? (
+                            <View
+                              style={{
+                                minWidth: 20,
+                                height: 20,
+                                borderRadius: 10,
+                                backgroundColor: p.primary,
+                                alignItems: "center",
+                                justifyContent: "center",
+                                paddingHorizontal: 6,
+                              }}
+                            >
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.onPrimary }}>
+                                {unread > TEA_MAX_UNREAD_BADGE
+                                  ? `${TEA_MAX_UNREAD_BADGE}+`
+                                  : String(unread)}
+                              </Text>
+                            </View>
+                          ) : (
+                            <MaterialCommunityIcons name="lock-outline" size={13} color={p.faint} />
+                          )}
+                        </View>
+                      </Pressable>
                     </View>
-                    <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted }}>
-                      {preview}
+                  );
+                })}
+              </View>
+            )}
+          </Card>
+        </View>
+
+        {/* ===================================================================
+            TYPE Card (c): 茶桌群聊
+           =================================================================== */}
+        <View testID={TEA_CARD_TEST_IDS.group}>
+          <Card style={{ padding: space.md, gap: space.sm }}>
+            <TypeCardHeader
+              icon="account-group-outline"
+              title="茶桌群聊"
+              count={groupRooms.length}
+              badge={
+                groupUnreadTotal > 0 ? (
+                  <View
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 4,
+                      backgroundColor: p.primary,
+                    }}
+                  />
+                ) : null
+              }
+              right={
+                <View testID="tea-group-create-btn">
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    disabled={!ready}
+                    onPress={() => {
+                      setGroupTitle("");
+                      setSelectedPeerIds([]);
+                      setCreateGroupOpen(true);
+                    }}
+                  >
+                    + 新建茶桌群
+                  </PocketButton>
+                </View>
+              }
+            />
+
+            {initializing && !ready && groupRooms.length === 0 ? (
+              <View style={{ paddingVertical: space.lg, alignItems: "center", gap: space.sm }}>
+                <PocketSpinner size={22} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
+                  正在同步加密茶桌群聊…
+                </Text>
+              </View>
+            ) : groupRooms.length === 0 ? (
+              <View
+                testID="tea-group-empty"
+                style={{
+                  padding: space.md,
+                  borderRadius: radius.md,
+                  backgroundColor: p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: p.divider,
+                  alignItems: "center",
+                  gap: space.xs,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                  还没有茶桌群聊
+                </Text>
+                <Text
+                  style={{
+                    fontFamily: fonts.body,
+                    fontSize: 12.5,
+                    color: p.muted,
+                    textAlign: "center",
+                    lineHeight: 18,
+                  }}
+                >
+                  点击右上角「+ 新建茶桌群」，使用群发送者密钥组建端到端加密群聊，成员变更时密钥自动轮换。
+                </Text>
+              </View>
+            ) : (
+              <View style={{ marginHorizontal: -space.xs }}>
+                {groupRooms.map((room, idx) => {
+                  const title = resolveTeaRoomTitle(room, identity?.identityId);
+                  const roomMsgs = messagesByRoom[room.id];
+                  const preview = formatTeaRoomPreview(roomMsgs);
+                  const lastMsg = roomMsgs?.[roomMsgs.length - 1];
+                  const unread = unreadByRoom[room.id] ?? 0;
+                  const activeCount = room.members.filter((m) => m.leftAt === null).length;
+                  const keyEpoch = resolveTeaGroupKeyEpoch(room);
+
+                  return (
+                    <View key={room.id}>
+                      {idx > 0 ? (
+                        <View
+                          style={{
+                            height: StyleSheet.hairlineWidth,
+                            backgroundColor: p.divider,
+                            marginLeft: space.xs + 44 + space.md,
+                            marginRight: space.xs,
+                          }}
+                        />
+                      ) : null}
+                      <Pressable
+                        testID={`tea-group-row-${room.id}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${title}，${activeCount}人，密钥代次 E${keyEpoch}，${preview}`}
+                        onPress={() => useTeaHouse.getState().setActiveRoom(room.id)}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: space.md,
+                          paddingHorizontal: space.xs,
+                          paddingVertical: 10,
+                          borderRadius: radius.sm,
+                          backgroundColor: pressed ? p.surface3 : "transparent",
+                        })}
+                      >
+                        <View
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: radius.sm,
+                            backgroundColor: p.lavenderContainer,
+                            borderWidth: 1,
+                            borderColor: p.divider,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <MaterialCommunityIcons name="account-group-outline" size={21} color={p.dusk} />
+                          {unread > 0 ? (
+                            <View
+                              testID={`tea-group-unread-dot-${room.id}`}
+                              style={{
+                                position: "absolute",
+                                top: -2,
+                                right: -2,
+                                width: 10,
+                                height: 10,
+                                borderRadius: 5,
+                                backgroundColor: p.primary,
+                                borderWidth: 1.5,
+                                borderColor: p.surface,
+                              }}
+                            />
+                          ) : null}
+                        </View>
+
+                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <Text
+                              numberOfLines={1}
+                              style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, flexShrink: 1 }}
+                            >
+                              {title}
+                            </Text>
+                            <View
+                              style={{
+                                backgroundColor: p.surface2,
+                                borderRadius: radius.pill,
+                                paddingHorizontal: 6,
+                                paddingVertical: 1,
+                                borderWidth: StyleSheet.hairlineWidth,
+                                borderColor: p.divider,
+                              }}
+                            >
+                              <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>
+                                {`${activeCount}人`}
+                              </Text>
+                            </View>
+                            <View
+                              testID={`tea-group-epoch-${room.id}`}
+                              style={{
+                                backgroundColor: p.mintContainer,
+                                borderRadius: radius.pill,
+                                paddingHorizontal: 6,
+                                paddingVertical: 1,
+                              }}
+                            >
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: p.mint }}>
+                                {`密钥 E${keyEpoch}`}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted }}>
+                            {preview}
+                          </Text>
+                        </View>
+
+                        <View style={{ alignItems: "flex-end", gap: 6, flexShrink: 0 }}>
+                          <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
+                            {relTime(lastMsg?.createdAt ?? room.updatedAt)}
+                          </Text>
+                          {unread > 0 ? (
+                            <View
+                              style={{
+                                minWidth: 20,
+                                height: 20,
+                                borderRadius: 10,
+                                backgroundColor: p.primary,
+                                alignItems: "center",
+                                justifyContent: "center",
+                                paddingHorizontal: 6,
+                              }}
+                            >
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.onPrimary }}>
+                                {unread > TEA_MAX_UNREAD_BADGE
+                                  ? `${TEA_MAX_UNREAD_BADGE}+`
+                                  : String(unread)}
+                              </Text>
+                            </View>
+                          ) : (
+                            <MaterialCommunityIcons name="lock-outline" size={13} color={p.faint} />
+                          )}
+                        </View>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </Card>
+        </View>
+
+        {/* ===================================================================
+            TYPE Card (d): 临时邀请与添加好友
+           =================================================================== */}
+        <View
+          testID={TEA_CARD_TEST_IDS.invite}
+          onLayout={(e) => {
+            inviteCardYRef.current = e.nativeEvent.layout.y;
+          }}
+        >
+          <Card style={{ padding: space.md, gap: space.md }}>
+            <TypeCardHeader
+              icon="link-variant-plus"
+              title="临时邀请与添加好友"
+              badge={
+                activeInvite ? (
+                  <View
+                    testID="tea-invite-countdown"
+                    style={{
+                      backgroundColor: inviteExpired ? p.errorContainer : p.accentContainer,
+                      borderRadius: radius.pill,
+                      paddingHorizontal: 8,
+                      paddingVertical: 2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: fonts.monoBold,
+                        fontSize: 11,
+                        color: inviteExpired ? p.error : p.accentText,
+                      }}
+                    >
+                      {formatInviteCountdownMmSs(inviteRemainingMs)}
+                    </Text>
+                  </View>
+                ) : null
+              }
+            />
+
+            {/* Outgoing 15-Minute Single-Use Invite Link */}
+            <View
+              style={{
+                padding: space.md,
+                borderRadius: radius.md,
+                backgroundColor: p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+                gap: space.sm,
+              }}
+            >
+              {activeInvite ? (
+                <>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                      <MaterialCommunityIcons
+                        name="clock-outline"
+                        size={16}
+                        color={inviteExpired ? p.error : p.accentText}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontFamily: fonts.bodyBold,
+                          fontSize: 13.5,
+                          color: inviteExpired ? p.error : p.ink,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {inviteBusy
+                          ? "正在生成临时邀请…"
+                          : inviteExpired
+                            ? "当前邀请已过期"
+                            : activeInvite.invite.kind === "group" && activeInvite.invite.roomTitle
+                              ? `群聊「${activeInvite.invite.roomTitle}」邀请 · ${formatInviteCountdownMmSs(inviteRemainingMs)}`
+                              : `单次好友邀请 · 剩余 ${formatInviteCountdownMmSs(inviteRemainingMs)}`}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View
+                    style={{
+                      padding: space.sm,
+                      borderRadius: radius.sm,
+                      backgroundColor: p.surface,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{ fontFamily: fonts.mono, fontSize: 12, lineHeight: 18, color: p.ink }}
+                    >
+                      {activeInvite.url}
                     </Text>
                   </View>
 
-                  <View style={{ alignItems: "flex-end", gap: 6, flexShrink: 0 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      {peerRecord ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={peerRecord.pinned ? `取消置顶 ${title}` : `置顶 ${title}`}
-                          hitSlop={8}
-                          onPress={(e) => {
-                            e.stopPropagation?.();
-                            void handleTogglePin(peerRecord.peerIdentityId, !peerRecord.pinned);
-                          }}
-                          style={{ padding: 2 }}
-                        >
-                          <MaterialCommunityIcons
-                            name={peerRecord.pinned ? "pin" : "pin-outline"}
-                            size={15}
-                            color={peerRecord.pinned ? p.accentText : p.faint}
-                          />
-                        </Pressable>
-                      ) : null}
-                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
-                        {relTime(lastMsg?.createdAt ?? room.updatedAt)}
-                      </Text>
-                    </View>
-                    {unread > 0 ? (
-                      <View
-                        style={{
-                          minWidth: 20,
-                          height: 20,
-                          borderRadius: 10,
-                          backgroundColor: p.primary,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          paddingHorizontal: 6,
-                        }}
+                  <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.muted }}>
+                    握手密钥保存在链接片段 #k 中，不经由服务器路径传输；超时或被接受后立即作废。
+                  </Text>
+
+                  <View style={{ flexDirection: "row", gap: space.sm }}>
+                    <View testID="tea-invite-copy-btn" style={{ flex: 1 }}>
+                      <PocketButton
+                        block
+                        size="sm"
+                        variant="primary"
+                        icon="content-copy"
+                        disabled={inviteBusy || inviteExpired}
+                        onPress={() =>
+                          void copyText(
+                            activeInvite.url,
+                            `已复制 ${TEA_INVITE_TTL_MINUTES} 分钟临时邀请链接`,
+                          )
+                        }
                       >
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.onPrimary }}>
-                          {unread > 99 ? "99+" : String(unread)}
-                        </Text>
-                      </View>
-                    ) : (
-                      <MaterialCommunityIcons name="lock-outline" size={13} color={p.faint} />
-                    )}
+                        复制链接
+                      </PocketButton>
+                    </View>
+                    <View testID="tea-invite-generate-btn">
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        icon="refresh"
+                        loading={inviteBusy}
+                        disabled={!ready}
+                        onPress={() => void handleGenerateDmInvite(true)}
+                      >
+                        重新生成
+                      </PocketButton>
+                    </View>
                   </View>
-                </Pressable>
+                </>
+              ) : (
+                <>
+                  <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
+                    生成 {TEA_INVITE_TTL_MINUTES} 分钟单次有效的端到端握手链接，发送给好友即可建立加密私聊。
+                  </Text>
+                  <View testID="tea-invite-generate-btn">
+                    <PocketButton
+                      block
+                      size="sm"
+                      variant="primary"
+                      icon="link-plus"
+                      loading={inviteBusy}
+                      disabled={!ready}
+                      onPress={() => void handleGenerateDmInvite(false)}
+                    >
+                      {`生成 ${TEA_INVITE_TTL_MINUTES} 分钟临时邀请链接`}
+                    </PocketButton>
+                  </View>
+                </>
+              )}
+            </View>
+
+            {/* Paste Incoming Invite Link -> Verify -> SAS Confirm */}
+            <View style={{ gap: space.sm }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+                粘贴对方发来的邀请链接
+              </Text>
+              <PocketInput
+                testID="tea-invite-paste-input"
+                icon="link-variant"
+                mono
+                value={inviteInput}
+                onChangeText={setInviteInput}
+                placeholder="herdr://tea/invite/...#k=..."
+                autoCapitalize="none"
+                trailing={
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="从剪贴板粘贴"
+                    onPress={async () => {
+                      const text = await Clipboard.getStringAsync().catch(() => "");
+                      if (text.trim()) {
+                        setInviteInput(text.trim());
+                      } else {
+                        onToast("剪贴板为空");
+                      }
+                    }}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 10,
+                      height: 36,
+                      borderRadius: radius.sm,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.surface3 : "transparent",
+                    })}
+                  >
+                    <MaterialCommunityIcons name="content-paste" size={18} color={p.accentText} />
+                  </Pressable>
+                }
+              />
+              <View testID="tea-invite-verify-btn">
+                <PocketButton
+                  block
+                  size="sm"
+                  variant="soft"
+                  icon="shield-check-outline"
+                  loading={invitePreviewBusy}
+                  disabled={!ready || !inviteInput.trim()}
+                  onPress={() => void handlePreviewInviteInput()}
+                >
+                  核验指纹并预览邀请
+                </PocketButton>
               </View>
-            );
-          })}
-        </Card>
-      )}
-    </ScrollView>
-  );
+            </View>
+
+            {/* Demo Mode Helper ONLY when connected to mock/demo server (zero demo chrome on real relay) */}
+            {isDemo ? (
+              <View
+                style={{
+                  paddingTop: space.xs,
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: p.divider,
+                }}
+              >
+                <PocketButton
+                  block
+                  size="sm"
+                  variant="ghost"
+                  icon="account-plus-outline"
+                  loading={invitePreviewBusy}
+                  disabled={!ready}
+                  onPress={() => void handlePreviewDemoIncoming()}
+                >
+                  预览「星野 · 团子」发来的演示邀请
+                </PocketButton>
+              </View>
+            ) : null}
+          </Card>
+        </View>
+      </ScrollView>
+    );
+  };
 
   return (
     <View style={{ flex: 1 }}>
       {activeRoom ? renderChatView(activeRoom) : renderRosterView()}
 
-      {/* Ephemeral 15-Minute Invite Sheet */}
+      {/* Ephemeral Group Invite Sheet (triggered from inside an active Group Chat) */}
       <PocketSheet
         visible={inviteSheetOpen}
         onDismiss={() => setInviteSheetOpen(false)}
-        title={inviteScope.kind === "group" ? "邀请加入群聊" : "15 分钟临时邀请"}
+        title={inviteScope.kind === "group" ? "邀请加入群聊" : `${TEA_INVITE_TTL_MINUTES} 分钟临时邀请`}
         sub={
           inviteScope.kind === "group" && inviteScope.roomTitle
             ? `邀请新茶友加入「${inviteScope.roomTitle}」· 仅限单次使用`
@@ -1218,12 +2287,14 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         }
         maxHeight="86%"
       >
-        {/* Outgoing Ephemeral Invite Card */}
         <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
               <MaterialCommunityIcons name="clock-outline" size={16} color={inviteExpired ? p.error : p.accentText} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: inviteExpired ? p.error : p.ink }}>
+              <Text
+                numberOfLines={1}
+                style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: inviteExpired ? p.error : p.ink, flexShrink: 1 }}
+              >
                 {inviteBusy
                   ? "正在生成临时邀请…"
                   : inviteExpired
@@ -1283,7 +2354,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               disabled={!activeInvite || inviteBusy || inviteExpired}
               onPress={() => {
                 if (activeInvite) {
-                  void copyText(activeInvite.url, "已复制 15 分钟临时邀请链接");
+                  void copyText(activeInvite.url, `已复制 ${TEA_INVITE_TTL_MINUTES} 分钟临时邀请链接`);
                 }
               }}
             >
@@ -1294,80 +2365,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               variant="ghost"
               icon="refresh"
               loading={inviteBusy}
-              onPress={() => void regenerateInvite()}
+              onPress={() => void regenerateScopedInvite()}
             >
               重新生成
             </PocketButton>
           </View>
         </Card>
-
-        {/* Incoming Invite Paste Input */}
-        <View style={{ gap: space.sm }}>
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-            粘贴对方发来的邀请链接
-          </Text>
-          <PocketInput
-            icon="link-variant"
-            mono
-            value={inviteInput}
-            onChangeText={setInviteInput}
-            placeholder="herdr://tea/invite/...#k=..."
-            autoCapitalize="none"
-            trailing={
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="从剪贴板粘贴"
-                onPress={async () => {
-                  const text = await Clipboard.getStringAsync().catch(() => "");
-                  if (text.trim()) {
-                    setInviteInput(text.trim());
-                  } else {
-                    onToast("剪贴板为空");
-                  }
-                }}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 10,
-                  height: 36,
-                  borderRadius: radius.sm,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? p.surface3 : "transparent",
-                })}
-              >
-                <MaterialCommunityIcons name="content-paste" size={18} color={p.accentText} />
-              </Pressable>
-            }
-          />
-          <PocketButton
-            block
-            variant="soft"
-            icon="shield-check-outline"
-            loading={invitePreviewBusy}
-            disabled={!inviteInput.trim()}
-            onPress={() => void handlePreviewInviteInput()}
-          >
-            核验指纹并预览邀请
-          </PocketButton>
-        </View>
-
-        {/* Demo Mode Helper: Preview incoming invite from 星野 · 团子 */}
-        {isDemo ? (
-          <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
-            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
-              演示模式快捷体验
-            </Text>
-            <PocketButton
-              block
-              size="sm"
-              variant="ghost"
-              icon="account-plus-outline"
-              loading={invitePreviewBusy}
-              onPress={() => void handlePreviewDemoIncoming()}
-            >
-              预览「星野 · 团子」发来的演示邀请
-            </PocketButton>
-          </Card>
-        ) : null}
       </PocketSheet>
 
       {/* Incoming Invite Confirmation Modal (Bilateral SAS Fingerprint Check) */}
@@ -1391,15 +2394,27 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       >
         {pendingInvitePreview ? (
           <View style={{ gap: space.sm }}>
-            <View style={{ gap: 2 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
-                邀请人：{pendingInvitePreview.preview.creator.displayName}
-              </Text>
-              {pendingInvitePreview.preview.kind === "group" && pendingInvitePreview.preview.roomTitle ? (
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.muted }}>
-                  群聊名称：{pendingInvitePreview.preview.roomTitle}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+              <TeaAvatar
+                avatarId={pendingInvitePreview.preview.creator.avatarId}
+                label={pendingInvitePreview.preview.creator.displayName}
+                size={40}
+              />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
+                  邀请人：{pendingInvitePreview.preview.creator.displayName}
                 </Text>
-              ) : null}
+                {pendingInvitePreview.preview.creator.statusText ? (
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12.5, color: p.muted }}>
+                    {pendingInvitePreview.preview.creator.statusText}
+                  </Text>
+                ) : null}
+                {pendingInvitePreview.preview.kind === "group" && pendingInvitePreview.preview.roomTitle ? (
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.accentText }}>
+                    群聊名称：{pendingInvitePreview.preview.roomTitle}
+                  </Text>
+                ) : null}
+              </View>
             </View>
 
             <View
@@ -1462,7 +2477,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             value={groupTitle}
             onChangeText={setGroupTitle}
             placeholder="例如：周末茶桌"
-            maxLength={60}
+            maxLength={TEA_MAX_TITLE_LEN}
           />
         </View>
 
@@ -1536,7 +2551,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         visible={verifySheetOpen}
         onDismiss={() => setVerifySheetOpen(false)}
         title="安全核验"
-        sub="端到端加密身份指纹与多端密钥保险箱"
+        sub="Ed25519 + X25519 身份指纹与多端密钥保险箱"
         maxHeight="86%"
       >
         {identity ? (
@@ -1558,7 +2573,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               {identity.fingerprint}
             </Text>
             <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted, lineHeight: 18 }}>
-              所有连接同一中继的电脑与手机端均共享此加密身份，私聊和群消息实时对齐。
+              所有连接同一中继的电脑与手机端均共享此 Ed25519 + X25519 加密身份，私聊和群消息实时对齐。
             </Text>
           </Card>
         ) : null}
@@ -1647,7 +2662,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             placeholder={
               vaultLocked
                 ? "粘贴主设备的同步密钥或口令以解锁"
-                : "粘贴其他设备同步密钥或输入自定义口令（至少 8 位）"
+                : `粘贴其他设备同步密钥或输入自定义口令（至少 ${TEA_MIN_VAULT_SECRET_LEN} 位）`
             }
             autoCapitalize="none"
           />
@@ -1656,7 +2671,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               size="sm"
               variant="soft"
               loading={pairSecretBusy}
-              disabled={pairSecretInput.trim().length < 8}
+              disabled={pairSecretInput.trim().length < TEA_MIN_VAULT_SECRET_LEN}
               onPress={() => void handleApplyCustomPairSecret()}
             >
               {vaultLocked ? "解锁保险箱" : "应用同步密钥"}

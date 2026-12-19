@@ -97,7 +97,7 @@ export function ExperimentalPane() {
       setTeaHouseBusy(true);
       try {
         await updateAssistantSettings({ teaHouseEnabled: checked });
-        toast(checked ? "已开启茶会（实验性），助理页已启用加密浮窗与茶会栏目" : "已关闭茶会（实验性）");
+        toast(checked ? "已开启茶会（实验性），可在右侧侧栏卡片与顶部茶会栏目使用" : "已关闭茶会（实验性）");
       } catch (err) {
         toast((err as Error).message || "更新茶会开关失败", true);
       } finally {
@@ -360,7 +360,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              多端同步的端到端加密茶友私聊与茶桌群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用；开启后在助理顶部出现「茶会」栏目与右侧浮窗，并支持 15 分钟单次加密邀请链接。
+              多端同步的端到端加密茶友私聊与茶桌群聊（X25519 + Ed25519 + AES-256-GCM），默认关闭零占用；开启后在助理右侧侧栏卡片与顶部出现「茶会」入口，并支持个人资料与 15 分钟单次加密邀请链接。
             </div>
           </div>
           <PocketSwitch

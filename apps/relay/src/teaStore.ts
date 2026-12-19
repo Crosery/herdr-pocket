@@ -10,6 +10,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   TEA_DEFAULT_ACCOUNT_ID,
   TEA_DEFAULT_CATCHUP_LIMIT,
+  TEA_FALLBACK_DISPLAY_NAME,
   TEA_INVITE_MIN_TTL_MS,
   TEA_INVITE_TTL_MS,
   TEA_MAX_CATCHUP_LIMIT,
@@ -22,6 +23,8 @@ import {
   deriveTeaIdentityId,
   deterministicTeaDmRoomId,
   normalizeTeaAccountId,
+  normalizeTeaProfilePatch,
+  normalizeTeaStatusText,
   normalizeTeaTitle,
   verifyTeaDeviceBindProof,
   type TeaBootstrapResponse,
@@ -56,6 +59,7 @@ interface IdentityRow {
   account_id: string;
   display_name: string;
   avatar_id: string | null;
+  status_text: string | null;
   sign_public_key: string;
   dh_public_key: string;
   fingerprint: string;
@@ -250,6 +254,8 @@ export class TeaStore {
     this.ensureColumn("tea_device_vault", "kdf", "TEXT NOT NULL DEFAULT 'pbkdf2-sha256'");
     this.ensureColumn("tea_device_vault", "kdf_iterations", `INTEGER NOT NULL DEFAULT ${TEA_VAULT_PBKDF2_ITERATIONS}`);
     this.ensureColumn("tea_invites", "handshake_mac", "TEXT NOT NULL DEFAULT ''");
+    // User-authored personal status / signature line (Wave 7 real user profile).
+    this.ensureColumn("tea_identities", "status_text", "TEXT NOT NULL DEFAULT ''");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -281,6 +287,7 @@ export class TeaStore {
       accountId: row.account_id,
       displayName: row.display_name,
       ...(row.avatar_id ? { avatarId: row.avatar_id } : {}),
+      ...(row.status_text ? { statusText: row.status_text } : {}),
       signPublicKey: row.sign_public_key,
       dhPublicKey: row.dh_public_key,
       fingerprint: row.fingerprint,
@@ -368,8 +375,12 @@ export class TeaStore {
   registerIdentityAndBindDevice(params: {
     deviceId: string;
     accountId?: string;
-    displayName: string;
+    /** Explicit display name. Omitted = keep the stored profile (or use the fallback for a new identity). */
+    displayName?: string;
+    /** Name used ONLY when inserting a brand-new identity without an explicit display name. */
+    fallbackDisplayName?: string;
     avatarId?: string;
+    statusText?: string;
     signPublicKey: string;
     dhPublicKey: string;
     proofSignature: string;
@@ -394,7 +405,10 @@ export class TeaStore {
     }
 
     const accountId = normalizeTeaAccountId(params.accountId);
-    const displayName = normalizeTeaTitle(params.displayName, "小羊") || "小羊";
+    const explicitName = normalizeTeaTitle(params.displayName) || null;
+    const insertName =
+      explicitName || normalizeTeaTitle(params.fallbackDisplayName) || TEA_FALLBACK_DISPLAY_NAME;
+    const statusText = params.statusText !== undefined ? normalizeTeaStatusText(params.statusText) : null;
     const avatarId = typeof params.avatarId === "string" && params.avatarId.trim() ? params.avatarId.trim().slice(0, 64) : null;
     const fingerprint = computeTeaFingerprint(params.signPublicKey, params.dhPublicKey);
     const now = Date.now();
@@ -407,22 +421,24 @@ export class TeaStore {
         this.db
           .prepare(
             `UPDATE tea_identities
-             SET display_name = ?, avatar_id = COALESCE(?, avatar_id), updated_at = ?
+             SET display_name = COALESCE(?, display_name), avatar_id = COALESCE(?, avatar_id),
+                 status_text = COALESCE(?, status_text), updated_at = ?
              WHERE identity_id = ?`,
           )
-          .run(displayName, avatarId, now, identityId);
+          .run(explicitName, avatarId, statusText, now, identityId);
       } else {
         this.db
           .prepare(
             `INSERT INTO tea_identities
-             (identity_id, account_id, display_name, avatar_id, sign_public_key, dh_public_key, fingerprint, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (identity_id, account_id, display_name, avatar_id, status_text, sign_public_key, dh_public_key, fingerprint, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             identityId,
             accountId,
-            displayName,
+            insertName,
             avatarId,
+            statusText ?? "",
             params.signPublicKey,
             params.dhPublicKey,
             fingerprint,
@@ -447,6 +463,50 @@ export class TeaStore {
       return {
         identity: this.mapIdentity(idRow),
         vault: vaultRow ? this.mapVault(vaultRow) : null,
+      };
+    });
+  }
+
+  /**
+   * Edits the caller's own profile (display name / personal status / built-in avatar) and
+   * returns every viewer device that must refresh: the caller's sibling devices, its peers and
+   * all co-members of rooms it is (or was) in. The device-bound identity is the only writable
+   * one, so a device can never rename another user.
+   */
+  updateIdentityProfile(
+    deviceId: string,
+    rawPatch: unknown,
+  ): { identity: TeaPublicIdentity; notifyDevices: string[] } {
+    const caller = this.requireBoundIdentity(deviceId);
+    const patch = normalizeTeaProfilePatch(rawPatch);
+    if (!patch) {
+      throw new TeaHttpError(400, "invalid_profile", "请填写有效的显示名称、个人状态或内置头像");
+    }
+    const now = Date.now();
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `UPDATE tea_identities
+           SET display_name = COALESCE(?, display_name), avatar_id = COALESCE(?, avatar_id),
+               status_text = COALESCE(?, status_text), updated_at = ?
+           WHERE identity_id = ?`,
+        )
+        .run(patch.displayName ?? null, patch.avatarId ?? null, patch.statusText ?? null, now, caller.identityId);
+      const row = this.db
+        .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
+        .get(caller.identityId) as unknown as IdentityRow;
+      const related = this.db
+        .prepare(
+          `SELECT owner_identity_id AS id FROM tea_peers WHERE peer_identity_id = ?
+           UNION SELECT peer_identity_id AS id FROM tea_peers WHERE owner_identity_id = ?
+           UNION SELECT m2.identity_id AS id FROM tea_room_members m1
+             JOIN tea_room_members m2 ON m2.room_id = m1.room_id
+             WHERE m1.identity_id = ? AND m2.left_at IS NULL`,
+        )
+        .all(caller.identityId, caller.identityId, caller.identityId) as Array<{ id: string }>;
+      return {
+        identity: this.mapIdentity(row),
+        notifyDevices: this.devicesForIdentities([caller.identityId, ...related.map((r) => r.id)]),
       };
     });
   }
@@ -643,7 +703,7 @@ export class TeaStore {
     const peerRows = this.db
       .prepare(
         `SELECT p.peer_identity_id, p.pinned, p.status, p.created_at, p.updated_at,
-                i.display_name, i.avatar_id, i.sign_public_key, i.dh_public_key, i.fingerprint
+                i.display_name, i.avatar_id, i.status_text, i.sign_public_key, i.dh_public_key, i.fingerprint
          FROM tea_peers p
          JOIN tea_identities i ON i.identity_id = p.peer_identity_id
          WHERE p.owner_identity_id = ?
@@ -657,6 +717,7 @@ export class TeaStore {
       updated_at: number;
       display_name: string;
       avatar_id: string | null;
+      status_text: string | null;
       sign_public_key: string;
       dh_public_key: string;
       fingerprint: string;
@@ -666,6 +727,7 @@ export class TeaStore {
       peerIdentityId: p.peer_identity_id,
       displayName: p.display_name,
       ...(p.avatar_id ? { avatarId: p.avatar_id } : {}),
+      ...(p.status_text ? { statusText: p.status_text } : {}),
       signPublicKey: p.sign_public_key,
       dhPublicKey: p.dh_public_key,
       fingerprint: p.fingerprint,

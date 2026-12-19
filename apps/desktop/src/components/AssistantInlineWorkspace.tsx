@@ -76,9 +76,11 @@ import {
   saveAssistantConfig,
   startSocialProvision,
   testAssistantConnector,
+  useTeaHouseEnabled,
   type SocialProvisionAttemptView,
   type SocialQrPlatform,
 } from "../lib/assistant";
+import { getTotalTeaUnread, setTeaSideTab, teaHouseStore } from "../lib/teaHouse";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
 import { liveStore, settingsStore, updateSettings } from "../lib/store";
 import { rpcCall } from "../lib/relay";
@@ -102,6 +104,7 @@ import {
   useToast,
 } from "./PocketUI";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
+import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
 
 function LabeledCheckRow({
   checked,
@@ -329,16 +332,21 @@ const DotDevices = memo(function DotDevices({ checks }: { checks: ReturnType<typ
 });
 
 export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard({
-  visible = true, onSelectSpace, onOpenBrowserHub, onClose, onCall,
+  visible = true, onSelectSpace, onOpenBrowserHub, onClose, onCall, onExpandTeaHouse,
 }: {
   visible?: boolean;
   onSelectSpace: (space: AssistantSpaceId) => void;
   onOpenBrowserHub: () => void;
   onClose: () => void;
   onCall: () => void;
+  onExpandTeaHouse?: () => void;
 }) {
   const toast = useToast();
   const name = useAssistantDisplayName();
+  const teaHouseEnabled = useTeaHouseEnabled();
+  const teaSideTab = teaHouseStore.use(s => s.sideTab);
+  const teaSideThreadRoomId = teaHouseStore.use(s => s.sideThreadRoomId);
+  const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
   const socialCount = (connectors ?? []).filter(c => c.enabled && c.kind !== "rss").length;
@@ -361,6 +369,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
     checks.retain(new Set(Object.values(devices).filter(d => d.kind === "host" && d.online).map(d => d.id)));
   }, [checks, devices]);
   if (!mounted) return null;
+  const activeSideTab = teaHouseEnabled ? teaSideTab : "assistant";
+  const inTeaThread = activeSideTab === "teahouse" && Boolean(teaSideThreadRoomId);
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
   const count = stats ?? summary;
@@ -375,49 +385,92 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
     updateSettings({ notifications: next });
     toast(next ? "已启用桌面通知" : "已关闭桌面通知");
   };
+  const cardClass = [
+    "v3-dot-card",
+    activeSideTab === "teahouse" ? "is-tea-side" : "",
+    inTeaThread ? "is-tea-thread" : "",
+  ].filter(Boolean).join(" ");
   return (
     <aside
-      className="v3-dot-card"
+      className={cardClass}
       id="assistant-profile"
       data-motion={phase}
+      data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label="助理资料与设备"
+      aria-label={activeSideTab === "teahouse" ? "茶会侧栏卡片" : "助理资料与设备"}
     >
-      <div className="v3-dot-card-head">
-        <AssistantAvatarChooser variant="header" assistantName={name} busy={busy} />
-        <div className="v3-dot-card-title"><strong title={name}>{name}</strong><span>{status}</span></div>
-        <PocketIconButton size="sm" tooltip="收起资料卡片" onClick={onClose}><X size={14} /></PocketIconButton>
-      </div>
-      <div className="v3-dot-quick-grid">
-        <PocketButton size="sm" variant="soft" data-testid="dot-quick-call" onClick={onCall}>
-          <Phone size={14} /><span>{callActive ? "挂断" : "呼叫"}</span>
-        </PocketButton>
-        <PocketButton size="sm" variant="soft" data-testid="dot-quick-memories" onClick={() => onSelectSpace("memories")}>
-          <Sparkles size={14} /><span>{count == null ? "记忆" : `记忆 · ${count}`}</span>
-        </PocketButton>
-        <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" title={connected || "查看消息订阅"} onClick={() => onSelectSpace("subscriptions")}>
-          <Inbox size={14} /><span>消息订阅</span>
-        </PocketButton>
-        <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>
-          <MessageSquare size={14} /><span>{socialCount > 0 ? `社交账号 · ${socialCount}` : "社交账号"}</span>
-        </PocketButton>
-      </div>
-      <div className="v3-dot-notify-row">
-        <span className="v3-dot-notify-label"><Bell size={15} /><span>桌面通知</span></span>
-        <button
-          type="button"
-          className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
-          data-testid="dot-desktop-notify-toggle"
-          aria-pressed={notifyEnabled}
-          onClick={() => void toggleDesktopNotify()}
-        >
-          {notifyEnabled ? "已启用" : "启用"}
-        </button>
-      </div>
-      <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
-        <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
-      </PocketButton>
-      <DotDevices checks={checks} />
+      {teaHouseEnabled ? (
+        <div className="v3-dot-card-mode-bar" data-testid="dot-card-mode-tabs">
+          <div className="v3-dot-card-mode-tabs" role="tablist" aria-label="侧栏视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSideTab === "assistant"}
+              className={`v3-dot-card-mode-tab${activeSideTab === "assistant" ? " is-active" : ""}`}
+              data-testid="dot-card-tab-assistant"
+              onClick={() => setTeaSideTab("assistant")}
+            >
+              <span>助理</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSideTab === "teahouse"}
+              className={`v3-dot-card-mode-tab${activeSideTab === "teahouse" ? " is-active" : ""}`}
+              data-testid="dot-card-tab-teahouse"
+              onClick={() => setTeaSideTab("teahouse")}
+            >
+              <span>茶会</span>
+              {teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
+            </button>
+          </div>
+          <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
+        </div>
+      ) : null}
+
+      {activeSideTab === "teahouse" ? (
+        <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
+      ) : (
+        <>
+          <div className="v3-dot-card-head">
+            <AssistantAvatarChooser variant="header" assistantName={name} busy={busy} />
+            <div className="v3-dot-card-title"><strong title={name}>{name}</strong><span>{status}</span></div>
+            {!teaHouseEnabled ? (
+              <PocketIconButton size="sm" tooltip="收起资料卡片" onClick={onClose}><X size={14} /></PocketIconButton>
+            ) : null}
+          </div>
+          <div className="v3-dot-quick-grid">
+            <PocketButton size="sm" variant="soft" data-testid="dot-quick-call" onClick={onCall}>
+              <Phone size={14} /><span>{callActive ? "挂断" : "呼叫"}</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="soft" data-testid="dot-quick-memories" onClick={() => onSelectSpace("memories")}>
+              <Sparkles size={14} /><span>{count == null ? "记忆" : `记忆 · ${count}`}</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" title={connected || "查看消息订阅"} onClick={() => onSelectSpace("subscriptions")}>
+              <Inbox size={14} /><span>消息订阅</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>
+              <MessageSquare size={14} /><span>{socialCount > 0 ? `社交账号 · ${socialCount}` : "社交账号"}</span>
+            </PocketButton>
+          </div>
+          <div className="v3-dot-notify-row">
+            <span className="v3-dot-notify-label"><Bell size={15} /><span>桌面通知</span></span>
+            <button
+              type="button"
+              className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
+              data-testid="dot-desktop-notify-toggle"
+              aria-pressed={notifyEnabled}
+              onClick={() => void toggleDesktopNotify()}
+            >
+              {notifyEnabled ? "已启用" : "启用"}
+            </button>
+          </div>
+          <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
+            <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
+          </PocketButton>
+          <DotDevices checks={checks} />
+        </>
+      )}
     </aside>
   );
 });

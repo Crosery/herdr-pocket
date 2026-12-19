@@ -199,7 +199,10 @@ function measure(selector) {
     return visible(el) && (!ancestor || !bar.contains(ancestor));
   }).map(rect);
   const tabs = [...center.querySelectorAll("button")].filter(visible).map(rect);
-  return { bar: rect(bar), center: rect(center), items, tabs, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
+  const avatarEl = document.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') ??
+    document.querySelector('[data-testid="assistant-stage-profile"]');
+  const avatar = avatarEl && visible(avatarEl) ? rect(avatarEl) : null;
+  return { bar: rect(bar), center: rect(center), avatar, items, tabs, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
 }
 
 export function auditGeometry({ width, height, bar, center, items }) {
@@ -208,7 +211,7 @@ export function auditGeometry({ width, height, bar, center, items }) {
   if (!inside(bar) || !inside(center) || center.left < bar.left || center.right > bar.right) throw new Error(`clipped bar or center: ${JSON.stringify({ bar, center })}`);
   const offset = Math.abs(center.left + center.right - bar.left - bar.right) / 2;
   if (offset > CENTER_LIMIT_PX) throw new Error(`center offset ${offset}px exceeds ${CENTER_LIMIT_PX}px`);
-  if (!items.some(r => r.right <= center.left) || !items.some(r => r.left >= center.right)) throw new Error("Missing topbar side controls");
+  if (!items.some(r => r.left >= center.right)) throw new Error("Missing topbar side controls");
   for (const [i, a] of items.entries()) {
     if (!inside(a) || a.left < bar.left || a.right > bar.right || a.top < bar.top || a.bottom > bar.bottom)
       throw new Error(`clipped control ${JSON.stringify(a)}`);
@@ -407,7 +410,7 @@ export function auditAssistantStageClickFlash({
   return { clickFlashClean: true };
 }
 
-export function auditAssistantNavigation({ bar, center, tabs }) {
+export function auditAssistantNavigation({ bar, center, tabs, avatar }) {
   if (tabs.length !== 3) throw new Error(`Expected three assistant tabs, got ${tabs.length}`);
   const midpoint = r => (r.left + r.right) / 2;
   const width = r => r.right - r.left;
@@ -423,7 +426,9 @@ export function auditAssistantNavigation({ bar, center, tabs }) {
     Math.max(...tabs.map(width)) - Math.min(...tabs.map(width)), Math.abs((b.left - a.right) - (c.left - b.right)),
     Math.max(...tabs.map(t => t.top)) - Math.min(...tabs.map(t => t.top)), Math.max(...tabs.map(t => t.bottom)) - Math.min(...tabs.map(t => t.bottom)));
   if (!(Math.max(offset, symmetry) < 1)) throw new Error(`assistant center offset ${offset}px, symmetry error ${symmetry}px (both must be <1px)`);
-  return { offset, symmetry };
+  const avatarOffset = avatar ? Math.abs(midpoint(center) - midpoint(avatar)) : 0;
+  if (avatar && !(avatarOffset <= 1.5)) throw new Error(`switcher/avatar center offset ${avatarOffset}px exceeds 1.5px`);
+  return { offset, symmetry, avatarOffset };
 }
 
 function diagnostics(report, method, params) {
@@ -572,9 +577,11 @@ async function exercise(send, url, { server, probes }, dir, report) {
     const bar = ".v3-tabs-right";
     const row = '.v3-sidebar .v3-agent[data-agent-key="dev-mac/hc:t5"]';
     const expand = '.v3-sidebar button[aria-label="展开侧栏"]';
-    await click("return to work", byId("mode-switch-work"), `!${visible(stage)} && ${visible(bar)}`, work);
-    await shot("workbench", "work");
     if (await shown(expand)) await click("expand sidebar", expand, visible(".v3-sidebar .v3-agent-title"), work);
+    const sidebarAgent = '.v3-sidebar .v3-agent:not([data-agent-key="dev-mac/hc:t5"])';
+    const workEntry = (await shown(sidebarAgent)) ? sidebarAgent : byId("sidebar-tasks-entry");
+    await click("return to work", workEntry, `!${visible(stage)} && ${visible(bar)}`, work);
+    await shot("workbench", "work");
     const point = await evaluate(`(${measure})(${JSON.stringify(row)})`);
     const modal = '.pk-modal,.pk-dialog,[role="dialog"],[aria-modal="true"],.srec-modal';
     await evaluate(`(${observeInteraction})(null, ${JSON.stringify(modal)})`);
@@ -753,12 +760,14 @@ async function exercise(send, url, { server, probes }, dir, report) {
     const navCheck = await evaluate(`(() => {
       const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => b.textContent.trim());
       const hasUglySleeping = Boolean(document.querySelector('[data-testid="sidebar-sleeping-sessions"]'));
+      const removedClutter = ['mode-switch-work', 'assistant-sources-open-btn', 'tea-dock-pill'].filter(id => Boolean(document.querySelector('[data-testid="' + id + '"]')));
       const text = document.body.innerText || '';
       const banned = ['\u8fde\u63a5\u5668', '\u5b9a\u65f6\u4e0e\u8fde\u63a5', '\u5de5\u5177\u7bb1', '\u914d\u7f6e'].filter(w => text.includes(w));
-      return { labels, hasUglySleeping, banned };
+      return { labels, hasUglySleeping, removedClutter, banned };
     })()`);
     if (navCheck.labels.join("/") !== "对话/记忆/能力") throw new Error(`Unexpected center switcher tabs: ${navCheck.labels.join("/")}`);
     if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
+    if (navCheck.removedClutter.length) throw new Error(`Removed topbar clutter reappeared: ${navCheck.removedClutter.join(", ")}`);
     if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
 
     const back = `!${visible(drawer)} && ${visible(`${stage} .asst-composer-wrap`)}`;
@@ -790,10 +799,11 @@ async function exercise(send, url, { server, probes }, dir, report) {
       if (await shown(reel)) throw new Error("Avatar picker did not close on Escape");
       await audit("close avatar");
     }
-    if (await shown(profile)) await click("hide profile again", toggle, `!${visible(profile)}`);
     const subscriptions = byId("assistant-sources-panel");
-    if (await openPanel("header-subscriptions", byId("assistant-sources-open-btn"), subscriptions)) await shot("header-subscriptions");
+    if (!await shown(profile)) await click("open profile for subscriptions", toggle, visible(profile), { motion: profile });
+    if (await openPanel("header-subscriptions", `${profile} ${byId("dot-subscriptions-btn")}`, subscriptions)) await shot("header-subscriptions");
     await closePanel("header subscriptions");
+    if (await shown(profile)) await click("hide profile again", toggle, `!${visible(profile)}`);
     await openPanel("memories", memoriesBtn, byId("assistant-inline-memories-space"));
     await shot("memories");
     await openPanel("abilities", abilitiesBtn, abilities, undefined, `${drawer} .v3-dot-drawer-stage`);

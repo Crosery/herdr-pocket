@@ -37,7 +37,10 @@ import {
   TEA_INVITE_TTL_MS,
   buildTeaInviteUrl,
   deterministicTeaDmRoomId,
+  TEA_FALLBACK_DISPLAY_NAME,
   normalizeTeaAccountId,
+  normalizeTeaProfilePatch,
+  normalizeTeaStatusText,
   normalizeTeaTitle,
   parseTeaInviteLink,
   type TeaBootstrapResponse,
@@ -49,6 +52,7 @@ import {
   type TeaInviteKind,
   type TeaInvitePreview,
   type TeaPeerView,
+  type TeaProfilePatch,
   type TeaPublicIdentity,
   type TeaRelayEvent,
   type TeaRoomMemberView,
@@ -89,7 +93,12 @@ export interface TeaEngineOptions {
   deviceId: string;
   accountId?: string;
   pairSecret: string;
-  displayName: string;
+  /**
+   * Initial display name for a brand-new identity only. Omit it to let the Relay keep the
+   * user's own profile (or fall back to the paired device name). An identity already stored
+   * on the Relay is never renamed by `init()`; use `updateProfile()` for explicit edits.
+   */
+  displayName?: string;
   avatarId?: string;
   webOrigin?: string;
   storage?: TeaKeyStorage;
@@ -120,7 +129,7 @@ export class TeaHouseEngine {
   private readonly storage?: TeaKeyStorage;
   private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
 
-  private displayName: string;
+  private displayName: string | null;
   private avatarId?: string;
   private keys: TeaIdentityKeys | null = null;
   private identity: TeaPublicIdentity | null = null;
@@ -149,7 +158,7 @@ export class TeaHouseEngine {
     this.deviceId = opts.deviceId;
     this.accountId = normalizeTeaAccountId(opts.accountId ?? TEA_DEFAULT_ACCOUNT_ID);
     this.pairSecret = opts.pairSecret;
-    this.displayName = normalizeTeaTitle(opts.displayName, "小羊") || "小羊";
+    this.displayName = normalizeTeaTitle(opts.displayName) || null;
     this.avatarId = opts.avatarId;
     this.webOrigin = opts.webOrigin;
     this.storage = opts.storage;
@@ -266,8 +275,10 @@ export class TeaHouseEngine {
           await this.storage.setItem(this.storageKey(), JSON.stringify(keys));
         }
 
-        // 4. Bind this device to the identity with Ed25519 proof-of-possession.
+        // 4. Bind this device to the identity with Ed25519 proof-of-possession. An identity the
+        // Relay already knows keeps the user's own profile: never overwrite it on re-init.
         const proofSignature = signTeaDeviceBindProof(keys, this.deviceId);
+        const keepRelayProfile = vaultResp.identity?.identityId === keys.identityId;
         const regResp = await this.transport.request<{
           identity: TeaPublicIdentity;
           vault: TeaDeviceVaultRecord | null;
@@ -275,14 +286,16 @@ export class TeaHouseEngine {
           method: "POST",
           body: {
             accountId: this.accountId,
-            displayName: this.displayName,
-            ...(this.avatarId ? { avatarId: this.avatarId } : {}),
+            ...(!keepRelayProfile && this.displayName ? { displayName: this.displayName } : {}),
+            ...(!keepRelayProfile && this.avatarId ? { avatarId: this.avatarId } : {}),
             signPublicKey: keys.signPublicKey,
             dhPublicKey: keys.dhPublicKey,
             proofSignature,
           },
         });
         this.identity = regResp.identity;
+        this.displayName = regResp.identity.displayName;
+        this.avatarId = regResp.identity.avatarId;
 
         // 5. Upload client-encrypted vault if Relay does not yet store it.
         if (!vaultExistsOnRelay && !regResp.vault) {
@@ -349,7 +362,7 @@ export class TeaHouseEngine {
   }
 
   async syncProfile(displayName: string, avatarId?: string): Promise<void> {
-    const cleanName = normalizeTeaTitle(displayName, this.displayName) || this.displayName;
+    const cleanName = normalizeTeaTitle(displayName) || this.displayName || TEA_FALLBACK_DISPLAY_NAME;
     if (cleanName === this.displayName && avatarId === this.avatarId) return;
     this.displayName = cleanName;
     this.avatarId = avatarId;
@@ -368,6 +381,26 @@ export class TeaHouseEngine {
     });
     this.identity = regResp.identity;
     this.emit();
+  }
+
+  /**
+   * Edits the user's own Tea House profile (display name, personal status line, built-in
+   * avatar). The Relay persists it and pushes `profile_updated` to every sibling device and
+   * peer, so PC + Mobile converge without polling.
+   */
+  async updateProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
+    const clean = normalizeTeaProfilePatch(patch);
+    if (!clean) throw new Error("请填写有效的显示名称、个人状态或内置头像");
+    if (!this.ready || !this.keys) throw new Error("茶会加密身份尚未就绪，请稍后再试");
+    const resp = await this.transport.request<{ identity: TeaPublicIdentity }>("/v1/tea/identity", {
+      method: "PATCH",
+      body: { accountId: this.accountId, ...clean },
+    });
+    this.identity = resp.identity;
+    this.displayName = resp.identity.displayName;
+    this.avatarId = resp.identity.avatarId;
+    this.emit();
+    return resp.identity;
   }
 
   async syncAll(): Promise<void> {
@@ -991,7 +1024,11 @@ export class TeaHouseEngine {
       return true;
     }
     if (frame.type === "tea_event") {
-      if (frame.event?.kind === "peer_updated" || frame.event?.kind === "invite_consumed") {
+      if (
+        frame.event?.kind === "peer_updated" ||
+        frame.event?.kind === "invite_consumed" ||
+        frame.event?.kind === "profile_updated"
+      ) {
         await this.syncAll();
       }
       return true;
@@ -1015,6 +1052,8 @@ interface DemoPeerActor {
   displayName: string;
   avatarId: string;
   status: string;
+  /** The demo peer's own personal status line (mirrors what a real peer authors on its device). */
+  statusText: string;
   pinned: boolean;
   replies: readonly string[];
 }
@@ -1042,6 +1081,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       displayName: "林溪 · 小狐",
       avatarId: "fox-architect",
       status: "协同中",
+      statusText: "在线 · 专注开发中",
       pinned: true,
       replies: [
         "收到，端到端密文已解密核验，我这边同步更新今日清单。",
@@ -1053,6 +1093,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       displayName: "知夏 · 柴柴",
       avatarId: "shiba-dev",
       status: "在线",
+      statusText: "空闲可聊",
       pinned: true,
       replies: [
         "收到！桌面端和手机端都会通过单调序号自动对齐。",
@@ -1064,6 +1105,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       displayName: "南山 · 咕咕",
       avatarId: "panda-ops",
       status: "待机",
+      statusText: "忙碌 · 稍后回复",
       pinned: true,
       replies: [
         "收到，晚点回来接着对一下多端压测结果。",
@@ -1076,6 +1118,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     displayName: "星野 · 团子",
     avatarId: "kuro-cat",
     status: "刚刚加入茶会",
+    statusText: "刚刚加入茶会",
     pinned: false,
     replies: [
       "你好！我已经通过你的 15 分钟临时邀请链接完成端到端握手了。",
@@ -1109,6 +1152,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     accountId: "demo-peer",
     displayName: actor.displayName,
     avatarId: actor.avatarId,
+    statusText: actor.statusText,
     signPublicKey: actor.keys.signPublicKey,
     dhPublicKey: actor.keys.dhPublicKey,
     fingerprint: actor.keys.fingerprint,
@@ -1126,6 +1170,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         peerIdentityId: actor.keys.identityId,
         displayName: actor.displayName,
         avatarId: actor.avatarId,
+        statusText: actor.statusText,
         signPublicKey: actor.keys.signPublicKey,
         dhPublicKey: actor.keys.dhPublicKey,
         fingerprint: actor.keys.fingerprint,
@@ -1327,11 +1372,17 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         const signPublicKey = String(body.signPublicKey);
         const dhPublicKey = String(body.dhPublicKey);
         const derivedId = deriveTeaIdentityId(signPublicKey, dhPublicKey);
+        const previous = selfIdentity?.identityId === derivedId ? selfIdentity : null;
+        const nextAvatar = typeof body.avatarId === "string" ? body.avatarId : previous?.avatarId;
+        const nextStatus =
+          body.statusText !== undefined ? normalizeTeaStatusText(body.statusText) : (previous?.statusText ?? "");
         selfIdentity = {
           identityId: derivedId,
           accountId: String(body.accountId ?? TEA_DEFAULT_ACCOUNT_ID),
-          displayName: normalizeTeaTitle(body.displayName, "小羊") || "小羊",
-          ...(typeof body.avatarId === "string" ? { avatarId: body.avatarId } : {}),
+          displayName:
+            normalizeTeaTitle(body.displayName) || previous?.displayName || TEA_FALLBACK_DISPLAY_NAME,
+          ...(nextAvatar ? { avatarId: nextAvatar } : {}),
+          ...(nextStatus ? { statusText: nextStatus } : {}),
           signPublicKey,
           dhPublicKey,
           fingerprint: computeTeaFingerprint(signPublicKey, dhPublicKey),
@@ -1340,6 +1391,28 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         };
         await seedDemoRooms(selfIdentity);
         return { identity: selfIdentity, vault: selfVault } as T;
+      }
+      if (path === "/v1/tea/identity" && method === "PATCH") {
+        if (!selfIdentity) throw new Error("未初始化身份");
+        const patch = normalizeTeaProfilePatch(body);
+        if (!patch) throw new Error("请填写有效的显示名称、个人状态或内置头像");
+        const nextStatus = patch.statusText !== undefined ? patch.statusText : (selfIdentity.statusText ?? "");
+        const { statusText: _prevStatus, ...rest } = selfIdentity;
+        void _prevStatus;
+        selfIdentity = {
+          ...rest,
+          ...(patch.displayName ? { displayName: patch.displayName } : {}),
+          ...(patch.avatarId ? { avatarId: patch.avatarId } : {}),
+          ...(nextStatus ? { statusText: nextStatus } : {}),
+          updatedAt: now,
+        };
+        const me = selfIdentity;
+        for (const room of rooms.values()) {
+          room.members = room.members.map((m) =>
+            m.identityId === me.identityId ? { ...m, displayName: me.displayName, avatarId: me.avatarId } : m,
+          );
+        }
+        return { identity: selfIdentity } as T;
       }
       if (path === "/v1/tea/bootstrap" && method === "GET") {
         return {

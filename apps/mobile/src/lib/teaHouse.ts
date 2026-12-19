@@ -18,7 +18,6 @@ import {
   TeaHouseEngine,
   createDemoTeaTransport,
   generateTeaVaultSyncKey,
-  normalizeTeaTitle,
   parseTeaInviteLink,
   type DemoTeaTransportHandle,
   type ServerFrame,
@@ -30,6 +29,7 @@ import {
   type TeaInvitePreview,
   type TeaKeyStorage,
   type TeaPeerView,
+  type TeaProfilePatch,
   type TeaPublicIdentity,
   type TeaRoomSummary,
   type TeaTransport,
@@ -42,9 +42,9 @@ import {
 } from "./assistant";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
-import { resolveAssistantDisplayName } from "./mobileCompanion";
 import { safeAsyncStorage, useLive, useSettings } from "./store";
 import {
+  TEA_MIN_VAULT_SECRET_LEN,
   normalizeMobileTeaInviteUrl,
   sumTeaUnreadCount,
   toSafeSecureStoreKey,
@@ -87,6 +87,7 @@ export interface TeaHouseStoreState {
   hasCustomPairSecret: boolean;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
+  updateMobileTeaProfile: (patch: TeaProfilePatch) => Promise<TeaPublicIdentity>;
   setActiveRoom: (roomId: string | null) => void;
   sendMessage: (roomId: string, text: string) => Promise<TeaDecryptedMessage>;
   createGroup: (title: string, memberIdentityIds: string[]) => Promise<TeaRoomSummary>;
@@ -149,7 +150,7 @@ async function getOrCreateLocalVaultSyncKey(server: string, isDemo: boolean): Pr
   }
   const keyName = vaultSyncKeyStorageKey(server);
   const existing = (await readSecretWithFallback(keyName))?.trim();
-  if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) {
+  if (existing && existing.length >= TEA_MIN_VAULT_SECRET_LEN && !/^herdr-tea-vault-default::/i.test(existing)) {
     return existing;
   }
   const generated = generateTeaVaultSyncKey();
@@ -316,15 +317,6 @@ function teardownEngine(preserveQueuedInvite = false): void {
   });
 }
 
-function resolveCurrentDisplayName(): string {
-  const s = useSettings.getState();
-  const custom = s.assistantCustomName.trim();
-  if (custom) return normalizeTeaTitle(custom, "小羊") || "小羊";
-  const devName = s.deviceName?.trim();
-  if (devName) return normalizeTeaTitle(devName, "小羊") || "小羊";
-  return resolveAssistantDisplayName("");
-}
-
 function isTeaIncomingFrame(frame: ServerFrame): frame is ServerFrame & TeaIncomingServerFrame {
   return frame.type === "tea_message" || frame.type === "tea_room_update" || frame.type === "tea_event";
 }
@@ -336,7 +328,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (useAssistant.getState().teaHouseEnabled !== true) {
       return false;
     }
-    const { server, deviceId, companionId } = useSettings.getState();
+    const { server, deviceId } = useSettings.getState();
     if (!server) return false;
     const isDemo = isMockServer(server);
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
@@ -381,8 +373,6 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           transport,
           deviceId: effectiveDeviceId,
           pairSecret,
-          displayName: resolveCurrentDisplayName(),
-          avatarId: companionId,
           storage: isDemo ? undefined : createServerScopedKeyStorage(server),
           onChange: (snap) => applyEngineSnapshot(gen, snap),
         });
@@ -430,6 +420,19 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     }
+  },
+
+  async updateMobileTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const updated = await activeEngine.updateProfile(patch);
+    applyEngineSnapshot(engineGeneration, activeEngine.getSnapshot());
+    return updated;
   },
 
   setActiveRoom(roomId: string | null): void {
@@ -588,8 +591,8 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   async setCustomPairSecret(secret: string): Promise<boolean> {
     const server = useSettings.getState().server;
     const clean = secret.trim();
-    if (!server || clean.length < 8) {
-      throw new Error("同步密钥或口令至少需要 8 个字符");
+    if (!server || clean.length < TEA_MIN_VAULT_SECRET_LEN) {
+      throw new Error(`同步密钥或口令至少需要 ${TEA_MIN_VAULT_SECRET_LEN} 个字符`);
     }
     if (/^herdr-tea-vault-default::/i.test(clean)) {
       throw new Error("禁止使用服务器地址派生的公开默认口令");
@@ -630,6 +633,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     teardownEngine(false);
   },
 }));
+
+/** Updates the user's own Tea House profile (display name, personal status line, built-in avatar). */
+export async function updateMobileTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
+  return useTeaHouse.getState().updateMobileTeaProfile(patch);
+}
 
 // ---------------------------------------------------------------------------
 // Zero-Footprint Reactive Wiring (strictly dormant while teaHouseEnabled !== true)

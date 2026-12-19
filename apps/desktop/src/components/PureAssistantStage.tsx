@@ -56,11 +56,11 @@ import {
 } from "../lib/assistant";
 import {
   getTotalTeaUnread,
-  setTeaFloatOpen,
+  setTeaSideTab,
   stopTeaHouse,
   teaHouseStore,
 } from "../lib/teaHouse";
-import { TeaHouseFloatOverlay, TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
+import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import { ASSISTANT_CU_AGENT_KEY, isAssistantPortalAgentKey } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
@@ -202,13 +202,13 @@ export const AssistantHeader = memo(function AssistantHeader({
   tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
   teaHouseEnabled, teaStageOpen, teaUnread, onSelectTeaHouse,
 }: {
-  working: number;
-  blocked: number;
+  working?: number;
+  blocked?: number;
   drawer: DrawerId | null;
   showCard: boolean;
   toggleCard: () => void;
   selectSpace: SelectSpace;
-  openSources: () => void;
+  openSources?: () => void;
   openTasks: () => void;
   onCall: () => void;
   onClear: () => void;
@@ -220,6 +220,9 @@ export const AssistantHeader = memo(function AssistantHeader({
   teaUnread?: number;
   onSelectTeaHouse?: () => void;
 }) {
+  void working;
+  void blocked;
+  void openSources;
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -262,16 +265,7 @@ export const AssistantHeader = memo(function AssistantHeader({
   };
   return (
     <header className="v3-asst-topbar is-quiet" data-tauri-drag-region="deep">
-      <div className="v3-asst-topbar-left">
-        <PocketButton variant="ghost" className="v3-asst-return" aria-label="返回工作页" data-testid="mode-switch-work"
-          onClick={() => setWorkbenchMode("work")}><ArrowLeft size={15} /><span>工作页</span></PocketButton>
-        <span className="v3-asst-divider-dot" aria-hidden="true">·</span>
-        <PocketButton variant="ghost" className="v3-asst-running" data-testid="assistant-sources-open-btn"
-          aria-label={`消息与订阅，${working} 个在跑`} title={`查看消息与订阅，${blocked} 个在等你`} onClick={openSources}>
-          {working > 0 && <span className="v3-asst-status-eq" aria-hidden="true"><i /><i /><i /></span>}
-          <span>{working}<span className="v3-running-label"> 个在跑</span></span>
-        </PocketButton>
-      </div>
+      <div className="v3-asst-topbar-left" />
       <nav
         className={teaHouseEnabled ? "v3-asst-switcher has-4-tabs" : "v3-asst-switcher"}
         data-liquid-glass="1"
@@ -604,8 +598,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const server = settingsStore.use(s => s.server);
   const deviceId = settingsStore.use(s => s.deviceId);
   const teaHouseEnabled = useTeaHouseEnabled();
-  const teaFloatOpen = teaHouseStore.use((s) => s.floatOpen);
-  const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
+  const teaUnread = teaHouseStore.use((s) => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
@@ -787,9 +780,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setActiveSpace("chat");
     setTeaStageOpen(true);
   }, [inlineBrowser, teaHouseEnabled]);
-  const shrinkTeaToFloat = useCallback(() => {
+  const shrinkTeaToSideCard = useCallback(() => {
     setTeaStageOpen(false);
-    setTeaFloatOpen(true);
+    setTeaSideTab("teahouse");
+    setActiveSpace("chat");
+    setProfileOpen(true);
   }, []);
   const navStackRef = useRef(navStack);
   navStackRef.current = navStack;
@@ -926,8 +921,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         : "展开浮窗"
       : null;
   const tuckedBrowserUrgent = Boolean(tuckedBrowserLabel && assistantPortalOwnership === "agentHandoff");
-  const showTeaFloat =
-    teaHouseEnabled && !teaStageOpen && !drawer && !showCard && !inlineBrowser && !effectivePipVisible;
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage" onMouseDownCapture={(e) => clearResidualStageSelection(e.target)}>
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
@@ -938,7 +931,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main
-          className={showTeaFloat && teaFloatOpen ? "v3-asst-center has-tea-float" : "v3-asst-center"}
+          className="v3-asst-center"
           style={showTeaFullStage ? { display: "none" } : undefined}
         >
           <AssistantView
@@ -954,8 +947,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             profileOpen={showCard}
           />
         </main>
-        {showTeaFullStage ? <TeaHouseFullStage onShrinkToFloat={shrinkTeaToFloat} /> : null}
-        {showTeaFloat ? <TeaHouseFloatOverlay onExpandFull={expandTeaToFull} /> : null}
+        {showTeaFullStage ? <TeaHouseFullStage onShrinkToSideCard={shrinkTeaToSideCard} /> : null}
         {renderedBrowser ? (
           <aside
             className="v3-asst-inline-browser"
@@ -1041,7 +1033,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </aside>
         ) : null}
         <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
-          onClose={toggleCard} onCall={onCall} />
+          onClose={toggleCard} onCall={onCall} onExpandTeaHouse={expandTeaToFull} />
         {renderedDrawer && (
           <AssistantDrawer
             key={JSON.stringify([server, deviceId])}
