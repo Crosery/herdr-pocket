@@ -3589,8 +3589,8 @@ html[data-app-focused="false"] .asst-think-pill,
 
 /* Unified 2-Pane Switcher Popover & Embedded Picker */
 .asst-driver-popover.is-unified {
-  width: 400px;
-  max-width: min(404px, calc(100vw - 28px));
+  width: min(476px, calc(100vw - 24px));
+  max-width: min(476px, calc(100vw - 24px));
   max-height: none;
   padding: 0;
   border-radius: 16px;
@@ -3600,11 +3600,15 @@ html[data-app-focused="false"] .asst-think-pill,
   box-shadow: var(--shadow-lg);
 }
 
-@container assistant-pane (max-width: 440px) {
+@container assistant-pane (max-width: 500px) {
   .asst-driver-picker-wrap .asst-driver-popover.is-unified {
     left: -34px;
-    width: min(384px, calc(100cqw - 20px));
-    max-width: calc(100cqw - 20px);
+    width: min(440px, calc(100cqw - 16px));
+    max-width: calc(100cqw - 16px);
+  }
+  .asst-driver-popover.is-unified .v3-ump-rail {
+    width: 120px;
+    flex: 0 0 120px;
   }
 }
 
@@ -3677,47 +3681,69 @@ html[data-app-focused="false"] .asst-think-pill,
 .v3-ump-body {
   display: flex;
   align-items: stretch;
-  height: 224px;
-  min-height: 200px;
+  height: 244px;
+  min-height: 210px;
   min-width: 0;
 }
 
 .v3-ump-shell.is-embedded .v3-ump-body {
-  height: 218px;
+  height: 232px;
 }
 
 .v3-ump-rail {
-  width: 48px;
-  flex: 0 0 48px;
+  width: 144px;
+  flex: 0 0 144px;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 7px 5px;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px;
   border-right: 1px solid var(--divider);
   background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
   overflow-y: auto;
-  scrollbar-width: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .v3-ump-rail::-webkit-scrollbar {
-  display: none;
+  width: 4px;
 }
 
 .v3-ump-rail-btn {
   appearance: none;
   position: relative;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  display: inline-grid;
-  place-items: center;
+  font: inherit;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  min-width: 0;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease, transform 0.12s ease;
+  transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
+}
+
+.v3-ump-rail-ic {
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.v3-ump-rail-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.25;
 }
 
 .v3-ump-rail-btn:hover {
@@ -3733,12 +3759,16 @@ html[data-app-focused="false"] .asst-think-pill,
   box-shadow: var(--shadow-sm);
 }
 
+.v3-ump-rail-btn.is-selected .v3-ump-rail-label {
+  font-weight: 700;
+}
+
 .v3-ump-rail-btn.is-in-use::before {
   content: "";
   position: absolute;
-  left: -5px;
-  top: 8px;
-  bottom: 8px;
+  left: -6px;
+  top: 7px;
+  bottom: 7px;
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: var(--primary);
@@ -3749,20 +3779,18 @@ html[data-app-focused="false"] .asst-think-pill,
 }
 
 .v3-ump-ready-dot {
-  position: absolute;
-  right: 3px;
-  bottom: 3px;
   width: 6.5px;
   height: 6.5px;
   border-radius: 50%;
   background: #10B981;
-  box-shadow: 0 0 0 1.5px var(--surface);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--surface) 88%, transparent);
 }
 
 .v3-ump-rail-sep {
-  width: 22px;
+  width: calc(100% - 12px);
   height: 1px;
-  margin: 2px 0;
+  margin: 4px 6px;
   background: var(--divider);
   flex-shrink: 0;
 }

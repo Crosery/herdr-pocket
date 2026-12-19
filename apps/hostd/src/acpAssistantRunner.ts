@@ -3,9 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { ACP_PROBE_TIMEOUT_MS, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
+import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
+import {
+  evaluateAssistantToolPermission,
+  isDangerousToolForFullAuto,
+  pickAutoAllowOptionId,
+} from "./acpToolPolicy.ts";
+export { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId };
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
 import { ensureCodexProjectTrust } from "./codexTrust.ts";
@@ -201,6 +207,10 @@ export interface AcpPermissionRequestEvent {
   options: readonly AcpPermissionOption[];
   sessionId: string;
   signal: AbortSignal;
+  /** Raw tool call arguments provided by the ACP harness (for permission policy checks). */
+  rawInput?: unknown;
+  /** File paths referenced in the ACP toolCall `locations` array. */
+  locations?: readonly string[];
 }
 
 export interface AcpFallbackCandidate { harness?: AcpHarnessId; model?: string; effort?: string }
@@ -242,7 +252,7 @@ export interface AcpPromptRequest extends AcpSessionRequest {
   images?: readonly AcpPromptImageBlock[];
   fallbacks?: readonly AcpFallbackCandidate[];
   fallbackToRelayModel?: boolean;
-  permissionMode?: "auto" | "ask";
+  permissionMode?: AcpPermissionMode;
   onPermissionRequest?: (req: AcpPermissionRequestEvent) => Promise<AcpPermissionDecision>;
   timeoutMs?: number;
   firstTokenTimeoutMs?: number;
@@ -1647,8 +1657,27 @@ class AcpSession {
       }
       const tool = object(params.toolCall);
       const rawOptions = list(params.options).map(object);
+      const permOptions: AcpPermissionOption[] = rawOptions.flatMap((v) => {
+        const optId = string(v.optionId);
+        if (!optId) return [];
+        return [{ optionId: optId, kind: string(v.kind), name: string(v.name) }];
+      });
+      const locations = list(tool.locations)
+        .map((loc) => string(object(loc).path))
+        .filter((p): p is string => Boolean(p));
       const allowOnce = rawOptions.find((v) => v.kind === "allow_once");
-      const autoOptionId = turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd) ? string(allowOnce?.optionId) : undefined;
+      const autoOptionId =
+        turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd)
+          ? string(allowOnce?.optionId)
+          : turn?.request.permissionMode === "full" &&
+              !isDangerousToolForFullAuto({
+                kind: string(tool.kind),
+                title: string(tool.title),
+                rawInput: tool.rawInput,
+                locations,
+              }).dangerous
+            ? pickAutoAllowOptionId(permOptions)
+            : undefined;
       if (autoOptionId) {
         this.wire.send({ id, result: { outcome: { outcome: "selected", optionId: autoOptionId } } });
         return;
@@ -1656,11 +1685,6 @@ class AcpSession {
       const step = toolStep(tool);
       const handler = turn?.request.onPermissionRequest;
       if (turn && handler && this.sessionId) {
-        const permOptions: AcpPermissionOption[] = rawOptions.flatMap((v) => {
-          const optId = string(v.optionId);
-          if (!optId) return [];
-          return [{ optionId: optId, kind: string(v.kind), name: string(v.name) }];
-        });
         const validIds = new Set(permOptions.map((o) => o.optionId));
         turn.permission = step;
         turn.notify({ type: "permission_required", tool: step });
@@ -1671,7 +1695,16 @@ class AcpSession {
         };
         turnSignal.addEventListener("abort", onAbort, { once: true });
         void Promise.resolve()
-          .then(() => handler({ tool: step, options: permOptions, sessionId: this.sessionId!, signal: turnSignal }))
+          .then(() =>
+            handler({
+              tool: step,
+              options: permOptions,
+              sessionId: this.sessionId!,
+              signal: turnSignal,
+              ...(tool.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
+              ...(locations.length > 0 ? { locations } : {}),
+            }),
+          )
           .then(
             (decision) => {
               if (turnSignal.aborted || this.wire.dead || this.turn !== turn) return;
@@ -1794,7 +1827,14 @@ interface ProbeJob {
   launch: () => void;
   cancel: () => void;
 }
-interface ProbeOptions { cwd?: string; refresh?: boolean }
+interface ProbeOptions {
+  cwd?: string;
+  refresh?: boolean;
+  /** Serve stale cached catalog immediately while triggering a single-flight background refresh. */
+  staleWhileRevalidate?: boolean;
+  /** On a completely cold cache, return fast binary-presence discovery immediately while probing full models in the background. */
+  fastScan?: boolean;
+}
 interface Candidate extends AcpFallbackCandidate { harness: AcpHarnessId }
 function savedKey({ cwd, sessionKey, harness }: Omit<AcpSavedSession, "sessionId">) {
   return JSON.stringify([cwd, sessionKey, harness]);
@@ -2057,9 +2097,36 @@ export class AcpAssistantRunner {
     const cwd = resolve(options.cwd ?? process.cwd());
     const key = JSON.stringify(["probe", cwd, config.id]);
     const cached = this.catalog.get(key);
-    if (cached && !options.refresh && cached.expires > this.now()) return structuredClone(cached.info);
+    if (cached && !options.refresh) {
+      if (cached.expires > this.now()) return structuredClone(cached.info);
+      if (options.staleWhileRevalidate) {
+        if (!this.probes.has(key) && !this.closing) {
+          void this.probe(config, { cwd, refresh: true }).catch(() => {});
+        }
+        return structuredClone(cached.info);
+      }
+    }
     const active = this.probes.get(key);
-    if (active) return structuredClone(await active);
+    if (active) {
+      if (options.fastScan && !options.refresh) {
+        const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
+        const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
+        if (resolved) {
+          const fastActive: AcpHarnessInfo = {
+            id: config.id,
+            label: config.label ?? config.id,
+            command: this.deps.spawn ? config.command : resolved.displayCommand,
+            args: this.deps.spawn ? [...(config.args ?? [])] : resolved.displayArgs,
+            available: true,
+            probeStatus: "installed",
+            supportsModelSelect: true,
+            supportsSessionResume: true,
+          };
+          return structuredClone(fastActive);
+        }
+      }
+      return structuredClone(await active);
+    }
     const info: AcpHarnessInfo = {
       id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
       available: false, supportsModelSelect: false, supportsSessionResume: false,
@@ -2075,6 +2142,19 @@ export class AcpAssistantRunner {
     if (!this.deps.spawn) {
       info.command = resolved.displayCommand;
       info.args = resolved.displayArgs;
+    }
+    if (options.fastScan && !options.refresh) {
+      const fastInfo: AcpHarnessInfo = {
+        ...info,
+        available: true,
+        probeStatus: "installed",
+        supportsModelSelect: true,
+        supportsSessionResume: true,
+      };
+      if (!this.closing) {
+        void this.probe(config, { cwd, refresh: false }).catch(() => {});
+      }
+      return structuredClone(fastInfo);
     }
     const launchEnv = finalizeHarnessLaunchEnv(config, this.deps, preEnv, resolved, true);
     const preResolved: PreparedHarnessLaunch = { resolved, env: launchEnv };

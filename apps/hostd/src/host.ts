@@ -1,5 +1,6 @@
 import {
   AcpAssistantRunner,
+  evaluateAssistantToolPermission,
   loadAcpSavedSessions,
   persistAcpSavedSessions,
   resolveAssistantHome,
@@ -1565,6 +1566,9 @@ export class Host {
     this.initialToolLookup = this.lookUpTools().catch(() => this.log("tool discovery unavailable"));
     if (!process.env.NODE_TEST_CONTEXT) {
       warmOmpQuotasInBackground();
+      if (!this.opts.readOnly) {
+        void this.acpRunner.discoverAcpHarnesses({ cwd: this.ensureAssistantHome() }).catch(() => {});
+      }
       try {
         ensureExperimentalHrpCollabSkill();
       } catch (err) {
@@ -8201,9 +8205,12 @@ export class Host {
       }
     },
     "acp.harnesses": async (p) => {
+      const refresh = p?.refresh === true;
       const harnesses = await this.acpRunner.discoverAcpHarnesses({
         cwd: this.ensureAssistantHome(),
-        refresh: p?.refresh === true,
+        refresh,
+        staleWhileRevalidate: !refresh,
+        fastScan: !refresh,
       });
       return { harnesses };
     },
@@ -8213,9 +8220,11 @@ export class Host {
         throw new RpcFailure("bad_request", "harness is required");
       }
       try {
+        const refresh = p?.refresh === true;
         const probed = await this.acpRunner.probeHarness(harness, {
           cwd: this.ensureAssistantHome(),
-          refresh: p?.refresh === true,
+          refresh,
+          staleWhileRevalidate: !refresh,
         });
         return {
           harness,
@@ -8246,6 +8255,8 @@ export class Host {
         }
       }
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
+      const requestedPermissionMode =
+        p?.permissionMode === "ask" ? "ask" : p?.permissionMode === "full" ? "full" : "auto";
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
@@ -8256,7 +8267,12 @@ export class Host {
         effort: typeof p?.effort === "string" && p.effort.trim() ? p.effort.trim() : undefined,
         fallbacks: Array.isArray(p?.fallbacks) ? p.fallbacks : undefined,
         fallbackToRelayModel: p?.fallbackToRelayModel === true,
-        permissionMode: p?.permissionMode === "ask" ? "ask" : "auto",
+        permissionMode: requestedPermissionMode,
+        ...(requestedPermissionMode !== "ask"
+          ? {
+              onPermissionRequest: async (req) => evaluateAssistantToolPermission(req),
+            }
+          : {}),
         cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : this.ensureAssistantHome(),
         timeoutMs: typeof p?.timeoutMs === "number" && Number.isFinite(p.timeoutMs) ? p.timeoutMs : undefined,
         ...(streamId

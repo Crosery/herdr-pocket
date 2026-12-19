@@ -83,6 +83,8 @@ export interface SideAuditRecord {
 export interface SideAssistantOptions extends Partial<typeof DEFAULTS> {
   llm?: Llm;
   subModel?: Llm;
+  /** Optional dynamic runtime resolver invoked per batch so live engine switches (e.g. into ACP mode) apply immediately. */
+  resolveLlm?: () => { llm?: Llm; subModel?: Llm };
   memoryMesh: MemoryMeshStore;
   workspace?: WorkspaceStore;
   now?: () => number;
@@ -673,7 +675,10 @@ export class SideAssistant {
 
   private async review(events: TimedEvent[], audit: SideAuditRecord) {
     const opts = this.options;
-    const models = new Set([opts.subModel, opts.llm].filter((model): model is Llm => !!model));
+    const resolved = opts.resolveLlm?.();
+    const activeSub = resolved ? resolved.subModel : opts.subModel;
+    const activeMain = resolved ? resolved.llm : opts.llm;
+    const models = new Set([activeSub, activeMain].filter((model): model is Llm => !!model));
     check(models.size, "no-model");
     const personal = owner(events[0]!);
     const canTouchTasks = personal || events.some(verifiedOkAgentNotice);
@@ -691,7 +696,7 @@ export class SideAssistant {
         break;
       } catch (error) {
         this.stop.signal.throwIfAborted();
-        if (models.size === 1 || model === opts.llm) {
+        if (models.size === 1 || model === activeMain) {
           const appliedFallback = applyDeterministicTaskStrikes(opts, ctx, this.now(), audit);
           if (appliedFallback > 0) {
             audit.modelUsed ||= "deterministic-fallback";

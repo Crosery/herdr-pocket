@@ -173,11 +173,23 @@ const DEFAULT_SUB_ASSISTANT_CONFIG: AssistantSubAssistantConfig = {
 function sanitizeAcpConfig(raw: Partial<AssistantAcpConfig> | undefined, base: AssistantAcpConfig): AssistantAcpConfig {
   if (!raw) return { ...base, fallbacks: [...(base.fallbacks ?? [])] };
   const harness = text(raw.harness, 40) ?? base.harness ?? "omp";
+  const harnessChanged = harness !== base.harness;
   const deviceId = raw.deviceId === "" ? undefined : (text(raw.deviceId, 80) ?? base.deviceId);
-  const model = raw.model === "" ? undefined : (text(raw.model, 120) ?? base.model);
-  const effort = raw.effort === "" ? undefined : (text(raw.effort, 32) ?? base.effort);
+  // Switching to a different harness MUST NOT carry over the previous harness's model/effort
+  // unless the caller explicitly supplied a new model/effort for the target harness.
+  const model =
+    raw.model === ""
+      ? undefined
+      : (text(raw.model, 120) ?? (harnessChanged ? undefined : base.model));
+  const effort =
+    raw.effort === ""
+      ? undefined
+      : (text(raw.effort, 32) ?? (harnessChanged ? undefined : base.effort));
   const fallbackToModel = typeof raw.fallbackToModel === "boolean" ? raw.fallbackToModel : (base.fallbackToModel ?? true);
-  const permissionMode = raw.permissionMode === "ask" || raw.permissionMode === "auto" ? raw.permissionMode : (base.permissionMode ?? "auto");
+  const permissionMode =
+    raw.permissionMode === "ask" || raw.permissionMode === "auto" || raw.permissionMode === "full"
+      ? raw.permissionMode
+      : (base.permissionMode ?? "auto");
   let fallbacks: AcpFallbackCandidate[] = [...(base.fallbacks ?? [])];
   if (Array.isArray(raw.fallbacks)) {
     fallbacks = [];

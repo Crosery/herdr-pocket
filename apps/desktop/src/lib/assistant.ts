@@ -1248,14 +1248,107 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
   return view;
 }
 
+function isAssistantConfigRevConflict(error: unknown): boolean {
+  const { code, status, message } = (error ?? {}) as { code?: string; status?: number; message?: string };
+  if (code === "conflict" || status === 409) return true;
+  return /\b409\b|conflict|rev|已更新|版本冲突/i.test(String(message ?? ""));
+}
+
+/**
+ * Persists an assistant config patch with automatic one-shot rev reload & retry on 409 conflict,
+ * so rapid consecutive engine/model switches never fail due to an overlapping in-flight save.
+ */
+export async function saveAssistantConfigWithRevRetry(
+  buildPatch: (latest: AssistantConfigView) => AssistantConfigChange,
+): Promise<AssistantConfigView> {
+  if (!assistantConfigStore.get().config) {
+    await loadAssistantConfig();
+  }
+  const initial = assistantConfigStore.get().config;
+  if (!initial) throw new Error("尚未加载助理设置，请稍后重试");
+  try {
+    return await saveAssistantConfig(buildPatch(initial));
+  } catch (err) {
+    if (!isAssistantConfigRevConflict(err)) throw err;
+    await loadAssistantConfig();
+    const refreshed = assistantConfigStore.get().config;
+    if (!refreshed) throw err;
+    return await saveAssistantConfig(buildPatch(refreshed));
+  }
+}
+
+type AcpHarnessesResult = {
+  deviceId: string | null;
+  deviceName?: string;
+  harnesses: AcpHarnessInfoView[];
+  error?: string;
+};
+type AcpModelsResult = {
+  deviceId: string | null;
+  harness: string;
+  models: AcpModelOptionView[];
+  error?: string;
+};
+
+/** Client SWR freshness window for ACP harness/model discovery (reopening picker is 0ms instant). */
+const ACP_CLIENT_SWR_FRESH_MS = 60_000;
+let acpCacheEpoch = -1;
+const acpHarnessesCache = new Map<string, { at: number; data: AcpHarnessesResult }>();
+const acpHarnessesInFlight = new Map<string, Promise<AcpHarnessesResult>>();
+const acpModelsCache = new Map<string, { at: number; data: AcpModelsResult }>();
+const acpModelsInFlight = new Map<string, Promise<AcpModelsResult>>();
+
+function ensureAcpCacheEpoch(): void {
+  if (acpCacheEpoch !== pairingEpoch) {
+    acpCacheEpoch = pairingEpoch;
+    acpHarnessesCache.clear();
+    acpHarnessesInFlight.clear();
+    acpModelsCache.clear();
+    acpModelsInFlight.clear();
+  }
+}
+
+function acpHarnessCacheKey(deviceId?: string): string {
+  return `${settingsStore.get().server ?? ""}::${deviceId?.trim() || "__auto__"}`;
+}
+
+function acpModelCacheKey(harness: string, deviceId?: string): string {
+  return `${acpHarnessCacheKey(deviceId)}::${harness.trim()}`;
+}
+
+export function getCachedAcpHarnesses(deviceId?: string): AcpHarnessInfoView[] {
+  ensureAcpCacheEpoch();
+  return acpHarnessesCache.get(acpHarnessCacheKey(deviceId))?.data.harnesses ?? [];
+}
+
+export function getCachedAcpModelsMap(deviceId?: string): Record<string, AcpModelOptionView[]> {
+  ensureAcpCacheEpoch();
+  const prefix = `${acpHarnessCacheKey(deviceId)}::`;
+  const out: Record<string, AcpModelOptionView[]> = {};
+  for (const [key, entry] of acpModelsCache) {
+    if (key.startsWith(prefix)) {
+      const harnessId = key.slice(prefix.length);
+      out[harnessId] = entry.data.models;
+    }
+  }
+  return out;
+}
+
+export function clearAcpDiscoveryCache(): void {
+  acpHarnessesCache.clear();
+  acpModelsCache.clear();
+}
+
 export async function fetchAcpHarnesses(
   deviceId?: string,
   refresh = false,
-): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
-  const empty = { deviceId: deviceId ?? null, harnesses: [] };
+): Promise<AcpHarnessesResult> {
+  ensureAcpCacheEpoch();
+  const key = acpHarnessCacheKey(deviceId);
+  const empty: AcpHarnessesResult = { deviceId: deviceId ?? null, harnesses: [] };
   if (isMockServer(settingsStore.get().server)) {
     const readyIds = new Set(["claude", "codex", "omp", "opencode", "gemini", "cursor", "prime", "kimi"]);
-    return {
+    const mockRes: AcpHarnessesResult = {
       deviceId: deviceId ?? "mock-mac",
       deviceName: "MacBook Pro",
       harnesses: [
@@ -1269,30 +1362,98 @@ export async function fetchAcpHarnesses(
         { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"], available: readyIds.has("kimi"), version: "1.4.0", supportsModelSelect: true, supportsSessionResume: true },
       ],
     };
+    acpHarnessesCache.set(key, { at: Date.now(), data: mockRes });
+    return mockRes;
   }
-  const qs = new URLSearchParams();
-  if (deviceId) qs.set("deviceId", deviceId);
-  if (refresh) qs.set("refresh", "1");
-  const result = await assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
-    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-  ).catch(() => null);
-  return Array.isArray(result?.harnesses) && result ? result : empty;
+
+  const cached = acpHarnessesCache.get(key);
+  const fetchNetwork = (): Promise<AcpHarnessesResult> => {
+    const existing = acpHarnessesInFlight.get(key);
+    if (existing) return existing;
+    const reqEpoch = pairingEpoch;
+    const qs = new URLSearchParams();
+    if (deviceId) qs.set("deviceId", deviceId);
+    if (refresh) qs.set("refresh", "1");
+    const promise = assistantApi<AcpHarnessesResult>(
+      `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`,
+      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
+    )
+      .then((result) => {
+        const valid = Array.isArray(result?.harnesses) && result ? result : empty;
+        if (reqEpoch === pairingEpoch && valid.harnesses.length > 0) {
+          acpHarnessesCache.set(key, { at: Date.now(), data: valid });
+          for (const h of valid.harnesses) {
+            if (Array.isArray(h.models) && h.models.length > 0) {
+              acpModelsCache.set(acpModelCacheKey(h.id, deviceId), {
+                at: Date.now(),
+                data: { deviceId: valid.deviceId, harness: h.id, models: h.models },
+              });
+            }
+          }
+        }
+        return valid;
+      })
+      .catch(() => cached?.data ?? empty)
+      .finally(() => {
+        if (acpHarnessesInFlight.get(key) === promise) acpHarnessesInFlight.delete(key);
+      });
+    acpHarnessesInFlight.set(key, promise);
+    return promise;
+  };
+
+  if (!refresh && cached) {
+    if (Date.now() - cached.at >= ACP_CLIENT_SWR_FRESH_MS) {
+      void fetchNetwork();
+    }
+    return cached.data;
+  }
+  return fetchNetwork();
 }
 
 export async function fetchAcpModels(
   harness: string,
   deviceId?: string,
   refresh = false,
-): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }> {
-  const empty = { deviceId: deviceId ?? null, harness, models: [] };
+): Promise<AcpModelsResult> {
+  ensureAcpCacheEpoch();
+  const key = acpModelCacheKey(harness, deviceId);
+  const empty: AcpModelsResult = { deviceId: deviceId ?? null, harness, models: [] };
   if (isMockServer(settingsStore.get().server)) return empty;
-  const qs = new URLSearchParams({ harness });
-  if (deviceId) qs.set("deviceId", deviceId);
-  if (refresh) qs.set("refresh", "1");
-  const result = await assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
-    `/v1/assistant/acp/models?${qs}`, { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-  ).catch(() => null);
-  return Array.isArray(result?.models) && result ? result : empty;
+
+  const cached = acpModelsCache.get(key);
+  const fetchNetwork = (): Promise<AcpModelsResult> => {
+    const existing = acpModelsInFlight.get(key);
+    if (existing) return existing;
+    const reqEpoch = pairingEpoch;
+    const qs = new URLSearchParams({ harness });
+    if (deviceId) qs.set("deviceId", deviceId);
+    if (refresh) qs.set("refresh", "1");
+    const promise = assistantApi<AcpModelsResult>(
+      `/v1/assistant/acp/models?${qs}`,
+      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
+    )
+      .then((result) => {
+        const valid = Array.isArray(result?.models) && result ? result : empty;
+        if (reqEpoch === pairingEpoch && (valid.models.length > 0 || !cached?.data.models.length)) {
+          acpModelsCache.set(key, { at: Date.now(), data: valid });
+        }
+        return valid;
+      })
+      .catch(() => cached?.data ?? empty)
+      .finally(() => {
+        if (acpModelsInFlight.get(key) === promise) acpModelsInFlight.delete(key);
+      });
+    acpModelsInFlight.set(key, promise);
+    return promise;
+  };
+
+  if (!refresh && cached) {
+    if (Date.now() - cached.at >= ACP_CLIENT_SWR_FRESH_MS) {
+      void fetchNetwork();
+    }
+    return cached.data;
+  }
+  return fetchNetwork();
 }
 
 export async function fetchSideAssistantAudit(limit = 30): Promise<SideAssistantAuditEntry[]> {

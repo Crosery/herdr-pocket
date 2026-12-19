@@ -21,6 +21,7 @@ import {
   COMMON_ACP_HARNESS_CATALOG,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
+  formatUserModelDisplayName,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -35,7 +36,9 @@ import {
   assistantActionError,
   assistantConfigStore,
   fetchAcpHarnesses,
+  getCachedAcpHarnesses,
   saveAssistantConfig,
+  saveAssistantConfigWithRevRetry,
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
 import { liveStore } from "../lib/store";
@@ -267,7 +270,9 @@ export function AssistantReplyEnginePanel({
     autoCalendar: true,
     autoWake: true,
   });
-  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>([]);
+  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>(() =>
+    getCachedAcpHarnesses(cfg?.acp?.deviceId),
+  );
   const [loadingHarnesses, setLoadingHarnesses] = useState(false);
   const [savingEngine, setSavingEngine] = useState(false);
   const [fallbacksOpen, setFallbacksOpen] = useState(false);
@@ -284,7 +289,12 @@ export function AssistantReplyEnginePanel({
       effort: cfg.acp?.effort,
       fallbacks: [...(cfg.acp?.fallbacks ?? [])],
       fallbackToModel: cfg.acp?.fallbackToModel !== false,
-      permissionMode: cfg.acp?.permissionMode === "ask" ? "ask" : "auto",
+      permissionMode:
+        cfg.acp?.permissionMode === "ask"
+          ? "ask"
+          : cfg.acp?.permissionMode === "full"
+            ? "full"
+            : "auto",
     });
     setSubCfg({
       enabled: cfg.subAssistant?.enabled !== false,
@@ -340,13 +350,24 @@ export function AssistantReplyEnginePanel({
     });
   }, [harnesses]);
 
+  const subEngineFollowLabel = useMemo(() => {
+    if (mode === "acp") {
+      const harnessLabel = formatAcpHarnessLabel(acp.harness);
+      if (acp.model?.trim()) {
+        return `跟随当前电脑智能体（${harnessLabel} · ${formatUserModelDisplayName(acp.model, { harnessId: acp.harness })}）`;
+      }
+      return `跟随当前电脑智能体（${harnessLabel}）`;
+    }
+    return "跟随主模型";
+  }, [acp.harness, acp.model, mode]);
+
   const subModelOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [{ value: "", label: "跟随主回复引擎" }];
+    const opts: Array<{ value: string; label: string }> = [{ value: "", label: subEngineFollowLabel }];
     for (const m of cfg?.models ?? []) {
       opts.push({ value: `${m.provider}::${m.model}`, label: `${m.provider} / ${m.model}` });
     }
     return opts;
-  }, [cfg?.models]);
+  }, [cfg?.models, subEngineFollowLabel]);
 
   const persistPatch = useCallback(
     async (
@@ -355,17 +376,19 @@ export function AssistantReplyEnginePanel({
       nextSub: AssistantSubAssistantConfig,
       quietToast?: string,
     ) => {
-      const latest = assistantConfigStore.get().config;
-      if (!latest) return;
       setSavingEngine(true);
       try {
         if (driverMode === "agent") setAssistantDriverMode("model");
-        await saveAssistantConfig({
+        await saveAssistantConfigWithRevRetry((latest) => ({
           rev: latest.rev,
           executionMode: nextMode,
-          acp: nextAcp,
+          acp: {
+            ...nextAcp,
+            model: nextAcp.model?.trim() ?? "",
+            effort: nextAcp.effort?.trim() ?? "",
+          },
           subAssistant: nextSub,
-        });
+        }));
         if (quietToast) toast(quietToast);
       } catch (e) {
         toast(assistantActionError(e, "保存失败"), true);
@@ -455,17 +478,20 @@ export function AssistantReplyEnginePanel({
               driverMode="model"
               activeAgentKey={null}
               onSelectAcp={(harnessId, modelId) => {
+                const harnessChanged = harnessId !== acp.harness;
+                const cleanModel = modelId?.trim() || undefined;
                 const nextAcp: AssistantAcpConfig = {
                   ...acp,
                   harness: harnessId,
-                  model: modelId || undefined,
+                  model: cleanModel,
+                  ...(harnessChanged ? { effort: undefined } : {}),
                 };
                 setAcp(nextAcp);
                 void persistPatch(
                   "acp",
                   nextAcp,
                   subCfg,
-                  `已切换至 ${formatAcpHarnessLabel(harnessId)}${modelId ? ` · ${modelId}` : ""}`,
+                  `已切换至 ${formatAcpHarnessLabel(harnessId)}${cleanModel ? ` · ${formatUserModelDisplayName(cleanModel, { harnessId })}` : ""}`,
                 );
               }}
               onSelectEffort={(effort) => {
@@ -771,6 +797,11 @@ export function AssistantReplyEnginePanel({
                 </span>
                 <div className="v3-inset-text">
                   <span className="v3-inset-title">整理所用模型</span>
+                  <span className="v3-inset-detail" data-testid="sub-assistant-active-engine-detail">
+                    {subCfg.model
+                      ? `独立模型：${subCfg.model.model}`
+                      : subEngineFollowLabel}
+                  </span>
                 </div>
                 <div className="v3-inset-end is-select">
                   <PocketSelect

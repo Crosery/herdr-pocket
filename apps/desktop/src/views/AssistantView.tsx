@@ -52,6 +52,8 @@ import {
   sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type Agent,
+  type AssistantAcpConfig,
+  type AssistantExecutionMode,
   type AssistantItem,
   type AssistantTraceStep,
   type ModelRef,
@@ -107,9 +109,10 @@ import {
   decideAssistantAction,
   deleteAssistantReminder,
   fetchAcpHarnesses,
+  getCachedAcpHarnesses,
   loadAssistant,
   loadAssistantConfig,
-  saveAssistantConfig,
+  saveAssistantConfigWithRevRetry,
   sendToAssistant,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
@@ -230,6 +233,28 @@ function useCallClock(status: VoiceCallState["status"], startedAtRaw: number | n
   return enabled ? formatCallDuration(startedAt, now) : "";
 }
 
+export function getAssistantReplyErrorRecoveryCopy(executionMode?: AssistantExecutionMode): {
+  prompt: string;
+  primaryLabel: string;
+  secondaryLabel: string;
+  isAcp: boolean;
+} {
+  if (executionMode === "acp") {
+    return {
+      prompt: "当前电脑智能体未能完成回复，可重试或切换智能体/模型：",
+      primaryLabel: "切换智能体或模型",
+      secondaryLabel: "助理设置",
+      isAcp: true,
+    };
+  }
+  return {
+    prompt: "当前模型未能响应，可直接改用电脑里已安装的编程助手回复：",
+    primaryLabel: "快速切换电脑助手",
+    secondaryLabel: "检查模型设置",
+    isAcp: false,
+  };
+}
+
 function fmtClock(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -289,13 +314,30 @@ export function AssistantView({
   const driverAgentKey = assistantDriverStore.use((s) => s.agentKey);
   const driverMessages = assistantDriverStore.use((s) => s.messages);
   const driverBusy = assistantDriverStore.use((s) => s.busy);
-  const assistantCfg = assistantConfigStore.use((s) => s.config);
+  const rawAssistantCfg = assistantConfigStore.use((s) => s.config);
+  const [optimisticPatch, setOptimisticPatch] = useState<{
+    seq: number;
+    executionMode?: AssistantExecutionMode;
+    acp?: AssistantAcpConfig;
+    models?: ModelRef[];
+  } | null>(null);
+  const engineSwitchSeqRef = useRef(0);
+  const assistantCfg = useMemo(() => {
+    if (!rawAssistantCfg || !optimisticPatch) return rawAssistantCfg;
+    return {
+      ...rawAssistantCfg,
+      ...(optimisticPatch.executionMode ? { executionMode: optimisticPatch.executionMode } : {}),
+      ...(optimisticPatch.acp ? { acp: optimisticPatch.acp } : {}),
+      ...(optimisticPatch.models ? { models: optimisticPatch.models } : {}),
+    };
+  }, [optimisticPatch, rawAssistantCfg]);
   const [driverMenuMode, setDriverMenuMode] = useState<"model" | "thinking" | null>(null);
   const driverMenuOpen = driverMenuMode === "model";
   const effortMenuOpen = driverMenuMode === "thinking";
-  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() =>
+    getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId),
+  );
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
-  const [switchingEngine, setSwitchingEngine] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -455,8 +497,10 @@ export function AssistantView({
     async (harnessId: string, modelId?: string) => {
       setAssistantDriverMode("model");
       setDriverMenuMode(null);
-      if (!assistantCfg || switchingEngine) return;
+      const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
+      if (!baseCfg) return;
       const cleanModel = modelId?.trim() || undefined;
+      const harnessChanged = harnessId !== baseCfg.acp?.harness;
       const liveModels = acpHarnesses.find((h) => h.id === harnessId)?.models ?? [];
       const nextCatalog = mergeAcpHarnessModelChoices(harnessId, liveModels).map((m) => ({
         id: m.id,
@@ -468,76 +512,130 @@ export function AssistantView({
         { harness: harnessId, modelId: cleanModel, models: nextCatalog },
         cleanModel,
       );
+      const baseEffort = harnessChanged ? undefined : baseCfg.acp?.effort;
       const clampedEffort =
-        nextLevels.length > 0 && assistantCfg.acp?.effort
-          ? clampThinkingLevel(nextLevels, assistantCfg.acp.effort)
-          : assistantCfg.acp?.effort;
-      setSwitchingEngine(true);
+        nextLevels.length > 0 && baseEffort
+          ? clampThinkingLevel(nextLevels, baseEffort)
+          : baseEffort;
+      const preservedPermMode =
+        baseCfg.acp?.permissionMode === "ask"
+          ? "ask"
+          : baseCfg.acp?.permissionMode === "full"
+            ? "full"
+            : "auto";
+      const optimisticAcp: AssistantAcpConfig = {
+        harness: harnessId,
+        ...(cleanModel ? { model: cleanModel } : {}),
+        deviceId: baseCfg.acp?.deviceId,
+        ...(clampedEffort ? { effort: clampedEffort } : {}),
+        fallbacks: baseCfg.acp?.fallbacks ?? [],
+        fallbackToModel: baseCfg.acp?.fallbackToModel !== false,
+        permissionMode: preservedPermMode,
+      };
+      const seq = ++engineSwitchSeqRef.current;
+      setOptimisticPatch({ seq, executionMode: "acp", acp: optimisticAcp });
       try {
-        await saveAssistantConfig({
-          rev: assistantCfg.rev,
+        await saveAssistantConfigWithRevRetry((latest) => ({
+          rev: latest.rev,
           executionMode: "acp",
           acp: {
             harness: harnessId,
-            model: cleanModel,
-            deviceId: assistantCfg.acp?.deviceId,
-            effort: clampedEffort,
-            fallbacks: assistantCfg.acp?.fallbacks ?? [],
-            fallbackToModel: assistantCfg.acp?.fallbackToModel !== false,
-            permissionMode: assistantCfg.acp?.permissionMode === "ask" ? "ask" : "auto",
+            // Explicit empty string guarantees cross-harness switches clear any stale model ID.
+            model: cleanModel ?? "",
+            deviceId: latest.acp?.deviceId,
+            effort: clampedEffort ?? "",
+            fallbacks: latest.acp?.fallbacks ?? [],
+            fallbackToModel: latest.acp?.fallbackToModel !== false,
+            permissionMode:
+              latest.acp?.permissionMode === "ask"
+                ? "ask"
+                : latest.acp?.permissionMode === "full"
+                  ? "full"
+                  : "auto",
           },
-        });
-        toast(
-          cleanModel
-            ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}`
-            : `已切换至 ${formatAcpHarnessLabel(harnessId)}`,
-        );
+        }));
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(
+            cleanModel
+              ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}`
+              : `已切换至 ${formatAcpHarnessLabel(harnessId)}`,
+          );
+        }
       } catch (e) {
-        toast(assistantActionError(e, "切换模型失败"), true);
-      } finally {
-        setSwitchingEngine(false);
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(assistantActionError(e, "切换模型失败"), true);
+        }
       }
     },
-    [assistantCfg, switchingEngine, toast],
+    [acpHarnesses, assistantCfg, toast],
   );
 
   const switchAcpEffort = useCallback(
     async (effort: string | undefined, opts?: { preserveExecutionMode?: boolean }) => {
-      if (!assistantCfg || switchingEngine) return;
+      const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
+      if (!baseCfg) return;
       const targetHarness =
-        assistantCfg.acp?.harness || firstReadyZeroStateHarness?.id || "claude";
+        baseCfg.acp?.harness || firstReadyZeroStateHarness?.id || "claude";
       const keepHttpMode =
-        opts?.preserveExecutionMode && assistantCfg.executionMode === "model" && Boolean(primaryModel);
-      setSwitchingEngine(true);
+        opts?.preserveExecutionMode && baseCfg.executionMode === "model" && Boolean(primaryModel);
+      const nextMode: AssistantExecutionMode = keepHttpMode ? "model" : "acp";
+      const optimisticAcp: AssistantAcpConfig = {
+        harness: targetHarness,
+        ...(baseCfg.acp?.model ? { model: baseCfg.acp.model } : {}),
+        deviceId: baseCfg.acp?.deviceId,
+        ...(effort ? { effort } : {}),
+        fallbacks: baseCfg.acp?.fallbacks ?? [],
+        fallbackToModel: baseCfg.acp?.fallbackToModel !== false,
+        permissionMode:
+          baseCfg.acp?.permissionMode === "ask"
+            ? "ask"
+            : baseCfg.acp?.permissionMode === "full"
+              ? "full"
+              : "auto",
+      };
+      const seq = ++engineSwitchSeqRef.current;
+      setOptimisticPatch({ seq, executionMode: nextMode, acp: optimisticAcp });
       try {
-        await saveAssistantConfig({
-          rev: assistantCfg.rev,
-          executionMode: keepHttpMode ? "model" : "acp",
+        await saveAssistantConfigWithRevRetry((latest) => ({
+          rev: latest.rev,
+          executionMode: nextMode,
           acp: {
             harness: targetHarness,
-            model: assistantCfg.acp?.model,
-            deviceId: assistantCfg.acp?.deviceId,
-            effort: effort || undefined,
-            fallbacks: assistantCfg.acp?.fallbacks ?? [],
-            fallbackToModel: assistantCfg.acp?.fallbackToModel !== false,
-            permissionMode: assistantCfg.acp?.permissionMode === "ask" ? "ask" : "auto",
+            model: latest.acp?.model ?? "",
+            deviceId: latest.acp?.deviceId,
+            effort: effort || "",
+            fallbacks: latest.acp?.fallbacks ?? [],
+            fallbackToModel: latest.acp?.fallbackToModel !== false,
+            permissionMode:
+              latest.acp?.permissionMode === "ask"
+                ? "ask"
+                : latest.acp?.permissionMode === "full"
+                  ? "full"
+                  : "auto",
           },
-        });
+        }));
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+        }
       } catch (e) {
-        toast(assistantActionError(e, "更新思考等级失败"), true);
-      } finally {
-        setSwitchingEngine(false);
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(assistantActionError(e, "更新思考等级失败"), true);
+        }
       }
     },
-    [assistantCfg, firstReadyZeroStateHarness?.id, primaryModel, switchingEngine, toast],
+    [assistantCfg, firstReadyZeroStateHarness?.id, primaryModel, toast],
   );
 
   const switchToHttpModel = useCallback(
     async (chosenRef?: ModelRef) => {
       setAssistantDriverMode("model");
       setDriverMenuMode(null);
-      if (!assistantCfg || switchingEngine) return;
-      const currentModels = assistantCfg.models ?? [];
+      const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
+      if (!baseCfg) return;
+      const currentModels = baseCfg.models ?? [];
       if (!chosenRef && currentModels.length === 0) {
         if (onOpenConfig) onOpenConfig();
         else openSettingsFrame("assistant", "models");
@@ -555,22 +653,42 @@ export function AssistantView({
           : chosen && targetIdx < 0
             ? [chosen, ...currentModels]
             : currentModels;
-      if (assistantCfg.executionMode === "model" && targetIdx === 0) return;
-      setSwitchingEngine(true);
+      if (baseCfg.executionMode === "model" && targetIdx === 0) return;
+      const seq = ++engineSwitchSeqRef.current;
+      setOptimisticPatch({ seq, executionMode: "model", models: nextModels });
       try {
-        await saveAssistantConfig({
-          rev: assistantCfg.rev,
-          executionMode: "model",
-          ...(targetIdx !== 0 ? { models: nextModels } : {}),
+        await saveAssistantConfigWithRevRetry((latest) => {
+          const latestModels = latest.models ?? [];
+          const idx = chosenRef
+            ? latestModels.findIndex(
+                (m) => m.provider === chosenRef.provider && m.model === chosenRef.model,
+              )
+            : 0;
+          const picked = idx >= 0 ? latestModels[idx] : chosenRef;
+          const orderedModels =
+            picked && idx > 0
+              ? [picked, ...latestModels.filter((_, i) => i !== idx)]
+              : picked && idx < 0
+                ? [picked, ...latestModels]
+                : latestModels;
+          return {
+            rev: latest.rev,
+            executionMode: "model",
+            ...(idx !== 0 ? { models: orderedModels } : {}),
+          };
         });
-        toast(chosen ? `已切换至模型 ${chosen.model}` : "已切换至云端模型");
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(chosen ? `已切换至模型 ${chosen.model}` : "已切换至云端模型");
+        }
       } catch (e) {
-        toast(assistantActionError(e, "切换模型失败"), true);
-      } finally {
-        setSwitchingEngine(false);
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(assistantActionError(e, "切换模型失败"), true);
+        }
       }
     },
-    [assistantCfg, onOpenConfig, switchingEngine, toast],
+    [assistantCfg, onOpenConfig, toast],
   );
 
   const onlineAgents = useMemo<Agent[]>(() => {
@@ -1469,33 +1587,50 @@ export function AssistantView({
           ) : (
             <>
               <AssistantMessages items={items} onOpenAgent={onOpenAgent} />
-              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
-                <div className="asst-error-recovery-bar" data-testid="assistant-reply-error-recovery">
-                  <span className="faint">当前模型未能响应，可直接改用电脑里已安装的编程助手回复：</span>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      onClick={() => {
-                        if (onOpenOnboarding) onOpenOnboarding();
-                        else if (onOpenConfig) onOpenConfig();
-                        else openSettingsFrame("assistant", "reply");
-                      }}
-                    >
-                      <Sparkles size={12} />
-                      <span>快速切换电脑助手</span>
-                    </PocketButton>
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant", "models"))}
-                    >
-                      <Settings size={12} />
-                      <span>检查模型设置</span>
-                    </PocketButton>
+              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
+                const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
+                return (
+                  <div
+                    className="asst-error-recovery-bar"
+                    data-testid="assistant-reply-error-recovery"
+                    data-execution-mode={recovery.isAcp ? "acp" : "model"}
+                  >
+                    <span className="faint">{recovery.prompt}</span>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        onClick={() => {
+                          if (recovery.isAcp) {
+                            setDriverMenuMode("model");
+                          } else if (onOpenOnboarding) {
+                            onOpenOnboarding();
+                          } else if (onOpenConfig) {
+                            onOpenConfig();
+                          } else {
+                            openSettingsFrame("assistant", "reply");
+                          }
+                        }}
+                      >
+                        <Sparkles size={12} />
+                        <span>{recovery.primaryLabel}</span>
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          onOpenConfig
+                            ? onOpenConfig()
+                            : openSettingsFrame("assistant", recovery.isAcp ? "reply" : "models")
+                        }
+                      >
+                        <Settings size={12} />
+                        <span>{recovery.secondaryLabel}</span>
+                      </PocketButton>
+                    </div>
                   </div>
-                </div>
-              ) : null}
+                );
+              })() : null}
             </>
           )}
           {shouldRenderStandaloneThinkingOrb(items, busy) ? (
@@ -1709,7 +1844,6 @@ export function AssistantView({
                     <EffortSliderControl
                       levels={effectiveThinkingLevels}
                       currentLevel={effectiveCurrentThinking || "medium"}
-                      disabled={switchingEngine}
                       modelLabel={
                         effectiveThinkingTarget.modelId ||
                         (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)

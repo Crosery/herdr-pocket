@@ -436,7 +436,80 @@ const WAKE_SOURCE_EXCERPT_MAX_CHARS = 160;
 const MAX_TOOL_IMAGE_BASE64_CHARS = 1_500_000;
 const MAX_SIDE_AUDIT_RECORDS = 80;
 const ACP_PROMPT_RPC_TIMEOUT_MS = 120_000;
+/** Bounded RPC timeout for lightweight background sub-assistant / wake ACP runs. */
+const ACP_SUB_ASSISTANT_RPC_TIMEOUT_MS = 45_000;
 const ACP_ASSISTANT_SESSION_KEY = "assistant:main";
+const ACP_SUB_ASSISTANT_SESSION_KEY = "assistant:sub";
+const ACP_WOKEN_SESSION_KEY = "assistant:woken";
+const ACP_REMINDER_SESSION_KEY = "assistant:reminder";
+/** Max characters of a sanitized ACP permission tool label surfaced in a user-facing error bubble. */
+const USER_ERROR_TOOL_LABEL_MAX_CHARS = 72;
+
+/**
+ * Formats an assistant turn error into a safe, concise, actionable Chinese user-facing message.
+ * Preserves structured ACP/model failure diagnostics (`permission_required`, `auth_required`,
+ * offline host, `harness_unavailable`, quota/rate-limit, timeout) without ever leaking raw stack
+ * traces, tokens, API keys, or internal URLs.
+ */
+export function formatUserFacingAssistantError(
+  err: unknown,
+  ctx?: { executionMode?: AssistantExecutionMode; harness?: string },
+): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const clean = oneLine(raw).trim();
+  const isAcp = ctx?.executionMode === "acp";
+  const harnessName = ctx?.harness?.trim() ? ` ${ctx.harness.trim()}` : "";
+
+  if (/permission_required|需要确认权限/i.test(clean)) {
+    const labelMatch = clean.match(/需要确认权限（([^）]{1,120})）/);
+    const rawLabel = labelMatch?.[1]?.trim();
+    const safeLabel =
+      rawLabel && !/(?:https?:\/\/|Bearer\s|sk-[A-Za-z0-9]|ghp_[A-Za-z0-9])/i.test(rawLabel)
+        ? clip(oneLine(rawLabel), USER_ERROR_TOOL_LABEL_MAX_CHARS)
+        : "";
+    if (safeLabel) {
+      return `电脑智能体${harnessName}执行「${safeLabel}」需要权限确认，本轮已暂停。可在「助理设置 → 回复方式」检查执行权限后重试。`;
+    }
+    return `电脑智能体${harnessName}触发了受限操作权限拦截，本轮已暂停。可在「助理设置 → 回复方式」检查执行权限后重试。`;
+  }
+  if (/auth_required|尚未登录|\b401\b|not authenticated|log[ -]?in required/i.test(clean)) {
+    return `电脑智能体${harnessName}尚未登录或登录已过期，请先在对应电脑的终端完成登录后重试。`;
+  }
+  if (/harness_unavailable|未检测到可用的/i.test(clean)) {
+    return `当前电脑未检测到可用的${harnessName || "本地智能体"}程序，请先确认已安装，或切换其他智能体/模型。`;
+  }
+  if (/当前没有在线的电脑|host.*offline|device.*offline|not connected|ECONNREFUSED/i.test(clean)) {
+    return "当前没有在线的电脑可运行本地智能体，请保持电脑在线，或开启「电脑离线时改用 API 模型」后重试。";
+  }
+  if (/未选择可用的电脑智能体|未配置可用的文字模型/.test(clean)) {
+    return "尚未配置可用的电脑智能体或文字模型，可在左下角选择电脑智能体，或在「助理设置」中配置模型。";
+  }
+  if (/\b429\b|rate[ _-]?limit|quota|insufficient_quota|too many requests|credit balance|额度|限流/i.test(clean)) {
+    return isAcp
+      ? `当前电脑智能体${harnessName}触发限流或额度已用完，请稍后重试或切换其他智能体/模型。`
+      : "当前模型触发限流或额度已用完，请稍后重试或切换其他模型。";
+  }
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|ETIMEDOUT|deadline[ _-]?exceeded|超时/i.test(clean)) {
+    return isAcp
+      ? `当前电脑智能体${harnessName}响应超时，请稍后重试或切换响应更快的智能体/模型。`
+      : "当前模型响应超时，请稍后重试或切换其他模型。";
+  }
+  if (/model_unavailable|(?:unknown|invalid|unsupported) model/i.test(clean)) {
+    return isAcp
+      ? `电脑智能体${harnessName}当前所选模型暂不可用，请点击左下角重新选择模型后重试。`
+      : "当前所选模型暂不可用，请检查模型名称或切换其他模型后重试。";
+  }
+  if (/output_limit/i.test(clean)) {
+    return "本轮输出内容过长已触发保护上限，请缩小范围或分步提问重试。";
+  }
+  if (/^cancelled$/i.test(clean)) {
+    return "本轮回复已取消。";
+  }
+  if (isAcp) {
+    return `电脑智能体${harnessName}本轮未能完成答复，请重试或切换其他智能体/模型。`;
+  }
+  return "你的消息收到了，但这次模型没能给出答复。";
+}
 
 export interface OnboardingPresetSpec {
   id: "daily_memory_digest" | "morning_briefing" | "rss_source_digest";
@@ -852,8 +925,102 @@ export class Assistant {
     return false;
   }
 
+  /**
+   * Builds an isolated ACP-backed `Llm` bound to a dedicated `sessionKey` so foreground chat
+   * (`assistant:main`), background sub-assistant (`assistant:sub`), proactive wakes (`assistant:woken`),
+   * reminders (`assistant:reminder`), calendar tasks (`assistant:cal:<id>`), and goals (`assistant:goal:<id>`)
+   * execute cleanly in parallel without polluting each other's conversation state.
+   */
+  private createAcpLlmForSession(
+    sessionKey: string,
+    opts?: {
+      acpConfigOverride?: AssistantAcpConfig;
+      lightweight?: boolean;
+      permissionModeOverride?: AssistantAcpConfig["permissionMode"];
+      timeoutMs?: number;
+      senderDeviceContext?: string;
+      fallbackLlm?: Llm;
+      onBusy?: (label: string) => void;
+      onAcpSteps?: (steps: string[]) => void;
+      onAcpToolStep?: (step: AssistantTraceStep) => void;
+    },
+  ): Llm | undefined {
+    const explicitConfig = opts?.acpConfigOverride;
+    const activeConfig = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
+    if (!activeConfig?.harness) return undefined;
+    const resolveConfig = (): AssistantAcpConfig | undefined => {
+      const base = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
+      if (!base?.harness) return undefined;
+      if (opts?.permissionModeOverride && base.permissionMode !== opts.permissionModeOverride) {
+        return { ...base, permissionMode: opts.permissionModeOverride };
+      }
+      return base;
+    };
+    return createAcpBackedLlm({
+      sessionKey,
+      timeoutMs: opts?.timeoutMs ?? (opts?.lightweight ? ACP_SUB_ASSISTANT_RPC_TIMEOUT_MS : ACP_PROMPT_RPC_TIMEOUT_MS),
+      getAcpConfig: resolveConfig,
+      resolveHostDevice: () => this.resolveAcpHostDevice(),
+      callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
+      callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
+        this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
+      registerStream: opts?.lightweight
+        ? undefined
+        : (streamId, deviceId, onEvent) => {
+            this.acpStreams.set(streamId, { deviceId, onEvent });
+            return () => {
+              this.acpStreams.delete(streamId);
+            };
+          },
+      hasStatefulSession: opts?.lightweight
+        ? undefined
+        : (deviceId, sk, harness) => this.statefulAcpSessions.has(`${deviceId}:${sk}:${harness}`),
+      markStatefulSession: opts?.lightweight
+        ? undefined
+        : (deviceId, sk, harness) => {
+            this.statefulAcpSessions.add(`${deviceId}:${sk}:${harness}`);
+          },
+      ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
+      fallbackLlm: opts?.fallbackLlm !== undefined ? opts.fallbackLlm : this.llm,
+      onBusy: opts?.onBusy,
+      onAcpSteps: opts?.onAcpSteps,
+      onAcpToolStep: opts?.onAcpToolStep,
+      onEvent: (level, msg) => {
+        this.event({ kind: "assistant.acp", level, msg });
+      },
+    });
+  }
+
   getSubAssistantRuntime(): { llm?: Llm; config?: AssistantSubAssistantConfig } {
-    return { llm: this.subLlm ?? this.llm, config: this.subAssistantConfig };
+    // Priority:
+    // 1. User-selected dedicated sub-assistant model (`this.subLlm`)
+    // 2. Active ACP engine (`assistant:sub`, concurrent & isolated from `assistant:main`, following the exact same active harness+model+effort)
+    // 3. Cached zero-state ACP engine when no custom HTTP model exists
+    // 4. Primary custom HTTP model (`this.llm`)
+    if (this.subLlm) {
+      return { llm: this.subLlm, config: this.subAssistantConfig };
+    }
+    if (this.executionMode === "acp" && this.acpConfig?.harness) {
+      const acpSub = this.createAcpLlmForSession(ACP_SUB_ASSISTANT_SESSION_KEY, {
+        lightweight: true,
+        permissionModeOverride: this.acpConfig.permissionMode === "ask" ? "ask" : "auto",
+        fallbackLlm: this.llm,
+      });
+      if (acpSub) {
+        return { llm: acpSub, config: this.subAssistantConfig };
+      }
+    }
+    if (!this.llm && this.zeroStateAcpCache?.config?.harness) {
+      const zeroSub = this.createAcpLlmForSession(ACP_SUB_ASSISTANT_SESSION_KEY, {
+        acpConfigOverride: this.zeroStateAcpCache.config,
+        lightweight: true,
+        permissionModeOverride: "auto",
+      });
+      if (zeroSub) {
+        return { llm: zeroSub, config: this.subAssistantConfig };
+      }
+    }
+    return { llm: this.llm, config: this.subAssistantConfig };
   }
 
   recordSideAudit(entry: SideAssistantAuditEntry): void {
@@ -1338,7 +1505,7 @@ export class Assistant {
     if (!hasDurableReflectionSignal(cleanUser)) {
       return { applied: 0, blocked: 0, ops: [] };
     }
-    const runner = llmOverride ?? this.subLlm ?? this.llm;
+    const runner = llmOverride ?? this.getSubAssistantRuntime().llm;
     if (!runner) {
       return { applied: 0, blocked: 0, ops: [] };
     }
@@ -2012,9 +2179,12 @@ export class Assistant {
       const draftId = newId("a");
       const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
       if (!this.llm && !acpReady) {
-        const errReply = "我还没接上模型或本地助手，现在回不了话。请先在桌面端或手机端的助理设置里配好模型。";
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text" });
-        return errReply;
+        const zeroStateAcp = await this.discoverZeroStateAcpConfig();
+        if (!zeroStateAcp) {
+          const errReply = "我还没接上模型或本地助手，现在回不了话。请先在桌面端或手机端的助理设置里配好模型。";
+          this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text" });
+          return errReply;
+        }
       }
       this.setBusy(true, `${label}消息`);
       const t0 = Date.now();
@@ -2088,7 +2258,10 @@ export class Assistant {
           msg: `channel(${who}) failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`,
           data: { asked: clip(oneLine(clean), 200) },
         });
-        const failReply = "你的消息收到了，但这次模型没能给出答复。";
+        const failReply = formatUserFacingAssistantError(e, {
+          executionMode: this.executionMode,
+          harness: this.acpConfig?.harness,
+        });
         this.put({ id: draftId, ts: this.now(), role: "assistant", text: failReply, error: true, via: "text" });
         return failReply;
       } finally {
@@ -2275,9 +2448,18 @@ export class Assistant {
         toolNames: run.tools,
       });
     } catch (e) {
-      // The raw error is for the log, not for the bubble.
+      // The raw error is for the log; the bubble receives a safe, actionable Chinese diagnostic.
       this.event({ kind: "assistant.turn", level: "error", msg: `text from ${who} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`, data: { asked: clip(oneLine(asked), 200) } });
-      this.put({ id: draftId, ts: this.now(), role: "assistant", text: "你的消息收到了，但这次模型没能给出答复。", error: true });
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: formatUserFacingAssistantError(e, {
+          executionMode: this.executionMode,
+          harness: this.acpConfig?.harness,
+        }),
+        error: true,
+      });
     } finally {
       this.setBusy(false);
     }
@@ -2622,6 +2804,8 @@ export class Assistant {
       }) => void;
       /** Optional caller-supplied per-turn browser space ledger (used by background calendar tasks for auto-cleanup). */
       browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
+      /** Optional explicit ACP session key override (isolates background wakes/reminders from `assistant:main`). */
+      acpSessionKey?: string;
     },
   ): Promise<{
     text: string;
@@ -2786,66 +2970,51 @@ export class Assistant {
         handoffPending: goalLedger?.handoffPending ?? false,
       };
     };
-    // ACP Agent Harness dual-mode: run primary, natural goal, background /goal, and scheduled turns
-    // through the unified ACP-backed LLM adapter so Relay's cross-device tool loop, Stop-Hook,
-    // steering, guardClaims, and seamless fallback to Model Mode stay active everywhere.
-    const explicitAcpEngine =
-      this.executionMode === "acp" &&
-      Boolean(this.acpConfig?.harness) &&
-      (opts.occasion === "text" || opts.occasion === "call");
+    // ACP Agent Harness dual-mode: run primary, voice, proactive wake/reminder, calendar task,
+    // natural goal, and background /goal turns through isolated ACP sessions so pure ACP mode
+    // achieves 100% parity with custom model mode without polluting main chat history.
+    const explicitAcpEngine = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
+    const preferSubLlmForWoken = opts.occasion === "woken" && Boolean(this.subLlm);
     const autoZeroStateAcp =
-      !explicitAcpEngine && !this.llm && (opts.occasion === "text" || opts.occasion === "call")
+      !explicitAcpEngine && !preferSubLlmForWoken && !this.llm
         ? await this.discoverZeroStateAcpConfig()
         : null;
     const effectiveAcpConfig = explicitAcpEngine ? this.acpConfig : autoZeroStateAcp ?? undefined;
-    const useAcpEngine = Boolean(effectiveAcpConfig?.harness);
-    const acpSessionKey = opts.goalId
-      ? `assistant:goal:${opts.goalId}`
-      : opts.sourceContext?.kind === "calendar_task"
-        ? `assistant:cal:${opts.sourceContext.taskId ?? "task"}`
-        : ACP_ASSISTANT_SESSION_KEY;
-    const activeLlm: Llm | undefined = useAcpEngine
-      ? createAcpBackedLlm({
-          sessionKey: acpSessionKey,
-          timeoutMs: ACP_PROMPT_RPC_TIMEOUT_MS,
-          getAcpConfig: () => (explicitAcpEngine ? this.acpConfig : effectiveAcpConfig),
-          resolveHostDevice: () => this.resolveAcpHostDevice(),
-          callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
-          callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
-            this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
-          registerStream: (streamId, deviceId, onEvent) => {
-            this.acpStreams.set(streamId, { deviceId, onEvent });
-            return () => {
-              this.acpStreams.delete(streamId);
-            };
-          },
-          hasStatefulSession: (deviceId, sessionKey, harness) =>
-            this.statefulAcpSessions.has(`${deviceId}:${sessionKey}:${harness}`),
-          markStatefulSession: (deviceId, sessionKey, harness) => {
-            this.statefulAcpSessions.add(`${deviceId}:${sessionKey}:${harness}`);
-          },
-          ...(senderDeviceContext ? { senderDeviceContext } : {}),
-          fallbackLlm: this.llm,
-          onBusy: (busyLabel) => {
-            if (reportBusy) this.setBusy(true, busyLabel);
-          },
-          onAcpSteps: (acpSteps) => {
-            for (const s of acpSteps) {
-              if (s && !steps.includes(s)) steps.push(s);
-            }
-          },
-          onAcpToolStep: (step) => {
-            upsertTraceStep(step);
-            if (step.status === "done" && step.title && !steps.includes(step.title)) {
-              steps.push(step.title);
-            }
-            emitLiveDraft(true);
-          },
-          onEvent: (level, msg) => {
-            this.event({ kind: "assistant.acp", level, msg });
-          },
-        })
-      : this.llm;
+    const useAcpEngine = !preferSubLlmForWoken && Boolean(effectiveAcpConfig?.harness);
+    const acpSessionKey =
+      opts.acpSessionKey ??
+      (opts.goalId
+        ? `assistant:goal:${opts.goalId}`
+        : opts.sourceContext?.kind === "calendar_task"
+          ? `assistant:cal:${opts.sourceContext.taskId ?? "task"}`
+          : opts.occasion === "woken"
+            ? ACP_WOKEN_SESSION_KEY
+            : ACP_ASSISTANT_SESSION_KEY);
+    const activeLlm: Llm | undefined = preferSubLlmForWoken
+      ? this.subLlm
+      : useAcpEngine
+        ? this.createAcpLlmForSession(acpSessionKey, {
+            acpConfigOverride: explicitAcpEngine ? undefined : effectiveAcpConfig,
+            lightweight: opts.occasion === "woken",
+            ...(senderDeviceContext ? { senderDeviceContext } : {}),
+            fallbackLlm: this.llm,
+            onBusy: (busyLabel) => {
+              if (reportBusy) this.setBusy(true, busyLabel);
+            },
+            onAcpSteps: (acpSteps) => {
+              for (const s of acpSteps) {
+                if (s && !steps.includes(s)) steps.push(s);
+              }
+            },
+            onAcpToolStep: (step) => {
+              upsertTraceStep(step);
+              if (step.status === "done" && step.title && !steps.includes(step.title)) {
+                steps.push(step.title);
+              }
+              emitLiveDraft(true);
+            },
+          })
+        : this.llm;
     if (!activeLlm) {
       throw new Error("未配置可用的文字模型");
     }
@@ -4919,7 +5088,14 @@ export class Assistant {
     for (const r of watching) this.cancelReminder(r.id);
     const handle = this.handleOf(a);
     const material = await this.blockedMaterial(a, handle, watching);
-    const looked = material ? await this.look(material, false, this.opts.blockedWakeTimeoutMs ?? 25_000) : null;
+    const looked = material
+      ? await this.look(
+          material,
+          false,
+          this.opts.blockedWakeTimeoutMs ?? 25_000,
+          watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
+        )
+      : null;
     // Approved at the desk while the assistant was looking: nothing left to tell.
     if (!watching.length && this.agentByKey(key)?.status !== "blocked") return;
     // If the model verified the live screen and found it is not actually blocked (false alarm:
@@ -4990,7 +5166,14 @@ export class Assistant {
     for (const r of watching) this.cancelReminder(r.id);
     const handle = this.handleOf(a);
     const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching);
-    const looked = finished ? await this.look(finished.material, true, this.opts.wakeTimeoutMs ?? 60_000) : null;
+    const looked = finished
+      ? await this.look(
+          finished.material,
+          true,
+          this.opts.wakeTimeoutMs ?? 60_000,
+          watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
+        )
+      : null;
     if (finished?.lastEventId) {
       this.lastWakeEventId.set(stop.key, finished.lastEventId);
     }
@@ -5061,8 +5244,14 @@ export class Assistant {
    * Wakes the model to look at an agent that stopped: read-only, off the chat
    * queue, no "thinking" indicator. Null when it could not look in time.
    */
-  private async look(material: string, tools: boolean, timeoutMs: number): Promise<ParsedWakeWithMemories | null> {
-    if (!this.llm) return null;
+  private async look(
+    material: string,
+    tools: boolean,
+    timeoutMs: number,
+    acpSessionKey = ACP_WOKEN_SESSION_KEY,
+  ): Promise<ParsedWakeWithMemories | null> {
+    const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
+    if (!this.llm && !this.subLlm && !acpReady) return null;
     if (this.now() < this.wakeQuotaCooldownUntil) {
       return null;
     }
@@ -5081,7 +5270,13 @@ export class Assistant {
     let timer: NodeJS.Timeout | undefined;
     const t0 = Date.now();
     try {
-      const running = this.run([{ role: "user", content: clip(material, 4000) }], { occasion: "woken", signal: ac.signal, allow: tools ? WAKE_TOOLS : new Set(), maxRounds: tools ? WAKE_ROUNDS : 1 });
+      const running = this.run([{ role: "user", content: clip(material, 4000) }], {
+        occasion: "woken",
+        signal: ac.signal,
+        allow: tools ? WAKE_TOOLS : new Set(),
+        maxRounds: tools ? WAKE_ROUNDS : 1,
+        acpSessionKey,
+      });
       // Late is the same as never: the fixed sentence goes out instead.
       const late = new Promise<null>((resolve) => {
         timer = setTimeout(() => {
