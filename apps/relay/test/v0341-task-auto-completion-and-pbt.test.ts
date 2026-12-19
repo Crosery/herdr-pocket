@@ -326,7 +326,7 @@ describe("v0.3.41 Track 3: Task Completion Matcher, Wake Parser, LLM 404 Circuit
         harness: "codex",
         sessionKey: "codex:s-t40",
         title: "herdr-pocket",
-        cwd: "/Users/crosery/work_file/herdr-pocket",
+        cwd: "/workspace/herdr-pocket",
         source: "herdr",
         isShell: false,
         status: "working",
