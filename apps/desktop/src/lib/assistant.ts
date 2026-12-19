@@ -40,6 +40,7 @@ import {
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantState,
+  type LiveAvatarRigConfigV1,
   type ModelTestResult,
   type PromptId,
   type PromptView,
@@ -697,6 +698,12 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
           ...(prev.settings.agentIconTheme !== undefined
             ? { agentIconTheme: prev.settings.agentIconTheme }
             : {}),
+          ...(prev.settings.liveAvatarDiyEnabled !== undefined
+            ? { liveAvatarDiyEnabled: prev.settings.liveAvatarDiyEnabled }
+            : {}),
+          ...(prev.settings.liveAvatarRig !== undefined
+            ? { liveAvatarRig: prev.settings.liveAvatarRig }
+            : {}),
         };
     return {
       ...prev,
@@ -1343,6 +1350,44 @@ export function shouldAutoOpenDesktopAssistantOnboarding(params: {
   return false;
 }
 
+/** Every assistant surface hydrated on each relay `welcome` (boot + reconnect), in order. */
+export const WELCOME_ASSISTANT_HYDRATION_STEPS = ["thread", "config", "settings"] as const;
+export type WelcomeAssistantHydrationStep = (typeof WELCOME_ASSISTANT_HYDRATION_STEPS)[number];
+
+export interface WelcomeAssistantHydrationLoaders {
+  thread: () => Promise<unknown>;
+  config: () => Promise<unknown>;
+  settings: () => Promise<unknown>;
+}
+
+const DEFAULT_WELCOME_HYDRATION_LOADERS: WelcomeAssistantHydrationLoaders = {
+  thread: () => loadAssistant(),
+  config: () => loadAssistantConfig(),
+  settings: () => loadAssistantSettings(),
+};
+
+/**
+ * Hydrates the assistant thread, config and settings as soon as the relay says `welcome`,
+ * whatever tab the user landed on. The onboarding gate on relays without `/v1/lifecycle`
+ * needs `config.onboardingCompleted`, and reminders / unread badges need the thread and
+ * settings: loading them only when the Assistant view mounted meant the post-update guide
+ * appeared only after the user clicked the assistant.
+ */
+export function hydrateAssistantOnWelcome(
+  loaders: WelcomeAssistantHydrationLoaders = DEFAULT_WELCOME_HYDRATION_LOADERS,
+): WelcomeAssistantHydrationStep[] {
+  const started: WelcomeAssistantHydrationStep[] = [];
+  for (const step of WELCOME_ASSISTANT_HYDRATION_STEPS) {
+    started.push(step);
+    try {
+      void loaders[step]().catch(() => {});
+    } catch {
+      // A loader failing synchronously must never block the other surfaces.
+    }
+  }
+  return started;
+}
+
 export async function fetchLifecycle(): Promise<UserLifecycleState | null> {
   const server = settingsStore.get().server;
   if (!server) return null;
@@ -1405,6 +1450,8 @@ export async function patchOnboardingLifecycle(
 type OnboardingInput = {
   name?: string;
   avatarId?: string;
+  liveAvatarDiyEnabled?: boolean;
+  liveAvatarRig?: LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
@@ -1471,7 +1518,7 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   // Legacy relays or demo mode: persist locally and advance demo lifecycle.
   checkPair();
   let settingsUnavailable = false;
-  const { avatarId, triggerGreeting, ...configPatch } = settings;
+  const { avatarId, liveAvatarDiyEnabled, liveAvatarRig, triggerGreeting, ...configPatch } = settings;
   if (Object.keys(configPatch).length || demo) {
     if (!assistantConfigStore.get().config) await loadAssistantConfig();
     checkPair();
@@ -1486,10 +1533,23 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
       }
     } else settingsUnavailable = true;
   }
-  if (avatarId || settings.name) {
-    if (avatarId) setAssistantAvatarId(avatarId);
-    if (settings.name) setAssistantCustomName(settings.name);
+  if (
+    avatarId ||
+    settings.name ||
+    typeof liveAvatarDiyEnabled === "boolean" ||
+    liveAvatarRig !== undefined
+  ) {
+    if (typeof liveAvatarDiyEnabled === "boolean") {
+      setLiveAvatarDiyEnabled(liveAvatarDiyEnabled, { fromRemote: true });
+    }
+    if (liveAvatarRig !== undefined) {
+      setLiveAvatarRig(liveAvatarRig, { fromRemote: true });
+    }
+    if (avatarId) setAssistantAvatarId(avatarId, { fromRemote: true });
+    if (settings.name) setAssistantCustomName(settings.name, { fromRemote: true });
     await pushGlobalAppearanceSettings({
+      ...(typeof liveAvatarDiyEnabled === "boolean" ? { liveAvatarDiyEnabled } : {}),
+      ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
       ...(avatarId ? { avatarId } : {}),
       ...(settings.name ? { customName: settings.name } : {}),
     });
@@ -1803,7 +1863,9 @@ export async function updateAssistantSettings(patch: Partial<AssistantSettings>)
     patch.avatarId !== undefined ||
     patch.customName !== undefined ||
     patch.statusIndicatorSkin !== undefined ||
-    patch.agentIconTheme !== undefined;
+    patch.agentIconTheme !== undefined ||
+    patch.liveAvatarDiyEnabled !== undefined ||
+    patch.liveAvatarRig !== undefined;
   if (hasAppearancePatch) {
     localAppearanceSyncSeq += 1;
   }

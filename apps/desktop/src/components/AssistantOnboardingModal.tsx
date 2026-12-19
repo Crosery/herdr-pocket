@@ -18,11 +18,16 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  LIVE_AVATAR_BACKGROUND_HEX,
   PROVIDER_PRESETS,
+  createDefaultLiveAvatarRig,
+  isLiveAvatarId,
   type AcpHarnessInfoView,
   type AssistantExecutionMode,
   type AssistantOnboardingStepId,
   type Device,
+  type LiveAvatarBuiltinPresetId,
+  type LiveAvatarRigConfigV1,
   type ModelProtocol,
   type ModelRef,
   type ProviderPatch,
@@ -35,6 +40,7 @@ import {
   loadAssistantConfig,
   patchOnboardingLifecycle,
   saveAssistantConfig,
+  updateAssistantSettings,
 } from "../lib/assistant";
 import {
   COMPANION_CHARACTERS,
@@ -42,9 +48,15 @@ import {
   assistantAvatarStore,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
+  resolveCompanionMoodMotionVideo,
   setAssistantAvatarId,
   setAssistantCustomName,
+  setLiveAvatarDiyEnabled,
+  setLiveAvatarRig,
+  type CompanionCharacterId,
+  type CompanionMood,
 } from "../lib/assistantAvatarStore";
+import { LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatar/presets";
 import {
   DEFAULT_ONBOARDING_ASSISTANT_NAME,
   MAX_ONBOARDING_ASSISTANT_NAME_LEN,
@@ -64,7 +76,10 @@ import { setTutorialStatus } from "../lib/relay";
 import { openSettingsFrame, setWorkbenchMode } from "../shell/shellStore";
 import { testDraft } from "../views/settings/modelTests";
 import { AssistantUnifiedModelPopover } from "./AssistantUnifiedModelPopover";
+import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
+import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 import {
   PocketButton,
   PocketInput,
@@ -75,6 +90,87 @@ import {
 } from "./PocketUI";
 
 const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 6);
+/** Per-tile CSS stagger step (ms) so the 6 companion cards breathe naturally without locking in unison. */
+const ONBOARDING_TILE_BREATH_STAGGER_MS = 280;
+/** Default 2.5D pure-white dynamic preset selected when toggling DIY ON inside onboarding. */
+const DEFAULT_ONBOARDING_LIVE_PRESET_ID: LiveAvatarBuiltinPresetId = "cloud-lamb";
+
+export function OnboardingAnimatedCompanion({
+  characterId,
+  mood,
+  size,
+  alt,
+  staggerIndex = 0,
+  testId,
+}: {
+  characterId: CompanionCharacterId;
+  mood: CompanionMood;
+  size: number;
+  alt: string;
+  staggerIndex?: number;
+  testId?: string;
+}) {
+  const motionPaused = useEnvironmentMotionPaused(false);
+  const portraitSrc = useMemo(
+    () => assetUrl(resolveCompanionMoodAsset(characterId, mood, { staticOnly: false })),
+    [characterId, mood],
+  );
+  const videoRel = useMemo(
+    () => resolveCompanionMoodMotionVideo(characterId, mood, { staticOnly: false }),
+    [characterId, mood],
+  );
+  const videoSrc = useMemo(() => (videoRel ? assetUrl(videoRel) : null), [videoRel]);
+  const [videoReady, setVideoReady] = useState(false);
+
+  useEffect(() => {
+    setVideoReady(false);
+  }, [videoSrc]);
+
+  const delayStyle =
+    staggerIndex > 0
+      ? ({ animationDelay: `${staggerIndex * ONBOARDING_TILE_BREATH_STAGGER_MS}ms` } as const)
+      : undefined;
+
+  return (
+    <span
+      className={`v3-asst-onb-living-media is-living-anim is-anim-${mood}${videoReady ? " is-video-ready" : ""}`}
+      data-testid={testId}
+      data-animated-companion="true"
+      data-character-id={characterId}
+      data-motion-video={videoRel ?? ""}
+      style={{ width: size, height: size }}
+    >
+      <img
+        src={portraitSrc}
+        alt={alt}
+        width={size}
+        height={size}
+        draggable={false}
+        className="v3-asst-onb-avatar-img is-living-img"
+        style={delayStyle}
+      />
+      {videoSrc && !motionPaused ? (
+        <video
+          key={videoSrc}
+          src={videoSrc}
+          poster={portraitSrc}
+          width={size}
+          height={size}
+          className={`v3-asst-onb-living-video${videoReady ? " is-ready" : ""}`}
+          autoPlay
+          loop
+          muted
+          playsInline
+          preload={size >= 60 ? "auto" : "metadata"}
+          aria-hidden="true"
+          onLoadedData={() => setVideoReady(true)}
+          onCanPlay={() => setVideoReady(true)}
+          onError={() => setVideoReady(false)}
+        />
+      ) : null}
+    </span>
+  );
+}
 
 export interface AssistantOnboardingModalProps {
   open: boolean;
@@ -97,6 +193,9 @@ export function AssistantOnboardingModal({
   const lifecycle = liveStore.use((s) => s.lifecycle);
   const currentAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const currentCustomName = assistantAvatarStore.use((s) => s.customName);
+  const storeLiveDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
+  const storeLiveRig = assistantAvatarStore.use((s) => s.liveAvatarRig);
+  const liveAvatarCustomSourceDataUrl = assistantAvatarStore.use((s) => s.liveAvatarCustomSourceDataUrl);
 
   const onlineHosts = useMemo(
     () => Object.values(devicesMap).filter((d): d is Device => d.kind === "host" && d.online),
@@ -112,11 +211,24 @@ export function AssistantOnboardingModal({
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
   const [skipping, setSkipping] = useState(false);
 
-  // Step 1: identity
-  const [avatarId, setAvatarId] = useState<string>(currentAvatarId || DEFAULT_ASSISTANT_AVATAR_ID);
+  // Step 1: identity + optional experimental 2.5D pure-white dynamic avatar opt-in
+  const [avatarId, setAvatarId] = useState<string>(() => {
+    const initial = currentAvatarId || DEFAULT_ASSISTANT_AVATAR_ID;
+    return isLiveAvatarId(initial)
+      ? (assistantAvatarStore.get().lastBuiltInAvatarId || DEFAULT_ASSISTANT_AVATAR_ID)
+      : initial;
+  });
   const [nameInput, setNameInput] = useState<string>(
     currentCustomName || cfg?.name || DEFAULT_ONBOARDING_ASSISTANT_NAME,
   );
+  const [liveDiyEnabled, setLiveDiyEnabled] = useState<boolean>(storeLiveDiyEnabled);
+  const [useLiveRig, setUseLiveRig] = useState<boolean>(
+    () => storeLiveDiyEnabled && isLiveAvatarId(currentAvatarId) && storeLiveRig !== null,
+  );
+  const [liveRigDraft, setLiveRigDraft] = useState<LiveAvatarRigConfigV1>(
+    () => storeLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID),
+  );
+  const [liveDiyStudioOpen, setLiveDiyStudioOpen] = useState(false);
 
   // Step 2: brain (local agent vs API model)
   const [execMode, setExecMode] = useState<AssistantExecutionMode>("acp");
@@ -173,9 +285,21 @@ export function AssistantOnboardingModal({
     setStep3SyncState("idle");
     setStep3Error(null);
 
-    setAvatarId(assistantAvatarStore.get().avatarId || DEFAULT_ASSISTANT_AVATAR_ID);
+    const avatarSnap = assistantAvatarStore.get();
+    const initialBuiltIn = isLiveAvatarId(avatarSnap.avatarId)
+      ? (avatarSnap.lastBuiltInAvatarId || DEFAULT_ASSISTANT_AVATAR_ID)
+      : (avatarSnap.avatarId || DEFAULT_ASSISTANT_AVATAR_ID);
+    setAvatarId(initialBuiltIn);
+    setLiveDiyEnabled(avatarSnap.liveAvatarDiyEnabled);
+    setLiveRigDraft(avatarSnap.liveAvatarRig ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID));
+    setUseLiveRig(
+      avatarSnap.liveAvatarDiyEnabled &&
+        isLiveAvatarId(avatarSnap.avatarId) &&
+        avatarSnap.liveAvatarRig !== null,
+    );
+    setLiveDiyStudioOpen(false);
     setNameInput(
-      assistantAvatarStore.get().customName ||
+      avatarSnap.customName ||
         assistantConfigStore.get().config?.name ||
         DEFAULT_ONBOARDING_ASSISTANT_NAME,
     );
@@ -277,10 +401,57 @@ export function AssistantOnboardingModal({
     () => resolveCompanionCharacter(avatarId),
     [avatarId],
   );
-  const previewPortraitSrc = useMemo(
-    () => assetUrl(resolveCompanionMoodAsset(selectedCharacter.id, "greeting", { staticOnly: true })),
-    [selectedCharacter.id],
+  const livePresetRigs = useMemo(
+    () =>
+      LIVE_AVATAR_PRESET_LIST.map((preset) => ({
+        preset,
+        rig:
+          liveRigDraft.presetId === preset.id
+            ? liveRigDraft
+            : createDefaultLiveAvatarRig(preset.id),
+      })),
+    [liveRigDraft],
   );
+  const activeLiveRig = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
+
+  const handleToggleLiveDiy = useCallback((nextEnabled: boolean) => {
+    setLiveDiyEnabled(nextEnabled);
+    if (nextEnabled) {
+      setLiveRigDraft((prev) => prev ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID));
+      setUseLiveRig(true);
+    } else {
+      setUseLiveRig(false);
+      setLiveDiyStudioOpen(false);
+    }
+  }, []);
+
+  const handleSelectLivePreset = useCallback((presetId: LiveAvatarBuiltinPresetId) => {
+    setLiveDiyEnabled(true);
+    setUseLiveRig(true);
+    setLiveRigDraft((prev) =>
+      prev.presetId === presetId ? prev : createDefaultLiveAvatarRig(presetId),
+    );
+  }, []);
+
+  const handleOpenLiveStudio = useCallback(() => {
+    setLiveDiyEnabled(true);
+    setUseLiveRig(true);
+    // Seed local store draft without broadcasting yet so Studio opens on the currently chosen preset.
+    setLiveAvatarDiyEnabled(true, { fromRemote: true });
+    setLiveAvatarRig(liveRigDraft, { fromRemote: true });
+    setLiveDiyStudioOpen(true);
+  }, [liveRigDraft]);
+
+  const handleLiveStudioOpenChange = useCallback((nextOpen: boolean) => {
+    setLiveDiyStudioOpen(nextOpen);
+    if (!nextOpen) {
+      const saved = assistantAvatarStore.get().liveAvatarRig;
+      if (saved) {
+        setLiveRigDraft(saved);
+        setUseLiveRig(true);
+      }
+    }
+  }, []);
 
   const syncStepProgress = useCallback(
     (nextStep: AssistantOnboardingStepId, chosenMode?: AssistantExecutionMode) => {
@@ -460,10 +631,13 @@ export function AssistantOnboardingModal({
         }
       }
 
+      const effectiveAvatarId = activeLiveRig ? activeLiveRig.id : avatarId;
       const presets = autoMemoryAndTodo ? ["daily_memory_digest"] : [];
       await applyAssistantOnboarding({
         name: resolvedName,
-        avatarId,
+        avatarId: effectiveAvatarId,
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
         executionMode: execMode,
         ...(execMode === "acp"
           ? {
@@ -488,8 +662,21 @@ export function AssistantOnboardingModal({
         triggerGreeting: true,
       });
 
-      setAssistantAvatarId(avatarId);
-      setAssistantCustomName(resolvedName);
+      // Explicitly persist experimental live-avatar settings across Desktop + Mobile without assistant_reset
+      // (also covers older relays whose /v1/assistant/onboarding/apply predates liveAvatar* fields).
+      await updateAssistantSettings({
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+        avatarId: effectiveAvatarId,
+        customName: resolvedName,
+      }).catch(() => {});
+
+      setLiveAvatarDiyEnabled(liveDiyEnabled, { fromRemote: true });
+      if (liveDiyEnabled) {
+        setLiveAvatarRig(liveRigDraft, { activate: Boolean(activeLiveRig), fromRemote: true });
+      }
+      setAssistantAvatarId(effectiveAvatarId, { fromRemote: true });
+      setAssistantCustomName(resolvedName, { fromRemote: true });
       if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
         await setTutorialStatus(2);
       }
@@ -609,17 +796,33 @@ export function AssistantOnboardingModal({
           {step === "identity" ? (
             <div className="v3-asst-onb-step is-identity" data-testid="onb-step-identity">
               <div className="v3-asst-onb-avatar-hero">
-                <div className="v3-asst-onb-avatar-stage">
-                  <img
-                    src={previewPortraitSrc}
-                    alt={resolvedName}
-                    width={84}
-                    height={84}
-                    draggable={false}
-                    className="v3-asst-onb-avatar-img"
-                  />
+                <div
+                  className={`v3-asst-onb-avatar-stage${activeLiveRig ? " is-live-white" : ""}`}
+                  style={activeLiveRig ? { backgroundColor: LIVE_AVATAR_BACKGROUND_HEX } : undefined}
+                >
+                  {activeLiveRig ? (
+                    <LiveAvatarCanvas
+                      rig={activeLiveRig}
+                      size={90}
+                      mood="greeting"
+                      interactive
+                      customSourceDataUrl={liveAvatarCustomSourceDataUrl}
+                      shape="rounded"
+                      testId="onb-live-avatar-hero"
+                    />
+                  ) : (
+                    <OnboardingAnimatedCompanion
+                      characterId={selectedCharacter.id}
+                      mood="greeting"
+                      size={88}
+                      alt={resolvedName}
+                      testId="onb-animated-avatar-hero"
+                    />
+                  )}
                 </div>
-                <span className="v3-asst-onb-avatar-name">{resolvedName}</span>
+                <span className="v3-asst-onb-avatar-name">
+                  {activeLiveRig ? `${resolvedName} · 2.5D 动态形象` : resolvedName}
+                </span>
               </div>
 
               <div className="v3-asst-onb-heading is-centered">
@@ -628,11 +831,8 @@ export function AssistantOnboardingModal({
               </div>
 
               <div className="v3-asst-onb-avatar-strip" role="listbox" aria-label="选择助理头像">
-                {AVATAR_PRESETS.map((char) => {
-                  const active = char.id === selectedCharacter.id;
-                  const thumbSrc = assetUrl(
-                    resolveCompanionMoodAsset(char.id, "idle", { staticOnly: true }),
-                  );
+                {AVATAR_PRESETS.map((char, idx) => {
+                  const active = !activeLiveRig && char.id === selectedCharacter.id;
                   return (
                     <button
                       key={char.id}
@@ -643,9 +843,19 @@ export function AssistantOnboardingModal({
                       title={char.tagline}
                       data-testid={`onb-avatar-${char.id}`}
                       className={`v3-asst-onb-avatar-tile${active ? " is-active" : ""}`}
-                      onClick={() => setAvatarId(char.id)}
+                      onClick={() => {
+                        setAvatarId(char.id);
+                        setUseLiveRig(false);
+                      }}
                     >
-                      <img src={thumbSrc} alt={char.tagline} width={44} height={44} draggable={false} />
+                      <OnboardingAnimatedCompanion
+                        characterId={char.id}
+                        mood={active ? "greeting" : "idle"}
+                        size={46}
+                        alt={char.tagline}
+                        staggerIndex={idx}
+                        testId={`onb-avatar-anim-${char.id}`}
+                      />
                       {active ? (
                         <span className="v3-asst-onb-avatar-check" aria-hidden="true">
                           <Check size={10} strokeWidth={3} />
@@ -654,6 +864,92 @@ export function AssistantOnboardingModal({
                     </button>
                   );
                 })}
+              </div>
+
+              <div
+                className={`v3-asst-onb-diy-card${liveDiyEnabled ? " is-open" : ""}`}
+                data-testid="onboarding-live-avatar-diy-card"
+              >
+                <div className="v3-asst-onb-diy-head">
+                  <div className="v3-asst-onb-diy-copy">
+                    <span className="v3-asst-onb-diy-title">
+                      <Sparkles size={13} aria-hidden="true" />
+                      <span>开启动态形象工坊（纯白底 2.5D 动态形象，实验性）</span>
+                    </span>
+                    <span className="v3-asst-onb-diy-desc">
+                      开启后可选用纯白底实时互动动态形象并自由微调，关闭则保留 6 款经典动态头像。
+                    </span>
+                  </div>
+                  <PocketSwitch
+                    checked={liveDiyEnabled}
+                    onCheckedChange={handleToggleLiveDiy}
+                    label="开启动态形象工坊（纯白底 2.5D 动态形象，实验性）"
+                    data-testid="onboarding-live-avatar-diy-toggle"
+                  />
+                </div>
+
+                {liveDiyEnabled ? (
+                  <div className="v3-asst-onb-diy-body" data-testid="onboarding-live-avatar-presets">
+                    <div
+                      className="v3-asst-onb-diy-presets"
+                      role="radiogroup"
+                      aria-label="选择纯白底 2.5D 动态形象预设"
+                    >
+                      {livePresetRigs.map(({ preset, rig }) => {
+                        const selected = Boolean(activeLiveRig && liveRigDraft.presetId === preset.id);
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            data-testid={`onb-live-preset-${preset.id}`}
+                            className={`v3-asst-onb-diy-preset-card${selected ? " is-active" : ""}`}
+                            onClick={() => handleSelectLivePreset(preset.id)}
+                          >
+                            <span
+                              className="v3-asst-onb-diy-preset-canvas"
+                              style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
+                            >
+                              <LiveAvatarCanvas
+                                rig={rig}
+                                size={50}
+                                mood={selected ? "greeting" : "idle"}
+                                interactive
+                                shape="rounded"
+                                testId={`onb-live-preset-canvas-${preset.id}`}
+                              />
+                            </span>
+                            <span className="v3-asst-onb-diy-preset-meta">
+                              <span className="v3-asst-onb-diy-preset-name">{preset.name}</span>
+                              <span className="v3-asst-onb-diy-preset-tag">{preset.tagline}</span>
+                            </span>
+                            {selected ? (
+                              <span className="v3-asst-onb-avatar-check" aria-hidden="true">
+                                <Check size={10} strokeWidth={3} />
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="v3-asst-onb-diy-actions">
+                      <span className="v3-asst-onb-diy-hint">
+                        支持实时眼神跟随、发色瞳色、配饰与自定义图片微调
+                      </span>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        data-testid="onb-open-live-avatar-studio-btn"
+                        onClick={handleOpenLiveStudio}
+                      >
+                        <Sparkles size={13} />
+                        <span>动态形象工坊</span>
+                      </PocketButton>
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               <div className="v3-asst-onb-name-field">
@@ -1043,15 +1339,29 @@ export function AssistantOnboardingModal({
           {step === "ready" ? (
             <div className="v3-asst-onb-step is-ready" data-testid="onb-step-ready">
               <div className="v3-asst-onb-ready-head">
-                <div className="v3-asst-onb-avatar-stage is-compact">
-                  <img
-                    src={previewPortraitSrc}
-                    alt={resolvedName}
-                    width={58}
-                    height={58}
-                    draggable={false}
-                    className="v3-asst-onb-avatar-img"
-                  />
+                <div
+                  className={`v3-asst-onb-avatar-stage is-compact${activeLiveRig ? " is-live-white" : ""}`}
+                  style={activeLiveRig ? { backgroundColor: LIVE_AVATAR_BACKGROUND_HEX } : undefined}
+                >
+                  {activeLiveRig ? (
+                    <LiveAvatarCanvas
+                      rig={activeLiveRig}
+                      size={60}
+                      mood="greeting"
+                      interactive
+                      customSourceDataUrl={liveAvatarCustomSourceDataUrl}
+                      shape="rounded"
+                      testId="onb-ready-live-avatar"
+                    />
+                  ) : (
+                    <OnboardingAnimatedCompanion
+                      characterId={selectedCharacter.id}
+                      mood="greeting"
+                      size={58}
+                      alt={resolvedName}
+                      testId="onb-ready-animated-avatar"
+                    />
+                  )}
                 </div>
                 <div className="v3-asst-onb-heading" style={{ gap: 3 }}>
                   <h2>
@@ -1187,6 +1497,12 @@ export function AssistantOnboardingModal({
           </div>
         </div>
       </div>
+      {open && liveDiyEnabled && liveDiyStudioOpen ? (
+        <LiveAvatarDiyModal
+          open={liveDiyStudioOpen}
+          onOpenChange={handleLiveStudioOpenChange}
+        />
+      ) : null}
     </PocketModal>
   );
 }

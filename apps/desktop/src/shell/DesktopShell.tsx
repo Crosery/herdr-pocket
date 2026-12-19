@@ -74,7 +74,13 @@ import { logAction } from "../lib/log";
 import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
 import { attentionStore, jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
-import { assistantStore, loadAssistant } from "../lib/assistant";
+import {
+  assistantConfigStore,
+  assistantStore,
+  loadAssistant,
+  loadAssistantConfig,
+  loadAssistantSettings,
+} from "../lib/assistant";
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
 import {
   failCmdTTrace,
@@ -333,6 +339,10 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
     if (!assistantStore.get().loaded) {
       void loadAssistant().catch(() => {});
     }
+    if (!assistantConfigStore.get().loaded) {
+      void loadAssistantConfig().catch(() => {});
+    }
+    void loadAssistantSettings().catch(() => {});
   }, [link]);
 
   useHerdrDocSync();

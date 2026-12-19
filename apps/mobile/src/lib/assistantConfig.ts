@@ -372,15 +372,22 @@ export async function applyAssistantOnboarding(
   existingPresets: string[];
 }> {
   const gen = generation;
+  const applyAppearanceLocally = () => {
+    useSettings.getState().set({
+      ...(typeof payload.liveAvatarDiyEnabled === "boolean"
+        ? { liveAvatarDiyEnabled: payload.liveAvatarDiyEnabled }
+        : {}),
+      ...(payload.liveAvatarRig !== undefined ? { liveAvatarRig: payload.liveAvatarRig } : {}),
+      ...(payload.avatarId ? { companionId: payload.avatarId } : {}),
+      ...(payload.name ? { assistantCustomName: payload.name } : {}),
+    });
+  };
   if (demo()) {
     const res = await mockConfig.applyOnboarding(payload);
     if (gen === generation) {
       useAssistantConfig.setState({ config: res.config, configError: null, configStale: false });
       useLive.setState({ lifecycle: res.lifecycle, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
-      useSettings.getState().set({
-        ...(payload.avatarId ? { companionId: payload.avatarId } : {}),
-        ...(payload.name ? { assistantCustomName: payload.name } : {}),
-      });
+      applyAppearanceLocally();
     }
     return res;
   }
@@ -400,22 +407,28 @@ export async function applyAssistantOnboarding(
           lifecycleLegacyFallback: false,
         });
       }
-      useSettings.getState().set({
-        ...(payload.avatarId ? { companionId: payload.avatarId } : {}),
-        ...(payload.name ? { assistantCustomName: payload.name } : {}),
-      });
+      applyAppearanceLocally();
     }
     return res;
   } catch (e) {
     const err = asRequestError(e);
     if (err.status === 404) {
-      const { avatarId, triggerGreeting: _tg, presets: _p, ...cfgPatch } = payload;
+      const {
+        avatarId,
+        liveAvatarDiyEnabled: _diy,
+        liveAvatarRig: _rig,
+        triggerGreeting: _tg,
+        presets: _p,
+        ...cfgPatch
+      } = payload;
       const savedCfg = await changeConfig({ ...cfgPatch, onboardingCompleted: true });
-      if (avatarId || payload.name) {
-        useSettings.getState().set({
-          ...(avatarId ? { companionId: avatarId } : {}),
-          ...(payload.name ? { assistantCustomName: payload.name } : {}),
-        });
+      if (
+        avatarId ||
+        payload.name ||
+        typeof payload.liveAvatarDiyEnabled === "boolean" ||
+        payload.liveAvatarRig !== undefined
+      ) {
+        applyAppearanceLocally();
       }
       useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
       return { config: savedCfg, seededTasks: 0, existingPresets: [] };

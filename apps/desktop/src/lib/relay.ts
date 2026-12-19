@@ -1208,6 +1208,10 @@ class SocketClient {
         }
         void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
         void loadAssistant();
+        // Config + settings too (thread load above is single-flight coalesced), on every welcome
+        // instead of when the Assistant view mounts, so the post-update guide and reminders
+        // resolve on whatever tab the app opens.
+        void import("./assistant").then((m) => m.hydrateAssistantOnWelcome?.()).catch(() => {});
         for (const s of this.subs.values()) {
           if (!s.via) this.openStream(s);
         }
@@ -2612,6 +2616,7 @@ export function startRelayLink(server: string, token: string): void {
   if (isMockServer(server)) {
     registerWebLogUploader(null);
     mockApi.connect();
+    void import("./assistant").then((m) => m.hydrateAssistantOnWelcome?.()).catch(() => {});
     return;
   }
   activeClient = new SocketClient(server, token);

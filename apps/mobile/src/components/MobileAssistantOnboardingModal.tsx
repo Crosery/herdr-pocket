@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Image,
   Modal,
   Platform,
   Pressable,
@@ -19,22 +18,28 @@ import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
+  LIVE_AVATAR_BACKGROUND_HEX,
   PROVIDER_PRESETS,
+  createDefaultLiveAvatarRig,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
+  isLiveAvatarId,
   mergeAcpHarnessModelChoices,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type AssistantExecutionMode,
   type AssistantOnboardingStepId,
   type Device,
+  type LiveAvatarBuiltinPresetId,
+  type LiveAvatarRigConfigV1,
   type ModelProtocol,
   type ModelRef,
   type ProviderPatch,
 } from "@herdr-pocket/protocol";
+import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import {
   applyAssistantOnboarding,
   changeConfig,
@@ -67,15 +72,21 @@ import {
   shouldAutoOpenMobileAssistantOnboarding,
   summarizeMobileEnvironment,
 } from "../lib/mobileAssistantOnboarding";
+import { MOBILE_LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatarPresets";
 import { persistTutorialStatus } from "../lib/relay";
 import { useLive, useSettings, showAppToast } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors } from "../theme/tokens";
+import { LiveAvatarDiySheet } from "./LiveAvatarDiySheet";
+import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-import { resolveMobileCompanionStaticPoster } from "./MobileLivingCompanion";
+import { MobileLivingCompanion } from "./MobileLivingCompanion";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { Row, RowDivider, Toggle } from "./rows";
 import { Card, HarnessAvatar, PageBackground } from "./ui";
+
+/** Default 2.5D pure-white dynamic preset selected when toggling DIY ON inside Mobile onboarding. */
+const DEFAULT_MOBILE_ONBOARDING_LIVE_PRESET_ID: LiveAvatarBuiltinPresetId = "cloud-lamb";
 
 export function MobileAssistantOnboardingModal() {
   const p = usePalette();
@@ -84,7 +95,10 @@ export function MobileAssistantOnboardingModal() {
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
   const savedCompanionId = useSettings((s) => s.companionId);
+  const savedLastBuiltInId = useSettings((s) => s.lastBuiltInCompanionId);
   const savedCustomName = useSettings((s) => s.assistantCustomName);
+  const savedLiveDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
+  const savedLiveRig = useSettings((s) => s.liveAvatarRig);
 
   const devices = useLive((s) => s.devices);
   const agents = useLive((s) => s.agents);
@@ -121,6 +135,14 @@ export function MobileAssistantOnboardingModal() {
   // Step 1
   const [avatarId, setAvatarId] = useState<MobileCompanionCharacterId>(DEFAULT_MOBILE_COMPANION_ID);
   const [nameInput, setNameInput] = useState<string>(DEFAULT_ASSISTANT_NAME);
+  const [liveDiyEnabled, setLiveDiyEnabled] = useState<boolean>(savedLiveDiyEnabled);
+  const [useLiveRig, setUseLiveRig] = useState<boolean>(
+    () => savedLiveDiyEnabled && isLiveAvatarId(savedCompanionId) && savedLiveRig !== null,
+  );
+  const [liveRigDraft, setLiveRigDraft] = useState<LiveAvatarRigConfigV1>(
+    () => savedLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_MOBILE_ONBOARDING_LIVE_PRESET_ID),
+  );
+  const [diySheetOpen, setDiySheetOpen] = useState(false);
 
   // Step 2
   const [execMode, setExecMode] = useState<AssistantExecutionMode>("acp");
@@ -175,8 +197,15 @@ export function MobileAssistantOnboardingModal() {
     setStep3Error(null);
     setShowMoreHarnesses(false);
 
-    const char = resolveMobileCompanionCharacter(savedCompanionId || DEFAULT_MOBILE_COMPANION_ID);
+    const baseCompanionId = isLiveAvatarId(savedCompanionId)
+      ? (savedLastBuiltInId || DEFAULT_MOBILE_COMPANION_ID)
+      : (savedCompanionId || DEFAULT_MOBILE_COMPANION_ID);
+    const char = resolveMobileCompanionCharacter(baseCompanionId);
     setAvatarId(char.id);
+    setLiveDiyEnabled(savedLiveDiyEnabled);
+    setLiveRigDraft(savedLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_MOBILE_ONBOARDING_LIVE_PRESET_ID));
+    setUseLiveRig(savedLiveDiyEnabled && isLiveAvatarId(savedCompanionId) && savedLiveRig !== null);
+    setDiySheetOpen(false);
     setNameInput(savedCustomName || config?.name || DEFAULT_ASSISTANT_NAME);
 
     const cfg = useAssistantConfig.getState().config;
@@ -489,9 +518,13 @@ export function MobileAssistantOnboardingModal() {
           await changeConfig({ models: ordered }).catch(() => {});
         }
       }
+      const activeLive = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
+      const effectiveAvatarId = activeLive ? activeLive.id : avatarId;
       await applyAssistantOnboarding({
         name: resolvedName,
-        avatarId,
+        avatarId: effectiveAvatarId,
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
         executionMode: execMode,
         ...(execMode === "acp"
           ? {
@@ -514,6 +547,20 @@ export function MobileAssistantOnboardingModal() {
         },
         presets: autoMemoryAndTodo ? ["daily_memory_digest"] : [],
         triggerGreeting: true,
+      });
+
+      // Sync experimental DIY avatar toggle & rig across Desktop + Mobile without assistant_reset.
+      useSettings.getState().set({
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+        companionId: effectiveAvatarId,
+        assistantCustomName: resolvedName,
+      });
+      await pushGlobalAppearanceSettings({
+        liveAvatarDiyEnabled: liveDiyEnabled,
+        ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
+        avatarId: effectiveAvatarId,
+        customName: resolvedName,
       });
 
       if (mode === "auto" && useSettings.getState().tutorialStatus === 0) {
@@ -664,20 +711,40 @@ export function MobileAssistantOnboardingModal() {
                     width: 96,
                     height: 96,
                     borderRadius: 28,
-                    backgroundColor: selectedChar.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
+                    backgroundColor:
+                      liveDiyEnabled && useLiveRig
+                        ? LIVE_AVATAR_BACKGROUND_HEX
+                        : selectedChar.inkPlate
+                          ? "#FFF7FA"
+                          : p.dark
+                            ? "#2E2436"
+                            : "#FFF5F8",
                     borderWidth: 1,
-                    borderColor: p.accentBorder,
+                    borderColor: liveDiyEnabled && useLiveRig ? p.primary : p.accentBorder,
                     alignItems: "center",
                     justifyContent: "center",
                     overflow: "hidden",
                   }}
                 >
-                  <Image
-                    source={resolveMobileCompanionStaticPoster(selectedChar.id, "greeting")}
-                    resizeMode="cover"
-                    fadeDuration={0}
-                    style={{ width: 88, height: 88, borderRadius: 24 }}
-                  />
+                  {liveDiyEnabled && useLiveRig ? (
+                    <LiveDynamicAvatar
+                      rig={liveRigDraft}
+                      size={88}
+                      mood="greeting"
+                      interactive
+                      shape="rounded"
+                      accessibilityLabel={`${resolvedName} 纯白底动态形象预览`}
+                    />
+                  ) : (
+                    <MobileLivingCompanion
+                      characterId={selectedChar.id}
+                      ignoreLiveRig
+                      mood="greeting"
+                      pauseWhenIdle={false}
+                      size={88}
+                      accessibilityLabel={`${resolvedName} 动态头像预览`}
+                    />
+                  )}
                 </View>
 
                 <View style={{ alignItems: "center", gap: 6, paddingHorizontal: space.sm }}>
@@ -710,7 +777,7 @@ export function MobileAssistantOnboardingModal() {
                   contentContainerStyle={{ gap: 10, paddingVertical: 4 }}
                 >
                   {MOBILE_COMPANION_CHARACTERS.map((char) => {
-                    const active = char.id === selectedChar.id;
+                    const active = !(liveDiyEnabled && useLiveRig) && char.id === selectedChar.id;
                     return (
                       <Pressable
                         key={char.id}
@@ -720,6 +787,7 @@ export function MobileAssistantOnboardingModal() {
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => undefined);
                           setAvatarId(char.id);
+                          setUseLiveRig(false);
                         }}
                         style={{
                           width: 60,
@@ -732,28 +800,141 @@ export function MobileAssistantOnboardingModal() {
                           borderColor: active ? p.primary : p.divider,
                         }}
                       >
-                        <View
-                          style={{
-                            width: 48,
-                            height: 48,
-                            borderRadius: 14,
-                            backgroundColor: char.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
-                            overflow: "hidden",
-                            alignItems: "center",
-                            justifyContent: "center",
-                          }}
-                        >
-                          <Image
-                            source={resolveMobileCompanionStaticPoster(char.id, "idle")}
-                            resizeMode="cover"
-                            fadeDuration={0}
-                            style={{ width: 46, height: 46, borderRadius: 12 }}
-                          />
-                        </View>
+                        <MobileLivingCompanion
+                          characterId={char.id}
+                          ignoreLiveRig
+                          mood={active ? "greeting" : "idle"}
+                          pauseWhenIdle={false}
+                          size={46}
+                        />
                       </Pressable>
                     );
                   })}
                 </ScrollView>
+
+                <Card
+                  style={{
+                    alignSelf: "stretch",
+                    padding: space.md,
+                    gap: space.sm,
+                    borderWidth: liveDiyEnabled ? 1.5 : StyleSheet.hairlineWidth,
+                    borderColor: liveDiyEnabled ? p.primary : p.divider,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                        动态形象工坊（实验性）
+                      </Text>
+                      <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
+                        可选开启纯白底 2.5D 实时动态形象，关闭则保留经典动态头像。
+                      </Text>
+                    </View>
+                    <Toggle
+                      value={liveDiyEnabled}
+                      label="开启动态形象工坊（实验性）"
+                      onChange={(next) => {
+                        Haptics.selectionAsync().catch(() => undefined);
+                        setLiveDiyEnabled(next);
+                        if (next) {
+                          setUseLiveRig(true);
+                        } else {
+                          setUseLiveRig(false);
+                          setDiySheetOpen(false);
+                        }
+                      }}
+                    />
+                  </View>
+
+                  {liveDiyEnabled ? (
+                    <View style={{ gap: space.sm, paddingTop: 2 }}>
+                      <View style={{ flexDirection: "row", gap: 8 }}>
+                        {MOBILE_LIVE_AVATAR_PRESET_LIST.map((preset) => {
+                          const selected = useLiveRig && liveRigDraft.presetId === preset.id;
+                          const presetRig =
+                            liveRigDraft.presetId === preset.id
+                              ? liveRigDraft
+                              : createDefaultLiveAvatarRig(preset.id);
+                          return (
+                            <Pressable
+                              key={preset.id}
+                              accessibilityRole="radio"
+                              accessibilityState={{ selected }}
+                              accessibilityLabel={`${preset.name} 纯白底动态形象`}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => undefined);
+                                setUseLiveRig(true);
+                                setLiveRigDraft((prev) =>
+                                  prev.presetId === preset.id
+                                    ? prev
+                                    : createDefaultLiveAvatarRig(preset.id),
+                                );
+                              }}
+                              style={{
+                                flex: 1,
+                                alignItems: "center",
+                                gap: 6,
+                                paddingVertical: 8,
+                                paddingHorizontal: 6,
+                                borderRadius: radius.md,
+                                backgroundColor: selected ? p.accentContainer : p.surface2,
+                                borderWidth: selected ? 1.5 : StyleSheet.hairlineWidth,
+                                borderColor: selected ? p.primary : p.divider,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  width: 54,
+                                  height: 54,
+                                  borderRadius: 14,
+                                  backgroundColor: LIVE_AVATAR_BACKGROUND_HEX,
+                                  borderWidth: StyleSheet.hairlineWidth,
+                                  borderColor: p.divider,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <LiveDynamicAvatar
+                                  rig={presetRig}
+                                  size={50}
+                                  mood={selected ? "greeting" : "idle"}
+                                  interactive
+                                  shape="rounded"
+                                />
+                              </View>
+                              <Text
+                                numberOfLines={1}
+                                style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}
+                              >
+                                {preset.name}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={{ fontFamily: fonts.body, fontSize: 10.5, color: p.muted }}
+                              >
+                                {preset.tagline}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+
+                      <PocketButton
+                        variant="soft"
+                        onPress={() => {
+                          useSettings.getState().set({
+                            liveAvatarDiyEnabled: true,
+                            liveAvatarRig: liveRigDraft,
+                          });
+                          setDiySheetOpen(true);
+                        }}
+                      >
+                        打开动态形象工坊微调
+                      </PocketButton>
+                    </View>
+                  ) : null}
+                </Card>
 
                 <Card style={{ alignSelf: "stretch", padding: space.md, gap: 6 }}>
                   <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
@@ -1406,20 +1587,36 @@ export function MobileAssistantOnboardingModal() {
                       width: 64,
                       height: 64,
                       borderRadius: 20,
-                      backgroundColor: selectedChar.inkPlate ? "#FFFFFF" : p.surface2,
+                      backgroundColor:
+                        liveDiyEnabled && useLiveRig
+                          ? LIVE_AVATAR_BACKGROUND_HEX
+                          : selectedChar.inkPlate
+                            ? "#FFFFFF"
+                            : p.surface2,
                       borderWidth: 1,
-                      borderColor: p.divider,
+                      borderColor: liveDiyEnabled && useLiveRig ? p.primary : p.divider,
                       alignItems: "center",
                       justifyContent: "center",
                       overflow: "hidden",
                     }}
                   >
-                    <Image
-                      source={resolveMobileCompanionStaticPoster(selectedChar.id, "greeting")}
-                      resizeMode="cover"
-                      fadeDuration={0}
-                      style={{ width: 58, height: 58, borderRadius: 16 }}
-                    />
+                    {liveDiyEnabled && useLiveRig ? (
+                      <LiveDynamicAvatar
+                        rig={liveRigDraft}
+                        size={58}
+                        mood="greeting"
+                        interactive
+                        shape="rounded"
+                      />
+                    ) : (
+                      <MobileLivingCompanion
+                        characterId={selectedChar.id}
+                        ignoreLiveRig
+                        mood="greeting"
+                        pauseWhenIdle={false}
+                        size={58}
+                      />
+                    )}
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                     <Text style={{ fontFamily: fonts.bodyBold, fontSize: 19, color: p.ink }}>
@@ -1557,6 +1754,20 @@ export function MobileAssistantOnboardingModal() {
             </View>
           ))}
         </PocketSheet>
+
+        {liveDiyEnabled && diySheetOpen ? (
+          <LiveAvatarDiySheet
+            visible={diySheetOpen}
+            onDismiss={() => {
+              setDiySheetOpen(false);
+              const saved = useSettings.getState().liveAvatarRig;
+              if (saved) {
+                setLiveRigDraft(saved);
+                setUseLiveRig(true);
+              }
+            }}
+          />
+        ) : null}
       </PageBackground>
     </Modal>
   );
