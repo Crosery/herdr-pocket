@@ -33,6 +33,8 @@ import {
   type AssistantItem,
   type AssistantOnboardingPatch,
   type AssistantSettings,
+  type AssistantSourceDevice,
+  type AssistantSourceDeviceHint,
   type AssistantState,
   type UserLifecycleState,
   type ConvEvent,
@@ -4028,9 +4030,35 @@ export const mockApi = {
     items: [...demoAssistantState.items],
     memorySummary: getDemoMemorySummary(),
   }),
-  say(text: string): AssistantItem {
+  say(text: string, sourceHint?: AssistantSourceDeviceHint): AssistantItem {
     const nowTs = Date.now();
-    const userItem: AssistantItem = { id: `u-${nowTs}`, ts: nowTs, role: "user", text };
+    const matchedHost =
+      sourceHint?.localHostId
+        ? DEMO_DEVICES.find((d) => d.id === sourceHint.localHostId && d.kind === "host")
+        : undefined;
+    const demoViewer = DEMO_DEVICES.find((d) => d.kind === "viewer");
+    const sourceDevice: AssistantSourceDevice | undefined = sourceHint
+      ? {
+          ...(demoViewer ? { viewerDeviceId: demoViewer.id, viewerDeviceName: demoViewer.name } : {}),
+          ...(sourceHint.viewerPlatform ? { viewerPlatform: sourceHint.viewerPlatform } : {}),
+          ...(sourceHint.clientKind ? { clientKind: sourceHint.clientKind } : {}),
+          ...(matchedHost
+            ? {
+                localHostId: matchedHost.id,
+                localHostName: matchedHost.name,
+                localHostOnline: matchedHost.online,
+              }
+            : {}),
+        }
+      : undefined;
+    const userItem: AssistantItem = {
+      id: `u-${nowTs}`,
+      ts: nowTs,
+      role: "user",
+      text,
+      via: "text",
+      ...(sourceDevice ? { sourceDevice } : {}),
+    };
     const keepInFlight = text.includes("实时巡检家里的电脑与当前浏览器页面");
     const reply: AssistantItem = keepInFlight
       ? {

@@ -72,6 +72,7 @@ import { TeaHttpError, TeaStore } from "./teaStore.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
 import { SocialProvisioner, isSocialQrPlatform } from "./assistant/socialProvision.ts";
@@ -1917,12 +1918,15 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
-      const text = str((await readJson(req))?.text, 4000)?.trim();
+      const body = await readJson(req);
+      const text = str(body?.text, 4000)?.trim();
       if (!text) {
         sendError(res, 400, "bad_request", "消息是空的");
         return;
       }
-      sendJson(res, 200, { item: this.assistant.say(text, auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name }) });
+      const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
+      const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body?.sourceDevice, this.devices());
+      sendJson(res, 200, { item: this.assistant.say(text, asker, sourceDevice) });
       return;
     }
     if (path === "/v1/assistant/memories" || path.startsWith("/v1/assistant/memories/")) {
@@ -3106,9 +3110,15 @@ export class Relay {
       socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
       return;
     }
+    const liveHint = {
+      clientKind: url.searchParams.get("clientKind") ?? undefined,
+      viewerPlatform: url.searchParams.get("viewerPlatform") ?? undefined,
+      localHostId: url.searchParams.get("localHostId") ?? undefined,
+    };
+    const liveSourceDevice = resolveVerifiedAssistantSourceDevice(auth, liveHint, this.devices());
     this.notifyWss.handleUpgrade(req, socket, head, (ws) => {
       this.log(`live: call from "${auth.name}" (${auth.id})`);
-      startCall(ws, auth.id, live, this.assistant, this.log, (ev) => this.events.record({ device: auth.id, ...ev }));
+      startCall(ws, auth.id, live, this.assistant, this.log, (ev) => this.events.record({ device: auth.id, ...ev }), liveSourceDevice);
     });
   }
 

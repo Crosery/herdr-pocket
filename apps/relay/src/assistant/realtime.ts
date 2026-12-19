@@ -14,7 +14,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
-import type { LiveRelayEvent, LogLevel, Notice } from "@herdr-pocket/protocol";
+import { formatAssistantSourceDeviceContext, type AssistantSourceDevice, type LiveRelayEvent, type LogLevel, type Notice } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
 import type { Assistant } from "./assistant.ts";
 import { claimCall, releaseCall } from "./calls.ts";
@@ -855,13 +855,15 @@ export class RealtimeCall {
   private assistant: Assistant;
   private log: (m: string) => void;
   private telemetry: CallTelemetry;
+  private sourceDevice?: AssistantSourceDevice;
 
-  constructor(phone: WebSocket, deviceId: string, cfg: RealtimeConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void) {
+  constructor(phone: WebSocket, deviceId: string, cfg: RealtimeConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
     this.phone = phone;
     this.deviceId = deviceId;
     this.cfg = cfg;
     this.assistant = assistant;
     this.log = log;
+    this.sourceDevice = sourceDevice;
     this.telemetry = new CallTelemetry({ callId: this.id, provider: "openai-realtime", deviceId, log, event });
     this.ga = cfg.dialect !== "beta";
     this.outRate = cfg.outputRate ?? 24_000;
@@ -1085,7 +1087,17 @@ export class RealtimeCall {
   // ---------------------------------------------------------------------------
 
   private instructions(): string {
-    const text = [personaPrompt(this.assistant.name), BRIDGE, voiceInstructions({ board: this.assistant.voiceBoard(), pending: [], recent: this.recentText })].join("\n\n");
+    const senderDevice = formatAssistantSourceDeviceContext(this.sourceDevice);
+    const text = [
+      personaPrompt(this.assistant.name),
+      BRIDGE,
+      voiceInstructions({
+        board: this.assistant.voiceBoard(),
+        pending: [],
+        recent: this.recentText,
+        ...(senderDevice ? { senderDevice } : {}),
+      }),
+    ].join("\n\n");
     return Array.from(text).slice(0, MAX_INSTRUCTIONS).join("");
   }
 
@@ -1280,7 +1292,7 @@ export class RealtimeCall {
         this.telemetry.onTranscript(text, turn, false);
         this.toPhone({ action: "input.transcript.done", data: { text, turn } });
         if (text) {
-          this.assistant.voiceLine("user", text, `${this.id}-${turn}`, this.speechAt.get(turn));
+          this.assistant.voiceLine("user", text, `${this.id}-${turn}`, this.speechAt.get(turn), this.sourceDevice);
           this.remember("user", text, turn);
         }
         if (this.asrPendingTurn === turn) this.flushAsrHold();
@@ -1591,7 +1603,7 @@ export class RealtimeCall {
     const title = taskTitle(objective);
     this.toPhone({ action: "relay.task", data: { id: callId, title, status: "running" } });
     this.assistant
-      .delegate(objective, this.recent.map(({ role, content }) => ({ role, content })), ac.signal)
+      .delegate(objective, this.recent.map(({ role, content }) => ({ role, content })), ac.signal, this.sourceDevice)
       .then((script) => {
         if (ac.signal.aborted) return;
         this.tasks.delete(callId);

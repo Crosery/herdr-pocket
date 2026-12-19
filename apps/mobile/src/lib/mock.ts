@@ -27,6 +27,8 @@ import {
   type AssistantConfirm,
   type AssistantItem,
   type AssistantSettings,
+  type AssistantSourceDevice,
+  type AssistantSourceDeviceHint,
   type AssistantState,
   type LiveAvatarRigConfigV1,
   type Reminder,
@@ -2216,8 +2218,23 @@ export const mockAssistant = {
     assistantSink = sink;
   },
   state: demoState,
-  say(text: string) {
-    aput({ id: aid("u"), ts: now(), role: "user", text, via: "text" });
+  say(text: string, sourceHint?: AssistantSourceDeviceHint) {
+    const sourceDevice: AssistantSourceDevice | undefined = sourceHint
+      ? {
+          viewerDeviceId: "mock-mobile",
+          viewerDeviceName: "演示手机",
+          ...(sourceHint.viewerPlatform ? { viewerPlatform: sourceHint.viewerPlatform } : {}),
+          ...(sourceHint.clientKind ? { clientKind: sourceHint.clientKind } : {}),
+        }
+      : undefined;
+    aput({
+      id: aid("u"),
+      ts: now(),
+      role: "user",
+      text,
+      via: "text",
+      ...(sourceDevice ? { sourceDevice } : {}),
+    });
     assistantSink?.busy(true, "在想");
     // Once per demo: a little later the assistant speaks up on its own.
     if (!assistantItems.some((x) => x.role === "notice")) setTimeout(() => mockAssistant.notice("done"), 5000);

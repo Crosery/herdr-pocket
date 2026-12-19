@@ -9,7 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
-import { LIVE_CLIENT_ACTIONS, type LiveRelayEvent, type Notice } from "@herdr-pocket/protocol";
+import { LIVE_CLIENT_ACTIONS, formatAssistantSourceDeviceContext, type AssistantSourceDevice, type LiveRelayEvent, type Notice } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
 import type { Assistant } from "./assistant.ts";
 import { claimCall, releaseCall } from "./calls.ts";
@@ -33,9 +33,10 @@ export function startCall(
   assistant: Assistant,
   log: (m: string) => void,
   event?: (ev: EventInput) => void,
+  sourceDevice?: AssistantSourceDevice,
 ): void {
-  if (cfg.provider === "openai-realtime") new RealtimeCall(phone, deviceId, cfg, assistant, log, event);
-  else new LiveCall(phone, deviceId, cfg, assistant, log, event);
+  if (cfg.provider === "openai-realtime") new RealtimeCall(phone, deviceId, cfg, assistant, log, event, sourceDevice);
+  else new LiveCall(phone, deviceId, cfg, assistant, log, event, sourceDevice);
 }
 
 export interface MossLiveConfig {
@@ -154,13 +155,15 @@ export class LiveCall {
   private assistant: Assistant;
   private log: (m: string) => void;
   private telemetry: CallTelemetry;
+  private sourceDevice?: AssistantSourceDevice;
 
-  constructor(phone: WebSocket, deviceId: string, cfg: MossLiveConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void) {
+  constructor(phone: WebSocket, deviceId: string, cfg: MossLiveConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
     this.phone = phone;
     this.deviceId = deviceId;
     this.cfg = cfg;
     this.assistant = assistant;
     this.log = log;
+    this.sourceDevice = sourceDevice;
     this.telemetry = new CallTelemetry({ callId: this.id, provider: "moss-live", deviceId, log, event });
     // MOSS-Live allows one open session per account: a new call replaces the old one.
     claimCall(this);
@@ -307,7 +310,15 @@ export class LiveCall {
 
   /** Rules, the snapshot, what is waiting to be said and the recent chat: one builder for every refresh (4.3). */
   private instructions(): string {
-    return Array.from(voiceInstructions({ board: this.assistant.voiceBoard(), pending: this.pending, recent: this.recent }))
+    const senderDevice = formatAssistantSourceDeviceContext(this.sourceDevice);
+    return Array.from(
+      voiceInstructions({
+        board: this.assistant.voiceBoard(),
+        pending: this.pending,
+        recent: this.recent,
+        ...(senderDevice ? { senderDevice } : {}),
+      }),
+    )
       .slice(0, MAX_INSTRUCTIONS)
       .join("");
   }
@@ -418,7 +429,7 @@ export class LiveCall {
       case "input.transcript.revised":
         // One line per turn of this call; a revision replaces the first hearing.
         if (typeof d.text === "string") {
-          this.assistant.voiceLine("user", d.text, d.turn ? `${this.id}-${String(d.turn)}` : undefined);
+          this.assistant.voiceLine("user", d.text, d.turn ? `${this.id}-${String(d.turn)}` : undefined, undefined, this.sourceDevice);
           this.telemetry.onTranscript(d.text, d.turn ?? d.turn_id, msg.action === "input.transcript.revised");
         }
         break;
@@ -512,7 +523,7 @@ export class LiveCall {
     const context = Array.isArray(d.context) ? d.context.filter((c: any) => typeof c?.role === "string" && typeof c?.content === "string") : [];
     // No progress labels go upstream: they are no use for the answer and tempt the voice to narrate (4.2).
     this.assistant
-      .delegate(objective, context, ac.signal)
+      .delegate(objective, context, ac.signal, this.sourceDevice)
       .then((script) => {
         if (ac.signal.aborted) return;
         // Facts first, silently; then the line to say.

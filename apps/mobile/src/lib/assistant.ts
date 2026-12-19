@@ -11,9 +11,11 @@
  * - Zero magic time-window throttles (`lastSentRef` 500ms hack removed); reconciliation
  *   uses deterministic `baselineUserIds` identity fencing.
  */
+import { Platform } from "react-native";
 import { create } from "zustand";
 import {
   isLiveAvatarId,
+  normalizeAssistantViewerPlatform,
   normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
@@ -25,6 +27,7 @@ import {
   type AssistantItem,
   type AssistantPluginId,
   type AssistantSettings,
+  type AssistantSourceDeviceHint,
   type AssistantState,
   type AssistantWebhookTool,
   type DecisionBackendConfig,
@@ -254,7 +257,8 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     a.via === b.via &&
     equalOptionalStringArray(a.steps, b.steps) &&
     equalOptionalJson(a.action, b.action) &&
-    equalOptionalJson(a.notice, b.notice)
+    equalOptionalJson(a.notice, b.notice) &&
+    equalOptionalJson(a.sourceDevice, b.sourceDevice)
   );
 }
 
@@ -1093,11 +1097,21 @@ export async function loadAssistant(): Promise<void> {
   }
 }
 
+/** Builds the sanitized mobile sender-device hint attached to every mobile assistant turn. */
+export function buildMobileAssistantSourceDeviceHint(): AssistantSourceDeviceHint {
+  const viewerPlatform = normalizeAssistantViewerPlatform(Platform?.OS) ?? "unknown";
+  return {
+    clientKind: "mobile",
+    viewerPlatform,
+  };
+}
+
 export async function sendToAssistant(text: string): Promise<void> {
   const server = useSettings.getState().server;
   if (!server) throw new Error("还没连上服务器");
+  const sourceDevice = buildMobileAssistantSourceDeviceHint();
   if (isMockServer(server)) {
-    mockAssistant.say(text);
+    mockAssistant.say(text, sourceDevice);
     return;
   }
   const cleanText = text.slice(0, 4000);
@@ -1150,7 +1164,9 @@ export async function sendToAssistant(text: string): Promise<void> {
     };
   });
   try {
-    const r = await api<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
+    const r = await api<{ item: AssistantItem }>("/v1/assistant/messages", {
+      body: { text, sourceDevice },
+    });
     pendingOptimisticSends.delete(optId);
     if (threadResetEpoch !== sendEpoch || useSettings.getState().server !== server) {
       return;

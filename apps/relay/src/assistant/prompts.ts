@@ -119,9 +119,10 @@ export function personaPrompt(name: string): string {
 }
 
 /** 5.4: MOSS-Live `instructions`; empty slots leave with their titles. */
-export function voiceInstructions(slots: { board: string; pending: string[]; recent: string }): string {
+export function voiceInstructions(slots: { board: string; pending: string[]; recent: string; senderDevice?: string }): string {
   return [
     promptText("voice_rules"),
+    slots.senderDevice?.trim() ? slots.senderDevice.trim() : "",
     slots.board.trim() ? `【现况】\n${slots.board.trim()}` : "",
     slots.pending.length ? `【要告诉我的事】\n${slots.pending.join("\n")}` : "",
     slots.recent.trim() ? `【刚才文字里聊过】\n${slots.recent.trim()}` : "",
