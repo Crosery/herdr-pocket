@@ -482,7 +482,7 @@ export function formatUserFacingAssistantError(
     return "当前没有在线的电脑可运行本地智能体，请保持电脑在线，或开启「电脑离线时改用 API 模型」后重试。";
   }
   if (/未选择可用的电脑智能体|未配置可用的文字模型/.test(clean)) {
-    return "尚未配置可用的电脑智能体或文字模型，可在左下角选择电脑智能体，或在「助理设置」中配置模型。";
+    return "尚未选择电脑智能体或文字模型，可在左下角切换，或前往「助理设置」添加模型。";
   }
   if (/\b429\b|rate[ _-]?limit|quota|insufficient_quota|too many requests|credit balance|额度|限流/i.test(clean)) {
     return isAcp

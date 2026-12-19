@@ -1836,6 +1836,7 @@ export function groupHostQuotasForStatusBar(
 
     const dedupedBars: HostQuotaGroupBar[] = [];
     const seenIndexByKey = new Map<string, number>();
+    const legacySecondaryBars = new WeakSet<HostQuotaGroupBar>();
 
     for (const entry of ranked) {
       const barProviderKey =
@@ -1875,6 +1876,7 @@ export function groupHostQuotasForStatusBar(
         entry.bar.focusTier === "primary" || entry.bar.focusTier === "secondary"
           ? entry.bar.focusTier
           : undefined;
+      const isLegacySecondary = !focusTier && isLegacySecondaryAntigravityBar(entry.bar);
       const originProvider =
         typeof entry.bar.originProvider === "string" && entry.bar.originProvider.trim()
           ? entry.bar.originProvider.trim()
@@ -1909,20 +1911,31 @@ export function groupHostQuotasForStatusBar(
           (existing.windowMinutes === undefined && groupBar.windowMinutes !== undefined);
         const nextBar = shouldUpgrade ? groupBar : existing;
         const mergedStale = Boolean(existing.stale && groupBar.stale);
-        dedupedBars[existingPos] = {
+        const mergedBar: HostQuotaGroupBar = {
           ...nextBar,
           ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
           ...(mergedStale ? { stale: true } : {}),
         };
+        if (isLegacySecondary || legacySecondaryBars.has(existing)) {
+          legacySecondaryBars.add(mergedBar);
+        }
+        dedupedBars[existingPos] = mergedBar;
         continue;
       }
 
+      if (isLegacySecondary) {
+        legacySecondaryBars.add(groupBar);
+      }
       seenIndexByKey.set(dedupKey, dedupedBars.length);
       dedupedBars.push(groupBar);
     }
 
     if (dedupedBars.length === 0) continue;
 
+    // Preserve legacy-test compatibility for untagged direct `groupHostQuotasForStatusBar` calls
+    // (where pre-Track-7 tests expect Claude/GPT + Gemini bars to remain merged when no focusTier
+    // is supplied). Production multi-host UIs use `aggregateMultiHostQuotas` & `evaluateQuotaAlerts`,
+    // which unconditionally fold legacy secondary Antigravity bars.
     const hasExplicitFocusTier = dedupedBars.some(
       (b) => b.focusTier === "primary" || b.focusTier === "secondary",
     );
@@ -1951,7 +1964,11 @@ export function groupHostQuotasForStatusBar(
       if (item.usedPct > maxUsedPct) {
         maxUsedPct = item.usedPct;
       }
-      groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, item.alertSeverity);
+      // Even on untagged legacy calls, never let an exhausted secondary Antigravity bucket
+      // (e.g. `7d · Claude/GPT`) elevate groupAlertSeverity unless secondary buckets are opted in.
+      if (includeSecondary || !legacySecondaryBars.has(item)) {
+        groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, item.alertSeverity);
+      }
       if (!firstResetText && item.resetText) firstResetText = item.resetText;
     }
 

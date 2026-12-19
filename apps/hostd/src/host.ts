@@ -8257,6 +8257,8 @@ export class Host {
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
       const requestedPermissionMode =
         p?.permissionMode === "ask" ? "ask" : p?.permissionMode === "full" ? "full" : "auto";
+      const resolvedCwd =
+        typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : this.ensureAssistantHome();
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
@@ -8270,10 +8272,11 @@ export class Host {
         permissionMode: requestedPermissionMode,
         ...(requestedPermissionMode !== "ask"
           ? {
-              onPermissionRequest: async (req) => evaluateAssistantToolPermission(req),
+              onPermissionRequest: (req) =>
+                evaluateAssistantToolPermission({ ...req, cwd: req.cwd || resolvedCwd }),
             }
           : {}),
-        cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : this.ensureAssistantHome(),
+        cwd: resolvedCwd,
         timeoutMs: typeof p?.timeoutMs === "number" && Number.isFinite(p.timeoutMs) ? p.timeoutMs : undefined,
         ...(streamId
           ? {

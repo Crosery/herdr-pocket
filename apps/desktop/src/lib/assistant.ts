@@ -1244,6 +1244,9 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
     : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
   if (!current()) throw new Error("连接已切换，请重新打开助理设置");
   if (!Number.isInteger(view?.rev)) throw new Error("中继未确认保存，请检查连接");
+  if (lastQueuedConfig && view.rev >= lastQueuedConfig.config.rev) {
+    lastQueuedConfig = null;
+  }
   publishConfig(view);
   return view;
 }
@@ -1254,26 +1257,112 @@ function isAssistantConfigRevConflict(error: unknown): boolean {
   return /\b409\b|conflict|rev|已更新|版本冲突/i.test(String(message ?? ""));
 }
 
+let configSaveEpoch = 0;
+let configSaveTail: Promise<void> = Promise.resolve();
+let lastQueuedConfig: { pairing: number; config: AssistantConfigView } | null = null;
+
+async function postAssistantConfigRaw(
+  patch: AssistantConfigChange,
+  isCurrentPairing: () => boolean,
+): Promise<AssistantConfigView> {
+  const server = settingsStore.get().server;
+  const view = server && isMockServer(server)
+    ? mockApi.saveConfig(patch)
+    : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
+  if (!isCurrentPairing()) throw new Error("连接已切换，请重新打开助理设置");
+  if (!Number.isInteger(view?.rev)) throw new Error("中继未确认保存，请检查连接");
+  return view;
+}
+
+function latestKnownAssistantConfig(myPairing: number): AssistantConfigView | null {
+  const storeCfg = assistantConfigStore.get().config;
+  const queuedCfg = lastQueuedConfig?.pairing === myPairing ? lastQueuedConfig.config : null;
+  if (storeCfg && queuedCfg) {
+    return queuedCfg.rev >= storeCfg.rev ? queuedCfg : storeCfg;
+  }
+  return queuedCfg ?? storeCfg ?? null;
+}
+
 /**
- * Persists an assistant config patch with automatic one-shot rev reload & retry on 409 conflict,
- * so rapid consecutive engine/model switches never fail due to an overlapping in-flight save.
+ * Persists an assistant config patch serially with a monotonic epoch (`configSaveEpoch`) and
+ * one-shot rev reload & retry on 409 conflict:
+ * - Rapid consecutive engine/model clicks are serialized & coalesced so superseded queued clicks
+ *   do not issue redundant writes.
+ * - An in-flight click that hits a 409 conflict immediately aborts its retry if a newer epoch has
+ *   superseded it, preventing stale clicks from clobbering a newer selection.
  */
 export async function saveAssistantConfigWithRevRetry(
   buildPatch: (latest: AssistantConfigView) => AssistantConfigChange,
 ): Promise<AssistantConfigView> {
-  if (!assistantConfigStore.get().config) {
-    await loadAssistantConfig();
-  }
-  const initial = assistantConfigStore.get().config;
-  if (!initial) throw new Error("尚未加载助理设置，请稍后重试");
+  const myEpoch = ++configSaveEpoch;
+  const myPairing = pairingEpoch;
+  const current = capturePairing();
+
+  const run = async (): Promise<AssistantConfigView> => {
+    const returnLatest = (fallback: AssistantConfigView | null): AssistantConfigView => {
+      const latest = latestKnownAssistantConfig(myPairing) ?? fallback;
+      if (latest) return latest;
+      throw new Error("尚未加载助理设置，请稍后重试");
+    };
+
+    if (myEpoch !== configSaveEpoch) {
+      return returnLatest(null);
+    }
+
+    let initial = latestKnownAssistantConfig(myPairing);
+    if (!initial) {
+      await loadAssistantConfig();
+      if (!current()) throw new Error("连接已切换，请重新打开助理设置");
+      if (myEpoch !== configSaveEpoch) return returnLatest(null);
+      initial = latestKnownAssistantConfig(myPairing);
+    }
+    if (!initial) throw new Error("尚未加载助理设置，请稍后重试");
+
+    try {
+      const view = await postAssistantConfigRaw(buildPatch(initial), current);
+      lastQueuedConfig = { pairing: myPairing, config: view };
+      if (myEpoch === configSaveEpoch) {
+        publishConfig(view);
+      }
+      return view;
+    } catch (err) {
+      if (!isAssistantConfigRevConflict(err)) {
+        if (myEpoch === configSaveEpoch && lastQueuedConfig?.pairing === myPairing) {
+          publishConfig(lastQueuedConfig.config);
+        }
+        throw err;
+      }
+      if (lastQueuedConfig?.pairing === myPairing) lastQueuedConfig = null;
+      // Superseded older click hit 409: abort retry immediately so it never clobbers the newer choice.
+      if (myEpoch !== configSaveEpoch) {
+        return returnLatest(initial);
+      }
+      await loadAssistantConfig();
+      if (!current()) throw new Error("连接已切换，请重新打开助理设置");
+      if (myEpoch !== configSaveEpoch) {
+        return returnLatest(initial);
+      }
+      const refreshed = latestKnownAssistantConfig(myPairing);
+      if (!refreshed) throw err;
+      const view = await postAssistantConfigRaw(buildPatch(refreshed), current);
+      lastQueuedConfig = { pairing: myPairing, config: view };
+      if (myEpoch === configSaveEpoch) {
+        publishConfig(view);
+      }
+      return view;
+    }
+  };
+
+  const prev = configSaveTail;
+  let release!: () => void;
+  configSaveTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
   try {
-    return await saveAssistantConfig(buildPatch(initial));
-  } catch (err) {
-    if (!isAssistantConfigRevConflict(err)) throw err;
-    await loadAssistantConfig();
-    const refreshed = assistantConfigStore.get().config;
-    if (!refreshed) throw err;
-    return await saveAssistantConfig(buildPatch(refreshed));
+    return await run();
+  } finally {
+    release();
   }
 }
 
@@ -1290,13 +1379,24 @@ type AcpModelsResult = {
   error?: string;
 };
 
-/** Client SWR freshness window for ACP harness/model discovery (reopening picker is 0ms instant). */
-const ACP_CLIENT_SWR_FRESH_MS = 60_000;
+/** Client SWR freshness window for warmed ACP harness/model discovery (reopening picker is 0ms instant). */
+export const ACP_CLIENT_SWR_FRESH_MS = 60_000;
+/** Short SWR freshness window when cold fastScan returned available harnesses before model lists finished warming. */
+export const ACP_CLIENT_FASTSCAN_SWR_FRESH_MS = 5_000;
 let acpCacheEpoch = -1;
-const acpHarnessesCache = new Map<string, { at: number; data: AcpHarnessesResult }>();
+const acpHarnessesCache = new Map<string, { at: number; freshMs: number; data: AcpHarnessesResult }>();
 const acpHarnessesInFlight = new Map<string, Promise<AcpHarnessesResult>>();
 const acpModelsCache = new Map<string, { at: number; data: AcpModelsResult }>();
 const acpModelsInFlight = new Map<string, Promise<AcpModelsResult>>();
+
+function isModelLessFastScanHarnesses(harnesses: readonly AcpHarnessInfoView[]): boolean {
+  return harnesses.some(
+    (h) =>
+      h.available &&
+      (h.probeStatus === "installed" ||
+        (h.supportsModelSelect !== false && (!Array.isArray(h.models) || h.models.length === 0))),
+  );
+}
 
 function ensureAcpCacheEpoch(): void {
   if (acpCacheEpoch !== pairingEpoch) {
@@ -1362,7 +1462,7 @@ export async function fetchAcpHarnesses(
         { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"], available: readyIds.has("kimi"), version: "1.4.0", supportsModelSelect: true, supportsSessionResume: true },
       ],
     };
-    acpHarnessesCache.set(key, { at: Date.now(), data: mockRes });
+    acpHarnessesCache.set(key, { at: Date.now(), freshMs: ACP_CLIENT_SWR_FRESH_MS, data: mockRes });
     return mockRes;
   }
 
@@ -1381,7 +1481,10 @@ export async function fetchAcpHarnesses(
       .then((result) => {
         const valid = Array.isArray(result?.harnesses) && result ? result : empty;
         if (reqEpoch === pairingEpoch && valid.harnesses.length > 0) {
-          acpHarnessesCache.set(key, { at: Date.now(), data: valid });
+          const freshMs = isModelLessFastScanHarnesses(valid.harnesses)
+            ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS
+            : ACP_CLIENT_SWR_FRESH_MS;
+          acpHarnessesCache.set(key, { at: Date.now(), freshMs, data: valid });
           for (const h of valid.harnesses) {
             if (Array.isArray(h.models) && h.models.length > 0) {
               acpModelsCache.set(acpModelCacheKey(h.id, deviceId), {
@@ -1402,7 +1505,7 @@ export async function fetchAcpHarnesses(
   };
 
   if (!refresh && cached) {
-    if (Date.now() - cached.at >= ACP_CLIENT_SWR_FRESH_MS) {
+    if (Date.now() - cached.at >= cached.freshMs) {
       void fetchNetwork();
     }
     return cached.data;
