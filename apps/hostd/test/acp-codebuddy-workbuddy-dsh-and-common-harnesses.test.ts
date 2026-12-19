@@ -60,13 +60,13 @@ test("WorkBuddy resolves only when ~/.workbuddy exists (never false-positives on
     mkdirSync(binDir, { recursive: true });
     mkdirSync(homeDir, { recursive: true });
     const isWin = process.platform === "win32";
-    const fakeBin = path.join(binDir, isWin ? "codebuddy.cmd" : "codebuddy");
-    writeFileSync(fakeBin, isWin ? "@echo off\r\nexit /b 0\r\n" : "#!/bin/sh\nexit 0\n", "utf8");
+    const fakeBin = path.join(binDir, isWin ? "codebuddy.exe" : "codebuddy");
+    writeFileSync(fakeBin, isWin ? "MZ" : "#!/bin/sh\nexit 0\n", "utf8");
     if (!isWin) chmodSync(fakeBin, 0o755);
 
     const wb = ACP_HARNESSES.find((h) => h.id === "workbuddy")!;
     const env: NodeJS.ProcessEnv = isWin
-      ? { HOME: homeDir, USERPROFILE: homeDir, PATH: binDir, PATHEXT: ".CMD;.EXE;.BAT" }
+      ? { HOME: homeDir, USERPROFILE: homeDir, PATH: binDir, PATHEXT: ".EXE;.CMD;.BAT" }
       : { HOME: homeDir, PATH: binDir };
 
     assert.equal(resolveHarnessExecutable(wb, { env }, env), null, "Must return null when ~/.workbuddy does not exist");
