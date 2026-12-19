@@ -657,7 +657,7 @@ function finalizeHarnessLaunchEnv(
     env.PI_NO_PTY = "1";
   }
   if (config.id === "workbuddy") {
-    const wbHome = join(env.HOME || homedir(), ".workbuddy");
+    const wbHome = join(env.HOME || env.USERPROFILE || homedir(), ".workbuddy");
     if (!env.CODEBUDDY_CONFIG_DIR) env.CODEBUDDY_CONFIG_DIR = wbHome;
     if (!env.WORKBUDDY_CONFIG_DIR) env.WORKBUDDY_CONFIG_DIR = wbHome;
   }
@@ -682,7 +682,7 @@ export function resolveHarnessExecutable(
     };
   }
   if (config.requiresHomeSubdir) {
-    const baseHome = env.HOME || homedir();
+    const baseHome = env.HOME || env.USERPROFILE || homedir();
     if (!baseHome || !existsSync(join(baseHome, config.requiresHomeSubdir))) {
       return null;
     }
@@ -1769,7 +1769,7 @@ async function probeCliModelsFallback(
     return parseCursorModelsTextOutput(out, limit);
   }
   if (config.id === "dsh") {
-    const dshHome = env.DSH_HOME?.trim() || join(env.HOME || homedir(), ".dsh");
+    const dshHome = env.DSH_HOME?.trim() || join(env.HOME || env.USERPROFILE || homedir(), ".dsh");
     const settingsPath = join(dshHome, "settings.yaml");
     if (existsSync(settingsPath)) {
       try {
@@ -1781,10 +1781,11 @@ async function probeCliModelsFallback(
     return [];
   }
   if (config.id === "workbuddy" || config.id === "codebuddy") {
+    const userHome = env.HOME || env.USERPROFILE || homedir();
     const dir =
       config.id === "workbuddy"
-        ? env.WORKBUDDY_CONFIG_DIR?.trim() || env.CODEBUDDY_CONFIG_DIR?.trim() || join(env.HOME || homedir(), ".workbuddy")
-        : env.CODEBUDDY_CONFIG_DIR?.trim() || join(env.HOME || homedir(), ".codebuddy");
+        ? env.WORKBUDDY_CONFIG_DIR?.trim() || env.CODEBUDDY_CONFIG_DIR?.trim() || join(userHome, ".workbuddy")
+        : env.CODEBUDDY_CONFIG_DIR?.trim() || join(userHome, ".codebuddy");
     const modelsPath = join(dir, "models.json");
     if (existsSync(modelsPath)) {
       try {
