@@ -42,6 +42,7 @@ import {
   applyTeaVaultSyncKey,
   closeTeaInviteModal,
   computeGroupMaxEpoch,
+  acquireTeaSurfaceActive,
   createTeaGroup,
   dismissPendingTeaInvite,
   ensureTeaHouseStarted,
@@ -67,7 +68,6 @@ import {
   setTeaE2eeModalOpen,
   setTeaRosterFilter,
   setTeaSideSubView,
-  setTeaSurfaceActive,
   teaHouseStore,
   toggleTeaSideExpanded,
   triggerDemoIncomingTeaInvite,
@@ -571,8 +571,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   useEffect(() => {
     void ensureTeaHouseStarted().catch(() => {});
-    setTeaSurfaceActive(true);
-    return () => setTeaSurfaceActive(false);
+    return acquireTeaSurfaceActive("side");
   }, []);
 
   // Countdown tick ONLY runs while an active unexpired invite is displayed (zero idle timers).
@@ -1621,8 +1620,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
 
   useEffect(() => {
     void ensureTeaHouseStarted().catch(() => {});
-    setTeaSurfaceActive(true);
-    return () => setTeaSurfaceActive(false);
+    return acquireTeaSurfaceActive("full");
   }, []);
 
   const activeRoom =

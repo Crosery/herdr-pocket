@@ -123,6 +123,10 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
 
 export const teaHouseStore = createStore<TeaHouseStoreState>({ ...INITIAL_TEA_STATE });
 
+const activeTeaSurfaceTokens = new Set<string>();
+let nextTeaSurfaceTokenSeq = 1;
+const LEGACY_SURFACE_TOKEN = "__legacy__";
+
 const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
 const DEMO_DEFAULT_USER_NAME = "我的茶话会";
 const DEFAULT_TEA_AVATAR_ID = "xiaoyang-color";
@@ -268,6 +272,7 @@ export function stopTeaHouse(): void {
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
+  activeTeaSurfaceTokens.clear();
   teaHouseStore.set({ ...INITIAL_TEA_STATE });
 }
 
@@ -331,7 +336,7 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
       const cur = teaHouseStore.get();
       const viewingThisRoom = cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId);
       if (viewingThisRoom) return;
-      const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
+      const roomTitle = room?.title || msg.senderDisplayName || "好友";
       const preview = msg.verified ? msg.text.replace(/\s+/g, " ").trim() : "收到一条新消息";
       teaHouseStore.set((prev) => ({
         ...prev,
@@ -461,15 +466,24 @@ export function setTeaSideSubView(view: TeaSideSubView): void {
 }
 
 export function setTeaSideExpanded(expanded: boolean): void {
-  teaHouseStore.set((prev) => {
-    const nextRoomId = expanded
-      ? prev.sideThreadRoomId ?? prev.activeRoomId ?? prev.rooms[0]?.id ?? null
-      : null;
+  const prev = teaHouseStore.get();
+  const nextRoomId = expanded
+    ? prev.sideThreadRoomId ?? prev.activeRoomId ?? prev.rooms[0]?.id ?? null
+    : null;
+  if (expanded && nextRoomId) {
+    activeEngine?.setActiveRoom(nextRoomId);
+  }
+  teaHouseStore.set((cur) => {
+    const hasUnread = Boolean(nextRoomId && cur.unreadByRoom[nextRoomId]);
+    const nextUnread = hasUnread ? { ...cur.unreadByRoom } : cur.unreadByRoom;
+    if (hasUnread && nextRoomId) {
+      delete nextUnread[nextRoomId];
+    }
     return {
-      ...prev,
+      ...cur,
       sideExpanded: expanded,
       sideThreadRoomId: nextRoomId,
-      ...(nextRoomId ? { activeRoomId: nextRoomId } : {}),
+      ...(nextRoomId ? { activeRoomId: nextRoomId, unreadByRoom: nextUnread } : {}),
     };
   });
 }
@@ -504,19 +518,19 @@ export function selectTeaFullRoom(roomId: string): void {
  */
 export async function updateTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   return eng.updateProfile(patch);
 }
 
 export async function sendTeaMessage(roomId: string, text: string): Promise<TeaDecryptedMessage> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   return eng.sendMessage(roomId, text);
 }
 
 export async function createTeaGroup(title: string, memberIds: string[]): Promise<TeaRoomSummary> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   const room = await eng.createGroup(title, memberIds);
   eng.setActiveRoom(room.id);
   teaHouseStore.set((prev) => ({
@@ -560,7 +574,7 @@ export async function generateTeaInvite(
   roomId?: string,
 ): Promise<TeaActiveInviteState> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   const prev = teaHouseStore.get().activeInvite;
   if (prev) {
     await eng.revokeInvite(prev.invite.token).catch(() => {});
@@ -577,7 +591,7 @@ export async function generateTeaInvite(
 
 export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: string): Promise<void> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   teaHouseStore.set((prev) => ({
     ...prev,
     inviteModalOpen: true,
@@ -594,7 +608,7 @@ export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: st
 
 export async function rotateTeaInvite(): Promise<TeaActiveInviteState> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   const st = teaHouseStore.get();
   if (st.activeInvite) {
     await eng.revokeInvite(st.activeInvite.invite.token).catch(() => {});
@@ -614,7 +628,7 @@ export function closeTeaInviteModal(): void {
 
 export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingConfirmInvite> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   const parsed = parseTeaInviteLink(rawLink);
   if (!parsed) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
   const result = await eng.previewInvite(rawLink);
@@ -641,7 +655,7 @@ export async function triggerDemoIncomingTeaInvite(): Promise<TeaPendingConfirmI
 
 export async function acceptPendingTeaInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   const pending = teaHouseStore.get().confirmInvite;
   if (!pending) throw new Error("当前没有待确认的邀请");
   const accepted = await eng.acceptInvite(pending.rawLink);
@@ -658,8 +672,43 @@ export function dismissPendingTeaInvite(): void {
   teaHouseStore.set((prev) => ({ ...prev, confirmInvite: null }));
 }
 
+/**
+ * Ref-counted active surface registration so overlapping mount/unmount transitions
+ * (e.g. side card fading out 210ms after full stage mounts) NEVER clobber `teaSurfaceActive`.
+ */
+export function acquireTeaSurfaceActive(surfaceLabel = "surface"): () => void {
+  const token = `${surfaceLabel}:${nextTeaSurfaceTokenSeq++}`;
+  activeTeaSurfaceTokens.add(token);
+  teaHouseStore.set((prev) => {
+    const clearAlert =
+      prev.latestIncomingAlert !== null &&
+      (prev.activeRoomId === prev.latestIncomingAlert.roomId ||
+        prev.sideThreadRoomId === prev.latestIncomingAlert.roomId);
+    if (prev.teaSurfaceActive && !clearAlert) return prev;
+    return {
+      ...prev,
+      teaSurfaceActive: true,
+      ...(clearAlert ? { latestIncomingAlert: null } : {}),
+    };
+  });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeTeaSurfaceTokens.delete(token);
+    const stillActive = activeTeaSurfaceTokens.size > 0;
+    teaHouseStore.set((prev) => (prev.teaSurfaceActive === stillActive ? prev : { ...prev, teaSurfaceActive: stillActive }));
+  };
+}
+
 export function setTeaSurfaceActive(active: boolean): void {
-  teaHouseStore.set((prev) => (prev.teaSurfaceActive === active ? prev : { ...prev, teaSurfaceActive: active }));
+  if (active) {
+    activeTeaSurfaceTokens.add(LEGACY_SURFACE_TOKEN);
+  } else {
+    activeTeaSurfaceTokens.delete(LEGACY_SURFACE_TOKEN);
+  }
+  const stillActive = activeTeaSurfaceTokens.size > 0;
+  teaHouseStore.set((prev) => (prev.teaSurfaceActive === stillActive ? prev : { ...prev, teaSurfaceActive: stillActive }));
 }
 
 export function dismissTeaIncomingAlert(): void {

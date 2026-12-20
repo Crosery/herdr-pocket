@@ -80,7 +80,7 @@ export function ExperimentalPane() {
         await updateAssistantSettings({ teaHouseEnabled: checked });
         toast(checked ? "已开启茶话会（实验性），可在右侧侧栏与顶部茶话会栏目使用" : "已关闭茶话会（实验性）");
       } catch (err) {
-        toast((err as Error).message || "更新茶会开关失败", true);
+        toast((err as Error).message || "更新茶话会开关失败", true);
       } finally {
         setTeaHouseBusy(false);
       }

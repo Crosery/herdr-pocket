@@ -957,7 +957,7 @@ export class Relay {
       let html: string;
       try {
         const preview = this.tea.previewInvite(token);
-        html = renderTeaInviteLandingHtml(server, preview);
+        html = renderTeaInviteLandingHtml(server, preview, rawPathname);
       } catch (err) {
         status = err instanceof TeaHttpError ? err.status : 404;
         const msg = err instanceof TeaHttpError ? err.message : "这条邀请链接已失效或不存在";
@@ -3312,7 +3312,7 @@ export class Relay {
           ? peers[0]
           : undefined;
     if (!target) {
-      throw new TeaHttpError(404, "peer_not_found", "未找到匹配的茶会好友，请先用 tea_list_peers 查看好友列表");
+      throw new TeaHttpError(404, "peer_not_found", "未找到匹配的好友，请先用 tea_list_peers 查看好友列表");
     }
 
     const safeQuestion = redactTeaConsultSecrets(params.question);
@@ -3431,7 +3431,16 @@ export class Relay {
 
   private publicUrl(req: IncomingMessage): string {
     if (this.opts.publicUrl) return this.opts.publicUrl.replace(/\/+$/, "");
-    const proto = this.opts.trustProxy ? String(req.headers["x-forwarded-proto"] ?? "http").split(",")[0] : "http";
+    let proto = "http";
+    if (this.opts.trustProxy) {
+      const forwardedProto = String(req.headers["x-forwarded-proto"] ?? "")
+        .split(",")[0]
+        ?.trim()
+        .toLowerCase();
+      if (forwardedProto === "http" || forwardedProto === "https") {
+        proto = forwardedProto;
+      }
+    }
     return `${proto}://${req.headers.host ?? "localhost"}`;
   }
 
@@ -4191,30 +4200,39 @@ function escapeTeaHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
+function escapeTeaInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 const RELAY_SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const MONOREPO_DESKTOP_ASSETS_DIR = resolve(RELAY_SRC_DIR, "../../desktop/public/assets");
 
-const TEA_AVATAR_ASSET_MAP: Readonly<Record<string, string>> = {
-  "xiaoyang-live": "companions/color-xiaoyang/working.webp",
-  "xiaoyang-color": "companions/color-xiaoyang/working.webp",
-  "xiaoyang-night": "avatars/xiaoyang-night.webp",
-  "kuro-cat": "avatars/kuro-cat.webp",
-  "shiba-dev": "avatars/shiba-dev.webp",
-  "fox-architect": "avatars/fox-architect.webp",
-  "panda-ops": "avatars/panda-ops.webp",
-};
+const TEA_AVATAR_ASSET_MAP: ReadonlyMap<string, string> = new Map<string, string>([
+  ["xiaoyang-live", "companions/color-xiaoyang/working.webp"],
+  ["xiaoyang-color", "companions/color-xiaoyang/working.webp"],
+  ["xiaoyang-night", "avatars/xiaoyang-night.webp"],
+  ["kuro-cat", "avatars/kuro-cat.webp"],
+  ["shiba-dev", "avatars/shiba-dev.webp"],
+  ["fox-architect", "avatars/fox-architect.webp"],
+  ["panda-ops", "avatars/panda-ops.webp"],
+]);
 
 const teaAvatarBufferCache = new Map<string, Buffer>();
 
 function resolveTeaLandingAvatarSlug(rawAvatarId?: string | null): string {
   const key = (rawAvatarId ?? "").trim().toLowerCase();
-  if (key && Object.hasOwn(TEA_AVATAR_ASSET_MAP, key)) return key;
+  if (key && TEA_AVATAR_ASSET_MAP.has(key)) return key;
   return "xiaoyang-live";
 }
 
 function readTeaAvatarAsset(rawSlug: string): Buffer | null {
   const slug = rawSlug.trim().toLowerCase();
-  const rel = TEA_AVATAR_ASSET_MAP[slug];
+  const rel = TEA_AVATAR_ASSET_MAP.get(slug);
   if (!rel) return null;
   const cached = teaAvatarBufferCache.get(slug);
   if (cached) return cached;
@@ -4236,6 +4254,17 @@ function readTeaAvatarAsset(rawSlug: string): Buffer | null {
   return null;
 }
 
+function computeTeaInviteAvatarHref(rawPathname: string, avatarSlug: string): string {
+  const marker = "/tea/invite/";
+  const idx = rawPathname.indexOf(marker);
+  let extraDepth = 0;
+  if (idx >= 0) {
+    const tail = rawPathname.slice(idx + marker.length);
+    extraDepth = Math.max(0, tail.split("/").length - 1);
+  }
+  return `${"../".repeat(1 + extraDepth)}avatar/${encodeURIComponent(avatarSlug)}`;
+}
+
 function renderTeaInviteLandingHtml(
   serverUrl: string,
   preview: {
@@ -4251,6 +4280,7 @@ function renderTeaInviteLandingHtml(
       bio?: string;
     };
   },
+  rawPathname = "/tea/invite/token",
 ): string {
   const safeName = escapeTeaHtml(preview.creator.displayName);
   const safeToken = encodeURIComponent(preview.token);
@@ -4258,7 +4288,7 @@ function renderTeaInviteLandingHtml(
   const deepBase = `herdrpocket://tea/invite/${safeToken}`;
   const webBase = `${baseServer}/?teaInvite=${safeToken}`;
   const avatarSlug = resolveTeaLandingAvatarSlug(preview.creator.avatarId);
-  const avatarUrl = `../avatar/${encodeURIComponent(avatarSlug)}`;
+  const avatarUrl = computeTeaInviteAvatarHref(rawPathname, avatarSlug);
   const specs = (preview.creator.specialties ?? []).slice(0, 6);
   const bioLine =
     preview.creator.bio ||
@@ -4648,8 +4678,8 @@ function renderTeaInviteLandingHtml(
   <script>
     (function () {
       var hash = window.location.hash || "";
-      var appLink = ${JSON.stringify(deepBase)} + hash;
-      var webLink = ${JSON.stringify(webBase)} + hash;
+      var appLink = ${escapeTeaInlineJson(deepBase)} + hash;
+      var webLink = ${escapeTeaInlineJson(webBase)} + hash;
       var appBtn = document.getElementById("btn-open-app");
       var webBtn = document.getElementById("btn-open-web");
       var copyBtn = document.getElementById("btn-copy-link");

@@ -289,9 +289,118 @@ test("S1: Universal Invite Link -> Monochrome Hairline Landing + Real Animated W
     assert.equal(avBuf.subarray(8, 12).toString("ascii"), "WEBP");
     assert.equal(avBuf.includes(Buffer.from("ANIM")), true, "Default landing avatar must be real animated WebP");
 
-    // Traversal attempts on /tea/avatar/* are strictly rejected
-    const badAvRes = await fetch(`${baseUrl}/tea/avatar/..%2F..%2Fpackage.json`);
-    assert.equal(badAvRes.status, 404);
+    // Traversal & prototype-chain attempts on /tea/avatar/* MUST return clean 404 (NEVER 500)
+    for (const badSlug of [
+      "constructor",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "..%2F..%2Fpackage.json",
+    ]) {
+      const badAvRes = await fetch(`${baseUrl}/tea/avatar/${badSlug}`);
+      assert.equal(badAvRes.status, 404, `GET /tea/avatar/${badSlug} must return 404, got ${badAvRes.status}`);
+    }
+
+    // Trailing-slash landing pages (`/tea/invite/:token/` and `//`) resolve avatar URL cleanly to HTTP 200 WebP
+    for (const trailingSuffix of ["/", "//"]) {
+      const trailingUrl = `${baseUrl}/tea/invite/${encodeURIComponent(created.invite.token)}${trailingSuffix}`;
+      const trailingRes = await fetch(trailingUrl);
+      assert.equal(trailingRes.status, 200);
+      const trailingHtml = await trailingRes.text();
+      const imgSrcMatch = /<img\s+src="([^"]+)"/.exec(trailingHtml);
+      assert.ok(imgSrcMatch?.[1], `Expected <img src> in ${trailingUrl}`);
+      const resolvedAvatarUrl = new URL(imgSrcMatch[1], trailingUrl).toString();
+      const resolvedAvRes = await fetch(resolvedAvatarUrl);
+      assert.equal(resolvedAvRes.status, 200, `Resolved avatar ${resolvedAvatarUrl} from ${trailingUrl} must be 200`);
+      assert.equal(resolvedAvRes.headers.get("content-type"), "image/webp");
+    }
+
+    // P0-1 XSS regression: trustProxy Relay MUST ignore malicious x-forwarded-proto and escape inline JSON `<`/`>`
+    const xssTmpDir = mkdtempSync(path.join(os.tmpdir(), "herdr-tc-v2-xss-"));
+    const proxyRelay = new Relay({
+      dbPath: path.join(xssTmpDir, "relay.db"),
+      adminToken: "admin-tc-v2-xss",
+      trustProxy: true,
+      log: () => {},
+      releasePollIntervalMs: 0,
+    });
+    try {
+      const proxyPort = await proxyRelay.listen(0, "127.0.0.1");
+      const proxyBase = `http://127.0.0.1:${proxyPort}`;
+      const proxyAlice = await connectClient(proxyRelay, proxyBase, {
+        accountId: "acc_xss_alice",
+        deviceName: "XSS-Desktop",
+        displayName: "安全测试</script><script>window.__nameXss=1</script>",
+        pairSecret: "xss-alice-secret-9999",
+      });
+      try {
+        const proxyInv = await proxyAlice.engine.createInvite("dm");
+        const maliciousRes = await fetch(`${proxyBase}/tea/invite/${encodeURIComponent(proxyInv.invite.token)}`, {
+          headers: {
+            "x-forwarded-proto": "http://evil</script><script>window.__qaXss=1</script>",
+          },
+        });
+        assert.equal(maliciousRes.status, 200);
+        const maliciousHtml = await maliciousRes.text();
+        assert.equal(maliciousHtml.includes("window.__qaXss"), false, "Malicious x-forwarded-proto must never appear in HTML");
+        assert.equal(maliciousHtml.includes("</script><script>"), false, "Inline script must never allow </script> breakout");
+        const scriptBlocks = [...maliciousHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        assert.equal(scriptBlocks.length, 1, "Landing page must contain strictly 1 inline <script> block");
+        assert.equal(/<\/script/i.test(scriptBlocks[0]![1]!), false, "Inline script must never contain raw </script");
+        assert.ok(
+          scriptBlocks[0]![1]!.includes(`var webLink = "http://127.0.0.1:${proxyPort}/?teaInvite=`),
+          "Invalid x-forwarded-proto must fall back cleanly to http://",
+        );
+
+        const validHttpsRes = await fetch(`${proxyBase}/tea/invite/${encodeURIComponent(proxyInv.invite.token)}`, {
+          headers: { "x-forwarded-proto": "https, http" },
+        });
+        assert.equal(validHttpsRes.status, 200);
+        const validHttpsHtml = await validHttpsRes.text();
+        assert.ok(validHttpsHtml.includes(`"https://127.0.0.1:${proxyPort}/?teaInvite=`));
+      } finally {
+        await proxyAlice.close();
+      }
+    } finally {
+      await proxyRelay.close();
+      rmSync(xssTmpDir, { recursive: true, force: true });
+    }
+
+    // Defense-in-depth: even if publicUrl itself contains `</script>`, inline JSON escaping prevents breakout
+    const jsonEscTmpDir = mkdtempSync(path.join(os.tmpdir(), "herdr-tc-v2-jsonesc-"));
+    const jsonEscRelay = new Relay({
+      dbPath: path.join(jsonEscTmpDir, "relay.db"),
+      adminToken: "admin-tc-v2-jsonesc",
+      publicUrl: "https://pocket.example.com/a</script><script>window.__pubXss=1</script>&x=1",
+      log: () => {},
+      releasePollIntervalMs: 0,
+    });
+    try {
+      const escPort = await jsonEscRelay.listen(0, "127.0.0.1");
+      const escBase = `http://127.0.0.1:${escPort}`;
+      const escAlice = await connectClient(jsonEscRelay, escBase, {
+        accountId: "acc_esc_alice",
+        deviceName: "Esc-Desktop",
+        displayName: "转义校验",
+        pairSecret: "esc-alice-secret-9999",
+      });
+      try {
+        const escInv = await escAlice.engine.createInvite("dm");
+        const escRes = await fetch(`${escBase}/tea/invite/${encodeURIComponent(escInv.invite.token)}`);
+        assert.equal(escRes.status, 200);
+        const escHtml = await escRes.text();
+        const escScripts = [...escHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        assert.equal(escScripts.length, 1, "Escaped publicUrl must still produce strictly 1 <script> block");
+        assert.equal(escHtml.includes("</script><script>"), false, "Inline JSON must never allow </script><script>");
+        assert.ok(escScripts[0]![1]!.includes("\\u003c/script\\u003e"), "Inline JSON must unicode-escape < and >");
+        assert.ok(escScripts[0]![1]!.includes("\\u0026x=1"), "Inline JSON must unicode-escape &");
+      } finally {
+        await escAlice.close();
+      }
+    } finally {
+      await jsonEscRelay.close();
+      rmSync(jsonEscTmpDir, { recursive: true, force: true });
+    }
 
     // 4. Bob opens deep link -> previews inviter card -> accepts -> both peer rosters update live
     const deepUrl = `herdrpocket://tea/invite/${created.invite.token}#k=${created.handshakeKey}`;
@@ -648,7 +757,6 @@ test("S5: Offline Reconnect Catch-Up + Duplicate msgId Idempotency + Bidirection
     }
 
     // 2. Network retry idempotency: posting the exact same msgId 3 times stores strictly 1 message
-    const dupMsgId = generateTeaMessageId();
     const firstMsg = await alice.engine.sendMessage(dmRoom.id, "幂等去重校验消息");
     assert.equal(firstMsg.verified, true);
     const existingRow = relay.store.db
@@ -681,7 +789,6 @@ test("S5: Offline Reconnect Catch-Up + Duplicate msgId Idempotency + Bidirection
       const retryJson = (await retryRes.json()) as { deduplicated?: boolean };
       assert.equal(retryJson.deduplicated, true, `Retry #${retry + 1} with same msgId must deduplicate`);
     }
-    void dupMsgId;
 
     // 3. Bob reconnects -> monotonic sinceSeq catch-up delivers all 13 messages in exact order, 0 dupes, 0 drops
     await bob.reconnect();
@@ -736,6 +843,19 @@ test("S5: Offline Reconnect Catch-Up + Duplicate msgId Idempotency + Bidirection
       }),
     });
     assert.equal(postUnlinkRes.status, 403, "Sending DM after friend removal must be rejected with 403");
+
+    // P0-3 regression: pulling an unlinked peer into a brand-new group MUST be rejected with 403 peer_removed
+    const postUnlinkGroupRes = await fetch(`${baseUrl}/v1/tea/rooms`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({
+        title: "解除后强拉群测试",
+        memberIdentityIds: [bobId],
+      }),
+    });
+    assert.equal(postUnlinkGroupRes.status, 403, "Creating group with unlinked peer must return 403");
+    const postUnlinkGroupJson = (await postUnlinkGroupRes.json()) as { error?: { code?: string } };
+    assert.equal(postUnlinkGroupJson.error?.code, "peer_removed");
   } finally {
     await alice.close();
     await bob.close();

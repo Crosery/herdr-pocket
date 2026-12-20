@@ -20,6 +20,11 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { deriveTeaIdentityId } from "@herdr-pocket/protocol";
 import { Relay } from "../../relay/src/server.ts";
+import {
+  acquireTeaSurfaceActive,
+  setTeaSideExpanded,
+  teaHouseStore,
+} from "../src/lib/teaHouse.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
@@ -467,6 +472,48 @@ function buildSurfaceAuditScript(rootSelector: string): string {
 }
 
 describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide+Narrow Acceptance", () => {
+  test("Store invariants: ref-counted teaSurfaceActive survives 210ms side->full overlap & 2-col expand clears ghost unread", () => {
+    const releaseSide = acquireTeaSurfaceActive("side");
+    assert.equal(teaHouseStore.get().teaSurfaceActive, true);
+    const releaseFull = acquireTeaSurfaceActive("full");
+    assert.equal(teaHouseStore.get().teaSurfaceActive, true);
+    // Side panel unmounts 210ms after full stage mounts -> MUST stay true!
+    releaseSide();
+    assert.equal(teaHouseStore.get().teaSurfaceActive, true, "Side card unmount must NOT clobber full-stage teaSurfaceActive");
+    // Releasing side again is idempotent
+    releaseSide();
+    assert.equal(teaHouseStore.get().teaSurfaceActive, true);
+    // Releasing full restores false
+    releaseFull();
+    assert.equal(teaHouseStore.get().teaSurfaceActive, false);
+
+    // P1-2: Expanding 2-col split auto-selects room and immediately clears unread count (zero ghost unread 1)
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      rooms: [
+        {
+          id: "dm_p1_2_test",
+          kind: "dm",
+          title: "测试好友",
+          lastSeq: 1,
+          updatedAt: Date.now(),
+          members: [],
+        },
+      ],
+      activeRoomId: null,
+      sideThreadRoomId: null,
+      sideExpanded: false,
+      unreadByRoom: { dm_p1_2_test: 1 },
+    }));
+    setTeaSideExpanded(true);
+    assert.equal(teaHouseStore.get().sideExpanded, true);
+    assert.equal(teaHouseStore.get().sideThreadRoomId, "dm_p1_2_test");
+    assert.equal(teaHouseStore.get().activeRoomId, "dm_p1_2_test");
+    assert.equal(teaHouseStore.get().unreadByRoom.dm_p1_2_test ?? 0, 0, "Expanding 2-col split must clear ghost unread");
+    setTeaSideExpanded(false);
+    assert.equal(teaHouseStore.get().sideThreadRoomId, null);
+  });
+
   test("Desktop Tea Circle (Light + Dark, Wide 1440x900 + Narrow 960x780): monochrome hairline, phone-companion & 2-col split, pulsing pure-white avatars, 0 clipping/occlusion/errors", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     if (!chromeBin) {
@@ -643,6 +690,11 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           `Math.round(document.getElementById("assistant-profile").getBoundingClientRect().width)`,
         );
         assert.ok(wideWidth >= 560, `[${theme}] Expected expanded 2-column width >= 560px, got ${wideWidth}px`);
+        // P1-2 regression: active row in 2-col expanded view must have 0 ghost unread badge
+        const activeRowUnread = await browser.eval<string | null>(
+          `document.querySelector('#assistant-profile.is-tea-wide .tea-row.is-active .tea-unread')?.textContent?.trim() ?? null`,
+        );
+        assert.equal(activeRowUnread, null, `[${theme}] Active row after 2-col expand must have zero ghost unread badge`);
         const wideAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript("#assistant-profile"));
         assert.deepEqual(wideAudit.clipped, [], `[${theme}] 2-col clipped: ${JSON.stringify(wideAudit.clipped)}`);
         assert.deepEqual(wideAudit.occluded, [], `[${theme}] 2-col occluded: ${JSON.stringify(wideAudit.occluded)}`);
@@ -684,6 +736,27 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
         assert.deepEqual(inviteModalAudit.occluded, [], `[${theme}] invite modal occluded`);
         assert.deepEqual(inviteModalAudit.pinkViolations, [], `[${theme}] invite modal pink: ${JSON.stringify(inviteModalAudit.pinkViolations)}`);
         assert.deepEqual(inviteModalAudit.forbiddenTextHits, [], `[${theme}] invite modal awkward copy: ${JSON.stringify(inviteModalAudit.forbiddenTextHits)}`);
+        // P1-3 regression: 打开名片 (.pk-btn.soft) in invite modal MUST be monochrome (zero blue tint)
+        const openCardBtnChroma = await browser.eval<{ bgDelta: number; fgDelta: number; bg: string; fg: string }>(`(() => {
+          const btn = document.querySelector('[data-testid="tea-preview-invite-btn"]');
+          const cs = getComputedStyle(btn);
+          const parseRgb = (s) => {
+            const m = /rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i.exec(s || "");
+            return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+          };
+          const [br, bg, bb] = parseRgb(cs.backgroundColor);
+          const [fr, fg, fb] = parseRgb(cs.color);
+          return {
+            bgDelta: Math.max(br, bg, bb) - Math.min(br, bg, bb),
+            fgDelta: Math.max(fr, fg, fb) - Math.min(fr, fg, fb),
+            bg: cs.backgroundColor,
+            fg: cs.color,
+          };
+        })()`);
+        assert.ok(
+          openCardBtnChroma.bgDelta <= 24 && openCardBtnChroma.fgDelta <= 24,
+          `[${theme}] tea-preview-invite-btn must be monochrome, got bg=${openCardBtnChroma.bg} fg=${openCardBtnChroma.fg}`,
+        );
 
         // Trigger Friend Confirm Card -> verify dual-avatar monochrome bridge -> accept friend
         await browser.eval(`document.querySelector('[data-testid="tea-demo-incoming-invite-btn"]').click()`);
@@ -701,12 +774,43 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           `[${theme}] Confirm modal closed after accepting friend`,
         );
 
-        // 6. Open Full-Stage 4th tab -> send real message -> verify appears -> shrink back to side card
-        await browser.eval(`document.querySelector('[data-testid="assistant-teahouse-btn"]').click()`);
+        // 6. Open a side thread, then expand from side card -> full stage via tea-side-expand-full-btn and wait 400ms (>210ms side unmount race!)
+        await browser.waitUntil<boolean>(
+          `(() => {
+            const btn = document.querySelector('[data-testid="tea-side-expand-full-btn"]');
+            if (btn instanceof HTMLElement && btn.getClientRects().length > 0) return true;
+            const dmRow = document.querySelector('[data-testid="tea-side-dm-row"]');
+            if (dmRow instanceof HTMLElement) dmRow.click();
+            return false;
+          })()`,
+          `[${theme}] side thread open with tea-side-expand-full-btn visible`,
+        );
+        await browser.eval(`document.querySelector('[data-testid="tea-side-expand-full-btn"]').click()`);
         await browser.waitUntil<boolean>(
           `Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`,
-          `[${theme}] Full-stage Tea Circle visible`,
+          `[${theme}] Full-stage Tea Circle visible after clicking side expand button`,
         );
+        // P0-4 regression: wait well past 210ms useMotionPresence side-card unmount -> QuotaAlertDock MUST stay hidden!
+        await new Promise((r) => setTimeout(r, 400));
+        const quotaVisibleAfterTransition = await browser.eval<boolean>(
+          `Boolean(document.querySelector('[data-testid="quota-alert-card"]'))`,
+        );
+        assert.equal(
+          quotaVisibleAfterTransition,
+          false,
+          `[${theme}] QuotaAlertDock must remain hidden 400ms after side->full transition (zero boolean overwrite race)`,
+        );
+        // P2-2 regression: dark full-stage pinned pure-white avatars keep crisp 1px hairline + padding-box clip
+        const pinnedAvatarStyle = await browser.eval<{ borderW: string; bgClip: string } | null>(`(() => {
+          const el = document.querySelector('[data-testid="tea-full-stage"] .tea-pinned-shell');
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          return { borderW: cs.borderTopWidth, bgClip: cs.backgroundClip };
+        })()`);
+        if (pinnedAvatarStyle) {
+          assert.equal(pinnedAvatarStyle.borderW, "1px", `[${theme}] pinned avatar must have 1px hairline border`);
+          assert.equal(pinnedAvatarStyle.bgClip, "padding-box", `[${theme}] pinned avatar must use padding-box clip`);
+        }
         const fullAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript('[data-testid="tea-full-stage"]'));
         assert.deepEqual(fullAudit.clipped, [], `[${theme}] full-stage clipped: ${JSON.stringify(fullAudit.clipped)}`);
         assert.deepEqual(fullAudit.occluded, [], `[${theme}] full-stage occluded: ${JSON.stringify(fullAudit.occluded)}`);
@@ -882,6 +986,19 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           assert.equal(frozenAnim, "none", `[${scheme}][${vp.w}x${vp.h}] orbit animation must pause when blurred`);
         }
       }
+
+      // P1-1 regression: trailing-slash `/tea/invite/:token/` MUST also load pure-white animated WebP avatar (naturalWidth > 0)
+      const trailingLandingUrl = `${base}/tea/invite/${encodeURIComponent(token)}/#k=trailingSlashKey`;
+      await browser.setColorScheme("light");
+      await browser.setViewport(1280, 800, false);
+      await browser.navigate(trailingLandingUrl);
+      await browser.waitUntil<boolean>(
+        `(() => {
+          const img = document.querySelector("#btn-avatar-pulse img");
+          return img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0;
+        })()`,
+        "trailing-slash /tea/invite/:token/ landing avatar loaded with naturalWidth > 0",
+      );
 
       assert.deepEqual(browser.pageErrors, [], `Landing page errors: ${JSON.stringify(browser.pageErrors)}`);
       assert.deepEqual(browser.consoleErrors, [], `Landing console errors: ${JSON.stringify(browser.consoleErrors)}`);

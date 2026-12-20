@@ -257,6 +257,7 @@ function PocketAppShell() {
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
   const teaIncomingAlert = teaHouseStore.use((s) => s.latestIncomingAlert);
+  const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
 
   useEnergyAttributes();
@@ -967,7 +968,7 @@ function PocketAppShell() {
   const overlays = (
     <>
       {!mobileLayout && workbenchMode !== "assistant" ? <TeaHouseFriendConfirmModal /> : null}
-      {teaIncomingAlert ? (
+      {teaIncomingAlert && !teaSurfaceActive ? (
         <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
           <button
             type="button"

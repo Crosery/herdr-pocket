@@ -1163,6 +1163,18 @@ export class TeaStore {
         if (!this.getIdentityById(peerId)) {
           throw new TeaHttpError(404, "member_not_found", `未找到群成员身份: ${peerId}`);
         }
+        const activePeer = this.db
+          .prepare("SELECT 1 AS ok FROM tea_peers WHERE owner_identity_id = ? AND peer_identity_id = ?")
+          .get(owner.identityId, peerId) as { ok: number } | undefined;
+        if (!activePeer) {
+          const dmRoomId = deterministicTeaDmRoomId(owner.identityId, peerId);
+          const unlinkedDm = this.db
+            .prepare("SELECT 1 AS ok FROM tea_room_members WHERE room_id = ? AND left_at IS NOT NULL LIMIT 1")
+            .get(dmRoomId) as { ok: number } | undefined;
+          if (unlinkedDm) {
+            throw new TeaHttpError(403, "peer_removed", "已解除好友关系，无法将对方拉入新群聊");
+          }
+        }
       }
       this.db
         .prepare(
@@ -1535,13 +1547,13 @@ export class TeaStore {
     const requester = this.getIdentityById(params.requesterIdentityId);
     const target = this.getIdentityById(params.targetIdentityId);
     if (!requester || !target) {
-      throw new TeaHttpError(404, "peer_not_found", "未找到对应的茶会好友");
+      throw new TeaHttpError(404, "peer_not_found", "未找到对应的好友");
     }
     const peerLink = this.db
       .prepare("SELECT 1 AS ok FROM tea_peers WHERE owner_identity_id = ? AND peer_identity_id = ?")
       .get(requester.identityId, target.identityId) as { ok: number } | undefined;
     if (!peerLink) {
-      throw new TeaHttpError(403, "not_peer", "只能向已添加的茶会好友发起请教");
+      throw new TeaHttpError(403, "not_peer", "只能向已添加的好友发起请教");
     }
     const cleanQ = params.question.trim().slice(0, 2000);
     if (!cleanQ) {
