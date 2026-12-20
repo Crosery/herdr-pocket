@@ -473,18 +473,26 @@ const STYLE_ATTR_RE = /\s+style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
 const UNSAFE_URI_SCHEME_RE = /^(?:javascript|vbscript|data)\s*:/i;
 const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][\w:.-]*$/;
 const SAFE_SVG_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-const SAFE_CSS_FRAGMENT_URL_RE = /^url\(\s*(?:"(#[A-Za-z_][\w:.-]*)"|'(#[A-Za-z_][\w:.-]*)'|(#[A-Za-z_][\w:.-]*))\s*\)$/i;
+const SAFE_CSS_FRAGMENT_URL_GLOBAL_RE =
+  /(?:^|[^A-Za-z0-9_-])url\(\s*(?:"#[A-Za-z_][\w:.-]*"|'#[A-Za-z_][\w:.-]*'|#[A-Za-z_][\w:.-]*)\s*\)/gi;
+const ANY_CSS_URL_OR_IMAGESET_OPEN_RE =
+  /(?:^|[^A-Za-z0-9_-])(?:url|image-set|-webkit-image-set|cross-fade)\s*\(/i;
 const HOST_ESCAPE_SELECTOR_RE = /(?:^|[\s>+~,(])(?:html|body|:root|:host)(?=$|[\s>+~,.#[:)])/i;
-const DANGEROUS_CSS_VALUE_RE = /(?:expression\s*\(|behavior\s*:|-moz-binding\s*:|@import|image-set\s*\(|javascript\s*:|vbscript\s*:|data\s*:)/i;
+const DANGEROUS_CSS_VALUE_RE =
+  /(?:expression\s*\(|behavior\s*:|-moz-binding\s*:|@import|(?:-webkit-)?image-set\s*\(|javascript\s*:|vbscript\s*:|data\s*:)/i;
+const GENERIC_ATTR_RE =
+  /\s+([A-Za-z_:][A-Za-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
 
 let sanitizedSvgIdSeq = 0;
 
-function decodeEntitiesForUriCheck(value: string): string {
+function decodeHtmlEntitiesKeepSpaces(value: string): string {
   return value
     .replace(/&colon;/gi, ":")
     .replace(/&tab;/gi, "\t")
     .replace(/&newline;/gi, "\n")
     .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
     .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
       const n = parseInt(hex, 16);
       return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
@@ -492,8 +500,38 @@ function decodeEntitiesForUriCheck(value: string): string {
     .replace(/&#(\d+);?/g, (_, dec: string) => {
       const n = parseInt(dec, 10);
       return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
-    })
-    .replace(/[\u0000-\u0020]+/g, "");
+    });
+}
+
+function decodeEntitiesForUriCheck(value: string): string {
+  return decodeHtmlEntitiesKeepSpaces(value).replace(/[\u0000-\u0020]+/g, "");
+}
+
+function decodeCssEscapesForCheck(text: string): string {
+  return text.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n])/g, (_full, hex?: string, ch?: string) => {
+    if (hex) {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    }
+    return ch ?? "";
+  });
+}
+
+/**
+ * Returns true if a CSS value or SVG presentation attribute contains any `url(` (including
+ * CSS Syntax Level 3 unclosed `url(http://...` auto-completed by browsers!) or `image-set(`
+ * other than strictly closed same-document `#fragment` references (when permitted).
+ */
+function containsUnsafeCssUrl(rawValue: string, allowFragmentUrls: boolean): boolean {
+  if (!rawValue) return false;
+  const decoded = decodeCssEscapesForCheck(decodeHtmlEntitiesKeepSpaces(rawValue)).replace(
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g,
+    "",
+  );
+  if (!ANY_CSS_URL_OR_IMAGESET_OPEN_RE.test(decoded)) return false;
+  if (!allowFragmentUrls) return true;
+  const withoutSafeFragments = decoded.replace(SAFE_CSS_FRAGMENT_URL_GLOBAL_RE, " ");
+  return ANY_CSS_URL_OR_IMAGESET_OPEN_RE.test(withoutSafeFragments);
 }
 
 function isUnsafeSvgUri(raw: string, tagName?: string): boolean {
@@ -509,16 +547,6 @@ function isUnsafeSvgUri(raw: string, tagName?: string): boolean {
   if (normalized.startsWith("#")) return false;
   if (/^https?:\/\//i.test(normalized)) return false;
   return true;
-}
-
-function decodeCssEscapesForCheck(text: string): string {
-  return text.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n])/g, (_full, hex?: string, ch?: string) => {
-    if (hex) {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    }
-    return ch ?? "";
-  });
 }
 
 function sanitizeCssDeclarations(rawDecls: string, allowFragmentUrls: boolean): string {
@@ -540,14 +568,8 @@ function sanitizeCssDeclarations(rawDecls: string, allowFragmentUrls: boolean): 
     if (DANGEROUS_CSS_VALUE_RE.test(decodedFull)) return;
     if (/^(?:behavior|-moz-binding)$/i.test(decodeCssEscapesForCheck(prop).trim())) return;
 
-    // Inspect every `url(...)` call inside the CSS value.
-    const urlCalls = decodedFull.match(/url\s*\([^)]*\)/gi);
-    if (urlCalls) {
-      if (!allowFragmentUrls) return;
-      for (const call of urlCalls) {
-        if (!SAFE_CSS_FRAGMENT_URL_RE.test(call.trim())) return;
-      }
-    }
+    // Catch both closed and unclosed CSS Syntax Level 3 `url(http://...` / `image-set(` payloads.
+    if (containsUnsafeCssUrl(val, allowFragmentUrls)) return;
     kept.push(`${prop}: ${val}`);
   };
 
@@ -740,7 +762,8 @@ export function sanitizeAndScopeMermaidCss(rawCss: string, rootId: string): stri
     return out.join("\n");
   };
 
-  return parseRules(noComments, 0);
+  const scoped = parseRules(noComments, 0);
+  return containsUnsafeCssUrl(scoped, true) ? "" : scoped;
 }
 
 function sanitizeForeignObjectSubtreeNodeFallback(html: string): string {
@@ -758,6 +781,10 @@ function sanitizeForeignObjectSubtreeNodeFallback(html: string): string {
         .replace(STYLE_ATTR_RE, (_sFull: string, dq?: string, sq?: string, bare?: string) => {
           const clean = sanitizeCssDeclarations(dq ?? sq ?? bare ?? "", false);
           return clean ? ` style="${clean.replace(/"/g, "'")}"` : "";
+        })
+        .replace(GENERIC_ATTR_RE, (attrFull: string, _name: string, dq?: string, sq?: string, bare?: string) => {
+          const val = dq ?? sq ?? bare ?? "";
+          return containsUnsafeCssUrl(val, false) ? "" : attrFull;
         });
       return `<${tag}${safeAttrs}${selfClose}>`;
     },
@@ -821,6 +848,11 @@ function stripUnsafeSvgTagAttributes(rawSvg: string, rootId: string): string {
         .replace(STYLE_ATTR_RE, (_sFull: string, dq?: string, sq?: string, bare?: string) => {
           const clean = sanitizeCssDeclarations(dq ?? sq ?? bare ?? "", true);
           return clean ? ` style="${clean.replace(/"/g, "'")}"` : "";
+        })
+        .replace(GENERIC_ATTR_RE, (attrFull: string, attrName: string, dq?: string, sq?: string, bare?: string) => {
+          if (attrName.toLowerCase() === "style") return attrFull;
+          const val = dq ?? sq ?? bare ?? "";
+          return containsUnsafeCssUrl(val, true) ? "" : attrFull;
         });
       return `<${tagName}${cleanedAttrs}${selfClose}>`;
     },
@@ -898,6 +930,10 @@ export function sanitizeAndValidateMermaidSvg(
               const safeInline = sanitizeCssDeclarations(attr.value, false);
               if (safeInline) el.setAttribute("style", safeInline);
               else el.removeAttribute("style");
+              continue;
+            }
+            if (containsUnsafeCssUrl(attr.value, false)) {
+              el.removeAttribute(attr.name);
             }
           }
           continue;
@@ -935,6 +971,12 @@ export function sanitizeAndValidateMermaidSvg(
             const safeInline = sanitizeCssDeclarations(attr.value, true);
             if (safeInline) el.setAttribute("style", safeInline);
             else el.removeAttribute("style");
+            continue;
+          }
+          // Block external / unclosed `url(...)` on ALL SVG presentation attributes
+          // (`fill`, `stroke`, `filter`, `clip-path`, `mask`, `marker*`, `cursor`, `shape-*`, etc.).
+          if (containsUnsafeCssUrl(attr.value, true)) {
+            el.removeAttribute(attr.name);
           }
         }
       }

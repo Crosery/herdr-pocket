@@ -587,7 +587,9 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
       "body { display: none !important; }",
       "* { opacity: 0 !important; }",
       ".exfil { background: url(https://evil.invalid/bg.png); }",
+      ".unclosed-in-rule { background-image: url(https://evil.invalid/unclosed-style-rule }",
       ".ok-node { fill: #2563EB; }",
+      ".unclosed-eof { background-image: url(https://evil.invalid/unclosed-style-eof",
       "</style>",
       "<script>window.__PWN = 1;</script>",
       '<g onclick="alert(1)" onload="evil()">',
@@ -600,7 +602,9 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
       '<a href="https://example.com"><set attributeName="href" to="javascript:alert(7)"/><animate attributeName="opacity" to="0"/></a>',
       '<feImage href="https://evil.invalid/fe.png"/>',
       '<image href="https://evil.invalid/img.png"/>',
-      '<foreignObject width="120" height="40"><img src="https://evil.invalid/fo.png"/><div style="background:url(https://evil.invalid/fo-bg);color:#111"><b>安全文本</b></div><style>body{visibility:hidden}</style></foreignObject>',
+      '<rect filter="url(https://evil.invalid/f.svg#f)" mask="url(https://evil.invalid/m.svg#m)" clip-path="url(https://evil.invalid/c.svg#c)" fill="url(https://evil.invalid/g.svg#g)" stroke="url(https://evil.invalid/unclosed"/>',
+      '<rect id="safe-grad-rect" fill="url(#safe-grad)" marker-end="url(#safe-arrow)"/>',
+      '<foreignObject width="120" height="40"><img src="https://evil.invalid/fo.png"/><div style="background:url(https://evil.invalid/fo-bg);color:#111"><b>安全文本</b></div><div style="background-image:url(https://evil.invalid/atk2a-unclosed-fo"><span>去外联</span></div><style>body{visibility:hidden}</style></foreignObject>',
       "</g>",
       "<text><tspan>Retry onError=fallback</tspan></text>",
       '<iframe src="https://evil.invalid"></iframe>',
@@ -619,6 +623,8 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
     assert.doesNotMatch(sanitized.svg, /\bbody\s*\{/i);
     assert.ok(sanitized.svg.includes("#mmd-sec-1 .ok-node"), "safe SVG CSS rules must be scoped under root SVG id");
     assert.ok(sanitized.svg.includes('href="#internal-marker"'), "same-document <use href='#id'> must remain permitted");
+    assert.ok(sanitized.svg.includes('fill="url(#safe-grad)"'), "same-document presentation fill='url(#id)' must remain permitted");
+    assert.ok(sanitized.svg.includes('marker-end="url(#safe-arrow)"'), "same-document marker-end='url(#id)' must remain permitted");
     assert.ok(sanitized.svg.includes("<b>安全文本</b>"), "safe plain-text formatting inside <foreignObject> must remain");
     assert.ok(sanitized.svg.includes("<tspan>Retry onError=fallback</tspan>"), "legitimate SVG text containing onError= must remain intact");
     assert.equal(sanitized.width, 200);
@@ -1258,11 +1264,13 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
       const leakOrigin = `http://127.0.0.1:${ephemeralPort}`;
       const adversarialRawSvg = [
         '<svg id="adv-svg-1" viewBox="0 0 240 120">',
+        "<defs><linearGradient id=\"safe-grad\"><stop offset=\"0%\" stop-color=\"#2563EB\"/></linearGradient></defs>",
         "<style>",
         `@import url("${leakOrigin}/__leak_import.css");`,
         "body { display: none !important; }",
         "* { visibility: hidden !important; }",
         `.exfil { background: url(${leakOrigin}/__leak_css_url.png); }`,
+        `.unclosed-css { background-image: url(${leakOrigin}/__leak_unclosed_style`,
         ".safe-bar { fill: #2563EB; }",
         "</style>",
         '<a href="data:text/html,<script>window.__XSS_PWNED=11</script>">d1</a>',
@@ -1272,7 +1280,9 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
         '<a href="https://example.com"><set attributeName="href" to="javascript:window.__XSS_PWNED=14"/></a>',
         `<feImage href="${leakOrigin}/__leak_feimage.png"/>`,
         `<image href="${leakOrigin}/__leak_image.png"/>`,
-        `<foreignObject width="120" height="40"><img src="${leakOrigin}/__leak_fo_img.png" onerror="window.__XSS_PWNED=15"/><div style="background:url(${leakOrigin}/__leak_fo_style.png)"><span>保留文字</span></div><style>body{display:none!important}</style></foreignObject>`,
+        `<rect filter="url(${leakOrigin}/__leak_filter.svg#f)" mask="url(${leakOrigin}/__leak_mask.svg#m)" clip-path="url(${leakOrigin}/__leak_clip.svg#c)" fill="url(${leakOrigin}/__leak_fill.svg#g)" stroke="url(${leakOrigin}/__leak_stroke_unclosed" width="40" height="20"/>`,
+        '<rect id="adv-safe-grad-rect" fill="url(#safe-grad)" width="40" height="20"/>',
+        `<foreignObject width="120" height="40"><img src="${leakOrigin}/__leak_fo_img.png" onerror="window.__XSS_PWNED=15"/><div style="background:url(${leakOrigin}/__leak_fo_style.png)"><span>保留文字</span></div><div style="background-image:url(${leakOrigin}/__leak_atk2a_unclosed_fo"><span>未闭合外联拦截</span></div><style>body{display:none!important}</style></foreignObject>`,
         '<rect class="safe-bar" width="40" height="20"/>',
         "</svg>",
       ].join("");
@@ -1284,10 +1294,12 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
         pwned: number;
         forbiddenNodes: number;
         hasDataUri: boolean;
+        safeGradPreserved: boolean;
+        hasLeakUrlInSvg: boolean;
       }>(`(() => {
         window.__XSS_PWNED = 0;
         const res = window.__MERMAID_HARNESS__.sanitizeSvg(${JSON.stringify(adversarialRawSvg)});
-        if (!res) return { sanitizedOk: false, bodyDisplay: "", bodyVisibility: "", pwned: -1, forbiddenNodes: -1, hasDataUri: true };
+        if (!res) return { sanitizedOk: false, bodyDisplay: "", bodyVisibility: "", pwned: -1, forbiddenNodes: -1, hasDataUri: true, safeGradPreserved: false, hasLeakUrlInSvg: true };
         const host = document.createElement("div");
         host.id = "adv-svg-mount";
         host.innerHTML = res.svg;
@@ -1295,6 +1307,7 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
         const cs = getComputedStyle(document.body);
         const forbiddenNodes = host.querySelectorAll("script,set,animate,animateMotion,animateTransform,handler,feImage,image,img,iframe,object,embed").length;
         const hasDataUri = /data\\s*:/i.test(res.svg);
+        const safeGradRect = host.querySelector("#adv-safe-grad-rect");
         const out = {
           sanitizedOk: true,
           bodyDisplay: cs.display,
@@ -1302,10 +1315,12 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
           pwned: window.__XSS_PWNED,
           forbiddenNodes,
           hasDataUri,
+          safeGradPreserved: safeGradRect?.getAttribute("fill") === "url(#safe-grad)",
+          hasLeakUrlInSvg: res.svg.includes("__leak_"),
         };
         return out;
       })()`);
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 150));
       await browser.eval(`document.getElementById("adv-svg-mount")?.remove()`);
       assert.equal(advBrowserAudit.sanitizedOk, true);
       assert.notEqual(advBrowserAudit.bodyDisplay, "none", "Host document.body must NOT be hidden by SVG <style>");
@@ -1313,6 +1328,8 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
       assert.equal(advBrowserAudit.pwned, 0, "Zero adversarial XSS execution allowed");
       assert.equal(advBrowserAudit.forbiddenNodes, 0, "Zero SMIL/feImage/image/img/script elements allowed");
       assert.equal(advBrowserAudit.hasDataUri, false, "Zero data: URIs allowed in sanitized SVG");
+      assert.equal(advBrowserAudit.safeGradPreserved, true, "Safe same-document fill='url(#safe-grad)' must remain intact");
+      assert.equal(advBrowserAudit.hasLeakUrlInSvg, false, "Zero external leak URLs (closed or unclosed) may survive in SVG");
       assert.deepEqual(leakRequests, [], `Zero outbound leak requests allowed, got: ${JSON.stringify(leakRequests)}`);
 
       // =====================================================================
