@@ -156,6 +156,33 @@ export function detectPlatform(): PlatformKind {
   return isTauri() ? "macos" : "web";
 }
 
+/**
+ * Identifies Linux WebKit2GTK runtime (Tauri Linux desktop WebView or non-Chromium WebKit on Linux)
+ * so CSS can apply paint containment and low-frequency animation budgets without affecting macOS/Windows.
+ */
+export function isLinuxWebKitPlatform(
+  platform: PlatformKind = detectPlatform(),
+  tauri: boolean = isTauri(),
+  userAgent: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): boolean {
+  if (platform !== "linux") return false;
+  if (tauri) return true;
+  const ua = userAgent.toLowerCase();
+  return ua.includes("applewebkit") && !ua.includes("chrome") && !ua.includes("chromium") && !ua.includes("edg");
+}
+
+/**
+ * Resolves the root `html[data-platform]` attribute value, tagging Linux WebKit2GTK explicitly
+ * as `"linux-webkit"` while preserving all other `detectPlatform()` values unchanged.
+ */
+export function resolveDocumentPlatformAttr(
+  platform: PlatformKind = detectPlatform(),
+  tauri: boolean = isTauri(),
+  userAgent: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  return isLinuxWebKitPlatform(platform, tauri, userAgent) ? "linux-webkit" : platform;
+}
+
 export function defaultDeviceName(): string {
   const harmonyName = window.PocketHarmony?.deviceName?.();
   if (harmonyName && harmonyName.trim()) return harmonyName.trim().slice(0, 40);

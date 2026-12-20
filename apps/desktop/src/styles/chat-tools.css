@@ -192,11 +192,14 @@
 }
 
 .act-spin {
+  display: inline-block;
+  flex-shrink: 0;
   width: 12px;
   height: 12px;
   border-radius: 50%;
   border: 1.8px solid color-mix(in srgb, var(--primary) 24%, transparent);
   border-top-color: var(--primary);
+  contain: layout paint style;
   animation: act-spin 0.8s linear infinite;
 }
 
@@ -825,6 +828,9 @@
   flex-shrink: 0;
   align-items: center;
   gap: 3px;
+  padding: 3px 1px;
+  margin: -3px -1px;
+  contain: layout paint style;
 }
 
 .chat-typing-dots span {
@@ -1281,6 +1287,7 @@
   height: 6px;
   border-radius: 50%;
   background: var(--primary);
+  contain: layout paint style;
   animation: pulseDot 1.6s ease-in-out infinite;
 }
 
@@ -1452,6 +1459,7 @@
 }
 
 .sub-pop-refresh svg.spin {
+  contain: layout paint style;
   animation: act-spin 0.8s linear infinite;
 }
 
@@ -1657,6 +1665,7 @@
   height: 6px;
   border-radius: 50%;
   background: var(--mint-text);
+  contain: layout paint style;
   animation: pulseDot 2s ease-in-out infinite;
 }
 
@@ -1714,6 +1723,7 @@
 }
 
 .port-pop-refresh svg.spin {
+  contain: layout paint style;
   animation: act-spin 0.8s linear infinite;
 }
 
@@ -2955,10 +2965,11 @@
   transform: scale(1.04);
 }
 
-/* Cosmic violet particle nebula when `持续 (persistent)` is active */
+/* Cosmic violet particle nebula when `持续 (persistent)` is active:
+   compositor-only transform/opacity sheen on ::before (zero non-composited background-position repaints). */
 @keyframes effortCosmicShift {
-  0%, 100% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
+  0%, 100% { transform: translate3d(-50%, 0, 0); opacity: 0.72; }
+  50% { transform: translate3d(0%, 0, 0); opacity: 1; }
 }
 
 @keyframes effortStarTwinkle {
@@ -2968,9 +2979,24 @@
 
 .effort-slider-track.is-cosmic {
   background: linear-gradient(100deg, #271058, #5b21b6 42%, #7c3aed 68%, #3b1778 100%);
-  background-size: 200% 200%;
-  animation: effortCosmicShift 6s ease-in-out infinite;
+  contain: layout paint style;
   box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.14), 0 4px 14px rgba(91, 33, 182, 0.32);
+}
+
+.effort-slider-track.is-cosmic::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 200%;
+  pointer-events: none;
+  background: linear-gradient(
+    100deg,
+    transparent 0%,
+    rgba(167, 139, 250, 0.28) 38%,
+    rgba(124, 58, 237, 0.22) 62%,
+    transparent 100%
+  );
+  animation: effortCosmicShift 6s ease-in-out infinite;
 }
 
 .effort-cosmic-stars {
@@ -2978,6 +3004,7 @@
   inset: 0;
   pointer-events: none;
   overflow: hidden;
+  contain: layout paint style;
 }
 
 .effort-cosmic-star {
@@ -2985,6 +3012,7 @@
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 0 4px rgba(255, 255, 255, 0.85);
+  contain: layout paint style;
   animation: effortStarTwinkle 2.8s ease-in-out infinite;
 }
 
@@ -2998,15 +3026,19 @@
   left: calc(100% - 14px);
 }
 
-html[data-app-focused="false"] .effort-slider-track.is-cosmic,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .effort-slider-track.is-cosmic,
+html[data-platform="linux-webkit"] .effort-slider-track.is-cosmic::before,
+html[data-platform="linux-webkit"] .effort-cosmic-star,
+html[data-app-focused="false"] .effort-slider-track.is-cosmic::before,
+:root[data-window-inactive="true"] .effort-slider-track.is-cosmic::before,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle], [data-window-hidden="1"], [data-window-idle="1"]) .effort-slider-track.is-cosmic::before,
 html[data-app-focused="false"] .effort-cosmic-star,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .effort-cosmic-star {
+:root[data-window-inactive="true"] .effort-cosmic-star,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle], [data-window-hidden="1"], [data-window-idle="1"]) .effort-cosmic-star {
   animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .effort-slider-track.is-cosmic,
+  .effort-slider-track.is-cosmic::before,
   .effort-cosmic-star {
     animation: none !important;
   }
@@ -4263,6 +4295,7 @@ html[data-app-focused="false"] .effort-cosmic-star,
   height: 5px;
   border-radius: 50%;
   background: var(--primary);
+  contain: layout paint style;
   animation: pulseDot 1.6s ease-in-out infinite;
 }
 
@@ -4501,6 +4534,24 @@ html[data-app-focused="false"] .effort-cosmic-star,
   animation: none !important;
 }
 
+/* Linux WebKit2GTK low-frequency cadence (cuts Cairo rasterization & minor page faults while
+   keeping active ChatUI working feedback readable). Pause/detach completely when inactive. */
+html[data-platform="linux-webkit"] .act-spin,
+html[data-platform="linux-webkit"] .sub-pop-refresh svg.spin,
+html[data-platform="linux-webkit"] .port-pop-refresh svg.spin {
+  animation: act-spin 1.2s steps(12, end) infinite;
+}
+
+html[data-platform="linux-webkit"] .chat-typing-dots span {
+  animation: pkDotPulse 1.8s steps(6, end) infinite;
+}
+
+html[data-platform="linux-webkit"] .sub-cat-dot,
+html[data-platform="linux-webkit"] .port-pill-dot,
+html[data-platform="linux-webkit"] .inst-ic-dot {
+  animation: none;
+}
+
 :root[data-window-idle="1"] .act-spin,
 :root[data-window-idle="1"] .chat-typing-dots span,
 :root[data-window-idle="1"] .sub-cat-dot,
@@ -4508,9 +4559,26 @@ html[data-app-focused="false"] .effort-cosmic-star,
 :root[data-window-idle="1"] .port-pill-dot,
 :root[data-window-idle="1"] .port-pop-refresh svg.spin,
 :root[data-window-idle="1"] .inst-ic-dot,
+:root[data-window-inactive="true"] .act-spin,
+:root[data-window-inactive="true"] .chat-typing-dots span,
+:root[data-window-inactive="true"] .sub-cat-dot,
+:root[data-window-inactive="true"] .sub-pop-refresh svg.spin,
+:root[data-window-inactive="true"] .port-pill-dot,
+:root[data-window-inactive="true"] .port-pop-refresh svg.spin,
+:root[data-window-inactive="true"] .inst-ic-dot,
 :root[data-app-focused="false"] .act-spin,
 :root[data-app-focused="false"] .chat-typing-dots span {
   animation-play-state: paused !important;
+}
+
+html[data-platform="linux-webkit"][data-window-inactive="true"] .act-spin,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .chat-typing-dots span,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .sub-cat-dot,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .sub-pop-refresh svg.spin,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .port-pill-dot,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .port-pop-refresh svg.spin,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
+  animation: none !important;
 }
 
 .peer-row {

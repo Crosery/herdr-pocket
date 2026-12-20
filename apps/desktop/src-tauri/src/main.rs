@@ -2,15 +2,36 @@
 
 fn main() {
     // On Linux/glibc, WebKit2GTK's WebKitWebProcess retains freed multi-megabyte buffers inside
-    // its ptmalloc2 [heap] arena unless MALLOC_MMAP_THRESHOLD_ is lowered so large allocations
-    // return directly to the OS via munmap (Issue #40). Respect any explicit user override.
+    // its ptmalloc2 [heap] arena unless MALLOC_MMAP_THRESHOLD_ is bounded so multi-MB allocations
+    // return directly to the OS via munmap (Issue #40). Raising the default from 64 KiB to 1 MiB
+    // (1_048_576 bytes, Issue #98) lets 64 KiB–1 MiB WebKit2GTK Cairo frame/tile buffers reuse
+    // the hot heap arena without 130k–140k minor page faults/sec. Respect explicit overrides and
+    // HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE.
     #[cfg(target_os = "linux")]
     {
+        use herdr_pocket_desktop_lib::linux_env::{
+            collect_current_linux_webkit_env_warnings, resolve_linux_malloc_mmap_threshold,
+            ENV_DISABLE_LINUX_MALLOC_TUNE, ENV_MALLOC_MMAP_THRESHOLD,
+        };
         sanitize_appimage_gtk_environment();
-        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none()
-            && std::env::var_os("HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE").is_none()
-        {
-            std::env::set_var("MALLOC_MMAP_THRESHOLD_", "65536");
+        let existing_mmap = std::env::var(ENV_MALLOC_MMAP_THRESHOLD).ok();
+        let disable_tune = std::env::var(ENV_DISABLE_LINUX_MALLOC_TUNE).ok();
+        if let Some(threshold_bytes) = resolve_linux_malloc_mmap_threshold(
+            existing_mmap.as_deref(),
+            disable_tune.as_deref(),
+        ) {
+            std::env::set_var("MALLOC_MMAP_THRESHOLD_", threshold_bytes.to_string());
+        }
+        // Warn early on stderr when obsolete Issue #40 aggressive wrapper variables are present;
+        // structured telemetry and Settings warnings are also emitted in `resources.rs`.
+        for warning in collect_current_linux_webkit_env_warnings() {
+            eprintln!(
+                "[herdr-pocket][linux-env][{}] {}={}: {}",
+                warning.code,
+                warning.env_var,
+                warning.detected_value,
+                warning.to_user_message()
+            );
         }
         // AppImage's linuxdeploy-plugin-gtk hook forces `GTK_THEME=Adwaita:light` unconditionally
         // (exposing a bare `#F6F5F4` background during WebView init/reload). Allow an explicit

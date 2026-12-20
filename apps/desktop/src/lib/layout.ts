@@ -153,8 +153,13 @@ export function attachWindowBlurAttribute(
 ): () => void {
   const root = doc.documentElement;
   const apply = (blurred: boolean) => {
-    if (blurred) root.setAttribute("data-blurred", "");
-    else root.removeAttribute("data-blurred");
+    if (blurred) {
+      root.setAttribute("data-blurred", "");
+      root.setAttribute("data-window-inactive", "true");
+    } else {
+      root.removeAttribute("data-blurred");
+      root.removeAttribute("data-window-inactive");
+    }
   };
   const sync = () => {
     apply(Boolean(doc.hidden) || !doc.hasFocus());

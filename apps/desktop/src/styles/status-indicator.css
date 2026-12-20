@@ -91,6 +91,7 @@
   flex: none;
   vertical-align: middle;
   line-height: 1;
+  contain: layout paint style;
 }
 
 .si-root.v3-spinner {
@@ -312,8 +313,8 @@
 
 .si-beacon-ping {
   position: absolute;
-  width: 12px;
-  height: 12px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: var(--si-beacon-ping);
   animation: si-beacon-ripple 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
@@ -330,12 +331,12 @@
 
 @keyframes si-beacon-ripple {
   0% {
-    transform: scale(0.75);
+    transform: scale(0.85);
     opacity: 0.85;
   }
   75%,
   100% {
-    transform: scale(1.65);
+    transform: scale(1.55);
     opacity: 0;
   }
 }
@@ -577,6 +578,20 @@
     animation-play-state: paused !important;
     animation: none !important;
   }
+}
+
+/* Linux WebKit2GTK: step down working-indicator framerate to prevent Cairo tile churn, and detach
+   working animations completely while the window is inactive/backgrounded (Issue #98). */
+html[data-platform="linux-webkit"] .si-root.si-work * {
+  animation-duration: 2.2s;
+  animation-timing-function: steps(8, end);
+}
+
+html[data-platform="linux-webkit"][data-window-inactive="true"] .si-root.si-work,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .si-root.si-work *,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .v3-status-working,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .v3-status-working * {
+  animation: none !important;
 }
 
 /* ============================================================================

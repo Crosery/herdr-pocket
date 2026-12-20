@@ -375,6 +375,14 @@ html[data-app-focused="false"] .t3-thought-detail.is-streaming,
   animation: none !important;
 }
 
+html[data-platform="linux-webkit"] .t3-work-title.is-streaming,
+html[data-platform="linux-webkit"] .t3-inline-think-title.is-streaming,
+html[data-platform="linux-webkit"] .t3-work-preview.is-streaming,
+html[data-platform="linux-webkit"] .t3-live-shine,
+:root[data-window-inactive="true"] .t3-work-title.is-streaming,
+:root[data-window-inactive="true"] .t3-inline-think-title.is-streaming,
+:root[data-window-inactive="true"] .t3-work-preview.is-streaming,
+:root[data-window-inactive="true"] .t3-live-shine,
 html[data-app-focused="false"] .t3-work-title.is-streaming,
 html[data-app-focused="false"] .t3-inline-think-title.is-streaming,
 html[data-app-focused="false"] .t3-work-preview.is-streaming,

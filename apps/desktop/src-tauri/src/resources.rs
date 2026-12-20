@@ -103,8 +103,24 @@ pub struct Usage {
     pub cache_bytes: u64,
     pub browser_data_bytes: u64,
     pub window_visible: bool,
-    /// Chinese, for Settings: memory over `resources.memoryWarnMb`, free disk under `resources.diskWarnGb`.
+    /// Chinese, for Settings: memory over `resources.memoryWarnMb`, free disk under `resources.diskWarnGb`,
+    /// and any obsolete Linux WebKit2GTK / glibc wrapper env var warnings (#98).
     pub warnings: Vec<String>,
+    /// Structured Linux WebKit2GTK / glibc legacy wrapper env var diagnostics (#98).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub linux_env_warnings: Vec<crate::linux_env::LegacyLinuxWebKitEnvWarning>,
+}
+
+/// Appends formatted Chinese guidance for any detected legacy Linux WebKit2GTK / glibc env vars
+/// into `warnings` so Settings and diagnostic snapshots surface actionable remediation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn append_linux_env_warnings(
+    warnings: &mut Vec<String>,
+    env_warnings: &[crate::linux_env::LegacyLinuxWebKitEnvWarning],
+) {
+    for w in env_warnings {
+        warnings.push(w.to_user_message());
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1087,6 +1103,18 @@ fn usage_inner(
             ));
         }
     }
+    let linux_env_warnings = {
+        #[cfg(target_os = "linux")]
+        {
+            let found = crate::linux_env::collect_current_linux_webkit_env_warnings();
+            append_linux_env_warnings(&mut warnings, &found);
+            found
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    };
     let (log_bytes, cache_bytes, browser_data_bytes) = if include_dir_sizes {
         read_dir_sizes_cached(app)
     } else {
@@ -1106,6 +1134,7 @@ fn usage_inner(
         browser_data_bytes,
         window_visible: window_visible(),
         warnings,
+        linux_env_warnings,
     }
 }
 
@@ -1117,6 +1146,23 @@ const TELEMETRY_INTERVAL_SECS: u64 = 60;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 pub fn start_telemetry(app: AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let env_snap = crate::linux_env::collect_current_linux_webkit_env_snapshot();
+        if !env_snap.warnings.is_empty() {
+            crate::logging::warn(
+                "sys.resources",
+                &format!(
+                    "detected {} legacy Linux WebKit2GTK/glibc env var(s) causing high CPU or minor page faults",
+                    env_snap.warnings.len()
+                ),
+                serde_json::json!({
+                    "linuxWebkitEnv": env_snap,
+                    "nvidiaX11Recommendation": crate::linux_env::LINUX_NVIDIA_X11_DMABUF_ADVICE,
+                }),
+            );
+        }
+    }
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "macos")]
         refresh_macos_webview_pids_async(&app).await;
@@ -1159,18 +1205,27 @@ pub fn start_telemetry(app: AppHandle) {
                 .map(|b| b / BYTES_PER_MIB)
                 .unwrap_or(rss_mb);
             let wv_mb = u.process.webview_bytes.map(|b| b / BYTES_PER_MIB);
+            let mut pulse_payload = serde_json::json!({
+                "rssMb": rss_mb,
+                "footprintMb": footprint_mb,
+                "wvRssMb": wv_mb,
+                "cpuPct": u.cpu_percent,
+                "wakeupsPerSec": u.wakeups_per_sec,
+                "lowPower": u.low_power,
+                "windowVisible": u.window_visible,
+            });
+            if !u.linux_env_warnings.is_empty() {
+                if let Some(obj) = pulse_payload.as_object_mut() {
+                    obj.insert(
+                        "linuxEnvWarnings".into(),
+                        serde_json::to_value(&u.linux_env_warnings).unwrap_or(Value::Null),
+                    );
+                }
+            }
             crate::logging::info(
                 "sys.resources",
                 &format!("desktop pulse mem={}MB visible={}", footprint_mb, u.window_visible),
-                serde_json::json!({
-                    "rssMb": rss_mb,
-                    "footprintMb": footprint_mb,
-                    "wvRssMb": wv_mb,
-                    "cpuPct": u.cpu_percent,
-                    "wakeupsPerSec": u.wakeups_per_sec,
-                    "lowPower": u.low_power,
-                    "windowVisible": u.window_visible,
-                }),
+                pulse_payload,
             );
             if let Some(level) = classify_memory_pressure(wv_mb, footprint_mb) {
                 was_pressured = true;
@@ -1208,6 +1263,32 @@ pub fn start_telemetry(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_linux_env_warnings_formats_actionable_chinese_messages_and_noop_when_clean() {
+        let mut warnings = Vec::new();
+        let clean = crate::linux_env::detect_legacy_linux_webkit_env_warnings(
+            None,
+            None,
+            None,
+            Some("1048576"),
+            Some("1"),
+        );
+        append_linux_env_warnings(&mut warnings, &clean);
+        assert!(warnings.is_empty());
+
+        let legacy = crate::linux_env::detect_legacy_linux_webkit_env_warnings(
+            Some("1"),
+            Some("65536"),
+            Some("/tmp/libautotrim.so"),
+            Some("65536"),
+            None,
+        );
+        append_linux_env_warnings(&mut warnings, &legacy);
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings[0].contains("WEBKIT_DISABLE_DMABUF_RENDERER=1"));
+        assert!(warnings[3].contains("1048576"));
+    }
 
     #[test]
     fn low_power_rules() {

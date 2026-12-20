@@ -4737,6 +4737,7 @@ html[data-app-focused="false"] .asst-think-pill,
   border-top-color: var(--ink);
   display: inline-block;
   flex: none;
+  contain: layout paint style;
 }
 
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-step-spinner {
@@ -4778,6 +4779,7 @@ html[data-app-focused="false"] .asst-think-pill,
   opacity: 0.72;
   display: inline-block;
   flex: none;
+  contain: layout paint style;
 }
 
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-planning-dot {
@@ -4837,6 +4839,7 @@ html[data-app-focused="false"] .asst-think-pill,
   border-top-color: var(--ink);
   display: inline-block;
   flex: none;
+  contain: layout paint style;
 }
 
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-indicator {
@@ -4863,6 +4866,29 @@ html[data-app-focused="false"] .asst-think-pill,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-phase {
   color: var(--muted);
   opacity: 1;
+}
+
+/* Linux WebKit2GTK low-frequency stepped cadence & inactive shutdown for assistant live progress (#98). */
+html[data-platform="linux-webkit"]:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]):not([data-window-inactive="true"]) .asst-step-spinner,
+html[data-platform="linux-webkit"]:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]):not([data-window-inactive="true"]) .asst-live-turn-indicator {
+  animation: asst-step-spin 1.3s steps(12, end) infinite;
+}
+
+html[data-platform="linux-webkit"]:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]):not([data-window-inactive="true"]) .asst-exec-planning-dot,
+html[data-platform="linux-webkit"]:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]):not([data-window-inactive="true"]) .asst-thinking-lead-ic.is-streaming {
+  animation-duration: 2.4s;
+  animation-timing-function: steps(4, end);
+}
+
+:root[data-window-inactive="true"] .asst-thinking-lead-ic.is-streaming,
+:root[data-window-inactive="true"] .asst-step-spinner,
+:root[data-window-inactive="true"] .asst-exec-planning-dot,
+:root[data-window-inactive="true"] .asst-live-turn-indicator,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-thinking-lead-ic.is-streaming,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-step-spinner,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-exec-planning-dot,
+html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-indicator {
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

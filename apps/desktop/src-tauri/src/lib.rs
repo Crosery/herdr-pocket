@@ -19,6 +19,7 @@ pub mod diagnostics;
 mod drag_paths;
 pub mod energy;
 mod fonts;
+pub mod linux_env;
 mod local_btw;
 pub mod local_media;
 mod local_models;
