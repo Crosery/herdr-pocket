@@ -1,0 +1,695 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, test } from "node:test";
+import {
+  configKeySpec,
+  type Agent,
+  type SyncedUiStatePatchV1,
+  type SyncedUiStateV1,
+} from "@herdr-pocket/protocol";
+import {
+  AUTO_CHAT_UNDO_TOAST_DURATION_MS,
+  autoChatSwitchController,
+  buildAutoChatSwitchTelemetry,
+  createAutoChatSwitchController,
+  isAgentDeterministicallyReadyForAutoChat,
+  isBareShellAgent,
+  isForegroundWindowFocused,
+  resetAutoChatSwitchControllerForTest,
+  type AutoChatAgentSnapshot,
+  type AutoChatEvalInput,
+} from "../src/lib/autoChatSwitchController.ts";
+import { flushLogsNow, logAction, logStore } from "../src/lib/log.ts";
+import { liveStore } from "../src/lib/store.ts";
+import {
+  applyRemoteUiState,
+  clearSyncedUiStateForTest,
+  flushPendingUiStatePatch,
+  setUiStateSyncTransport,
+  syncedUiStateStore,
+  withoutOutboundUiStateSync,
+} from "../src/lib/uiStateSync.ts";
+import { shouldAutoSwitchShellToChat } from "../src/shell/agentInfo.ts";
+import {
+  applySyncedAgentViewModes,
+  openAgentTab,
+  setPaneAgentMode,
+  shellStore,
+  tabLeaves,
+} from "../src/shell/shellStore.ts";
+import { assertProperty, makeGen } from "../../../tests/_pbt.ts";
+
+function makeAgent(
+  overrides: Partial<Agent> & { key?: string; exitedToShell?: boolean; dormant?: boolean } = {},
+): Agent & { exitedToShell?: boolean; dormant?: boolean } {
+  const key = overrides.key ?? "host-a/hc:t5bt";
+  return {
+    key,
+    deviceId: key.split("/")[0] ?? "host-a",
+    source: "hc",
+    localId: key.split(":")[1] ?? "t5bt",
+    harness: "claude-code",
+    title: "Claude Code",
+    cwd: "/workspace/demo",
+    status: "idle",
+    isShell: false,
+    programPid: 4201,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+function foregroundInput(
+  agent: AutoChatAgentSnapshot,
+  overrides: Partial<AutoChatEvalInput> = {},
+): AutoChatEvalInput {
+  return {
+    agentKey: agent.key,
+    agent,
+    autoSwitchEnabled: true,
+    currentMode: "term",
+    paneVisible: true,
+    tabActive: true,
+    paneFocused: true,
+    documentVisible: true,
+    windowFocused: true,
+    ...overrides,
+  };
+}
+
+function getPaneMode(tabId: string, leafId: string): "chat" | "term" | undefined {
+  const tab = shellStore.get().tabs.find((t) => t.id === tabId);
+  if (!tab) return undefined;
+  const leaf = tabLeaves(tab).find((l) => l.id === leafId);
+  return leaf?.content.kind === "agent" ? leaf.content.mode : undefined;
+}
+
+afterEach(() => {
+  resetAutoChatSwitchControllerForTest();
+  setUiStateSyncTransport(null);
+  clearSyncedUiStateForTest();
+  flushLogsNow();
+  logStore.set({ entries: [] });
+  liveStore.set({
+    hasSnapshot: false,
+    agents: {},
+    spaces: {},
+  });
+  shellStore.set({
+    tabs: [],
+    active: null,
+    selectedSpace: null,
+    activeBySpace: {},
+    navHistoryBySpace: {},
+    workbenchMode: "work",
+    settings: null,
+  });
+});
+
+describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controller", () => {
+  test("1. 11:08 incident replay: 10x blocked/idle/interaction/subscreen jitter on existing running agent triggers 0 auto-switches and 0 outbound PATCHes", async () => {
+    const sentPatches: SyncedUiStatePatchV1[] = [];
+    setUiStateSyncTransport({
+      isMockServer: () => false,
+      getAuth: () => ({ server: "https://pocket.example.com", token: "tok-incident", deviceId: "win-bg" }),
+      fetchUiState: async () => ({ version: 1, rev: 1, updatedAt: 1 }),
+      patchUiState: async (_s, _t, patch) => {
+        sentPatches.push(patch);
+        return { version: 1, rev: sentPatches.length + 1, updatedAt: Date.now() };
+      },
+    });
+
+    const baseAgent = makeAgent({
+      key: "host-a/hc:t5bt",
+      harness: "claude-code",
+      programPid: 7788,
+      sessionKey: undefined,
+      turn: 0,
+      status: "idle",
+    });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [baseAgent] }, spaces: {} });
+    openAgentTab(baseAgent.key, "term");
+    await flushPendingUiStatePatch();
+    sentPatches.length = 0;
+    const tab = shellStore.get().tabs[0]!;
+    const leaf = tabLeaves(tab)[0]!;
+
+    // Simulate background window + foreground window both observing 10 cycles of blocked/interaction/subscreen <-> idle
+    const bgCtrl = createAutoChatSwitchController();
+    const fgCtrl = createAutoChatSwitchController();
+    let switchCount = 0;
+
+    for (let i = 0; i < 10; i++) {
+      const jitterStates: AutoChatAgentSnapshot[] = [
+        makeAgent({
+          key: baseAgent.key,
+          programPid: 7788,
+          status: "blocked",
+          interaction: { kind: "permission", prompt: "Allow command?", source: "terminal" },
+        }),
+        makeAgent({
+          key: baseAgent.key,
+          programPid: 7788,
+          status: "idle",
+          subscreen: "model-picker",
+        }),
+        makeAgent({
+          key: baseAgent.key,
+          programPid: 7788,
+          status: "idle",
+          sessionKey: i >= 5 ? "claude:sess-existing" : undefined,
+          turn: i >= 5 ? 2 : 0,
+        }),
+      ];
+
+      for (const snap of jitterStates) {
+        const bgDec = bgCtrl.evaluate(
+          foregroundInput(snap, { documentVisible: false, windowFocused: false }),
+        );
+        const fgDec = fgCtrl.evaluate(foregroundInput(snap));
+        if (bgDec.action === "switch_to_chat" || fgDec.action === "switch_to_chat") {
+          switchCount += 1;
+        }
+      }
+    }
+
+    await flushPendingUiStatePatch();
+    assert.equal(switchCount, 0, "Existing running agent jitter must NEVER arm or trigger auto-switch");
+    assert.equal(getPaneMode(tab.id, leaf.id), "term");
+    assert.equal(sentPatches.length, 0, "Zero outbound PATCH /v1/ui-state may be emitted");
+  });
+
+  test("2. Background hidden / unfocused window combinations: 0 triggers and 0 PATCH /v1/ui-state across all non-foreground states", async () => {
+    const sentPatches: SyncedUiStatePatchV1[] = [];
+    setUiStateSyncTransport({
+      isMockServer: () => false,
+      getAuth: () => ({ server: "https://pocket.example.com", token: "tok-bg", deviceId: "mac-bg" }),
+      fetchUiState: async () => ({ version: 1, rev: 1, updatedAt: 1 }),
+      patchUiState: async (_s, _t, patch) => {
+        sentPatches.push(patch);
+        return { version: 1, rev: sentPatches.length + 1, updatedAt: Date.now() };
+      },
+    });
+
+    const nonForegroundCombos: Array<{
+      label: string;
+      flags: Partial<AutoChatEvalInput>;
+    }> = [
+      { label: "paneVisible=false", flags: { paneVisible: false } },
+      { label: "tabActive=false", flags: { tabActive: false } },
+      { label: "paneFocused=false", flags: { paneFocused: false } },
+      { label: "documentVisible=false (hidden)", flags: { documentVisible: false } },
+      { label: "windowFocused=false (blurred)", flags: { windowFocused: false } },
+      {
+        label: "all hidden & blurred",
+        flags: {
+          paneVisible: false,
+          tabActive: false,
+          paneFocused: false,
+          documentVisible: false,
+          windowFocused: false,
+        },
+      },
+    ];
+
+    for (const combo of nonForegroundCombos) {
+      // Subcase A: non-foreground from bare shell through agent ready
+      const ctrlA = createAutoChatSwitchController();
+      const shellSnap = makeAgent({ key: `host-a/hc:bg-a-${combo.label}`, isShell: true, harness: "zsh", programPid: undefined });
+      const readySnap = makeAgent({
+        key: shellSnap.key,
+        isShell: false,
+        harness: "claude-code",
+        programPid: 6101,
+        sessionKey: "claude:ready-bg",
+        turn: 1,
+      });
+      assert.equal(ctrlA.evaluate(foregroundInput(shellSnap, combo.flags)).action, "none");
+      const decA = ctrlA.evaluate(foregroundInput(readySnap, combo.flags));
+      assert.equal(decA.action, "none", `Subcase A (${combo.label}) must not switch`);
+
+      // Subcase B: armed in foreground, then window becomes hidden/unfocused before readiness arrives
+      const ctrlB = createAutoChatSwitchController();
+      const shellB = makeAgent({ key: `host-a/hc:bg-b-${combo.label}`, isShell: true, harness: "zsh", programPid: undefined });
+      const bootingB = makeAgent({
+        key: shellB.key,
+        isShell: false,
+        harness: "claude-code",
+        programPid: 6102,
+        sessionKey: undefined,
+        turn: 0,
+      });
+      const readyB = makeAgent({
+        key: shellB.key,
+        isShell: false,
+        harness: "claude-code",
+        programPid: 6102,
+        sessionKey: "claude:ready-b",
+        turn: 1,
+      });
+      assert.equal(ctrlB.evaluate(foregroundInput(shellB)).action, "none");
+      assert.equal(ctrlB.evaluate(foregroundInput(bootingB)).action, "none");
+      const decB = ctrlB.evaluate(foregroundInput(readyB, combo.flags));
+      assert.equal(decB.action, "none", `Subcase B (${combo.label}) must not switch while hidden/unfocused`);
+
+      // Even if window later regains foreground, it must NOT produce a delayed surprise hijack
+      const afterRefocus = ctrlB.evaluate(foregroundInput(readyB));
+      assert.equal(afterRefocus.action, "none", `Subcase B (${combo.label}) must stay disarmed after refocus`);
+    }
+
+    // Verify document visibility/focus helper directly
+    assert.deepEqual(isForegroundWindowFocused(null), {
+      documentVisible: false,
+      windowFocused: false,
+      isForeground: false,
+    });
+    assert.deepEqual(
+      isForegroundWindowFocused({ visibilityState: "hidden", hasFocus: () => true }),
+      { documentVisible: false, windowFocused: true, isForeground: false },
+    );
+    assert.deepEqual(
+      isForegroundWindowFocused({ visibilityState: "visible", hasFocus: () => false }),
+      { documentVisible: true, windowFocused: false, isForeground: false },
+    );
+    assert.deepEqual(
+      isForegroundWindowFocused({ visibilityState: "visible", hasFocus: () => true }),
+      { documentVisible: true, windowFocused: true, isForeground: true },
+    );
+
+    await flushPendingUiStatePatch();
+    assert.equal(sentPatches.length, 0);
+  });
+
+  test("3. Foreground bare-shell -> new agent switch is strictly local (0 agentViewModes, 0 defaultAgentViewMode, 0 PATCH) and One-Shot", async () => {
+    const sentPatches: SyncedUiStatePatchV1[] = [];
+    setUiStateSyncTransport({
+      isMockServer: () => false,
+      getAuth: () => ({ server: "https://pocket.example.com", token: "tok-fg", deviceId: "mac-fg" }),
+      fetchUiState: async () => ({ version: 1, rev: 1, updatedAt: 1 }),
+      patchUiState: async (_s, _t, patch) => {
+        sentPatches.push(patch);
+        return { version: 1, rev: sentPatches.length + 1, updatedAt: Date.now() };
+      },
+    });
+
+    const key = "host-a/hc:fg1";
+    const shellSnap = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined });
+    const readySnap = makeAgent({
+      key,
+      isShell: false,
+      harness: "claude-code",
+      programPid: 5101,
+      sessionKey: "claude:fg-sess-1",
+      turn: 1,
+    });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [shellSnap] }, spaces: {} });
+    openAgentTab(key, "term");
+    await flushPendingUiStatePatch();
+    sentPatches.length = 0;
+    const tab = shellStore.get().tabs[0]!;
+    const leaf = tabLeaves(tab)[0]!;
+
+    // 1. Observe bare shell
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(shellSnap)).action, "none");
+
+    // 2. Agent launches and becomes deterministically ready in foreground
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [readySnap] }, spaces: {} });
+    const decision = autoChatSwitchController.evaluate(foregroundInput(readySnap));
+    assert.equal(decision.action, "switch_to_chat");
+    assert.equal(shouldAutoSwitchShellToChat(false, true, true, "term"), true);
+
+    // Execute the exact production isolation path from ShellWork.tsx
+    withoutOutboundUiStateSync(() => {
+      setPaneAgentMode(tab.id, leaf.id, "chat");
+    });
+    await flushPendingUiStatePatch();
+
+    assert.equal(getPaneMode(tab.id, leaf.id), "chat", "Local pane switches to ChatUI");
+    assert.equal(
+      syncedUiStateStore.get().state.agentViewModes?.[key],
+      undefined,
+      "Auto-switch must NOT write agentViewModes",
+    );
+    assert.equal(
+      syncedUiStateStore.get().state.defaultAgentViewMode,
+      undefined,
+      "Auto-switch must NOT write defaultAgentViewMode",
+    );
+    assert.equal(sentPatches.length, 0, "Auto-switch must NOT emit PATCH /v1/ui-state");
+
+    // 3. One-shot invariant: same launch must NEVER trigger a second time even if evaluated in term mode
+    const secondEval = autoChatSwitchController.evaluate(foregroundInput(readySnap, { currentMode: "term" }));
+    assert.equal(secondEval.action, "none", "Same launch cycle must be strictly One-Shot");
+  });
+
+  test("4. Sticky manual-term lock per (agentKey, programPid) across manual click, Mod+E, remote sync, and undo toast; unlocks ONLY after bare shell + new programPid", async () => {
+    const key = "host-a/hc:lock1";
+    const shell1 = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined });
+    const agentPid1 = makeAgent({
+      key,
+      isShell: false,
+      harness: "claude-code",
+      programPid: 8101,
+      sessionKey: "claude:pid-8101",
+      turn: 1,
+    });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [shell1] }, spaces: {} });
+    openAgentTab(key, "term");
+    const tab = shellStore.get().tabs[0]!;
+    const leaf = tabLeaves(tab)[0]!;
+
+    // Bare shell -> launch PID 8101 -> auto-switches once
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(shell1)).action, "none");
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [agentPid1] }, spaces: {} });
+    const firstSwitch = autoChatSwitchController.evaluate(foregroundInput(agentPid1));
+    assert.equal(firstSwitch.action, "switch_to_chat");
+    withoutOutboundUiStateSync(() => {
+      setPaneAgentMode(tab.id, leaf.id, "chat");
+    });
+
+    // User clicks "切回终端" undo toast (or manual button / Mod+E) -> records sticky manualTermLock(key, 8101)
+    autoChatSwitchController.recordManualTermLock(key, firstSwitch.programPid);
+    setPaneAgentMode(tab.id, leaf.id, "term");
+    assert.equal(getPaneMode(tab.id, leaf.id), "term");
+    assert.equal(autoChatSwitchController.getState(key)?.manualTermLock?.programPid, 8101);
+
+    // Same PID jitter (blocked -> idle, subscreen, transient exitedToShell glitch with SAME PID 8101) -> 0 switches!
+    const blocked8101 = makeAgent({ key, programPid: 8101, status: "blocked", sessionKey: "claude:pid-8101", turn: 1 });
+    const glitchExit = makeAgent({ key, programPid: 8101, exitedToShell: true });
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(blocked8101)).action, "none");
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(agentPid1)).action, "none");
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(glitchExit)).action, "none");
+    assert.equal(
+      autoChatSwitchController.evaluate(foregroundInput(agentPid1)).action,
+      "none",
+      "Transient exitedToShell returning to the SAME programPid 8101 must remain locked",
+    );
+
+    // Also verify remote ui_state sync to "terminal" locks an armed launch via applySyncedAgentViewModes
+    const keySync = "host-a/hc:lock-sync";
+    const shellSync = makeAgent({ key: keySync, isShell: true, harness: "zsh", programPid: undefined });
+    const bootSync = makeAgent({ key: keySync, isShell: false, harness: "codex", programPid: 8202, sessionKey: undefined, turn: 0 });
+    const readySync = makeAgent({ key: keySync, isShell: false, harness: "codex", programPid: 8202, sessionKey: "codex:8202", turn: 1 });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [agentPid1, bootSync] }, spaces: {} });
+    openAgentTab(keySync, "term");
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(shellSync)).action, "none");
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(bootSync)).action, "none");
+    assert.equal(autoChatSwitchController.getState(keySync)?.armedFromBareShell, true);
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 12,
+        agentViewModes: { [keySync]: "terminal" },
+        updatedAt: 50_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    assert.equal(autoChatSwitchController.getState(keySync)?.manualTermLock?.programPid, 8202);
+    assert.equal(
+      autoChatSwitchController.evaluate(foregroundInput(readySync)).action,
+      "none",
+      "Remote sync to terminal must lock PID 8202 and prevent auto-switch back to ChatUI",
+    );
+
+    // Now on key (`lock1`): genuinely exit to bare shell AND start a brand-new programPid 8303 -> unlocks & fires ONCE!
+    const exitedShell = makeAgent({ key, isShell: false, harness: "claude-code", exitedToShell: true, programPid: undefined });
+    const newPidAgent = makeAgent({
+      key,
+      isShell: false,
+      harness: "codex",
+      programPid: 8303,
+      sessionKey: "codex:pid-8303",
+      turn: 1,
+    });
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(exitedShell)).action, "none");
+    const relaunchDecision = autoChatSwitchController.evaluate(foregroundInput(newPidAgent));
+    assert.equal(relaunchDecision.action, "switch_to_chat", "New launch with new programPid after real bare shell must fire once");
+    assert.equal(relaunchDecision.programPid, 8303);
+    assert.equal(
+      autoChatSwitchController.evaluate(foregroundInput(newPidAgent)).action,
+      "none",
+      "Relaunch switch is strictly One-Shot",
+    );
+  });
+
+  test("5. Terminal keyboard interaction disarms armed agent launch immediately, while typing launch command in bare shell does not", () => {
+    const ctrl = createAutoChatSwitchController();
+    const key = "host-a/hc:kbd1";
+    const bareShell = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined });
+    const booting = makeAgent({ key, isShell: false, harness: "claude-code", programPid: 9101, sessionKey: undefined, turn: 0 });
+    const ready = makeAgent({ key, isShell: false, harness: "claude-code", programPid: 9101, sessionKey: "claude:kbd-ready", turn: 1 });
+
+    // Typing `claude\r` while STILL in bare shell must NOT disarm the upcoming launch
+    assert.equal(ctrl.evaluate(foregroundInput(bareShell)).action, "none");
+    assert.equal(ctrl.notifyTerminalUserInput(key), false, "Bare-shell keystrokes must not disarm upcoming launch");
+
+    // Agent spawns -> armed
+    assert.equal(ctrl.evaluate(foregroundInput(booting)).action, "none");
+    assert.equal(ctrl.getState(key)?.armedFromBareShell, true);
+
+    // User types inside the launched agent terminal -> immediately disarms!
+    assert.equal(ctrl.notifyTerminalUserInput(key), true, "Post-launch terminal input must disarm immediately");
+    assert.equal(ctrl.getState(key)?.armedFromBareShell, false);
+
+    // Even when sessionKey binds and turn > 0, never steal the user's terminal
+    const afterReady = ctrl.evaluate(foregroundInput(ready));
+    assert.equal(afterReady.action, "none");
+    assert.equal(afterReady.reason, "terminal_user_input");
+  });
+
+  test("6. Deterministic readiness abolishes 1.8s blind jump: Uniflo harnesses with hasSessionKey=false && turn=0 stay in term past 10s/+24h until real sessionKey or turn > 0", () => {
+    const harnesses = ["claude-code", "codex", "codebuddy", "omp", "gemini"] as const;
+    for (const harness of harnesses) {
+      const ctrl = createAutoChatSwitchController();
+      const key = `host-a/hc:det-${harness}`;
+      const bareShell = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined });
+      assert.equal(ctrl.evaluate(foregroundInput(bareShell)).action, "none");
+
+      // Simulate 25 snapshots spanning > 10s and +24h clock jumps with hasSessionKey=false && turn=0
+      const offsetsMs = [0, 100, 500, 1_800, 2_500, 5_000, 10_000, 60_000, 86_400_000];
+      for (const dt of offsetsMs) {
+        const unbound = makeAgent({
+          key,
+          harness,
+          programPid: 9201,
+          sessionKey: undefined,
+          turn: 0,
+          status: "idle",
+          updatedAt: 1_700_000_000_000 + dt,
+        });
+        assert.equal(isAgentDeterministicallyReadyForAutoChat(unbound), false);
+        const dec = ctrl.evaluate(foregroundInput(unbound));
+        assert.equal(dec.action, "none", `${harness} at +${dt}ms with unbound session must NEVER blind-jump`);
+      }
+
+      // Blocked / interaction / subscreen with sessionKey must still NOT switch
+      const blockedWithKey = makeAgent({
+        key,
+        harness,
+        programPid: 9201,
+        sessionKey: `${harness}:bound-1`,
+        turn: 1,
+        status: "blocked",
+      });
+      assert.equal(ctrl.evaluate(foregroundInput(blockedWithKey)).action, "none");
+
+      const subscreenWithKey = makeAgent({
+        key,
+        harness,
+        programPid: 9201,
+        sessionKey: `${harness}:bound-1`,
+        turn: 1,
+        status: "idle",
+        subscreen: "trust-modal",
+      });
+      assert.equal(ctrl.evaluate(foregroundInput(subscreenWithKey)).action, "none");
+
+      // Real sessionKey bound (or turn > 0) cleanly without blockers -> switches ONCE!
+      const ready = makeAgent({
+        key,
+        harness,
+        programPid: 9201,
+        sessionKey: `${harness}:bound-1`,
+        turn: 0,
+        status: "idle",
+      });
+      const switched = ctrl.evaluate(foregroundInput(ready));
+      assert.equal(switched.action, "switch_to_chat", `${harness} should switch once sessionKey binds`);
+      assert.equal(switched.hasSessionKey, true);
+    }
+  });
+
+  test("7. Cold-start protection: opening an existing non-shell agent in term mode never auto-switches across repeated updates and time advances", () => {
+    const ctrl = createAutoChatSwitchController();
+    const key = "host-a/hc:cold-existing";
+    for (const dt of [0, 500, 2_000, 15_000, 3_600_000]) {
+      const existing = makeAgent({
+        key,
+        harness: "claude-code",
+        isShell: false,
+        programPid: 9301,
+        sessionKey: "claude:already-running",
+        turn: 4,
+        status: "idle",
+        updatedAt: 1_700_000_000_000 + dt,
+      });
+      const dec = ctrl.evaluate(foregroundInput(existing));
+      assert.equal(dec.action, "none");
+      assert.equal(dec.reason, "cold_start_non_shell");
+    }
+  });
+
+  test("8. Telemetry fields and settings copy alignment (zero banned words, full ui.auto_chat_switch fields)", async () => {
+    const ctrl = createAutoChatSwitchController();
+    const key = "host-a/hc:telemetry-1";
+    const shell = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined });
+    const ready = makeAgent({
+      key,
+      isShell: false,
+      harness: "claude-code",
+      programPid: 9401,
+      sessionKey: "claude:tele-1",
+      turn: 2,
+      status: "idle",
+    });
+
+    assert.equal(ctrl.evaluate(foregroundInput(shell)).action, "none");
+    const dec = ctrl.evaluate(foregroundInput(ready));
+    assert.equal(dec.action, "switch_to_chat");
+
+    const payload = buildAutoChatSwitchTelemetry(dec);
+    assert.deepEqual(payload, {
+      agentKey: key,
+      harness: "claude-code",
+      programPid: 9401,
+      armedFromBareShell: true,
+      windowVisible: true,
+      hasSessionKey: true,
+      turn: 2,
+    });
+
+    logAction("ui", "ui.auto_chat_switch", payload);
+    flushLogsNow();
+    const entry = logStore.get().entries.find((e) => e.scope === "ui" && e.msg === "ui.auto_chat_switch");
+    assert.ok(entry, "ui.auto_chat_switch entry must be recorded in logStore");
+    assert.equal(entry.data?.agentKey, key);
+    assert.equal(entry.data?.programPid, 9401);
+    assert.equal(entry.data?.armedFromBareShell, true);
+    assert.equal(entry.data?.windowVisible, true);
+    assert.equal(entry.data?.hasSessionKey, true);
+    assert.equal(entry.data?.turn, 2);
+
+    // Protocol copy check (keeps protected label, accurate doc, zero forbidden words)
+    const spec = configKeySpec("terminal.autoSwitchToChat");
+    assert.ok(spec);
+    assert.equal(spec.label, "终端启动 Agent 后自动切换对话视图");
+    assert.match(spec.doc, /foreground/i);
+    assert.match(spec.doc, /one-shot/i);
+    assert.match(spec.doc, /broadcast/i);
+    assert.doesNotMatch(spec.label + spec.doc, /配置/);
+    assert.ok(AUTO_CHAT_UNDO_TOAST_DURATION_MS > 0);
+  });
+
+  test("9. PBT (300 seeded runs): controller invariants hold under arbitrary interleaved shell/agent/focus/lock/input event streams", () => {
+    const genStream = makeGen((rng) => {
+      const steps = Array.from({ length: 18 }, () => ({
+        op: rng.pick([
+          "eval_shell",
+          "eval_agent",
+          "eval_agent",
+          "eval_agent",
+          "manual_lock",
+          "term_input",
+        ] as const),
+        pid: rng.pick([1001, 1002, 1003, undefined] as const),
+        hasSessionKey: rng.bool(),
+        turn: rng.pick([0, 0, 1, 2] as const),
+        blocked: rng.bool(),
+        interaction: rng.bool(),
+        subscreen: rng.bool(),
+        paneVisible: rng.bool(),
+        tabActive: rng.bool(),
+        paneFocused: rng.bool(),
+        documentVisible: rng.bool(),
+        windowFocused: rng.bool(),
+        autoSwitchEnabled: rng.bool(),
+        currentMode: rng.pick(["term", "term", "chat"] as const),
+      }));
+      return { value: steps, children: () => [] };
+    });
+
+    assertProperty(
+      genStream,
+      (steps) => {
+        const ctrl = createAutoChatSwitchController();
+        const key = "host-pbt/hc:p1";
+        let everSawBareShell = false;
+        let lastKnownPid: number | null = null;
+        let switchesInCurrentNonShellRun = 0;
+
+        for (const step of steps) {
+          if (step.op === "manual_lock") {
+            ctrl.recordManualTermLock(key, lastKnownPid);
+            continue;
+          }
+          if (step.op === "term_input") {
+            ctrl.notifyTerminalUserInput(key);
+            continue;
+          }
+
+          const isShell = step.op === "eval_shell";
+          const snap = makeAgent({
+            key,
+            isShell,
+            harness: isShell ? "zsh" : "claude-code",
+            programPid: isShell ? undefined : step.pid,
+            sessionKey: !isShell && step.hasSessionKey ? "claude:pbt" : undefined,
+            turn: isShell ? 0 : step.turn,
+            status: step.blocked ? "blocked" : "idle",
+            ...(step.interaction
+              ? { interaction: { kind: "permission" as const, prompt: "Trust?", source: "terminal" as const } }
+              : {}),
+            ...(step.subscreen ? { subscreen: "panel" } : {}),
+          });
+
+          if (isBareShellAgent(snap)) {
+            everSawBareShell = true;
+            lastKnownPid = null;
+            switchesInCurrentNonShellRun = 0;
+          } else if (typeof snap.programPid === "number" && snap.programPid > 0) {
+            lastKnownPid = snap.programPid;
+          }
+
+          const dec = ctrl.evaluate({
+            agentKey: key,
+            agent: snap,
+            autoSwitchEnabled: step.autoSwitchEnabled,
+            currentMode: step.currentMode,
+            paneVisible: step.paneVisible,
+            tabActive: step.tabActive,
+            paneFocused: step.paneFocused,
+            documentVisible: step.documentVisible,
+            windowFocused: step.windowFocused,
+          });
+
+          if (dec.action === "switch_to_chat") {
+            assert.equal(everSawBareShell, true, "Must NEVER switch without prior bare shell");
+            assert.equal(step.autoSwitchEnabled, true, "Must NEVER switch when disabled");
+            assert.equal(step.currentMode, "term", "Must NEVER switch unless in term mode");
+            assert.equal(
+              step.paneVisible && step.tabActive && step.paneFocused && step.documentVisible && step.windowFocused,
+              true,
+              "Must NEVER switch unless foreground visible & focused",
+            );
+            assert.equal(isAgentDeterministicallyReadyForAutoChat(snap), true, "Must be deterministically ready");
+            assert.equal(dec.armedFromBareShell, true);
+            assert.equal(dec.windowVisible, true);
+            switchesInCurrentNonShellRun += 1;
+            assert.equal(switchesInCurrentNonShellRun, 1, "Must switch at most ONCE per bare-shell -> agent launch");
+          }
+        }
+      },
+      { name: "auto-chatui-deterministic-controller-pbt", runs: 300 },
+    );
+  });
+});

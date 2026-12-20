@@ -70,6 +70,7 @@ import { evictBrowserHubSpace, findStaleActiveHubHosts } from "../lib/browserHub
 import { portalStore, subscribeHostPortals, subscribePortalClosed } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
+import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { logAction } from "../lib/log";
 import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
@@ -272,6 +273,11 @@ function toggleFocusedAgentMode() {
   const cur = content.mode ?? "term";
   const next = cur === "chat" ? "term" : "chat";
   if (next === "chat" && !canUseChatUi(targetAgent)) return;
+  if (next === "term") {
+    autoChatSwitchController.recordManualTermLock(content.agentKey, targetAgent?.programPid ?? null);
+  } else {
+    autoChatSwitchController.disarm(content.agentKey, "manual_chat_mode");
+  }
   logAction("ui", "ui.mode", { mode: next, via: "shortcut" });
   setPaneAgentMode(ref.tab.id, ref.paneId, next);
 }

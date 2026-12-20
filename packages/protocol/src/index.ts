@@ -6661,7 +6661,7 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     default: false,
     usedBy: D,
     label: "终端启动 Agent 后自动切换对话视图",
-    doc: "When a plain terminal tab detects a supported AI agent CLI (Claude Code, Codex, omp, Gemini, etc.), automatically switch that pane from terminal view to ChatUI.",
+    doc: "When a foreground focused plain terminal launches a supported AI agent CLI and its conversation becomes ready, perform a local one-shot switch to ChatUI without overriding manual terminal switches or broadcasting across devices (off by default).",
   },
   {
     key: "plugins.aiBrowser",

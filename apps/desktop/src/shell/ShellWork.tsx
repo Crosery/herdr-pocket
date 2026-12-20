@@ -101,13 +101,17 @@ import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKe
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import {
-  STARTUP_AUTO_CHAT_SETTLE_MS,
+  AUTO_CHAT_UNDO_TOAST_DURATION_MS,
+  autoChatSwitchController,
+  buildAutoChatDeferTelemetry,
+  buildAutoChatSwitchTelemetry,
+  isForegroundWindowFocused,
+} from "../lib/autoChatSwitchController";
+import {
   canUseChatUi,
   homeFolder,
-  isAgentReadyForAutoChatSwitch,
   listGroup,
   shouldAutoSwitchShellToChat,
-  shouldDeferChatToTermForStartupGate,
   type ListGroup,
 } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
@@ -129,6 +133,7 @@ export {
 import {
   resolveSyncedAgentPaneMode,
   syncedUiStateStore,
+  withoutOutboundUiStateSync,
 } from "../lib/uiStateSync";
 import {
   activeTabIdForSpace,
@@ -3165,83 +3170,73 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
   const autoSwitchToChat = useClientConfig().terminal.autoSwitchToChat;
-  const [startupSettleTick, setStartupSettleTick] = useState(0);
-  const nonShellSinceRef = useRef<{ agentKey: string | undefined; sinceMs: number | null }>({
-    agentKey,
-    sinceMs: null,
-  });
-  const autoSwitchedAgentKeyRef = useRef<string | null>(null);
-  const prevChatEligibleRef = useRef<{ agentKey: string | undefined; eligible: boolean | null }>({
-    agentKey,
-    eligible: null,
-  });
 
   useEffect(() => {
-    if (!isAgentPane) {
-      prevChatEligibleRef.current = { agentKey: undefined, eligible: null };
-      nonShellSinceRef.current = { agentKey: undefined, sinceMs: null };
-      autoSwitchedAgentKeyRef.current = null;
+    if (!isAgentPane || !agentKey || !agent || !mode) return;
+    const fg = isForegroundWindowFocused();
+    const decision = autoChatSwitchController.evaluate({
+      agentKey,
+      agent,
+      autoSwitchEnabled: autoSwitchToChat,
+      currentMode: mode,
+      paneVisible: visible,
+      tabActive,
+      paneFocused: isFocused,
+      documentVisible: fg.documentVisible,
+      windowFocused: fg.windowFocused,
+    });
+
+    if (decision.action === "defer_to_term") {
+      logAction("ui", "ui.auto_chat_defer_startup_gate", buildAutoChatDeferTelemetry(decision));
+      withoutOutboundUiStateSync(() => {
+        setPaneAgentMode(tabId, leaf.id, "term");
+      });
       return;
     }
-    if (prevChatEligibleRef.current.agentKey !== agentKey) {
-      prevChatEligibleRef.current = { agentKey, eligible: null };
-      nonShellSinceRef.current = { agentKey, sinceMs: null };
-      autoSwitchedAgentKeyRef.current = null;
-    }
-    if (!agent) return;
-    const nowMs = Date.now();
-    const rawEligible = canUseChatUi(agent);
-    if (!rawEligible) {
-      nonShellSinceRef.current = { agentKey, sinceMs: null };
-      autoSwitchedAgentKeyRef.current = null;
-    } else if (nonShellSinceRef.current.sinceMs === null) {
-      nonShellSinceRef.current = { agentKey, sinceMs: nowMs };
-    }
-    const sinceMs = nonShellSinceRef.current.sinceMs ?? nowMs;
-    const nextEligible = isAgentReadyForAutoChatSwitch(agent, { nowMs, nonShellSinceMs: sinceMs });
-    const prevEligible = prevChatEligibleRef.current.eligible;
-    prevChatEligibleRef.current = { agentKey, eligible: nextEligible };
 
     if (
-      mode &&
-      shouldDeferChatToTermForStartupGate(agent, autoSwitchedAgentKeyRef.current === agent.key, mode)
+      decision.action === "switch_to_chat" &&
+      shouldAutoSwitchShellToChat(false, true, autoSwitchToChat, mode)
     ) {
-      autoSwitchedAgentKeyRef.current = null;
-      prevChatEligibleRef.current = { agentKey, eligible: false };
-      logAction("ui", "ui.auto_chat_defer_startup_gate", {
-        harness: agent.harness,
-        kind: agent.interaction?.kind ?? agent.status,
+      logAction("ui", "ui.auto_chat_switch", buildAutoChatSwitchTelemetry(decision));
+      withoutOutboundUiStateSync(() => {
+        setPaneAgentMode(tabId, leaf.id, "chat");
       });
-      setPaneAgentMode(tabId, leaf.id, "term");
-      return;
-    }
-
-    if (mode && shouldAutoSwitchShellToChat(prevEligible, nextEligible, autoSwitchToChat, mode)) {
-      autoSwitchedAgentKeyRef.current = agent.key;
-      logAction("ui", "ui.auto_chat_switch", {
-        harness: agent.harness,
-        hasSessionKey: Boolean(agent.sessionKey),
+      toast("已自动切入对话视图", {
+        tone: "info",
+        duration: AUTO_CHAT_UNDO_TOAST_DURATION_MS,
+        action: {
+          label: "切回终端",
+          onClick: () => {
+            autoChatSwitchController.recordManualTermLock(decision.agentKey, decision.programPid);
+            logAction("ui", "ui.mode", {
+              mode: "term",
+              via: "auto_chat_undo_toast",
+              agentKey: decision.agentKey,
+              programPid: decision.programPid,
+            });
+            setPaneAgentMode(tabId, leaf.id, "term");
+          },
+        },
       });
-      setPaneAgentMode(tabId, leaf.id, "chat");
-      return;
     }
-
-    if (autoSwitchToChat && mode === "term" && rawEligible && !nextEligible && prevEligible === false) {
-      const remainMs = Math.max(80, STARTUP_AUTO_CHAT_SETTLE_MS - (nowMs - sinceMs) + 40);
-      const timer = window.setTimeout(() => setStartupSettleTick((n) => n + 1), remainMs);
-      return () => window.clearTimeout(timer);
-    }
-  }, [agent, agentKey, autoSwitchToChat, isAgentPane, leaf.id, mode, startupSettleTick, tabId]);
+  }, [agent, agentKey, autoSwitchToChat, isAgentPane, isFocused, leaf.id, mode, tabActive, tabId, toast, visible]);
 
   const agentRef = useRef(agent);
   agentRef.current = agent;
   const handleAgentModeChange = useCallback(
     (m: AgentPaneMode) => {
       if (m === "chat" && agentRef.current && !canUseChatUi(agentRef.current)) return;
-      autoSwitchedAgentKeyRef.current = null;
+      if (agentKey) {
+        if (m === "term") {
+          autoChatSwitchController.recordManualTermLock(agentKey, agentRef.current?.programPid ?? null);
+        } else {
+          autoChatSwitchController.disarm(agentKey, "manual_chat_mode");
+        }
+      }
       setPaneAgentMode(tabId, leaf.id, m);
     },
-    [leaf.id, tabId],
+    [agentKey, leaf.id, tabId],
   );
   const handleAgentBack = useCallback(
     () => requestClosePane(tabId, leaf.id),

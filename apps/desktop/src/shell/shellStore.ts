@@ -8,6 +8,7 @@ import {
   type SyncedFocusPositionV1,
   type SyncedUiStateV1,
 } from "@herdr-pocket/protocol";
+import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { logAction } from "../lib/log";
 import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
@@ -1616,11 +1617,18 @@ export function setPaneAgentMode(
       return applyRootToTab(t, root);
     }),
   }));
-  if (opts?.sync !== false && targetAgentKey && !isOutboundUiStateSyncSuppressed()) {
+  if (targetAgentKey && !isOutboundUiStateSyncSuppressed()) {
     const liveAgent = getAgentByKeyIndex(liveStore.get().agents).get(targetAgentKey);
-    recordLocalAgentViewMode(targetAgentKey, mode, {
-      isShell: opts?.isShell ?? liveAgent?.isShell,
-    });
+    if (mode === "term") {
+      autoChatSwitchController.recordManualTermLock(targetAgentKey, liveAgent?.programPid ?? null);
+    } else {
+      autoChatSwitchController.disarm(targetAgentKey, "manual_chat_mode");
+    }
+    if (opts?.sync !== false) {
+      recordLocalAgentViewMode(targetAgentKey, mode, {
+        isShell: opts?.isShell ?? liveAgent?.isShell,
+      });
+    }
   }
 }
 
@@ -1806,10 +1814,10 @@ export function applySyncedAgentViewModes(
   const modes = uiState.agentViewModes;
   if (!modes || Object.keys(modes).length === 0) return false;
   let anyChanged = false;
-  const liveByKey = canChatLookup ? null : getAgentByKeyIndex(liveStore.get().agents);
+  const liveByKey = getAgentByKeyIndex(liveStore.get().agents);
   const canChat = (agentKey: string): boolean => {
     if (canChatLookup) return canChatLookup(agentKey);
-    const agent = liveByKey?.get(agentKey);
+    const agent = liveByKey.get(agentKey);
     return agent ? canUseChatUi(agent) : true;
   };
 
@@ -1826,6 +1834,15 @@ export function applySyncedAgentViewModes(
           if (!syncedSurface) continue;
           const desiredPane = surfaceModeToPaneMode(syncedSurface);
           if (desiredPane === "chat" && !canChat(leaf.content.agentKey)) continue;
+          const liveAgent = liveByKey.get(leaf.content.agentKey);
+          if (desiredPane === "term") {
+            autoChatSwitchController.recordManualTermLock(
+              leaf.content.agentKey,
+              liveAgent?.programPid ?? null,
+            );
+          } else {
+            autoChatSwitchController.disarm(leaf.content.agentKey, "synced_chat_mode");
+          }
           if (leaf.content.mode === desiredPane) continue;
           root = updateLeafContent(root, leaf.id, (c) =>
             c.kind === "agent" ? { ...c, mode: desiredPane } : c,
