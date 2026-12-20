@@ -290,8 +290,9 @@ export function AssistantUnifiedModelPopover({
     });
   }, [activeModelChoices, activePaneHarness?.supportsEffort, activePaneHarnessId, currentAcpHarness, currentAcpModel, pane]);
 
-  const isViewingActiveHarness =
-    Boolean(selectedAcp) || !activePaneHarnessId || activePaneHarnessId === currentAcpHarness;
+  const isViewingActiveHarness = selectedAcp
+    ? activePaneHarnessId === selectedAcp.harness
+    : isAcpActive && activePaneHarnessId === currentAcpHarness;
   const showEffortSlider = Boolean(onSelectEffort) && effortLevels.length >= 2 && isViewingActiveHarness;
 
   const effectiveEffortValue = useMemo(
@@ -809,7 +810,7 @@ export function AssistantUnifiedModelPopover({
               ? "按顺序自动故障切换"
               : pane === "live-sessions"
                 ? "直接转发到选定终端会话"
-                : !isViewingActiveHarness && effortLevels.length >= 2
+                : !isViewingActiveHarness && activePaneHarness?.supportsEffort !== false && effortLevels.length > 0
                   ? `点选上方模型切至 ${activePaneHarness?.shortLabel || activePaneHarnessId || "该智能体"} 后调节思考强度`
                   : effortLevels.length === 1
                     ? `思考强度固定：${formatEffortLabel(effortLevels[0], true)}`

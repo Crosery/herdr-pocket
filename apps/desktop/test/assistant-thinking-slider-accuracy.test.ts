@@ -295,6 +295,7 @@ describe("AssistantUnifiedModelPopover thinking-level slider accuracy (image-27 
 
       const sentParams: Array<Record<string, unknown>> = [];
       const surfacedSteps: string[][] = [];
+      const surfacedToolSteps: Array<{ id: string; kind: string; title: string; detail?: string; status?: string }> = [];
       const bridge = createAcpBackedLlm({
         getAcpConfig: () => ({ harness: "workbuddy", model: "", effort: "", fallbacks: [], fallbackToModel: true, permissionMode: "auto" }),
         resolveHostDevice: () => ({ id: "host-1", name: "Mac", kind: "host", online: true, lastSeen: Date.now() }),
@@ -316,6 +317,7 @@ describe("AssistantUnifiedModelPopover thinking-level slider accuracy (image-27 
           content: [{ type: "text", text: "fallback-reply" }],
         }),
         onAcpSteps: (steps) => surfacedSteps.push(steps),
+        onAcpToolStep: (step) => surfacedToolSteps.push(step),
         sessionKey: "s-fallback-test",
         timeoutMs: 5_000,
       });
@@ -334,9 +336,115 @@ describe("AssistantUnifiedModelPopover thinking-level slider accuracy (image-27 
         ),
         "falling back from ACP to HTTP fallbackLlm must surface an explicit visible step notice naming the actual fallback model",
       );
+      assert.ok(
+        surfacedToolSteps.some(
+          (step) => step.kind === "note" && step.title.includes("Gemini 4 Hydrogen") && step.status === "done",
+        ),
+        "ACP fallback must also emit a structured onAcpToolStep so traceSteps from the fallback model never swallow the fallback notice",
+      );
+
+      // Offline host fallback path must also emit both step notice and structured toolStep with actual fallback model name
+      const offlineToolSteps: Array<{ id: string; kind: string; title: string; detail?: string }> = [];
+      const offlineBridge = createAcpBackedLlm({
+        getAcpConfig: () => ({ harness: "workbuddy", model: "deepseek-v4.1-flash", effort: "high", fallbacks: [], fallbackToModel: true, permissionMode: "auto" }),
+        resolveHostDevice: () => undefined,
+        callAcpPrompt: async () => {
+          throw new Error("should not call host when offline");
+        },
+        fallbackLlm: async () => ({
+          model: "google/gemini-4-hydrogen",
+          stopReason: "end_turn",
+          content: [{ type: "text", text: "offline-fallback-reply" }],
+        }),
+        onAcpToolStep: (step) => offlineToolSteps.push(step),
+        sessionKey: "s-offline-fallback-test",
+        timeoutMs: 5_000,
+      });
+      const offlineRes = await offlineBridge({
+        system: "sys",
+        messages: [{ role: "user", content: "hello offline" }],
+        tools: [],
+      });
+      assert.equal(offlineRes.model, "google/gemini-4-hydrogen");
+      assert.ok(
+        offlineToolSteps.some((s) => s.kind === "note" && s.title.includes("Gemini 4 Hydrogen") && (s.detail ?? "").includes("离线")),
+        "offline host fallback must surface structured trace step with fallback model name and offline reason",
+      );
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P0-3 & P0-4: inactive harness pane guard (API mode / selectedAcp mismatch / CodeBuddy hy4std) and reactive acpModelsCache subscription", async () => {
+    const { AssistantUnifiedModelPopover } = await import("../src/components/AssistantUnifiedModelPopover");
+    const { clearAcpDiscoveryCache, subscribeAcpModelsCache } = await import("../src/lib/assistant");
+
+    // 1. Embedded/selectedAcp mode: when selectedAcp is Claude, viewing WorkBuddy (or CodeBuddy) must NOT expose mutating slider
+    const codebuddyHarnesses: AcpHarnessInfoView[] = [
+      ...HARNESSES,
+      {
+        id: "codebuddy",
+        label: "CodeBuddy",
+        command: "codebuddy",
+        args: ["--acp"],
+        available: true,
+        supportsModelSelect: true,
+        supportsSessionResume: true,
+        supportsEffort: true,
+        models: [{ id: "hy4std", label: "Hy4", isDefault: true, thinkingLevels: ["high"] }],
+      },
+    ];
+    // API mode with cfg.acp.harness = "codebuddy" (not active because executionMode === "model")
+    const apiCfg: AssistantConfigView = {
+      rev: 1,
+      providers: [{ id: "p1", label: "P1", protocol: "openai", baseUrl: "https://api.example.com/v1", hasKey: true, models: ["deepseek-chat"] }],
+      models: [{ provider: "p1", model: "deepseek-chat" }],
+      executionMode: "model",
+      acp: { harness: "codebuddy", model: "hy4std", effort: "high", fallbacks: [], fallbackToModel: true, permissionMode: "auto" },
+      subAssistant: { enabled: false, model: null, autoMemory: false, autoCalendar: false, autoWake: false, debounceMs: 2500 },
+      voice: { enabled: false, provider: "openai", model: "gpt-4o-realtime-preview", voice: "alloy", hasKey: false },
+      webSearch: { order: [], keys: {} },
+      connectors: [],
+      promptOverrides: [],
+      onboardingCompleted: true,
+      teaHouseEnabled: false,
+      actionChainEnabled: false,
+      actionChainInstalled: false,
+      actionChainHasApiKey: false,
+      agentIconTheme: "default",
+    };
+    const inactiveCodebuddyHtml = renderToStaticMarkup(
+      createElement(AssistantUnifiedModelPopover, {
+        embedded: true,
+        acpOnly: true,
+        cfg: apiCfg,
+        harnesses: codebuddyHarnesses,
+        driverMode: "model",
+        activeAgentKey: null,
+        onSelectAcp: () => {},
+        onSelectEffort: () => {},
+        onSelectHttpModel: () => {},
+      }),
+    );
+    assert.equal(inactiveCodebuddyHtml.includes('data-testid="effort-slider-track"'), false);
+    assert.equal(
+      inactiveCodebuddyHtml.includes("思考强度固定：高"),
+      false,
+      "inactive CodeBuddy pane must show switch-first prompt instead of falsely claiming fixed-high on the active harness",
+    );
+    assert.ok(inactiveCodebuddyHtml.includes("点选上方模型切至"));
+
+    // 2. Reactive acpModelsCache notifies subscribers on mutation/clear
+    let notifications = 0;
+    const unsub = subscribeAcpModelsCache(() => {
+      notifications += 1;
+    });
+    try {
+      clearAcpDiscoveryCache();
+      assert.ok(notifications >= 1, "acpModelsCache mutations must notify subscribed React views");
+    } finally {
+      unsub();
     }
   });
 });

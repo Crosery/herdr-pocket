@@ -584,6 +584,19 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       throw new Error("未选择可用的电脑智能体且未设置备用模型");
     }
 
+    const emitFallbackNotice = (reasonLabel: string, fallbackModel: string) => {
+      const fallbackLabel = formatUserModelDisplayName(fallbackModel, { fallback: fallbackModel });
+      const title = `已切换至备用模型 ${fallbackLabel}`;
+      deps.onAcpSteps?.([`${reasonLabel}，${title}`]);
+      deps.onAcpToolStep?.({
+        id: `acp-fallback-${roundCounter}-${Date.now()}`,
+        kind: "note",
+        title,
+        detail: reasonLabel,
+        status: "done",
+      });
+    };
+
     const hostDev = deps.resolveHostDevice();
     if (!hostDev) {
       deps.onEvent?.(
@@ -591,9 +604,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         `ACP host unavailable; ${cfg.fallbackToModel !== false && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
       );
       if (cfg.fallbackToModel !== false && deps.fallbackLlm) {
-        deps.onAcpSteps?.([`本地电脑离线，已切换至备用模型`]);
         fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
+        const fallbackRes = await deps.fallbackLlm(req);
+        emitFallbackNotice(`本地电脑离线（${cfg.harness} 不可用）`, fallbackRes.model);
+        return fallbackRes;
       }
       throw new Error("当前没有在线的电脑可运行本地智能体");
     }
@@ -729,8 +743,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         );
         fellBackToHttpLlm = true;
         const fallbackRes = await deps.fallbackLlm(req);
-        const fallbackLabel = formatUserModelDisplayName(fallbackRes.model, { fallback: fallbackRes.model });
-        deps.onAcpSteps?.([`本地智能体 ${cfg.harness} 不可用，已切换至备用模型 ${fallbackLabel}`]);
+        emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
         return fallbackRes;
       }
       throw rpcErr;
@@ -801,8 +814,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       );
       fellBackToHttpLlm = true;
       const fallbackRes = await deps.fallbackLlm(req);
-      const fallbackLabel = formatUserModelDisplayName(fallbackRes.model, { fallback: fallbackRes.model });
-      deps.onAcpSteps?.([`本地智能体 ${cfg.harness} 不可用，已切换至备用模型 ${fallbackLabel}`]);
+      emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
       return fallbackRes;
     }
 

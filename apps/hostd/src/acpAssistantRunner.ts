@@ -668,6 +668,9 @@ function finalizeHarnessLaunchEnv(
   if (resolved.displayArgs.includes("(builtin-acp)")) {
     if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
     else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
+    if (!env.HERDR_POCKET_BRIDGE_CATALOG_CACHE) {
+      env.HERDR_POCKET_BRIDGE_CATALOG_CACHE = join(stateDir(env), `acp-bridge-catalog-${config.id}.json`);
+    }
   }
   return env;
 }
@@ -1148,7 +1151,14 @@ async function launch(
   system?: string,
   preResolved?: PreparedHarnessLaunch,
   launchModel?: { model?: string; effort?: string },
-): Promise<{ wire: AcpWire; injectedSystem?: string; cliModel?: string; cliEffort?: string; cleanup?: () => void }> {
+): Promise<{
+  wire: AcpWire;
+  injectedSystem?: string;
+  cliModel?: string;
+  cliEffort?: string;
+  isBuiltinBridge?: boolean;
+  cleanup?: () => void;
+}> {
   let env: NodeJS.ProcessEnv;
   let resolved: ResolvedHarnessExecutable;
   if (preResolved) {
@@ -1201,6 +1211,7 @@ async function launch(
       injectedSystem: ompPrep.injectedSystem,
       cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
       cliEffort: config.id === "dsh" ? launchModel?.effort?.trim() || undefined : undefined,
+      isBuiltinBridge: resolved.displayArgs.includes("(builtin-acp)"),
       cleanup: combinedCleanup,
     };
   } catch {
@@ -1967,10 +1978,12 @@ class AcpSession {
   version?: string;
   model?: string;
   private defaultModel?: string;
+  private defaultEffort?: string;
   private system?: string;
   private readonly cliInjectedSystem?: string;
   private readonly cliPinnedModel?: string;
   private readonly cliPinnedEffort?: string;
+  private readonly isBuiltinBridge: boolean;
   private readonly launchCleanup?: () => void;
   private appliedEffort?: string;
   private closing?: Promise<void>;
@@ -1989,6 +2002,7 @@ class AcpSession {
     cliPinnedModel?: string,
     cliPinnedEffort?: string,
     launchCleanup?: () => void,
+    isBuiltinBridge = false,
   ) {
     this.wire = wire;
     this.harness = config.id;
@@ -1997,12 +2011,23 @@ class AcpSession {
     this.cliPinnedModel = cliPinnedModel;
     this.cliPinnedEffort = cliPinnedEffort;
     this.launchCleanup = launchCleanup;
+    this.isBuiltinBridge = isBuiltinBridge;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
   get canLoad() { return this.capabilities.loadSession === true; }
   get canResume() { return this.supports("resume"); }
   get closed() { return !!this.closing || this.wire.dead; }
+  needsEffortResetRestart(effort?: string) {
+    if (this.appliedEffort === undefined) return false;
+    const reqEffort = effort?.trim() || "";
+    if (reqEffort) return false;
+    if (this.isBuiltinBridge) return false;
+    const effortOpt = this.thoughtOption;
+    if (!effortOpt) return false;
+    const resetVal = resolveAcpEffortConfigValue(effortOpt, "") ?? this.defaultEffort;
+    return !resetVal;
+  }
   needsCliModelChange(model?: string, effort?: string) {
     if (this.harness !== "dsh") return false;
     const requestedModel = model?.trim() || undefined;
@@ -2100,6 +2125,7 @@ class AcpSession {
     this.earlyConfig = undefined;
     this.model = string(this.option("model")?.currentValue) ?? string(this.models.currentModelId);
     this.defaultModel = this.model;
+    this.defaultEffort = string(this.thoughtOption?.currentValue);
   }
 
   close(): Promise<void> {
@@ -2180,16 +2206,18 @@ class AcpSession {
         }
       } else {
         // Adapter explicitly advertised configOptions without any thought_level option (non-reasoning model/harness).
-        this.appliedEffort = undefined;
+        // Keep appliedEffort intact so if a later turn switches back to a reasoning model with effort="" we still reset it.
       }
     } else if (this.appliedEffort !== undefined) {
       if (effortOpt) {
-        const resetVal = resolveAcpEffortConfigValue(effortOpt, "");
-        if (resetVal) {
+        const resetVal = this.isBuiltinBridge
+          ? ""
+          : (resolveAcpEffortConfigValue(effortOpt, "") ?? this.defaultEffort);
+        if (resetVal !== undefined) {
           await set(string(effortOpt.id) ?? "reasoning_effort", resetVal).catch(() => {});
+          this.appliedEffort = undefined;
         }
       }
-      this.appliedEffort = undefined;
     }
     if (request.mode) {
       const mode = string(this.option("mode")?.id);
@@ -3004,6 +3032,7 @@ export class AcpAssistantRunner {
       (session.closed ||
         session.needsSystemChange(request.system) ||
         session.needsCliModelChange(request.model, request.effort) ||
+        session.needsEffortResetRestart(request.effort) ||
         session.harness !== harness ||
         (sessionId && sessionId !== session.sessionId))
     ) {
@@ -3032,6 +3061,7 @@ export class AcpAssistantRunner {
         launched.cliModel,
         launched.cliEffort,
         launched.cleanup,
+        launched.isBuiltinBridge,
       );
       slot.session = session;
       await session.initialize(signal);

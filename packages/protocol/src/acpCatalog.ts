@@ -318,7 +318,7 @@ export const COMMON_ACP_HARNESS_CATALOG: readonly CommonAcpHarnessEntry[] = [
     supportsEffort: true,
     seedModels: [
       { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认", isDefault: true, thinkingLevels: ["high"] },
-      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", detail: "深度推理", thinkingLevels: ["low", "high", "max"] },
+      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", detail: "深度推理", thinkingLevels: ["low", "medium", "high", "xhigh"] },
       { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", detail: "快速响应", thinkingLevels: ["low", "high", "max"] },
       { id: "glm-5.3", label: "GLM-5.3", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
       { id: "glm-5.4", label: "GLM-5.4", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
@@ -334,7 +334,7 @@ export const COMMON_ACP_HARNESS_CATALOG: readonly CommonAcpHarnessEntry[] = [
     featured: true,
     supportsEffort: true,
     seedModels: [
-      { id: "claude-opus-5-5", label: "Claude Opus 5.5", detail: "深度推理", isDefault: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"] },
+      { id: "custom-local:claude-opus-5-5", label: "Claude Opus 5.5", detail: "深度推理", isDefault: true, thinkingLevels: ["low", "medium", "high", "xhigh"] },
       { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认", thinkingLevels: ["high"] },
       { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", detail: "快速响应", thinkingLevels: ["low", "high", "max"] },
       { id: "glm-5.3", label: "GLM-5.3", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },

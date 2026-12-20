@@ -42,12 +42,14 @@ import {
   assistantConfigStore,
   closeAssistantOnboardingModal,
   fetchAcpHarnesses,
+  getCachedAcpModelsMap,
   isLegacyRelayOnboardingError,
   loadAssistantConfig,
   markLocalAssistantOnboardingDismissed,
   patchOnboardingLifecycle,
   saveAssistantConfig,
   updateAssistantSettings,
+  useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import {
   COMPANION_CHARACTERS,
@@ -208,6 +210,8 @@ export function AssistantOnboardingModal({
   const toast = useToast();
   const cfg = assistantConfigStore.use((s) => s.config);
   const cfgLoaded = assistantConfigStore.use((s) => s.loaded);
+  const _acpModelsCacheVersion = useAcpModelsCacheVersion();
+  void _acpModelsCacheVersion;
   const devicesMap = liveStore.use((s) => s.devices);
   const agentsMap = liveStore.use((s) => s.agents);
   const lifecycle = liveStore.use((s) => s.lifecycle);
@@ -1245,9 +1249,11 @@ export function AssistantOnboardingModal({
                           const cleanModel = modelId ?? "";
                           const harnessChanged = harnessId !== acpHarness;
                           const liveHarness = harnesses.find((h) => h.id === harnessId);
+                          const cachedModels = getCachedAcpModelsMap(acpDeviceId || undefined)[harnessId] ?? [];
+                          const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
                           const mergedChoices = mergeAcpHarnessModelChoices(
                             harnessId,
-                            liveHarness?.models ?? [],
+                            liveModels,
                             cleanModel || undefined,
                           );
                           const nextLevels = resolveAcpModelThinkingLevels({

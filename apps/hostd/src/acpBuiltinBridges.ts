@@ -576,7 +576,40 @@ function readPiLocalModelsJson() {
 }
 
 const BRIDGE_NON_REASONING_RE =
-  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@])|[^/:]*(?:embedding|embed|translate|whisper|stt|tts)(?:$|[-_@.:]))/i;
+  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed|nova-(?:micro|lite)(?:-|$)|llama-3\.[0-3](?:-|$)|mistral-(?:small|medium|large)(?:-|$))|(?:[^/:]*(?:embedding|embed|translate|whisper|stt|tts)(?:$|[-_@.:])))/i;
+
+function readBridgeCatalogCache() {
+  try {
+    const cachePath = process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
+    if (!cachePath || !existsSync(cachePath)) return [];
+    const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+    return Array.isArray(parsed && parsed.options) ? parsed.options : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBridgeCatalogCache(options) {
+  try {
+    const cachePath = process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
+    if (!cachePath || !Array.isArray(options) || options.length === 0) return;
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+    const tmpFile = cachePath + "." + String(process.pid) + ".tmp";
+    writeFileSync(tmpFile, JSON.stringify({ options: options.slice(0, BRIDGE_MAX_DISCOVERED_MODELS) }), { mode: 0o600 });
+    try {
+      require("node:fs").renameSync(tmpFile, cachePath);
+    } catch {
+      writeFileSync(cachePath, JSON.stringify({ options: options.slice(0, BRIDGE_MAX_DISCOVERED_MODELS) }), { mode: 0o600 });
+      try { rmSync(tmpFile, { force: true }); } catch {}
+    }
+  } catch {}
+}
+
+function stripModelPrefixLeaf(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/^custom-local:/, "");
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
 
 function readClaudeSettingsModels() {
   const out = [];
@@ -1059,7 +1092,23 @@ async function discoverModelCatalog() {
   // pi-cli
   let piModels = probeLive ? await probePiRpcModels() : [];
   if (probeLive && piModels.length === 0) piModels = probePiListModelsFallback();
-  if (piModels.length === 0) piModels = readPiLocalModelsJson();
+  if (probeLive && piModels.length > 0) {
+    writeBridgeCatalogCache(piModels);
+  }
+  if (piModels.length === 0) {
+    const localModels = readPiLocalModelsJson();
+    const cachedModels = readBridgeCatalogCache();
+    const merged = [...localModels];
+    const seen = new Set(merged.map((m) => m.value));
+    for (const item of cachedModels) {
+      if (merged.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+      if (item && typeof item.value === "string" && !seen.has(item.value)) {
+        seen.add(item.value);
+        merged.push(item);
+      }
+    }
+    piModels = merged;
+  }
   if (piModels.length > 0) {
     return { defaultModel: piModels[0].value, options: piModels };
   }
@@ -1086,19 +1135,18 @@ const DEFAULT_BRIDGE_EFFORT_LEVELS =
 
 function getActiveModelThinkingLevels(session) {
   const modelKey = String(session.model || "").trim();
-  const activeOpt = Array.isArray(session.catalogOptions)
-    ? session.catalogOptions.find(
-        (o) =>
-          o &&
-          (o.value === modelKey ||
-            (modelKey && o.value.toLowerCase() === modelKey.toLowerCase()) ||
-            (modelKey && o.value.includes("/") && o.value.split("/").pop().toLowerCase() === modelKey.toLowerCase())),
-      )
-    : null;
+  const modelKeyLow = modelKey.toLowerCase();
+  const modelLeaf = stripModelPrefixLeaf(modelKey);
+  const opts = Array.isArray(session.catalogOptions) ? session.catalogOptions : [];
+  const activeOpt =
+    opts.find((o) => o && (o.value === modelKey || (modelKeyLow && o.value.toLowerCase() === modelKeyLow))) ||
+    (modelLeaf
+      ? opts.find((o) => o && stripModelPrefixLeaf(o.value) === modelLeaf)
+      : null);
   if (activeOpt && Array.isArray(activeOpt.thinkingLevels)) {
     return activeOpt.thinkingLevels;
   }
-  if (modelKey && modelKey !== "default" && BRIDGE_NON_REASONING_RE.test(modelKey)) {
+  if (modelKey && modelKey !== "default" && (BRIDGE_NON_REASONING_RE.test(modelKey) || BRIDGE_NON_REASONING_RE.test(modelLeaf))) {
     return [];
   }
   return DEFAULT_BRIDGE_EFFORT_LEVELS;

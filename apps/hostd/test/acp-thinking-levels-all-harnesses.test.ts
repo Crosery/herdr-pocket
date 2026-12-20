@@ -519,9 +519,217 @@ describe("ACP thinking levels across all harnesses, built-in bridges & anti-cros
       assert.equal(t4.ok, true);
       const p4 = JSON.parse(t4.text) as { model: string; effort: string };
       assert.equal(p4.model, "custom-local:claude-opus-5-5", "clearing model to undefined must reset warm session to defaultModel");
+      assert.equal(p4.effort, "auto", "clearing effort to undefined must reset warm session to auto/default effort");
     } finally {
       await runner.close();
       assert.equal(live.size, 0);
+    }
+  });
+
+  test("P0-1: warm session effort='' resets cleanly on built-in bridge (claude-cli max -> '') and native ACP without auto/enabled (antigravity xhigh -> defaultEffort / restart)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-acp-effort-reset-"));
+    const argvLog = join(dir, "claude-argv.log");
+    writeFakeExecutable(
+      dir,
+      "claude",
+      `
+      import { appendFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("2.1.352"); process.exit(0); }
+      appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: "ok" }) + "\\n");
+      `,
+    );
+
+    const AGY_PEER = String.raw`
+      const { createInterface } = require("node:readline");
+      const rl = createInterface({ input: process.stdin });
+      let effort = "medium";
+      let setCalls = [];
+      const write = (pkt) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...pkt }) + "\n");
+      const cfg = () => [
+        { id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+        { id: "thought_level", category: "thought_level", currentValue: effort, options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }] },
+      ];
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") return write({ id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.0" }, agentCapabilities: { loadSession: true } } });
+        if (msg.method === "session/new") return write({ id: msg.id, result: { sessionId: "agy-1", configOptions: cfg() } });
+        if (msg.method === "session/set_config_option") {
+          setCalls.push({ configId: msg.params.configId, value: msg.params.value });
+          if (msg.params.configId === "thought_level") effort = msg.params.value;
+          return write({ id: msg.id, result: { configOptions: cfg() } });
+        }
+        if (msg.method === "session/prompt") {
+          write({ method: "session/update", params: { sessionId: msg.params.sessionId, _meta: msg.params._meta, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ effort, setCalls }) } } } });
+          return write({ id: msg.id, result: { stopReason: "end_turn" } });
+        }
+        write({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+      });
+    `;
+
+    const builtinRunner = new AcpAssistantRunner({
+      env: { PATH: dir, HOME: dir },
+      harnesses: ACP_HARNESSES.filter((h) => h.id === "claude"),
+    });
+    const agyRunner = new AcpAssistantRunner({
+      harnesses: [{ id: "antigravity", label: "Antigravity", command: process.execPath, args: ["-e", AGY_PEER] }],
+      spawn: (cmd, args, opts) => spawn(cmd, args, opts),
+    });
+
+    try {
+      const c1 = await builtinRunner.runPromptWithFallback({
+        harness: "claude",
+        sessionKey: "s-reset-claude",
+        cwd: dir,
+        model: "claude-opus-5-5",
+        effort: "max",
+        prompt: "turn 1",
+      });
+      assert.equal(c1.ok, true);
+      const c2 = await builtinRunner.runPromptWithFallback({
+        harness: "claude",
+        sessionKey: "s-reset-claude",
+        cwd: dir,
+        model: "claude-opus-5-5",
+        effort: "",
+        prompt: "turn 2",
+      });
+      assert.equal(c2.ok, true);
+      const claudeArgvs = readFileSync(argvLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+      assert.equal(claudeArgvs.length, 2);
+      assert.equal(claudeArgvs[0]!.includes("--effort"), true);
+      assert.equal(claudeArgvs[1]!.includes("--effort"), false, "claude-cli turn 2 with effort='' must NOT keep stale --effort max");
+
+      const a1 = await agyRunner.runPromptWithFallback({
+        harness: "antigravity",
+        sessionKey: "s-reset-agy",
+        model: "gemini-4-neon",
+        effort: "xhigh",
+        prompt: "turn 1",
+      });
+      assert.equal(a1.ok, true);
+      assert.equal((JSON.parse(a1.text) as { effort: string }).effort, "xhigh");
+
+      const a2 = await agyRunner.runPromptWithFallback({
+        harness: "antigravity",
+        sessionKey: "s-reset-agy",
+        model: "gemini-4-neon",
+        effort: "",
+        prompt: "turn 2",
+      });
+      assert.equal(a2.ok, true);
+      const p2 = JSON.parse(a2.text) as { effort: string; setCalls: Array<{ configId: string; value: string }> };
+      assert.equal(p2.effort, "medium", "native ACP without auto/enabled must reset warm session back to initial defaultEffort");
+      assert.equal(p2.setCalls.at(-1)?.value, "medium");
+    } finally {
+      await builtinRunner.close();
+      await agyRunner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P0-2: codex-cli bidirectional leaf match blocks illegal ultra on mox/gpt-6-luna, and pi-cli probeLive=false blocks --thinking on nova-lite / cached non-reasoning models", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-acp-p02-"));
+    const argvLog = join(dir, "argv.log");
+    mkdirSync(join(dir, ".codex"), { recursive: true });
+    writeFileSync(
+      join(dir, ".codex", "models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6-luna", display_name: "GPT-6 Luna", supported_reasoning_levels: ["low", "medium", "high"] },
+        ],
+      }),
+      "utf8",
+    );
+    const cacheFile = join(dir, "pi-catalog-cache.json");
+    writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        options: [
+          { value: "openrouter/amazon/nova-lite-v1", name: "Nova Lite", thinkingLevels: [] },
+        ],
+      }),
+      "utf8",
+    );
+
+    writeFakeExecutable(
+      dir,
+      "codex",
+      `
+      import { appendFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+      appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify({ cli: "codex", args }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "t1" }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "a1", type: "agent_message", text: "ok" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
+      `,
+    );
+    writeFakeExecutable(
+      dir,
+      "pi",
+      `
+      import { appendFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("1.10.0"); process.exit(0); }
+      appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify({ cli: "pi", args }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+      `,
+    );
+
+    const runner = new AcpAssistantRunner({
+      env: {
+        PATH: dir,
+        HOME: dir,
+        CODEX_HOME: join(dir, ".codex"),
+        HERDR_POCKET_BRIDGE_CATALOG_CACHE: cacheFile,
+      },
+      harnesses: ACP_HARNESSES.filter((h) => h.id === "codex" || h.id === "pi"),
+    });
+
+    try {
+      const rCodex = await runner.runPromptWithFallback({
+        harness: "codex",
+        sessionKey: "s-codex-prefix",
+        cwd: dir,
+        model: "mox/gpt-6-luna",
+        effort: "ultra",
+        prompt: "hi",
+      });
+      assert.equal(rCodex.ok, true);
+
+      const rPi = await runner.runPromptWithFallback({
+        harness: "pi",
+        sessionKey: "s-pi-nova",
+        cwd: dir,
+        model: "openrouter/amazon/nova-lite-v1",
+        effort: "high",
+        prompt: "hi",
+      });
+      assert.equal(rPi.ok, true);
+
+      const rows = readFileSync(argvLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { cli: string; args: string[] });
+      const codexArgs = rows.find((r) => r.cli === "codex")!.args;
+      assert.equal(
+        codexArgs.includes('model_reasoning_effort="ultra"'),
+        false,
+        "mox/gpt-6-luna matched against bare models_cache slug gpt-6-luna must NOT pass unsupported ultra",
+      );
+      const piArgs = rows.find((r) => r.cli === "pi")!.args;
+      assert.equal(
+        piArgs.includes("--thinking"),
+        false,
+        "pi-cli probeLive=false must NOT pass --thinking for non-reasoning openrouter/amazon/nova-lite-v1",
+      );
+    } finally {
+      await runner.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

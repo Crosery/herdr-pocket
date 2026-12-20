@@ -114,12 +114,14 @@ import {
   decideAssistantAction,
   deleteAssistantReminder,
   fetchAcpHarnesses,
+  fetchAcpModels,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   loadAssistant,
   loadAssistantConfig,
   saveAssistantConfigWithRevRetry,
   sendToAssistant,
+  useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
 import { openFileTab, openSettingsFrame, openTasksTab } from "../shell/shellStore";
@@ -465,7 +467,32 @@ export function AssistantView({
     return { modelId: "", harnessId: "", supportsEffort: false };
   }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
+  const acpModelsCacheVersion = useAcpModelsCacheVersion();
+
+  useEffect(() => {
+    if (driverMode === "agent") return;
+    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
+    if (!isEffectiveAcp) return;
+    const targetHarness = effectiveThinkingTarget.harnessId;
+    if (!targetHarness) return;
+    const liveHarness = acpHarnesses.find((h) => h.id === targetHarness);
+    if (liveHarness?.models?.length) return;
+    const cachedModels = getCachedAcpModelsMap(assistantCfg?.acp?.deviceId)[targetHarness];
+    if (cachedModels && cachedModels.length > 0) return;
+    void fetchAcpModels(targetHarness, assistantCfg?.acp?.deviceId, false).catch(() => {});
+  }, [
+    acpHarnesses,
+    acpModelsCacheVersion,
+    assistantCfg?.acp?.deviceId,
+    driverMode,
+    effectiveThinkingTarget.harnessId,
+    firstReadyZeroStateHarness,
+    isAcpExecution,
+    primaryModel,
+  ]);
+
   const effectiveThinkingLevels = useMemo(() => {
+    void acpModelsCacheVersion;
     if (driverMode === "agent" || !effectiveThinkingTarget.harnessId) return [];
     const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
     if (!isEffectiveAcp) return [];
@@ -482,7 +509,7 @@ export function AssistantView({
     });
     // Hide the clickable effort dropdown when a model has 0 levels or only 1 fixed level.
     return resolved.length >= 2 ? resolved : [];
-  }, [acpHarnesses, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+  }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const effectiveCurrentThinking = useMemo(() => {
     if (effectiveThinkingLevels.length === 0) return "";

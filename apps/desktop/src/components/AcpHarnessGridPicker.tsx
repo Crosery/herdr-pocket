@@ -40,7 +40,9 @@ import {
   assistantConfigStore,
   fetchAcpHarnesses,
   getCachedAcpHarnesses,
+  getCachedAcpModelsMap,
   saveAssistantConfigWithRevRetry,
+  useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
 import { liveStore } from "../lib/store";
@@ -260,6 +262,8 @@ export function AssistantReplyEnginePanel({
   const cfg = assistantConfigStore.use((s) => s.config);
   const devicesMap = liveStore.use((s) => s.devices);
   const driverMode = assistantDriverStore.use((s) => s.mode);
+  const _acpModelsCacheVersion = useAcpModelsCacheVersion();
+  void _acpModelsCacheVersion;
 
   const [mode, setMode] = useState<AssistantExecutionMode>("acp");
   const [acp, setAcp] = useState<AssistantAcpConfig>({
@@ -506,7 +510,8 @@ export function AssistantReplyEnginePanel({
                 const harnessChanged = harnessId !== acp.harness;
                 const cleanModel = modelId?.trim() || undefined;
                 const liveHarness = harnesses.find((h) => h.id === harnessId);
-                const liveModels = liveHarness?.models ?? [];
+                const cachedModels = getCachedAcpModelsMap(acp.deviceId)[harnessId] ?? [];
+                const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
                 const mergedChoices = mergeAcpHarnessModelChoices(harnessId, liveModels, cleanModel);
                 const nextLevels = resolveAcpModelThinkingLevels({
                   harnessId,
