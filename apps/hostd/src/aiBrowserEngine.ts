@@ -1775,6 +1775,44 @@ export class AiBrowserEngine {
     }
   }
 
+  private finishSpaceAndTeardown(
+    sp: ManagedSpace,
+    actor: "user" | "agent",
+    label: string,
+    disposition: BrowserFinishDisposition | undefined,
+    savedState: RpcResult<"browser.act">["savedState"] | undefined,
+  ): RpcResult<"browser.act"> {
+    if (actor === "user") this.closeSpacePages(sp, sp.pages);
+    this.emitSpaceFinishLogs(sp, actor, 0);
+    const reason =
+      actor === "user"
+        ? disposition === "save_and_close"
+          ? "user_save_and_close"
+          : "user_finish"
+        : disposition === "save_and_close"
+          ? "agent_save_and_close"
+          : "agent_finish";
+    this.teardownSpace(sp, reason);
+    const note =
+      actor === "user"
+        ? savedState
+          ? "已保存会话状态并关闭浏览器空间"
+          : "已关闭浏览器空间"
+        : savedState
+          ? "已保存会话状态并关闭销毁本次 AI 浏览任务空间"
+          : "已关闭并销毁本次 AI 浏览任务空间";
+    return {
+      ok: true,
+      spaceId: sp.id,
+      page: label,
+      ownership: "user",
+      revision: sp.revision,
+      spaceDestroyed: true,
+      ...(savedState ? { savedState } : {}),
+      note,
+    };
+  }
+
   private emitOwnershipTransitionLog(
     event: "handoff" | "takeover" | "resume" | "finished",
     sp: ManagedSpace,
@@ -4236,72 +4274,31 @@ export class AiBrowserEngine {
       try {
         return await this.withSpaceLocks(sp.id, sp.pages.map((p) => p.label), async () => {
           if (!this.spaces.has(sp.id)) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
-          const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
+          const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision)
+            ?? this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
           if (revErr) return revErr;
-          const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
-          if (guardErr) return guardErr;
-          const disposition: BrowserFinishDisposition | undefined = params.disposition;
-          const wantSaveState = params.saveState === true || disposition === "save_and_close";
-          const savedState = wantSaveState ? await this.captureSavedStateReceipt(sp) : undefined;
-          if (isUserActor) {
-            this.closeSpacePages(sp, sp.pages);
-            this.emitSpaceFinishLogs(sp, "user", 0);
-            this.teardownSpace(sp, disposition === "save_and_close" ? "user_save_and_close" : "user_finish");
-            return {
-              ok: true,
-              spaceId: sp.id,
-              page: label,
-              ownership: "user",
-              revision: sp.revision,
-              spaceDestroyed: true,
-              ...(savedState ? { savedState } : {}),
-              note: savedState ? "已保存会话状态并关闭浏览器空间" : "已关闭浏览器空间",
-            };
-          }
+          const disposition = params.disposition;
+          const savedState = (params.saveState === true || disposition === "save_and_close") ? await this.captureSavedStateReceipt(sp) : undefined;
+          if (isUserActor) return this.finishSpaceAndTeardown(sp, "user", label, disposition, savedState);
           const prevOwnership = sp.ownership;
-          const keep =
-            disposition === "destroy" || disposition === "save_and_close"
-              ? new Set<string>()
-              : disposition === "keep_for_user"
-                ? new Set(params.keep && params.keep.length > 0 ? params.keep : [sp.activePage])
-                : new Set(params.keep ?? []);
-          const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
-          this.closeSpacePages(sp, toClose);
+          const keep = disposition === "destroy" || disposition === "save_and_close" ? new Set<string>() : disposition === "keep_for_user" ? new Set(params.keep?.length ? params.keep : [sp.activePage]) : new Set(params.keep ?? []);
+          this.closeSpacePages(sp, sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label)));
           sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
           sp.cursor = undefined;
-          let spaceDestroyed = false;
-          if (sp.pages.length === 0) {
-            this.emitSpaceFinishLogs(sp, "agent", 0);
-            this.teardownSpace(sp, disposition === "save_and_close" ? "agent_save_and_close" : "agent_finish");
-            spaceDestroyed = true;
-          } else {
-            sp.ownership = "user";
-            sp.handoffOriginated = false;
-            sp.ownerAgentId = undefined;
-            sp.statusText = undefined;
-            sp.handoffReason = undefined;
-            for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
-            sp.revision += 1;
-            if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
-            await this.flushPendingViewport(sp);
-            sp.updatedAt = this.now();
-            this.emitSpaceFinishLogs(sp, "agent", sp.pages.length, prevOwnership);
-            this.emitSpaceChanged(sp);
-          }
-          return {
-            ok: true,
-            spaceId: sp.id,
-            page: sp.pages.length ? sp.activePage : label,
-            ownership: "user",
-            revision: sp.revision,
-            spaceDestroyed,
-            ...(savedState ? { savedState } : {}),
-            note: spaceDestroyed
-              ? savedState
-                ? "已保存会话状态并关闭销毁本次 AI 浏览任务空间"
-                : "已关闭并销毁本次 AI 浏览任务空间"
-              : "已结束本次 AI 浏览任务空间并交由你继续查看",
-          };
+          if (sp.pages.length === 0) return this.finishSpaceAndTeardown(sp, "agent", label, disposition, savedState);
+          sp.ownership = "user";
+          sp.handoffOriginated = false;
+          sp.ownerAgentId = undefined;
+          sp.statusText = undefined;
+          sp.handoffReason = undefined;
+          for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
+          sp.revision += 1;
+          if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
+          await this.flushPendingViewport(sp);
+          sp.updatedAt = this.now();
+          this.emitSpaceFinishLogs(sp, "agent", sp.pages.length, prevOwnership);
+          this.emitSpaceChanged(sp);
+          return { ok: true, spaceId: sp.id, page: sp.activePage, ownership: "user", revision: sp.revision, spaceDestroyed: false, ...(savedState ? { savedState } : {}), note: "已结束本次 AI 浏览任务空间" };
         });
       } finally {
         this.leaveSpaceOp(sp.id);

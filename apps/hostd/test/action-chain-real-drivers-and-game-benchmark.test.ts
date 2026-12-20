@@ -73,7 +73,7 @@ import {
 const FAST_SETTLE = { onsetCapMs: 25, quiescenceCapMs: 45, pollIntervalMs: 8 };
 const UNIT_SETTLE = { onsetCapMs: 5, quiescenceCapMs: 10, pollIntervalMs: 1 };
 const GAME_SAFETY_POLICY = { requireWindowFocusMatch: false, mouseWinsAbort: false };
-const MARIO_MAX_CYCLES = 46;
+const MARIO_MAX_CYCLES = 90;
 const MAHJONG_MAX_TURNS = 64;
 const ABORT_HOLD_MS = 1_200;
 const ABORT_DELAY_MS = 90;
