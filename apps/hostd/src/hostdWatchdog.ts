@@ -46,6 +46,7 @@ export interface RuntimeHealth {
   deviceId: string;
   relayReady: boolean;
   busy: boolean;
+  busyReasons?: string[];
 }
 type Status = HostdUpdateReceipt["status"];
 interface Ticket extends ReleaseActivation {
@@ -57,8 +58,13 @@ interface Ticket extends ReleaseActivation {
   rollbackPid?: number;
   /** Explicit user-initiated manual/force upgrade skips busy deferral while keeping all health/rollback gates. */
   allowBusy?: boolean;
+  /** Timestamp (epoch ms) when a terminal status was recorded; used to bound transient `failed` cooldowns. */
+  settledAt?: number;
   status: Status;
 }
+
+/** Cooldown before an automatic check retries a transient `failed` ticket (rolled_back is NEVER auto-retried). */
+export const FAILED_WATCHDOG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 function entrypoints(cli: string): string[] {
   const bin = posix.join(posix.dirname(posix.dirname(cli)), "bin");
@@ -205,7 +211,10 @@ export async function preflightHost(root: string, opts?: { allowBusy?: boolean }
   ) {
     throw new Error("hostd 本机 RPC 或中继连接尚未就绪，暂缓升级");
   }
-  if (state.busy && !opts?.allowBusy) throw new HostBusyError("当前有活跃任务或操控会话，已暂缓升级，请空闲后重试");
+  if (state.busy && !opts?.allowBusy) {
+    const detail = state.busyReasons?.length ? `（${state.busyReasons.join("、")}）` : "";
+    throw new HostBusyError(`当前有活跃任务或操控会话${detail}，已暂缓升级，请空闲后重试`);
+  }
   return state;
 }
 
@@ -228,6 +237,7 @@ export function readWatchdog(root: string): Ticket | undefined {
       (t.rollbackPid !== undefined &&
         (!Number.isSafeInteger(t.rollbackPid) || t.rollbackPid <= 0 || t.rollbackPid === t.oldPid)) ||
       (t.allowBusy !== undefined && typeof t.allowBusy !== "boolean") ||
+      (t.settledAt !== undefined && (!Number.isSafeInteger(t.settledAt) || t.settledAt < 0)) ||
       t.current === t.next ||
       ![t.current, t.next].every(
         (path) => path === `releases/${basename(path)}` && isValidReleaseVersion(basename(path)),
@@ -251,29 +261,40 @@ export function readHostdHandoff(root: string, deviceId: string, release: string
 }
 
 /** A rollback can receive the same welcome before the supervisor confirms recovery. */
-export function blocksAutomaticUpgrade(root: string, target: string): boolean {
+export function blocksAutomaticUpgrade(root: string, target: string, now = Date.now()): boolean {
   const previous = readWatchdog(root);
   if (!previous) return false;
   const current = linkTarget(root, "current");
   if (current !== previous.current && current !== previous.next) return false;
   if (previous.rollbackPid && previous.status === "deferred") return true;
   if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return true;
-  return previous.to === target && previous.status !== "deferred" && previous.status !== "superseded";
+  if (previous.to !== target || previous.status === "deferred" || previous.status === "superseded") return false;
+  // Transient `failed` tickets cool down after FAILED_WATCHDOG_COOLDOWN_MS when timestamped;
+  // `rolled_back` tickets remain permanently blocked for automatic mode (manual `force: true` can still override).
+  if (
+    previous.status === "failed" &&
+    typeof previous.settledAt === "number" &&
+    now - previous.settledAt >= FAILED_WATCHDOG_COOLDOWN_MS
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Clears a stale terminal failed/rolled_back watchdog block when a human explicitly re-enables
- * auto-update, so a previously failed version is never permanently bricked.
- * Never touches an active `armed` watcher or a pending rollback (`rollbackPid`).
+ * Clears ONLY a stale transient `failed` watchdog block when a human explicitly re-enables
+ * auto-update, so a network/restart hiccup never permanently bricks auto-updates.
+ * NEVER touches `rolled_back` (a bad release that failed health checks must stay blocked in automatic mode),
+ * an active `armed` watcher, or a pending rollback (`rollbackPid`).
  */
-export function supersedeTerminalWatchdogBlock(root: string): boolean {
+export function supersedeTransientFailedWatchdogBlock(root: string): boolean {
   try {
     return withUpdateLock(root, () => {
       const previous = readWatchdog(root);
       if (!previous) return false;
       if (previous.rollbackPid) return false;
       if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return false;
-      if (previous.status !== "failed" && previous.status !== "rolled_back") return false;
+      if (previous.status !== "failed") return false;
       writeTicket(root, { ...previous, status: "superseded" });
       return true;
     });
@@ -457,7 +478,8 @@ function finishTicket(root: string, ticket: Ticket, status: Status, rollbackPid?
     return withUpdateLock(root, () => {
       const live = readWatchdog(root);
       if (live?.id !== ticket.id || live.status !== "armed" || live.watcherPid !== ticket.watcherPid) return "superseded";
-      writeTicket(root, { ...live, status, rollbackPid });
+      const settledAt = status === "failed" || status === "rolled_back" || status === "healthy" ? Date.now() : undefined;
+      writeTicket(root, { ...live, status, rollbackPid, ...(settledAt ? { settledAt } : {}) });
       return status;
     });
   } catch {

@@ -36,6 +36,8 @@ export interface ToolUpdateClientOptions {
   hostId: string;
   targets: readonly HostToolId[];
   mode?: GuardedUpdateMode;
+  /** Explicit user-initiated manual force-update skips host busy deferral (ignored in fleet/automatic modes). */
+  force?: boolean;
   /** Required for guarded updates. Automatic callers supply the just-read host.info, not a saved version. */
   tools?: HostTools;
   fromVersion?: string;
@@ -177,6 +179,7 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
         targets,
         waitMs: mode ? 0 : MANUAL_WAIT_MS,
         ...(mode ? { mode } : {}),
+        ...(options.force && !mode ? { force: true } : {}),
       }));
     if (!snapshot?.jobId?.trim()) return failed("主机未返回更新任务编号");
     const jobId: string = snapshot.jobId;
@@ -241,6 +244,9 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
         } catch {
           check();
           if (!includesHost || !ticket) continue;
+          // Switch to receipt observation once status polling fails during a host restart
+          // so subsequent ticks avoid firing two timed-out RPCs per poll cycle.
+          watchReceipt = true;
         }
       }
       // A running job can disappear with the old process. A relay device version never proves a clean restart.

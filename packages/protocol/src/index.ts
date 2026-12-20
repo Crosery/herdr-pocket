@@ -1937,7 +1937,14 @@ export interface RpcMethods {
   };
   "tools.setAutoUpdate": {
     params: { autoInstall: boolean };
-    result: { ok: true; autoInstall: boolean; autoCheck: boolean; triggered?: boolean; tools: HostTools };
+    result: {
+      ok: true;
+      autoInstall: boolean;
+      autoCheck: boolean;
+      managedInstall?: boolean;
+      triggered?: boolean;
+      tools: HostTools;
+    };
   };
   "files.readChunk": {
     params: { agent?: string; path: string; cwd?: string; offset?: number; length?: number };
@@ -2860,10 +2867,14 @@ export interface HostdUpdateReceipt {
 export interface ToolUpdateGuard {
   /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
   autoInstall: boolean;
+  /** False when hostd runs from a git checkout/unmanaged directory and cannot self-upgrade automatically. */
+  managedInstall?: boolean;
   /** Verified on disk for next launch. This does not change a running daemon's version. */
   staged: Partial<Record<"hc" | "uniflo", string>>;
   /** Busy targets retained by this host for the next idle pass. */
   deferred: HostToolId[];
+  /** Specific live reasons currently blocking idle updates (e.g. "agent:working", "control_rpc:browser.act"). */
+  busyReasons?: string[];
   /** Last handoff for this installation. Only a matching healthy receipt confirms a restart. */
   hostd?: HostdUpdateReceipt;
 }

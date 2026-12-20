@@ -44,6 +44,8 @@ export interface StatusBadge {
 export interface HostGuardView {
   supported: boolean;
   autoInstall: boolean;
+  managedInstall: boolean;
+  busyReasons: string[];
   stagedEntries: Array<{ id: "hc" | "uniflo"; label: string; version: string }>;
   deferredEntries: Array<{ id: HostToolId; label: string }>;
   hostdReceipt: StatusBadge | null;
@@ -529,6 +531,8 @@ export function describeHostGuard(tools: HostTools | undefined): HostGuardView {
     return {
       supported: false,
       autoInstall: false,
+      managedInstall: true,
+      busyReasons: [],
       stagedEntries: [],
       deferredEntries: [],
       hostdReceipt: null,
@@ -549,9 +553,12 @@ export function describeHostGuard(tools: HostTools | undefined): HostGuardView {
     seenDeferred.add(id);
     deferredEntries.push({ id, label: TOOL_LABELS[id] ?? id });
   }
+  const managedInstall = guard.managedInstall !== false;
   return {
     supported: true,
-    autoInstall: guard.autoInstall === true,
+    autoInstall: managedInstall && guard.autoInstall === true,
+    managedInstall,
+    busyReasons: Array.isArray(guard.busyReasons) ? guard.busyReasons.filter((r): r is string => typeof r === "string" && r.length > 0) : [],
     stagedEntries,
     deferredEntries,
     hostdReceipt: guard.hostd ? describeHostdReceipt(guard.hostd) : null,

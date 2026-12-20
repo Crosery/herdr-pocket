@@ -128,7 +128,7 @@ import {
   runHostActionChain,
 } from "./actionChain/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
-import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback, supersedeTerminalWatchdogBlock } from "./hostdWatchdog.ts";
+import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback, supersedeTransientFailedWatchdogBlock } from "./hostdWatchdog.ts";
 import { installedCoreVersion, ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
@@ -741,6 +741,7 @@ export class Host {
   // through the final hc handoff, local copy and cleanup, including one-shot puts.
   private activeUploadRpcs = 0;
   private activeControlRpcs = 0;
+  private activeControlRpcMethods = new Map<string, number>();
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
   private accountRegistryInstance: AccountRegistryManager | null = null;
@@ -1284,8 +1285,10 @@ export class Host {
       app: this.app,
       getTools: () => this.tools(),
       automaticEnabled: (id) => this.shouldAutoUpgrade(id),
+      isManagedInstall: () => this.isManagedInstall(),
       channel: () => effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION),
       busy: (id) => this.busyForUpdate(id),
+      busyReasons: () => this.activeWorkReasons(),
       setToolVersion: (id, ver) => {
         this.upstreamGeneration++;
         if (id === "hc") {
@@ -2758,6 +2761,8 @@ export class Host {
     const info = this.opts.allow?.length
       ? await this.handlers["host.info"]({}, this.deviceId)
       : await this.callLocal("host.info", {});
+    const reasons = this.activeWorkReasons();
+    if (this.toolUpdater.hasComponentWork()) reasons.push("tool_update:component");
     return {
       ok: !this.stopped && info.version === HOSTD_VERSION,
       version: HOSTD_VERSION,
@@ -2765,20 +2770,40 @@ export class Host {
       deviceId: this.deviceId,
       pid: process.pid,
       relayReady: this.connected && this.ws === this.welcomedSocket,
-      busy: this.hasActiveWork() || this.toolUpdater.hasComponentWork(),
+      busy: reasons.length > 0,
+      busyReasons: reasons,
     };
   }
 
   /**
-   * True only when real active work is in flight: actively working agents, PTY/send/wake operations,
+   * Returns deterministic live reasons blocking idle automatic/fleet updates.
+   * Only real active work counts: actively working agents, PTY/send/wake operations,
    * active file uploads, or live in-flight browser/CU/portal/ACP/action-chain control RPCs.
    * Idle/blocked (waiting-for-input) agents, idle resident AI Browser spaces, passive portal preview
-   * watchers, and idle/stoppedPermanent CU sessions do NOT lock the host as busy.
+   * watchers, and idle/stoppedPermanent CU sessions are NEVER included.
    */
+  activeWorkReasons(): string[] {
+    const reasons: string[] = [];
+    if (this.creatingPtys > 0) reasons.push(`pty:creating(${this.creatingPtys})`);
+    if (this.sendQueues.size > 0) reasons.push(`terminal:sending(${this.sendQueues.size})`);
+    if (this.waking.size > 0) reasons.push(`session:waking(${this.waking.size})`);
+    const workingAgents = this.agents.filter((agent) => agent.status === "working").length;
+    if (workingAgents > 0) reasons.push(`agent:working(${workingAgents})`);
+    if (this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads()) reasons.push("upload:active");
+    if (this.activeControlRpcs > 0) {
+      if (this.activeControlRpcMethods.size > 0) {
+        for (const [method, count] of this.activeControlRpcMethods) {
+          if (count > 0) reasons.push(`control_rpc:${method}`);
+        }
+      } else {
+        reasons.push(`control_rpc:active(${this.activeControlRpcs})`);
+      }
+    }
+    return reasons;
+  }
+
   private hasActiveWork(): boolean {
-    return this.creatingPtys > 0 || this.sendQueues.size > 0 || this.waking.size > 0 ||
-      this.agents.some((agent) => agent.status === "working") ||
-      this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.activeControlRpcs > 0;
+    return this.activeWorkReasons().length > 0;
   }
 
   private async busyForUpdate(id: HostToolId): Promise<boolean> {
@@ -2864,7 +2889,10 @@ export class Host {
       ((f.params as { input?: { type?: string } } | undefined)?.input?.type !== "ack")
     );
     if (upload) this.activeUploadRpcs++;
-    if (controlWork) this.activeControlRpcs++;
+    if (controlWork) {
+      this.activeControlRpcs++;
+      this.activeControlRpcMethods.set(f.method, (this.activeControlRpcMethods.get(f.method) ?? 0) + 1);
+    }
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -2911,7 +2939,12 @@ export class Host {
       }
     } finally {
       if (upload) this.activeUploadRpcs--;
-      if (controlWork) this.activeControlRpcs--;
+      if (controlWork) {
+        this.activeControlRpcs--;
+        const left = (this.activeControlRpcMethods.get(f.method) ?? 1) - 1;
+        if (left <= 0) this.activeControlRpcMethods.delete(f.method);
+        else this.activeControlRpcMethods.set(f.method, left);
+      }
     }
   }
 
@@ -5583,6 +5616,7 @@ export class Host {
 
   private shouldAutoUpgrade(id: HostToolId = "hostd"): boolean {
     if (this.stopped || this.opts.readOnly || this.opts.autoUpgrade === false) return false;
+    if (id === "hostd" && !this.isManagedInstall()) return false;
     const disabled = /^(0|false|off|no)$/i;
     const env = process.env.HERDR_POCKET_AUTO_UPGRADE ?? "";
     if (disabled.test(env) || disabled.test(process.env.HERDR_POCKET_UPDATE_CHECK ?? "")) return false;
@@ -7982,17 +8016,19 @@ export class Host {
       } else {
         this.coUpgradedVersions.clear();
         try {
-          supersedeTerminalWatchdogBlock(findLayout().root);
+          supersedeTransientFailedWatchdogBlock(findLayout().root);
         } catch {
           // Non-managed/source checkouts have no local watchdog ticket.
         }
       }
+      const managedInstall = this.isManagedInstall();
       const effectiveAutoInstall = this.shouldAutoUpgrade("hostd");
       const triggered = effectiveAutoInstall ? this.triggerPendingAutoUpdates() : false;
       return {
         ok: true as const,
         autoInstall: effectiveAutoInstall,
         autoCheck: this.settings.config.update.autoCheck,
+        managedInstall,
         triggered,
         tools: { ...this.tools(), guard: this.toolUpdater.guardState() },
       };

@@ -15,6 +15,9 @@ import {
   DISPLAY_TOOLS,
   computeHostToolUpdates,
   createHostToolSession,
+  formatMobileHostdError,
+  isHostdRestartLocked,
+  isToolDeferred,
   newerToolVersion,
   pendingToolMessage,
   pickNewerVersion,
@@ -24,6 +27,7 @@ import { currentVersion } from "../lib/update";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
+import { Toggle } from "./rows";
 import { Card } from "./ui";
 
 const PLATFORM_LABEL: Record<string, string> = {
@@ -124,6 +128,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
   const [tools, setTools] = useState<HostTools | null>(null);
   const [hostVersion, setHostVersion] = useState<string>("");
   const [checking, setChecking] = useState(false);
+  const [togglingAuto, setTogglingAuto] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -169,7 +174,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
     void loadHost(true);
   };
 
-  const runUpdate = async (targets: HostToolId[], batch = false) => {
+  const runUpdate = async (targets: HostToolId[], batch = false, force = !batch) => {
     const session = sessionRef.current;
     if (!online || !session || session.closed || session.updating) return;
     // Hold the selected computer even if it goes offline and the list reorders during restart.
@@ -191,6 +196,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
     });
     const outcome = await session.update({
       batch,
+      force,
       tools: tools ?? undefined,
       targets,
       fromVersion,
@@ -206,7 +212,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
     setJob(null);
     if (outcome.status === "failed" || outcome.status === "unsupported") {
       setNote(null);
-      setUpdateError(outcome.message);
+      setUpdateError(formatMobileHostdError(outcome.message, fromVersion));
       void loadHost();
       return;
     }
@@ -215,6 +221,37 @@ function HostToolPanel({ activeHost, link, selectHost }: {
       setHostVersion(snapshot.hostVersion);
     }
     setNote(outcome.message);
+  };
+
+  const handleToggleAutoUpdate = async (next: boolean) => {
+    const session = sessionRef.current;
+    if (!online || !session || session.closed || togglingAuto) return;
+    setTogglingAuto(true);
+    setUpdateError(null);
+    setNote(null);
+    try {
+      const res = await session.setAutoUpdate(next);
+      if (!res || session.closed) return;
+      setTools(res.tools);
+      if (next && res.managedInstall === false) {
+        setUpdateError(`${activeHost.name} 以源码/非托管目录运行，无法自动更新后台服务，请在该电脑手动更新`);
+      } else if (res.autoInstall) {
+        setNote(res.triggered ? "已开启自动更新，正在后台空闲升级" : "已开启自动更新（空闲时自动安装新版本）");
+      } else {
+        setNote("已关闭这台电脑的自动更新");
+      }
+    } catch (err) {
+      const raw = (err as Error)?.message || "切换自动更新失败";
+      if (/unknown method|unsupported/i.test(raw)) {
+        setUpdateError(
+          `${activeHost.name} 后台版本（${hostVersion ? `v${hostVersion}` : "旧版"}）暂不支持远程切换自动更新，请先升级该电脑后台至最新版`,
+        );
+      } else {
+        setUpdateError(friendlyError(err));
+      }
+    } finally {
+      setTogglingAuto(false);
+    }
   };
 
   const appVer = currentVersion();
@@ -231,10 +268,14 @@ function HostToolPanel({ activeHost, link, selectHost }: {
   const isJobRunning = Boolean(job?.running);
   const hostdResult = job?.completed.find((c) => c.id === "hostd" && c.status !== "restarting");
   const hostdPending = pendingToolMessage(tools, "hostd");
+  const hostdDeferred = isToolDeferred(tools, "hostd");
+  const hostdRestartLocked = isHostdRestartLocked(tools);
   const canBatch = supportsGuardedUpdates(tools);
+  const managedInstall = tools?.guard?.managedInstall !== false;
+  const autoInstallEnabled = managedInstall && tools?.guard?.autoInstall === true;
   const loading = !tools && !error;
   const busy = isJobRunning || checking || loading;
-  const restarting = tools?.guard?.hostd?.status === "armed" || !!tools?.guard?.hostd?.rollbackPending;
+  const restarting = hostdRestartLocked;
 
   return !online && !isJobRunning && !updateError ? (
     <Card style={{ padding: space.lg }}>
@@ -266,6 +307,35 @@ function HostToolPanel({ activeHost, link, selectHost }: {
           </PocketButton>
         ) : null}
       </View>
+
+      {tools && canBatch ? (
+        <Card style={{ padding: space.md }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.sm }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                {!managedInstall
+                  ? "源码目录（不支持自动更新）"
+                  : autoInstallEnabled
+                    ? "本机自动更新：已开启"
+                    : "本机自动更新：未开启"}
+              </Text>
+              <Text style={{ fontSize: 12, color: p.muted }}>
+                {!managedInstall
+                  ? "当前主机以源码/非托管目录运行，请在该电脑手动更新"
+                  : "空闲时自动安装已校验更新，不打断运行中的任务"}
+              </Text>
+            </View>
+            {managedInstall ? (
+              <Toggle
+                value={autoInstallEnabled}
+                disabled={togglingAuto || busy || !online}
+                label={`切换 ${activeHost.name} 自动更新`}
+                onChange={(next) => void handleToggleAutoUpdate(next)}
+              />
+            ) : null}
+          </View>
+        </Card>
+      ) : null}
 
       {tools && !canBatch && updateTargets.length > 0 ? (
         <Text style={{ color: p.muted, fontSize: 13 }}>此电脑暂不支持安全批量更新，可单独更新组件。</Text>
@@ -305,12 +375,12 @@ function HostToolPanel({ activeHost, link, selectHost }: {
             </View>
             <PocketButton
               size="sm"
-              variant={hostdUpdatable ? "primary" : "soft"}
+              variant={hostdUpdatable || hostdDeferred ? "primary" : "soft"}
               loading={isJobRunning && job?.current === "hostd"}
-              disabled={busy || !!hostdPending || !online}
-              onPress={() => void runUpdate(["hostd"])}
+              disabled={busy || hostdRestartLocked || !online}
+              onPress={() => void runUpdate(["hostd"], false, true)}
             >
-              {hostdUpdatable ? "升级" : "检查/重装"}
+              {hostdDeferred ? "立即强制更新" : hostdUpdatable ? "升级" : "检查/重装"}
             </PocketButton>
           </View>
 
@@ -346,12 +416,12 @@ function HostToolPanel({ activeHost, link, selectHost }: {
                 </View>
                 <PocketButton
                   size="sm"
-                  variant={newer ? "primary" : "ghost"}
+                  variant={newer || isToolDeferred(tools, t.id) ? "primary" : "ghost"}
                   loading={busyThis}
-                  disabled={busy || restarting || (!!pending && !newer) || !online}
-                  onPress={() => void runUpdate([t.id])}
+                  disabled={busy || restarting || (!!pending && !newer && !isToolDeferred(tools, t.id)) || !online}
+                  onPress={() => void runUpdate([t.id], false, true)}
                 >
-                  {newer ? `升级 ${newer}` : "检查/更新"}
+                  {isToolDeferred(tools, t.id) ? "立即强制更新" : newer ? `升级 ${newer}` : "检查/更新"}
                 </PocketButton>
               </View>
             );

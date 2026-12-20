@@ -97,8 +97,10 @@ export interface ToolUpdateDeps {
   hostdHandoff?: () => HostdUpdateReceipt | undefined;
   resumeRollback?: (handoffId: string) => Promise<void>;
   automaticEnabled?: (id: HostToolId) => boolean;
+  isManagedInstall?: () => boolean;
   channel?: () => UpdateChannel;
   busy?: (id: HostToolId) => boolean | Promise<boolean>;
+  busyReasons?: () => string[];
   download?: typeof downloadWithResilience;
   stage?: (id: StageId) => Promise<ToolUpdateItemResult>;
   log?: (msg: string) => void;
@@ -451,10 +453,14 @@ export class ToolUpdateManager {
     const hostd = this.deps.hostdHandoff?.();
     const deferred = new Set(this.deferred.keys());
     if (hostd?.rollbackPending) deferred.add("hostd");
+    const managedInstall = this.deps.isManagedInstall?.();
+    const reasons = this.deps.busyReasons?.();
     return {
       autoInstall: this.deps.automaticEnabled?.("hostd") === true,
+      ...(managedInstall === false ? { managedInstall: false } : {}),
       staged: { ...this.staged },
       deferred: [...deferred],
+      ...(reasons && reasons.length > 0 ? { busyReasons: reasons } : {}),
       ...(hostd ? { hostd } : {}),
     };
   }
@@ -746,7 +752,9 @@ export class ToolUpdateManager {
   }
 
   private busyResult(id: HostToolId): ToolUpdateItemResult {
-    return { id, status: "deferred", ok: false, message: `${id} 正在使用，空闲后自动重试` };
+    const reasons = this.deps.busyReasons?.();
+    const detail = reasons && reasons.length > 0 ? `（${reasons.join("、")}）` : "";
+    return { id, status: "deferred", ok: false, message: `${id} 正在使用${detail}，空闲后自动重试` };
   }
 
   private async resolveBin(id: "herdr" | "uniflo"): Promise<string> {
