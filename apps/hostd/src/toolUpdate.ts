@@ -90,7 +90,10 @@ export interface ToolUpdateDeps {
   refreshUpstream: () => Promise<void>;
   getToolBin: (id: "herdr" | "uniflo") => string | undefined;
   setToolBin: (id: "herdr" | "uniflo", bin: string) => void;
-  updateHostd?: (onProgress?: (message: string) => void) => Promise<ToolUpdateItemResult>;
+  updateHostd?: (
+    onProgress?: (message: string) => void,
+    opts?: { force?: boolean; mode?: GuardedUpdateMode },
+  ) => Promise<ToolUpdateItemResult>;
   hostdHandoff?: () => HostdUpdateReceipt | undefined;
   resumeRollback?: (handoffId: string) => Promise<void>;
   automaticEnabled?: (id: HostToolId) => boolean;
@@ -207,6 +210,8 @@ export interface HostdSelfUpdateHooks {
   fromVersion?: string;
   handoffId?: string;
   deferOnBusy?: boolean;
+  /** Explicit user-initiated force update bypasses busy deferral while retaining health & rollback gates. */
+  allowBusy?: boolean;
   findLayout?: () => Layout;
   runUpdate?: (opts: UpdateOptions) => Promise<UpdateResult>;
   scheduleRestart?: (root: string, log: (msg: string) => void) => void;
@@ -280,13 +285,19 @@ export async function defaultUpdateHostd(
   try {
     // The injectable restart hook represents an externally coordinated upgrade. In production
     // prove service ownership before downloading and again at the handoff, under the install lock.
-    if (!hooks.scheduleRestart) await preflightHost(layout.root);
+    const allowBusy = hooks.allowBusy === true;
+    if (!hooks.scheduleRestart) await preflightHost(layout.root, { allowBusy });
     const res = await (hooks.runUpdate ?? runManagedUpdate)({
       service: "host",
       beforeActivate: hooks.scheduleRestart ? undefined : async (plan) => {
         if (hooks.canActivate && !hooks.canActivate(layout.root, plan.to)) throw new Error("已取消自动安装或此版本已回滚");
         onProgress?.("正在核验守护服务与回滚准备状态…");
-        const ticket = await armWatchdog(layout.root, plan, await preflightHost(layout.root), { id: hooks.handoffId });
+        const ticket = await armWatchdog(
+          layout.root,
+          plan,
+          await preflightHost(layout.root, { allowBusy }),
+          { id: hooks.handoffId, allowBusy },
+        );
         return () => {
           if (hooks.enabled && !hooks.enabled()) throw new Error("自动安装已关闭");
           confirmWatchdog(layout.root, ticket);
@@ -448,6 +459,13 @@ export class ToolUpdateManager {
     };
   }
 
+  /** Immediately drops any queued automatic-mode deferrals when auto-update is turned off (keeps explicit fleet deferrals). */
+  clearDeferredAutomatic(): void {
+    for (const [id, request] of this.deferred) {
+      if (request === "automatic") this.deferred.delete(id);
+    }
+  }
+
   /** The original host can survive the handoff if work starts after the RPC returned. */
   trackHandoff(mode: GuardedUpdateMode | undefined, read: ReadHandoff): void {
     this.handoff = { mode, read };
@@ -538,7 +556,9 @@ export class ToolUpdateManager {
     if (eligible.length) await this.startOrJoinUpdate({ targets: eligible, mode: "automatic" });
   }
 
-  async startOrJoinUpdate(opts: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode } = {}): Promise<ToolUpdateJobSnapshot> {
+  async startOrJoinUpdate(
+    opts: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode; force?: boolean } = {},
+  ): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     const tools = this.deps.getTools();
     const validTargets: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
@@ -600,7 +620,8 @@ export class ToolUpdateManager {
       startedAt: now(),
     };
 
-    const donePromise = Promise.resolve().then(() => this.runJob(snap, opts.mode));
+    const allowBusy = opts.force === true && !opts.mode;
+    const donePromise = Promise.resolve().then(() => this.runJob(snap, opts.mode, allowBusy));
     this.activeJob = { snapshot: snap, donePromise, mode: opts.mode };
     return this.waitForJob(this.activeJob, opts.waitMs ?? 15_000);
   }
@@ -636,7 +657,11 @@ export class ToolUpdateManager {
     };
   }
 
-  private async runJob(snap: ToolUpdateJobSnapshot, mode?: GuardedUpdateMode): Promise<ToolUpdateJobSnapshot> {
+  private async runJob(
+    snap: ToolUpdateJobSnapshot,
+    mode?: GuardedUpdateMode,
+    allowBusy = false,
+  ): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     let uncertainDesktop = false;
     try {
@@ -664,7 +689,9 @@ export class ToolUpdateManager {
           if (separateHost) {
             res = { id: "hostd", ok: false, status: "failed", message: "桌面安装状态未确认，后台升级已转入独立空闲队列" };
           } else {
-            res = mode ? await this.runGuarded(target, mode, progress) : await this.updateOne(target, progress);
+            res = mode
+              ? await this.runGuarded(target, mode, progress)
+              : await this.updateOne(target, progress, undefined, allowBusy);
           }
         } catch (e) {
           if (target === "app") uncertainDesktop = true;
@@ -743,7 +770,12 @@ export class ToolUpdateManager {
     }
   }
 
-  async updateOne(id: HostToolId, onProgress?: (message: string) => void, mode?: GuardedUpdateMode): Promise<ToolUpdateItemResult> {
+  async updateOne(
+    id: HostToolId,
+    onProgress?: (message: string) => void,
+    mode?: GuardedUpdateMode,
+    allowBusy = false,
+  ): Promise<ToolUpdateItemResult> {
     const runCmd = this.deps.runCmd ?? defaultRunCmd;
     const env = this.deps.env ?? process.env;
     const plat = this.deps.platform ?? process.platform;
@@ -753,12 +785,14 @@ export class ToolUpdateManager {
 
     if (id === "hostd") {
       const fn = this.deps.updateHostd;
+      const force = allowBusy && !mode;
       const res = fn
-        ? await fn(onProgress)
+        ? await fn(onProgress, { force, mode })
         : await defaultUpdateHostd(onProgress, {
             fromVersion: this.deps.hostVersion ?? VERSION,
             handoffId: this.activeJob?.snapshot.handoffId,
             deferOnBusy: !!mode,
+            allowBusy: force,
             log: this.deps.log,
             onHandoff: (read) => this.trackHandoff(mode, read),
             enabled: mode === "automatic" ? () => this.deps.automaticEnabled?.("hostd") === true : undefined,

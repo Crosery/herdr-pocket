@@ -389,6 +389,12 @@ export function describeHostdTerminal(entry: HostUpgradeEntry): StatusBadge {
   return { tone: "err", label: "失败", title: entry.message };
 }
 
+/** True when a hostd failure message indicates a legacy daemon falsely rejected an explicit update as busy. */
+export function isLegacyBusyHostdFailure(entry: HostUpgradeEntry | undefined): boolean {
+  if (!entry || entry.phase !== "failed") return false;
+  return /当前有活跃任务或操控会话|误判为繁忙/.test(entry.message);
+}
+
 export function describeToolItemResult(item: ToolUpdateItemResult): StatusBadge {
   if (item.status === "failed" || (!item.ok && item.status !== "deferred")) {
     return { tone: "err", label: "失败", title: item.message };

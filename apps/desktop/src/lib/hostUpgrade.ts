@@ -60,6 +60,15 @@ export function bareVersion(raw: string | undefined): string {
   return raw.match(/\d+(?:\.\d+)+(?:-[\w.]+)?/)?.[0] ?? raw.trim().replace(/^v/i, "");
 }
 
+export function formatHostdUpgradeError(raw: string, fromVersion?: string): string {
+  const clean = raw.trim();
+  if (/当前有活跃任务或操控会话/.test(clean)) {
+    const ver = bareVersion(fromVersion);
+    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+  }
+  return clean || "升级失败";
+}
+
 export function isHostUpgradeActive(entry: HostUpgradeEntry | undefined | null): boolean {
   if (!entry) return false;
   return entry.phase === "starting" || entry.phase === "running" || entry.phase === "restarting";
@@ -235,7 +244,7 @@ function applySnapshot(hostId: string, snap: ToolUpdateJobSnapshot): void {
   if (item) {
     stopPoll(hostId);
     if (!item.ok || item.status === "failed") {
-      const msg = item.message || "升级失败";
+      const msg = formatHostdUpgradeError(item.message || "升级失败", cur.fromVersion);
       patchEntry(hostId, {
         ...cur,
         phase: "failed",
@@ -311,6 +320,7 @@ export async function startHostdUpgrade(
     fromVersion?: string;
     targetVersion?: string;
     mode?: "automatic";
+    force?: boolean;
     tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
   } = {},
@@ -346,7 +356,12 @@ export async function startHostdUpgrade(
   try {
     // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
     // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
-    const snap = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 3_000 }, 20_000);
+    const snap = await rpcCall(
+      hostId,
+      "tools.update",
+      { targets: ["hostd"], waitMs: 3_000, ...(opts.force ? { force: true } : {}) },
+      20_000,
+    );
     if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
     if (snap.handoffId || snap.completed.some((item) => item.id === "hostd" && item.handoffId)) {
       await trackUpdate({ hostId, hostName, targets: ["hostd"], fromVersion, targetVersion }, {}, signal, undefined, snap);
@@ -554,18 +569,20 @@ async function trackUpdate(
   if (!controller.signal.aborted && trackHost && current?.guarded) {
     const phase = outcome.status === "completed" ? "done" : outcome.status === "deferred" ? "deferred" : "failed";
     const updatedAt = Date.now();
+    const displayMessage =
+      phase === "failed" ? formatHostdUpgradeError(outcome.message, fromVersion || current.fromVersion) : outcome.message;
     patchEntry(hostId, {
       ...current,
       phase,
       updatedAt,
       settledSeq,
-      message: outcome.message,
+      message: displayMessage,
       handoffId: outcome.receipt?.id ?? outcome.snapshot?.handoffId,
       jobId: outcome.snapshot?.jobId,
       targetVersion: outcome.receipt?.toVersion ?? current.targetVersion,
     });
     if (phase === "done") scheduleDoneClear(hostId, updatedAt);
-    if (mode !== "fleet") emitToast(hostId, `${hostName}：${outcome.message}`, phase === "failed");
+    if (mode !== "fleet") emitToast(hostId, `${hostName}：${displayMessage}`, phase === "failed");
   }
   return { hostId, ...outcome, settledSeq };
 }
@@ -665,6 +682,8 @@ export interface DispatchHostToolUpdateOptions {
   targets: HostToolId[];
   fromVersion?: string;
   targetVersion?: string;
+  /** Explicit user-initiated manual/force update bypasses busy deferral on supporting daemons. */
+  force?: boolean;
   onToast?: (text: string, isError?: boolean) => void;
   runNonHostd?: (targets: NonHostdToolId[]) => Promise<void>;
   runHostd?: (
@@ -673,6 +692,7 @@ export interface DispatchHostToolUpdateOptions {
     opts: {
       fromVersion?: string;
       targetVersion?: string;
+      force?: boolean;
       onToast?: (text: string, isError?: boolean) => void;
     },
   ) => Promise<void>;
@@ -709,6 +729,7 @@ export async function dispatchHostToolUpdate(
     await runHostd(opts.hostId, opts.hostName, {
       fromVersion: opts.fromVersion,
       targetVersion: opts.targetVersion,
+      ...(opts.force ? { force: true } : {}),
       onToast: opts.onToast,
     });
   }

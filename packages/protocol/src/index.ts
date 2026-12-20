@@ -1928,12 +1928,16 @@ export interface RpcMethods {
   };
   "tools.update": {
     /** Omit mode for the existing explicit per-component update. Never send a fleet request to a host without tools.guard. */
-    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode };
+    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode; force?: boolean };
     result: ToolUpdateJobSnapshot;
   };
   "tools.updateStatus": {
     params: { jobId?: string };
     result: ToolUpdateJobSnapshot | null;
+  };
+  "tools.setAutoUpdate": {
+    params: { autoInstall: boolean };
+    result: { ok: true; autoInstall: boolean; autoCheck: boolean; triggered?: boolean; tools: HostTools };
   };
   "files.readChunk": {
     params: { agent?: string; path: string; cwd?: string; offset?: number; length?: number };

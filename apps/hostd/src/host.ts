@@ -297,6 +297,7 @@ const MUTATING = new Set([
   "git.pull",
   "git.push",
   "tools.update",
+  "tools.setAutoUpdate",
   "files.write",
   "files.delete",
   "portal.open",
@@ -340,6 +341,17 @@ export function computeJitteredBackoff(
 const QUIET_READ_RPCS = new Set(["host.metrics", "portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
 const UPLOAD_RPCS = new Set<RpcMethod>([
   "terminal.put", "terminal.putBegin", "terminal.putChunk", "terminal.putFinish", "terminal.putAbort",
+]);
+/** Control/execution RPCs whose live in-flight execution genuinely occupies this host (passive open spaces/previews do not). */
+const CONTROL_WORK_RPCS = new Set<RpcMethod>([
+  "browser.act",
+  "browser.run",
+  "cu.act",
+  "cu.install",
+  "cu.setup",
+  "actionChain.run",
+  "acp.prompt",
+  "portal.input",
 ]);
 
 /** Maximum live PTY terminals allowed on a single host to prevent Cmd+T / RPC fork-bombs. */
@@ -728,6 +740,7 @@ export class Host {
   // A session only covers the interval between begin and finish. Track the RPC
   // through the final hc handoff, local copy and cleanup, including one-shot puts.
   private activeUploadRpcs = 0;
+  private activeControlRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
   private accountRegistryInstance: AccountRegistryManager | null = null;
@@ -1505,7 +1518,7 @@ export class Host {
   }
 
   /** Reads config.json again; a change (from the CLI or the desktop app) is logged with the keys it touched. */
-  checkSettings(): void {
+  checkSettings(opts?: { skipAutoTrigger?: boolean }): void {
     // H2: stat-guard config.json so 5s flushLogs() avoids sync readFileSync + JSON.parse when unchanged.
     const st = this.statSettingsFile(this.settings.path);
     const prevStat = this.settingsFileStat;
@@ -1525,6 +1538,7 @@ export class Host {
     if (stamp === this.settingsStamp) return;
     const keys = changedKeys(this.settings.config, next.config);
     const prev = this.settings.config;
+    const prevAutoInstall = Boolean(prev.update.autoCheck && prev.update.autoInstall);
     const syncKeys = skillSyncKeys(this.settings, next, keys);
     this.settings = next;
     this.settingsStamp = stamp;
@@ -1537,6 +1551,14 @@ export class Host {
     // Desktop, viewer RPCs and external editors can all bypass the CLI config handler.
     if (syncKeys.length && (!process.env.NODE_TEST_CONTEXT || process.env.HRP_SKILL_HOME)) {
       maybeSyncInstalledSkillForPluginKeys(syncKeys, next.path, (msg) => this.note("info", "hrp-skill", msg));
+    }
+    if (this.toolUpdater && (keys.includes("update.autoInstall") || keys.includes("update.autoCheck"))) {
+      const nowAutoInstall = this.shouldAutoUpgrade("hostd");
+      if (!nowAutoInstall) {
+        this.toolUpdater.clearDeferredAutomatic();
+      } else if (!prevAutoInstall && !opts?.skipAutoTrigger) {
+        this.triggerPendingAutoUpdates();
+      }
     }
   }
 
@@ -2746,12 +2768,16 @@ export class Host {
     };
   }
 
+  /**
+   * True only when real active work is in flight: active/blocked agents, PTY/send/wake operations,
+   * active file uploads, or live in-flight browser/CU/portal/ACP/action-chain control RPCs.
+   * Idle resident AI Browser spaces, passive portal preview watchers, and idle/stopped CU sessions
+   * do NOT lock the host as busy.
+   */
   private hasActiveWork(): boolean {
     return this.creatingPtys > 0 || this.sendQueues.size > 0 || this.waking.size > 0 ||
       this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
-      this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
-      getResidentAiBrowserEngine().hasOpenSpaces() ||
-      (isResidentComputerUseBridgeRunning() && getResidentComputerUseEngine().listSessions().length > 0);
+      this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.activeControlRpcs > 0;
   }
 
   private async busyForUpdate(id: HostToolId): Promise<boolean> {
@@ -2832,7 +2858,12 @@ export class Host {
     const t0 = Date.now();
     const logParams = f.method === "agent.peerMessage" || f.method === "agent.operatorMessage" ? undefined : f.params;
     const upload = UPLOAD_RPCS.has(f.method);
+    const controlWork = CONTROL_WORK_RPCS.has(f.method) && (
+      f.method !== "portal.input" ||
+      ((f.params as { input?: { type?: string } } | undefined)?.input?.type !== "ack")
+    );
     if (upload) this.activeUploadRpcs++;
+    if (controlWork) this.activeControlRpcs++;
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -2879,6 +2910,7 @@ export class Host {
       }
     } finally {
       if (upload) this.activeUploadRpcs--;
+      if (controlWork) this.activeControlRpcs--;
     }
   }
 
@@ -5574,7 +5606,7 @@ export class Host {
    * live `release_update`) into `tools.latest.hostd` and triggers a deduplicated managed self-update
    * when co-upgrade is enabled on a non-git-checkout installation.
    */
-  recordRelayRelease(rawVersion: string | undefined): void {
+  recordRelayRelease(rawVersion: string | undefined, opts?: { immediate?: boolean }): void {
     const clean = typeof rawVersion === "string" ? rawVersion.trim().replace(/^v/i, "") : "";
     if (!SEMVER_RE.test(clean)) return;
     const channel = effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION);
@@ -5594,7 +5626,7 @@ export class Host {
       .catch(() => {})
       .then(async () => {
         if (this.stopped) return;
-        await this.opts.waitForAutoUpgrade?.();
+        if (!opts?.immediate) await this.opts.waitForAutoUpgrade?.();
         if (!this.shouldAutoUpgrade()) {
           this.coUpgradedVersions.delete(target);
           return;
@@ -5607,6 +5639,52 @@ export class Host {
         this.coUpgradedVersions.delete(target);
         this.note("warn", "update", `managed co-upgrade to v${target} skipped: ${(err as Error)?.message ?? String(err)}`);
       });
+  }
+
+  /**
+   * Triggers any known pending automatic updates immediately (bypassing fleet jitter) when
+   * auto-update is explicitly enabled on this computer.
+   */
+  private triggerPendingAutoUpdates(): boolean {
+    let triggered = false;
+    const latestHostd = this.upstream?.hostd;
+    if (
+      latestHostd &&
+      compareVersions(latestHostd, HOSTD_VERSION) > 0 &&
+      this.shouldAutoUpgrade("hostd") &&
+      this.isManagedInstall() &&
+      (this.opts.isManagedInstall || !blocksAutomaticUpgrade(findLayout().root, latestHostd)) &&
+      !this.coUpgradedVersions.has(latestHostd)
+    ) {
+      this.recordRelayRelease(latestHostd, { immediate: true });
+      triggered = true;
+    }
+    if (this.shouldAutoUpgrade("hc")) {
+      const tools = this.tools();
+      const { staged } = this.toolUpdater.guardState();
+      const channel = effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION);
+      const targets = (["hc", "uniflo", "herdr", "app"] as const).filter((id) => {
+        const have = tools[id];
+        const ready = id === "hc" || id === "uniflo" ? staged[id] : undefined;
+        const next = tools.latest?.[id];
+        return Boolean(
+          have &&
+            next &&
+            isReleaseEligibleForChannel(next, channel) &&
+            compareVersions(next, have) > 0 &&
+            (!ready || compareVersions(next, ready) > 0),
+        );
+      });
+      if (targets.length) {
+        triggered = true;
+        void this.toolUpdater.scheduleAutomatic(targets).catch((err) => {
+          this.note("warn", "update", `auto-update catch-up skipped: ${(err as Error)?.message ?? String(err)}`);
+        });
+      } else if (!process.env.NODE_TEST_CONTEXT && !this.upstream?.checkedAt) {
+        void this.checkAndInstallUpstream().catch(() => {});
+      }
+    }
+    return triggered;
   }
 
   /** A welcome is a read-only refresh. Reconnects during a slow check share the current request. */
@@ -7871,9 +7949,46 @@ export class Host {
         throw new RpcFailure("bad_request", "未知的更新模式");
       }
       if (p?.mode === "automatic" && !this.shouldAutoUpgrade()) throw new RpcFailure("forbidden", "这台电脑未开启自动安装");
-      return this.toolUpdater.startOrJoinUpdate({ targets: p?.targets, waitMs: p?.waitMs, mode: p?.mode });
+      const force = p?.force === true && p?.mode === undefined;
+      return this.toolUpdater.startOrJoinUpdate({ targets: p?.targets, waitMs: p?.waitMs, mode: p?.mode, force });
     },
     "tools.updateStatus": async (p) => this.toolUpdater.getStatus(p?.jobId),
+    "tools.setAutoUpdate": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (from !== this.deviceId && caller?.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端或本机允许切换自动更新开关");
+      }
+      if (typeof p?.autoInstall !== "boolean") {
+        throw new RpcFailure("bad_request", "autoInstall 必须为布尔值");
+      }
+      const autoInstall = p.autoInstall;
+      const configPath = this.settings.path;
+      setClientConfigValue("update.autoInstall", autoInstall, configPath);
+      if (autoInstall) {
+        if (!this.settings.config.update.autoCheck) {
+          setClientConfigValue("update.autoCheck", true, configPath);
+        }
+        if (!this.settings.config.update.checkTools) {
+          setClientConfigValue("update.checkTools", true, configPath);
+        }
+      }
+      // Invalidate stat cache so same-second config writes reload immediately.
+      this.settingsFileStat = null;
+      this.checkSettings({ skipAutoTrigger: true });
+      if (!autoInstall) {
+        this.toolUpdater.clearDeferredAutomatic();
+      }
+      const effectiveAutoInstall = this.shouldAutoUpgrade("hostd");
+      const triggered = effectiveAutoInstall ? this.triggerPendingAutoUpdates() : false;
+      return {
+        ok: true as const,
+        autoInstall: effectiveAutoInstall,
+        autoCheck: this.settings.config.update.autoCheck,
+        triggered,
+        tools: { ...this.tools(), guard: this.toolUpdater.guardState() },
+      };
+    },
     "files.readChunk": async (p) => {
       const a = p.agent ? this.resolve(p.agent) : undefined;
       return this.files(() =>

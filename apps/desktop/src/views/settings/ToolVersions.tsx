@@ -4,6 +4,7 @@ import {
   ArrowUpCircle,
   Check,
   Clock,
+  Copy,
   PackageCheck,
   PauseCircle,
   RefreshCw,
@@ -17,7 +18,7 @@ import {
   type HostTools,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
-import { PocketButton, useToast } from "../../components/PocketUI";
+import { PocketButton, PocketSwitch, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
 import { checkForUpdate, startUpdateDownload, updateStore } from "../../lib/updates";
@@ -48,6 +49,7 @@ import {
   hostUpgradeRefreshKey,
   isFleetResultSupersededByInventory,
   isHostUpgradeTerminalSupersededByInventory,
+  isLegacyBusyHostdFailure,
   newerVersionOf,
   recordFleetPlan,
   resolveDisplayedHostVersion,
@@ -224,6 +226,8 @@ function HostToolCard({
 }) {
   const toast = useToast();
   const [checking, setChecking] = useState(false);
+  const [togglingAuto, setTogglingAuto] = useState(false);
+  const [optimisticAutoInstall, setOptimisticAutoInstall] = useState<boolean | null>(null);
   const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
   const hostUpgrade = hostUpgradeStore.use((s) => s.byHost[host.id]);
   hostUpgradeStore.use((s) => s.tick);
@@ -272,7 +276,12 @@ function HostToolCard({
     stopPolling();
     jobSettledSeqRef.current = 0;
     try {
-      const snap = await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
+      const snap = await rpcCall(
+        host.id,
+        "tools.update",
+        { targets: nonHostdTargets, waitMs: 12_000, force: true },
+        20_000,
+      );
       setJob(snap);
       if (!snap.running) {
         finishJob(snap);
@@ -318,7 +327,7 @@ function HostToolCard({
     }
   };
 
-  /** Explicit single-component manual update: preserves manual semantics (omits mode). */
+  /** Explicit single-component manual update: preserves manual semantics (omits mode) and forces past busy deferral. */
   const runSingleTarget = async (id: HostToolId) => {
     if (job?.running || fleetRunning || (id === "hostd" && hostUpgradeActive)) return;
     await dispatchHostToolUpdate({
@@ -327,6 +336,7 @@ function HostToolCard({
       targets: [id],
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
+      force: true,
       onToast: toast,
       runNonHostd: runNonHostdTargets,
     });
@@ -342,6 +352,7 @@ function HostToolCard({
       targets,
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
+      force: true,
       onToast: toast,
       runNonHostd: runNonHostdTargets,
     });
@@ -418,7 +429,57 @@ function HostToolCard({
   const installed = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
   const outdatedIds = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
   const guardView = describeHostGuard(tools);
+  const effectiveAutoInstall = optimisticAutoInstall ?? guardView.autoInstall;
   const fleetBadge = effectiveFleetResult ? describeFleetResult(effectiveFleetResult) : null;
+  const showLegacyBusyHint = isLegacyBusyHostdFailure(effectiveHostUpgrade);
+
+  useEffect(() => {
+    if (optimisticAutoInstall !== null && guardView.autoInstall === optimisticAutoInstall) {
+      setOptimisticAutoInstall(null);
+    }
+  }, [guardView.autoInstall, optimisticAutoInstall]);
+
+  const handleToggleAutoUpdate = async (next: boolean) => {
+    if (togglingAuto || !guardView.supported) return;
+    setTogglingAuto(true);
+    setOptimisticAutoInstall(next);
+    try {
+      const res = await rpcCall(host.id, "tools.setAutoUpdate", { autoInstall: next }, 10_000);
+      setOptimisticAutoInstall(res.autoInstall);
+      void onRefresh(false);
+      if (res.autoInstall) {
+        toast(
+          res.triggered
+            ? `${host.name} 已开启自动更新，正在后台空闲升级`
+            : `${host.name} 已开启自动更新（空闲时自动安装新版本）`,
+        );
+      } else {
+        toast(`${host.name} 已关闭自动更新`);
+      }
+    } catch (err) {
+      setOptimisticAutoInstall(null);
+      const raw = (err as Error)?.message || "切换自动更新失败";
+      if (/unknown method|unsupported/i.test(raw)) {
+        toast(
+          `${host.name} 后台版本（v${hostVer || "旧版"}）暂不支持远程切换自动更新，请先升级该电脑后台至最新版`,
+          true,
+        );
+      } else {
+        toast(`${host.name} 切换自动更新失败：${raw}`, true);
+      }
+    } finally {
+      setTogglingAuto(false);
+    }
+  };
+
+  const handleCopyManualUpgradeCmd = async () => {
+    try {
+      await navigator.clipboard?.writeText("hrp update");
+      toast(`已复制 hrp update，可在「${host.name}」终端粘贴运行`);
+    } catch {
+      toast(`请在「${host.name}」终端运行：hrp update`);
+    }
+  };
 
   const renderStatus = (id: HostToolId, newer: string | null, known: string | undefined) => {
     const jobItem =
@@ -506,18 +567,25 @@ function HostToolCard({
           {platLabel ? <span className="tool-platform-chip">{platLabel}</span> : null}
           {data ? (
             guardView.supported ? (
-              <span
-                className={`tool-guard-chip ${guardView.autoInstall ? "is-auto" : "is-manual"}`}
+              <div
+                className={`tool-guard-chip ${effectiveAutoInstall ? "is-auto" : "is-manual"}`}
                 data-testid={`host-guard-auto-${host.id}`}
                 title={
-                  guardView.autoInstall
-                    ? "该电脑已开启本机空闲自动更新，仅对这台电脑生效"
-                    : "该电脑未开启本机空闲自动更新，仅接受手动或批量触发"
+                  effectiveAutoInstall
+                    ? "该电脑已开启本机空闲自动更新，点击开关可关闭"
+                    : "点击开关即可开启该电脑的空闲自动更新"
                 }
               >
                 <ShieldCheck size={11.5} />
-                <span>{guardView.autoInstall ? "本机自动更新：已开启" : "本机自动更新：未开启"}</span>
-              </span>
+                <span>{effectiveAutoInstall ? "本机自动更新：已开启" : "本机自动更新：未开启"}</span>
+                <PocketSwitch
+                  checked={effectiveAutoInstall}
+                  disabled={togglingAuto || fleetRunning}
+                  label={`切换 ${host.name} 自动更新`}
+                  data-testid={`host-auto-update-toggle-${host.id}`}
+                  onCheckedChange={(next) => void handleToggleAutoUpdate(next)}
+                />
+              </div>
             ) : (
               <span
                 className="tool-guard-chip is-legacy"
@@ -578,6 +646,22 @@ function HostToolCard({
               <span>立即强制更新</span>
             </PocketButton>
           ) : null}
+        </div>
+      ) : null}
+
+      {showLegacyBusyHint && effectiveHostUpgrade ? (
+        <div className="tool-guard-strip is-legacy" data-testid={`host-legacy-busy-hint-${host.id}`}>
+          <AlertTriangle size={12.5} />
+          <span>{effectiveHostUpgrade.message}</span>
+          <PocketButton
+            size="sm"
+            variant="soft"
+            data-testid={`host-copy-upgrade-cmd-${host.id}`}
+            onClick={() => void handleCopyManualUpgradeCmd()}
+          >
+            <Copy size={11.5} />
+            <span>复制 hrp update</span>
+          </PocketButton>
         </div>
       ) : null}
 
@@ -827,9 +911,15 @@ export function ToolVersionsSection() {
             targets,
             fromVersion: hostVer || host.version,
             targetVersion: hostTargetVer,
+            force: true,
             onToast: () => {},
             runNonHostd: async (nonHostdTargets) => {
-              await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 20_000 }, 30_000);
+              await rpcCall(
+                host.id,
+                "tools.update",
+                { targets: nonHostdTargets, waitMs: 20_000, force: true },
+                30_000,
+              );
             },
           });
           void refreshHost(host.id, false);
