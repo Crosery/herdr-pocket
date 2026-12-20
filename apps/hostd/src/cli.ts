@@ -76,6 +76,12 @@ import { UPDATE_HELP, currentRegion, readClientConfig, updateCommand, versionCom
 import { CONFIG_HELP, configCommand } from "./configcmd.ts";
 import { readUpstreamCache, upstreamCheckEnabled, upstreamLine, watchUpstream } from "./upstream.ts";
 import { readHookConfig } from "./portal/shims.ts";
+import {
+  diagnosePortalDependencies,
+  withLinuxUserDisplay,
+  type OsCaptureDeps,
+  type PortalDependencyReport,
+} from "./portal/osCapture.ts";
 import { AI_BROWSER_SKILL_GUIDE } from "./aiBrowserEngine.ts";
 import {
   getBrowserStatus,
@@ -309,6 +315,8 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     example: "hrp agents tell <target> --interrupt --wait",
   },
   { id: "capabilities", group: "manage", usage: "hrp capabilities", kind: "read", summary: "面向 AI 的结构化能力与命令树" },
+  { id: "doctor", group: "manage", usage: "hrp doctor [--json]", kind: "read", summary: "检查 Linux X11/Wayland 远控抓屏与输入依赖（同 hrp portal doctor）" },
+  { id: "portal", group: "manage", usage: "hrp portal doctor [--json]", kind: "read", summary: "远控抓屏与输入环境诊断（xdotool/wmctrl/maim/import/ffmpeg/ydotool/wlrctl）" },
   { id: "skill", group: "manage", usage: "hrp skill <subcmd>", kind: "write", summary: "按需管理动态索引 Skill（SKILL.md + reference/*.md）", extra: "show status install sync uninstall" },
   { id: "plugin.list", group: "plugin", usage: "hrp plugin list", kind: "read", summary: "列出已注册功能插件、状态与前缀" },
   {
@@ -512,6 +520,10 @@ async function main(): Promise<void> {
       return logs(rest, leadingFlags);
     case "open":
       return openPortalCli(rest);
+    case "portal":
+      return portalCli(rest, leadingFlags);
+    case "doctor":
+      return portalDoctorCommand(rest, leadingFlags, "doctor");
     case "plugin":
     case "plugins":
       return pluginCli(rest, leadingFlags);
@@ -6444,6 +6456,98 @@ async function openPortalCli(argv: string[]): Promise<void> {
   const j = (await res.json()) as { handled?: boolean; id?: string };
   if (!j.handled) fail("unable to open portal target.");
   console.log(j.id ?? "ok");
+}
+
+/** Runs Linux X11/Wayland (or macOS/Win32) remote desktop dependency checks for `hrp portal doctor`. */
+export async function runPortalDoctor(deps?: OsCaptureDeps): Promise<PortalDependencyReport> {
+  const resolved = await withLinuxUserDisplay(deps);
+  return diagnosePortalDependencies(resolved);
+}
+
+/** Formats a `PortalDependencyReport` into concise human- or AI-readable lines. */
+export function formatPortalDoctorReport(report: PortalDependencyReport): string {
+  const lines: string[] = [
+    `hrp portal doctor · ${report.platform} · ${report.sessionType}${report.desktopEnv ? ` (${report.desktopEnv})` : ""} · ${report.ok ? "ready" : "missing dependencies"}`,
+  ];
+  if (report.display) lines.push(`DISPLAY=${report.display}`);
+  if (report.waylandDisplay) lines.push(`WAYLAND_DISPLAY=${report.waylandDisplay}`);
+  lines.push(
+    `capabilities: capture=${report.capabilities.canCaptureScreen ? "yes" : "no"} input=${report.capabilities.canInjectInput ? "yes" : "no"} listWindows=${report.capabilities.canListWindows ? "yes" : "no"}`,
+  );
+  if (report.tools.length > 0) {
+    lines.push(
+      formatMarkdownTable(
+        ["tool", "status", "role", "sessions", "note"],
+        report.tools.map((tool) => [
+          tool.name,
+          tool.installed ? "installed" : "missing",
+          tool.role,
+          tool.sessions.join("/"),
+          tool.note,
+        ]),
+      ),
+    );
+  }
+  if (report.recommendations.length > 0) {
+    lines.push("recommendations:");
+    for (const rec of report.recommendations) lines.push(`- ${rec}`);
+  } else {
+    lines.push("recommendations: none (all required remote desktop tools are ready)");
+  }
+  return lines.join("\n");
+}
+
+async function portalCli(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const sub = rest[0];
+  if (!sub || sub === "doctor") {
+    return portalDoctorCommand(sub ? rest.slice(1) : rest, flags, "portal.doctor");
+  }
+  if (sub === "help" || sub === "-h" || sub === "--help") {
+    process.stdout.write("usage: hrp portal doctor [--json|--ai|--human]\n");
+    return;
+  }
+  const ctx = resolveOutputContext(flags);
+  failCtx(ctx, "portal", "bad_request", `未知 portal 子命令：${sub}（支持：doctor）`, EXIT_USAGE, ["hrp portal doctor"]);
+}
+
+async function portalDoctorCommand(argv: string[], leadingFlags: OutputModeFlags, commandName: string): Promise<void> {
+  const { flags } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  const report = await runPortalDoctor();
+  const next = report.ok
+    ? ["hrp status"]
+    : [report.capabilities.inputInstallCommand ?? "hrp portal doctor --json", "hrp status"];
+  if (ctx.mode === "json") {
+    printJsonEnvelope(commandName, report, { next });
+    return;
+  }
+  if (ctx.mode === "human") {
+    const st = createStyle(ctx);
+    const lines = [
+      st.section("远控抓屏与输入环境诊断", report.ok ? "emerald" : "amber", `${report.platform} · ${report.sessionType}`),
+      st.kvRow("抓屏能力", report.capabilities.canCaptureScreen ? `${st.dot("ok")} 可用` : `${st.dot("warn")} 不可用`),
+      st.kvRow("输入注入", report.capabilities.canInjectInput ? `${st.dot("ok")} 可用` : `${st.dot("warn")} 仅查看（缺少输入组件）`),
+      st.kvRow("窗口枚举", report.capabilities.canListWindows ? `${st.dot("ok")} 可用` : `${st.dot("warn")} 不可用`),
+      ...(report.display ? [st.kvRow("DISPLAY", report.display)] : []),
+      ...(report.waylandDisplay ? [st.kvRow("WAYLAND_DISPLAY", report.waylandDisplay)] : []),
+    ];
+    if (report.tools.length > 0) {
+      lines.push("", st.section("Linux 远控工具检查", "cyan", `${report.tools.length}`));
+      for (const tool of report.tools) {
+        const badge = tool.installed ? `${st.dot("ok")} ${st.green("installed")}` : `${st.dot("warn")} ${st.amber("missing")}`;
+        lines.push(st.kvRow(tool.name, `${badge}  ${st.dim(`[${tool.role}] ${tool.note}`)}`));
+      }
+    }
+    if (report.recommendations.length > 0) {
+      lines.push("", st.section("修复建议", "amber", `${report.recommendations.length}`));
+      for (const rec of report.recommendations) lines.push(`  - ${rec}`);
+    }
+    lines.push("", `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+  process.stdout.write(`${formatPortalDoctorReport(report)}\nnext: ${next.join(" | ")}\n`);
 }
 
 function fail(msg: string, exitCode = EXIT_FAIL): never {

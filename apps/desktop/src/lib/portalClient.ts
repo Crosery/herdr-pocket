@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   DIRECT_PORTAL_FS_PREFIX,
   PortalFrameProgress,
+  RELAY_PORTAL_STREAM_SESSION_PATH,
+  resolvePortalInputBanner,
   utf8Decode,
   type BrowserCursorOverlay,
   type HostPortalCapabilities,
@@ -10,6 +12,7 @@ import {
   type PortalFrameTransport,
   type PortalHeartbeatPayload,
   type PortalInputAction,
+  type PortalInputBannerState,
   type PortalItem,
   type PortalKind,
   type PortalStreamEvent,
@@ -111,6 +114,76 @@ export function buildPortalP2pSiblingUrl(baseEntryUrl: string, siblingName: stri
   const idx = baseEntryUrl.lastIndexOf("/");
   if (idx < 0) return baseEntryUrl;
   return `${baseEntryUrl.slice(0, idx + 1)}${encodeURIComponent(siblingName)}`;
+}
+
+/** Timeout (ms) for Desktop/H5 `POST /v1/portal-fs/stream-session` request to Relay. */
+export const DESKTOP_RELAY_STREAM_SESSION_TIMEOUT_MS = 10_000;
+
+/**
+ * Classifies host portal input capabilities for Desktop `PortalViewerModal`.
+ * Browser portals use CDP directly rather than host OS input injection.
+ */
+export function resolveDesktopPortalInputBanner(
+  caps: HostPortalCapabilities | null | undefined,
+  itemKind?: PortalKind | null,
+): PortalInputBannerState {
+  if (itemKind && itemKind !== "window") return { kind: "none" };
+  return resolvePortalInputBanner(caps);
+}
+
+/**
+ * Requests a short-lived opaque HTTP Range streaming URL from Relay for remote media playback
+ * when direct LAN HTTP is unavailable. Returns `null` on legacy Relays (`404`/`405`/`501`) or errors.
+ */
+export async function requestDesktopRelayPortalStreamUrl(opts: {
+  server: string | null | undefined;
+  token: string | null | undefined;
+  deviceId: string;
+  agent?: string;
+  path: string;
+  cwd?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+}): Promise<string | null> {
+  const base = opts.server?.trim().replace(/\/+$/, "");
+  const token = opts.token?.trim();
+  if (!base || !/^https?:\/\//i.test(base) || !token || !opts.deviceId || !opts.path) {
+    return null;
+  }
+  const fetchFn = opts.fetchFn ?? fetch;
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onParentAbort = () => ctrl?.abort();
+  opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutMs = opts.timeoutMs ?? DESKTOP_RELAY_STREAM_SESSION_TIMEOUT_MS;
+  const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetchFn(`${base}${RELAY_PORTAL_STREAM_SESSION_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        deviceId: opts.deviceId,
+        ...(opts.agent ? { agent: opts.agent } : {}),
+        path: opts.path,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      }),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as { streamUrl?: unknown } | null;
+    if (typeof body?.streamUrl !== "string" || !body.streamUrl.trim()) return null;
+    const absUrl = new URL(body.streamUrl, `${base}/`).toString();
+    if (absUrl.includes(token)) return null;
+    return absUrl;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onParentAbort);
+  }
 }
 
 export function isLoopbackPortalUrl(url?: string | null): boolean {
