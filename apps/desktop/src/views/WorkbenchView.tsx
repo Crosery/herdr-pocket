@@ -4233,6 +4233,53 @@ export function FileViewer({
                 if (dirty && !saving) void saveEdit(false);
               }
             }}
+            onCopy={(ev) => {
+              const ed = editorRef.current?.getEditor();
+              const model = ed?.getModel();
+              const sel = ed?.getSelection();
+              if (!model || !sel || sel.isEmpty()) return;
+              const selected = model.getValueInRange(sel);
+              if (selected.length < LARGE_EDITOR_FAST_COPY_CHARS) return;
+              const useNativeMacOffload = isTauri() && detectPlatform() === "macos";
+              ev.preventDefault();
+              if (useNativeMacOffload) {
+                void copyToClipboard(selected).then((ok) => toast(ok ? "已复制选中源码" : "复制失败", !ok));
+                return;
+              }
+              try {
+                ev.clipboardData.setData("text/plain", selected);
+              } catch {
+                void copyToClipboard(selected);
+              }
+            }}
+            onCut={(ev) => {
+              const ed = editorRef.current?.getEditor();
+              const model = ed?.getModel();
+              const sel = ed?.getSelection();
+              if (!ed || !model || !sel || sel.isEmpty()) return;
+              const selected = model.getValueInRange(sel);
+              if (selected.length < LARGE_EDITOR_FAST_COPY_CHARS) return;
+              const useNativeMacOffload = isTauri() && detectPlatform() === "macos";
+              ev.preventDefault();
+              const applyDelete = () => {
+                ed.executeEdits("pocket-large-cut", [{ range: sel, text: "", forceMoveMarkers: true }]);
+              };
+              if (useNativeMacOffload) {
+                void copyToClipboard(selected).then((ok) => {
+                  if (ok) applyDelete();
+                  toast(ok ? "已剪切选中源码" : "剪切失败", !ok);
+                });
+                return;
+              }
+              try {
+                ev.clipboardData.setData("text/plain", selected);
+                applyDelete();
+              } catch {
+                void copyToClipboard(selected).then((ok) => {
+                  if (ok) applyDelete();
+                });
+              }
+            }}
           >
             <div className="viewer-editor-bar">
               <span className="viewer-editor-meta mono">

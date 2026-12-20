@@ -1211,8 +1211,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
           onClick={(ev) => {
             if (collapsed && !(ev.target as HTMLElement | null)?.closest(".aib-pip-actions")) {
               capturePipFlip(PIP_EXPAND_DURATION_MS, PIP_EXPAND_EASING);
-              emitPipAction("expand", activeItem);
               setCollapsed(false);
+              emitPipAction("expand", activeItem);
             }
           }}
           onDoubleClick={() => {
