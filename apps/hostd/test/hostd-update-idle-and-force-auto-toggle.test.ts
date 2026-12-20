@@ -362,6 +362,8 @@ test("unmanaged/source-checkout host rejects tools.setAutoUpdate(true) without p
 });
 
 test("real Host + AiBrowserEngine browser.act(op:'finish', actor:'user') closes an idle space end-to-end and rejects nonexistent close_space", async (t) => {
+  const { configPath } = makeIsolatedHome(t);
+  writeFileSync(configPath, JSON.stringify({ version: 1, plugins: { aiBrowser: true } }), "utf8");
   const host = new Host({
     config: { deviceId: "mac-browser-finish", server: "http://127.0.0.1", token: "fixture", name: "Browser Mac" },
     autoStartUniflo: false,

@@ -102,53 +102,111 @@ class MinimalCdpBrowser {
 
   static async launch(bin: string): Promise<MinimalCdpBrowser> {
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-trace-cdp-"));
+    const isHeadlessShell = path.basename(bin).includes("headless-shell");
     const proc = spawn(
       bin,
       [
-        "--headless",
+        isHeadlessShell ? "--headless" : "--headless=new",
         "--disable-gpu",
         "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-extensions",
         "--remote-debugging-port=0",
         `--user-data-dir=${userDataDir}`,
         "about:blank",
       ],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      { stdio: ["ignore", "ignore", "pipe"] },
     );
 
-    const wsUrl = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out waiting for headless Chrome DevTools URL")), 12_000);
-      let stderr = "";
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
-        if (m?.[1]) {
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        let stderr = "";
+        const finish = (err: Error | null, value?: number) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
-          resolve(m[1]);
+          clearInterval(poll);
+          if (err) reject(err);
+          else resolve(value!);
+        };
+        const timer = setTimeout(
+          () => finish(new Error(`Timed out waiting for headless Chrome DevTools port (${stderr.slice(0, 300)})`)),
+          20_000,
+        );
+        const poll = setInterval(() => {
+          const activePortFile = path.join(userDataDir, "DevToolsActivePort");
+          if (!fs.existsSync(activePortFile)) return;
+          const firstLine = fs.readFileSync(activePortFile, "utf8").split(/\r?\n/)[0]?.trim();
+          const parsed = Number(firstLine);
+          if (Number.isInteger(parsed) && parsed > 0) finish(null, parsed);
+        }, 40);
+        proc.stderr?.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+          const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(stderr);
+          if (m?.[1]) finish(null, Number(m[1]));
+        });
+        proc.on("error", (err) => finish(err));
+        proc.on("exit", (code) => {
+          finish(new Error(`Chrome exited early (${code}): ${stderr.slice(0, 400)}`));
+        });
+      });
+
+      let pageWs: string | undefined;
+      const listDeadline = Date.now() + 8_000;
+      while (Date.now() < listDeadline) {
+        try {
+          const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          const targets = (await listRes.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+          const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? targets[0];
+          if (pageTarget?.webSocketDebuggerUrl) {
+            pageWs = pageTarget.webSocketDebuggerUrl;
+            break;
+          }
+        } catch {
+          // retry until DevTools HTTP endpoint accepts connections
         }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(pageWs, "no CDP page target available");
+
+      const ws = new WebSocket(pageWs);
+      await new Promise<void>((resolve, reject) => {
+        const wsTimer = setTimeout(() => reject(new Error("CDP WebSocket open timed out")), 5_000);
+        ws.addEventListener("open", () => {
+          clearTimeout(wsTimer);
+          resolve();
+        }, { once: true });
+        ws.addEventListener("error", () => {
+          clearTimeout(wsTimer);
+          reject(new Error("CDP WebSocket open failed"));
+        }, { once: true });
       });
-      proc.on("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited early (${code}): ${stderr.slice(0, 400)}`));
-      });
-    });
 
-    const portMatch = /ws:\/\/127\.0\.0\.1:(\d+)/.exec(wsUrl);
-    assert.ok(portMatch?.[1], `failed to extract DevTools port from ${wsUrl}`);
-    const listRes = await fetch(`http://127.0.0.1:${portMatch[1]}/json/list`);
-    const targets = (await listRes.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
-    const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? targets[0];
-    assert.ok(pageTarget?.webSocketDebuggerUrl, "no CDP page target available");
-
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error("CDP WebSocket open failed")), { once: true });
-    });
-
-    const browser = new MinimalCdpBrowser(proc, ws, userDataDir);
-    await browser.send("Page.enable");
-    await browser.send("Runtime.enable");
-    return browser;
+      const browser = new MinimalCdpBrowser(proc, ws, userDataDir);
+      await browser.send("Page.enable");
+      await browser.send("Runtime.enable");
+      return browser;
+    } catch (err) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
