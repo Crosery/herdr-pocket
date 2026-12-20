@@ -16,7 +16,7 @@ import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } f
 import { defaultHcBin, programName } from "./platform.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
-import { detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
+import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -312,8 +312,15 @@ const INLINE_QUOTA_CONTINUATION_LOOKAHEAD = 4;
 /** Maximum length of `statusNote` emitted by inline quota error detection. */
 const INLINE_QUOTA_STATUS_NOTE_MAX_CHARS = 140;
 
+/** Strict leading CLI error prefixes that exempt a line from technical-discussion prose exclusion. */
 const INLINE_ERROR_LEADING_MARKER_RE =
-  /^(?:[▲△⚠✕✖✗×!]\s+|(?:API\s+)?Error\b[:：]?|\[(?:error|err|warn|quota|rate[_ -]?limit)\]|HTTP\s+429\b|Status\s+429\b|429\b|You(?:'ve| have|'re| are| exceeded)\b|Quota\b|Usage\s+limit\b|Weekly\s+limit\b|5-?hour\s+limit\b|Rate[\s_-]?limit\b|Too\s+many\s+requests\b|Insufficient\b|Credit\s+balance\b|Out\s+of\s+(?:extra\s+usage|ai\s+credits|credits)\b|RESOURCE_EXHAUSTED\b|Claude\s+usage\s+limit\b|Google\s+AI\s+(?:Ultra|Pro)\b|额度|配额|余额不足|积分不足|触发限流|请求频率|请求过于频繁|已达到)/i;
+  /^(?:[▲△⚠✕✖✗×■!]\s+|(?:(?:API|HTTP|RPC|Provider|Model|Request)\s+)?Error\s*[:：]|\[(?:API\s+)?(?:error|err|warn|fatal|quota|rate[_ -]?limit)\b[^\]]*\]|Fatal\s*[:：])/i;
+
+/** Anchored prefix for structured raw JSON API error payloads (e.g. `Error: {"error": {...}}`, `API Error: 429 {...}`, `{...}`). */
+const STRUCTURED_JSON_ERROR_PREFIX_RE =
+  /^(?:(?:[▲△⚠✕✖✗×■!]\s+|(?:(?:API|HTTP|RPC|Provider|Model|Request)\s+)?Error\s*[:：]?\s*(?:(?:HTTP\s+)?429\s*)?|\[(?:API\s+)?(?:error|err|warn|fatal)\b[^\]]*\]\s*|(?:HTTP|Status)\s+429\s*[:：]?\s*|429\s+))?(\{[\s\S]*)$/i;
+const STRUCTURED_JSON_ERROR_STRUCTURE_RE =
+  /"(?:error|errors)"\s*:\s*\{|"(?:code|type|status)"\s*:\s*"(?:insufficient_quota|rate_limit_error|rate_limit_exceeded|quota_exceeded|resource_exhausted|insufficient_credits|billing_hard_limit_reached|overloaded_error|error)"/i;
 
 const INLINE_QUOTA_ERROR_PATTERNS: ReadonlyArray<{
   kind: ScreenInlineQuotaError["kind"];
@@ -321,7 +328,7 @@ const INLINE_QUOTA_ERROR_PATTERNS: ReadonlyArray<{
 }> = [
   {
     kind: "quota",
-    re: /\b(?:you(?:'ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:'ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:'re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex)\s+(?:usage\s+)?limit\s+reached|you(?:'ve| have)\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
+    re: /\b(?:you(?:'ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:'ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:'re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex)\s+(?:usage\s+)?limit\s+reached|you(?:'ve| have)\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?!\s+(?:responses?|errors?|exceptions?|messages?|events?|cases?|scenarios?|handling|handler|status|codes?|logs?|metrics?|alerts?)\b)(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|billing_hard_limit_reached|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
   },
   {
     kind: "credits",
@@ -329,20 +336,20 @@ const INLINE_QUOTA_ERROR_PATTERNS: ReadonlyArray<{
   },
   {
     kind: "rate_limit",
-    re: /\b(?:(?:http|status|api\s+error|error)\s*[:：]?\s*429\b|429\s+too\s+many\s+requests|rate[\s_-]?limit(?:_error|_exceeded|\s+exceeded|\s+reached)|too\s+many\s+requests(?:\s*[:：.,!]|$))\b|触发限流|请求频率(?:过高|超限)|请求过于频繁/i,
+    re: /\b(?:(?:(?:api|http|rpc|provider|model)\s+error|error)\s*[:：]?\s*429\b|(?:http|status)\s+429(?:\s*[:：.,!(\[·—-]|\s+(?:too\s+many\s+requests(?:\s*[:：.,!(\[·—-]|$)|rate[\s_-]?limit(?:_error|_exceeded|\s+exceeded|\s+reached)(?!\s+(?:responses?|errors?|exceptions?|messages?|handling|handler|strategy|policy|policies|middleware)\b)|resource_exhausted))|429\s+too\s+many\s+requests(?:\s*[:：.,!(\[·—-]|$)|rate[\s_-]?limit(?:_error|_exceeded|\s+exceeded|\s+reached)(?!\s+(?:responses?|errors?|exceptions?|messages?|handling|handler|strategy|policy|policies|middleware|config|settings?)\b)|too\s+many\s+requests(?:\s*[:：.,!(\[·—-]|$))|触发限流|请求频率(?:过高|超限)|请求过于频繁/i,
   },
 ];
 
 const INLINE_QUOTA_HELPER_SLASH_RE =
-  /^[❯›>]\s*\/(?:credits|usage|status|login|auth|plan|billing|upgrade|cost)\b/i;
-const INLINE_QUOTA_USER_TURN_RE = /^[❯›>]\s+\S/;
+  /^[❯›>▌»]\s*\/(?:credits|usage|status|login|auth|plan|billing|upgrade|cost)\b/i;
+const INLINE_QUOTA_USER_TURN_RE = /^(?:[❯›>»]\s+\S|▌\s*\S)/;
 const INLINE_QUOTA_CONTINUATION_LINE_RE =
   /^(?:Add\s+AI\s+credits\s*:|https?:\/\/\S+|utm_\S+|Error\s+ID\s*:|Request\s+ID\s*:|Trace\s+ID\s*:|Resets?\b|Your\s+quota\s+will\s+reset\b|Try\s+again\b|Upgrade\s+to\b|Visit\s+https?:\/\/|To\s+continue\b|Switch\s+to\b|Run\s+\/(?:credits|usage|login)\b|[└├╰⎿L]\s+(?:Opening\b|Visit\b|If\s+it\s+doesn't\s+open\b|https?:\/\/)|[─━═┄┈-]{6,}$)/i;
 const INLINE_QUOTA_CODE_OR_DIFF_LINE_RE =
-  /^(?:[+-](?:\s|$)|@@\s|\d+\s*[|│:]\s|\s*at\s+\S+\s*\()|\b(?:const|let|var|function|return|import|export|assert|expect|describe|test|it|case|throw\s+new|console\.)\b[^\n]{0,40}[=({:]|\b(?:apps|packages|tests|src)\/[\w./-]+\.(?:ts|tsx|js|mjs|cjs|rs|py)\b/;
+  /^(?:[+-](?:\s|$)|@@\s|\d+\s*[|│:]\s|\s*at\s+\S+\s*\()|^\s*(?:(?:export\s+)?(?:const|let|var)\s+\w+\s*=|(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(|import\s+[\w{*]|\s*return\s+(?:['"`{\[(]|null\b|false\b|true\b)|throw\s+new\s+\w+|(?:assert|expect|describe|test|it)\s*[.(]|case\s+['"`]|console\.\w+\s*\()|\b(?:apps|packages|tests|src)\/[\w./-]+\.(?:ts|tsx|js|mjs|cjs|rs|py)\b/;
 const INLINE_QUOTA_MARKDOWN_BULLET_RE = /^(?:[-*•]\s+|\d+[.)]\s+|#{1,6}\s+)/;
 const INLINE_QUOTA_DISCUSSION_PROSE_RE =
-  /(?:检测|修复|测试|回归|单测|用例|断言|示例|文档|排查|根因|拦截|误判|复现|\b(?:detect|detector|test|assert|fixture|mock|regex|regexp|repro|regression|handling|guard|parse)\b)/i;
+  /(?:检测|修复|测试|回归|单测|用例|断言|示例|文档|排查|根因|拦截|误判|复现|时服务端|时服务器|时接口|时客户端|会返回\s*429|返回\s*429|状态码\s*429|表示|意味着|意思是|指的是|通常|一般会|建议(?:增加|使用|加入|加上|采用|实现|做)|指数退避|退避重试|限流策略|重试策略|降级策略|如何处理|怎么处理|避免触发|防止触发|例如|比如|举例|说明|当.{0,12}(?:超限|耗尽|限流|频繁)时|如果.{0,12}(?:超限|耗尽|限流|频繁)|\b(?:detect|detector|test|assert|fixture|mock|regex|regexp|repro|regression|handling|guard|parse|means|indicates|represents|signifies|refers\s+to|occurs\s+when|happens\s+when|is\s+used\s+(?:for|to)|is\s+returned\s+(?:when|if|by)|is\s+a\s+standard|responses?\s+(?:should|can|will|may|must)|errors?\s+(?:should|can|will|may|must)|should\s+(?:trigger|retry|handle|use|return|implement|backoff|fall\s*back)|recommend(?:ed|s)?|exponential\s+backoff|backoff\s+retry|retry\s+strategy|how\s+to\s+handle|for\s+example|e\.g\.|such\s+as|when\s+(?:a|the)\s+(?:client|server|user|api)|client\s+sent\s+too\s+many|(?:server|api)\s+returns?|status\s+code\s+429|in\s+general|typically|usually|best\s+practice|for\s+rate\s+limiting)\b)/i;
 const INLINE_QUOTA_RESET_PATTERNS: readonly RegExp[] = [
   /\bresets?\s+(?:at\s+|in\s+|after\s+)?([A-Za-z0-9:,/+\-()\s]{2,48}?)(?:[.。\n]|$)/i,
   /\byour\s+quota\s+will\s+reset\s+(?:at\s+|in\s+|after\s+)?([A-Za-z0-9:,/+\-()\s]{2,48}?)(?:[.。\n]|$)/i,
@@ -366,28 +373,77 @@ const INLINE_QUOTA_PROVIDER_HINTS: ReadonlyArray<{ re: RegExp; label: string }> 
 ];
 const INLINE_EMAIL_REDACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const INLINE_URL_REDACT_RE = /https?:\/\/\S+/gi;
-const INLINE_QUERY_EMAIL_REDACT_RE = /([?&](?:email|token|key|code)=)[^&\s]+/gi;
+const INLINE_QUERY_SECRET_REDACT_RE =
+  /([?&](?:email|token|key|api_?key|access_?token|auth|secret|code|password|sig)=)[^&\s"'<>]+/gi;
+const INLINE_AUTH_HEADER_REDACT_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi;
+const INLINE_NAMED_SECRET_PAIR_REDACT_RE =
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|auth[_-]?token|private[_-]?key)["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi;
+const INLINE_API_KEY_TOKEN_REDACT_RE =
+  /\b(?:sk-(?:proj-|ant-(?:api\d+-)?|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[aboprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:hf|gsk|r8)_[A-Za-z0-9]{16,}|(?:pplx|xai)-[A-Za-z0-9]{16,}|[rp]k_(?:live|test)_[A-Za-z0-9]{12,})\b/g;
 
-function redactInlineQuotaText(raw: string): string {
+export function redactInlineQuotaText(raw: string): string {
   return raw
-    .replace(INLINE_QUERY_EMAIL_REDACT_RE, "$1[redacted]")
+    .replace(INLINE_QUERY_SECRET_REDACT_RE, "$1[redacted]")
+    .replace(INLINE_AUTH_HEADER_REDACT_RE, "$1 [redacted]")
+    .replace(INLINE_NAMED_SECRET_PAIR_REDACT_RE, "$1[redacted]")
+    .replace(INLINE_API_KEY_TOKEN_REDACT_RE, "[redacted]")
     .replace(INLINE_EMAIL_REDACT_RE, "[redacted]")
     .replace(INLINE_URL_REDACT_RE, "")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function isMatchEnclosedInQuotesOrCode(line: string, matchStart: number, matchLen: number): boolean {
+function isStructuredJsonErrorLine(line: string): boolean {
+  const m = STRUCTURED_JSON_ERROR_PREFIX_RE.exec(line);
+  if (!m) return false;
+  return STRUCTURED_JSON_ERROR_STRUCTURE_RE.test(m[1]!);
+}
+
+function extractStructuredJsonErrorMessage(line: string): string | undefined {
+  const m = STRUCTURED_JSON_ERROR_PREFIX_RE.exec(line);
+  if (!m) return undefined;
+  const jsonPart = m[1]!.trim();
+  try {
+    const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+    const errObj =
+      parsed && typeof parsed.error === "object" && parsed.error !== null
+        ? (parsed.error as Record<string, unknown>)
+        : parsed;
+    const msg = typeof errObj.message === "string" ? errObj.message.trim() : "";
+    const code = typeof errObj.code === "string" ? errObj.code.trim() : "";
+    if (msg) return msg;
+    if (code) return code;
+  } catch {
+    const msgMatch = /"message"\s*:\s*"([^"]{4,220})"/i.exec(jsonPart);
+    if (msgMatch?.[1]) return msgMatch[1].trim();
+  }
+  return undefined;
+}
+
+function isMatchEnclosedInQuotesOrCode(
+  line: string,
+  matchStart: number,
+  matchLen: number,
+  opts?: { allowDoubleQuotes?: boolean },
+): boolean {
   const before = line.slice(0, matchStart);
   const after = line.slice(matchStart + matchLen);
-  const openPairs: ReadonlyArray<[string, string]> = [
-    ["`", "`"],
-    ['"', '"'],
-    ["'", "'"],
-    ["/", "/"],
-    ["「", "」"],
-    ["『", "』"],
-  ];
+  const openPairs: ReadonlyArray<[string, string]> = opts?.allowDoubleQuotes
+    ? [
+        ["`", "`"],
+        ["'", "'"],
+        ["/", "/"],
+        ["「", "」"],
+        ["『", "』"],
+      ]
+    : [
+        ["`", "`"],
+        ['"', '"'],
+        ["'", "'"],
+        ["/", "/"],
+        ["「", "」"],
+        ["『", "』"],
+      ];
   for (const [open, close] of openPairs) {
     if (open === close) {
       const openCount = before.split(open).length - 1;
@@ -454,20 +510,23 @@ function findComposerBoundaryIndex(lines: readonly string[], harness?: string): 
         return i - 1;
       }
     }
-    // Unframed idle glyph (`>` / `❯` / `›` / `▌`) near the bottom
+    // Unframed idle glyph (`>` / `❯` / `›` / `▌`) or placeholder prompt sitting strictly above footer lines
+    const isFooterOrBorder = (b: string): boolean =>
+      COMPOSER_BORDER_LINE_RE.test(b) ||
+      IDLE_COMPOSER_FOOTER_RE.test(b) ||
+      AGY_NON_WORKING_FOOTER_RE.test(b) ||
+      AGY_BG_TASK_FOOTER_RE.test(b) ||
+      OMP_IDLE_STATUS_BAR_RE.test(b) ||
+      /\b\d+%\s+(?:context\s+)?left\b/i.test(b);
     if (IDLE_PROMPT_GLYPH_RE.test(line) || (h === "codex" && /^▌\s/.test(line))) {
       const below = lines.slice(i + 1);
-      if (
-        below.length === 0 ||
-        below.some(
-          (b) =>
-            COMPOSER_BORDER_LINE_RE.test(b) ||
-            IDLE_COMPOSER_FOOTER_RE.test(b) ||
-            AGY_NON_WORKING_FOOTER_RE.test(b) ||
-            AGY_BG_TASK_FOOTER_RE.test(b) ||
-            OMP_IDLE_STATUS_BAR_RE.test(b),
-        )
-      ) {
+      if (below.length === 0 || below.some(isFooterOrBorder)) {
+        return i > 0 && COMPOSER_BORDER_LINE_RE.test(lines[i - 1]!) ? i - 1 : i;
+      }
+    }
+    if (/^[❯›>▌]\s+\S/.test(line)) {
+      const below = lines.slice(i + 1);
+      if (below.length > 0 && below.length <= 3 && below.every(isFooterOrBorder)) {
         return i > 0 && COMPOSER_BORDER_LINE_RE.test(lines[i - 1]!) ? i - 1 : i;
       }
     }
@@ -557,13 +616,20 @@ export function detectScreenInlineQuotaError(
     }
 
     if (!entry.inCodeFence && !INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(line)) {
-      const hasExplicitErrorMarker = INLINE_ERROR_LEADING_MARKER_RE.test(line);
+      const isJsonError = isStructuredJsonErrorLine(line);
+      const hasExplicitErrorMarker = INLINE_ERROR_LEADING_MARKER_RE.test(line) || isJsonError;
       const isBulletLine = INLINE_QUOTA_MARKDOWN_BULLET_RE.test(line);
       if (!(isBulletLine && !hasExplicitErrorMarker)) {
         for (const pat of INLINE_QUOTA_ERROR_PATTERNS) {
           const match = pat.re.exec(line);
           if (!match) continue;
-          if (isMatchEnclosedInQuotesOrCode(line, match.index, match[0].length)) continue;
+          if (
+            isMatchEnclosedInQuotesOrCode(line, match.index, match[0].length, {
+              allowDoubleQuotes: isJsonError,
+            })
+          ) {
+            continue;
+          }
           if (!hasExplicitErrorMarker && INLINE_QUOTA_DISCUSSION_PROSE_RE.test(line)) continue;
 
           // If we matched a secondary continuation line (such as `Add AI credits:` below
@@ -577,9 +643,15 @@ export function detectScreenInlineQuotaError(
             for (let up = i - 1; up >= lookbackStart; up -= 1) {
               const upEntry = replySlice[up]!;
               if (upEntry.inCodeFence || INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(upEntry.text)) continue;
+              const upIsJsonError = isStructuredJsonErrorLine(upEntry.text);
               const quotaPat = INLINE_QUOTA_ERROR_PATTERNS[0]!;
               const upMatch = quotaPat.re.exec(upEntry.text);
-              if (upMatch && !isMatchEnclosedInQuotesOrCode(upEntry.text, upMatch.index, upMatch[0].length)) {
+              if (
+                upMatch &&
+                !isMatchEnclosedInQuotesOrCode(upEntry.text, upMatch.index, upMatch[0].length, {
+                  allowDoubleQuotes: upIsJsonError,
+                })
+              ) {
                 bestIdx = up;
                 bestKind = "quota";
                 bestLine = upEntry.text;
@@ -594,10 +666,15 @@ export function detectScreenInlineQuotaError(
             .slice(bestIdx, continuationEnd)
             .filter((e) => !e.inCodeFence)
             .map((e) => e.text);
-          const resetText = extractInlineQuotaResetText(contextLines);
+          const rawResetText = extractInlineQuotaResetText(contextLines);
+          const resetText = rawResetText ? redactInlineQuotaText(rawResetText) || undefined : undefined;
           const providerHint = extractInlineQuotaProviderHint(contextLines, opts?.harness);
+          const extractedJsonMsg = isStructuredJsonErrorLine(bestLine)
+            ? extractStructuredJsonErrorMessage(bestLine)
+            : undefined;
+          const headlineSource = extractedJsonMsg ?? bestLine.replace(/^[▲△⚠✕✖✗×■!]\s+/, "");
           const headline =
-            clipInteractionPrompt(redactInlineQuotaText(bestLine.replace(/^[▲△⚠✕✖✗×!]\s+/, "")), INLINE_QUOTA_STATUS_NOTE_MAX_CHARS) ??
+            clipInteractionPrompt(redactInlineQuotaText(headlineSource), INLINE_QUOTA_STATUS_NOTE_MAX_CHARS) ??
             "额度受限";
 
           const baseLabel =
@@ -614,7 +691,9 @@ export function detectScreenInlineQuotaError(
                   : "额度已耗尽";
           const statusNote =
             clipInteractionPrompt(
-              resetText ? `${baseLabel} · 重置：${resetText}` : `${baseLabel} · ${headline}`,
+              redactInlineQuotaText(
+                resetText ? `${baseLabel} · 重置：${resetText}` : `${baseLabel} · ${headline}`,
+              ),
               INLINE_QUOTA_STATUS_NOTE_MAX_CHARS,
             ) ?? baseLabel;
 
@@ -2064,6 +2143,16 @@ export class HcAdapter extends EventEmitter {
     if (argv.length) await ensureWorkspaceTrustForCommand(cwd, argv, env);
     const launcher = opts?.returnToShell ? program : undefined;
     const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
+    let effectiveEnv = env;
+    if (
+      process.platform !== "win32" &&
+      (argv.length === 0 || (Boolean(opts?.returnToShell) && (!env || "SHELL" in env)))
+    ) {
+      const zshEnv = buildZshTtyctlEnv(env?.SHELL, env);
+      if (zshEnv) {
+        effectiveEnv = { ...(env ?? {}), ...zshEnv };
+      }
+    }
     // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.
     try {
       const rpcParams: Record<string, unknown> = {
@@ -2073,7 +2162,7 @@ export class HcAdapter extends EventEmitter {
         keep: true,
         no_parent: true,
         no_notify: true,
-        ...(env ? { env } : {}),
+        ...(effectiveEnv ? { env: effectiveEnv } : {}),
       };
       const rpcRes = await this.oneShot("terminal.run", rpcParams, 15_000);
       const rpcAddr = rpcRes?.result?.address;
@@ -2087,7 +2176,7 @@ export class HcAdapter extends EventEmitter {
     }
     const execOpts = {
       timeoutMs: 30_000,
-      ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(effectiveEnv ? { env: { ...process.env, ...effectiveEnv } } : {}),
     };
     const tail = launch.length ? [
       ...(launcher ? ["--label", `${LAUNCHER_LABEL}=${launcher}`] : []), "--", ...launch,

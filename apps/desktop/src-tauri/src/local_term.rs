@@ -2236,7 +2236,8 @@ pub async fn local_term_create_shell(
             labels.insert("pocket.launcher".into(), json!(args[0]));
             let launch = crate::agent_pty::wrap_interactive(args, cfg!(windows), &shell)?;
             params.insert("argv".into(), json!(launch));
-        } else if let Some(shell_env) = crate::pty_termios::build_bare_zsh_ttyctl_env(&shell) {
+        }
+        if let Some(shell_env) = crate::pty_termios::build_bare_zsh_ttyctl_env(&shell) {
             params.insert("env".into(), json!(shell_env));
         }
         if let Some(sp) = space_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2858,11 +2859,13 @@ pub async fn local_term_interrupt(terminal: String) -> Result<String, String> {
 pub async fn local_term_sanitize_shell_termios(
     app: AppHandle,
     terminal: String,
+    manual_reset: Option<bool>,
 ) -> Result<Value, String> {
     let target = terminal.trim().to_string();
     if target.is_empty() {
         return Err("terminal 不能为空".into());
     }
+    let allow_manual_reseed = manual_reset.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let client = ensure_client(&app)?;
         let info = call_channel0(&client, "terminal.get", json!({ "terminal": target }))?;
@@ -2897,7 +2900,43 @@ pub async fn local_term_sanitize_shell_termios(
         }
 
         let res = crate::pty_termios::sanitize_pty_termios_for_shell_pid(root_pid);
-        serde_json::to_value(res).map_err(|e| e.to_string())
+        let mut shell_reseeded = false;
+        // Explicit user-initiated "Reset Terminal" ONLY (automatic path strictly injects 0 bytes):
+        // reseed legacy pre-upgrade shells without `ttyctl -f` so ZLE's cached `shttyinfo` never
+        // flips `OPOST` back to 0 on the next command.
+        if allow_manual_reseed
+            && matches!(
+                res,
+                crate::pty_termios::TermiosSanitizeResult::Restored { .. }
+                    | crate::pty_termios::TermiosSanitizeResult::AlreadyHealthy { .. }
+            )
+        {
+            if let Some(reseed_cmd) =
+                crate::pty_termios::build_manual_shell_tty_reseed_command(fg_argv0)
+            {
+                if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid) {
+                    if let Ok(s) = client.state.lock() {
+                        if let Some(att) = s.attachments.by_id.values().find(|a| a.terminal == target)
+                        {
+                            if s.write_frame(att.channel, KIND_DATA, reseed_cmd.as_bytes()).is_ok()
+                            {
+                                shell_reseeded = true;
+                            }
+                        } else if let Some(pre) = s.preattached.get(&target) {
+                            if s.write_frame(pre.channel, KIND_DATA, reseed_cmd.as_bytes()).is_ok()
+                            {
+                                shell_reseeded = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("shell_reseeded".into(), json!(shell_reseeded));
+        }
+        Ok(val)
     })
     .await
     .map_err(|e| e.to_string())?

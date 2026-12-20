@@ -6028,11 +6028,14 @@ export class Host {
       }
       // EB-16: NEVER run slashCapture while `status === "blocked"` (approval/question prompt)
       // or `status === "working"`, and ALWAYS serialize slash sends through `sendQueues`.
+      // An inline quota/rate-limit error (`status === "blocked" && a.errored && !a.interaction`)
+      // sits at an idle composer prompt and MUST allow slash recovery commands (`/model`, `/clear`, `/login`).
+      const isInteractiveBlocked = status === "blocked" && !(a.errored && !a.interaction);
       const shouldExecuteSlash =
         Boolean(parsedSlash) &&
         parsedSlash!.actionKind !== "prompt_turn" &&
         status !== "working" &&
-        status !== "blocked";
+        !isInteractiveBlocked;
       if (shouldExecuteSlash) {
         return await this.enqueueSerializedTask(a, p.text, async () => {
           const transport = wake
@@ -6055,11 +6058,19 @@ export class Host {
             clearPrompt: a.source === "hc",
           });
           this.falseWorkingByAgent.delete(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          if (clearedInlineQuota) {
+            this.lastSendAtByAgent.set(a.key, Date.now());
+            this.scannedIdleSigByAgent.delete(a.key);
+          }
           if (commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open") {
             this.subscreenByAgent.set(a.key, "viewer");
             this.publish();
-          } else if (this.subscreenByAgent.delete(a.key)) {
+          } else if (this.subscreenByAgent.delete(a.key) || clearedInlineQuota) {
             this.publish();
+          }
+          if (clearedInlineQuota) {
+            this.scheduleInteractionRescan();
           }
           if (commandEffect?.kind === "session_cleared") {
             this.handleSessionReset(a, commandEffect.command, commandEffect.boundaryTs);
@@ -6087,6 +6098,13 @@ export class Host {
         if (p.enter !== false) {
           this.portal.observeSubmittedCommand(a, p.text, "user_send");
           this.bumpForegroundGen(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          if (clearedInlineQuota) {
+            this.lastSendAtByAgent.set(a.key, Date.now());
+            this.scannedIdleSigByAgent.delete(a.key);
+            this.publish();
+            this.scheduleInteractionRescan();
+          }
         }
         return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
       }
@@ -6104,14 +6122,24 @@ export class Host {
       const waiting = p.enter !== false && status === "working" && delivery !== "steer";
       if (p.enter !== false) this.bumpForegroundGen(a.key);
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
+      const clearedInlineQuota = p.enter !== false && this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.lastSendAtByAgent.set(a.key, Date.now());
+        this.scannedIdleSigByAgent.delete(a.key);
+      }
       if (waiting) {
         this.waits.add(a.key, queued.id, p.text, hostTs, watermark ?? undefined);
         this.watchWaits();
         this.publish();
-      } else if (clearedFalseWorking) {
+      } else if (clearedFalseWorking || clearedInlineQuota) {
         this.publish();
       }
-      if (p.enter !== false && (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key))) {
+      if (
+        p.enter !== false &&
+        (this.activeInteractionByAgent.has(a.key) ||
+          this.liveQuestionToolByAgent.has(a.key) ||
+          clearedInlineQuota)
+      ) {
         this.scheduleInteractionRescan();
       }
       return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: status, waiting, ...causalWatermark };
@@ -6126,7 +6154,17 @@ export class Host {
         await this.hc.keys(a.localId, p.keys);
       }
       else await this.herdr.keys(a.localId, p.keys);
-      if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.lastSendAtByAgent.set(a.key, Date.now());
+        this.scannedIdleSigByAgent.delete(a.key);
+        this.publish();
+      }
+      if (
+        this.activeInteractionByAgent.has(a.key) ||
+        this.liveQuestionToolByAgent.has(a.key) ||
+        clearedInlineQuota
+      ) {
         this.scheduleInteractionRescan();
       }
       return { ok: true as const };
@@ -6167,7 +6205,18 @@ export class Host {
           }
           if (!p.auto) {
             this.portal.observeTerminalInput(a, p.data);
-            if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
+            const clearedInlineQuota = /[\r\n\x03]/.test(p.data) && this.inlineQuotaErrorByAgent.delete(a.key);
+            if (clearedInlineQuota) {
+              this.lastSendAtByAgent.set(a.key, Date.now());
+              this.scannedIdleSigByAgent.delete(a.key);
+              this.publish();
+            }
+            if (
+              this.activeInteractionByAgent.has(a.key) ||
+              this.liveQuestionToolByAgent.has(a.key) ||
+              this.inlineQuotaErrorByAgent.has(a.key) ||
+              clearedInlineQuota
+            ) {
               this.scheduleInteractionRescan();
             }
           }
@@ -7472,7 +7521,9 @@ export class Host {
       const a = this.resolve(p.agent);
       return this.enqueueSerializedTask(a, "/model", async () => {
         const current = this.resolve(p.agent);
-        let canSwitchStatus = ["idle", "done"].includes(current.status);
+        let canSwitchStatus =
+          ["idle", "done"].includes(current.status) ||
+          (current.status === "blocked" && Boolean(current.errored) && !current.interaction);
         if (
           !canSwitchStatus &&
           current.status === "working" &&
@@ -7510,10 +7561,13 @@ export class Host {
         const checkTarget = () => {
           const live = this.resolve(p.agent);
           const foreground = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+          const statusSwitchable =
+            ["idle", "done"].includes(live.status) ||
+            (live.status === "blocked" && Boolean(live.errored) && !live.interaction);
           if (!codex || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
               (hc && live.programPid && foreground?.pid !== live.programPid) ||
               live.model !== current.model || live.interaction || live.subscreen ||
-              !["idle", "done"].includes(live.status) || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
+              !statusSwitchable || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
             throw new RpcFailure("conflict", "会话或状态已更换，请刷新后重试");
           }
         };
@@ -7545,8 +7599,17 @@ export class Host {
             });
             checkTarget();
             this.observedModels.invalidate(current);
-            if (!observed) return { ok: true as const, application: "submitted" as const };
-            if (this.observedModels.observe(current, observed)) this.publishNow();
+            const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
+            if (clearedInlineQuota) {
+              this.lastSendAtByAgent.set(current.key, Date.now());
+              this.scannedIdleSigByAgent.delete(current.key);
+              this.scheduleInteractionRescan();
+            }
+            if (!observed) {
+              if (clearedInlineQuota) this.publishNow();
+              return { ok: true as const, application: "submitted" as const };
+            }
+            if (this.observedModels.observe(current, observed) || clearedInlineQuota) this.publishNow();
             return { ok: true as const, application: "observed" as const, ...observed };
           } finally {
             this.modelReads.drop(this.modelReadKey(current));
@@ -7566,6 +7629,13 @@ export class Host {
         };
         const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
         this.modelReads.drop(this.modelReadKey(current));
+        const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
+        if (clearedInlineQuota) {
+          this.lastSendAtByAgent.set(current.key, Date.now());
+          this.scannedIdleSigByAgent.delete(current.key);
+          this.publishNow();
+          this.scheduleInteractionRescan();
+        }
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
         const requireRecipient = () => {
@@ -8832,12 +8902,23 @@ export class Host {
       const waiting = status === "working";
       this.bumpForegroundGen(a.key);
       const clearedFalseWorking = this.falseWorkingByAgent.delete(a.key);
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.scannedIdleSigByAgent.delete(a.key);
+      }
       if (waiting) {
         this.waits.add(a.key, queued.id, relay.payload, Date.now());
         this.watchWaits();
         this.publish();
-      } else if (clearedFalseWorking) {
+      } else if (clearedFalseWorking || clearedInlineQuota) {
         this.publish();
+      }
+      if (
+        this.activeInteractionByAgent.has(a.key) ||
+        this.liveQuestionToolByAgent.has(a.key) ||
+        clearedInlineQuota
+      ) {
+        this.scheduleInteractionRescan();
       }
       return {
         ok: true as const,

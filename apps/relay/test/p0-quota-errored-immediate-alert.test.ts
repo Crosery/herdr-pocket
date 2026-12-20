@@ -177,4 +177,84 @@ describe("P0 Bug A5.1: Assistant immediate notification on errored / quota exhau
       h.cleanup();
     }
   });
+
+  test("P1-2: onStopped never swallows becameErrored && (done|idle) when LLM returns skip and never degrades to stopped on LLM failure", async () => {
+    // Case A: LLM returns `VERDICT: skip` when agent transitions to errored + idle
+    {
+      const h = makeHarness({ llmText: "VERDICT: skip\nSAY: 没事" });
+      try {
+        const idleAgent: Agent = {
+          key: "d1/hc:t3",
+          deviceId: "d1",
+          source: "hc",
+          localId: "t3",
+          harness: "antigravity",
+          title: "Billing",
+          status: "idle",
+          isShell: false,
+          updatedAt: 1_765_000_000_000,
+        };
+        h.setAgents([idleAgent]);
+        h.assistant.onAgents("d1", [idleAgent]);
+
+        h.advance(1_200);
+        const erroredIdle: Agent = {
+          ...idleAgent,
+          status: "idle",
+          errored: true,
+          statusNote: "Google AI Ultra 额度已耗尽 · 重置：Dec 25 at 11:25 AM",
+          updatedAt: 1_765_000_001_200,
+        };
+        h.setAgents([erroredIdle]);
+        h.assistant.onAgents("d1", [erroredIdle]);
+
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(h.emitted.length, 1, "onStopped must not swallow becameErrored && idle when LLM returns skip");
+        assert.equal(h.emitted[0]!.verdict, "failed");
+        assert.match(h.emitted[0]!.body ?? "", /Google AI Ultra 额度已耗尽/);
+        assert.match(h.emitted[0]!.body ?? "", /Dec 25 at 11:25 AM/);
+      } finally {
+        h.cleanup();
+      }
+    }
+
+    // Case B: LLM fails/throws when agent transitions to errored + done -> must preserve verdict="failed" and statusNote (NOT "stopped" / "停了。")
+    {
+      const h = makeHarness({ llmFail: true });
+      try {
+        const workingAgent: Agent = {
+          key: "d1/hc:t4",
+          deviceId: "d1",
+          source: "hc",
+          localId: "t4",
+          harness: "codex",
+          title: "Router",
+          status: "working",
+          isShell: false,
+          updatedAt: 1_765_000_000_000,
+        };
+        h.setAgents([workingAgent]);
+        h.assistant.onAgents("d1", [workingAgent]);
+
+        h.advance(1_500);
+        const erroredDone: Agent = {
+          ...workingAgent,
+          status: "done",
+          errored: true,
+          statusNote: "Codex 额度已耗尽 · 重置：18:00 UTC",
+          updatedAt: 1_765_000_001_500,
+        };
+        h.setAgents([erroredDone]);
+        h.assistant.onAgents("d1", [erroredDone]);
+
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(h.emitted.length, 1, "onStopped must emit failed alert immediately on errored + done even when LLM fails");
+        assert.equal(h.emitted[0]!.verdict, "failed");
+        assert.match(h.emitted[0]!.body ?? "", /Codex 额度已耗尽/);
+        assert.match(h.emitted[0]!.body ?? "", /18:00 UTC/);
+      } finally {
+        h.cleanup();
+      }
+    }
+  });
 });

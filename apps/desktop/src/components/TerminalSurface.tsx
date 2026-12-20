@@ -5873,7 +5873,7 @@ export function TerminalSurface({
                 bracketedPasteRef.current = false;
               }
               if (isTauri() && agent.source === "hc" && agent.deviceId === localHostIdStore.get()) {
-                void native.localTermSanitizeShellTermios(agent.localId);
+                void native.localTermSanitizeShellTermios(agent.localId, true);
               }
               setCtxMenu(null);
               termRef.current?.focus();

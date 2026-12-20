@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
-import { readFileSync, readlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { join, posix } from "node:path";
 import { promisify } from "node:util";
 import { SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { launcherName, returnedShell } from "./agentPty.ts";
@@ -15,6 +17,7 @@ const SAFE_UNIX_PTY_SLAVE_PATH_RE = /^\/dev\/(?:ttys\d+|pts\/\d+|pty[a-z0-9]+)$/
 export type PtyTermiosSanitizeStatus =
   | "restored"
   | "already_healthy"
+  | "skipped_in_flight"
   | "skipped_foreground_busy"
   | "skipped_no_tty"
   | "unsupported"
@@ -222,7 +225,7 @@ export async function sanitizeReturnedShellPtyTermios(
   const plat = opts?.platform ?? process.platform;
   if (plat === "win32") return { status: "unsupported" };
   if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return { status: "skipped_no_tty" };
-  if (inFlightByShellPid.has(shellPid)) return { status: "already_healthy" };
+  if (inFlightByShellPid.has(shellPid)) return { status: "skipped_in_flight" };
 
   inFlightByShellPid.add(shellPid);
   try {
@@ -251,4 +254,209 @@ export async function sanitizeReturnedShellPtyTermios(
   } finally {
     inFlightByShellPid.delete(shellPid);
   }
+}
+
+const ZSH_WRAPPER_FILES: ReadonlyArray<readonly [string, string]> = [
+  [
+    ".zshenv",
+    `# Herdr Pocket transparent zsh wrapper: expose user's original ZDOTDIR during user .zshenv,
+# then keep wrapper active until .zshrc for interactive shells.
+typeset -g _herdr_wrap_zd="\${ZDOTDIR:-}"
+if [[ -n "\${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+typeset -g _herdr_pre_zd="\${ZDOTDIR-__HERDR_UNSET__}"
+typeset -g _herdr_src_dir="\${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_src_dir/.zshenv" && "$_herdr_src_dir" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_src_dir/.zshenv"
+fi
+typeset -g _herdr_post_zd="\${ZDOTDIR-__HERDR_UNSET__}"
+if [[ -o interactive ]]; then
+  if [[ "$_herdr_post_zd" != "$_herdr_pre_zd" ]]; then
+    if [[ -n "\${ZDOTDIR+x}" ]]; then
+      export _HERDR_ORIG_ZDOTDIR="$ZDOTDIR"
+    else
+      unset _HERDR_ORIG_ZDOTDIR
+    fi
+  fi
+  export ZDOTDIR="$_herdr_wrap_zd"
+else
+  unset _HERDR_ORIG_ZDOTDIR
+fi
+unset _herdr_wrap_zd _herdr_pre_zd _herdr_post_zd _herdr_src_dir
+`,
+  ],
+  [
+    ".zprofile",
+    `typeset -g _herdr_wrap_zd="\${ZDOTDIR:-}"
+if [[ -n "\${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+typeset -g _herdr_pre_zd="\${ZDOTDIR-__HERDR_UNSET__}"
+typeset -g _herdr_src_dir="\${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_src_dir/.zprofile" && "$_herdr_src_dir" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_src_dir/.zprofile"
+fi
+typeset -g _herdr_post_zd="\${ZDOTDIR-__HERDR_UNSET__}"
+if [[ -o interactive ]]; then
+  if [[ "$_herdr_post_zd" != "$_herdr_pre_zd" ]]; then
+    if [[ -n "\${ZDOTDIR+x}" ]]; then
+      export _HERDR_ORIG_ZDOTDIR="$ZDOTDIR"
+    else
+      unset _HERDR_ORIG_ZDOTDIR
+    fi
+  fi
+  export ZDOTDIR="$_herdr_wrap_zd"
+else
+  unset _HERDR_ORIG_ZDOTDIR
+fi
+unset _herdr_wrap_zd _herdr_pre_zd _herdr_post_zd _herdr_src_dir
+`,
+  ],
+  [
+    ".zshrc",
+    `# Restore user's ZDOTDIR before sourcing user's .zshrc, heal leaked tty flags before first prompt,
+# and freeze healthy tty settings (\`ttyctl -f\`) so \`shttyinfo\` never rolls OPOST back to 0.
+typeset -g _herdr_wrap_zd="\${ZDOTDIR:-}"
+if [[ -n "\${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+unset _HERDR_ORIG_ZDOTDIR
+if [[ -t 0 ]]; then
+  command stty opost onlcr isig icrnl 2>/dev/null || true
+fi
+typeset -g _herdr_zd="\${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zshrc" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zshrc"
+fi
+unset _herdr_zd _herdr_wrap_zd
+if [[ -t 0 ]]; then
+  ttyctl -u 2>/dev/null || true
+  command stty opost onlcr isig icrnl 2>/dev/null || true
+  ttyctl -f 2>/dev/null || true
+fi
+`,
+  ],
+  [
+    ".zlogin",
+    `typeset -g _herdr_wrap_zd="\${ZDOTDIR:-}"
+typeset -g _herdr_zd="\${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zlogin" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zlogin"
+fi
+unset _herdr_zd _herdr_wrap_zd
+`,
+  ],
+  [
+    ".zlogout",
+    `typeset -g _herdr_wrap_zd="\${ZDOTDIR:-}"
+typeset -g _herdr_zd="\${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zlogout" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zlogout"
+fi
+unset _herdr_zd _herdr_wrap_zd
+`,
+  ],
+];
+
+/**
+ * Prepares a transparent `ZDOTDIR` wrapper directory for newly spawned bare and
+ * `interactiveAgentPtyArgv` (`wrap_interactive`) `zsh` terminals. Preserves custom
+ * `$ZDOTDIR/.zshenv` `source "$ZDOTDIR/..."` and user `export ZDOTDIR=...` overrides,
+ * heals leaked `OPOST`/`ISIG`/`ICRNL`, and freezes healthy `shttyinfo` with `ttyctl -f`.
+ */
+export function prepareZshTtyctlZdotdir(wrapperDir: string): string | null {
+  try {
+    mkdirSync(wrapperDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(wrapperDir, 0o700);
+    } catch {
+      /* ignore */
+    }
+    for (const [name, body] of ZSH_WRAPPER_FILES) {
+      const filePath = join(wrapperDir, name);
+      let existing: string | undefined;
+      try {
+        existing = readFileSync(filePath, "utf8");
+      } catch {
+        existing = undefined;
+      }
+      if (existing !== body) {
+        writeFileSync(filePath, body, { mode: 0o600 });
+        try {
+          chmodSync(filePath, 0o600);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    return wrapperDir;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDefaultUnixShell(): string {
+  if (process.env.SHELL) return process.env.SHELL;
+  try {
+    return userInfo().shell || "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Returns transparent `ZDOTDIR` env overrides for Unix `zsh` shells (both bare shells and
+ * `returnToShell` wrapped agent tabs), or `null` on Windows / non-zsh shells.
+ */
+export function buildZshTtyctlEnv(
+  shellPath?: string,
+  existingEnv?: Record<string, string>,
+  opts?: { platform?: NodeJS.Platform; homeDir?: string; wrapperDir?: string; inheritedZdotdir?: string },
+): Record<string, string> | null {
+  const plat = opts?.platform ?? process.platform;
+  if (plat === "win32") return null;
+  const resolvedShell = (shellPath ?? existingEnv?.SHELL ?? resolveDefaultUnixShell()).trim();
+  const base = posix.basename(resolvedShell).replace(/^-+/, "").toLowerCase();
+  if (base !== "zsh") return null;
+
+  const home = opts?.homeDir ?? existingEnv?.HOME ?? process.env.HOME ?? homedir();
+  if (!home) return null;
+  const wrapperDir = opts?.wrapperDir ?? join(home, ".config", "herdr-pocket", "shell", "zsh");
+  const prepared = prepareZshTtyctlZdotdir(wrapperDir);
+  if (!prepared) return null;
+
+  const origZdotdir =
+    existingEnv && "ZDOTDIR" in existingEnv
+      ? existingEnv.ZDOTDIR
+      : opts && "inheritedZdotdir" in opts
+        ? opts.inheritedZdotdir
+        : process.env.ZDOTDIR;
+
+  const out: Record<string, string> = { ZDOTDIR: prepared };
+  if (origZdotdir && origZdotdir !== prepared) {
+    out._HERDR_ORIG_ZDOTDIR = origZdotdir;
+  }
+  return out;
+}
+
+/**
+ * Leading-space shell command used ONLY on explicit user-initiated "Reset Terminal" actions
+ * for confirmed bare interactive shells (never on automatic paths).
+ */
+export function buildManualShellTtyReseedCommand(shellProgram: string): string | null {
+  const stem = launcherName(shellProgram).replace(/^-+/, "").toLowerCase();
+  if (stem === "zsh") {
+    return " command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r";
+  }
+  if (stem === "bash" || stem === "sh" || stem === "dash" || stem === "ksh" || stem === "ash") {
+    return " command stty opost onlcr isig icrnl 2>/dev/null || true\r";
+  }
+  return null;
 }

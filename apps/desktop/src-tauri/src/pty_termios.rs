@@ -109,9 +109,10 @@ pub enum TermiosSanitizeResult {
     },
 }
 
-/// Builds a transparent `ZDOTDIR` wrapper directory for warm-pool / bare `zsh` shells.
-/// Immediately restores `ZDOTDIR` to `_HERDR_ORIG_ZDOTDIR` (or unsets it), sources the user's
-/// original dotfiles verbatim, and enables `ttyctl -f` so raw-mode TUI exits never poison `shttyinfo`.
+/// Builds a transparent `ZDOTDIR` wrapper directory for warm-pool, bare, and `wrap_interactive`
+/// `zsh` shells. Exposes the user's real `ZDOTDIR` (or unset) while sourcing user `.zshenv` and
+/// `.zprofile`, preserves any user `export ZDOTDIR=...` override, heals leaked `OPOST`/`ISIG`/`ICRNL`
+/// before the first prompt, and enables `ttyctl -f` so raw-mode TUI exits never poison `shttyinfo`.
 #[cfg(unix)]
 pub fn prepare_zsh_ttyctl_zdotdir(wrapper_dir: &Path) -> Option<PathBuf> {
     use std::fs;
@@ -122,48 +123,100 @@ pub fn prepare_zsh_ttyctl_zdotdir(wrapper_dir: &Path) -> Option<PathBuf> {
     }
     let _ = fs::set_permissions(wrapper_dir, fs::Permissions::from_mode(0o700));
 
-    let zshenv = r#"# Herdr Pocket transparent zsh wrapper: source user .zshenv while keeping wrapper active until .zshrc.
-_herdr_orig_zd="${_HERDR_ORIG_ZDOTDIR:-$HOME}"
-if [[ ! -o interactive ]]; then
-  if [[ -n "${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
-    export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
-  else
-    unset ZDOTDIR
-  fi
+    let zshenv = r#"# Herdr Pocket transparent zsh wrapper: expose user's original ZDOTDIR during user .zshenv,
+# then keep wrapper active until .zshrc for interactive shells.
+typeset -g _herdr_wrap_zd="${ZDOTDIR:-}"
+if [[ -n "${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
 fi
-[[ -r "$_herdr_orig_zd/.zshenv" ]] && source "$_herdr_orig_zd/.zshenv"
-unset _herdr_orig_zd
+typeset -g _herdr_pre_zd="${ZDOTDIR-__HERDR_UNSET__}"
+typeset -g _herdr_src_dir="${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_src_dir/.zshenv" && "$_herdr_src_dir" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_src_dir/.zshenv"
+fi
+typeset -g _herdr_post_zd="${ZDOTDIR-__HERDR_UNSET__}"
+if [[ -o interactive ]]; then
+  if [[ "$_herdr_post_zd" != "$_herdr_pre_zd" ]]; then
+    if [[ -n "${ZDOTDIR+x}" ]]; then
+      export _HERDR_ORIG_ZDOTDIR="$ZDOTDIR"
+    else
+      unset _HERDR_ORIG_ZDOTDIR
+    fi
+  fi
+  export ZDOTDIR="$_herdr_wrap_zd"
+else
+  unset _HERDR_ORIG_ZDOTDIR
+fi
+unset _herdr_wrap_zd _herdr_pre_zd _herdr_post_zd _herdr_src_dir
 "#;
 
-    let zprofile = r#"_herdr_orig_zd="${_HERDR_ORIG_ZDOTDIR:-$HOME}"
-[[ -r "$_herdr_orig_zd/.zprofile" ]] && source "$_herdr_orig_zd/.zprofile"
-unset _herdr_orig_zd
+    let zprofile = r#"typeset -g _herdr_wrap_zd="${ZDOTDIR:-}"
+if [[ -n "${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+typeset -g _herdr_pre_zd="${ZDOTDIR-__HERDR_UNSET__}"
+typeset -g _herdr_src_dir="${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_src_dir/.zprofile" && "$_herdr_src_dir" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_src_dir/.zprofile"
+fi
+typeset -g _herdr_post_zd="${ZDOTDIR-__HERDR_UNSET__}"
+if [[ -o interactive ]]; then
+  if [[ "$_herdr_post_zd" != "$_herdr_pre_zd" ]]; then
+    if [[ -n "${ZDOTDIR+x}" ]]; then
+      export _HERDR_ORIG_ZDOTDIR="$ZDOTDIR"
+    else
+      unset _HERDR_ORIG_ZDOTDIR
+    fi
+  fi
+  export ZDOTDIR="$_herdr_wrap_zd"
+else
+  unset _HERDR_ORIG_ZDOTDIR
+fi
+unset _herdr_wrap_zd _herdr_pre_zd _herdr_post_zd _herdr_src_dir
 "#;
 
-    let zshrc = r#"# Restore user's ZDOTDIR before sourcing user's .zshrc, then freeze healthy tty settings (`ttyctl -f`).
+    let zshrc = r#"# Restore user's ZDOTDIR before sourcing user's .zshrc, heal leaked tty flags before first prompt,
+# and freeze healthy tty settings (`ttyctl -f`) so `shttyinfo` never rolls OPOST back to 0.
+typeset -g _herdr_wrap_zd="${ZDOTDIR:-}"
 if [[ -n "${_HERDR_ORIG_ZDOTDIR+x}" ]]; then
   export ZDOTDIR="$_HERDR_ORIG_ZDOTDIR"
 else
   unset ZDOTDIR
 fi
 unset _HERDR_ORIG_ZDOTDIR
-_herdr_zd="${ZDOTDIR:-$HOME}"
-[[ -r "$_herdr_zd/.zshrc" ]] && source "$_herdr_zd/.zshrc"
-unset _herdr_zd
 if [[ -t 0 ]]; then
-  command stty opost onlcr isig 2>/dev/null || true
+  command stty opost onlcr isig icrnl 2>/dev/null || true
+fi
+typeset -g _herdr_zd="${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zshrc" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zshrc"
+fi
+unset _herdr_zd _herdr_wrap_zd
+if [[ -t 0 ]]; then
+  ttyctl -u 2>/dev/null || true
+  command stty opost onlcr isig icrnl 2>/dev/null || true
   ttyctl -f 2>/dev/null || true
 fi
 "#;
 
-    let zlogin = r#"_herdr_zd="${ZDOTDIR:-$HOME}"
-[[ -r "$_herdr_zd/.zlogin" ]] && source "$_herdr_zd/.zlogin"
-unset _herdr_zd
+    let zlogin = r#"typeset -g _herdr_wrap_zd="${ZDOTDIR:-}"
+typeset -g _herdr_zd="${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zlogin" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zlogin"
+fi
+unset _herdr_zd _herdr_wrap_zd
 "#;
 
-    let zlogout = r#"_herdr_zd="${ZDOTDIR:-$HOME}"
-[[ -r "$_herdr_zd/.zlogout" ]] && source "$_herdr_zd/.zlogout"
-unset _herdr_zd
+    let zlogout = r#"typeset -g _herdr_wrap_zd="${ZDOTDIR:-}"
+typeset -g _herdr_zd="${ZDOTDIR:-$HOME}"
+if [[ -r "$_herdr_zd/.zlogout" && "$_herdr_zd" != "$_herdr_wrap_zd" ]]; then
+  source "$_herdr_zd/.zlogout"
+fi
+unset _herdr_zd _herdr_wrap_zd
 "#;
 
     for (name, body) in [
@@ -344,6 +397,38 @@ pub fn inspect_shell_pty(shell_pid: u32) -> Option<ShellPtyInfo> {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 pub fn inspect_shell_pty(_shell_pid: u32) -> Option<ShellPtyInfo> {
     None
+}
+
+/// Builds a leading-space shell command used ONLY during explicit user-initiated manual
+/// "Reset Terminal" actions on confirmed bare interactive shells (never on automatic paths
+/// and never while an active TUI owns the foreground). Reseeds legacy shell `shttyinfo`/`otio`
+/// caches so subsequent commands never flip `OPOST` back to 0.
+pub fn build_manual_shell_tty_reseed_command(fg_argv0: &str) -> Option<&'static str> {
+    let base = fg_argv0
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "zsh" => Some(" command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r"),
+        "bash" | "sh" | "dash" | "ksh" | "ash" => {
+            Some(" command stty opost onlcr isig icrnl 2>/dev/null || true\r")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+pub fn is_shell_foreground_pgrp_live(shell_pid: u32) -> bool {
+    is_shell_foreground_pgrp(shell_pid).is_some()
+}
+
+#[cfg(not(unix))]
+pub fn is_shell_foreground_pgrp_live(_shell_pid: u32) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -730,5 +815,492 @@ mod tests {
             unsafe { libc::close(master) };
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_unix_pty_wrap_interactive_zsh_keeps_opost_and_crlf_across_two_commands_after_ctrl_c() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-wrap-interactive-zsh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let zdotdir = prepare_zsh_ttyctl_zdotdir(&tmp_dir.join("wrap")).expect("prepare zdotdir");
+        let fake_home = tmp_dir.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let launch = crate::agent_pty::wrap_interactive(
+            vec![
+                "python3".into(),
+                "-c".into(),
+                "import tty,os; tty.setraw(0); os.write(1,b'WRAP_RAW_UP'); os.read(0,1); os._exit(130)".into(),
+            ],
+            false,
+            "/bin/zsh",
+        )
+        .expect("wrap_interactive");
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let slave_path = PathBuf::from(
+            unsafe { std::ffi::CStr::from_ptr(libc::ttyname(slave)) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let s_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let s_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let s_err = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        unsafe { libc::close(slave) };
+
+        let drain = |dur: Duration| -> Vec<u8> {
+            let mut out = Vec::new();
+            let deadline = Instant::now() + dur;
+            let mut buf = [0u8; 4096];
+            while Instant::now() < deadline {
+                let mut pfd = libc::pollfd {
+                    fd: master,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 30) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let n = unsafe {
+                        libc::read(master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                    };
+                    if n > 0 {
+                        out.extend_from_slice(&buf[..n as usize]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let read_tio = || -> libc::termios {
+            let cpath = CString::new(slave_path.as_os_str().as_bytes()).unwrap();
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0);
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(fd, &mut tio) }, 0);
+            unsafe { libc::close(fd) };
+            tio
+        };
+
+        let mut child = unsafe {
+            Command::new(&launch[0])
+                .args(&launch[1..])
+                .env("HOME", &fake_home)
+                .env("ZDOTDIR", &zdotdir)
+                .env_remove("_HERDR_ORIG_ZDOTDIR")
+                .env("TERM", "xterm-256color")
+                .stdin(s_in)
+                .stdout(s_out)
+                .stderr(s_err)
+                .pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+                .spawn()
+                .expect("spawn wrap_interactive zsh")
+        };
+
+        let out_init = drain(Duration::from_millis(650));
+        assert!(
+            out_init.windows(11).any(|w| w == b"WRAP_RAW_UP"),
+            "raw child under wrap_interactive must start, got: {:?}",
+            String::from_utf8_lossy(&out_init)
+        );
+
+        // Ctrl+C exits raw child with OPOST=0; wrap_interactive execs `/bin/zsh -i` with ZDOTDIR wrapper.
+        let ctrl_c = [0x03u8];
+        unsafe {
+            libc::write(master, ctrl_c.as_ptr().cast::<libc::c_void>(), ctrl_c.len());
+        }
+        let _ = drain(Duration::from_millis(700));
+        let tio0 = read_tio();
+        assert_ne!(tio0.c_oflag & libc::OPOST, 0, "OPOST must be 1 right after wrap_interactive execs zsh");
+        assert_ne!(tio0.c_lflag & libc::ISIG, 0, "ISIG must be 1 right after wrap_interactive execs zsh");
+
+        // Consecutive command #1: ZLE must NOT roll OPOST back to 0!
+        let cmd1 = b"printf 'WRAP_A1\\nWRAP_B1\\n'\r";
+        unsafe {
+            libc::write(master, cmd1.as_ptr().cast::<libc::c_void>(), cmd1.len());
+        }
+        let out1 = drain(Duration::from_millis(500));
+        let tio1 = read_tio();
+        assert!(
+            out1.windows(b"WRAP_A1\r\nWRAP_B1\r\n".len())
+                .any(|w| w == b"WRAP_A1\r\nWRAP_B1\r\n"),
+            "command #1 after wrap_interactive Ctrl+C must emit CRLF, got: {:?}",
+            String::from_utf8_lossy(&out1)
+        );
+        assert_ne!(tio1.c_oflag & libc::OPOST, 0, "OPOST must stay 1 after command #1");
+
+        // Consecutive command #2: verify permanent stability (no shttyinfo rollback!)
+        let cmd2 = b"printf 'WRAP_A2\\nWRAP_B2\\n'\r";
+        unsafe {
+            libc::write(master, cmd2.as_ptr().cast::<libc::c_void>(), cmd2.len());
+        }
+        let out2 = drain(Duration::from_millis(500));
+        let tio2 = read_tio();
+        assert!(
+            out2.windows(b"WRAP_A2\r\nWRAP_B2\r\n".len())
+                .any(|w| w == b"WRAP_A2\r\nWRAP_B2\r\n"),
+            "command #2 after wrap_interactive Ctrl+C must emit CRLF, got: {:?}",
+            String::from_utf8_lossy(&out2)
+        );
+        assert_ne!(tio2.c_oflag & libc::OPOST, 0, "OPOST must stay 1 after command #2");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        unsafe { libc::close(master) };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_unix_pty_zdotdir_wrapper_preserves_custom_zshenv_helper_and_user_override() {
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-zdotdir-helper-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let zdotdir = prepare_zsh_ttyctl_zdotdir(&tmp_dir.join("wrap")).expect("prepare zdotdir");
+        let fake_home = tmp_dir.join("home");
+        let custom_zd = tmp_dir.join("custom_zd");
+        let override_zd = tmp_dir.join("override_zd");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&custom_zd).unwrap();
+        std::fs::create_dir_all(&override_zd).unwrap();
+
+        // Case 1: Custom `$ZDOTDIR/.zshenv` executes `source "$ZDOTDIR/helper.zsh"`.
+        std::fs::write(custom_zd.join("helper.zsh"), "export HELPER_MARKER=loaded_ok\n").unwrap();
+        std::fs::write(custom_zd.join(".zshenv"), "source \"$ZDOTDIR/helper.zsh\"\n").unwrap();
+        std::fs::write(custom_zd.join(".zshrc"), "export RC_SEEN_ZD=\"$ZDOTDIR\"\n").unwrap();
+
+        // Case 2: User `$HOME/.zshenv` itself runs `export ZDOTDIR="<override_zd>"`.
+        std::fs::write(
+            fake_home.join(".zshenv"),
+            format!("export ZDOTDIR=\"{}\"\n", override_zd.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            override_zd.join(".zshrc"),
+            "export OVERRIDE_RC_OK=yes\nexport OVERRIDE_RC_ZD=\"$ZDOTDIR\"\n",
+        )
+        .unwrap();
+
+        let run_zsh_check = |orig_zd: Option<&Path>, cmd: &[u8]| -> String {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let s_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            let s_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            let s_err = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            unsafe { libc::close(slave) };
+
+            let mut c = Command::new("/bin/zsh");
+            c.arg("-i")
+                .env("HOME", &fake_home)
+                .env("ZDOTDIR", &zdotdir)
+                .env("TERM", "xterm-256color")
+                .stdin(s_in)
+                .stdout(s_out)
+                .stderr(s_err);
+            if let Some(orig) = orig_zd {
+                c.env("_HERDR_ORIG_ZDOTDIR", orig);
+            } else {
+                c.env_remove("_HERDR_ORIG_ZDOTDIR");
+            }
+            let mut child = unsafe {
+                c.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+                .spawn()
+                .expect("spawn zsh -i")
+            };
+
+            let drain = |dur: Duration| -> Vec<u8> {
+                let mut out = Vec::new();
+                let deadline = Instant::now() + dur;
+                let mut buf = [0u8; 4096];
+                while Instant::now() < deadline {
+                    let mut pfd = libc::pollfd {
+                        fd: master,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut pfd, 1, 30) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let n = unsafe {
+                            libc::read(master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                        };
+                        if n > 0 {
+                            out.extend_from_slice(&buf[..n as usize]);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out
+            };
+
+            let _ = drain(Duration::from_millis(450));
+            unsafe {
+                libc::write(master, cmd.as_ptr().cast::<libc::c_void>(), cmd.len());
+            }
+            let out = drain(Duration::from_millis(450));
+            let _ = child.kill();
+            let _ = child.wait();
+            unsafe { libc::close(master) };
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        let out_helper = run_zsh_check(
+            Some(&custom_zd),
+            b"printf 'H=%s|Z=%s|RC=%s|F=' \"$HELPER_MARKER\" \"$ZDOTDIR\" \"$RC_SEEN_ZD\"; ttyctl\r",
+        );
+        assert!(
+            out_helper.contains("H=loaded_ok"),
+            "user $ZDOTDIR/.zshenv must resolve source \"$ZDOTDIR/helper.zsh\", got: {out_helper:?}"
+        );
+        assert!(
+            out_helper.contains(&format!("Z={}", custom_zd.display())),
+            "ZDOTDIR must be restored to custom_zd, got: {out_helper:?}"
+        );
+        assert!(
+            out_helper.contains(&format!("RC={}", custom_zd.display())),
+            "user .zshrc must observe custom_zd, got: {out_helper:?}"
+        );
+        assert!(
+            out_helper.contains("is frozen"),
+            "ttyctl -f must remain active after custom ZDOTDIR load, got: {out_helper:?}"
+        );
+
+        let out_override = run_zsh_check(
+            None,
+            b"printf 'O=%s|Z=%s|F=' \"$OVERRIDE_RC_OK\" \"$OVERRIDE_RC_ZD\"; ttyctl\r",
+        );
+        assert!(
+            out_override.contains("O=yes"),
+            "user .zshenv `export ZDOTDIR=...` must still source override .zshrc, got: {out_override:?}"
+        );
+        assert!(
+            out_override.contains(&format!("Z={}", override_zd.display())),
+            "override ZDOTDIR must be preserved, got: {out_override:?}"
+        );
+        assert!(
+            out_override.contains("is frozen"),
+            "ttyctl -f must still run even when user .zshenv exports ZDOTDIR, got: {out_override:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_unix_pty_legacy_zsh_manual_reseed_keeps_opost_and_crlf_across_two_commands() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let slave_path = PathBuf::from(
+            unsafe { std::ffi::CStr::from_ptr(libc::ttyname(slave)) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let s_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let s_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let s_err = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        unsafe { libc::close(slave) };
+
+        let drain = |dur: Duration| -> Vec<u8> {
+            let mut out = Vec::new();
+            let deadline = Instant::now() + dur;
+            let mut buf = [0u8; 4096];
+            while Instant::now() < deadline {
+                let mut pfd = libc::pollfd {
+                    fd: master,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 30) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let n = unsafe {
+                        libc::read(master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                    };
+                    if n > 0 {
+                        out.extend_from_slice(&buf[..n as usize]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let read_tio = || -> libc::termios {
+            let cpath = CString::new(slave_path.as_os_str().as_bytes()).unwrap();
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0);
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(fd, &mut tio) }, 0);
+            unsafe { libc::close(fd) };
+            tio
+        };
+
+        // Legacy pre-upgrade `zsh -i -f` (no ZDOTDIR wrapper, default `ttyctl -u`).
+        let mut child = unsafe {
+            Command::new("/bin/zsh")
+                .args(["-i", "-f"])
+                .stdin(s_in)
+                .stdout(s_out)
+                .stderr(s_err)
+                .pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+                .spawn()
+                .expect("spawn legacy zsh -i -f")
+        };
+        let shell_pid = child.id();
+        let _ = drain(Duration::from_millis(350));
+
+        let raw_cmd = b"python3 -c \"import tty,os; tty.setraw(0); os.write(1,b'LEG_RAW'); os.read(0,1); os._exit(130)\"\r";
+        unsafe {
+            libc::write(master, raw_cmd.as_ptr().cast::<libc::c_void>(), raw_cmd.len());
+        }
+        assert!(drain(Duration::from_millis(500)).windows(7).any(|w| w == b"LEG_RAW"));
+
+        let ctrl_c = [0x03u8];
+        unsafe {
+            libc::write(master, ctrl_c.as_ptr().cast::<libc::c_void>(), ctrl_c.len());
+        }
+        let _ = drain(Duration::from_millis(450));
+        assert_eq!(read_tio().c_oflag & libc::OPOST, 0, "legacy zsh leaks OPOST=0");
+
+        // User explicitly clicks "Reset Terminal": tcsetattr + confirmed-bare-shell reseed command.
+        assert!(matches!(
+            sanitize_pty_termios_for_shell_pid(shell_pid),
+            TermiosSanitizeResult::Restored { opost_fixed: true, .. }
+        ));
+        assert!(is_shell_foreground_pgrp_live(shell_pid));
+        let reseed = build_manual_shell_tty_reseed_command("/bin/zsh").expect("zsh reseed");
+        unsafe {
+            libc::write(master, reseed.as_ptr().cast::<libc::c_void>(), reseed.len());
+        }
+        let _ = drain(Duration::from_millis(450));
+
+        // Now execute TWO consecutive printf commands and assert BOTH emit CRLF & OPOST stays 1!
+        for (idx, cmd, expected) in [
+            (1, b"printf 'LEG_A1\\nLEG_B1\\n'\r".as_slice(), b"LEG_A1\r\nLEG_B1\r\n".as_slice()),
+            (2, b"printf 'LEG_A2\\nLEG_B2\\n'\r".as_slice(), b"LEG_A2\r\nLEG_B2\r\n".as_slice()),
+        ] {
+            unsafe {
+                libc::write(master, cmd.as_ptr().cast::<libc::c_void>(), cmd.len());
+            }
+            let out = drain(Duration::from_millis(450));
+            let tio = read_tio();
+            assert!(
+                out.windows(expected.len()).any(|w| w == expected),
+                "legacy zsh command #{idx} after manual reset must emit CRLF, got: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_ne!(
+                tio.c_oflag & libc::OPOST,
+                0,
+                "legacy zsh OPOST must remain 1 after command #{idx}"
+            );
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        unsafe { libc::close(master) };
     }
 }
