@@ -19,7 +19,6 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { deriveTeaIdentityId } from "@herdr-pocket/protocol";
-import { Relay } from "../../relay/src/server.ts";
 import {
   acquireTeaSurfaceActive,
   setTeaSideExpanded,
@@ -883,8 +882,20 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
       return;
     }
 
+    let RelayCtor: typeof import("../../relay/src/server.ts").Relay;
+    try {
+      ({ Relay: RelayCtor } = await import("../../relay/src/server.ts"));
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "ERR_MODULE_NOT_FOUND") {
+        t.skip("Standalone apps/desktop CI runner does not install apps/relay workspace dependencies (Relay landing page is covered in Relay & E2E suites)");
+        return;
+      }
+      throw err;
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-relay-landing-chrome-"));
-    const relay = new Relay({
+    const relay = new RelayCtor({
       dbPath: path.join(tmpDir, "relay.db"),
       adminToken: "admin-chrome-landing",
       publicUrl: "https://pocket.example.com",

@@ -14,6 +14,7 @@ import {
   type Notice,
 } from "@herdr-pocket/protocol";
 import { Assistant } from "../src/assistant/assistant.ts";
+import { timeZone, zonedDateTimeToEpochMs } from "../src/assistant/timezone.ts";
 import { ChannelIngressCoalescer } from "../src/assistant/channelCoalescer.ts";
 import { resolveLazyChannelToolDefs, searchLazyChannelTools } from "../src/assistant/channelTools.ts";
 import { FeishuBridgeManager } from "../src/assistant/feishuBridge.ts";
@@ -270,7 +271,10 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
     }
 
     // 3. Quiet hours suppress Tier 1 normal while Tier 2 urgent pierces through; sliding rate limit caps floods
-    const clock = { ms: new Date(2026, 11, 20, 2, 15, 0).getTime() };
+    const tz = timeZone();
+    const quietAt = zonedDateTimeToEpochMs("2026-12-20", "02:15", tz);
+    assert.ok(quietAt !== null, "expected valid quiet-hours timestamp in configured timezone");
+    const clock = { ms: quietAt };
     const gwPolicy = new SingleOutboundGateway({
       now: () => clock.ms,
       quietHours: { startHour: 23, endHour: 7 },
@@ -300,8 +304,10 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
       assert.ok(urgentQuiet.deliveredChannels.includes("phone_push"));
       assert.ok(urgentQuiet.deliveredChannels.includes("feishu"));
 
-      // Advance clock outside quiet hours (10:00) and flood distinct Tier 1 items to trip sliding-window rate limit
-      clock.ms = new Date(2026, 11, 20, 10, 0, 0).getTime();
+      // Advance clock outside quiet hours (10:00 in configured timezone) and flood distinct Tier 1 items to trip sliding-window rate limit
+      const daytimeAt = zonedDateTimeToEpochMs("2026-12-20", "10:00", tz);
+      assert.ok(daytimeAt !== null, "expected valid daytime timestamp in configured timezone");
+      clock.ms = daytimeAt;
       let sentCount = 0;
       let rateLimitedCount = 0;
       for (let i = 0; i < OUTBOUND_MAX_PER_WINDOW_NORMAL + 4; i += 1) {
