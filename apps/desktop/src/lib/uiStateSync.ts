@@ -361,15 +361,19 @@ export function applyRemoteUiState(
     }
   }
 
+  const mergedChangedKeys = opts?.fromSelfPatchResponse
+    ? prev.remoteChangedAgentModeKeys
+    : changedAgentModeKeys.length === 0
+      ? prev.remoteChangedAgentModeKeys
+      : Array.from(new Set([...prev.remoteChangedAgentModeKeys, ...changedAgentModeKeys]));
+
   syncedUiStateStore.set({
     state: merged,
     serverSynced: true,
     remoteHydrationSeq: opts?.fromSelfPatchResponse
       ? prev.remoteHydrationSeq
       : prev.remoteHydrationSeq + 1,
-    remoteChangedAgentModeKeys: opts?.fromSelfPatchResponse
-      ? prev.remoteChangedAgentModeKeys
-      : changedAgentModeKeys,
+    remoteChangedAgentModeKeys: mergedChangedKeys,
     localLastInteractionAt: prev.localLastInteractionAt,
     pendingRemoteFocus: shouldHydrateFocus ? (remote.lastFocus ?? null) : prev.pendingRemoteFocus,
   });
@@ -424,6 +428,21 @@ export function clearPendingRemoteFocus(): void {
 }
 
 /**
+ * Atomically drains accumulated remote-changed `agentViewModes` keys (surviving batched
+ * rapid `ui_state` frames before React effects flush) without bumping `remoteHydrationSeq`.
+ */
+export function consumeRemoteChangedAgentModeKeys(): readonly string[] {
+  const prev = syncedUiStateStore.get();
+  if (prev.remoteChangedAgentModeKeys.length === 0) return [];
+  const drained = prev.remoteChangedAgentModeKeys;
+  syncedUiStateStore.set({
+    ...prev,
+    remoteChangedAgentModeKeys: [],
+  });
+  return drained;
+}
+
+/**
  * Records a user-initiated ChatUI / Terminal view mode change on this device and syncs it to Relay.
  * Plain shells (`isShell: true`) keep their per-agent mode without overwriting `defaultAgentViewMode`.
  */
@@ -440,9 +459,18 @@ export function recordLocalAgentViewMode(
   const nowMs = opts?.nowMs ?? Date.now();
   const shouldUpdateDefault = opts?.updateDefault ?? !opts?.isShell;
   const prev = syncedUiStateStore.get();
+  const nextPendingRemoteKeys = prev.remoteChangedAgentModeKeys.includes(cleanKey)
+    ? prev.remoteChangedAgentModeKeys.filter((k) => k !== cleanKey)
+    : prev.remoteChangedAgentModeKeys;
   const existingMode = prev.state.agentViewModes?.[cleanKey];
   const existingDefault = prev.state.defaultAgentViewMode;
   if (existingMode === surfaceMode && (!shouldUpdateDefault || existingDefault === surfaceMode)) {
+    if (nextPendingRemoteKeys !== prev.remoteChangedAgentModeKeys) {
+      syncedUiStateStore.set({
+        ...prev,
+        remoteChangedAgentModeKeys: nextPendingRemoteKeys,
+      });
+    }
     return;
   }
 
@@ -456,6 +484,7 @@ export function recordLocalAgentViewMode(
   syncedUiStateStore.set({
     ...prev,
     state: nextState,
+    remoteChangedAgentModeKeys: nextPendingRemoteKeys,
     localLastInteractionAt: Math.max(prev.localLastInteractionAt, nowMs),
     pendingRemoteFocus: null,
   });

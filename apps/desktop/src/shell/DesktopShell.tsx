@@ -138,6 +138,7 @@ import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import {
   clearPendingRemoteFocus,
+  consumeRemoteChangedAgentModeKeys,
   resolveSyncedAgentPaneMode,
   syncedUiStateStore,
 } from "../lib/uiStateSync";
@@ -615,9 +616,9 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
 
   useEffect(() => {
     if (remoteHydrationSeq === 0) return;
-    const { state, remoteChangedAgentModeKeys } = syncedUiStateStore.get();
-    if (remoteChangedAgentModeKeys.length === 0) return;
-    applySyncedAgentViewModes(state, undefined, { onlyKeys: remoteChangedAgentModeKeys });
+    const changedKeys = consumeRemoteChangedAgentModeKeys();
+    if (changedKeys.length === 0) return;
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, { onlyKeys: changedKeys });
   }, [remoteHydrationSeq]);
 
   // The first time agents arrive with nothing open, open the most urgent one, so the work

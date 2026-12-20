@@ -27,8 +27,10 @@ import {
   applyRemoteUiState,
   clearLocalEphemeralAgentViewMode,
   clearSyncedUiStateForTest,
+  consumeRemoteChangedAgentModeKeys,
   flushPendingUiStatePatch,
   getLocalEphemeralAgentViewMode,
+  recordLocalAgentViewMode,
   resolveSyncedAgentPaneMode,
   setLocalEphemeralAgentViewMode,
   setUiStateSyncTransport,
@@ -1018,7 +1020,7 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
       { selfDeviceId: "mac-local" },
     );
     applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
-      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+      onlyKeys: consumeRemoteChangedAgentModeKeys(),
     });
 
     // (a) k1: bare shell -> new PID 6101 -> local one-shot switch_to_chat
@@ -1110,7 +1112,7 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
     assert.equal(getLocalEphemeralAgentViewMode(k1), undefined);
     assert.equal(getLocalEphemeralAgentViewMode(k2), undefined);
     applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
-      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+      onlyKeys: consumeRemoteChangedAgentModeKeys(),
     });
     assert.equal(resolveSyncedAgentPaneMode(k1, true, getPaneMode(t1.id, l1.id), "term"), "chat");
     assert.equal(resolveSyncedAgentPaneMode(k2, true, getPaneMode(t2.id, l2.id), "term"), "term");
@@ -1132,10 +1134,92 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
     assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, [k1]);
     assert.equal(getLocalEphemeralAgentViewMode(k1), undefined);
     applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
-      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+      onlyKeys: consumeRemoteChangedAgentModeKeys(),
     });
     assert.equal(getPaneMode(t1.id, l1.id), "term");
     assert.equal(resolveSyncedAgentPaneMode(k1, true, getPaneMode(t1.id, l1.id), "term"), "term");
     assert.equal(autoChatSwitchController.getState(k1)?.manualTermLock?.programPid, 6101);
+  });
+
+  test("14. [P0 #357] React 19 batched rapid ui_state frames accumulate changed keys without dropping, drain atomically, and prune on local override", () => {
+    const kRace = "host-a/hc:batch-race-1";
+    const kLocal = "host-a/hc:batch-race-local";
+    const bareRace = makeAgent({ key: kRace, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined, turn: 0 });
+    const bootRace = makeAgent({ key: kRace, isShell: false, harness: "claude-code", programPid: 6401, sessionKey: undefined, turn: 0 });
+    const readyRace = makeAgent({ key: kRace, isShell: false, harness: "claude-code", programPid: 6401, sessionKey: "claude:race-6401", turn: 1 });
+    const localAgent = makeAgent({ key: kLocal, isShell: false, harness: "codex", programPid: 6402, sessionKey: "codex:6402", turn: 1 });
+
+    liveStore.set({
+      hasSnapshot: true,
+      agents: { "host-a": [bareRace, localAgent] },
+      spaces: {},
+    });
+    openAgentTab(kRace, "term");
+    openAgentTab(kLocal, "chat");
+
+    // Seed initial synced state (rev 13): kRace="chat", kLocal="chat"
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 13,
+        agentViewModes: { [kRace]: "chat", [kLocal]: "chat" },
+        updatedAt: 13_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    consumeRemoteChangedAgentModeKeys();
+
+    // Arm kRace from bare shell -> booting
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(bareRace)).action, "none");
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [bootRace, localAgent] }, spaces: {} });
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(bootRace)).action, "none");
+    assert.equal(autoChatSwitchController.getState(kRace)?.armedFromBareShell, true);
+
+    // Back-to-back batched remote frames BEFORE React 19 useEffect runs:
+    // rev 14 flips kRace -> "terminal" and kLocal -> "terminal"
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 14,
+        agentViewModes: { [kRace]: "terminal", [kLocal]: "terminal" },
+        updatedAt: 14_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    // rev 15 arrives immediately after with ONLY lastFocus changed (agentViewModes identical)
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 15,
+        agentViewModes: { [kRace]: "terminal", [kLocal]: "terminal" },
+        lastFocus: { workbenchMode: "work", selectedAgentKey: "host-a/hc:other", updatedAt: 15_000, sourceDeviceId: "phone-2" },
+        updatedAt: 15_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+
+    // User manually toggles kLocal before effect flushes -> kLocal must be pruned from pending remote queue!
+    recordLocalAgentViewMode(kLocal, "chat");
+
+    const seqBeforeConsume = syncedUiStateStore.get().remoteHydrationSeq;
+    const drained = consumeRemoteChangedAgentModeKeys();
+    assert.deepEqual(drained, [kRace], "kRace must survive rev 15 batching while locally overridden kLocal is pruned");
+    assert.equal(
+      syncedUiStateStore.get().remoteHydrationSeq,
+      seqBeforeConsume,
+      "consumeRemoteChangedAgentModeKeys must NOT bump remoteHydrationSeq",
+    );
+    // Second drain must be empty
+    assert.deepEqual(consumeRemoteChangedAgentModeKeys(), []);
+
+    // Apply drained keys -> kRace receives manualTermLock and never hijacks when ready!
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, { onlyKeys: drained });
+    assert.equal(autoChatSwitchController.getState(kRace)?.manualTermLock?.programPid, 6401);
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [readyRace, localAgent] }, spaces: {} });
+    assert.equal(
+      autoChatSwitchController.evaluate(foregroundInput(readyRace)).action,
+      "none",
+      "kRace locked by batched rev 14 must NOT auto-switch when ready",
+    );
   });
 });
