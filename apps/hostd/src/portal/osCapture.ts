@@ -1538,11 +1538,6 @@ final class PortalEngine: @unchecked Sendable {
       let seq = recv.latestSeq
       let frameAtMs = recv.latestFrameAtMs
       recv.cond.unlock()
-
-      // When a post-action refresh requires pixels newer than freshSinceMs and the persistent
-      // SCStream has not delivered a newer CMSampleBuffer (common on occluded/background macOS
-      // windows), bypass stale cachedFrameJpeg/latestBuffer and fall through to a fresh
-      // single-frame SCScreenshotManager.captureImage.
       let streamFreshForAction = freshSinceMs <= 0 || frameAtMs >= freshSinceMs
       if streamFreshForAction, let pxBuf = buf {
         let w = CVPixelBufferGetWidth(pxBuf)
