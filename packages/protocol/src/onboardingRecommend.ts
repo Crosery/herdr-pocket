@@ -380,6 +380,90 @@ export function buildAutoFailoverCandidates(params: {
   return out;
 }
 
+/**
+ * Normalizes the ACP fallback chain when the user switches primary local engines:
+ * - Returns `[]` immediately when `autoFailover === false`.
+ * - Removes any entry pointing to `nextHarness` itself (preventing self-fallback loops)
+ *   unless it explicitly targets a distinct `model`.
+ * - Preserves the previous primary engine at the front of the backup list (when distinct
+ *   and not known unavailable) so switching primary engine never loses the former primary.
+ * - Deduplicates all remaining entries and tops up with ready probed engines up to
+ *   `MAX_AUTO_FAILOVER_CANDIDATES`.
+ */
+export function normalizeAcpFallbacksOnPrimarySwitch(params: {
+  previousHarness?: string | null;
+  previousModel?: string | null;
+  nextHarness: string;
+  nextModel?: string | null;
+  existingFallbacks?: readonly AcpFallbackCandidate[];
+  harnesses?: readonly AcpHarnessInfoView[];
+  autoFailover?: boolean;
+}): AcpFallbackCandidate[] {
+  if (params.autoFailover === false) return [];
+  const nextNorm = normalizeEngineId(params.nextHarness);
+  const nextModelClean = params.nextModel?.trim() || "";
+  const prevNorm = normalizeEngineId(params.previousHarness);
+  const prevModelClean = params.previousModel?.trim() || "";
+  const probedByNorm = new Map<string, AcpHarnessInfoView>();
+  for (const h of params.harnesses ?? []) {
+    const id = normalizeEngineId(h?.id);
+    if (id && !probedByNorm.has(id)) probedByNorm.set(id, h);
+  }
+
+  const out: AcpFallbackCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (candidate: AcpFallbackCandidate) => {
+    const hRaw = candidate?.harness?.trim() || "";
+    const mRaw = candidate?.model?.trim() || "";
+    const eRaw = candidate?.effort?.trim() || "";
+    if (!hRaw && !mRaw) return;
+    const hNorm = normalizeEngineId(hRaw || params.nextHarness);
+    if (!hNorm) return;
+    if (hNorm === nextNorm && (!mRaw || mRaw === nextModelClean)) return;
+    const dedupeKey = `${hNorm}::${mRaw}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    out.push({
+      ...(hRaw ? { harness: hRaw } : {}),
+      ...(mRaw ? { model: mRaw } : {}),
+      ...(eRaw ? { effort: eRaw } : {}),
+    });
+  };
+
+  if (prevNorm && prevNorm !== nextNorm) {
+    const prevProbed = probedByNorm.get(prevNorm);
+    const prevKnownUnavailable = Boolean(prevProbed && !isReadyLocalHarness(prevProbed));
+    if (!prevKnownUnavailable) {
+      pushCandidate({
+        harness: prevProbed?.id || params.previousHarness!.trim(),
+        ...(prevModelClean ? { model: prevModelClean } : {}),
+      });
+    }
+  }
+
+  for (const item of params.existingFallbacks ?? []) {
+    pushCandidate(item);
+  }
+
+  if (out.length < MAX_AUTO_FAILOVER_CANDIDATES && params.harnesses && params.harnesses.length > 0) {
+    const usedHarnesses = new Set<string>([
+      nextNorm,
+      ...out.map((c) => normalizeEngineId(c.harness || params.nextHarness)),
+    ]);
+    for (const h of params.harnesses) {
+      if (!isReadyLocalHarness(h)) continue;
+      const norm = normalizeEngineId(h.id);
+      if (!norm || usedHarnesses.has(norm)) continue;
+      usedHarnesses.add(norm);
+      pushCandidate({ harness: h.id });
+      if (out.length >= MAX_AUTO_FAILOVER_CANDIDATES) break;
+    }
+  }
+
+  return out;
+}
+
 /** Returns true if user-facing copy contains disallowed internal jargon or raw frequency counters. */
 export function hasForbiddenOnboardingJargon(text: string): boolean {
   return FORBIDDEN_ONBOARDING_JARGON_RE.test(text);

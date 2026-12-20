@@ -20,6 +20,7 @@ import {
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   buildAutoFailoverCandidates,
+  formatUserModelDisplayName,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
@@ -257,6 +258,8 @@ export interface AssistantHost {
   logs?(q: EventQuery): LogEntry[];
   /** Optional cached probed local engines for automatic backup failover selection. */
   acpHarnesses?(deviceId: string): readonly AcpHarnessInfoView[] | undefined;
+  /** Optional lazy single-flight host probe when Auto failover is ON and cache is cold. */
+  resolveAcpHarnesses?(deviceId: string): Promise<readonly AcpHarnessInfoView[]>;
 }
 
 export interface AssistantOptions {
@@ -1149,12 +1152,18 @@ export class Assistant {
           },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
       isAutoFailoverEnabled: () => this.autoFailover,
-      resolveAutoFallbacks: (deviceId, primaryHarness) =>
-        buildAutoFailoverCandidates({
+      resolveAutoFallbacks: async (deviceId, primaryHarness) => {
+        const cached = this.host.acpHarnesses?.(deviceId);
+        const harnesses =
+          cached && cached.length > 0
+            ? cached
+            : (await this.host.resolveAcpHarnesses?.(deviceId)) ?? [];
+        return buildAutoFailoverCandidates({
           primaryHarness,
-          harnesses: this.host.acpHarnesses?.(deviceId) ?? [],
+          harnesses,
           autoFailover: this.autoFailover,
-        }),
+        });
+      },
       fallbackLlm: opts?.fallbackLlm !== undefined ? opts.fallbackLlm : this.llm,
       onBusy: opts?.onBusy,
       onAcpSteps: opts?.onAcpSteps,
@@ -3529,6 +3538,7 @@ export class Assistant {
     }
 
     let currentRound = 0;
+    let notedHttpFailoverKey = "";
     const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
       currentLiveText = "";
@@ -3663,6 +3673,29 @@ export class Assistant {
           emitLiveDraft(true);
         } else if (!fullThinking && typeof out.reasoning === "string" && out.reasoning.trim()) {
           fullThinking = out.reasoning.trim();
+        }
+        if (out.failover) {
+          const failoverKey = `${out.failover.fromProvider}:${out.failover.fromModel}->${out.failover.toProvider}:${out.failover.toModel}`;
+          if (failoverKey !== notedHttpFailoverKey) {
+            notedHttpFailoverKey = failoverKey;
+            const fallbackLabel = formatUserModelDisplayName(out.failover.toModel, {
+              fallback: out.failover.toModel,
+            });
+            const fromLabel = formatUserModelDisplayName(out.failover.fromModel, {
+              fallback: out.failover.fromModel,
+            });
+            const title = `已切换至备用模型 ${fallbackLabel}`;
+            const detail = `${out.failover.reason}（原主模型：${fromLabel}）`;
+            upsertTraceStep({
+              id: `http-failover-${currentRound}-${this.now()}`,
+              kind: "note",
+              title,
+              detail,
+              status: "done",
+            });
+            if (!steps.includes(title)) steps.push(title);
+            emitLiveDraft(true);
+          }
         }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;

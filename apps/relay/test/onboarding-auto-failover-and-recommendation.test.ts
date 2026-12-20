@@ -22,11 +22,13 @@ import {
   buildAutoFailoverCandidates,
   buildOnboardingEnginePlan,
   hasForbiddenOnboardingJargon,
+  normalizeAcpFallbacksOnPrimarySwitch,
   rankHarnessesByUsage,
   type AcpHarnessInfoView,
   type Device,
   type RpcParams,
 } from "@herdr-pocket/protocol";
+import { WebSocket } from "ws";
 import { assertProperty, makeGen } from "../../../tests/_pbt.ts";
 import { createAcpBackedLlm } from "../src/assistant/acpLlmBridge.ts";
 import { Assistant } from "../src/assistant/assistant.ts";
@@ -496,11 +498,33 @@ describe("Module #4: Silent engine recommendation, zero-jargon ranking & Auto fa
       return { status: res.status, body: (await res.json().catch(() => ({}))) as any };
     };
 
-    // Auto ON (default): primary hits 429 -> seamlessly fails over to backup-ready-model!
+    // Auto ON (default): primary hits 429 -> seamlessly fails over to backup-ready-model AND records transparent trace step!
     await api("/v1/assistant/messages", { text: "ping with auto on" });
     await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
     assert.ok(requestedModels.includes("primary-rate-limited"));
     assert.ok(requestedModels.includes("backup-ready-model"), "Auto ON must fail over to 2nd model on 429");
+    const itemsAfterFailover = relay.assistant.state().items;
+    const failoverReply = [...itemsAfterFailover].reverse().find((it) => it.role === "assistant");
+    assert.ok(failoverReply, "Assistant must record reply after HTTP failover");
+    const failoverTraceStep = (failoverReply.traceSteps ?? []).find(
+      (step) => step.kind === "note" && step.title.includes("已切换至备用模型"),
+    );
+    assert.ok(
+      failoverTraceStep,
+      `Cloud HTTP failover must emit a transparent note trace step; got traceSteps=${JSON.stringify(failoverReply.traceSteps)}`,
+    );
+    assert.ok(
+      failoverTraceStep.title.toLowerCase().includes("backup ready model"),
+      `Failover trace step must name friendly backup model, got: ${failoverTraceStep.title}`,
+    );
+    assert.ok(
+      (failoverTraceStep.detail ?? "").includes("原主模型"),
+      `Failover trace detail must note original primary model, got: ${failoverTraceStep.detail}`,
+    );
+    assert.ok(
+      (failoverReply.steps ?? []).some((s) => s.includes("已切换至备用模型")),
+      `Failover reply steps must also include human-readable notice; got steps=${JSON.stringify(failoverReply.steps)}`,
+    );
 
     // Turn Auto OFF via onboarding/apply -> strictly pins primary-rate-limited (NEVER calls backup-ready-model)!
     requestedModels.length = 0;
@@ -520,6 +544,309 @@ describe("Module #4: Silent engine recommendation, zero-jargon ranking & Auto fa
       requestedModels.includes("backup-ready-model"),
       false,
       "Auto OFF must NOT fail over to 2nd cloud model",
+    );
+  });
+
+  test("buildSubLlm() honors autoFailover OFF (strictly pins dedicated sub-model) vs ON (fails over to main/fallback targets)", async (t) => {
+    const requestedSubModels: string[] = [];
+    const mockOpenAi = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => {
+        raw += c.toString("utf8");
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(raw || "{}") as { model?: string };
+        const m = parsed.model ?? "unknown";
+        requestedSubModels.push(m);
+        if (m === "sub-rate-limited") {
+          res.writeHead(429, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "rate limit exceeded" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "sub-failover-ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        );
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => mockOpenAi.listen(0, "127.0.0.1", resolve));
+    const llmPort = (mockOpenAi.address() as AddressInfo).port;
+    t.after(() => mockOpenAi.close());
+
+    const dir = mkdtempSync(join(tmpdir(), "hp-subllm-autofailover-"));
+    const relay = new Relay({
+      dbPath: join(dir, "relay.db"),
+      log: () => {},
+      releasePollIntervalMs: 0,
+      assistant: {
+        targets: [
+          {
+            provider: "mockgw",
+            protocol: "openai",
+            baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+            apiKey: "test-key",
+            model: "main-ready-model",
+          },
+          {
+            provider: "mockgw",
+            protocol: "openai",
+            baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+            apiKey: "test-key",
+            model: "sub-rate-limited",
+          },
+        ],
+      },
+    });
+    const relayPort = await relay.listen(0, "127.0.0.1");
+    t.after(async () => {
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const viewer = relay.store.createDevice({ kind: "viewer", name: "Viewer" });
+    const api = async (path: string, body?: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${relayPort}${path}`, {
+        method: body !== undefined ? "POST" : "GET",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${viewer.token}`,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, body: (await res.json().catch(() => ({}))) as any };
+    };
+
+    const initialCfg = await api("/v1/assistant/config");
+    assert.equal(initialCfg.status, 200);
+
+    // Pin dedicated sub-assistant model with Auto OFF -> buildSubLlm MUST NOT fall back to main-ready-model
+    const setOff = await api("/v1/assistant/config", {
+      rev: initialCfg.body.rev,
+      executionMode: "model",
+      autoFailover: false,
+      subAssistant: {
+        enabled: true,
+        model: { provider: "mockgw", model: "sub-rate-limited" },
+        autoMemory: true,
+        autoCalendar: true,
+        autoWake: true,
+      },
+    });
+    assert.equal(setOff.status, 200);
+
+    const subRuntimeOff = relay.assistant.getSubAssistantRuntime();
+    assert.ok(subRuntimeOff.llm, "Dedicated subLlm must be built when subAssistant.model is set");
+    await assert.rejects(
+      () =>
+        subRuntimeOff.llm!({
+          system: "sub-check",
+          messages: [{ role: "user", content: "hi" }],
+          tools: [],
+        }),
+    );
+    assert.deepEqual(
+      requestedSubModels,
+      ["sub-rate-limited"],
+      "Auto OFF must keep buildSubLlm strictly pinned to dedicated sub-model without calling main/fallback targets",
+    );
+
+    // Re-enable Auto ON -> buildSubLlm seamlessly fails over from sub-rate-limited to main-ready-model
+    requestedSubModels.length = 0;
+    const setOn = await api("/v1/assistant/config", {
+      rev: setOff.body.rev,
+      autoFailover: true,
+    });
+    assert.equal(setOn.status, 200);
+    const subRuntimeOn = relay.assistant.getSubAssistantRuntime();
+    const resOn = await subRuntimeOn.llm!({
+      system: "sub-check",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+    });
+    assert.equal(resOn.model, "main-ready-model");
+    assert.ok(resOn.failover, "Sub-LLM failover must attach failover metadata");
+    assert.equal(resOn.failover.fromModel, "sub-rate-limited");
+    assert.equal(resOn.failover.toModel, "main-ready-model");
+    assert.deepEqual(requestedSubModels, ["sub-rate-limited", "main-ready-model"]);
+  });
+
+  test("Cold Relay cache lazily probes host acp.harnesses on first Auto-ON ACP turn and caches backups for subsequent turns", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-cold-probe-"));
+    const relay = new Relay({
+      dbPath: join(dir, "relay.db"),
+      log: () => {},
+      releasePollIntervalMs: 0,
+    });
+    const relayPort = await relay.listen(0, "127.0.0.1");
+    t.after(async () => {
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const host = relay.store.createDevice({ kind: "host", name: "ColdMac" });
+    const viewer = relay.store.createDevice({ kind: "viewer", name: "Viewer" });
+    let harnessProbeCount = 0;
+    const promptFallbacksSeen: Array<Array<{ harness?: string }>> = [];
+
+    const hostWs = new WebSocket(`ws://127.0.0.1:${relayPort}/v1/ws`, {
+      headers: { authorization: `Bearer ${host.token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      hostWs.once("open", () => resolve());
+      hostWs.once("error", reject);
+    });
+    t.after(() => hostWs.close());
+
+    hostWs.on("message", (buf) => {
+      const msg = JSON.parse(String(buf)) as {
+        type?: string;
+        id?: string;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.type !== "rpc" || !msg.id) return;
+      if (msg.method === "acp.harnesses") {
+        harnessProbeCount += 1;
+        hostWs.send(
+          JSON.stringify({
+            type: "rpc_result",
+            id: msg.id,
+            result: {
+              harnesses: [
+                { id: "claude", label: "Claude Code", command: "claude", args: [], available: true },
+                { id: "codex", label: "Codex", command: "codex", args: [], available: true },
+                { id: "gemini", label: "Gemini CLI", command: "gemini", args: [], available: true },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === "acp.prompt") {
+        const fb = Array.isArray(msg.params?.fallbacks)
+          ? (msg.params!.fallbacks as Array<{ harness?: string }>)
+          : [];
+        promptFallbacksSeen.push(fb);
+        hostWs.send(
+          JSON.stringify({
+            type: "rpc_result",
+            id: msg.id,
+            result: {
+              ok: true,
+              text: "cold-probe-ok",
+              harness: "claude",
+              model: "claude-sonnet-4-6",
+            },
+          }),
+        );
+        return;
+      }
+      hostWs.send(JSON.stringify({ type: "rpc_result", id: msg.id, result: {} }));
+    });
+
+    const api = async (path: string, body?: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${relayPort}${path}`, {
+        method: body !== undefined ? "POST" : "GET",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${viewer.token}`,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, body: (await res.json().catch(() => ({}))) as any };
+    };
+
+    // Wait until host appears online
+    for (let i = 0; i < 40; i++) {
+      const devs = await api("/v1/devices");
+      if (Array.isArray(devs.body.devices) && devs.body.devices.some((d: Device) => d.id === host.device.id && d.online)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Configure ACP mode with empty fallbacks and Auto ON, WITHOUT ever opening Settings / calling GET /v1/assistant/acp/harnesses!
+    const cfg0 = await api("/v1/assistant/config");
+    const saved = await api("/v1/assistant/config", {
+      rev: cfg0.body.rev,
+      executionMode: "acp",
+      autoFailover: true,
+      acp: {
+        deviceId: host.device.id,
+        harness: "claude",
+        model: "",
+        fallbacks: [],
+        fallbackToModel: true,
+      },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(harnessProbeCount, 0, "Cold cache before first prompt must have 0 probes");
+
+    // Turn 1: lazy probe populates Relay cache and passes codex+gemini backups to acp.prompt!
+    await api("/v1/assistant/messages", { text: "turn 1 after cold restart" });
+    await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
+    assert.equal(harnessProbeCount, 1, "Cold Relay cache must lazily probe host acp.harnesses once");
+    assert.deepEqual(
+      promptFallbacksSeen[0]?.map((c) => c.harness),
+      ["codex", "gemini"],
+    );
+
+    // Turn 2: warm cache avoids redundant acp.harnesses probe while still supplying backups!
+    await api("/v1/assistant/messages", { text: "turn 2 with warm cache" });
+    await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
+    assert.equal(harnessProbeCount, 1, "Warm cache must reuse probed harnesses without re-probing");
+    assert.deepEqual(
+      promptFallbacksSeen[1]?.map((c) => c.harness),
+      ["codex", "gemini"],
+    );
+  });
+
+  test("normalizeAcpFallbacksOnPrimarySwitch removes self-duplicates, preserves previous primary, and honors Auto OFF", () => {
+    const probed: AcpHarnessInfoView[] = [
+      makeHarness("claude", { available: true }),
+      makeHarness("codex", { available: true }),
+      makeHarness("gemini", { available: true }),
+      makeHarness("omp", { available: false }),
+    ];
+
+    // Switch claude -> codex while old fallbacks contained codex itself + duplicates
+    const normalized = normalizeAcpFallbacksOnPrimarySwitch({
+      previousHarness: "claude",
+      nextHarness: "codex",
+      existingFallbacks: [{ harness: "codex" }, { harness: "gemini" }, { harness: "codex" }],
+      harnesses: probed,
+      autoFailover: true,
+    });
+    assert.deepEqual(
+      normalized.map((c) => c.harness),
+      ["claude", "gemini"],
+      "Must drop new primary (codex), preserve former primary (claude) first, and deduplicate",
+    );
+
+    // Auto OFF always returns empty list
+    assert.deepEqual(
+      normalizeAcpFallbacksOnPrimarySwitch({
+        previousHarness: "claude",
+        nextHarness: "codex",
+        existingFallbacks: [{ harness: "gemini" }],
+        harnesses: probed,
+        autoFailover: false,
+      }),
+      [],
+    );
+
+    // Switching to an unavailable previous primary excludes unavailable harness and tops up with ready engines
+    const prevUnavailable = normalizeAcpFallbacksOnPrimarySwitch({
+      previousHarness: "omp",
+      nextHarness: "claude",
+      existingFallbacks: [],
+      harnesses: probed,
+      autoFailover: true,
+    });
+    assert.deepEqual(
+      prevUnavailable.map((c) => c.harness),
+      ["codex", "gemini"],
     );
   });
 });

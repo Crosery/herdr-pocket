@@ -24,6 +24,7 @@ import {
   formatAcpProbeStatus,
   formatUserModelDisplayName,
   mergeAcpHarnessModelChoices,
+  normalizeAcpFallbacksOnPrimarySwitch,
   resolveAcpModelThinkingLevels,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
@@ -532,11 +533,21 @@ export function AssistantReplyEnginePanel({
                       : acp.effort,
                   cleanModel,
                 );
+                const autoFailoverOn = acp.fallbackToModel !== false;
                 const nextAcp: AssistantAcpConfig = {
                   ...acp,
                   harness: harnessId,
                   model: cleanModel,
                   effort: nextEffort,
+                  fallbacks: normalizeAcpFallbacksOnPrimarySwitch({
+                    previousHarness: acp.harness,
+                    previousModel: acp.model,
+                    nextHarness: harnessId,
+                    nextModel: cleanModel,
+                    existingFallbacks: acp.fallbacks,
+                    harnesses,
+                    autoFailover: autoFailoverOn,
+                  }),
                 };
                 setAcp(nextAcp);
                 void persistPatch(
@@ -713,7 +724,19 @@ export function AssistantReplyEnginePanel({
                     checked={acp.fallbackToModel !== false}
                     label="自动容灾切换"
                     onCheckedChange={(v) => {
-                      const nextAcp = { ...acp, fallbackToModel: v };
+                      const nextAcp = {
+                        ...acp,
+                        fallbackToModel: v,
+                        fallbacks: v
+                          ? normalizeAcpFallbacksOnPrimarySwitch({
+                              nextHarness: acp.harness,
+                              nextModel: acp.model,
+                              existingFallbacks: acp.fallbacks,
+                              harnesses,
+                              autoFailover: true,
+                            })
+                          : [],
+                      };
                       setAcp(nextAcp);
                       void persistPatch(mode, nextAcp, subCfg);
                     }}
@@ -836,7 +859,19 @@ export function AssistantReplyEnginePanel({
                   checked={acp.fallbackToModel !== false}
                   label="自动容灾切换"
                   onCheckedChange={(v) => {
-                    const nextAcp = { ...acp, fallbackToModel: v };
+                    const nextAcp = {
+                      ...acp,
+                      fallbackToModel: v,
+                      fallbacks: v
+                        ? normalizeAcpFallbacksOnPrimarySwitch({
+                            nextHarness: acp.harness,
+                            nextModel: acp.model,
+                            existingFallbacks: acp.fallbacks,
+                            harnesses,
+                            autoFailover: true,
+                          })
+                        : [],
+                    };
                     setAcp(nextAcp);
                     void persistPatch(mode, nextAcp, subCfg);
                   }}

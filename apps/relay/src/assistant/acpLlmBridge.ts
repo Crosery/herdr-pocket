@@ -4,6 +4,7 @@ import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
   formatUserModelDisplayName,
+  normalizeAcpFallbacksOnPrimarySwitch,
   type AcpFallbackCandidate,
   type AcpPromptImageBlock,
   type AcpPromptStreamEvent,
@@ -645,7 +646,10 @@ export interface AcpBackedLlmDeps {
   /** Returns whether automatic failover across backup engines & cloud models is enabled (defaults to true). */
   isAutoFailoverEnabled?: () => boolean;
   /** Resolves automatic backup local engines when Auto failover is ON and explicit fallbacks are empty. */
-  resolveAutoFallbacks?: (hostDeviceId: string, primaryHarness: string) => readonly AcpFallbackCandidate[];
+  resolveAutoFallbacks?: (
+    hostDeviceId: string,
+    primaryHarness: string,
+  ) => readonly AcpFallbackCandidate[] | Promise<readonly AcpFallbackCandidate[]>;
   fallbackLlm?: Llm;
   onBusy?: (label: string) => void;
   onAcpSteps?: (steps: string[]) => void;
@@ -794,11 +798,20 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
     let res: RpcResult<"acp.prompt">;
+    const sanitizedExplicitFallbacks: AcpFallbackCandidate[] =
+      autoFailoverOn && cfg.fallbacks?.length
+        ? normalizeAcpFallbacksOnPrimarySwitch({
+            nextHarness: cfg.harness,
+            nextModel: cfg.model,
+            existingFallbacks: cfg.fallbacks,
+            autoFailover: true,
+          })
+        : [];
     const effectiveFallbacks: AcpFallbackCandidate[] = !autoFailoverOn
       ? []
-      : cfg.fallbacks?.length
-        ? cfg.fallbacks
-        : [...(deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness) ?? [])];
+      : sanitizedExplicitFallbacks.length
+        ? sanitizedExplicitFallbacks
+        : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
     try {
       const promptPromise = deps.callAcpPrompt(
         hostDev.id,

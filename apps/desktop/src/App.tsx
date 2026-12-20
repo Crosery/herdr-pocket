@@ -292,23 +292,37 @@ function PocketAppShell() {
   const [tutorialGraceElapsed, setTutorialGraceElapsed] = useState(false);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
-  const prevMobileLayoutRef = useRef(mobileLayout);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const selectedAgentRef = useRef(selectedAgent);
   selectedAgentRef.current = selectedAgent;
 
-  // Preserve active Assistant view (and open onboarding modal) when resizing across the 860px layout breakpoint.
-  useEffect(() => {
-    const prev = prevMobileLayoutRef.current;
-    prevMobileLayoutRef.current = mobileLayout;
-    if (prev === mobileLayout) return;
-    if (mobileLayout && workbenchMode === "assistant") {
+  // Synchronously align `tab` when crossing the 860px layout breakpoint so `inAssistantView`
+  // never flashes `false` for even a single render frame (preserving active onboarding state).
+  const [prevMobileLayout, setPrevMobileLayout] = useState(mobileLayout);
+  if (prevMobileLayout !== mobileLayout) {
+    setPrevMobileLayout(mobileLayout);
+    if (mobileLayout && workbenchMode === "assistant" && tab !== "assistant") {
       setTab("assistant");
-    } else if (!mobileLayout && tabRef.current === "assistant") {
-      setWorkbenchMode("assistant", { sync: false });
+    } else if (mobileLayout && workbenchMode !== "assistant" && tab === "assistant") {
+      setTab("agents");
     }
-  }, [mobileLayout, workbenchMode]);
+  }
+
+  const handleMobileTab = useCallback((nextTab: TabId) => {
+    setTab(nextTab);
+    setWorkbenchMode(nextTab === "assistant" ? "assistant" : "work", { sync: false });
+  }, []);
+
+  // Keep desktop `workbenchMode` aligned with mobile `tab` while narrow so resizing back to
+  // wide desktop (`720 -> 1280`) also preserves Assistant view with zero `false` frames.
+  useEffect(() => {
+    if (!mobileLayout) return;
+    const expectedMode = tab === "assistant" ? "assistant" : "work";
+    if (workbenchMode !== expectedMode) {
+      setWorkbenchMode(expectedMode, { sync: false });
+    }
+  }, [mobileLayout, tab, workbenchMode]);
 
   // Give the relay up to 1200ms after boot to send welcome.tutorialStatus so cleared-cache returning users never flash the tutorial.
   useEffect(() => {
@@ -1252,54 +1266,58 @@ function PocketAppShell() {
 
   const fontSize = `${Math.round(14 * textScale)}px`;
 
+  // Keep `overlays` mounted at a stable sibling position outside the `mobileLayout` conditional
+  // so resizing across the 860px breakpoint NEVER unmounts open modals (such as AssistantOnboardingModal).
   // Mobile tab rendering (`tab === "assistant" ? <AssistantView ... /> : null`) is delegated to MobileAppShell.
-  if (mobileLayout) {
-    return (
-      <MobileAppShell
-        tab={tab}
-        onTab={setTab}
-        selectedAgentKey={selectedAgent}
-        onSelectAgent={setSelectedAgent}
-        workbenchAgent={workbenchAgent}
-        onOpenWorkbench={(key) => {
-          setWorkbenchAgent(key);
-          setTab("workbench");
-        }}
-        onPairPhone={handlePairPhone}
-        onConnectRelay={handleConnectRelay}
-        banner={banner}
-        overlays={overlays}
-        fontSize={fontSize}
-      />
-    );
-  }
-
   return (
-    <div className="v3-root" style={{ fontSize }}>
-      <DesktopShell
-        collapsed={rail}
-        canToggleSidebar={tier !== "rail"}
-        onToggleSidebar={handleToggleSidebar}
-        onPairPhone={handlePairPhone}
-        onConnectRelay={handleConnectRelay}
-        onReopenGuide={handleReopenGuide}
-      />
-      {overlays}
-      {!server && !firstGuideClosed && !guide ? (
-        <OnboardingView
-          onDemo={openDemoQuestion}
-          key={autoError ?? "guide"}
-          overlay
-          frame
-          initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
-          initialError={autoError}
-          onClose={() => {
-            setAutoError(null);
-            setFirstGuideClosed(true);
+    <>
+      {mobileLayout ? (
+        <MobileAppShell
+          tab={tab}
+          onTab={handleMobileTab}
+          selectedAgentKey={selectedAgent}
+          onSelectAgent={setSelectedAgent}
+          workbenchAgent={workbenchAgent}
+          onOpenWorkbench={(key) => {
+            setWorkbenchAgent(key);
+            setTab("workbench");
           }}
+          onPairPhone={handlePairPhone}
+          onConnectRelay={handleConnectRelay}
+          banner={banner}
+          overlays={null}
+          fontSize={fontSize}
         />
-      ) : null}
-    </div>
+      ) : (
+        <div className="v3-root" style={{ fontSize }}>
+          <DesktopShell
+            collapsed={rail}
+            canToggleSidebar={tier !== "rail"}
+            onToggleSidebar={handleToggleSidebar}
+            onPairPhone={handlePairPhone}
+            onConnectRelay={handleConnectRelay}
+            onReopenGuide={handleReopenGuide}
+          />
+          {!server && !firstGuideClosed && !guide ? (
+            <OnboardingView
+              onDemo={openDemoQuestion}
+              key={autoError ?? "guide"}
+              overlay
+              frame
+              initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
+              initialError={autoError}
+              onClose={() => {
+                setAutoError(null);
+                setFirstGuideClosed(true);
+              }}
+            />
+          ) : null}
+        </div>
+      )}
+      <div className="v3-overlay-host" style={{ display: "contents", fontSize }}>
+        {overlays}
+      </div>
+    </>
   );
 }
 

@@ -22,6 +22,7 @@ import {
   formatEffortLabel,
   formatUserModelDisplayName,
   mergeAcpHarnessModelChoices,
+  normalizeAcpFallbacksOnPrimarySwitch,
   resolveAcpModelThinkingLevels,
   resolveHttpModelThinkingLevels,
   type AcpHarnessInfoView,
@@ -343,14 +344,29 @@ export default function ModelsScreen() {
                         void (async () => {
                           setBusy(true);
                           try {
+                            const autoFailoverOn =
+                              typeof config.autoFailover === "boolean"
+                                ? config.autoFailover
+                                : config.acp?.fallbackToModel !== false;
+                            const nextFallbacks = normalizeAcpFallbacksOnPrimarySwitch({
+                              previousHarness: config.acp?.harness,
+                              previousModel: config.acp?.model,
+                              nextHarness: item.id,
+                              nextModel: "",
+                              existingFallbacks: config.acp?.fallbacks,
+                              harnesses: acpHarnesses,
+                              autoFailover: autoFailoverOn,
+                            });
                             await changeConfig({
                               executionMode: "acp",
+                              autoFailover: autoFailoverOn,
                               acp: {
                                 ...config.acp,
                                 harness: item.id,
                                 model: "",
                                 effort: "",
-                                fallbackToModel: config.acp?.fallbackToModel !== false,
+                                fallbacks: nextFallbacks,
+                                fallbackToModel: autoFailoverOn,
                               },
                             });
                             setToast({ text: `已切换至 ${item.label}` });
@@ -670,9 +686,20 @@ export default function ModelsScreen() {
                   void (async () => {
                     setBusy(true);
                     try {
+                      const nextFallbacks = nextOn
+                        ? normalizeAcpFallbacksOnPrimarySwitch({
+                            nextHarness: activeAcpHarness,
+                            nextModel: activeAcpModel,
+                            existingFallbacks: config.acp?.fallbacks,
+                            harnesses: acpHarnesses,
+                            autoFailover: true,
+                          })
+                        : [];
                       await changeConfig({
                         autoFailover: nextOn,
-                        ...(config.acp ? { acp: { ...config.acp, fallbackToModel: nextOn } } : {}),
+                        ...(config.acp
+                          ? { acp: { ...config.acp, fallbackToModel: nextOn, fallbacks: nextFallbacks } }
+                          : {}),
                       });
                       setToast({ text: nextOn ? "已开启自动容灾切换" : "已关闭自动容灾切换" });
                     } catch (e) {

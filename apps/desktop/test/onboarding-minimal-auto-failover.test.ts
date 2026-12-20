@@ -242,6 +242,8 @@ async function startFakeRelayServer(): Promise<FakeRelayHarness> {
   };
 
   let lastApplyBody: Record<string, unknown> | null = null;
+  let failNextApplyStatus: number | null = null;
+  let applyAttemptCount = 0;
 
   const broadcast = (frame: unknown) => {
     const raw = encodeWsTextFrame(JSON.stringify(frame));
@@ -383,7 +385,14 @@ async function startFakeRelayServer(): Promise<FakeRelayHarness> {
       return;
     }
     if (req.method === "POST" && pathname === "/v1/assistant/onboarding/apply") {
+      applyAttemptCount += 1;
       const body = await readJsonBody(req);
+      if (failNextApplyStatus !== null) {
+        const statusToReturn = failNextApplyStatus;
+        failNextApplyStatus = null;
+        sendJson(res, statusToReturn, { error: "temporary server error", message: "服务暂时繁忙，请重试" });
+        return;
+      }
       lastApplyBody = body;
       const nextAuto =
         typeof body.autoFailover === "boolean"
@@ -532,6 +541,10 @@ async function startFakeRelayServer(): Promise<FakeRelayHarness> {
     getLifecycle: () => lifecycle,
     getSettings: () => settings,
     getLastApplyBody: () => lastApplyBody,
+    getApplyAttemptCount: () => applyAttemptCount,
+    failNextApplyWith: (status: number) => {
+      failNextApplyStatus = status;
+    },
     close: async () => {
       for (const s of sockets) s.destroy();
       sockets.clear();
@@ -1087,10 +1100,101 @@ void boot();
     assert.equal(preserved.name, "Claude Code");
     assert.equal(preserved.autoChecked, "false");
 
-    // Advance to Step 2, pick kuro-cat avatar, and finish into Assistant chat
+    // Advance to Step 2, pick kuro-cat avatar, and type custom nickname "阿柚"
     await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
     await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-avatar-kuro-cat"]\'))');
     await browser.eval('document.querySelector(\'[data-testid="onb-avatar-kuro-cat"]\').click()');
+    await browser.eval(`(() => {
+      const input = document.querySelector('[data-testid="onb-name-input"]');
+      if (!input) throw new Error("missing onb-name-input");
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "阿柚");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await browser.waitFor(
+      '(document.querySelector(\'[data-testid="onb-name-input"]\')?.value || "") === "阿柚"',
+    );
+
+    // P1-1 regression: resize live across the 860px layout breakpoint (1280×820 -> 720×760 -> 1280×820)
+    // in Dark & Light themes — modal MUST NOT unmount or reset back to Step 1!
+    await browser.eval('window.__setTheme("dark")');
+    await new Promise((r) => setTimeout(r, 100));
+    // P2-2 regression: dark-mode checkmark on pure-white avatar tile must stay crisp dark-on-white
+    const checkContrast = await browser.eval<{ bg: string; color: string }>(`(() => {
+      const badge = document.querySelector('[data-testid="onb-avatar-kuro-cat"] .v3-asst-onb-avatar-check');
+      if (!badge) return { bg: "", color: "" };
+      const cs = getComputedStyle(badge);
+      return { bg: cs.backgroundColor, color: cs.color };
+    })()`);
+    assert.equal(checkContrast.bg, "rgb(24, 24, 27)", "Avatar checkmark badge must use dark #18181b circle on #FFFFFF tile");
+    assert.equal(checkContrast.color, "rgb(255, 255, 255)", "Avatar checkmark glyph must stay pure white");
+
+    await browser.setViewport(720, 760);
+    await new Promise((r) => setTimeout(r, 180));
+    await auditModalGeometry("Step2 Dark Narrow 720x760 after resize");
+    const afterNarrowResize = await browser.eval<{
+      onStep2: boolean;
+      nameVal: string;
+      kuroSelected: string | null;
+    }>(`({
+      onStep2: Boolean(document.querySelector('[data-testid="onb-step-identity"]')),
+      nameVal: document.querySelector('[data-testid="onb-name-input"]')?.value ?? "",
+      kuroSelected: document.querySelector('[data-testid="onb-avatar-kuro-cat"]')?.getAttribute("aria-selected") ?? null,
+    })`);
+    assert.equal(afterNarrowResize.onStep2, true, "Resizing 1280->720 must keep modal on Step 2 without unmount/reset");
+    assert.equal(afterNarrowResize.nameVal, "阿柚", "Resizing 1280->720 must preserve edited nickname");
+    assert.equal(afterNarrowResize.kuroSelected, "true", "Resizing 1280->720 must preserve selected avatar");
+
+    // Verify Step 1 choices (Claude Code + Auto OFF) also survived the 1280->720 resize
+    await browser.eval('document.querySelector(\'[data-testid="onb-back-btn"]\').click()');
+    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-engine"]\'))');
+    const narrowStep1Preserved = await browser.eval<{ name: string; autoChecked: string | null }>(`({
+      name: (document.querySelector('[data-testid="onb-rec-name"]')?.textContent || "").trim(),
+      autoChecked: document.querySelector('[data-testid="onb-auto-failover-switch"]')?.getAttribute("aria-checked") ?? null,
+    })`);
+    assert.equal(narrowStep1Preserved.name, "Claude Code", "Switched engine must survive 1280->720 resize");
+    assert.equal(narrowStep1Preserved.autoChecked, "false", "Auto=OFF must survive 1280->720 resize");
+
+    // Return to Step 2 and resize back across 860px (720×760 -> 1280×820)
+    await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
+    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-identity"]\'))');
+    await browser.setViewport(1280, 820);
+    await browser.eval('window.__setTheme("light")');
+    await new Promise((r) => setTimeout(r, 180));
+    await auditModalGeometry("Step2 Light Wide 1280x820 after resize back");
+    const afterWideResize = await browser.eval<{
+      onStep2: boolean;
+      nameVal: string;
+      kuroSelected: string | null;
+    }>(`({
+      onStep2: Boolean(document.querySelector('[data-testid="onb-step-identity"]')),
+      nameVal: document.querySelector('[data-testid="onb-name-input"]')?.value ?? "",
+      kuroSelected: document.querySelector('[data-testid="onb-avatar-kuro-cat"]')?.getAttribute("aria-selected") ?? null,
+    })`);
+    assert.equal(afterWideResize.onStep2, true, "Resizing 720->1280 must keep modal on Step 2 without unmount/reset");
+    assert.equal(afterWideResize.nameVal, "阿柚", "Resizing 720->1280 must preserve edited nickname");
+    assert.equal(afterWideResize.kuroSelected, "true", "Resizing 720->1280 must preserve selected avatar");
+
+    // P2-1 regression: ordinary HTTP 500 on onboarding/apply MUST keep modal open with inline error alert & allow retry!
+    relay.failNextApplyWith(500);
+    await browser.eval('document.querySelector(\'[data-testid="onb-finish-btn"]\').click()');
+    await browser.waitFor(
+      'Boolean(document.querySelector(\'[data-testid="assistant-onboarding-modal"] [role="alert"]\'))',
+    );
+    const afterHttp500 = await browser.eval<{
+      stillOpen: boolean;
+      alertText: string;
+      nameVal: string;
+    }>(`({
+      stillOpen: Boolean(document.querySelector('[data-testid="assistant-onboarding-modal"]')),
+      alertText: (document.querySelector('[data-testid="assistant-onboarding-modal"] [role="alert"]')?.textContent || "").trim(),
+      nameVal: document.querySelector('[data-testid="onb-name-input"]')?.value ?? "",
+    })`);
+    assert.equal(afterHttp500.stillOpen, true, "HTTP 500 must NOT silently close modal or discard user selections");
+    assert.ok(afterHttp500.alertText.length > 0, "HTTP 500 must display inline error alert for retry");
+    assert.equal(afterHttp500.nameVal, "阿柚", "Failed submit must preserve nickname draft for retry");
+
+    // Retry submit -> succeeds and persists all selections cleanly!
     await browser.eval('document.querySelector(\'[data-testid="onb-finish-btn"]\').click()');
     await browser.waitFor('!document.querySelector(\'[data-testid="assistant-onboarding-modal"]\')');
 
@@ -1101,7 +1205,9 @@ void boot();
     const applyPayload = relay.getLastApplyBody();
 
     assert.ok(applyPayload, "onboarding/apply must have been called");
+    assert.equal(relay.getApplyAttemptCount(), 2, "Expected 1 failed 500 attempt + 1 successful retry");
     assert.equal(applyPayload.autoFailover, false);
+    assert.equal(applyPayload.name, "阿柚");
     assert.equal(persistedCfg.executionMode, "acp");
     assert.equal(persistedCfg.acp?.harness, "claude");
     assert.equal(persistedCfg.autoFailover, false);
@@ -1109,6 +1215,7 @@ void boot();
     assert.deepEqual(persistedCfg.acp?.fallbacks, []);
     assert.equal(persistedLc.onboarding.status, "completed");
     assert.equal(persistedSettings.avatarId, "kuro-cat");
+    assert.equal(persistedSettings.customName, "阿柚");
 
     // 9. Re-entering Assistant from work view MUST NOT re-open auto-onboarding
     await browser.eval('window.__setWorkbenchMode("work")');

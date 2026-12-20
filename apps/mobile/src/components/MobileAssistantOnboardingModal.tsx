@@ -508,20 +508,38 @@ export function MobileAssistantOnboardingModal() {
       const chosenApiModel = activeChoice?.apiModel ?? config?.models?.[0] ?? null;
 
       if (chosenMode === "model" && chosenApiModel && config?.models?.length) {
-        const first = config.models[0];
-        if (
-          !first ||
-          first.provider !== chosenApiModel.provider ||
-          first.model !== chosenApiModel.model
-        ) {
-          const ordered = [
-            chosenApiModel,
-            ...config.models.filter(
-              (m) =>
-                !(m.provider === chosenApiModel.provider && m.model === chosenApiModel.model),
-            ),
-          ];
-          await changeConfig({ models: ordered, autoFailover }).catch(() => {});
+        const reorderCloudModels = async () => {
+          const latestCfg = useAssistantConfig.getState().config ?? config;
+          const currentModels = latestCfg?.models ?? [];
+          const first = currentModels[0];
+          if (
+            !first ||
+            first.provider !== chosenApiModel.provider ||
+            first.model !== chosenApiModel.model
+          ) {
+            const matched =
+              currentModels.find(
+                (m) => m.provider === chosenApiModel.provider && m.model === chosenApiModel.model,
+              ) ?? chosenApiModel;
+            const ordered = [
+              matched,
+              ...currentModels.filter(
+                (m) => !(m.provider === matched.provider && m.model === matched.model),
+              ),
+            ];
+            await changeConfig({ models: ordered, autoFailover });
+          }
+        };
+        try {
+          await reorderCloudModels();
+        } catch (reorderErr) {
+          const status = (reorderErr as { status?: number })?.status;
+          const code = (reorderErr as { code?: string })?.code;
+          if (status === 409 || code === "conflict") {
+            await reorderCloudModels();
+          } else {
+            throw reorderErr;
+          }
         }
       }
 
@@ -578,7 +596,8 @@ export function MobileAssistantOnboardingModal() {
 
       finalizeLocalClose(isLegacyNow);
     } catch (e) {
-      if (mode === "auto") {
+      const status = (e as { status?: number })?.status;
+      if (status === 404 || status === 405 || status === 501) {
         useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
         finalizeLocalClose(true);
         return;

@@ -5516,8 +5516,8 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--primary);
-  color: var(--on-primary, var(--surface));
+  background: #18181b;
+  color: rgb(255 255 255);
   display: inline-flex;
   align-items: center;
   justify-content: center;

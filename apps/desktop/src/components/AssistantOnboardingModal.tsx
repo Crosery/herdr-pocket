@@ -42,6 +42,7 @@ import {
   markLocalAssistantOnboardingDismissed,
   patchOnboardingLifecycle,
   saveAssistantConfig,
+  saveAssistantConfigWithRevRetry,
   updateAssistantSettings,
 } from "../lib/assistant";
 import {
@@ -655,14 +656,22 @@ export function AssistantOnboardingModal({
           curFirst.provider !== chosenApiModel.provider ||
           curFirst.model !== chosenApiModel.model
         ) {
-          const ordered = [
-            chosenApiModel,
-            ...cfg.models.filter(
-              (m) =>
-                !(m.provider === chosenApiModel.provider && m.model === chosenApiModel.model),
-            ),
-          ];
-          await saveAssistantConfig({ rev: cfg.rev, models: ordered, autoFailover }).catch(() => {});
+          await saveAssistantConfigWithRevRetry((latest) => {
+            const latestMatch = latest.models.find(
+              (m) => m.provider === chosenApiModel.provider && m.model === chosenApiModel.model,
+            );
+            const head = latestMatch ?? chosenApiModel;
+            return {
+              rev: latest.rev,
+              models: [
+                head,
+                ...latest.models.filter(
+                  (m) => !(m.provider === head.provider && m.model === head.model),
+                ),
+              ],
+              autoFailover,
+            };
+          });
         }
       }
 
@@ -728,11 +737,7 @@ export function AssistantOnboardingModal({
       }
       const msg = assistantActionError(e, "暂时没能完成保存，请重试");
       setSubmitError(msg);
-      if (mode === "auto") {
-        finalizeLocalClose(true);
-      } else {
-        toast(msg, true);
-      }
+      toast(msg, true);
     } finally {
       setFinishing(false);
     }
