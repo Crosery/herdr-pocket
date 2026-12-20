@@ -715,6 +715,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const settledCollapsed = !groupActive && !open;
   const hasAnyTool = row.tools.length > 0 || classified.some((c) => c.kind === "tool");
   const isPureThinking = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "thinking");
+  const hasOnlyNotes = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "note");
   const isSinglePureThinking = isPureThinking && classified.length === 1;
   const settledSeconds =
     !groupActive && row.endTs > 0 && row.ts > 0 && row.endTs > row.ts
@@ -852,7 +853,15 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           {settledCollapsed ? (
             <>
               <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} aria-hidden="true">
-                {dsFooter.phaseKind === "error" ? <AlertCircle size={13} /> : isPureThinking ? <Brain size={14} /> : <Wrench size={13} />}
+                {dsFooter.phaseKind === "error" ? (
+                  <AlertCircle size={13} />
+                ) : isPureThinking ? (
+                  <Brain size={14} />
+                ) : hasOnlyNotes ? (
+                  <Info size={13} />
+                ) : (
+                  <Wrench size={13} />
+                )}
               </span>
               <span className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}>{dsHeader.leadText}</span>
               <span className="ctv-ds-sep" aria-hidden="true" />

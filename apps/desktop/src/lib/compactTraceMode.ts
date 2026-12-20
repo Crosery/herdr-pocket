@@ -407,6 +407,7 @@ export function buildDeepSeekHeaderSummary(
     (c) => c.kind === "tool" && c.iconKind !== "shell",
   );
   const hasAnyTool = row.tools.length > 0 || classified.some((c) => c.kind === "tool");
+  const hasOnlyNotes = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "note");
   const lastEntry = classified.length > 0 ? classified[classified.length - 1] : undefined;
 
   let leadText: string;
@@ -439,6 +440,8 @@ export function buildDeepSeekHeaderSummary(
       leadText = "已执行命令并完成推演";
     } else if (hasAnyTool) {
       leadText = row.headline || `已调用 ${row.tools.length} 个工具`;
+    } else if (hasOnlyNotes) {
+      leadText = lastEntry?.summary || row.headline || "状态记录";
     } else {
       leadText = "思考过程";
     }
@@ -473,7 +476,7 @@ export function buildDeepSeekFooterPhase(
   groupActive: boolean,
   elapsedSeconds: number,
 ): DeepSeekFooterPhase {
-  const stepCount = Math.max(row.entries.length, row.tools.length + row.thoughts.length);
+  const stepCount = Math.max(row.entries.length, row.tools.length + row.thoughts.length + row.notes.length);
 
   if (groupActive) {
     const dur = formatCompactDuration(Math.max(1, elapsedSeconds));

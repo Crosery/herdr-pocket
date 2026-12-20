@@ -211,6 +211,7 @@ export interface MobileTraceStepInput {
 
 export type MobileTraceToolIconName =
   | "head-lightbulb-outline"
+  | "information-outline"
   | "console"
   | "magnify"
   | "web"
@@ -226,6 +227,7 @@ const MOBILE_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "�
 export function classifyMobileToolIconName(title: string, stepKind?: string): MobileTraceToolIconName {
   const kind = (stepKind ?? "").toLowerCase();
   if (kind === "thinking") return "head-lightbulb-outline";
+  if (kind === "note") return "information-outline";
   const signal = `${kind} ${title}`;
   if (/截取画面|截屏|screenshot|visual_diff|校验画面/i.test(signal)) return "camera-outline";
   if (/点击|拖拽|操控桌面|批量操作|行动链|click|drag|computer_act/i.test(signal)) return "cursor-default-click-outline";

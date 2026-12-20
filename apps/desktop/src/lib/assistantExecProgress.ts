@@ -169,6 +169,7 @@ export function buildAssistantActivityGroupRow(
   const tools: ToolStep[] = [];
   const entries: TurnEntry[] = [];
   const thoughts: string[] = [];
+  const notes: Array<{ summary: string; text: string }> = [];
 
   const cleanThinking = item.thinking?.trim() ?? "";
   const hasInterleavedThinking = hasInterleavedThinkingTraceSteps(traceSteps);
@@ -221,6 +222,22 @@ export function buildAssistantActivityGroupRow(
           streaming: isRunningThinking,
         });
         if (isRunningThinking) runningThinkingStep = st;
+        continue;
+      }
+
+      if (st.kind === "note") {
+        const summary = formatStep(st.title) || "状态更新";
+        const detail = (st.detail ?? st.content ?? "").trim();
+        const text = detail && detail !== summary ? `${summary}\n${detail}` : summary;
+        const stepId = st.id || `${item.id}-note-${idx}`;
+        notes.push({ summary, text });
+        entries.push({
+          kind: "note",
+          id: stepId,
+          summary,
+          text,
+          ts: stepTs,
+        });
         continue;
       }
 
@@ -324,15 +341,20 @@ export function buildAssistantActivityGroupRow(
   }
 
   const settledCount = tools.length;
+  const latestNote = notes.length > 0 ? notes[notes.length - 1] : undefined;
   const headline = opts.isTurnActive
     ? runningStep
       ? `正在执行第 ${settledCount} 步`
       : settledCount > 0
         ? `已调用工具，正在思考下一步`
-        : "正在深度思考与规划"
+        : thoughts.length === 0 && latestNote
+          ? latestNote.summary
+          : "正在深度思考与规划"
     : settledCount > 0
       ? `已执行 ${settledCount} 个步骤`
-      : "已完成深度思考";
+      : thoughts.length === 0 && latestNote
+        ? latestNote.summary
+        : "已完成深度思考";
 
   const detailLine = opts.isTurnActive
     ? runningStep
@@ -342,7 +364,7 @@ export function buildAssistantActivityGroupRow(
         : planningLabel
     : tools.length > 0
       ? tools[tools.length - 1]!.summary
-      : thoughts[thoughts.length - 1] ?? cleanThinking;
+      : (thoughts[thoughts.length - 1] ?? cleanThinking) || latestNote?.summary || "";
 
   const hasFollowingAssistant = !opts.isTurnActive && Boolean(item.text?.trim() || item.error);
 
@@ -353,7 +375,7 @@ export function buildAssistantActivityGroupRow(
     endTs,
     tools,
     thoughts,
-    notes: [],
+    notes,
     entries,
     latestThought: thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined,
     running: Boolean(opts.isTurnActive || runningStep || runningThinkingStep),
