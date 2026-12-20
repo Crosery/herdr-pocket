@@ -65,6 +65,8 @@ export interface ActionChainPluginModalProps {
   onToggleEnabled: (next: boolean) => Promise<void>;
   onUninstall: () => Promise<void>;
   onSaveBackend: (backend: DecisionBackendConfig, opts?: ActionChainSaveBackendOpts) => Promise<void>;
+  /** Clears only the cloud-sealed API key independently even when draft baseUrl is empty. */
+  onClearApiKey?: () => Promise<void>;
   /** @deprecated Unused compatibility prop; host discovery has been removed. */
   onDiscoverModels?: () => Promise<ActionChainDiscoverResult>;
   onProbeBackend?: (backend: DecisionBackendConfig, apiKey?: string) => Promise<ActionChainProbeResult>;
@@ -84,6 +86,7 @@ export function ActionChainPluginPanel({
   onToggleEnabled,
   onUninstall,
   onSaveBackend,
+  onClearApiKey,
   onProbeBackend,
 }: Omit<ActionChainPluginModalProps, "open" | "onOpenChange" | "inline">) {
   const toast = useToast();
@@ -193,14 +196,19 @@ export function ActionChainPluginPanel({
       { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
-    if (!validated.ok) {
+    if (!validated.ok && !onClearApiKey) {
       setValidationError(validated.message);
       toast(validated.message, true);
       return;
     }
+    setValidationError(null);
     setSaving(true);
     try {
-      await onSaveBackend(validated.backend, { apiKey: null });
+      if (validated.ok) {
+        await onSaveBackend(validated.backend, { apiKey: null });
+      } else if (onClearApiKey) {
+        await onClearApiKey();
+      }
       setApiKeyDraft("");
       toast("已清除云端加密同步的 API Key");
     } catch (err) {
@@ -208,7 +216,7 @@ export function ActionChainPluginPanel({
     } finally {
       setSaving(false);
     }
-  }, [apiKeyEnv, baseUrl, bypassProxy, model, onSaveBackend, provider, savedBackend, supportsImages, toast]);
+  }, [apiKeyEnv, baseUrl, bypassProxy, model, onClearApiKey, onSaveBackend, provider, savedBackend, supportsImages, toast]);
 
   const handleProbeBackend = useCallback(async () => {
     if (!onProbeBackend) return;
