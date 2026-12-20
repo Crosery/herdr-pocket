@@ -84,6 +84,7 @@ export interface EffectiveConfig {
   /** Dedicated model targets for the background sub-assistant ("从助理"). */
   subTargets?: LlmTarget[];
   executionMode: AssistantExecutionMode;
+  autoFailover: boolean;
   acp: AssistantAcpConfig;
   subAssistant: AssistantSubAssistantConfig;
   connectors: AssistantConnectorConfig[];
@@ -140,6 +141,7 @@ interface Saved {
   models?: ModelRef[];
   voice?: SavedVoice;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
@@ -574,6 +576,7 @@ export class ConfigStore {
     }
     const executionMode: AssistantExecutionMode = s.executionMode === "acp" ? "acp" : "model";
     const acp = sanitizeAcpConfig(s.acp, DEFAULT_ACP_CONFIG);
+    const autoFailover = typeof s.autoFailover === "boolean" ? s.autoFailover : acp.fallbackToModel !== false;
     const subAssistant = sanitizeSubAssistantConfig(s.subAssistant, DEFAULT_SUB_ASSISTANT_CONFIG);
     const connectors = sanitizeConnectors(s.connectors);
     const lifecycleState = this.lifecycle();
@@ -602,6 +605,7 @@ export class ConfigStore {
       ...(fallbackTargets.length ? { fallbackTargets } : {}),
       ...(subTargets.length ? { subTargets } : {}),
       executionMode,
+      autoFailover,
       acp,
       subAssistant,
       connectors,
@@ -616,6 +620,7 @@ export class ConfigStore {
         models,
         voice: voice.view,
         executionMode,
+        autoFailover,
         acp,
         subAssistant,
         connectors,
@@ -626,6 +631,7 @@ export class ConfigStore {
           (s.voice && Object.keys(s.voice).length) ||
           Object.keys(s.providers).length ||
           s.executionMode ||
+          s.autoFailover !== undefined ||
           s.acp ||
           s.subAssistant ||
           (s.connectors && s.connectors.length) ||
@@ -790,6 +796,13 @@ export class ConfigStore {
       next.executionMode = change.executionMode;
       said.push(`mode ${change.executionMode}`);
     }
+    if (change.autoFailover !== undefined) {
+      if (typeof change.autoFailover !== "boolean") {
+        throw new ConfigError(400, "bad_request", "autoFailover 需要是布尔值。");
+      }
+      next.autoFailover = change.autoFailover;
+      said.push(`autoFailover ${change.autoFailover ? "on" : "off"}`);
+    }
     if (change.acp !== undefined) {
       if (change.acp === null) {
         delete next.acp;
@@ -797,10 +810,18 @@ export class ConfigStore {
       } else if (typeof change.acp === "object" && !Array.isArray(change.acp)) {
         const curAcp = sanitizeAcpConfig(next.acp, DEFAULT_ACP_CONFIG);
         next.acp = sanitizeAcpConfig(change.acp, curAcp);
+        if (typeof change.acp.fallbackToModel === "boolean" && change.autoFailover === undefined) {
+          next.autoFailover = change.acp.fallbackToModel;
+        } else if (typeof change.autoFailover === "boolean" && change.acp.fallbackToModel === undefined) {
+          next.acp = { ...next.acp, fallbackToModel: change.autoFailover };
+        }
         said.push(`acp ${next.acp.harness}${next.acp.model ? `:${next.acp.model}` : ""}`);
       } else {
         throw new ConfigError(400, "bad_request", "ACP 配置格式无效。");
       }
+    } else if (typeof change.autoFailover === "boolean") {
+      const curAcp = sanitizeAcpConfig(next.acp, DEFAULT_ACP_CONFIG);
+      next.acp = { ...curAcp, fallbackToModel: change.autoFailover };
     }
     if (change.subAssistant !== undefined) {
       if (!change.subAssistant || typeof change.subAssistant !== "object" || Array.isArray(change.subAssistant)) {

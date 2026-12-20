@@ -19,6 +19,8 @@ import {
   HERDR_COMMANDS,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
+  buildAutoFailoverCandidates,
+  formatUserModelDisplayName,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
@@ -31,6 +33,7 @@ import {
   noticeIdentity,
   sanitizeAssistantBusyLabel,
   sanitizeDecisionBackendConfig,
+  type AcpHarnessInfoView,
   type ActionChainDiscoveredModel,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
@@ -254,6 +257,10 @@ export interface AssistantHost {
   event?(e: EventInput): void;
   /** Reads the event log, for the `read_logs` tool. */
   logs?(q: EventQuery): LogEntry[];
+  /** Optional cached probed local engines for automatic backup failover selection. */
+  acpHarnesses?(deviceId: string): readonly AcpHarnessInfoView[] | undefined;
+  /** Optional lazy single-flight host probe when Auto failover is ON and cache is cold. */
+  resolveAcpHarnesses?(deviceId: string): Promise<readonly AcpHarnessInfoView[]>;
 }
 
 export interface AssistantOptions {
@@ -277,6 +284,7 @@ export interface AssistantOptions {
   /** Optional dedicated background sub-assistant ("从助理") model client. */
   subLlm?: Llm;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
@@ -965,6 +973,7 @@ export class Assistant {
   private voices = new Set<VoiceSink>();
   private pendingPluginConfirms = new Map<string, number>();
   private executionMode: AssistantExecutionMode;
+  private autoFailover: boolean;
   private acpConfig?: AssistantAcpConfig;
   private readonly acpStreams = new Map<
     string,
@@ -996,6 +1005,7 @@ export class Assistant {
     this.llm = opts.llm;
     this.subLlm = opts.subLlm;
     this.executionMode = opts.executionMode === "acp" ? "acp" : "model";
+    this.autoFailover = opts.autoFailover !== false;
     this.acpConfig = opts.acp;
     this.subAssistantConfig = opts.subAssistant;
     this.connectors = opts.connectors ?? [];
@@ -1025,6 +1035,7 @@ export class Assistant {
     name: string;
     voice: boolean;
     executionMode?: AssistantExecutionMode;
+    autoFailover?: boolean;
     acp?: AssistantAcpConfig;
     subAssistant?: AssistantSubAssistantConfig;
     connectors?: AssistantConnectorConfig[];
@@ -1032,6 +1043,9 @@ export class Assistant {
     this.llm = m.llm;
     this.subLlm = m.subLlm;
     this.name = m.name;
+    if (typeof m.autoFailover === "boolean") {
+      this.autoFailover = m.autoFailover;
+    }
     if (m.executionMode) {
       if (m.executionMode !== this.executionMode) {
         this.statefulAcpSessions.clear();
@@ -1139,6 +1153,19 @@ export class Assistant {
             this.statefulAcpSessions.add(`${deviceId}:${sk}:${harness}`);
           },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
+      isAutoFailoverEnabled: () => this.autoFailover,
+      resolveAutoFallbacks: async (deviceId, primaryHarness) => {
+        const cached = this.host.acpHarnesses?.(deviceId);
+        const harnesses =
+          cached && cached.length > 0
+            ? cached
+            : (await this.host.resolveAcpHarnesses?.(deviceId)) ?? [];
+        return buildAutoFailoverCandidates({
+          primaryHarness,
+          harnesses,
+          autoFailover: this.autoFailover,
+        });
+      },
       fallbackLlm: opts?.fallbackLlm !== undefined ? opts.fallbackLlm : this.llm,
       onBusy: opts?.onBusy,
       onAcpSteps: opts?.onAcpSteps,
@@ -3513,6 +3540,7 @@ export class Assistant {
     }
 
     let currentRound = 0;
+    let notedHttpFailoverKey = "";
     const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
       currentLiveText = "";
@@ -3647,6 +3675,29 @@ export class Assistant {
           emitLiveDraft(true);
         } else if (!fullThinking && typeof out.reasoning === "string" && out.reasoning.trim()) {
           fullThinking = out.reasoning.trim();
+        }
+        if (out.failover) {
+          const failoverKey = `${out.failover.fromProvider}:${out.failover.fromModel}->${out.failover.toProvider}:${out.failover.toModel}`;
+          if (failoverKey !== notedHttpFailoverKey) {
+            notedHttpFailoverKey = failoverKey;
+            const fallbackLabel = formatUserModelDisplayName(out.failover.toModel, {
+              fallback: out.failover.toModel,
+            });
+            const fromLabel = formatUserModelDisplayName(out.failover.fromModel, {
+              fallback: out.failover.fromModel,
+            });
+            const title = `已切换至备用模型 ${fallbackLabel}`;
+            const detail = `${out.failover.reason}（原主模型：${fromLabel}）`;
+            upsertTraceStep({
+              id: `http-failover-${currentRound}-${this.now()}`,
+              kind: "note",
+              title,
+              detail,
+              status: "done",
+            });
+            if (!steps.includes(title)) steps.push(title);
+            emitLiveDraft(true);
+          }
         }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;

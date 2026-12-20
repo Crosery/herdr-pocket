@@ -314,6 +314,10 @@ const CHALLENGE_IP_MAP_MAX = 4096;
 const JOIN_TTL_MS = 5 * 60 * 1000;
 const JOIN_MAX = 200;
 const JOIN_MAX_PER_IP = 5;
+/** Bounded timeout for lazy cold-cache ACP harness discovery during Auto failover. */
+const ACP_AUTO_FAILOVER_LAZY_PROBE_TIMEOUT_MS = 2_500;
+/** Minimum cooldown before retrying a lazy cold-cache probe on a host that returned no harnesses. */
+const ACP_AUTO_FAILOVER_EMPTY_PROBE_COOLDOWN_MS = 30_000;
 
 export class Relay {
   readonly store: Store;
@@ -322,6 +326,8 @@ export class Relay {
   private readonly connectorTester = new ConnectorTester();
   private feishuBridge!: FeishuBridgeManager;
   private lastAcpHarnessesByDevice = new Map<string, { deviceId: string; deviceName: string; harnesses: AcpHarnessInfoView[] }>();
+  private acpHarnessProbeInFlight = new Map<string, Promise<readonly AcpHarnessInfoView[]>>();
+  private acpHarnessEmptyProbeAt = new Map<string, number>();
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
       const existing = this.eff.view.connectors ?? [];
@@ -517,6 +523,7 @@ export class Relay {
       llm: this.buildLlm(),
       subLlm: this.buildSubLlm(),
       executionMode: this.eff.executionMode,
+      autoFailover: this.eff.autoFailover,
       acp: this.eff.acp,
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
@@ -533,6 +540,8 @@ export class Relay {
         log: this.log,
         event: (e) => this.events.record(e),
         logs: (q) => this.events.query(q),
+        acpHarnesses: (deviceId) => this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses,
+        resolveAcpHarnesses: (deviceId) => this.resolveOrProbeAcpHarnesses(deviceId),
       },
     });
     this.assistant.onNotice((notice) => {
@@ -682,7 +691,9 @@ export class Relay {
   private buildLlm(): Llm | undefined {
     if (this.opts.llm) return this.opts.llm;
     const e = this.eff;
-    const targets = [...e.targets, ...(e.fallbackTargets ?? [])];
+    const targets = e.autoFailover === false
+      ? e.targets.slice(0, 1)
+      : [...e.targets, ...(e.fallbackTargets ?? [])];
     return targets.length
       ? makeLlm({ targets, firstByteMs: e.firstByteMs, log: (m) => this.events.record({ kind: "model", level: /fail|error|refus/i.test(m) ? "warn" : "info", msg: m }) })
       : undefined;
@@ -699,8 +710,8 @@ export class Relay {
     const dedicated = (e.subTargets ?? []).filter(
       (t) => t.provider === e.subAssistant.model!.provider && t.model === e.subAssistant.model!.model,
     );
-    const targets = e.executionMode === "acp"
-      ? dedicated
+    const targets = e.executionMode === "acp" || e.autoFailover === false
+      ? dedicated.slice(0, 1)
       : [...dedicated, ...e.targets, ...(e.fallbackTargets ?? [])];
     const seen = new Set<string>();
     const dedup = targets.filter((t) => {
@@ -712,6 +723,52 @@ export class Relay {
     return dedup.length
       ? makeLlm({ targets: dedup, firstByteMs: e.firstByteMs, log: (m) => this.events.record({ kind: "side.model", level: /fail|error|refus/i.test(m) ? "warn" : "info", msg: m }) })
       : undefined;
+  }
+
+  /**
+   * Lazily probes an online host's local engines when Auto failover needs backup candidates
+   * on a cold cache (e.g. right after Relay restart or re-enabling Auto without opening Settings).
+   * Single-flight deduplicated and bounded by `ACP_AUTO_FAILOVER_LAZY_PROBE_TIMEOUT_MS`.
+   */
+  private async resolveOrProbeAcpHarnesses(deviceId: string): Promise<readonly AcpHarnessInfoView[]> {
+    const cached = this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses;
+    if (cached && cached.length > 0) return cached;
+    const pending = this.acpHarnessProbeInFlight.get(deviceId);
+    if (pending) return pending;
+    const lastEmptyAt = this.acpHarnessEmptyProbeAt.get(deviceId) ?? 0;
+    if (lastEmptyAt > 0 && Date.now() - lastEmptyAt < ACP_AUTO_FAILOVER_EMPTY_PROBE_COOLDOWN_MS) {
+      return [];
+    }
+    const dev = this.devices().find((d) => d.id === deviceId && d.kind === "host" && d.online);
+    if (!dev) return [];
+    const probe = this.callHost(
+      deviceId,
+      "acp.harnesses",
+      { refresh: false },
+      ACP_AUTO_FAILOVER_LAZY_PROBE_TIMEOUT_MS,
+    )
+      .then((result) => {
+        if (Array.isArray(result?.harnesses) && result.harnesses.length > 0) {
+          this.acpHarnessEmptyProbeAt.delete(deviceId);
+          this.lastAcpHarnessesByDevice.set(deviceId, {
+            deviceId: dev.id,
+            deviceName: dev.name,
+            harnesses: result.harnesses,
+          });
+          return result.harnesses;
+        }
+        this.acpHarnessEmptyProbeAt.set(deviceId, Date.now());
+        return [] as readonly AcpHarnessInfoView[];
+      })
+      .catch(() => {
+        this.acpHarnessEmptyProbeAt.set(deviceId, Date.now());
+        return [] as readonly AcpHarnessInfoView[];
+      })
+      .finally(() => {
+        this.acpHarnessProbeInFlight.delete(deviceId);
+      });
+    this.acpHarnessProbeInFlight.set(deviceId, probe);
+    return probe;
   }
 
   /** A phone changed the configuration or a prompt: the next message or call uses it, and the other phones are told. */
@@ -727,6 +784,7 @@ export class Relay {
       llm: this.buildLlm(),
       subLlm: this.buildSubLlm(),
       executionMode: this.eff.executionMode,
+      autoFailover: this.eff.autoFailover,
       acp: this.eff.acp,
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
@@ -2349,6 +2407,7 @@ export class Relay {
         const result = await this.callHost(target.id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
         const payload = { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses };
         if (result.harnesses.length > 0) {
+          this.acpHarnessEmptyProbeAt.delete(target.id);
           this.lastAcpHarnessesByDevice.set(target.id, payload);
         }
         sendJson(res, 200, payload);
@@ -2405,6 +2464,7 @@ export class Relay {
       const hasAvatarId = Object.hasOwn(body, "avatarId");
       const hasLiveAvatarDiyEnabled = Object.hasOwn(body, "liveAvatarDiyEnabled");
       const hasLiveAvatarRig = Object.hasOwn(body, "liveAvatarRig");
+      const hasAutoFailover = Object.hasOwn(body, "autoFailover");
       const normalizedName = hasName ? normalizeSyncedAssistantCustomName(body.name) : undefined;
       if (hasName && normalizedName === undefined) {
         sendError(res, 400, "bad_request", "name 需要是字符串");
@@ -2417,6 +2477,10 @@ export class Relay {
       }
       if (hasLiveAvatarDiyEnabled && typeof body.liveAvatarDiyEnabled !== "boolean") {
         sendError(res, 400, "bad_request", "liveAvatarDiyEnabled 需要是布尔值");
+        return;
+      }
+      if (hasAutoFailover && typeof body.autoFailover !== "boolean") {
+        sendError(res, 400, "bad_request", "autoFailover 需要是布尔值");
         return;
       }
       let normalizedLiveAvatarRig: import("@herdr-pocket/protocol").LiveAvatarRigConfigV1 | null | undefined;
@@ -2439,6 +2503,7 @@ export class Relay {
         onboardingCompleted: true,
         ...(hasName && normalizedName ? { name: normalizedName } : {}),
         ...(body.executionMode === "model" || body.executionMode === "acp" ? { executionMode: body.executionMode } : {}),
+        ...(hasAutoFailover ? { autoFailover: body.autoFailover as boolean } : {}),
         ...(body.acp && typeof body.acp === "object" ? { acp: body.acp as AssistantConfigChange["acp"] } : {}),
         ...(body.subAssistant && typeof body.subAssistant === "object"
           ? { subAssistant: body.subAssistant as AssistantConfigChange["subAssistant"] }

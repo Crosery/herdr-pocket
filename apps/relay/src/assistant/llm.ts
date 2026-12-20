@@ -41,11 +41,20 @@ export interface LlmRequest {
   onReasoning?: (delta?: string) => void;
 }
 
+export interface LlmFailoverInfo {
+  fromProvider: string;
+  fromModel: string;
+  toProvider: string;
+  toModel: string;
+  reason: string;
+}
+
 export interface LlmResult {
   content: ContentBlock[];
   stopReason: string | null;
   model: string;
   reasoning?: string;
+  failover?: LlmFailoverInfo;
 }
 
 export type Llm = (req: LlmRequest) => Promise<LlmResult>;
@@ -195,10 +204,21 @@ function stripImageBlocks(messages: Msg[]): Msg[] {
 
 export class LlmError extends Error {}
 
+function summarizeHttpFailoverReason(errMsg: string): string {
+  if (QUOTA_ERROR_RE.test(errMsg)) return "主模型额度不足或限流";
+  if (MODEL_NOT_FOUND_RE.test(errMsg)) return "主模型不可用";
+  if (/timeout|timed out|first byte|abort/i.test(errMsg)) return "主模型响应超时";
+  return "主模型暂时不可用";
+}
+
 export function makeLlm(cfg: LlmConfig): Llm {
   const cooldownUntil = new Map<string, number>();
   return async (req) => {
     const now = Date.now();
+    const primaryTarget = cfg.targets[0];
+    const primaryKey = primaryTarget
+      ? `${primaryTarget.provider}\0${primaryTarget.model}\0${primaryTarget.baseUrl}`
+      : "";
     const active: LlmTarget[] = [];
     const cooled: LlmTarget[] = [];
     for (const t of cfg.targets) {
@@ -208,6 +228,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
     }
     const ordered = active.length ? [...active, ...cooled] : cooled;
     let last: unknown;
+    let firstFailureReason = "";
     for (const t of ordered) {
       if (req.signal?.aborted) throw new LlmError("cancelled");
       const t0 = Date.now();
@@ -234,11 +255,26 @@ export function makeLlm(cfg: LlmConfig): Llm {
         cooldownUntil.delete(key);
         const ms = Date.now() - t0;
         if (ms > SLOW_MS) cfg.log?.(`${label} slow: ${ms}ms`);
+        if (primaryTarget && key !== primaryKey) {
+          return {
+            ...r,
+            failover: {
+              fromProvider: primaryTarget.provider,
+              fromModel: primaryTarget.model,
+              toProvider: t.provider,
+              toModel: t.model,
+              reason: firstFailureReason || "主模型额度冷却中",
+            },
+          };
+        }
         return r;
       } catch (e) {
         last = e;
         if (req.signal?.aborted) throw e;
         const msg = (e as Error).message;
+        if (!firstFailureReason) {
+          firstFailureReason = summarizeHttpFailoverReason(msg);
+        }
         if (QUOTA_ERROR_RE.test(msg)) {
           cooldownUntil.set(key, Date.now() + QUOTA_COOLDOWN_MS);
           cfg.log?.(`${label} failed (cooldown 5m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);

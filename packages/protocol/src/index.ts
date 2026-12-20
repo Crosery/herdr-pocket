@@ -4074,6 +4074,8 @@ export interface AcpHarnessInfoView {
   probeStatus?: AcpProbeStatus;
   /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`, `"cancelled"`). */
   probeError?: string;
+  /** True on the single silently recommended ready engine inferred from local usage history + availability. */
+  recommended?: boolean;
 }
 
 export interface AcpFallbackCandidate {
@@ -4245,6 +4247,8 @@ export interface AssistantOnboardingApplyRequest {
   /** Optional selected 2.5D dynamic avatar rig persisted alongside onboarding completion. */
   liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
+  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
@@ -4513,6 +4517,8 @@ export interface AssistantConfigView {
   voice: VoiceView;
   /** Assistant runtime mode: direct cloud/local model mode ("model") or local ACP agent harness ("acp"). */
   executionMode?: AssistantExecutionMode;
+  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
+  autoFailover?: boolean;
   /** ACP harness configuration when `executionMode === "acp"`. */
   acp?: AssistantAcpConfig;
   /** Background sub-assistant ("从助理") configuration. */
@@ -4559,6 +4565,7 @@ export interface AssistantConfigChange {
   models?: ModelRef[];
   voice?: VoicePatch;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig> | null;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
@@ -9114,3 +9121,4 @@ export * from "./liveAvatar.ts";
 export * from "./teaCrypto.ts";
 export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
+export * from "./onboardingRecommend.ts";

@@ -44,6 +44,7 @@ import {
   getCommonAcpHarnessEntry,
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
+  normalizeAcpFallbacksOnPrimarySwitch,
   resolveAcpModelThinkingLevels,
   resolveHttpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
@@ -582,37 +583,65 @@ export function AssistantView({
           : baseCfg.acp?.permissionMode === "full"
             ? "full"
             : "auto";
+      const baseAutoFailover =
+        typeof baseCfg.autoFailover === "boolean"
+          ? baseCfg.autoFailover
+          : baseCfg.acp?.fallbackToModel !== false;
+      const optimisticFallbacks = normalizeAcpFallbacksOnPrimarySwitch({
+        previousHarness: baseCfg.acp?.harness,
+        previousModel: baseCfg.acp?.model,
+        nextHarness: harnessId,
+        nextModel: cleanModel,
+        existingFallbacks: baseCfg.acp?.fallbacks,
+        harnesses: acpHarnesses,
+        autoFailover: baseAutoFailover,
+      });
       const optimisticAcp: AssistantAcpConfig = {
         harness: harnessId,
         ...(cleanModel ? { model: cleanModel } : {}),
         deviceId: baseCfg.acp?.deviceId,
         ...(clampedEffort ? { effort: clampedEffort } : {}),
-        fallbacks: baseCfg.acp?.fallbacks ?? [],
-        fallbackToModel: baseCfg.acp?.fallbackToModel !== false,
+        fallbacks: optimisticFallbacks,
+        fallbackToModel: baseAutoFailover,
         permissionMode: preservedPermMode,
       };
       const seq = ++engineSwitchSeqRef.current;
       setOptimisticPatch({ seq, executionMode: "acp", acp: optimisticAcp });
       try {
-        await saveAssistantConfigWithRevRetry((latest) => ({
-          rev: latest.rev,
-          executionMode: "acp",
-          acp: {
-            harness: harnessId,
-            // Explicit empty string guarantees cross-harness switches clear any stale model ID.
-            model: cleanModel ?? "",
-            deviceId: latest.acp?.deviceId,
-            effort: clampedEffort ?? "",
-            fallbacks: latest.acp?.fallbacks ?? [],
-            fallbackToModel: latest.acp?.fallbackToModel !== false,
-            permissionMode:
-              latest.acp?.permissionMode === "ask"
-                ? "ask"
-                : latest.acp?.permissionMode === "full"
-                  ? "full"
-                  : "auto",
-          },
-        }));
+        await saveAssistantConfigWithRevRetry((latest) => {
+          const latestAutoFailover =
+            typeof latest.autoFailover === "boolean"
+              ? latest.autoFailover
+              : latest.acp?.fallbackToModel !== false;
+          return {
+            rev: latest.rev,
+            executionMode: "acp",
+            autoFailover: latestAutoFailover,
+            acp: {
+              harness: harnessId,
+              // Explicit empty string guarantees cross-harness switches clear any stale model ID.
+              model: cleanModel ?? "",
+              deviceId: latest.acp?.deviceId,
+              effort: clampedEffort ?? "",
+              fallbacks: normalizeAcpFallbacksOnPrimarySwitch({
+                previousHarness: latest.acp?.harness,
+                previousModel: latest.acp?.model,
+                nextHarness: harnessId,
+                nextModel: cleanModel,
+                existingFallbacks: latest.acp?.fallbacks,
+                harnesses: acpHarnesses,
+                autoFailover: latestAutoFailover,
+              }),
+              fallbackToModel: latestAutoFailover,
+              permissionMode:
+                latest.acp?.permissionMode === "ask"
+                  ? "ask"
+                  : latest.acp?.permissionMode === "full"
+                    ? "full"
+                    : "auto",
+            },
+          };
+        });
         if (engineSwitchSeqRef.current === seq) {
           setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
           const effortSuffix = clampedEffort ? ` · ${formatEffortLabel(clampedEffort, true)}` : "";

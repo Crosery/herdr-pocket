@@ -85,6 +85,7 @@ interface DemoSaved {
   models?: ModelRef[];
   voice?: DemoVoice;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   onboardingCompleted?: boolean;
@@ -214,6 +215,7 @@ function view(): AssistantConfigView {
     models: models.map((m) => ({ ...m })),
     voice,
     executionMode: s.executionMode ?? "acp",
+    autoFailover: typeof s.autoFailover === "boolean" ? s.autoFailover : s.acp?.fallbackToModel !== false,
     acp: s.acp ?? { harness: "claude", fallbackToModel: true, permissionMode: "auto", fallbacks: [] },
     subAssistant: s.subAssistant ?? {
       enabled: true,
@@ -383,8 +385,16 @@ export const mockConfig = {
     if (change.voice) applyVoice(next, change.voice);
     if (change.name !== undefined) next.name = text(change.name, 20);
     if (change.executionMode === "acp" || change.executionMode === "model") next.executionMode = change.executionMode;
+    if (typeof change.autoFailover === "boolean") next.autoFailover = change.autoFailover;
     if (change.acp !== undefined) {
       next.acp = change.acp === null ? undefined : { ...(next.acp ?? { harness: "claude" }), ...change.acp };
+      if (next.acp && typeof change.acp?.fallbackToModel === "boolean" && change.autoFailover === undefined) {
+        next.autoFailover = change.acp.fallbackToModel;
+      } else if (next.acp && typeof change.autoFailover === "boolean" && change.acp?.fallbackToModel === undefined) {
+        next.acp = { ...next.acp, fallbackToModel: change.autoFailover };
+      }
+    } else if (typeof change.autoFailover === "boolean" && next.acp) {
+      next.acp = { ...next.acp, fallbackToModel: change.autoFailover };
     }
     if (change.subAssistant !== undefined) {
       next.subAssistant = {
@@ -485,8 +495,29 @@ export const mockConfig = {
       deviceId: deviceId ?? "demo-mac",
       deviceName: "MacBook Pro",
       harnesses: [
-        { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
+        {
+          id: "claude",
+          label: "Claude Code",
+          command: "claude",
+          args: [],
+          available: true,
+          recommended: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          command: "codex",
+          args: ["exec"],
+          available: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+        },
         { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
         { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
         { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
@@ -507,6 +538,7 @@ export const mockConfig = {
       rev: saved.rev,
       ...(payload.name ? { name: payload.name } : {}),
       ...(payload.executionMode ? { executionMode: payload.executionMode } : {}),
+      ...(typeof payload.autoFailover === "boolean" ? { autoFailover: payload.autoFailover } : {}),
       ...(payload.acp ? { acp: payload.acp } : {}),
       ...(payload.subAssistant ? { subAssistant: payload.subAssistant } : {}),
       onboardingCompleted: true,

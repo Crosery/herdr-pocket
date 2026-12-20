@@ -1523,9 +1523,39 @@ export async function fetchAcpHarnesses(
       deviceId: deviceId ?? "mock-mac",
       deviceName: "MacBook Pro",
       harnesses: [
-        { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
+        {
+          id: "claude",
+          label: "Claude Code",
+          command: "claude",
+          args: [],
+          available: true,
+          recommended: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          command: "codex",
+          args: ["exec"],
+          available: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+        },
+        {
+          id: "omp",
+          label: "OMP",
+          command: "omp",
+          args: ["acp"],
+          available: true,
+          version: "19.7.0",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+        },
         { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
         { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
         { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"], available: true, version: "1.9.0", supportsModelSelect: true, supportsSessionResume: true },
@@ -2012,6 +2042,7 @@ type OnboardingInput = {
   liveAvatarDiyEnabled?: boolean;
   liveAvatarRig?: LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
