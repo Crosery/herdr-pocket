@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import {
   configKeySpec,
@@ -8,6 +10,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   AUTO_CHAT_UNDO_TOAST_DURATION_MS,
+  attachAutoChatBlurDisarmListeners,
   autoChatSwitchController,
   buildAutoChatSwitchTelemetry,
   createAutoChatSwitchController,
@@ -22,8 +25,12 @@ import { flushLogsNow, logAction, logStore } from "../src/lib/log.ts";
 import { liveStore } from "../src/lib/store.ts";
 import {
   applyRemoteUiState,
+  clearLocalEphemeralAgentViewMode,
   clearSyncedUiStateForTest,
   flushPendingUiStatePatch,
+  getLocalEphemeralAgentViewMode,
+  resolveSyncedAgentPaneMode,
+  setLocalEphemeralAgentViewMode,
   setUiStateSyncTransport,
   syncedUiStateStore,
   withoutOutboundUiStateSync,
@@ -31,12 +38,16 @@ import {
 import { shouldAutoSwitchShellToChat } from "../src/shell/agentInfo.ts";
 import {
   applySyncedAgentViewModes,
+  closeTab,
   openAgentTab,
   setPaneAgentMode,
   shellStore,
   tabLeaves,
+  undoAutoChatSwitchInPane,
 } from "../src/shell/shellStore.ts";
 import { assertProperty, makeGen } from "../../../tests/_pbt.ts";
+
+const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 
 function makeAgent(
   overrides: Partial<Agent> & { key?: string; exitedToShell?: boolean; dormant?: boolean } = {},
@@ -691,5 +702,275 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
       },
       { name: "auto-chatui-deterministic-controller-pbt", runs: 300 },
     );
+  });
+
+  test("10. [P0-1] Local ephemeral override beats stale agentViewModes on relaunch & startup-gate defer with 0 PATCH, and clears on manual toggle or incoming remote sync", async () => {
+    const sentPatches: SyncedUiStatePatchV1[] = [];
+    let serverState: SyncedUiStateV1 = { version: 1, rev: 1, updatedAt: 1 };
+    setUiStateSyncTransport({
+      isMockServer: () => false,
+      getAuth: () => ({ server: "https://pocket.example.com", token: "tok-eph", deviceId: "mac-eph" }),
+      fetchUiState: async () => serverState,
+      patchUiState: async (_s, _t, patch) => {
+        sentPatches.push(patch);
+        serverState = {
+          ...serverState,
+          rev: serverState.rev + 1,
+          defaultAgentViewMode: patch.defaultAgentViewMode ?? serverState.defaultAgentViewMode,
+          agentViewModes: {
+            ...(serverState.agentViewModes ?? {}),
+            ...(patch.agentViewModes as Record<string, "chat" | "terminal"> | undefined),
+          },
+          updatedAt: Date.now(),
+        };
+        return serverState;
+      },
+    });
+
+    const key = "host-a/hc:eph1";
+    const oldAgent = makeAgent({ key, programPid: 7101, sessionKey: "claude:old-7101", turn: 2 });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [oldAgent] }, spaces: {} });
+    openAgentTab(key, "chat");
+    const tab = shellStore.get().tabs[0]!;
+    const leaf = tabLeaves(tab)[0]!;
+
+    // User previously switched manually to terminal -> agentViewModes[key] === "terminal"
+    setPaneAgentMode(tab.id, leaf.id, "term");
+    await flushPendingUiStatePatch();
+    assert.equal(syncedUiStateStore.get().state.agentViewModes?.[key], "terminal");
+    sentPatches.length = 0;
+
+    // Pane exits to bare shell and launches a brand-new agent (new PID 7202, new sessionKey)
+    const bareShell = makeAgent({ key, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined, turn: 0 });
+    const newAgent = makeAgent({ key, isShell: false, harness: "claude-code", programPid: 7202, sessionKey: "claude:new-7202", turn: 1 });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [bareShell] }, spaces: {} });
+    clearLocalEphemeralAgentViewMode(key);
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(bareShell)).action, "none");
+
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [newAgent] }, spaces: {} });
+    const dec = autoChatSwitchController.evaluate(foregroundInput(newAgent));
+    assert.equal(dec.action, "switch_to_chat");
+
+    // Production ShellWork path: local ephemeral override + suppressed setPaneAgentMode
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(dec.agentKey, "chat");
+      setPaneAgentMode(tab.id, leaf.id, "chat");
+    });
+    await flushPendingUiStatePatch();
+
+    // Effective resolved mode MUST be "chat" even though synced agentViewModes[key] stays "terminal" with 0 PATCH!
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "chat");
+    assert.equal(syncedUiStateStore.get().state.agentViewModes?.[key], "terminal");
+    assert.equal(sentPatches.length, 0, "Local ephemeral auto-switch must emit 0 PATCH /v1/ui-state");
+
+    // Incoming remote ui_state broadcast clears local ephemeral override so remote sync wins cleanly
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 20,
+        agentViewModes: { [key]: "terminal" },
+        updatedAt: 90_000,
+      },
+      { selfDeviceId: "mac-eph" },
+    );
+    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    assert.equal(getLocalEphemeralAgentViewMode(key), undefined);
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "term");
+
+    // Verify defer_to_term also beats synced agentViewModes[key] === "chat" locally with 0 PATCH
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 21,
+        agentViewModes: { [key]: "chat" },
+        updatedAt: 95_000,
+      },
+      { selfDeviceId: "mac-eph" },
+    );
+    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "chat");
+    sentPatches.length = 0;
+
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(key, "term");
+      setPaneAgentMode(tab.id, leaf.id, "term");
+    });
+    await flushPendingUiStatePatch();
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "term");
+    assert.equal(syncedUiStateStore.get().state.agentViewModes?.[key], "chat");
+    assert.equal(sentPatches.length, 0, "Local defer_to_term must emit 0 PATCH /v1/ui-state");
+
+    // Manual toggle clears local ephemeral override cleanly
+    setPaneAgentMode(tab.id, leaf.id, "chat");
+    assert.equal(getLocalEphemeralAgentViewMode(key), undefined);
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "chat");
+  });
+
+  test("11. [P0-3] window blur & visibilitychange disarm immediately; null-PID lock with sessionKey survives transient exitedToShell jitter returning with new PID", () => {
+    // Part A: blur & visibilitychange disarm listeners
+    const ctrlA = createAutoChatSwitchController();
+    const keyBlur = "host-a/hc:blur-disarm";
+    const winListeners = new Map<string, Set<EventListener>>();
+    const docListeners = new Map<string, Set<EventListener>>();
+    let mockVis: DocumentVisibilityState = "visible";
+
+    const fakeWin = {
+      addEventListener: (ev: string, fn: EventListener) => {
+        if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+        winListeners.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: EventListener) => {
+        winListeners.get(ev)?.delete(fn);
+      },
+    } as unknown as Pick<Window, "addEventListener" | "removeEventListener">;
+
+    const fakeDoc = {
+      get visibilityState() {
+        return mockVis;
+      },
+      addEventListener: (ev: string, fn: EventListener) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+        docListeners.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: EventListener) => {
+        docListeners.get(ev)?.delete(fn);
+      },
+    } as unknown as Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
+
+    const detach = attachAutoChatBlurDisarmListeners(keyBlur, ctrlA, fakeWin, fakeDoc);
+    const bare1 = makeAgent({ key: keyBlur, isShell: true, harness: "zsh", programPid: undefined });
+    const boot1 = makeAgent({ key: keyBlur, isShell: false, harness: "claude-code", programPid: 9501, sessionKey: undefined, turn: 0 });
+    const ready1 = makeAgent({ key: keyBlur, isShell: false, harness: "claude-code", programPid: 9501, sessionKey: "claude:9501", turn: 1 });
+
+    assert.equal(ctrlA.evaluate(foregroundInput(bare1)).action, "none");
+    assert.equal(ctrlA.evaluate(foregroundInput(boot1)).action, "none");
+    assert.equal(ctrlA.getState(keyBlur)?.armedFromBareShell, true);
+
+    // Window blurs -> immediately disarmed even before any snapshot arrives
+    for (const fn of winListeners.get("blur") ?? []) fn(new Event("blur"));
+    assert.equal(ctrlA.getState(keyBlur)?.armedFromBareShell, false);
+    assert.equal(ctrlA.getState(keyBlur)?.lastDisarmReason, "window_blurred");
+    // Later refocus + readiness MUST NOT hijack
+    assert.equal(ctrlA.evaluate(foregroundInput(ready1)).action, "none");
+
+    // Re-arm via bare shell -> new PID, then document visibilitychange -> hidden
+    const bare2 = makeAgent({ key: keyBlur, isShell: true, harness: "zsh", programPid: undefined });
+    const boot2 = makeAgent({ key: keyBlur, isShell: false, harness: "codex", programPid: 9502, sessionKey: undefined, turn: 0 });
+    const ready2 = makeAgent({ key: keyBlur, isShell: false, harness: "codex", programPid: 9502, sessionKey: "codex:9502", turn: 1 });
+    assert.equal(ctrlA.evaluate(foregroundInput(bare2)).action, "none");
+    assert.equal(ctrlA.evaluate(foregroundInput(boot2)).action, "none");
+    assert.equal(ctrlA.getState(keyBlur)?.armedFromBareShell, true);
+
+    mockVis = "hidden";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn(new Event("visibilitychange"));
+    assert.equal(ctrlA.getState(keyBlur)?.armedFromBareShell, false);
+    mockVis = "visible";
+    assert.equal(ctrlA.evaluate(foregroundInput(ready2)).action, "none");
+    detach();
+
+    // Part B: null-PID lock with sessionKey survives transient exitedToShell jitter returning with newly populated PID
+    const ctrlB = createAutoChatSwitchController();
+    const keySess = "host-a/hc:null-pid-sess";
+    const sBare = makeAgent({ key: keySess, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined });
+    const sNullPid = makeAgent({ key: keySess, isShell: false, harness: "claude-code", programPid: undefined, sessionKey: "claude:sticky-sess", turn: 1 });
+    assert.equal(ctrlB.evaluate(foregroundInput(sBare)).action, "none");
+    assert.equal(ctrlB.evaluate(foregroundInput(sNullPid)).action, "switch_to_chat");
+
+    // User switches back to terminal while programPid is still null/undefined!
+    ctrlB.recordManualTermLock(keySess, null, "claude:sticky-sess");
+    assert.equal(ctrlB.getState(keySess)?.manualTermLock?.programPid, null);
+    assert.equal(ctrlB.getState(keySess)?.manualTermLock?.sessionKey, "claude:sticky-sess");
+
+    // Transient exitedToShell glitch followed immediately by SAME sessionKey with newly populated PID 9601
+    const sGlitch = makeAgent({ key: keySess, isShell: false, harness: "claude-code", exitedToShell: true, programPid: undefined, sessionKey: undefined });
+    const sReturnedSameSess = makeAgent({ key: keySess, isShell: false, harness: "claude-code", programPid: 9601, sessionKey: "claude:sticky-sess", turn: 1 });
+    assert.equal(ctrlB.evaluate(foregroundInput(sGlitch)).action, "none");
+    assert.equal(
+      ctrlB.evaluate(foregroundInput(sReturnedSameSess)).action,
+      "none",
+      "Same sessionKey returning with newly populated PID after transient exitedToShell must stay locked",
+    );
+
+    // Also test 1-frame-delayed sessionKey return (frame 1 has PID 9602 + sessionKey=undefined, frame 2 restores same sessionKey!)
+    const sGlitch2 = makeAgent({ key: keySess, isShell: false, harness: "claude-code", exitedToShell: true, programPid: undefined, sessionKey: undefined });
+    const sDelayedBoot = makeAgent({ key: keySess, isShell: false, harness: "claude-code", programPid: 9602, sessionKey: undefined, turn: 0 });
+    const sDelayedSameSess = makeAgent({ key: keySess, isShell: false, harness: "claude-code", programPid: 9602, sessionKey: "claude:sticky-sess", turn: 1 });
+    assert.equal(ctrlB.evaluate(foregroundInput(sGlitch2)).action, "none");
+    assert.equal(ctrlB.evaluate(foregroundInput(sDelayedBoot)).action, "none");
+    assert.equal(
+      ctrlB.evaluate(foregroundInput(sDelayedSameSess)).action,
+      "none",
+      "Delayed return of locked sessionKey must re-lock and disarm immediately",
+    );
+
+    // Real bare-shell exit + genuinely new PID & new sessionKey unlocks and triggers ONCE
+    const sRealExit = makeAgent({ key: keySess, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined });
+    const sBrandNew = makeAgent({ key: keySess, isShell: false, harness: "codex", programPid: 9701, sessionKey: "codex:brand-new", turn: 1 });
+    assert.equal(ctrlB.evaluate(foregroundInput(sRealExit)).action, "none");
+    const unlocked = ctrlB.evaluate(foregroundInput(sBrandNew));
+    assert.equal(unlocked.action, "switch_to_chat");
+    assert.equal(unlocked.programPid, 9701);
+  });
+
+  test("12. [P1-1 & P1-2] Undo toast validates target pane identity, effective mode aligns Mod+E, and .toast-action-btn uses only defined tokens.css variables", () => {
+    const key1 = "host-a/hc:undo-target-1";
+    const key2 = "host-a/hc:undo-target-2";
+    const a1 = makeAgent({ key: key1, programPid: 9801, sessionKey: "claude:undo-1", turn: 1 });
+    const a2 = makeAgent({ key: key2, programPid: 9802, sessionKey: "claude:undo-2", turn: 1 });
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [a1, a2] }, spaces: {} });
+
+    openAgentTab(key1, "term");
+    const tab1 = shellStore.get().tabs.find((t) => t.kind === "agent" && t.agentKey === key1)!;
+    const leaf1 = tabLeaves(tab1)[0]!;
+
+    // Simulate local auto-switch on tab1/leaf1 (with prior synced "terminal")
+    applyRemoteUiState(
+      { version: 1, rev: 30, agentViewModes: { [key1]: "terminal" }, updatedAt: 100_000 },
+      { selfDeviceId: "mac-local" },
+    );
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(key1, "chat");
+      setPaneAgentMode(tab1.id, leaf1.id, "chat");
+    });
+    assert.equal(resolveSyncedAgentPaneMode(key1, true, getPaneMode(tab1.id, leaf1.id), "term"), "chat");
+
+    // Wrong expectedAgentKey must be rejected without touching tab1
+    assert.equal(undoAutoChatSwitchInPane(tab1.id, leaf1.id, key2, 9802, "claude:undo-2"), false);
+    assert.equal(resolveSyncedAgentPaneMode(key1, true, getPaneMode(tab1.id, leaf1.id), "term"), "chat");
+
+    // Matching target succeeds: reverts to term, clears ephemeral override, and records manualTermLock
+    assert.equal(undoAutoChatSwitchInPane(tab1.id, leaf1.id, key1, 9801, "claude:undo-1"), true);
+    assert.equal(getPaneMode(tab1.id, leaf1.id), "term");
+    assert.equal(getLocalEphemeralAgentViewMode(key1), undefined);
+    assert.equal(autoChatSwitchController.getState(key1)?.manualTermLock?.programPid, 9801);
+    assert.equal(autoChatSwitchController.getState(key1)?.manualTermLock?.sessionKey, "claude:undo-1");
+
+    // Closed tab must be rejected cleanly
+    closeTab(tab1.id);
+    assert.equal(undoAutoChatSwitchInPane(tab1.id, leaf1.id, key1, 9801, "claude:undo-1"), false);
+
+    // CSS token integrity: EVERY var(--*) in .toast-action-btn blocks must exist in tokens.css (or runtime --ts)
+    const appCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/app.css"), "utf8");
+    const tokensCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/tokens.css"), "utf8");
+    const definedTokens = new Set<string>(["--ts"]);
+    for (const m of tokensCss.matchAll(/(--[a-z0-9-]+)\s*:/gi)) {
+      definedTokens.add(m[1]!);
+    }
+    const toastActionBlocks = appCss.match(/\.toast-action-btn[^{]*\{[^}]*\}/g) ?? [];
+    assert.ok(toastActionBlocks.length >= 3, "app.css must define base, :hover, and :focus-visible rules for .toast-action-btn");
+    const referencedVars: string[] = [];
+    for (const block of toastActionBlocks) {
+      for (const m of block.matchAll(/var\((--[a-z0-9-]+)/gi)) {
+        referencedVars.push(m[1]!);
+      }
+    }
+    assert.ok(referencedVars.length > 0, ".toast-action-btn must use design tokens");
+    for (const token of referencedVars) {
+      assert.equal(
+        definedTokens.has(token),
+        true,
+        `Undefined CSS custom property ${token} referenced in .toast-action-btn (missing from tokens.css)`,
+      );
+    }
   });
 });

@@ -105,6 +105,43 @@ export const syncedUiStateStore = createStore<SyncedUiStateStoreValue>({
   pendingRemoteFocus: null,
 });
 
+/**
+ * In-memory, device-local ephemeral agent view mode overrides (e.g. local one-shot auto-ChatUI
+ * switch or startup-gate defer). Never persisted to localStorage, never written to
+ * `agentViewModes` / `defaultAgentViewMode`, and never broadcast via `PATCH /v1/ui-state`.
+ */
+export const localEphemeralAgentModesStore = createStore<Record<string, "chat" | "term">>({});
+
+export function setLocalEphemeralAgentViewMode(agentKey: string, mode: "chat" | "term"): void {
+  const cleanKey = agentKey.trim();
+  if (!cleanKey) return;
+  localEphemeralAgentModesStore.set((prev) => {
+    if (prev[cleanKey] === mode) return prev;
+    return { ...prev, [cleanKey]: mode };
+  });
+}
+
+export function clearLocalEphemeralAgentViewMode(agentKey?: string): void {
+  if (agentKey === undefined) {
+    if (Object.keys(localEphemeralAgentModesStore.get()).length === 0) return;
+    localEphemeralAgentModesStore.set({});
+    return;
+  }
+  const cleanKey = agentKey.trim();
+  if (!cleanKey) return;
+  localEphemeralAgentModesStore.set((prev) => {
+    if (!(cleanKey in prev)) return prev;
+    const next = { ...prev };
+    delete next[cleanKey];
+    return next;
+  });
+}
+
+export function getLocalEphemeralAgentViewMode(agentKey: string | undefined): "chat" | "term" | undefined {
+  if (!agentKey) return undefined;
+  return localEphemeralAgentModesStore.get()[agentKey.trim()];
+}
+
 let transport: UiStateSyncTransport | null = null;
 let pendingOutboundPatch: SyncedUiStatePatchV1 | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,6 +285,7 @@ export function resetUiStateSyncSession(): void {
   pendingOutboundPatch = null;
   lastServerRev = -1;
   unsupportedServerUrl = null;
+  clearLocalEphemeralAgentViewMode();
   syncedUiStateStore.set((prev) => ({
     ...prev,
     serverSynced: false,
@@ -300,6 +338,12 @@ export function applyRemoteUiState(
   const shouldHydrateFocus =
     !opts?.fromSelfPatchResponse &&
     shouldApplyRemoteFocus(prev.localLastInteractionAt, remote.lastFocus, selfId);
+
+  if (!opts?.fromSelfPatchResponse && remote.agentViewModes) {
+    for (const k of Object.keys(remote.agentViewModes)) {
+      clearLocalEphemeralAgentViewMode(k);
+    }
+  }
 
   syncedUiStateStore.set({
     state: merged,
@@ -372,6 +416,7 @@ export function recordLocalAgentViewMode(
   if (suppressOutboundDepth > 0) return;
   const cleanKey = agentKey.trim();
   if (!cleanKey) return;
+  clearLocalEphemeralAgentViewMode(cleanKey);
   const surfaceMode: AgentSurfaceMode = paneModeToSurfaceMode(paneMode);
   const nowMs = opts?.nowMs ?? Date.now();
   const shouldUpdateDefault = opts?.updateDefault ?? !opts?.isShell;
@@ -502,6 +547,10 @@ export function resolveSyncedAgentPaneMode(
   fallbackMode: "chat" | "term" = "term",
 ): "chat" | "term" {
   if (!canChat) return "term";
+  if (agentKey) {
+    const ephemeral = getLocalEphemeralAgentViewMode(agentKey);
+    if (ephemeral) return ephemeral;
+  }
   const uiState = syncedUiStateStore.get().state;
   if (agentKey && uiState.agentViewModes?.[agentKey]) {
     return surfaceModeToPaneMode(uiState.agentViewModes[agentKey]!);
@@ -526,6 +575,7 @@ export function clearSyncedUiStateForTest(): void {
   lastServerRev = -1;
   unsupportedServerUrl = null;
   suppressOutboundDepth = 0;
+  clearLocalEphemeralAgentViewMode();
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(SYNCED_UI_STATE_STORAGE_KEY);

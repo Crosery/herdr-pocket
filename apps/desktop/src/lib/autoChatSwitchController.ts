@@ -49,6 +49,7 @@ export interface AutoChatEvalInput {
 
 export interface AutoChatManualTermLock {
   programPid: number | null;
+  sessionKey: string | null;
   bareShellEpoch: number;
 }
 
@@ -58,10 +59,12 @@ export interface AutoChatPaneState {
   armedFromBareShell: boolean;
   launchGeneration: number;
   currentProgramPid: number | null;
+  currentSessionKey: string | null;
   armedLaunchGeneration: number | null;
   armedProgramPid: number | null;
-  /** Remembered locked PID across a bare-shell return while the next launch PID is still pending. */
+  /** Remembered locked PID/sessionKey across a bare-shell return while the next launch identity is still pending. */
   pendingUnlockFromPid: number | null;
+  pendingUnlockFromSessionKey: string | null;
   manualTermLock: AutoChatManualTermLock | null;
   autoSwitchedLaunch: {
     launchGeneration: number;
@@ -82,6 +85,7 @@ export type AutoChatDecision =
       action: "switch_to_chat";
       agentKey: string;
       programPid: number | null;
+      sessionKey: string | null;
       armedFromBareShell: true;
       windowVisible: true;
       hasSessionKey: boolean;
@@ -98,6 +102,12 @@ export type AutoChatDecision =
 
 export function normalizeProgramPid(pid: number | null | undefined): number | null {
   return typeof pid === "number" && Number.isFinite(pid) && pid > 0 ? Math.trunc(pid) : null;
+}
+
+export function normalizeSessionKey(sessionKey: string | null | undefined): string | null {
+  if (typeof sessionKey !== "string") return null;
+  const trimmed = sessionKey.trim();
+  return trimmed ? trimmed : null;
 }
 
 /**
@@ -191,7 +201,11 @@ export class AutoChatSwitchController {
     }
   }
 
-  private getOrCreateForManualAction(agentKey: string, pid: number | null): AutoChatPaneState {
+  private getOrCreateForManualAction(
+    agentKey: string,
+    pid: number | null,
+    sessionKey: string | null,
+  ): AutoChatPaneState {
     const existing = this.entries.get(agentKey);
     if (existing) {
       this.touch(agentKey, existing);
@@ -203,9 +217,11 @@ export class AutoChatSwitchController {
       armedFromBareShell: false,
       launchGeneration: 0,
       currentProgramPid: pid,
+      currentSessionKey: sessionKey,
       armedLaunchGeneration: null,
       armedProgramPid: null,
       pendingUnlockFromPid: null,
+      pendingUnlockFromSessionKey: null,
       manualTermLock: null,
       autoSwitchedLaunch: null,
       lastDisarmReason: null,
@@ -227,29 +243,43 @@ export class AutoChatSwitchController {
   /**
    * Records a sticky terminal-view lock for the current agent launch (manual button, `Mod+E`,
    * undo toast, or remote `ui_state` sync to `term`) and disarms any pending auto-switch.
+   * Captures both `programPid` and `sessionKey` so a lock set before PID arrives cannot be
+   * bypassed by transient `exitedToShell` jitter returning the same session with a newly populated PID.
    */
-  recordManualTermLock(agentKey: string, programPid?: number | null): void {
+  recordManualTermLock(
+    agentKey: string,
+    programPid?: number | null,
+    sessionKey?: string | null,
+  ): void {
     const cleanKey = agentKey.trim();
     if (!cleanKey) return;
     const pid = normalizeProgramPid(programPid);
-    const entry = this.getOrCreateForManualAction(cleanKey, pid);
-    const existingSameEpochPid =
+    const cleanSessionKey = normalizeSessionKey(sessionKey);
+    const entry = this.getOrCreateForManualAction(cleanKey, pid, cleanSessionKey);
+    const sameEpochLock =
       entry.manualTermLock && entry.manualTermLock.bareShellEpoch === entry.bareShellEpoch
-        ? entry.manualTermLock.programPid
+        ? entry.manualTermLock
         : null;
-    const resolvedPid = pid ?? entry.currentProgramPid ?? existingSameEpochPid;
+    const resolvedPid = pid ?? entry.currentProgramPid ?? sameEpochLock?.programPid ?? null;
+    const resolvedSessionKey =
+      cleanSessionKey ?? entry.currentSessionKey ?? sameEpochLock?.sessionKey ?? null;
     entry.armedFromBareShell = false;
     entry.armedLaunchGeneration = null;
     entry.armedProgramPid = null;
     entry.autoSwitchedLaunch = null;
     entry.pendingUnlockFromPid = null;
+    entry.pendingUnlockFromSessionKey = null;
     entry.lastDisarmReason = "manual_term_lock";
     entry.manualTermLock = {
       programPid: resolvedPid,
+      sessionKey: resolvedSessionKey,
       bareShellEpoch: entry.bareShellEpoch,
     };
     if (resolvedPid !== null) {
       entry.currentProgramPid = resolvedPid;
+    }
+    if (resolvedSessionKey !== null) {
+      entry.currentSessionKey = resolvedSessionKey;
     }
   }
 
@@ -259,10 +289,15 @@ export class AutoChatSwitchController {
     if (!cleanKey) return;
     const entry = this.entries.get(cleanKey);
     if (!entry) return;
+    if (reason === "window_blurred" && !entry.armedFromBareShell) {
+      return;
+    }
     entry.armedFromBareShell = false;
     entry.armedLaunchGeneration = null;
     entry.armedProgramPid = null;
-    entry.autoSwitchedLaunch = null;
+    if (reason !== "window_blurred") {
+      entry.autoSwitchedLaunch = null;
+    }
     entry.lastDisarmReason = reason;
     this.touch(cleanKey, entry);
   }
@@ -290,6 +325,7 @@ export class AutoChatSwitchController {
     const cleanKey = input.agentKey.trim();
     const windowVisible = isPaneForegroundFocused(input);
     const pid = normalizeProgramPid(input.agent?.programPid);
+    const sessionKey = normalizeSessionKey(input.agent?.sessionKey);
     if (!cleanKey || !input.agent) {
       return {
         action: "none",
@@ -311,9 +347,11 @@ export class AutoChatSwitchController {
           armedFromBareShell: false,
           launchGeneration: 0,
           currentProgramPid: null,
+          currentSessionKey: null,
           armedLaunchGeneration: null,
           armedProgramPid: null,
           pendingUnlockFromPid: null,
+          pendingUnlockFromSessionKey: null,
           manualTermLock: null,
           autoSwitchedLaunch: null,
           lastDisarmReason: null,
@@ -334,9 +372,11 @@ export class AutoChatSwitchController {
         armedFromBareShell: false,
         launchGeneration: 0,
         currentProgramPid: pid,
+        currentSessionKey: sessionKey,
         armedLaunchGeneration: null,
         armedProgramPid: null,
         pendingUnlockFromPid: null,
+        pendingUnlockFromSessionKey: null,
         manualTermLock: null,
         autoSwitchedLaunch: null,
         lastDisarmReason: "cold_start_non_shell",
@@ -363,6 +403,7 @@ export class AutoChatSwitchController {
       entry.armedProgramPid = null;
       entry.autoSwitchedLaunch = null;
       entry.currentProgramPid = null;
+      entry.currentSessionKey = null;
       return {
         action: "none",
         reason: "bare_shell",
@@ -376,34 +417,59 @@ export class AutoChatSwitchController {
     if (pid !== null) {
       entry.currentProgramPid = pid;
     }
-
-    // If a manual lock was created before PID populated in the same bare-shell epoch, adopt the PID.
-    if (
-      entry.manualTermLock &&
-      entry.manualTermLock.programPid === null &&
-      entry.manualTermLock.bareShellEpoch === entry.bareShellEpoch &&
-      pid !== null
-    ) {
-      entry.manualTermLock = {
-        programPid: pid,
-        bareShellEpoch: entry.manualTermLock.bareShellEpoch,
-      };
+    if (sessionKey !== null) {
+      entry.currentSessionKey = sessionKey;
     }
 
-    // Guard against transient exitedToShell + temporary null-PID flicker returning to the same locked PID.
+    // Adopt PID / sessionKey into an active same-epoch lock if they populate after the lock was created.
+    if (entry.manualTermLock && entry.manualTermLock.bareShellEpoch === entry.bareShellEpoch) {
+      const nextLockPid = entry.manualTermLock.programPid ?? pid;
+      const nextLockSession = entry.manualTermLock.sessionKey ?? sessionKey;
+      if (
+        nextLockPid !== entry.manualTermLock.programPid ||
+        nextLockSession !== entry.manualTermLock.sessionKey
+      ) {
+        entry.manualTermLock = {
+          programPid: nextLockPid,
+          sessionKey: nextLockSession,
+          bareShellEpoch: entry.manualTermLock.bareShellEpoch,
+        };
+      }
+    }
+
+    // Guard against transient exitedToShell + temporary null-PID / null-sessionKey flicker returning to the same locked launch.
     if (entry.pendingUnlockFromPid !== null && pid !== null) {
       if (pid === entry.pendingUnlockFromPid) {
         entry.manualTermLock = {
           programPid: pid,
+          sessionKey: sessionKey ?? entry.pendingUnlockFromSessionKey,
           bareShellEpoch: entry.bareShellEpoch,
         };
         entry.pendingUnlockFromPid = null;
+        entry.pendingUnlockFromSessionKey = null;
         entry.armedFromBareShell = false;
         entry.armedLaunchGeneration = null;
         entry.armedProgramPid = null;
         entry.lastDisarmReason = "manual_term_lock_same_pid";
       } else {
         entry.pendingUnlockFromPid = null;
+      }
+    }
+    if (entry.pendingUnlockFromSessionKey !== null && sessionKey !== null) {
+      if (sessionKey === entry.pendingUnlockFromSessionKey) {
+        entry.manualTermLock = {
+          programPid: pid ?? entry.currentProgramPid,
+          sessionKey,
+          bareShellEpoch: entry.bareShellEpoch,
+        };
+        entry.pendingUnlockFromPid = null;
+        entry.pendingUnlockFromSessionKey = null;
+        entry.armedFromBareShell = false;
+        entry.armedLaunchGeneration = null;
+        entry.armedProgramPid = null;
+        entry.lastDisarmReason = "manual_term_lock_same_session";
+      } else {
+        entry.pendingUnlockFromSessionKey = null;
       }
     }
 
@@ -417,15 +483,21 @@ export class AutoChatSwitchController {
       if (entry.manualTermLock) {
         const returnedToShell = entry.bareShellEpoch > entry.manualTermLock.bareShellEpoch;
         const lockedPid = entry.manualTermLock.programPid;
+        const lockedSession = entry.manualTermLock.sessionKey;
         const samePidAsLocked = lockedPid !== null && pid !== null && pid === lockedPid;
-        if (!returnedToShell || samePidAsLocked) {
+        const sameSessionAsLocked =
+          lockedSession !== null && sessionKey !== null && sessionKey === lockedSession;
+        if (!returnedToShell || samePidAsLocked || sameSessionAsLocked) {
           lockedForThisLaunch = true;
+          entry.manualTermLock = {
+            programPid: pid ?? lockedPid,
+            sessionKey: sessionKey ?? lockedSession,
+            bareShellEpoch: entry.bareShellEpoch,
+          };
         } else {
-          if (lockedPid !== null && pid === null) {
-            entry.pendingUnlockFromPid = lockedPid;
-          } else {
-            entry.pendingUnlockFromPid = null;
-          }
+          entry.pendingUnlockFromPid = lockedPid !== null && pid === null ? lockedPid : null;
+          entry.pendingUnlockFromSessionKey =
+            lockedSession !== null && sessionKey === null ? lockedSession : null;
           entry.manualTermLock = null;
         }
       }
@@ -526,19 +598,8 @@ export class AutoChatSwitchController {
       entry.armedProgramPid = pid;
     }
 
-    const ready = isAgentDeterministicallyReadyForAutoChat(input.agent);
-    if (!ready) {
-      return {
-        action: "none",
-        reason: "not_deterministically_ready",
-        armedFromBareShell: true,
-        windowVisible,
-        programPid: pid ?? entry.armedProgramPid,
-      };
-    }
-
     if (!windowVisible) {
-      // Disarm if readiness occurs while hidden/unfocused so returning later never causes a delayed hijack.
+      // Disarm immediately if pane/window leaves foreground while armed so returning later never causes a delayed hijack.
       entry.armedFromBareShell = false;
       entry.armedLaunchGeneration = null;
       entry.armedProgramPid = null;
@@ -548,6 +609,17 @@ export class AutoChatSwitchController {
         reason: "window_not_foreground",
         armedFromBareShell: false,
         windowVisible: false,
+        programPid: pid ?? entry.armedProgramPid,
+      };
+    }
+
+    const ready = isAgentDeterministicallyReadyForAutoChat(input.agent);
+    if (!ready) {
+      return {
+        action: "none",
+        reason: "not_deterministically_ready",
+        armedFromBareShell: true,
+        windowVisible,
         programPid: pid ?? entry.armedProgramPid,
       };
     }
@@ -576,9 +648,10 @@ export class AutoChatSwitchController {
       action: "switch_to_chat",
       agentKey: cleanKey,
       programPid: resolvedPid,
+      sessionKey,
       armedFromBareShell: true,
       windowVisible: true,
-      hasSessionKey: Boolean(input.agent.sessionKey?.trim()),
+      hasSessionKey: Boolean(sessionKey),
       turn: typeof input.agent.turn === "number" ? input.agent.turn : 0,
       harness: input.agent.harness ?? "",
     };
@@ -617,6 +690,36 @@ export function buildAutoChatDeferTelemetry(
     harness: decision.harness,
     programPid: decision.programPid,
     kind: decision.kind,
+  };
+}
+
+/**
+ * Subscribes to `window` `blur` and `document` `visibilitychange` so an armed auto-ChatUI
+ * transition is immediately disarmed the instant the window loses focus or hides.
+ */
+export function attachAutoChatBlurDisarmListeners(
+  agentKey: string,
+  controller: AutoChatSwitchController = autoChatSwitchController,
+  win: Pick<Window, "addEventListener" | "removeEventListener"> | null =
+    typeof window !== "undefined" ? window : null,
+  doc: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null =
+    typeof document !== "undefined" ? document : null,
+): () => void {
+  const cleanKey = agentKey.trim();
+  if (!cleanKey) return () => {};
+  const onBlur = () => {
+    controller.disarm(cleanKey, "window_blurred");
+  };
+  const onVisibilityChange = () => {
+    if (doc && doc.visibilityState !== "visible") {
+      controller.disarm(cleanKey, "window_blurred");
+    }
+  };
+  win?.addEventListener("blur", onBlur);
+  doc?.addEventListener("visibilitychange", onVisibilityChange);
+  return () => {
+    win?.removeEventListener("blur", onBlur);
+    doc?.removeEventListener("visibilitychange", onVisibilityChange);
   };
 }
 

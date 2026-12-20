@@ -102,9 +102,11 @@ import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import {
   AUTO_CHAT_UNDO_TOAST_DURATION_MS,
+  attachAutoChatBlurDisarmListeners,
   autoChatSwitchController,
   buildAutoChatDeferTelemetry,
   buildAutoChatSwitchTelemetry,
+  isBareShellAgent,
   isForegroundWindowFocused,
 } from "../lib/autoChatSwitchController";
 import {
@@ -131,7 +133,10 @@ export {
   shouldSkipTabStripFlip,
 };
 import {
+  clearLocalEphemeralAgentViewMode,
+  localEphemeralAgentModesStore,
   resolveSyncedAgentPaneMode,
+  setLocalEphemeralAgentViewMode,
   syncedUiStateStore,
   withoutOutboundUiStateSync,
 } from "../lib/uiStateSync";
@@ -183,6 +188,7 @@ import {
   toggleBrowserHub,
   togglePanel,
   toggleZoomTabPane,
+  undoAutoChatSwitchInPane,
   unsplitTabToTabs,
   updatePortalTabActive,
   updateWebPane,
@@ -3164,15 +3170,27 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const syncedAgentMode = syncedUiStateStore.use((s) =>
     agentKey ? s.state.agentViewModes?.[agentKey] : undefined,
   );
+  const localEphemeralMode = localEphemeralAgentModesStore.use((m) =>
+    agentKey ? m[agentKey] : undefined,
+  );
   void syncedDefaultMode;
   void syncedAgentMode;
+  void localEphemeralMode;
   const mode = content.kind === "agent" ? resolveAgentMode(content.mode, agent) : undefined;
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
   const autoSwitchToChat = useClientConfig().terminal.autoSwitchToChat;
 
   useEffect(() => {
+    if (!isAgentPane || !agentKey) return;
+    return attachAutoChatBlurDisarmListeners(agentKey);
+  }, [agentKey, isAgentPane]);
+
+  useEffect(() => {
     if (!isAgentPane || !agentKey || !agent || !mode) return;
+    if (isBareShellAgent(agent)) {
+      clearLocalEphemeralAgentViewMode(agentKey);
+    }
     const fg = isForegroundWindowFocused();
     const decision = autoChatSwitchController.evaluate({
       agentKey,
@@ -3189,6 +3207,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     if (decision.action === "defer_to_term") {
       logAction("ui", "ui.auto_chat_defer_startup_gate", buildAutoChatDeferTelemetry(decision));
       withoutOutboundUiStateSync(() => {
+        setLocalEphemeralAgentViewMode(decision.agentKey, "term");
         setPaneAgentMode(tabId, leaf.id, "term");
       });
       return;
@@ -3200,6 +3219,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     ) {
       logAction("ui", "ui.auto_chat_switch", buildAutoChatSwitchTelemetry(decision));
       withoutOutboundUiStateSync(() => {
+        setLocalEphemeralAgentViewMode(decision.agentKey, "chat");
         setPaneAgentMode(tabId, leaf.id, "chat");
       });
       toast("已自动切入对话视图", {
@@ -3208,14 +3228,13 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         action: {
           label: "切回终端",
           onClick: () => {
-            autoChatSwitchController.recordManualTermLock(decision.agentKey, decision.programPid);
-            logAction("ui", "ui.mode", {
-              mode: "term",
-              via: "auto_chat_undo_toast",
-              agentKey: decision.agentKey,
-              programPid: decision.programPid,
-            });
-            setPaneAgentMode(tabId, leaf.id, "term");
+            undoAutoChatSwitchInPane(
+              tabId,
+              leaf.id,
+              decision.agentKey,
+              decision.programPid,
+              decision.sessionKey,
+            );
           },
         },
       });
@@ -3229,7 +3248,11 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
       if (m === "chat" && agentRef.current && !canUseChatUi(agentRef.current)) return;
       if (agentKey) {
         if (m === "term") {
-          autoChatSwitchController.recordManualTermLock(agentKey, agentRef.current?.programPid ?? null);
+          autoChatSwitchController.recordManualTermLock(
+            agentKey,
+            agentRef.current?.programPid ?? null,
+            agentRef.current?.sessionKey ?? null,
+          );
         } else {
           autoChatSwitchController.disarm(agentKey, "manual_chat_mode");
         }

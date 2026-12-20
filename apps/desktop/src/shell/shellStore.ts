@@ -13,6 +13,7 @@ import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/brow
 import { logAction } from "../lib/log";
 import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
 import {
+  clearLocalEphemeralAgentViewMode,
   isOutboundUiStateSyncSuppressed,
   recordLocalAgentViewMode,
   recordLocalFocusPosition,
@@ -1618,9 +1619,14 @@ export function setPaneAgentMode(
     }),
   }));
   if (targetAgentKey && !isOutboundUiStateSyncSuppressed()) {
+    clearLocalEphemeralAgentViewMode(targetAgentKey);
     const liveAgent = getAgentByKeyIndex(liveStore.get().agents).get(targetAgentKey);
     if (mode === "term") {
-      autoChatSwitchController.recordManualTermLock(targetAgentKey, liveAgent?.programPid ?? null);
+      autoChatSwitchController.recordManualTermLock(
+        targetAgentKey,
+        liveAgent?.programPid ?? null,
+        liveAgent?.sessionKey ?? null,
+      );
     } else {
       autoChatSwitchController.disarm(targetAgentKey, "manual_chat_mode");
     }
@@ -1630,6 +1636,39 @@ export function setPaneAgentMode(
       });
     }
   }
+}
+
+/**
+ * Safely reverts an automatic ChatUI switch from the one-click undo toast ONLY if `(tabId, paneId)`
+ * still holds `expectedAgentKey`, preventing stale toasts from mutating a closed or retargeted pane.
+ */
+export function undoAutoChatSwitchInPane(
+  tabId: string,
+  paneId: string,
+  expectedAgentKey: string,
+  programPid?: number | null,
+  sessionKey?: string | null,
+): boolean {
+  const s = shellStore.get();
+  const tab = s.tabs.find((t) => t.id === tabId);
+  if (!tab) return false;
+  const leaf = tabLeaves(tab).find((l) => l.id === paneId);
+  if (!leaf || leaf.content.kind !== "agent" || leaf.content.agentKey !== expectedAgentKey) {
+    return false;
+  }
+  autoChatSwitchController.recordManualTermLock(
+    expectedAgentKey,
+    programPid ?? null,
+    sessionKey ?? null,
+  );
+  logAction("ui", "ui.mode", {
+    mode: "term",
+    via: "auto_chat_undo_toast",
+    agentKey: expectedAgentKey,
+    programPid: programPid ?? null,
+  });
+  setPaneAgentMode(tabId, paneId, "term");
+  return true;
 }
 
 export function openFileTab(
@@ -1835,10 +1874,12 @@ export function applySyncedAgentViewModes(
           const desiredPane = surfaceModeToPaneMode(syncedSurface);
           if (desiredPane === "chat" && !canChat(leaf.content.agentKey)) continue;
           const liveAgent = liveByKey.get(leaf.content.agentKey);
+          clearLocalEphemeralAgentViewMode(leaf.content.agentKey);
           if (desiredPane === "term") {
             autoChatSwitchController.recordManualTermLock(
               leaf.content.agentKey,
               liveAgent?.programPid ?? null,
+              liveAgent?.sessionKey ?? null,
             );
           } else {
             autoChatSwitchController.disarm(leaf.content.agentKey, "synced_chat_mode");
