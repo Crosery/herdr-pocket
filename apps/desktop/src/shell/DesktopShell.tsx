@@ -615,7 +615,9 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
 
   useEffect(() => {
     if (remoteHydrationSeq === 0) return;
-    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    const { state, remoteChangedAgentModeKeys } = syncedUiStateStore.get();
+    if (remoteChangedAgentModeKeys.length === 0) return;
+    applySyncedAgentViewModes(state, undefined, { onlyKeys: remoteChangedAgentModeKeys });
   }, [remoteHydrationSeq]);
 
   // The first time agents arrive with nothing open, open the most urgent one, so the work

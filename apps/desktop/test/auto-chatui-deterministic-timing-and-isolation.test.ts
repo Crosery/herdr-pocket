@@ -763,21 +763,25 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
     assert.equal(syncedUiStateStore.get().state.agentViewModes?.[key], "terminal");
     assert.equal(sentPatches.length, 0, "Local ephemeral auto-switch must emit 0 PATCH /v1/ui-state");
 
-    // Incoming remote ui_state broadcast clears local ephemeral override so remote sync wins cleanly
+    // Unchanged remote broadcast (agentViewModes[key] still "terminal") MUST preserve local ephemeral "chat"
     applyRemoteUiState(
       {
         version: 1,
         rev: 20,
         agentViewModes: { [key]: "terminal" },
+        lastFocus: { workbenchMode: "work", selectedAgentKey: "host-a/hc:other", updatedAt: 90_000, sourceDeviceId: "mac-other" },
         updatedAt: 90_000,
       },
       { selfDeviceId: "mac-eph" },
     );
-    applySyncedAgentViewModes(syncedUiStateStore.get().state);
-    assert.equal(getLocalEphemeralAgentViewMode(key), undefined);
-    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "term");
+    assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, []);
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+    });
+    assert.equal(getLocalEphemeralAgentViewMode(key), "chat");
+    assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "chat");
 
-    // Verify defer_to_term also beats synced agentViewModes[key] === "chat" locally with 0 PATCH
+    // Genuine remote value change ("terminal" -> "chat") clears local ephemeral override and applies cleanly
     applyRemoteUiState(
       {
         version: 1,
@@ -787,7 +791,11 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
       },
       { selfDeviceId: "mac-eph" },
     );
-    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, [key]);
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+    });
+    assert.equal(getLocalEphemeralAgentViewMode(key), undefined);
     assert.equal(resolveSyncedAgentPaneMode(key, true, getPaneMode(tab.id, leaf.id), "term"), "chat");
     sentPatches.length = 0;
 
@@ -972,5 +980,162 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
         `Undefined CSS custom property ${token} referenced in .toast-action-btn (missing from tokens.css)`,
       );
     }
+  });
+
+  test("13. [P0 #355] Unrelated ui_state broadcasts & same-rev WS welcome never wipe local ephemeral overrides or spuriously lock armed launches; real remote mode changes still propagate", () => {
+    const k1 = "host-a/hc:sync-diff-1";
+    const k2 = "host-a/hc:sync-diff-2";
+    const kArmed = "host-a/hc:sync-diff-armed";
+
+    const a1Shell = makeAgent({ key: k1, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined, turn: 0 });
+    const a1New = makeAgent({ key: k1, isShell: false, harness: "claude-code", programPid: 6101, sessionKey: "claude:new-6101", turn: 1 });
+    const a2 = makeAgent({ key: k2, isShell: false, harness: "codex", programPid: 6102, sessionKey: "codex:6102", turn: 1 });
+    const armedShell = makeAgent({ key: kArmed, isShell: true, harness: "zsh", programPid: undefined, sessionKey: undefined, turn: 0 });
+    const armedBooting = makeAgent({ key: kArmed, isShell: false, harness: "claude-code", programPid: 6103, sessionKey: undefined, turn: 0 });
+    const armedReady = makeAgent({ key: kArmed, isShell: false, harness: "claude-code", programPid: 6103, sessionKey: "claude:ready-6103", turn: 1 });
+
+    liveStore.set({
+      hasSnapshot: true,
+      agents: { "host-a": [a1Shell, a2, armedShell] },
+      spaces: {},
+    });
+    openAgentTab(k1, "term");
+    openAgentTab(k2, "chat");
+    openAgentTab(kArmed, "term");
+    const t1 = shellStore.get().tabs.find((t) => t.kind === "agent" && t.agentKey === k1)!;
+    const l1 = tabLeaves(t1)[0]!;
+    const t2 = shellStore.get().tabs.find((t) => t.kind === "agent" && t.agentKey === k2)!;
+    const l2 = tabLeaves(t2)[0]!;
+
+    // Seed initial authoritative synced state (rev 10): k1="terminal", k2="chat", kArmed="terminal"
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 10,
+        agentViewModes: { [k1]: "terminal", [k2]: "chat", [kArmed]: "terminal" },
+        updatedAt: 10_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+    });
+
+    // (a) k1: bare shell -> new PID 6101 -> local one-shot switch_to_chat
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(a1Shell)).action, "none");
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [a1New, a2, armedShell] }, spaces: {} });
+    const dec1 = autoChatSwitchController.evaluate(foregroundInput(a1New));
+    assert.equal(dec1.action, "switch_to_chat");
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(k1, "chat");
+      setPaneAgentMode(t1.id, l1.id, "chat");
+    });
+
+    // (b) k2: local defer_to_term against synced agentViewModes[k2] === "chat"
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(k2, "term");
+      setPaneAgentMode(t2.id, l2.id, "term");
+    });
+
+    // (c) kArmed: bare shell -> booting (armedFromBareShell === true, waiting for sessionKey)
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(armedShell)).action, "none");
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [a1New, a2, armedBooting] }, spaces: {} });
+    assert.equal(autoChatSwitchController.evaluate(foregroundInput(armedBooting)).action, "none");
+    assert.equal(autoChatSwitchController.getState(kArmed)?.armedFromBareShell, true);
+    assert.equal(autoChatSwitchController.getState(kArmed)?.manualTermLock, null);
+
+    // Unrelated lastFocus broadcast (rev 11): agentViewModes unchanged for k1, k2, kArmed!
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 11,
+        agentViewModes: { [k1]: "terminal", [k2]: "chat", [kArmed]: "terminal" },
+        lastFocus: { workbenchMode: "work", selectedAgentKey: "host-a/hc:some-other", updatedAt: 11_000, sourceDeviceId: "phone-1" },
+        updatedAt: 11_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, []);
+    // Simulate DesktopShell effect (and even direct call with onlyKeys)
+    assert.equal(
+      applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+        onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+      }),
+      false,
+    );
+
+    // Same-rev WS reconnect welcome (rev 11 again)
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 11,
+        agentViewModes: { [k1]: "terminal", [k2]: "chat", [kArmed]: "terminal" },
+        updatedAt: 11_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, []);
+
+    // Verify (a): k1 stays "chat", ephemeral intact, NO spurious manualTermLock
+    assert.equal(getLocalEphemeralAgentViewMode(k1), "chat");
+    assert.equal(resolveSyncedAgentPaneMode(k1, true, getPaneMode(t1.id, l1.id), "term"), "chat");
+    assert.equal(autoChatSwitchController.getState(k1)?.manualTermLock, null);
+
+    // Verify (b): k2 stays "term", ephemeral intact
+    assert.equal(getLocalEphemeralAgentViewMode(k2), "term");
+    assert.equal(resolveSyncedAgentPaneMode(k2, true, getPaneMode(t2.id, l2.id), "term"), "term");
+
+    // Verify (c): kArmed was NOT spuriously locked and still fires one-shot "chat" once ready!
+    assert.equal(autoChatSwitchController.getState(kArmed)?.manualTermLock, null);
+    assert.equal(autoChatSwitchController.getState(kArmed)?.armedFromBareShell, true);
+    liveStore.set({ hasSnapshot: true, agents: { "host-a": [a1New, a2, armedReady] }, spaces: {} });
+    const decArmed = autoChatSwitchController.evaluate(foregroundInput(armedReady));
+    assert.equal(decArmed.action, "switch_to_chat");
+
+    // Verify (d): genuine remote mode change on k1 ("terminal" -> "chat") and k2 ("chat" -> "terminal") clears ephemeral and propagates!
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 12,
+        agentViewModes: { [k1]: "chat", [k2]: "terminal", [kArmed]: "terminal" },
+        updatedAt: 12_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    assert.deepEqual(
+      [...syncedUiStateStore.get().remoteChangedAgentModeKeys].sort(),
+      [k1, k2].sort(),
+      "Only keys whose agentViewModes value genuinely changed should be reported",
+    );
+    assert.equal(getLocalEphemeralAgentViewMode(k1), undefined);
+    assert.equal(getLocalEphemeralAgentViewMode(k2), undefined);
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+    });
+    assert.equal(resolveSyncedAgentPaneMode(k1, true, getPaneMode(t1.id, l1.id), "term"), "chat");
+    assert.equal(resolveSyncedAgentPaneMode(k2, true, getPaneMode(t2.id, l2.id), "term"), "term");
+    assert.equal(autoChatSwitchController.getState(k2)?.manualTermLock?.programPid, 6102);
+
+    // And a subsequent genuine remote flip on k1 ("chat" -> "terminal") switches k1 back to term and locks it!
+    withoutOutboundUiStateSync(() => {
+      setLocalEphemeralAgentViewMode(k1, "chat");
+    });
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 13,
+        agentViewModes: { [k1]: "terminal", [k2]: "terminal", [kArmed]: "terminal" },
+        updatedAt: 13_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+    assert.deepEqual(syncedUiStateStore.get().remoteChangedAgentModeKeys, [k1]);
+    assert.equal(getLocalEphemeralAgentViewMode(k1), undefined);
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, {
+      onlyKeys: syncedUiStateStore.get().remoteChangedAgentModeKeys,
+    });
+    assert.equal(getPaneMode(t1.id, l1.id), "term");
+    assert.equal(resolveSyncedAgentPaneMode(k1, true, getPaneMode(t1.id, l1.id), "term"), "term");
+    assert.equal(autoChatSwitchController.getState(k1)?.manualTermLock?.programPid, 6101);
   });
 });

@@ -50,6 +50,12 @@ export interface SyncedUiStateStoreValue {
   serverSynced: boolean;
   /** Monotonic counter bumped whenever authoritative remote state arrives from Relay. */
   remoteHydrationSeq: number;
+  /**
+   * Agent keys whose `agentViewModes` value genuinely changed in the most recent authoritative
+   * remote hydration (or cold-start keys without a local ephemeral override). Empty on unrelated
+   * `lastFocus` broadcasts or same-rev WS reconnect `welcome` frames.
+   */
+  remoteChangedAgentModeKeys: readonly string[];
   /** Epoch ms of the most recent local user interaction on this device (0 = fresh boot). */
   localLastInteractionAt: number;
   /** Pending remote focus to hydrate once live agents/spaces snapshot is ready. */
@@ -101,6 +107,7 @@ export const syncedUiStateStore = createStore<SyncedUiStateStoreValue>({
   state: readPersistedSyncedUiState(),
   serverSynced: false,
   remoteHydrationSeq: 0,
+  remoteChangedAgentModeKeys: [],
   localLastInteractionAt: 0,
   pendingRemoteFocus: null,
 });
@@ -289,6 +296,7 @@ export function resetUiStateSyncSession(): void {
   syncedUiStateStore.set((prev) => ({
     ...prev,
     serverSynced: false,
+    remoteChangedAgentModeKeys: [],
     pendingRemoteFocus: null,
   }));
 }
@@ -302,14 +310,14 @@ export function applyRemoteUiState(
   opts?: { fromSelfPatchResponse?: boolean; selfDeviceId?: string | null },
 ): SyncedUiStateV1 {
   const remote = sanitizeSyncedUiState(raw);
+  const prev = syncedUiStateStore.get();
   if (remote.rev > 0 && remote.rev < lastServerRev) {
-    return syncedUiStateStore.get().state;
+    return prev.state;
   }
+  const isSameRevReconnect = prev.serverSynced && remote.rev > 0 && remote.rev === lastServerRev;
   if (remote.rev > lastServerRev) {
     lastServerRev = remote.rev;
   }
-
-  const prev = syncedUiStateStore.get();
   // Merge remote over local acknowledgments so monotonic acks are never downgraded, while letting
   // authoritative remote default/per-agent view modes and remote focus win cleanly.
   const baseForMerge: SyncedUiStateV1 = {
@@ -339,9 +347,17 @@ export function applyRemoteUiState(
     !opts?.fromSelfPatchResponse &&
     shouldApplyRemoteFocus(prev.localLastInteractionAt, remote.lastFocus, selfId);
 
-  if (!opts?.fromSelfPatchResponse && remote.agentViewModes) {
-    for (const k of Object.keys(remote.agentViewModes)) {
-      clearLocalEphemeralAgentViewMode(k);
+  const changedAgentModeKeys: string[] = [];
+  if (!opts?.fromSelfPatchResponse && !isSameRevReconnect && remote.agentViewModes) {
+    const prevModes = prev.state.agentViewModes ?? {};
+    for (const [k, nextSurface] of Object.entries(remote.agentViewModes)) {
+      const prevSurface = prevModes[k];
+      if (nextSurface !== prevSurface) {
+        clearLocalEphemeralAgentViewMode(k);
+        changedAgentModeKeys.push(k);
+      } else if (!prev.serverSynced && !getLocalEphemeralAgentViewMode(k)) {
+        changedAgentModeKeys.push(k);
+      }
     }
   }
 
@@ -351,6 +367,9 @@ export function applyRemoteUiState(
     remoteHydrationSeq: opts?.fromSelfPatchResponse
       ? prev.remoteHydrationSeq
       : prev.remoteHydrationSeq + 1,
+    remoteChangedAgentModeKeys: opts?.fromSelfPatchResponse
+      ? prev.remoteChangedAgentModeKeys
+      : changedAgentModeKeys,
     localLastInteractionAt: prev.localLastInteractionAt,
     pendingRemoteFocus: shouldHydrateFocus ? (remote.lastFocus ?? null) : prev.pendingRemoteFocus,
   });
@@ -587,6 +606,7 @@ export function clearSyncedUiStateForTest(): void {
     state: createEmptySyncedUiState(),
     serverSynced: false,
     remoteHydrationSeq: 0,
+    remoteChangedAgentModeKeys: [],
     localLastInteractionAt: 0,
     pendingRemoteFocus: null,
   });

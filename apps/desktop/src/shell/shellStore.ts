@@ -14,6 +14,7 @@ import { logAction } from "../lib/log";
 import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
 import {
   clearLocalEphemeralAgentViewMode,
+  getLocalEphemeralAgentViewMode,
   isOutboundUiStateSyncSuppressed,
   recordLocalAgentViewMode,
   recordLocalFocusPosition,
@@ -1849,9 +1850,12 @@ export function setWorkbenchMode(mode: WorkbenchMode, opts?: { sync?: boolean })
 export function applySyncedAgentViewModes(
   uiState: SyncedUiStateV1,
   canChatLookup?: (agentKey: string) => boolean,
+  opts?: { onlyKeys?: readonly string[] },
 ): boolean {
   const modes = uiState.agentViewModes;
   if (!modes || Object.keys(modes).length === 0) return false;
+  const onlyKeySet = opts?.onlyKeys !== undefined ? new Set(opts.onlyKeys) : null;
+  if (onlyKeySet && onlyKeySet.size === 0) return false;
   let anyChanged = false;
   const liveByKey = getAgentByKeyIndex(liveStore.get().agents);
   const canChat = (agentKey: string): boolean => {
@@ -1869,20 +1873,23 @@ export function applySyncedAgentViewModes(
         let root = tabRootNode(t);
         for (const leaf of leaves) {
           if (leaf.content.kind !== "agent") continue;
-          const syncedSurface = modes[leaf.content.agentKey];
+          const agentKey = leaf.content.agentKey;
+          if (onlyKeySet && !onlyKeySet.has(agentKey)) continue;
+          // Preserve active local ephemeral overrides unless the key was genuinely cleared by a real remote change.
+          if (getLocalEphemeralAgentViewMode(agentKey) !== undefined) continue;
+          const syncedSurface = modes[agentKey];
           if (!syncedSurface) continue;
           const desiredPane = surfaceModeToPaneMode(syncedSurface);
-          if (desiredPane === "chat" && !canChat(leaf.content.agentKey)) continue;
-          const liveAgent = liveByKey.get(leaf.content.agentKey);
-          clearLocalEphemeralAgentViewMode(leaf.content.agentKey);
+          if (desiredPane === "chat" && !canChat(agentKey)) continue;
+          const liveAgent = liveByKey.get(agentKey);
           if (desiredPane === "term") {
             autoChatSwitchController.recordManualTermLock(
-              leaf.content.agentKey,
+              agentKey,
               liveAgent?.programPid ?? null,
               liveAgent?.sessionKey ?? null,
             );
           } else {
-            autoChatSwitchController.disarm(leaf.content.agentKey, "synced_chat_mode");
+            autoChatSwitchController.disarm(agentKey, "synced_chat_mode");
           }
           if (leaf.content.mode === desiredPane) continue;
           root = updateLeafContent(root, leaf.id, (c) =>
