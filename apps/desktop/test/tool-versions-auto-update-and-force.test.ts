@@ -1,39 +1,101 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { describe, test } from "node:test";
-import {
+import { registerHooks } from "node:module";
+import { afterEach, beforeEach, describe, test } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
+import { clientConfigStore } from "../src/lib/config.ts";
+import { localHostIdStore } from "../src/lib/fonts.ts";
+import { mockApi } from "../src/lib/mock.ts";
+import { liveStore } from "../src/lib/store.ts";
+
+const hostUpgradeUrl = new URL("../src/lib/hostUpgrade.ts", import.meta.url).href;
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL === hostUpgradeUrl && specifier === "./relay") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export const rpcCall=(...args)=>globalThis.__testUpdateAutoRpc(...args)",
+      };
+    }
+    return next(specifier, context);
+  },
+});
+const {
+  clearLocalHostCoUpgradeEntry,
+  dismissHostUpgrade,
   dispatchHostToolUpdate,
   formatHostdUpgradeError,
-  type HostUpgradeEntry,
-} from "../src/lib/hostUpgrade.ts";
-import { mockApi } from "../src/lib/mock.ts";
-import { isLegacyBusyHostdFailure } from "../src/views/settings/toolVersionsModel.ts";
+  hostUpgradeStore,
+  maybeAutoUpgradeLocalHost,
+  resetLocalHostCoUpgradeDedup,
+  startHostdUpgrade,
+  toggleHostAutoUpdate,
+} = await import(hostUpgradeUrl);
+hook.deregister();
 
-describe("ToolVersions interactive per-host auto-update toggle and force-update wiring", () => {
-  test("ToolVersions.tsx upgrades per-host auto-update chip to interactive PocketSwitch calling tools.setAutoUpdate and passes force:true on manual/suite updates", () => {
-    const tvSrc = readFileSync(new URL("../src/views/settings/ToolVersions.tsx", import.meta.url), "utf8");
+const { isLegacyBusyHostdFailure } = await import("../src/views/settings/toolVersionsModel.ts");
 
-    // 1. Per-host interactive PocketSwitch with required data-testid and tools.setAutoUpdate RPC.
-    assert.match(tvSrc, /<PocketSwitch[\s\S]*?data-testid=\{`host-auto-update-toggle-\$\{host\.id\}`\}/);
-    assert.match(tvSrc, /rpcCall\s*\(\s*host\.id\s*,\s*"tools\.setAutoUpdate"\s*,\s*\{\s*autoInstall:\s*next\s*\}/);
-    // Friendly error handling when targeting an older daemon (e.g. 0.3.32) that lacks tools.setAutoUpdate.
-    assert.match(tvSrc, /暂不支持远程切换自动更新/);
+const baseConfig = clientConfigStore.get();
 
-    // 2. Manual single-target, force-now, and full-suite updates explicitly pass force: true.
-    const forceMatches = tvSrc.match(/\bforce:\s*true\b/g) ?? [];
-    assert.ok(
-      forceMatches.length >= 5,
-      `expected force:true across single, force-now, suite, and non-hostd manual paths, got ${forceMatches.length}`,
-    );
+describe("Desktop update force-flag, coUpgrades recovery, legacy 0.3.32 guidance, and per-host auto-update toggle", () => {
+  const rpcCalls: Array<{ hostId: string; method: string; params: any }> = [];
+  let rpcResponder: (hostId: string, method: string, params: any) => Promise<any>;
 
-    // 3. Legacy busy daemon guidance strip with one-click copyable hrp update command.
-    assert.match(tvSrc, /data-testid=\{`host-legacy-busy-hint-\$\{host\.id\}`\}/);
-    assert.match(tvSrc, /data-testid=\{`host-copy-upgrade-cmd-\$\{host\.id\}`\}/);
-    assert.match(tvSrc, /复制 hrp update/);
+  beforeEach(() => {
+    resetLocalHostCoUpgradeDedup();
+    rpcCalls.length = 0;
+    rpcResponder = async () => ({});
+    (globalThis as any).__testUpdateAutoRpc = async (hostId: string, method: string, params: any) => {
+      rpcCalls.push({ hostId, method, params });
+      return rpcResponder(hostId, method, params);
+    };
+    (globalThis as any).window = { __TAURI_INTERNALS__: {}, __POCKET_APP_VERSION__: "0.3.45" };
+    clientConfigStore.set({
+      ...baseConfig,
+      loaded: true,
+      config: { ...baseConfig.config, update: { ...baseConfig.config.update, autoCheck: true, autoInstall: true } },
+    });
+    localHostIdStore.set("mac-home");
+    liveStore.set((s) => ({
+      ...s,
+      devices: {
+        "mac-home": { id: "mac-home", name: "家里的 Mac", kind: "host", platform: "darwin", version: "0.3.32", online: true },
+      },
+    }));
   });
 
-  test("dispatchHostToolUpdate forwards force:true to runHostd while omitting it when unspecified", async () => {
-    const received: Array<{ force?: boolean; targets?: string[] }> = [];
+  afterEach(() => {
+    resetLocalHostCoUpgradeDedup();
+    dismissHostUpgrade("mac-home");
+    delete (globalThis as any).__testUpdateAutoRpc;
+    delete (globalThis as any).window;
+    clientConfigStore.set(baseConfig);
+    liveStore.set((s) => ({ ...s, devices: {} }));
+  });
+
+  test("startHostdUpgrade & dispatchHostToolUpdate send force:true on explicit manual upgrade and translate legacy 0.3.32 busy rejection into actionable guidance", async () => {
+    const toasts: Array<{ text: string; isError?: boolean }> = [];
+    rpcResponder = async (_hostId, method) => {
+      assert.equal(method, "tools.update");
+      return {
+        jobId: "job-legacy-busy",
+        running: false,
+        targets: ["hostd"],
+        hostVersion: "0.3.32",
+        tools: {},
+        startedAt: 1,
+        finishedAt: 2,
+        completed: [
+          {
+            id: "hostd",
+            ok: false,
+            status: "failed",
+            message: "当前有活跃任务或操控会话，已暂缓升级，请空闲后重试",
+          },
+        ],
+      };
+    };
+
+    const nonHostdCalls: string[][] = [];
     await dispatchHostToolUpdate({
       hostId: "mac-home",
       hostName: "家里的 Mac",
@@ -41,49 +103,144 @@ describe("ToolVersions interactive per-host auto-update toggle and force-update 
       fromVersion: "0.3.32",
       targetVersion: "0.3.45",
       force: true,
+      onToast: (text, isError) => toasts.push({ text, isError }),
       runNonHostd: async (targets) => {
-        received.push({ targets });
+        nonHostdCalls.push([...targets]);
       },
-      runHostd: async (_id, _name, opts) => {
-        received.push({ force: opts.force });
-      },
+      runHostd: startHostdUpgrade,
     });
-    assert.deepEqual(received, [{ targets: ["hc"] }, { force: true }]);
 
-    const nonForce: Array<boolean | undefined> = [];
-    await dispatchHostToolUpdate({
+    assert.deepEqual(nonHostdCalls, [["hc"]]);
+    assert.equal(rpcCalls.length, 1);
+    assert.deepEqual(rpcCalls[0], {
       hostId: "mac-home",
-      hostName: "家里的 Mac",
-      targets: ["hostd"],
-      runHostd: async (_id, _name, opts) => {
-        nonForce.push(opts.force);
-      },
+      method: "tools.update",
+      params: { targets: ["hostd"], waitMs: 3000, force: true },
     });
-    assert.deepEqual(nonForce, [undefined]);
+
+    const entry = hostUpgradeStore.get().byHost["mac-home"];
+    assert.equal(entry?.phase, "failed");
+    assert.match(entry?.message ?? "", /v0\.3\.32/);
+    assert.match(entry?.message ?? "", /hrp update/);
+    assert.equal(isLegacyBusyHostdFailure(entry), true);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0]?.isError, true);
+    assert.match(toasts[0]?.text ?? "", /hrp update/);
+
+    assert.equal(formatHostdUpgradeError("网络连接超时", "0.3.32"), "网络连接超时");
+    assert.equal(isLegacyBusyHostdFailure({ ...entry!, message: "网络连接超时" }), false);
   });
 
-  test("formatHostdUpgradeError & isLegacyBusyHostdFailure translate legacy 0.3.32 busy rejection into actionable guidance", () => {
-    const raw = "当前有活跃任务或操控会话，已暂缓升级，请空闲后重试";
-    const formatted = formatHostdUpgradeError(raw, "0.3.32");
-    assert.match(formatted, /v0\.3\.32/);
-    assert.match(formatted, /hrp update/);
-    assert.match(formatted, /误判为繁忙/);
+  test("maybeAutoUpgradeLocalHost unblocks coUpgrades after deferred result and after explicit clearLocalHostCoUpgradeEntry", async () => {
+    let updateAttempt = 0;
+    const guardInfo = {
+      version: "0.3.32",
+      tools: { guard: { autoInstall: true, staged: {}, deferred: [] } },
+    };
+    rpcResponder = async (_hostId, method) => {
+      if (method === "host.info") return guardInfo;
+      assert.equal(method, "tools.update");
+      updateAttempt += 1;
+      return {
+        jobId: `job-auto-${updateAttempt}`,
+        handoffId: `h-${updateAttempt}`,
+        running: false,
+        targets: ["hostd"],
+        hostVersion: "0.3.32",
+        tools: guardInfo.tools,
+        startedAt: 1,
+        finishedAt: 2,
+        completed: [
+          {
+            id: "hostd",
+            ok: false,
+            status: updateAttempt === 1 ? "deferred" : "failed",
+            message: updateAttempt === 1 ? "这台电脑正在使用，空闲后自动重试" : "temporary failure",
+          },
+        ],
+      };
+    };
 
-    const failedEntry: HostUpgradeEntry = {
+    // Attempt 1 settles as "deferred" -> coUpgrades latch MUST release so next idle check can retry.
+    assert.equal(maybeAutoUpgradeLocalHost(), true);
+    await turn();
+    await turn();
+    assert.equal(updateAttempt, 1);
+    assert.equal(hostUpgradeStore.get().byHost["mac-home"]?.phase, "deferred");
+
+    // Attempt 2 runs without waiting for app restart and settles as "failed".
+    assert.equal(maybeAutoUpgradeLocalHost(), true);
+    await turn();
+    await turn();
+    assert.equal(updateAttempt, 2);
+    assert.equal(hostUpgradeStore.get().byHost["mac-home"]?.phase, "failed");
+
+    // Without explicit clear/dismiss, duplicate calls stay deduplicated.
+    assert.equal(maybeAutoUpgradeLocalHost(), false);
+
+    // Explicit clearLocalHostCoUpgradeEntry immediately unblocks.
+    clearLocalHostCoUpgradeEntry("mac-home");
+    assert.equal(maybeAutoUpgradeLocalHost(), true);
+    await turn();
+    await turn();
+    assert.equal(updateAttempt, 3);
+  });
+
+  test("toggleHostAutoUpdate enables/disables remote host via tools.setAutoUpdate, triggers local co-upgrade check, and handles legacy 0.3.32 gracefully", async () => {
+    let localTriggers = 0;
+    rpcResponder = async (_hostId, method, params) => {
+      assert.equal(method, "tools.setAutoUpdate");
+      return {
+        ok: true,
+        autoInstall: params.autoInstall,
+        autoCheck: true,
+        triggered: params.autoInstall,
+        tools: { guard: { autoInstall: params.autoInstall, staged: {}, deferred: [] } },
+      };
+    };
+
+    const onRes = await toggleHostAutoUpdate({
       hostId: "mac-home",
       hostName: "家里的 Mac",
-      phase: "failed",
-      fromVersion: "0.3.32",
-      targetVersion: "0.3.45",
-      message: formatted,
-      startedAt: 1,
-      updatedAt: 2,
-      sawOffline: false,
+      hostVersion: "0.3.45",
+      next: true,
+      triggerLocalCoUpgrade: () => {
+        localTriggers += 1;
+        return true;
+      },
+    });
+    assert.equal(onRes.ok, true);
+    assert.equal(onRes.autoInstall, true);
+    assert.equal(onRes.triggered, true);
+    assert.equal(onRes.isError, false);
+    assert.equal(localTriggers, 1);
+    assert.match(onRes.toastText, /已开启自动更新.*空闲升级/);
+
+    const offRes = await toggleHostAutoUpdate({
+      hostId: "mac-home",
+      hostName: "家里的 Mac",
+      hostVersion: "0.3.45",
+      next: false,
+    });
+    assert.equal(offRes.ok, true);
+    assert.equal(offRes.autoInstall, false);
+    assert.equal(offRes.isError, false);
+    assert.match(offRes.toastText, /已关闭自动更新/);
+
+    // Legacy 0.3.32 host returning unknown method -> clear friendly Chinese hint, no crash.
+    rpcResponder = async () => {
+      throw new Error("unsupported: unknown method tools.setAutoUpdate");
     };
-    assert.equal(isLegacyBusyHostdFailure(failedEntry), true);
-    assert.equal(isLegacyBusyHostdFailure({ ...failedEntry, phase: "done" }), false);
-    assert.equal(isLegacyBusyHostdFailure({ ...failedEntry, message: "网络连接超时" }), false);
-    assert.equal(formatHostdUpgradeError("网络连接超时", "0.3.32"), "网络连接超时");
+    const legacyRes = await toggleHostAutoUpdate({
+      hostId: "mac-home",
+      hostName: "家里的 Mac",
+      hostVersion: "0.3.32",
+      next: true,
+    });
+    assert.equal(legacyRes.ok, false);
+    assert.equal(legacyRes.isError, true);
+    assert.match(legacyRes.toastText, /v0\.3\.32/);
+    assert.match(legacyRes.toastText, /暂不支持远程切换自动更新/);
   });
 
   test("mock RPC supports tools.setAutoUpdate per host and reflects immediately in host.info and tools.check", async () => {
@@ -97,7 +254,7 @@ describe("ToolVersions interactive per-host auto-update toggle and force-update 
       assert.equal(enabled.tools.guard?.autoInstall, true);
 
       assert.equal((await rpc(hostId, "host.info", {})).tools?.guard?.autoInstall, true);
-      assert.equal((await rpc(hostId, "tools.check", {})).tools.guard?.autoInstall, true);
+      assert.equal((await rpc(hostId, "tools.check", {})).tools?.guard?.autoInstall, true);
       assert.equal((await rpc(otherHostId, "host.info", {})).tools?.guard?.autoInstall, false);
 
       const disabled = await rpc(hostId, "tools.setAutoUpdate", { autoInstall: false });

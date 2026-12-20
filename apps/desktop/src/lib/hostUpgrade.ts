@@ -305,6 +305,7 @@ export function dismissHostUpgrade(hostId: string): void {
   if (timer !== undefined) clearTimeout(timer);
   doneClearTimers.delete(hostId);
   toastCallbacks.delete(hostId);
+  clearLocalHostCoUpgradeEntry(hostId);
   patchEntry(hostId, null);
 }
 
@@ -744,6 +745,76 @@ export async function dispatchHostToolUpdate(
 // install on the next link nor remove its reservation for the same host/version.
 const coUpgrades = new Map<string, symbol>();
 
+/** Clears any cached co-upgrade dedup entry for `hostId` (e.g. after dismissal or explicit auto-update toggle). */
+export function clearLocalHostCoUpgradeEntry(hostId: string): void {
+  const prefix = `${hostId}@`;
+  for (const key of [...coUpgrades.keys()]) {
+    if (key.startsWith(prefix)) coUpgrades.delete(key);
+  }
+}
+
+export interface ToggleHostAutoUpdateResult {
+  ok: boolean;
+  autoInstall?: boolean;
+  triggered?: boolean;
+  toastText: string;
+  isError: boolean;
+}
+
+/**
+ * Toggles per-host automatic installation via `tools.setAutoUpdate`, clears stale local co-upgrade
+ * dedup entries when enabling, and returns a clear user-facing toast (including friendly guidance
+ * when targeting an older daemon like 0.3.32 that does not implement the RPC yet).
+ */
+export async function toggleHostAutoUpdate(opts: {
+  hostId: string;
+  hostName: string;
+  hostVersion?: string;
+  next: boolean;
+  rpc?: typeof rpcCall;
+  triggerLocalCoUpgrade?: () => boolean;
+}): Promise<ToggleHostAutoUpdateResult> {
+  const call = opts.rpc ?? rpcCall;
+  try {
+    const res = await call(opts.hostId, "tools.setAutoUpdate", { autoInstall: opts.next }, 10_000);
+    if (res.autoInstall) {
+      clearLocalHostCoUpgradeEntry(opts.hostId);
+      (opts.triggerLocalCoUpgrade ?? maybeAutoUpgradeLocalHost)();
+      return {
+        ok: true,
+        autoInstall: true,
+        triggered: Boolean(res.triggered),
+        toastText: res.triggered
+          ? `${opts.hostName} 已开启自动更新，正在后台空闲升级`
+          : `${opts.hostName} 已开启自动更新（空闲时自动安装新版本）`,
+        isError: false,
+      };
+    }
+    return {
+      ok: true,
+      autoInstall: false,
+      triggered: false,
+      toastText: `${opts.hostName} 已关闭自动更新`,
+      isError: false,
+    };
+  } catch (err) {
+    const raw = (err as Error)?.message || "切换自动更新失败";
+    if (/unknown method|unsupported/i.test(raw)) {
+      const ver = bareVersion(opts.hostVersion);
+      return {
+        ok: false,
+        toastText: `${opts.hostName} 后台版本（${ver ? `v${ver}` : "旧版"}）暂不支持远程切换自动更新，请先升级该电脑后台至最新版`,
+        isError: true,
+      };
+    }
+    return {
+      ok: false,
+      toastText: `${opts.hostName} 切换自动更新失败：${raw}`,
+      isError: true,
+    };
+  }
+}
+
 /** Clears the Desktop <-> co-located hostd co-upgrade deduplication set (called on link teardown / tests). */
 export function resetLocalHostCoUpgradeDedup(): void {
   coUpgrades.clear();
@@ -801,8 +872,14 @@ export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}):
       mode: "automatic",
       tools: info.tools,
     });
+    // If the host deferred because it was busy, release the dedup latch so the next idle event can retry.
+    const settled = hostUpgradeStore.get().byHost[hostId];
+    if (settled?.phase === "deferred" && coUpgrades.get(key) === probe) {
+      coUpgrades.delete(key);
+    }
   }).catch((err) => {
     logger.warn("update", `local hostd co-upgrade skipped: ${(err as Error).message}`);
+    if (coUpgrades.get(key) === probe) coUpgrades.delete(key);
   }).finally(() => {
     if (!dispatched && coUpgrades.get(key) === probe) coUpgrades.delete(key);
   });

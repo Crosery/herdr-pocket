@@ -29,6 +29,7 @@ import {
   hostUpgradeStore,
   isHostUpgradeActive,
   nextHostInventorySeq,
+  toggleHostAutoUpdate,
   type FleetUpdateEntry,
   type FleetUpdateResult,
   type NonHostdToolId,
@@ -444,29 +445,19 @@ function HostToolCard({
     setTogglingAuto(true);
     setOptimisticAutoInstall(next);
     try {
-      const res = await rpcCall(host.id, "tools.setAutoUpdate", { autoInstall: next }, 10_000);
-      setOptimisticAutoInstall(res.autoInstall);
-      void onRefresh(false);
-      if (res.autoInstall) {
-        toast(
-          res.triggered
-            ? `${host.name} 已开启自动更新，正在后台空闲升级`
-            : `${host.name} 已开启自动更新（空闲时自动安装新版本）`,
-        );
+      const outcome = await toggleHostAutoUpdate({
+        hostId: host.id,
+        hostName: host.name,
+        hostVersion: hostVer || host.version,
+        next,
+      });
+      if (outcome.ok && typeof outcome.autoInstall === "boolean") {
+        setOptimisticAutoInstall(outcome.autoInstall);
+        void onRefresh(false);
       } else {
-        toast(`${host.name} 已关闭自动更新`);
+        setOptimisticAutoInstall(null);
       }
-    } catch (err) {
-      setOptimisticAutoInstall(null);
-      const raw = (err as Error)?.message || "切换自动更新失败";
-      if (/unknown method|unsupported/i.test(raw)) {
-        toast(
-          `${host.name} 后台版本（v${hostVer || "旧版"}）暂不支持远程切换自动更新，请先升级该电脑后台至最新版`,
-          true,
-        );
-      } else {
-        toast(`${host.name} 切换自动更新失败：${raw}`, true);
-      }
+      toast(outcome.toastText, outcome.isError);
     } finally {
       setTogglingAuto(false);
     }

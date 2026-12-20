@@ -261,6 +261,27 @@ export function blocksAutomaticUpgrade(root: string, target: string): boolean {
   return previous.to === target && previous.status !== "deferred" && previous.status !== "superseded";
 }
 
+/**
+ * Clears a stale terminal failed/rolled_back watchdog block when a human explicitly re-enables
+ * auto-update, so a previously failed version is never permanently bricked.
+ * Never touches an active `armed` watcher or a pending rollback (`rollbackPid`).
+ */
+export function supersedeTerminalWatchdogBlock(root: string): boolean {
+  try {
+    return withUpdateLock(root, () => {
+      const previous = readWatchdog(root);
+      if (!previous) return false;
+      if (previous.rollbackPid) return false;
+      if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return false;
+      if (previous.status !== "failed" && previous.status !== "rolled_back") return false;
+      writeTicket(root, { ...previous, status: "superseded" });
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 function publishReady(root: string, id: string): void {
   const ready = readyPath(root, id);
   const tmp = `${ready}.${process.pid}`;

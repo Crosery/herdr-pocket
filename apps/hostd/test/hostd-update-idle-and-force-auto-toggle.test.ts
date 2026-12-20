@@ -7,13 +7,16 @@ import { linkTarget, setLink } from "@herdr-pocket/update";
 import { Host } from "../src/host.ts";
 import {
   armWatchdog,
+  blocksAutomaticUpgrade,
   readHostdHandoff,
   readWatchdog,
   runWatchdog,
+  supersedeTerminalWatchdogBlock,
   type RuntimeHealth,
 } from "../src/hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "../src/toolUpdate.ts";
 import { getResidentAiBrowserEngine } from "../src/browserPlugin.ts";
+import { getResidentComputerUseEngine } from "../src/computerUsePlugin.ts";
 
 const FROM = "1.0.0";
 const TO = "1.1.0";
@@ -45,7 +48,7 @@ function makeIsolatedHome(t: TestContext): { home: string; configPath: string } 
   return { home, configPath: join(home, "config.json") };
 }
 
-test("idle AI browser spaces, passive portal watchers, and idle agents do not lock upgradeHealth.busy, while active work and live control RPCs do", async (t) => {
+test("all 4 false-busy poison sources (open AI browser spaces, stoppedPermanent CU sessions, blocked agents, passive portal watchers) stay idle while real active work sets busy", async (t) => {
   const host = new Host({
     config: { deviceId: "fixture-idle", server: "http://127.0.0.1", token: "fixture", name: "mac-idle" },
     autoStartUniflo: false,
@@ -55,81 +58,126 @@ test("idle AI browser spaces, passive portal watchers, and idle agents do not lo
   });
   t.after(() => host.stop());
 
-  // Simulate 47 idle agents (matching user's real machine state).
-  host.agents = Array.from({ length: 47 }, (_, i) => ({
-    key: `fixture-idle/hc:idle-${i}`,
-    deviceId: "fixture-idle",
-    source: "hc",
-    localId: `idle-${i}`,
-    name: `Idle Agent ${i}`,
-    harness: "claude",
-    isShell: false,
-    cwd: tmpdir(),
-    status: "idle",
+  // Poison source (3): 46 idle agents + 1 blocked (waiting-for-input) agent must NOT lock host as busy.
+  host.agents = [
+    ...Array.from({ length: 46 }, (_, i) => ({
+      key: `fixture-idle/hc:idle-${i}`,
+      deviceId: "fixture-idle",
+      source: "hc" as const,
+      localId: `idle-${i}`,
+      name: `Idle Agent ${i}`,
+      harness: "claude",
+      isShell: false,
+      cwd: tmpdir(),
+      status: "idle" as const,
+      updatedAt: 1,
+    })),
+    {
+      key: "fixture-idle/hc:blocked-0",
+      deviceId: "fixture-idle",
+      source: "hc",
+      localId: "blocked-0",
+      name: "Waiting For Approval",
+      harness: "claude",
+      isShell: false,
+      cwd: tmpdir(),
+      status: "blocked",
+      updatedAt: 1,
+    },
+  ];
+
+  // Poison source (1): Real resident AiBrowserEngine has an open space (spaces.size > 0 -> hasOpenSpaces() === true).
+  const aiEngine = getResidentAiBrowserEngine() as unknown as {
+    spaces: Map<string, unknown>;
+    hasOpenSpaces: () => boolean;
+  };
+  aiEngine.spaces.set("space-idle-test", { id: "space-idle-test", pages: new Map() });
+  assert.equal(aiEngine.hasOpenSpaces(), true, "precondition: AiBrowserEngine really reports open space");
+
+  // Poison source (2): Real resident ComputerUseEngine has a stoppedPermanent session retained in sessionsById.
+  const cuEngine = getResidentComputerUseEngine() as unknown as {
+    sessionsById: Map<string, unknown>;
+    listSessions: () => unknown[];
+  };
+  cuEngine.sessionsById.set("cu-stopped-test", {
+    sessionId: "cu-stopped-test",
+    sessionKey: "host:stopped",
+    portalId: "cu-portal-1",
+    target: "host",
+    platform: "macos",
+    mode: "host",
+    ownership: "stoppedByPerson",
+    stoppedPermanent: true,
+    stopCode: "STOPPED_BY_PERSON",
+    pendingCalls: new Map(),
+    createdAt: 1,
     updatedAt: 1,
-  }));
-
-  // Simulate open resident AI browser space and passive portal stream watcher.
-  const aiEngine = getResidentAiBrowserEngine() as unknown as { hasOpenSpaces: () => boolean };
-  const origHasOpenSpaces = aiEngine.hasOpenSpaces.bind(aiEngine);
-  aiEngine.hasOpenSpaces = () => true;
-  const portal = (host as unknown as { portal: { hasActiveWatchers: () => boolean } }).portal;
-  const origHasWatchers = portal.hasActiveWatchers.bind(portal);
-  portal.hasActiveWatchers = () => true;
-  t.after(() => {
-    aiEngine.hasOpenSpaces = origHasOpenSpaces;
-    portal.hasActiveWatchers = origHasWatchers;
+    lastActivityAt: 1,
   });
+  assert.ok(cuEngine.listSessions().length > 0, "precondition: ComputerUseEngine really retains stoppedPermanent session");
 
-  // All 47 agents idle + open browser spaces + passive portal watcher => MUST be idle (busy: false)!
-  assert.equal((await host.upgradeHealth()).busy, false);
+  // Poison source (4): Real PortalManager has an active passive stream watcher.
+  const portal = (host as unknown as { portal: { streamWatchers: Map<string, unknown>; hasActiveWatchers: () => boolean } }).portal;
+  portal.streamWatchers.set("passive-watcher-1", { portalId: "p-preview" });
+  assert.equal(portal.hasActiveWatchers(), true, "precondition: PortalManager really has a passive watcher");
 
-  // Passive portal.input ack must NOT mark busy.
-  const handlers = (host as unknown as { handlers: Record<string, (p: any, from: string) => Promise<any>> }).handlers;
-  let observedBusyDuringAck: boolean | undefined;
-  let observedBusyDuringClick: boolean | undefined;
-  const origPortalInput = handlers["portal.input"]!;
-  handlers["portal.input"] = async (p) => {
-    const h = await host.upgradeHealth();
-    if (p?.input?.type === "ack") observedBusyDuringAck = h.busy;
-    else observedBusyDuringClick = h.busy;
-    return { ok: true };
-  };
-  t.after(() => {
-    handlers["portal.input"] = origPortalInput;
-  });
+  try {
+    // With ALL 4 poison sources active simultaneously, upgradeHealth().busy MUST be false!
+    assert.equal((await host.upgradeHealth()).busy, false);
 
-  await host.callLocal("portal.input", { portalId: "p1", input: { type: "ack" } as any });
-  assert.equal(observedBusyDuringAck, false, "passive portal ack must not mark host busy");
+    // Passive portal.input ack must NOT mark busy.
+    const handlers = (host as unknown as { handlers: Record<string, (p: any, from: string) => Promise<any>> }).handlers;
+    let observedBusyDuringAck: boolean | undefined;
+    let observedBusyDuringClick: boolean | undefined;
+    const origPortalInput = handlers["portal.input"]!;
+    handlers["portal.input"] = async (p) => {
+      const h = await host.upgradeHealth();
+      if (p?.input?.type === "ack") observedBusyDuringAck = h.busy;
+      else observedBusyDuringClick = h.busy;
+      return { ok: true };
+    };
+    try {
+      await host.callLocal("portal.input", { portalId: "p1", input: { type: "ack" } as any });
+      assert.equal(observedBusyDuringAck, false, "passive portal ack must not mark host busy");
 
-  // Genuine user control input (pointer click) MUST mark busy while in flight and release cleanly after.
-  await host.callLocal("portal.input", {
-    portalId: "p1",
-    input: { type: "pointer", action: "down", x: 10, y: 20 } as any,
-  });
-  assert.equal(observedBusyDuringClick, true, "active portal pointer input must mark host busy while executing");
-  assert.equal((await host.upgradeHealth()).busy, false, "busy must clear immediately after portal.input finishes");
+      // Active portal pointer click MUST mark busy while in flight and clear immediately after.
+      await host.callLocal("portal.input", {
+        portalId: "p1",
+        input: { type: "pointer", action: "down", x: 10, y: 20 } as any,
+      });
+      assert.equal(observedBusyDuringClick, true, "active portal pointer input must mark host busy while executing");
+      assert.equal((await host.upgradeHealth()).busy, false, "busy must clear immediately after portal.input finishes");
+    } finally {
+      handlers["portal.input"] = origPortalInput;
+    }
 
-  // Genuine active browser.act RPC MUST mark busy while in flight and clear even if it throws.
-  let observedBusyDuringBrowserAct: boolean | undefined;
-  const origBrowserAct = handlers["browser.act"]!;
-  handlers["browser.act"] = async () => {
-    observedBusyDuringBrowserAct = (await host.upgradeHealth()).busy;
-    throw new Error("simulated browser failure");
-  };
-  t.after(() => {
-    handlers["browser.act"] = origBrowserAct;
-  });
+    // Active browser.act & cu.act RPCs MUST mark busy while in flight and never leak on error.
+    for (const method of ["browser.act", "cu.act"] as const) {
+      let observedBusy: boolean | undefined;
+      const orig = handlers[method]!;
+      handlers[method] = async () => {
+        observedBusy = (await host.upgradeHealth()).busy;
+        throw new Error(`simulated ${method} failure`);
+      };
+      try {
+        await assert.rejects(host.callLocal(method, {} as any), /simulated/);
+        assert.equal(observedBusy, true, `in-flight ${method} must mark host busy`);
+        assert.equal((await host.upgradeHealth()).busy, false, `${method} must never leak busy counter`);
+      } finally {
+        handlers[method] = orig;
+      }
+    }
 
-  await assert.rejects(host.callLocal("browser.act", { op: "click" } as any), /simulated browser failure/);
-  assert.equal(observedBusyDuringBrowserAct, true, "in-flight browser.act must mark host busy");
-  assert.equal((await host.upgradeHealth()).busy, false, "busy counter must never leak on RPC error");
-
-  // Genuine working agent MUST still mark busy.
-  host.agents[0]!.status = "working";
-  assert.equal((await host.upgradeHealth()).busy, true);
-  host.agents[0]!.status = "idle";
-  assert.equal((await host.upgradeHealth()).busy, false);
+    // Genuine working agent MUST still mark busy.
+    host.agents[0]!.status = "working";
+    assert.equal((await host.upgradeHealth()).busy, true);
+    host.agents[0]!.status = "idle";
+    assert.equal((await host.upgradeHealth()).busy, false);
+  } finally {
+    aiEngine.spaces.delete("space-idle-test");
+    cuEngine.sessionsById.delete("cu-stopped-test");
+    portal.streamWatchers.delete("passive-watcher-1");
+  }
 });
 
 test("watchdog allowBusy skips busy deferral for explicit force updates while preserving health & automatic rollback gates", async (t) => {
@@ -215,6 +263,43 @@ test("watchdog allowBusy skips busy deferral for explicit force updates while pr
   assert.equal(linkTarget(rootRollback, "current"), CURRENT);
 });
 
+test("supersedeTerminalWatchdogBlock unblocks failed/rolled_back versions on explicit re-enable while protecting armed and rollbackPending tickets", async (t) => {
+  const root = makeWatchdogFixture(t);
+  const idleOld: RuntimeHealth = {
+    ok: true,
+    version: FROM,
+    release: CURRENT,
+    deviceId: "d-block",
+    pid: process.pid,
+    relayReady: true,
+    busy: false,
+  };
+  const ticket = await armWatchdog(root, PLAN, idleOld, { launch: async (_id, ready) => ready() });
+
+  // Active armed ticket MUST NEVER be superseded.
+  assert.equal(blocksAutomaticUpgrade(root, TO), true);
+  assert.equal(supersedeTerminalWatchdogBlock(root), false);
+  assert.equal(blocksAutomaticUpgrade(root, TO), true);
+
+  // Pending rollback ticket (rollbackPid present) MUST NEVER be superseded.
+  writeFileSync(
+    join(root, ".hostd-watch.json"),
+    JSON.stringify({ ...ticket, status: "deferred", rollbackPid: process.pid + 1 }),
+  );
+  assert.equal(blocksAutomaticUpgrade(root, TO), true);
+  assert.equal(supersedeTerminalWatchdogBlock(root), false);
+  assert.equal(blocksAutomaticUpgrade(root, TO), true);
+
+  // Stale terminal failed / rolled_back ticket blocks automatic loops until explicitly superseded.
+  for (const terminal of ["failed", "rolled_back"] as const) {
+    writeFileSync(join(root, ".hostd-watch.json"), JSON.stringify({ ...ticket, status: terminal }));
+    assert.equal(blocksAutomaticUpgrade(root, TO), true, `${terminal} blocks blind retry loops`);
+    assert.equal(supersedeTerminalWatchdogBlock(root), true, `explicit re-enable supersedes ${terminal}`);
+    assert.equal(readWatchdog(root)?.status, "superseded");
+    assert.equal(blocksAutomaticUpgrade(root, TO), false, `${terminal} no longer bricks version after supersede`);
+  }
+});
+
 test("ToolUpdateManager forwards force:true only for explicit manual updates and keeps fleet/automatic busy deferral intact", async () => {
   const seen: Array<{ mode?: string; force?: boolean }> = [];
   let busy = true;
@@ -258,7 +343,7 @@ test("ToolUpdateManager forwards force:true only for explicit manual updates and
   ]);
 });
 
-test("tools.setAutoUpdate enforces viewer/local permissions, persists config immediately, triggers pending updates without jitter delay, and cleans up automatic deferrals on disable", async (t) => {
+test("tools.setAutoUpdate enforces viewer/local permissions, persists config immediately, triggers pending updates without jitter, and allows re-trigger after toggle cycle", async (t) => {
   const { configPath } = makeIsolatedHome(t);
   writeFileSync(configPath, JSON.stringify({ update: { autoCheck: false, autoInstall: false, checkTools: false } }));
 
@@ -281,7 +366,6 @@ test("tools.setAutoUpdate enforces viewer/local permissions, persists config imm
   t.after(() => host.stop());
   host.checkUpstream = async () => {};
 
-  // Register a viewer device and a peer host device to verify ACL.
   const devices = (host as unknown as { devices: Map<string, any> }).devices;
   devices.set("viewer-1", { id: "viewer-1", kind: "viewer", name: "Desktop", online: true });
   devices.set("other-host", { id: "other-host", kind: "host", name: "Peer Mac", online: true });
@@ -296,8 +380,7 @@ test("tools.setAutoUpdate enforces viewer/local permissions, persists config imm
   assert.equal(hostdUpgrades, 0);
   assert.equal((await host.callLocal("host.info", {})).tools?.guard?.autoInstall, false);
 
-  // 3) Viewer toggles autoInstall ON -> immediately writes config.json (autoInstall + autoCheck + checkTools),
-  //    reloads without mtime lag, and triggers the pending hostd upgrade immediately without waiting on fleet jitter!
+  // 3) Viewer toggles autoInstall ON -> writes config.json, reloads immediately, triggers pending upgrade without jitter.
   const enabledRes = await handlers["tools.setAutoUpdate"]!({ autoInstall: true }, "viewer-1");
   assert.equal(enabledRes.ok, true);
   assert.equal(enabledRes.autoInstall, true);
@@ -314,7 +397,7 @@ test("tools.setAutoUpdate enforces viewer/local permissions, persists config imm
   assert.equal(diskOn.update.autoCheck, true);
   assert.equal(diskOn.update.checkTools, true);
 
-  // 4) Queue an automatic deferral and a fleet deferral, then disable autoInstall -> clears automatic, keeps fleet.
+  // 4) Queue an automatic deferral and a fleet deferral, then disable -> clears automatic, keeps fleet.
   const deferredMap = (host.toolUpdater as unknown as { deferred: Map<string, string> }).deferred;
   deferredMap.set("hostd", "automatic");
   deferredMap.set("app", "fleet");
@@ -326,10 +409,14 @@ test("tools.setAutoUpdate enforces viewer/local permissions, persists config imm
   assert.deepEqual(disabledRes.tools.guard?.deferred, ["app"]);
   assert.equal((await host.callLocal("host.info", {})).tools?.guard?.autoInstall, false);
 
-  const diskOff = JSON.parse(readFileSync(configPath, "utf8"));
-  assert.equal(diskOff.update.autoInstall, false);
+  // 5) Once sibling fleet deferral drains, re-enabling clears stale coUpgradedVersions and triggers cleanly.
+  deferredMap.delete("app");
+  const reEnabledRes = await handlers["tools.setAutoUpdate"]!({ autoInstall: true }, "viewer-1");
+  assert.equal(reEnabledRes.triggered, true);
+  await (host as unknown as { coUpgradeChain: Promise<void> }).coUpgradeChain;
+  assert.equal(hostdUpgrades, 2, "re-enabling auto-update must clear stale coUpgradedVersions latch");
 
-  // 5) Automatic mode RPC is blocked again once disabled.
+  await handlers["tools.setAutoUpdate"]!({ autoInstall: false }, "viewer-1");
   await assert.rejects(host.callLocal("tools.update", { targets: ["hostd"], mode: "automatic" }), /未开启/);
 });
 

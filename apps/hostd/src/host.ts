@@ -128,7 +128,7 @@ import {
   runHostActionChain,
 } from "./actionChain/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
-import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
+import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback, supersedeTerminalWatchdogBlock } from "./hostdWatchdog.ts";
 import { installedCoreVersion, ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
@@ -1557,6 +1557,7 @@ export class Host {
       if (!nowAutoInstall) {
         this.toolUpdater.clearDeferredAutomatic();
       } else if (!prevAutoInstall && !opts?.skipAutoTrigger) {
+        this.coUpgradedVersions.clear();
         this.triggerPendingAutoUpdates();
       }
     }
@@ -2769,14 +2770,14 @@ export class Host {
   }
 
   /**
-   * True only when real active work is in flight: active/blocked agents, PTY/send/wake operations,
+   * True only when real active work is in flight: actively working agents, PTY/send/wake operations,
    * active file uploads, or live in-flight browser/CU/portal/ACP/action-chain control RPCs.
-   * Idle resident AI Browser spaces, passive portal preview watchers, and idle/stopped CU sessions
-   * do NOT lock the host as busy.
+   * Idle/blocked (waiting-for-input) agents, idle resident AI Browser spaces, passive portal preview
+   * watchers, and idle/stoppedPermanent CU sessions do NOT lock the host as busy.
    */
   private hasActiveWork(): boolean {
     return this.creatingPtys > 0 || this.sendQueues.size > 0 || this.waking.size > 0 ||
-      this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
+      this.agents.some((agent) => agent.status === "working") ||
       this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.activeControlRpcs > 0;
   }
 
@@ -7978,6 +7979,13 @@ export class Host {
       this.checkSettings({ skipAutoTrigger: true });
       if (!autoInstall) {
         this.toolUpdater.clearDeferredAutomatic();
+      } else {
+        this.coUpgradedVersions.clear();
+        try {
+          supersedeTerminalWatchdogBlock(findLayout().root);
+        } catch {
+          // Non-managed/source checkouts have no local watchdog ticket.
+        }
       }
       const effectiveAutoInstall = this.shouldAutoUpgrade("hostd");
       const triggered = effectiveAutoInstall ? this.triggerPendingAutoUpdates() : false;
