@@ -855,7 +855,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} aria-hidden="true">
                 {dsFooter.phaseKind === "error" ? (
                   <AlertCircle size={13} />
-                ) : isPureThinking ? (
+                ) : isPureThinking || (!hasAnyTool && !hasOnlyNotes) ? (
                   <Brain size={14} />
                 ) : hasOnlyNotes ? (
                   <Info size={13} />

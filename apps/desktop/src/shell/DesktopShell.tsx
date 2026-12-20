@@ -271,10 +271,10 @@ function toggleFocusedAgentMode() {
   const content = focusedLeafOfTab(ref.tab).content;
   if (content.kind !== "agent") return;
   const targetAgent = getAgentByKeyIndex(liveStore.get().agents).get(content.agentKey);
-  const canChat = targetAgent ? canUseChatUi(targetAgent) : true;
+  const canChat = canUseChatUi(targetAgent);
   const cur = resolveSyncedAgentPaneMode(content.agentKey, canChat, content.mode, "term");
   const next = cur === "chat" ? "term" : "chat";
-  if (next === "chat" && !canChat) return;
+  if (next === "chat" && !canUseChatUi(targetAgent)) return;
   if (next === "term") {
     autoChatSwitchController.recordManualTermLock(
       content.agentKey,

@@ -21,6 +21,7 @@ import {
   type AutoChatAgentSnapshot,
   type AutoChatEvalInput,
 } from "../src/lib/autoChatSwitchController.ts";
+import { canUseChatUi } from "../src/shell/agentInfo.ts";
 import { flushLogsNow, logAction, logStore } from "../src/lib/log.ts";
 import { liveStore } from "../src/lib/store.ts";
 import {
@@ -1221,5 +1222,34 @@ describe("Auto-ChatUI deterministic timing, isolation, and anti-hijack controlle
       "none",
       "kRace locked by batched rev 14 must NOT auto-switch when ready",
     );
+  });
+
+  test("15. P0 regression: undefined/disconnected targetAgent fails closed (canUseChatUi(undefined) === false) and shortcut never switches it into ChatUI", () => {
+    const missingKey = "host-a/hc:missing-pane";
+    // Even if historical synced state once recorded "chat", a missing/unloaded agent must fail closed to "term"
+    applyRemoteUiState(
+      {
+        version: 1,
+        rev: 20,
+        agentViewModes: { [missingKey]: "chat" },
+        updatedAt: 20_000,
+      },
+      { selfDeviceId: "mac-local" },
+    );
+
+    assert.equal(canUseChatUi(undefined), false, "canUseChatUi(undefined) must return false");
+    const canChat = canUseChatUi(undefined);
+    const cur = resolveSyncedAgentPaneMode(missingKey, canChat, "term", "term");
+    assert.equal(cur, "term", "missing targetAgent must resolve to term even if remote history says chat");
+    const next = cur === "chat" ? "term" : "chat";
+    assert.equal(next === "chat" && !canUseChatUi(undefined), true, "shortcut must refuse toggling missing pane into chat");
+
+    const desktopShellSrc = readFileSync(resolve(import.meta.dirname, "../src/shell/DesktopShell.tsx"), "utf8");
+    const fnIdx = desktopShellSrc.indexOf("function toggleFocusedAgentMode()");
+    assert.notEqual(fnIdx, -1, "DesktopShell.tsx must define toggleFocusedAgentMode");
+    const fnSlice = desktopShellSrc.slice(fnIdx, fnIdx + 700);
+    assert.match(fnSlice, /const\s+canChat\s*=\s*canUseChatUi\(targetAgent\)/);
+    assert.match(fnSlice, /if\s*\(next === "chat" && !canUseChatUi\(targetAgent\)\)\s*return;/);
+    assert.doesNotMatch(fnSlice, /targetAgent\s*\?\s*canUseChatUi\(targetAgent\)\s*:\s*true/);
   });
 });
