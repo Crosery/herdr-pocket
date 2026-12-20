@@ -61,6 +61,12 @@ import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, f
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import {
+  AssistantInlineExtras,
+  AssistantInlineProseNotice,
+  AssistantOriginChip,
+  isInlineProseNotice,
+} from "../components/AssistantInlineProseNotice";
+import {
   assistantAvatarStore,
   deriveCompanionExpression,
   deriveCompanionMood,
@@ -118,6 +124,7 @@ import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfe
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch,
+  ackAssistantIncident,
   assistantActionError,
   assistantConfigStore,
   assistantMemoryStore,
@@ -2795,6 +2802,23 @@ const AssistantBubble = memo(function AssistantBubble({
 
   if (item.notice) {
     const n = item.notice;
+    if (isInlineProseNotice(n)) {
+      return (
+        <AssistantInlineProseNotice
+          notice={n}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={async (incidentKey) => {
+            try {
+              await ackAssistantIncident(incidentKey, "app");
+            } catch (e) {
+              onError(e);
+            }
+          }}
+        />
+      );
+    }
     const vis = noticeBadgeVisual(n);
     return (
       <div className="bubble-row assistant is-card">
@@ -2833,6 +2857,7 @@ const AssistantBubble = memo(function AssistantBubble({
   const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
+      {item.origin ? <AssistantOriginChip origin={item.origin} /> : null}
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
@@ -2860,6 +2885,23 @@ const AssistantBubble = memo(function AssistantBubble({
             </div>
           )}
         </div>
+      ) : null}
+      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
+        <AssistantInlineExtras
+          anchors={item.anchors}
+          collapsibleDetails={item.collapsibleDetails}
+          actions={item.actions}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={async (incidentKey) => {
+            try {
+              await ackAssistantIncident(incidentKey, "app");
+            } catch (e) {
+              onError(e);
+            }
+          }}
+        />
       ) : null}
       {activeTurn ? (
         hasProgress ? null : (

@@ -24,6 +24,7 @@ import {
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantOriginChannel,
   type AssistantOnboardingPatch,
   type AssistantSourceDeviceHint,
   type AssistantSubAssistantConfig,
@@ -1240,6 +1241,40 @@ export async function decideAssistantAction(id: string, decision: "confirm" | "c
     body: { decision },
   });
   upsertAssistantItem(r.item);
+}
+
+/** Acknowledges an urgent incident (Ack-Stop), immediately updating local UI and halting relay escalations. */
+export async function ackAssistantIncident(
+  incidentKey: string,
+  channel: AssistantOriginChannel = "app",
+): Promise<void> {
+  const cleanKey = incidentKey.trim();
+  if (!cleanKey) return;
+  const nowTs = Date.now();
+  assistantStore.set((prev) => ({
+    ...prev,
+    items: prev.items.map((it) => {
+      if (!it.notice) return it;
+      if (it.notice.incidentKey !== cleanKey && it.notice.dedupKey !== cleanKey && it.notice.id !== cleanKey) {
+        return it;
+      }
+      return {
+        ...it,
+        notice: {
+          ...it.notice,
+          acknowledged: true,
+          acknowledgedAt: nowTs,
+          acknowledgedBy: "Herdr Pocket",
+        },
+      };
+    }),
+  }));
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) return;
+  await assistantApi("/v1/assistant/incidents/ack", {
+    method: "POST",
+    body: { incidentKey: cleanKey, channel },
+  });
 }
 
 export async function clearAssistantThread(): Promise<void> {

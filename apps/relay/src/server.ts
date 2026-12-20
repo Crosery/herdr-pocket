@@ -18,6 +18,7 @@ import {
   isPairCode,
   joinLink,
   normalizeLiveAvatarRigConfig,
+  normalizeOriginChannel,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
@@ -569,13 +570,25 @@ export class Relay {
           // Ignore concurrent rev conflict; next read still enriches live state from secret store.
         }
       },
-      askAssistant: (req) =>
-        this.assistant.askFromChannel({
-          channel: req.channelLabel,
-          senderLabel: req.senderOpenId.slice(-8),
+      askAssistant: async (req) => {
+        const res = await this.assistant.ingestChannelMessage({
           text: req.text,
-          connectorId: req.connectorId,
-        }),
+          origin: req.origin ?? {
+            channel: "feishu",
+            chatType: req.isGroup ? "group" : "dm",
+            sender: req.senderOpenId.slice(-8),
+            senderId: req.senderOpenId,
+            threadId: req.chatId,
+            ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+            connectorId: req.connectorId,
+            channelLabel: req.channelLabel,
+            direction: "inbound",
+          },
+          senderRole: "owner",
+          isMentioned: true,
+        });
+        return res.reply;
+      },
       onStateChanged: () => {
         if (!this.closing) {
           this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" });
@@ -584,6 +597,18 @@ export class Relay {
       onEvent: (level, msg, data) => {
         this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) });
       },
+    });
+    this.assistant.registerOutboundAdapter("feishu", async (payload) => {
+      if (payload.threadId || payload.replyToMessageId) {
+        return this.feishuBridge.sendOutbound({
+          text: payload.plainText,
+          threadId: payload.threadId,
+          replyToMessageId: payload.replyToMessageId,
+          chatType: payload.chatType,
+        });
+      }
+      const sent = await this.feishuBridge.sendProactiveToOwners(payload.plainText);
+      return sent > 0 ? { ok: true } : { ok: false, error: "feishu_owner_not_connected" };
     });
     this.feishuBridge.sync(this.eff.connectors);
   }
@@ -2297,6 +2322,20 @@ export class Relay {
     if (req.method === "DELETE" && path === "/v1/assistant/thread") {
       this.assistant.clear();
       sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/incidents/ack") {
+      const body = (await readJson(req)) as { incidentKey?: string; channel?: string; actor?: string } | null;
+      const incidentKey = typeof body?.incidentKey === "string" ? body.incidentKey.trim() : "";
+      if (!incidentKey) {
+        sendError(res, 400, "bad_request", "missing incidentKey");
+        return;
+      }
+      const result = this.assistant.acknowledgeIncident(incidentKey, {
+        channel: normalizeOriginChannel(body?.channel ?? "app"),
+        actor: typeof body?.actor === "string" && body.actor.trim() ? body.actor.trim() : auth === "admin" ? "admin" : auth.name,
+      });
+      sendJson(res, 200, { ok: true, ...result });
       return;
     }
     if (req.method === "GET" && path === "/v1/assistant/side-audit") {

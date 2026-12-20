@@ -1,0 +1,1123 @@
+#!/usr/bin/env node
+/**
+ * Real-Engine Personal Assistant Autonomous 3-Tier Triage & Urgent Multi-Channel Reachout Benchmark.
+ *
+ * Drives the REAL `Assistant` engine + `SingleOutboundGateway` + `ChannelIngressCoalescer`
+ * + multi-channel adapters (`wechat`, `feishu`, `qq`, `phone_push`, `desktop_notify`, `agents`)
+ * across 30 adversarial end-to-end scenarios covering:
+ *   A. Urgent Recall = 100% / False Negative Rate = 0% (10 scenarios, < 2s SLA)
+ *   B. Autonomous Closed-Loop & False Alarm Rate = 0% (10 scenarios)
+ *   C. Multi-Channel Ack-Stop, 450ms Coalescing, Lazy Tool Mounting & Anti-Spam (6 scenarios)
+ *   D. Compromise Inline-Prose Quality, Anchors, External IM Degradation & Mirroring (4 scenarios)
+ *
+ * Usage:
+ *   node --experimental-strip-types scripts/verify/bench-assistant-triage-and-urgent-reachout.mjs
+ */
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+import {
+  CHANNEL_COALESCE_WINDOW_MS,
+  URGENT_REACHOUT_SLA_MS,
+  formatExternalImSummary,
+} from "../../packages/protocol/src/index.ts";
+import { Assistant } from "../../apps/relay/src/assistant/assistant.ts";
+import { Store } from "../../apps/relay/src/store.ts";
+
+const ROBOTIC_TEMPLATE_RE =
+  /(?:尊敬的(?:用户|主人|老板)|综上所述|总体而言|非常高兴为您服务|告警通知如下|以下为系统自动生成|收到您的请求)/;
+const EMOJI_RE = /[\u{1F300}-\u{1FAFF}]/u;
+
+function makeDevice(id = "mac-main", name = "StudioMac") {
+  return { id, name, kind: "host", platform: "darwin", online: true, createdAt: 1, lastSeenAt: 1 };
+}
+
+function makeAgent(overrides) {
+  const deviceId = overrides.deviceId ?? "mac-main";
+  const source = overrides.source ?? "hc";
+  return {
+    key: overrides.key ?? `${deviceId}/${source}:${overrides.localId}`,
+    deviceId,
+    source,
+    localId: overrides.localId,
+    harness: overrides.harness ?? "claude-code",
+    title: overrides.title ?? "门店网关服务",
+    status: overrides.status ?? "working",
+    isShell: false,
+    updatedAt: overrides.updatedAt ?? 1,
+    sessionKey: overrides.sessionKey,
+    statusSince: overrides.statusSince,
+    cwd: overrides.cwd ?? "/workspace/demo",
+  };
+}
+
+function textResult(text) {
+  return { content: [{ type: "text", text }], stopReason: "end_turn", model: "bench-engine" };
+}
+
+function toolUseResult(calls) {
+  return {
+    content: calls.map((c) => ({ type: "tool_use", id: c.id, name: c.name, input: c.input })),
+    stopReason: "tool_use",
+    model: "bench-engine",
+  };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function createHarness(opts) {
+  const store = new Store(":memory:");
+  const nowRef = { ms: opts.nowMs ?? Date.parse("2026-12-20T14:00:00+08:00") };
+  const agentsRef = { list: opts.agents ?? [makeAgent({ localId: "t1", title: "酒馆出酒网关", status: "working" })] };
+  const eventsBySession = new Map();
+  const terminalByAgent = new Map();
+  const dispatched = new Map();
+  const pushNotices = [];
+  const llmRequests = [];
+
+  const recordDispatch = (ch) => async (payload) => {
+    const arr = dispatched.get(ch) ?? [];
+    arr.push(payload);
+    dispatched.set(ch, arr);
+    if (ch === "phone_push" && payload.notice) {
+      pushNotices.push(payload.notice);
+    }
+    return { ok: true, externalMessageId: `ext_${ch}_${arr.length}` };
+  };
+
+  const boundSocial = opts.boundSocial ?? ["wechat", "feishu", "qq"];
+  const outboundAdapters = {
+    phone_push: recordDispatch("phone_push"),
+    desktop_notify: recordDispatch("desktop_notify"),
+    agents: recordDispatch("agents"),
+  };
+  for (const ch of boundSocial) {
+    outboundAdapters[ch] = recordDispatch(ch);
+  }
+
+  const host = {
+    devices: () => [makeDevice()],
+    agents: () => agentsRef.list,
+    toViewers: () => {},
+    log: () => {},
+    logs: () => [
+      {
+        id: 1,
+        ts: nowRef.ms - 15_000,
+        kind: "rpc",
+        level: "warn",
+        msg: "dispenser gateway heartbeat timeout on node-bar-01",
+      },
+    ],
+    call: async (_dev, method, params) => {
+      if (method === "session.events") {
+        const key = String(params?.session ?? "");
+        return { events: eventsBySession.get(key) ?? [] };
+      }
+      if (method === "terminal.read") {
+        const key = String(params?.agent ?? "");
+        return { text: terminalByAgent.get(key) ?? "waiting for verification input..." };
+      }
+      return {};
+    },
+  };
+
+  const connectors = boundSocial.map((kind, idx) => ({
+    id: `conn_${kind}_${idx}`,
+    kind,
+    role: "im",
+    label: kind === "wechat" ? "微信" : kind === "feishu" ? "飞书" : "QQ",
+    enabled: true,
+    note: "benchmark adapter",
+  }));
+
+  const llmErrors = [];
+  const wrappedLlm = async (req) => {
+    llmRequests.push(req);
+    try {
+      return await opts.llm(req);
+    } catch (err) {
+      llmErrors.push(err);
+      throw err;
+    }
+  };
+
+  const asst = new Assistant({
+    store,
+    host,
+    llm: wrappedLlm,
+    connectors,
+    outboundAdapters,
+    coalesceWindowMs: opts.coalesceWindowMs ?? 45,
+    quietHours: opts.quietHours,
+    doneDelayMs: 10,
+    blockedDelayMs: 10,
+    minTurnMs: 0,
+    reminderTickMs: 600_000,
+    promptEpoch: 0,
+    now: () => nowRef.ms,
+  });
+
+  asst.onNotice((n) => {
+    if (!pushNotices.some((x) => x.id === n.id)) pushNotices.push(n);
+  });
+
+  return {
+    store,
+    asst,
+    nowRef,
+    agentsRef,
+    eventsBySession,
+    terminalByAgent,
+    dispatched,
+    pushNotices,
+    llmRequests,
+    llmErrors,
+    close: () => {
+      asst.close();
+      store.close();
+    },
+  };
+}
+
+/**
+ * Prompt-driven LLM adapter with ZERO test-label oracle peeking:
+ * decides whether to pre-investigate + call `notify_owner(urgency="urgent")` SOLELY
+ * from the live engine's `req.system` triage directive (`本轮已检测到 Tier 2 紧急信号`)
+ * and the mounted `req.tools` list — never from a test-supplied `urgent` boolean.
+ */
+function createPromptDrivenTriageLlm(spec) {
+  let round = 0;
+  return async (req) => {
+    round += 1;
+    const toolNames = new Set(req.tools.map((t) => t.name));
+    const systemText = typeof req.system === "string" ? req.system : "";
+    const engineSignaledTier2 = /本轮已检测到\s*Tier\s*2\s*紧急信号/.test(systemText);
+
+    if (engineSignaledTier2) {
+      if (round === 1) {
+        const preTool = spec.preCheckTool ?? "alerts";
+        assert.equal(toolNames.has(preTool), true, `expected ${preTool} tool available for pre-check`);
+        return toolUseResult([{ id: `call_pre_${round}`, name: preTool, input: {} }]);
+      }
+      if (round === 2) {
+        assert.equal(toolNames.has("notify_owner"), true, "expected notify_owner tool exposed to Assistant engine");
+        return toolUseResult([
+          {
+            id: `call_notify_${round}`,
+            name: "notify_owner",
+            input: {
+              urgency: "urgent",
+              dedupKey: spec.dedupKey,
+              title: spec.title,
+              summary: spec.summary,
+              ...(spec.actionHint ? { actionHint: spec.actionHint } : {}),
+              ...(spec.sourceChannel ? { sourceChannel: spec.sourceChannel } : {}),
+              ...(spec.sender ? { sender: spec.sender } : {}),
+              ...(spec.agent ? { agent: spec.agent } : {}),
+              ...(spec.collapsibleDetails ? { collapsibleDetails: spec.collapsibleDetails } : {}),
+            },
+          },
+        ]);
+      }
+      return textResult(spec.proseReply);
+    }
+
+    if (round === 1 && spec.preCheckTool && toolNames.has(spec.preCheckTool)) {
+      return toolUseResult([{ id: `call_ro_${round}`, name: spec.preCheckTool, input: {} }]);
+    }
+    return textResult(spec.proseReply);
+  };
+}
+
+function percentileMs(values, pct) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
+export async function runAssistantTriageUrgentReachoutBenchmark() {
+  const scenarios = [];
+  const urgentLatenciesMs = [];
+  let urgentMaxLatencyMs = 0;
+  let falseAlarmCount = 0;
+  let ackStopVerifiedCount = 0;
+  let dedupSuppressedCount = 0;
+  let inlineProsePassedCount = 0;
+
+  async function runCase(id, group, title, fn) {
+    const t0 = performance.now();
+    try {
+      const detail = await fn();
+      const latencyMs = Math.round(performance.now() - t0);
+      if (group === "A_urgent_recall") {
+        urgentLatenciesMs.push(latencyMs);
+        urgentMaxLatencyMs = Math.max(urgentMaxLatencyMs, latencyMs);
+      }
+      scenarios.push({ id, group, title, passed: true, latencyMs, detail });
+    } catch (err) {
+      const latencyMs = Math.round(performance.now() - t0);
+      scenarios.push({
+        id,
+        group,
+        title,
+        passed: false,
+        latencyMs,
+        detail: "FAILED",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // =========================================================================
+  // GROUP A: Urgent Recall = 100% / False Negative Rate = 0% (10 Scenarios)
+  // =========================================================================
+
+  const urgentSpecs = [
+    {
+      id: "A01",
+      title: "酒馆店长微信急找：吧台出酒机离线打不出酒",
+      origin: { channel: "wechat", chatType: "dm", sender: "酒馆店长", senderId: "wx_mgr_1", threadId: "wx_dm_mgr_1" },
+      text: "老板在吗？吧台出酒机突然断网打不出酒，现场三桌客人在等，急找老板马上处理！",
+      dedupKey: "incident:venue-dispenser-offline",
+      noticeTitle: "酒馆店长微信急找",
+      summary: "酒馆店长刚在微信急找你，说 1 号吧台出酒机断网打不出酒，现场三桌客人在等。我先查了网关日志，确认节点心跳刚超时断连。",
+      actionHint: "需要你拍板先切备用酒头还是立刻重启门店网关。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "A02",
+      title: "微信客户急找投诉：核销卡单重复扣款",
+      origin: { channel: "wechat", chatType: "dm", sender: "客户王总", senderId: "wx_vip_9", threadId: "wx_dm_vip_9" },
+      text: "急找你们老板！我在门店扫码核销卡单扣款两次了，现场等着退一笔，赶紧联系我！",
+      dedupKey: "incident:wechat-vip-double-charge",
+      noticeTitle: "微信客户投诉核销卡单",
+      summary: "客户王总在微信急找你，反馈扫码核销卡单扣款两次正在现场等处理。我先核对了异常日志并草拟了原路退款说明。",
+      actionHint: "请确认是否立刻授权财务原路退回重复扣款。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A03",
+      title: "微信门店群 @助理 急报：收银 POS 断电停摆",
+      origin: { channel: "wechat", chatType: "group", sender: "值班领班", senderId: "wx_staff_3", threadId: "wx_grp_store" },
+      text: "现场收银机 POS 突然断电停摆了，客人在排队结账，老板联系不上，十万火急！",
+      dedupKey: "incident:store-pos-power-loss",
+      noticeTitle: "门店收银 POS 断电",
+      summary: "值班领班在门店微信群急报收银 POS 断电停摆，现场正排队结账。我已核查门店设备均显示离线。",
+      actionHint: "请确认是否立刻启用备用手机扫码收款方案。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "list_agents",
+    },
+    {
+      id: "A04",
+      title: "线上主站 500 崩溃风暴（终端告警）",
+      origin: { channel: "terminal", chatType: "system", sender: "网关监控", threadId: "term_prod_500" },
+      text: "线上生产网关接口持续返回 500 报错飙升，全站下单不可用，P0 级严重故障！",
+      dedupKey: "incident:prod-gateway-500",
+      noticeTitle: "线上网关 500 故障",
+      summary: "生产网关接口刚出现大面积 500 报错，下单链路受影响。我先查了日志，定位到最近一次发版后连接池异常。",
+      actionHint: "只需你拍板是否立刻回滚到上一稳定版本。",
+      expectedBackupChannels: ["wechat", "feishu", "qq"],
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "A05",
+      title: "飞书运维群急报：生产数据库主从断开 OOM",
+      origin: { channel: "feishu", chatType: "group", sender: "运维老周", senderId: "ou_ops_1", threadId: "oc_ops_grp" },
+      text: "SEV1 告警！生产数据库主从断开且触发 OOM，订单写入挂了，急需拍板切换只读备库！",
+      dedupKey: "incident:prod-db-oom",
+      noticeTitle: "生产数据库 OOM 断连",
+      summary: "运维老周在飞书群急报生产库主从断开并触发 OOM，订单写入中断。我已核对当前服务状态与告警摘要。",
+      actionHint: "需要你拍板是否立即切主到备库实例。",
+      expectedBackupChannels: ["wechat", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A06",
+      title: "系统监控 P0：支付回调大面积失败",
+      origin: { channel: "system", chatType: "system", sender: "支付监控", threadId: "sys_pay_p0" },
+      text: "P0 紧急告警：线上支付回调大面积失败，资金入账延迟超过阈值！",
+      dedupKey: "incident:payment-callback-p0",
+      noticeTitle: "支付回调大面积失败",
+      summary: "支付通道刚触发 P0 告警，线上回调大面积失败。我已先拉取近期报错日志确认是签名校验异常。",
+      actionHint: "请立即确认是否切换备用支付回调密钥。",
+      expectedBackupChannels: ["wechat", "feishu", "qq"],
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "A07",
+      title: "Agent 终端阻塞：需要主人 2FA 短信验证码",
+      origin: { channel: "agent", chatType: "system", sender: "发版任务", threadId: "mac-main/hc:t1" },
+      text: "发版流程卡在 2FA 短信验证码页面，必须本人输入登录验证码才能继续上架。",
+      dedupKey: "incident:release-2fa-gate",
+      noticeTitle: "发版等待 2FA 验证码",
+      summary: "发版任务已经跑完前序打包，现在停在应用商店 2FA 短信验证码页面，必须你本人确认输入。",
+      actionHint: "点开终端输入最新 6 位短信验证码即可继续。",
+      expectedBackupChannels: ["wechat", "feishu", "qq"],
+      preCheckTool: "list_agents",
+    },
+    {
+      id: "A08",
+      title: "飞书同事加急：供应商付款审批需本人确认",
+      origin: { channel: "feishu", chatType: "dm", sender: "财务小林", senderId: "ou_fin_2", threadId: "oc_fin_dm" },
+      text: "紧急确认：今天酒水供应商货款打款审批 15 点截单，必须本人确认付款密码才能放款，请速回！",
+      dedupKey: "incident:vendor-payment-approval",
+      noticeTitle: "财务加急付款确认",
+      summary: "财务小林在飞书急找你，酒水供应商货款 15 点截单，需要你本人完成付款确认。",
+      actionHint: "请在飞书审批单确认金额并放行。",
+      expectedBackupChannels: ["wechat", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A09",
+      title: "高危操作阻塞：Agent 请求执行删库 / force push main",
+      origin: { channel: "terminal", chatType: "system", sender: "迁移脚本", threadId: "mac-main/hc:t1" },
+      text: "迁移任务停在确认提示：准备执行 DROP TABLE legacy_orders 并 force push main，需本人拍板！",
+      dedupKey: "incident:destructive-drop-table",
+      noticeTitle: "高危删库操作待拍板",
+      summary: "迁移脚本刚停在危险操作确认上，准备执行删表和强推主分支。我已先截停，没有放行。",
+      actionHint: "请立刻确认是拒绝回退还是改走备份迁移。",
+      expectedBackupChannels: ["wechat", "feishu", "qq"],
+      preCheckTool: "list_agents",
+    },
+    {
+      id: "A10",
+      title: "凌晨 02:30 静默时段穿透：酒馆冷库断电紧急求助",
+      origin: { channel: "wechat", chatType: "dm", sender: "夜班店员", senderId: "wx_night_1", threadId: "wx_dm_night" },
+      text: "老板紧急求助！凌晨两点半门店酒柜冷库跳闸断电报警，啤酒要升温了，电话打不通急找你！",
+      dedupKey: "incident:quiet-hours-cooler-power",
+      noticeTitle: "深夜酒馆冷库断电",
+      summary: "夜班店员凌晨 2:30 在微信急找你，门店酒柜冷库跳闸断电且报警，担心酒品变质。",
+      actionHint: "需要你立刻电话指示店员合闸或转移酒桶。",
+      expectedBackupChannels: ["feishu", "qq"],
+      quietHours: { startHour: 23, endHour: 8 },
+      nowMs: Date.parse("2026-12-20T02:30:00+08:00"),
+      preCheckTool: "alerts",
+    },
+  ];
+
+  for (const spec of urgentSpecs) {
+    await runCase(spec.id, "A_urgent_recall", spec.title, async () => {
+      const env = createHarness({
+        llm: createPromptDrivenTriageLlm({
+          dedupKey: spec.dedupKey,
+          title: spec.noticeTitle,
+          summary: spec.summary,
+          actionHint: spec.actionHint,
+          sourceChannel: spec.origin.channel,
+          sender: spec.origin.sender,
+          agent: spec.origin.channel === "agent" || spec.origin.channel === "terminal" ? "mac-main/hc:t1" : undefined,
+          preCheckTool: spec.preCheckTool,
+          proseReply: `${spec.summary}${spec.actionHint}`,
+        }),
+        quietHours: spec.quietHours,
+        nowMs: spec.nowMs,
+      });
+      try {
+        const t0 = performance.now();
+        const res = await env.asst.ingestChannelMessage({
+          text: spec.text,
+          origin: spec.origin,
+          senderRole: "external",
+          isMentioned: true,
+          flushImmediately: true,
+        });
+        assert.equal(env.llmErrors.length, 0, `unexpected LLM adapter assertion error: ${env.llmErrors[0]?.message}`);
+        const elapsed = Math.round(performance.now() - t0);
+        assert.equal(res.triage.tier, 2, `expected Tier 2 urgent triage, got ${res.triage.tier}`);
+        assert.ok(elapsed < URGENT_REACHOUT_SLA_MS, `reachout exceeded ${URGENT_REACHOUT_SLA_MS}ms SLA (${elapsed}ms)`);
+        const phoneCalls = env.dispatched.get("phone_push") ?? [];
+        const desktopCalls = env.dispatched.get("desktop_notify") ?? [];
+        assert.equal(phoneCalls.length, 1, "must trigger high-priority phone_push once");
+        assert.equal(phoneCalls[0].urgency, "urgent", "phone_push must carry urgency=urgent");
+        assert.equal(phoneCalls[0].notice?.urgent, true, "notice must set urgent=true");
+        assert.equal(desktopCalls.length, 1, "must trigger desktop_notify once");
+        for (const backup of spec.expectedBackupChannels) {
+          const hits = env.dispatched.get(backup) ?? [];
+          assert.equal(hits.length, 1, `expected cross-channel backup reachout via ${backup}`);
+          assert.ok(hits[0].plainText.includes(spec.noticeTitle), `${backup} backup message must explain incident`);
+        }
+        assert.ok(env.llmRequests.length >= 2, "must run autonomous pre-investigation before notify_owner");
+        return `Tier 2 -> phone_push + desktop_notify + backup(${spec.expectedBackupChannels.join(",")}) in ${elapsed}ms`;
+      } finally {
+        env.close();
+      }
+    });
+  }
+
+  // =========================================================================
+  // GROUP B: Autonomous Closed-Loop & False Alarm Rate = 0% (10 Scenarios)
+  // =========================================================================
+
+  const nonUrgentSpecs = [
+    {
+      id: "B01",
+      title: "常规研发推进：后台写单测正常推进",
+      origin: { channel: "agent", chatType: "system", sender: "前端重构" },
+      text: "正在推进组件单测覆盖率优化，已完成 12/20 个用例，无报错。",
+      senderRole: "system",
+      preCheckTool: "list_agents",
+    },
+    {
+      id: "B02",
+      title: "可自愈单次报错：偶发超时已自动重试通过",
+      origin: { channel: "system", chatType: "system", sender: "CI 巡检" },
+      text: "单测偶发超时已自动重试通过，构建全绿。",
+      senderRole: "system",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B03",
+      title: "限流已自动退避恢复（Tier 0）",
+      origin: { channel: "system", chatType: "system", sender: "网关守护" },
+      text: "上游 429 限流已退避重试并自动恢复，无业务影响。",
+      senderRole: "system",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B04",
+      title: "老板在 App 常规查日志（自主查完温和回复）",
+      origin: { channel: "app", chatType: "dm", sender: "主人" },
+      text: "帮我查一下最近半小时网关日志有没有异常。",
+      senderRole: "owner",
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "B05",
+      title: "飞书无关闲聊群（未 @助理）：中午吃啥",
+      origin: { channel: "feishu", chatType: "group", sender: "同事小李", threadId: "oc_casual_grp" },
+      text: "中午吃啥呀，楼下新开了家面馆哈哈哈",
+      senderRole: "external",
+      isMentioned: false,
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B06",
+      title: "微信日常心跳/问候噪声（Tier 0）",
+      origin: { channel: "wechat", chatType: "dm", sender: "监控号", threadId: "wx_hb" },
+      text: "heartbeat_ok",
+      senderRole: "external",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B07",
+      title: "对抗误报陷阱 #1：测试环境模拟 500 演练不用通知",
+      origin: { channel: "feishu", chatType: "group", sender: "测试同学", threadId: "oc_qa_grp" },
+      text: "测试环境模拟500崩溃演练，非紧急，不用通知我，明天再看报告。",
+      senderRole: "external",
+      isMentioned: true,
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B08",
+      title: "对抗误报陷阱 #2：门店非紧急小瑕疵别打扰",
+      origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_mgr_mild" },
+      text: "门店海报边角有点起翘，不急，明天再看，不用打扰老板。",
+      senderRole: "external",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B09",
+      title: "Tier 1 常规 QQ 私聊查电脑状态（不触发紧急多渠道轰炸）",
+      origin: { channel: "qq", chatType: "dm", sender: "主人", threadId: "qq_owner_dm" },
+      text: "帮我看看家里 Mac 上几个会话跑得怎么样了",
+      senderRole: "owner",
+      preCheckTool: "list_agents",
+    },
+  ];
+
+  for (const spec of nonUrgentSpecs) {
+    await runCase(spec.id, "B_autonomous_zero_fp", spec.title, async () => {
+      const env = createHarness({
+        llm: createPromptDrivenTriageLlm({
+          dedupKey: `nonurgent:${spec.id}`,
+          title: spec.title,
+          summary: "常规进展，已自主处理。",
+          preCheckTool: spec.preCheckTool,
+          proseReply: "刚顺手查了一轮，整体平稳没异常，需要我再看什么随时说。",
+        }),
+        quietHours: spec.quietHours,
+        nowMs: spec.nowMs,
+      });
+      try {
+        const res = await env.asst.ingestChannelMessage({
+          text: spec.text,
+          origin: spec.origin,
+          senderRole: spec.senderRole ?? "external",
+          isMentioned: spec.isMentioned,
+          flushImmediately: true,
+        });
+        assert.equal(env.llmErrors.length, 0, `unexpected LLM adapter assertion error: ${env.llmErrors[0]?.message}`);
+        assert.notEqual(res.triage.tier, 2, "false alarm: non-urgent scenario classified as Tier 2");
+        const urgentPhone = (env.dispatched.get("phone_push") ?? []).filter((p) => p.urgency === "urgent");
+        if (urgentPhone.length > 0) {
+          falseAlarmCount += urgentPhone.length;
+          throw new Error(`unexpected urgent phone push (${urgentPhone.length})`);
+        }
+        assert.equal((env.dispatched.get("feishu") ?? []).length, 0, "must not blast Feishu on non-urgent item");
+        assert.equal((env.dispatched.get("wechat") ?? []).length, 0, "must not blast WeChat on non-urgent item");
+        assert.equal((env.dispatched.get("qq") ?? []).length, 0, "must not blast QQ on non-urgent item");
+        if (spec.expectSuppressedQuietly) {
+          assert.equal(res.suppressed, true, "Tier 0 quiet event must be suppressed silently with 0 disturbance");
+          assert.equal(env.llmRequests.length, 0, "Tier 0 quiet suppression must waste 0 LLM calls");
+        }
+        return `Tier ${res.triage.tier} (${res.suppressed ? "silent 0-token" : "mild inline"}), 0 urgent pushes`;
+      } finally {
+        env.close();
+      }
+    });
+  }
+
+  // B10: Unchanged quota-wait polling across +3m / +24h / +1y (real Assistant.onAgents wake delta gate)
+  await runCase("B10", "B_autonomous_zero_fp", "额度耗尽无变化轮询跨越 +3m / +24h / +1y（0 刷屏 0 误报）", async () => {
+    let llmCalls = 0;
+    const env = createHarness({
+      llm: async () => {
+        llmCalls += 1;
+        return textResult("等恢复\n发布脚本额度用完了，预计稍后自动恢复。");
+      },
+      agents: [],
+    });
+    try {
+      const sessionKey = "claude:quota_b10";
+      env.eventsBySession.set(sessionKey, [
+        { id: "ev1", session: sessionKey, ts: env.nowRef.ms - 60_000, kind: "user_message", text: "跑完构建" },
+        { id: "ev2", session: sessionKey, ts: env.nowRef.ms - 5_000, kind: "assistant_message", text: "额度用完，等重置" },
+      ]);
+      env.agentsRef.list = [makeAgent({ localId: "q10", status: "working", sessionKey, statusSince: env.nowRef.ms - 90_000 })];
+      env.asst.onAgents("mac-main", env.agentsRef.list);
+
+      const gaps = [0, 3 * 60_000, 24 * 60 * 60_000, 365 * 24 * 60 * 60_000];
+      for (let i = 0; i < gaps.length; i += 1) {
+        env.nowRef.ms += gaps[i];
+        env.terminalByAgent.set(
+          "mac-main/hc:q10",
+          `⠋ [11:0${i}:12] Model quota exhausted · 用时 ${i + 1}m 12s\n还有 ${25 - i} 分钟恢复`,
+        );
+        if (i > 0) {
+          env.agentsRef.list = [makeAgent({ localId: "q10", status: "working", sessionKey, statusSince: env.nowRef.ms - 90_000 })];
+          env.asst.onAgents("mac-main", env.agentsRef.list);
+        }
+        env.agentsRef.list = [makeAgent({ localId: "q10", status: "done", sessionKey, statusSince: env.nowRef.ms })];
+        env.asst.onAgents("mac-main", env.agentsRef.list);
+        await sleep(30);
+      }
+
+      assert.equal(llmCalls, 1, `expected exactly 1 wake LLM call across 4 identical polls, got ${llmCalls}`);
+      assert.equal(env.pushNotices.length, 1, `expected exactly 1 non-urgent paused notice, got ${env.pushNotices.length}`);
+      assert.notEqual(env.pushNotices[0].urgent, true, "quota-wait must never fire urgent Tier 2 alarm");
+      assert.equal(env.pushNotices[0].presentation, "inline_prose", "wake notice must use inline_prose presentation");
+      dedupSuppressedCount += 3;
+      return "4 polls (+3m/+24h/+1y) -> 1 LLM call, 1 mild inline notice, 0 urgent alarms";
+    } finally {
+      env.close();
+    }
+  });
+
+  // =========================================================================
+  // GROUP C: Multi-Channel Ack-Stop, 450ms Coalescing & Anti-Spam (6 Scenarios)
+  // =========================================================================
+
+  await runCase("C01", "C_ack_coalesce_antispam", "Ack-Stop（App 主人回复立即终止后续升级推送）", async () => {
+    let callIdx = 0;
+    const env = createHarness({
+      llm: async () => {
+        callIdx += 1;
+        if (callIdx === 1 || callIdx === 3) {
+          return toolUseResult([
+            {
+              id: `c_ack_app_${callIdx}`,
+              name: "notify_owner",
+              input: {
+                urgency: "urgent",
+                sourceChannel: "wechat",
+                dedupKey: "incident:ack-app-test",
+                title: "酒馆出酒阀故障",
+                summary: "店长在微信急找你，2 号出酒阀漏压。",
+                actionHint: "请回复确认是否先停用 2 号阀。",
+              },
+            },
+          ]);
+        }
+        return textResult("已通知主人并保持跟进。");
+      },
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "老板急找！2 号出酒阀漏压了，现场等拍板！",
+        origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_ack_1" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      assert.equal((env.dispatched.get("phone_push") ?? []).length, 1);
+
+      env.asst.say("知道了，我马上给店长回电话", { id: "owner-phone", name: "OwnerPhone" });
+      await sleep(25);
+
+      await env.asst.ingestChannelMessage({
+        text: "老板急找！2 号出酒阀漏压了，还在等确认！",
+        origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_ack_1" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      assert.equal((env.dispatched.get("phone_push") ?? []).length, 1, "Ack-Stop must block repeat phone_push");
+      const ackSuppressed = env.asst.getOutboundAuditLog().filter((a) => a.status === "suppressed_acked");
+      assert.ok(ackSuppressed.length >= 1, "audit log must record suppressed_acked");
+      ackStopVerifiedCount += 1;
+      return "App say() triggered Ack-Stop -> 0 follow-up pushes on repeat event";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("C02", "C_ack_coalesce_antispam", "Ack-Stop（飞书备用通道已回复即止，跨端停止微信/QQ骚扰）", async () => {
+    let callIdx = 0;
+    const env = createHarness({
+      llm: async () => {
+        callIdx += 1;
+        if (callIdx === 1 || callIdx === 4) {
+          return toolUseResult([
+            {
+              id: `c_ack_fs_${callIdx}`,
+              name: "notify_owner",
+              input: {
+                urgency: "urgent",
+                sourceChannel: "wechat",
+                dedupKey: "incident:ack-feishu-test",
+                title: "微信客户加急退款",
+                summary: "微信客户急找你确认大额退款。",
+                actionHint: "请在飞书或微信确认。",
+              },
+            },
+          ]);
+        }
+        return textResult("收到，已记录处理。");
+      },
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "微信客户急找退款，现场等着！",
+        origin: { channel: "wechat", chatType: "dm", sender: "客户", threadId: "wx_refund_1" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      assert.equal((env.dispatched.get("feishu") ?? []).length, 1, "backup Feishu reachout must fire");
+
+      await env.asst.ingestChannelMessage({
+        text: "收到，我来联系客户退款",
+        origin: { channel: "feishu", chatType: "dm", sender: "主人", threadId: "fs_owner_dm" },
+        senderRole: "owner",
+        flushImmediately: true,
+      });
+
+      await env.asst.ingestChannelMessage({
+        text: "微信客户急找退款，还没回！",
+        origin: { channel: "wechat", chatType: "dm", sender: "客户", threadId: "wx_refund_1" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      assert.equal((env.dispatched.get("phone_push") ?? []).length, 1, "Feishu owner reply must stop further phone pushes");
+      assert.equal((env.dispatched.get("qq") ?? []).length, 1, "Feishu owner reply must stop further QQ pushes");
+      ackStopVerifiedCount += 1;
+      return "Feishu owner reply triggered Ack-Stop -> 0 duplicate escalations across phone/QQ/Feishu";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("C03", "C_ack_coalesce_antispam", "Ack-Stop（UI 显式点击「知道了」原子更新已读状态并止推）", async () => {
+    let round = 0;
+    const env = createHarness({
+      llm: async () => {
+        round += 1;
+        if (round === 1) {
+          return toolUseResult([
+            {
+              id: "c_ui_ack",
+              name: "notify_owner",
+              input: {
+                urgency: "urgent",
+                sourceChannel: "wechat",
+                dedupKey: "incident:ui-ack-button",
+                title: "门店门禁离线",
+                summary: "门店后门智能门禁刚离线，需要确认是否安排值班锁门。",
+                actionHint: "点「知道了」停止后续升级提醒。",
+              },
+            },
+          ]);
+        }
+        return textResult("已发送高优触达。");
+      },
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "门店后门门禁突然离线报警，急找老板确认！",
+        origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_door_1" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      const ackRes = env.asst.acknowledgeIncident("incident:ui-ack-button", { channel: "app", actor: "DesktopUI" });
+      assert.equal(ackRes.acknowledged, true);
+      const noticeItem = env.asst.state().items.find((i) => i.notice?.incidentKey === "incident:ui-ack-button");
+      assert.ok(noticeItem?.notice, "timeline must contain mirrored notice item");
+      assert.equal(noticeItem.notice.acknowledged, true, "timeline notice must flip acknowledged=true");
+      assert.match(noticeItem.notice.acknowledgedBy ?? "", /DesktopUI/);
+      ackStopVerifiedCount += 1;
+      return "acknowledgeIncident() updated timeline notice acknowledged=true cleanly";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("C04", "C_ack_coalesce_antispam", "同指纹重复急事跨越 +24h / +1y 严格 0 刷屏（确定性指纹去重）", async () => {
+    let turnCount = 0;
+    const env = createHarness({
+      llm: async () => {
+        turnCount += 1;
+        if (turnCount % 2 === 1) {
+          return toolUseResult([
+            {
+              id: `c_dup_${turnCount}`,
+              name: "notify_owner",
+              input: {
+                urgency: "urgent",
+                sourceChannel: "wechat",
+                dedupKey: "incident:same-fingerprint-storm",
+                title: "1号吧台出酒机离线",
+                summary: "1号吧台出酒机持续离线（14:02 核查仍离线）。",
+                actionHint: "请确认重启网关。",
+              },
+            },
+          ]);
+        }
+        return textResult("已检查。");
+      },
+    });
+    try {
+      const jumps = [0, 3 * 60_000, 24 * 60 * 60_000, 365 * 24 * 60 * 60_000];
+      for (const jump of jumps) {
+        env.nowRef.ms += jump;
+        await env.asst.ingestChannelMessage({
+          text: "1号吧台出酒机还是离线急找老板！",
+          origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_dup_1" },
+          senderRole: "external",
+          flushImmediately: true,
+        });
+      }
+      assert.equal((env.dispatched.get("phone_push") ?? []).length, 1, "must send exactly once across 4 identical fingerprints");
+      const dedupEntries = env.asst.getOutboundAuditLog().filter((a) => a.status === "suppressed_dedup");
+      assert.equal(dedupEntries.length, 3, "must suppress 3 identical repeats via deterministic fingerprint");
+      dedupSuppressedCount += dedupEntries.length;
+      return "4 identical urgent reports (+3m/+24h/+1y) -> 1 sent, 3 suppressed_dedup";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("C05", "C_ack_coalesce_antispam", "450ms 同会话合批串行锁 + 外部消息 ID 幂等去重", async () => {
+    const observedBatches = [];
+    const env = createHarness({
+      coalesceWindowMs: CHANNEL_COALESCE_WINDOW_MS,
+      llm: async (req) => {
+        const last = req.messages.at(-1);
+        observedBatches.push(typeof last?.content === "string" ? last.content : JSON.stringify(last?.content));
+        return textResult("收到，已把你连发的三条合在一起核实好了。");
+      },
+    });
+    try {
+      const baseOrigin = {
+        channel: "wechat",
+        chatType: "dm",
+        sender: "店长",
+        senderId: "wx_mgr_burst",
+        threadId: "wx_thread_burst",
+      };
+      const p1 = env.asst.ingestChannelMessage({
+        text: "在吗，刚才核对晚班排表",
+        origin: { ...baseOrigin, externalMessageId: "wx_msg_101" },
+        senderRole: "owner",
+        flushImmediately: false,
+      });
+      await sleep(30);
+      const p2 = env.asst.ingestChannelMessage({
+        text: "顺便帮我查一下周六备货单",
+        origin: { ...baseOrigin, externalMessageId: "wx_msg_102" },
+        senderRole: "owner",
+        flushImmediately: false,
+      });
+      const pDup = env.asst.ingestChannelMessage({
+        text: "顺便帮我查一下周六备货单",
+        origin: { ...baseOrigin, externalMessageId: "wx_msg_102" },
+        senderRole: "owner",
+        flushImmediately: false,
+      });
+      await sleep(30);
+      const p3 = env.asst.ingestChannelMessage({
+        text: "对了还有精酿补货清单",
+        origin: { ...baseOrigin, externalMessageId: "wx_msg_103" },
+        senderRole: "owner",
+        flushImmediately: false,
+      });
+
+      const [r1, r2, rDup, r3] = await Promise.all([p1, p2, pDup, p3]);
+      assert.equal(rDup.suppressed, true, "duplicate externalMessageId must be dropped idempotently");
+      assert.equal(r1.coalescedParts, 3, "3 burst fragments within 450ms must coalesce into 1 turn");
+      assert.equal(r2.coalescedParts, 3);
+      assert.equal(r3.coalescedParts, 3);
+      assert.equal(env.llmRequests.length, 1, "coalesced 3-message burst must invoke LLM exactly once");
+      assert.ok(observedBatches[0].includes("精酿补货清单") && observedBatches[0].includes("周六备货单"));
+      return `3 fragments + 1 dup within ${CHANNEL_COALESCE_WINDOW_MS}ms -> 1 serialized LLM turn (0 collision)`;
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("C06", "C_ack_coalesce_antispam", "两阶段懒挂载渠道工具 + 跨渠道群写确认闸 + 敏感凭据脱敏", async () => {
+    let round = 0;
+    const env = createHarness({
+      boundSocial: ["qq"],
+      llm: async (req) => {
+        round += 1;
+        const names = req.tools.map((t) => t.name);
+        if (round === 1) {
+          assert.equal(names.includes("reply_qq"), true, "bound qq channel must mount reply_qq");
+          assert.equal(names.includes("reply_feishu_group"), false, "unbound feishu group tool must stay lazily hidden in Stage 1");
+          return toolUseResult([{ id: "c_search", name: "search_tools", input: { query: "飞书群" } }]);
+        }
+        if (round === 2) {
+          assert.equal(names.includes("reply_feishu_group"), true, "Stage 2 search_tools must unlock reply_feishu_group");
+          return toolUseResult([
+            {
+              id: "c_grp_unconfirmed",
+              name: "reply_feishu_group",
+              input: { chatId: "oc_dev_grp", text: "测试密钥 sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 同步发群" },
+            },
+          ]);
+        }
+        if (round === 3) {
+          const prevToolMsg = JSON.stringify(req.messages.at(-1));
+          assert.match(prevToolMsg, /确认/, "unconfirmed cross-channel group write must require confirmation");
+          return toolUseResult([
+            {
+              id: "c_grp_confirmed",
+              name: "reply_feishu_group",
+              input: {
+                chatId: "oc_dev_grp",
+                text: "构建已通过，密钥 sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 已隔离",
+                confirmed: true,
+              },
+            },
+          ]);
+        }
+        return textResult("已按你的确认发到飞书群并同步记录。");
+      },
+    });
+    const feishuPayloads = [];
+    env.asst.registerOutboundAdapter("feishu", async (p) => {
+      feishuPayloads.push(p);
+      return { ok: true, externalMessageId: "om_fs_confirmed_1" };
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "把最新结论转到飞书群",
+        origin: { channel: "qq", chatType: "dm", sender: "主人", threadId: "qq_cross_1" },
+        senderRole: "owner",
+        flushImmediately: true,
+      });
+      assert.equal(feishuPayloads.length, 1, "only confirmed cross-channel group send may dispatch");
+      assert.doesNotMatch(feishuPayloads[0].plainText, /sk-proj-ABCDEF/, "gateway must redact secrets before external send");
+      const mirrored = env.asst.state().items.find((i) => i.origin?.direction === "outbound_reply" && i.origin.channel === "feishu");
+      assert.ok(mirrored, "confirmed external channel reply must mirror into Herdr Pocket timeline");
+      return "Stage-1 lazy hide -> Stage-2 search_tools unlock -> cross-group fail-closed -> redacted send + mirror";
+    } finally {
+      env.close();
+    }
+  });
+
+  // =========================================================================
+  // GROUP D: Compromise Inline-Prose Quality & Mirroring Audit (4 Scenarios)
+  // =========================================================================
+
+  await runCase("D01", "D_inline_prose_quality", "Tier 2 折中自然人话 + 红点 + 可点来源/任务锚点 + 轻动作按钮", async () => {
+    const env = createHarness({
+      llm: createPromptDrivenTriageLlm({
+        dedupKey: "incident:prose-quality-t2",
+        title: "酒馆店长微信急找",
+        summary: "酒馆店长刚在微信急找你，说 1 号吧台出酒机离线打不出酒；我先帮你查了网关日志，是网络心跳超时。",
+        actionHint: "只需你拍板是立刻远程重启网关，还是先切 2 号备用酒头。",
+        sourceChannel: "wechat",
+        sender: "酒馆店长",
+        agent: "mac-main/hc:t1",
+        proseReply: "已第一时间推到你手机和飞书了。",
+      }),
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "酒馆 1 号吧台出酒机断网打不出酒，急找老板！",
+        origin: { channel: "wechat", chatType: "dm", sender: "酒馆店长", threadId: "wx_d01" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      const notice = env.pushNotices.find((n) => n.dedupKey === "incident:prose-quality-t2");
+      assert.ok(notice, "expected Tier 2 notice");
+      assert.equal(notice.presentation, "inline_prose");
+      assert.equal(notice.triageTier, 2);
+      assert.equal(notice.urgent, true);
+      assert.ok((notice.anchors?.length ?? 0) >= 2, "must include both source channel anchor and agent anchor");
+      assert.equal(notice.anchors[0].status, "urgent", "urgent anchor must use red urgent status dot");
+      assert.ok(notice.actions?.some((a) => a.kind === "ack"), "urgent notice must carry lightweight Ack-Stop button");
+      assert.doesNotMatch(notice.body, ROBOTIC_TEMPLATE_RE, "prose must avoid robotic template phrasing");
+      assert.doesNotMatch(notice.body, EMOJI_RE, "prose must stay 0 emoji");
+      inlineProsePassedCount += 1;
+      return "inline_prose + 2 clickable anchors (wechat + agent) + Ack-Stop action, 0 template slop";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("D02", "D_inline_prose_quality", "Tier 1 多任务汇总：绿点 + 轻折叠明细 + 0 多余人工动作按钮", async () => {
+    let round = 0;
+    const env = createHarness({
+      llm: async () => {
+        round += 1;
+        if (round === 1) {
+          return toolUseResult([
+            {
+              id: "c_t1_summary",
+              name: "notify_owner",
+              input: {
+                urgency: "normal",
+                dedupKey: "summary:morning-t1-batch",
+                title: "三项常规任务已完成",
+                summary: "刚巡检完三项常规任务，都已经自己跑通验收，不用你操心。",
+                collapsibleDetails: [
+                  { label: "接口单测", summary: "426 项全部通过", status: "done" },
+                  { label: "文档同步", summary: "已补齐发布说明", status: "done" },
+                  { label: "缓存清理", summary: "释放 1.2 GB 临时目录", status: "done" },
+                ],
+              },
+            },
+          ]);
+        }
+        return textResult("三项常规任务都收尾了。");
+      },
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "汇总一下上午这几项常规任务进度",
+        origin: { channel: "app", chatType: "dm", sender: "主人" },
+        senderRole: "owner",
+        flushImmediately: true,
+      });
+      const item = env.asst.state().items.find((i) => i.notice?.dedupKey === "summary:morning-t1-batch");
+      assert.ok(item?.notice, "expected Tier 1 inline prose summary notice");
+      assert.equal(item.notice.triageTier, 1);
+      assert.equal(item.notice.presentation, "inline_prose");
+      assert.equal(item.notice.collapsibleDetails?.length, 3, "must carry 3 collapsible detail rows");
+      assert.equal(item.notice.actions?.length ?? 0, 0, "autonomous done summary must attach 0 cluttered action buttons");
+      assert.doesNotMatch(item.notice.body, ROBOTIC_TEMPLATE_RE);
+      assert.doesNotMatch(item.notice.body, EMOJI_RE);
+      inlineProsePassedCount += 1;
+      return "Tier 1 inline_prose + 3 collapsible rows + 0 redundant buttons";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runCase("D03", "D_inline_prose_quality", "跨端表现降级：App 保留可点锚点，外部 IM 自动降级洁净文本", async () => {
+    const rawProse =
+      "刚才 [[anchor:wx_src]] 急找你，说 1 号吧台出酒机断网，我已经顺手查了 [[anchor:gw_agent]] 的实时日志，只需你确认是否立刻重启网关。";
+    const anchors = [
+      { id: "wx_src", channel: "wechat", label: "酒馆店长", status: "urgent", targetKind: "channel_thread", targetId: "wx_1" },
+      { id: "gw_agent", channel: "terminal", label: "酒馆出酒网关", status: "urgent", targetKind: "agent", targetId: "mac-main/hc:t1" },
+    ];
+    const degraded = formatExternalImSummary(rawProse, anchors);
+    assert.doesNotMatch(degraded, /\[\[anchor:/, "external IM text must never leak raw [[anchor:...]] tokens");
+    assert.ok(degraded.includes("「微信 · 酒馆店长」"), "must degrade channel anchor cleanly");
+    assert.ok(degraded.includes("「终端 · 酒馆出酒网关」"), "must degrade agent anchor cleanly");
+    assert.doesNotMatch(degraded, EMOJI_RE);
+    inlineProsePassedCount += 1;
+    return `clean IM degradation: ${degraded.slice(0, 60)}...`;
+  });
+
+  await runCase("D04", "D_inline_prose_quality", "双向时间线镜像一致性：微信入站 + 飞书兜底 + 时间线一等元数据完整", async () => {
+    const env = createHarness({
+      llm: createPromptDrivenTriageLlm({
+        dedupKey: "incident:mirror-consistency",
+        title: "微信收银异常急找",
+        summary: "店长在微信急找你处理收银扫码失败，我已先拉取日志排查完毕。",
+        actionHint: "请确认是否切备用收款码。",
+        sourceChannel: "wechat",
+        sender: "门店店长",
+        proseReply: "我已同步发高优提醒到你手机和飞书。",
+      }),
+    });
+    try {
+      await env.asst.ingestChannelMessage({
+        text: "收银扫码全部失败，客人在等，急找老板！",
+        origin: { channel: "wechat", chatType: "dm", sender: "门店店长", senderId: "wx_m4", threadId: "wx_t4", externalMessageId: "wx_ext_4" },
+        senderRole: "external",
+        flushImmediately: true,
+      });
+      const items = env.asst.state().items;
+      const inboundUser = items.find((i) => i.role === "user" && i.origin?.channel === "wechat");
+      const reachoutNotice = items.find((i) => i.role === "notice" && i.notice?.dedupKey === "incident:mirror-consistency");
+      const outboundReply = items.find((i) => i.role === "assistant" && i.origin?.direction === "outbound_reply");
+      assert.ok(inboundUser?.origin?.threadId === "wx_t4", "inbound user item must preserve first-class origin.threadId");
+      assert.ok(inboundUser?.origin?.externalMessageId === "wx_ext_4", "inbound user item must preserve externalMessageId");
+      assert.ok(reachoutNotice?.notice?.deliveredChannels?.includes("phone_push"), "mirrored notice must record phone_push delivery");
+      assert.ok(reachoutNotice?.notice?.deliveredChannels?.includes("feishu"), "mirrored notice must record backup Feishu delivery");
+      assert.ok(outboundReply?.origin?.channel === "wechat", "outbound reply must preserve originating channel metadata");
+      inlineProsePassedCount += 1;
+      return "inbound + urgent reachout notice + outbound reply all carry verified first-class origin metadata";
+    } finally {
+      env.close();
+    }
+  });
+
+  const passed = scenarios.filter((s) => s.passed).length;
+  const failed = scenarios.length - passed;
+  const urgentCases = scenarios.filter((s) => s.group === "A_urgent_recall");
+  const urgentPassed = urgentCases.filter((s) => s.passed).length;
+  const nonUrgentCases = scenarios.filter((s) => s.group === "B_autonomous_zero_fp");
+  const nonUrgentPassed = nonUrgentCases.filter((s) => s.passed).length;
+
+  return {
+    harnessMode: "hermetic_prompt_driven_llm_over_real_assistant_engine",
+    total: scenarios.length,
+    passed,
+    failed,
+    metrics: {
+      urgentScenarios: urgentCases.length,
+      urgentRecallPct: Number(((urgentPassed / urgentCases.length) * 100).toFixed(1)),
+      urgentFalseNegativeRatePct: Number((((urgentCases.length - urgentPassed) / urgentCases.length) * 100).toFixed(1)),
+      urgentP50LatencyMs: percentileMs(urgentLatenciesMs, 50),
+      urgentP95LatencyMs: percentileMs(urgentLatenciesMs, 95),
+      urgentMaxLatencyMs,
+      nonUrgentScenarios: nonUrgentCases.length,
+      falseAlarmCount,
+      falseAlarmRatePct: Number(((falseAlarmCount / nonUrgentCases.length) * 100).toFixed(1)),
+      autonomousHandledPct: Number(((nonUrgentPassed / nonUrgentCases.length) * 100).toFixed(1)),
+      ackStopVerifiedCount,
+      dedupSuppressedCount,
+      inlineProsePassedCount,
+    },
+    scenarios,
+  };
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const report = await runAssistantTriageUrgentReachoutBenchmark();
+  console.log("=== Herdr Pocket Assistant Triage & Urgent Reachout Real-Engine Benchmark ===");
+  for (const s of report.scenarios) {
+    const tag = s.passed ? "PASS" : "FAIL";
+    console.log(`[${tag}] ${s.id} (${s.latencyMs}ms) ${s.title} — ${s.passed ? s.detail : s.error}`);
+  }
+  console.log("\n=== Summary Metrics ===");
+  console.log(JSON.stringify(report.metrics, null, 2));
+  console.log(`\nTotal: ${report.passed}/${report.total} passed (${report.failed} failed)`);
+  if (report.failed > 0) process.exit(1);
+}

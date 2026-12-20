@@ -26,6 +26,16 @@ import type {
   QuotaFocusTier,
 } from "./accountRegistry.ts";
 export * from "./accountRegistry.ts";
+import type {
+  AssistantCollapsibleDetail,
+  AssistantInlineAction,
+  AssistantInlineAnchor,
+  AssistantOrigin,
+  AssistantReachoutChannel,
+  AssistantTriageTier,
+  NoticePresentation,
+} from "./assistantTriage.ts";
+export * from "./assistantTriage.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -4669,6 +4679,32 @@ export interface Notice {
   agent?: string;
   /** Calendar task id when this notice came from a scheduled calendar task trigger. */
   taskId?: string;
+  /** Wave 2 rendering hint: `inline_prose` renders natural prose + status dot + clickable inline anchors instead of a heavy card. */
+  presentation?: NoticePresentation;
+  /** Autonomous-first 3-tier triage classification (0 = autonomous silent, 1 = routine sync, 2 = urgent human-needed). */
+  triageTier?: AssistantTriageTier;
+  /** True for Tier 2 urgent notifications requiring immediate high-priority phone push + multi-channel reachout. */
+  urgent?: boolean;
+  /** First-class origin metadata (channel, chatType, sender, space, threadId, urgencySignals). */
+  origin?: AssistantOrigin;
+  /** Clickable inline source/task anchors embedded directly inside the natural-prose notice. */
+  anchors?: AssistantInlineAnchor[];
+  /** Optional 1-line collapsible detail rows for multi-task or diagnostic summaries. */
+  collapsibleDetails?: AssistantCollapsibleDetail[];
+  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
+  actions?: AssistantInlineAction[];
+  /** Deterministic deduplication key enforced by the Single Outbound Gateway. */
+  dedupKey?: string;
+  /** Incident identifier for cross-channel Ack-Stop tracking. */
+  incidentKey?: string;
+  /** True once the owner has acknowledged or replied on any channel (Ack-Stop). */
+  acknowledged?: boolean;
+  /** Epoch ms when the incident was acknowledged. */
+  acknowledgedAt?: number;
+  /** Channel or actor label that acknowledged the incident. */
+  acknowledgedBy?: string;
+  /** Channels through which this notice was delivered by the Single Outbound Gateway. */
+  deliveredChannels?: AssistantReachoutChannel[];
   ts: number;
 }
 
@@ -4855,6 +4891,16 @@ export interface AssistantItem {
   via?: "text" | "voice";
   /** Verified sender-device metadata recorded by Relay for user turns (never injected into visible `text`). */
   sourceDevice?: AssistantSourceDevice;
+  /** First-class channel origin metadata for cross-channel bidirectional timeline mirroring. */
+  origin?: AssistantOrigin;
+  /** Autonomous-first triage tier associated with this item when applicable. */
+  triageTier?: AssistantTriageTier;
+  /** Clickable inline source/task anchors embedded inside natural-prose assistant replies. */
+  anchors?: AssistantInlineAnchor[];
+  /** Optional collapsible detail rows for multi-task inline-prose replies. */
+  collapsibleDetails?: AssistantCollapsibleDetail[];
+  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
+  actions?: AssistantInlineAction[];
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
   /** Live or settled model thinking / reasoning trace for expandable inspection. */

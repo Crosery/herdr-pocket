@@ -25,6 +25,7 @@ import {
   sanitizeDecisionBackendConfig,
   type AssistantConfirm,
   type AssistantItem,
+  type AssistantOriginChannel,
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantSourceDeviceHint,
@@ -1270,6 +1271,38 @@ export async function decideAction(id: string, decision: "confirm" | "cancel"): 
   }
   const r = await api<{ item: AssistantItem }>(`/v1/assistant/actions/${encodeURIComponent(id)}`, { body: { decision } });
   upsertItem(r.item);
+}
+
+/** Acknowledges an urgent incident (Ack-Stop), updating mobile UI immediately and halting relay escalations. */
+export async function ackIncident(
+  incidentKey: string,
+  channel: AssistantOriginChannel = "app",
+): Promise<void> {
+  const cleanKey = incidentKey.trim();
+  if (!cleanKey) return;
+  const nowTs = Date.now();
+  useAssistant.setState((prev) => ({
+    items: prev.items.map((it) => {
+      if (!it.notice) return it;
+      if (it.notice.incidentKey !== cleanKey && it.notice.dedupKey !== cleanKey && it.notice.id !== cleanKey) {
+        return it;
+      }
+      return {
+        ...it,
+        notice: {
+          ...it.notice,
+          acknowledged: true,
+          acknowledgedAt: nowTs,
+          acknowledgedBy: "Herdr Pocket",
+        },
+      };
+    }),
+  }));
+  if (isMockServer(useSettings.getState().server)) return;
+  await api("/v1/assistant/incidents/ack", {
+    method: "POST",
+    body: { incidentKey: cleanKey, channel },
+  });
 }
 
 export async function clearAssistant(): Promise<void> {

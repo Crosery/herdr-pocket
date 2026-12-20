@@ -35,7 +35,8 @@ import { openAgent } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
 import { CallBar, CallScreen } from "../../components/CallScreen";
-import { AgentLink, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { AgentLink, InlineAnchorStrip, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
@@ -2347,10 +2348,25 @@ const Bubble = memo(function Bubble({
   if (item.role === "notice" && item.notice) return <NoticeBubble item={item} />;
 
   if (item.role === "user") {
+    const originLabel = formatMobileOriginBadge(item.origin);
     return (
       <View
         style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
       >
+        {originLabel ? (
+          <View
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+            }}
+          >
+            <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{originLabel}</Text>
+          </View>
+        ) : null}
         <View
           style={{
             backgroundColor: p.surface2,
@@ -2375,11 +2391,26 @@ const Bubble = memo(function Bubble({
   );
   const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || !hasSteps;
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
+  const assistantOriginLabel = formatMobileOriginBadge(item.origin);
 
   return (
     <View
       style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
+      {assistantOriginLabel ? (
+        <View
+          style={{
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: 6,
+            backgroundColor: p.surface2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+          }}
+        >
+          <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{assistantOriginLabel}</Text>
+        </View>
+      ) : null}
       {hasSteps ? (
         <AssistantExecChain
           steps={item.steps ?? []}
@@ -2417,6 +2448,16 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
+      ) : null}
+      {item.anchors && item.anchors.length > 0 ? (
+        <InlineAnchorStrip
+          anchors={item.anchors}
+          onSelectAnchor={(anchor) => {
+            if (anchor.targetKind === "agent" && anchor.targetId) {
+              openAgent(anchor.targetId);
+            }
+          }}
+        />
       ) : null}
       {isTurnActive ? (
         hasSteps ? null : (
