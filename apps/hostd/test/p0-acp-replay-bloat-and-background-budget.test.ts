@@ -147,7 +147,6 @@ describe("Track 10D-3: ACP session/load replay telemetry and tight background wo
 
   test("legacy persisted session without approxBytes that replays > budget during session/load is immediately rotated to session/new", async (t) => {
     const cwd = mkdtempSync(join(tmpdir(), "hp-10d-replay-woken-"));
-    t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
     let persisted: AcpSavedSession[] = [
       {
         cwd,
@@ -163,6 +162,8 @@ describe("Track 10D-3: ACP session/load replay telemetry and tight background wo
         persisted = next;
       },
     });
+    // Register temp-dir removal AFTER createReplayRunner's runner.stop() hook (FIFO) so Windows never hits EPERM on active child cwd.
+    t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
 
     const res = await runner.runPromptWithFallback({
       harness: "omp",
@@ -183,7 +184,6 @@ describe("Track 10D-3: ACP session/load replay telemetry and tight background wo
 
   test("assistant:woken proactively rotates once turnCount hits 16 without waiting for 100 turns", async (t) => {
     const cwd = mkdtempSync(join(tmpdir(), "hp-10d-turns-woken-"));
-    t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
     const { runner, methods } = createReplayRunner(t, {
       replayBytes: 1024,
       sessions: [
@@ -197,6 +197,8 @@ describe("Track 10D-3: ACP session/load replay telemetry and tight background wo
         },
       ],
     });
+    // Register temp-dir removal AFTER createReplayRunner's runner.stop() hook (FIFO) so Windows never hits EPERM on active child cwd.
+    t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
 
     const res = await runner.runPromptWithFallback({
       harness: "omp",
