@@ -262,7 +262,8 @@ function mergeAgentModelsResults(primary: AgentModelsResult, secondary: AgentMod
     modelRoles,
   });
   const thinkingLevels =
-    matchedOpt?.reasoning === false
+    matchedOpt?.reasoning === false ||
+    (matchedOpt?.thinkingLevels !== undefined && matchedOpt.thinkingLevels.length === 0)
       ? []
       : matchedOpt?.thinkingLevels?.length
         ? [...matchedOpt.thinkingLevels]

@@ -4013,6 +4013,7 @@ export interface AcpModelOptionView {
   label?: string;
   description?: string;
   isDefault?: boolean;
+  reasoning?: boolean;
   thinkingLevels?: readonly string[];
 }
 
@@ -4024,6 +4025,7 @@ export interface AcpHarnessInfoView {
   args: string[];
   supportsModelSelect: boolean;
   supportsSessionResume: boolean;
+  supportsEffort?: boolean;
   version?: string;
   models?: AcpModelOptionView[];
   /** True when the local CLI binary exists but requires interactive login before answering. */
@@ -8695,6 +8697,7 @@ export function matchesOptimisticCommandInNotes(
 const SWITCH_EFFORT_LABELS: Record<string, string> = {
   off: "关闭",
   none: "关闭",
+  disabled: "关闭",
   minimal: "极简",
   min: "极简",
   low: "低",
@@ -8707,6 +8710,7 @@ const SWITCH_EFFORT_LABELS: Record<string, string> = {
   persistent: "持续模式",
   auto: "自动",
   default: "默认",
+  enabled: "默认",
   normal: "标准",
   fast: "快速",
   smart: "深度",

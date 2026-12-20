@@ -1401,6 +1401,19 @@ const acpHarnessesCache = new Map<string, { at: number; freshMs: number; data: A
 const acpHarnessesInFlight = new Map<string, Promise<AcpHarnessesResult>>();
 const acpModelsCache = new Map<string, { at: number; data: AcpModelsResult }>();
 const acpModelsInFlight = new Map<string, Promise<AcpModelsResult>>();
+const acpModelsCacheStore = createStore({ version: 0 });
+
+function bumpAcpModelsCacheVersion(): void {
+  acpModelsCacheStore.set((s) => ({ version: s.version + 1 }));
+}
+
+export function subscribeAcpModelsCache(listener: () => void): () => void {
+  return acpModelsCacheStore.subscribe(listener);
+}
+
+export function useAcpModelsCacheVersion(): number {
+  return acpModelsCacheStore.use((s) => s.version);
+}
 
 function isModelLessFastScanHarnesses(harnesses: readonly AcpHarnessInfoView[]): boolean {
   return harnesses.some(
@@ -1450,6 +1463,7 @@ export function getCachedAcpModelsMap(deviceId?: string): Record<string, AcpMode
 export function clearAcpDiscoveryCache(): void {
   acpHarnessesCache.clear();
   acpModelsCache.clear();
+  bumpAcpModelsCacheVersion();
 }
 
 export async function fetchAcpHarnesses(
@@ -1498,14 +1512,17 @@ export async function fetchAcpHarnesses(
             ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS
             : ACP_CLIENT_SWR_FRESH_MS;
           acpHarnessesCache.set(key, { at: Date.now(), freshMs, data: valid });
+          let updatedModels = false;
           for (const h of valid.harnesses) {
             if (Array.isArray(h.models) && h.models.length > 0) {
               acpModelsCache.set(acpModelCacheKey(h.id, deviceId), {
                 at: Date.now(),
                 data: { deviceId: valid.deviceId, harness: h.id, models: h.models },
               });
+              updatedModels = true;
             }
           }
+          if (updatedModels) bumpAcpModelsCacheVersion();
         }
         return valid;
       })
@@ -1552,6 +1569,7 @@ export async function fetchAcpModels(
         const valid = Array.isArray(result?.models) && result ? result : empty;
         if (reqEpoch === pairingEpoch && (valid.models.length > 0 || !cached?.data.models.length)) {
           acpModelsCache.set(key, { at: Date.now(), data: valid });
+          bumpAcpModelsCacheVersion();
         }
         return valid;
       })

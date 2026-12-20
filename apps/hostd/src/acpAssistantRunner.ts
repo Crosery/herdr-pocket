@@ -67,6 +67,7 @@ export interface AcpModelOption {
   description?: string;
   isDefault?: boolean;
   thinkingLevels?: string[];
+  reasoning?: boolean;
 }
 export interface AcpHarnessInfo {
   id: AcpHarnessId;
@@ -76,6 +77,7 @@ export interface AcpHarnessInfo {
   args: string[];
   supportsModelSelect: boolean;
   supportsSessionResume: boolean;
+  supportsEffort?: boolean;
   version?: string;
   models?: AcpModelOption[];
   authRequired?: boolean;
@@ -164,6 +166,7 @@ export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
 
 const PROTOCOL_VERSION = 1;
 const METHOD_NOT_FOUND = -32601;
+const INVALID_PARAMS = -32602;
 const TURN_META = "herdr-pocket/turn";
 const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Bounded timeout for native CLI model-list fallbacks when ACP session/new returns empty or times out. */
@@ -192,8 +195,9 @@ const ACP_MIN_PROBE_CONCURRENCY = 2;
  */
 const ACP_INTERACTIVE_PERMISSION_NOTIFY_DELAY_MS = 50;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
-const ACP_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+const ACP_EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
+const ACP_SLASH_EFFORT_SUFFIX_RE = /^(.+?)\/(none|minimal|low|medium|high|xhigh|max)$/i;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
@@ -664,6 +668,9 @@ function finalizeHarnessLaunchEnv(
   if (resolved.displayArgs.includes("(builtin-acp)")) {
     if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
     else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
+    if (!env.HERDR_POCKET_BRIDGE_CATALOG_CACHE) {
+      env.HERDR_POCKET_BRIDGE_CATALOG_CACHE = join(stateDir(env), `acp-bridge-catalog-${config.id}.json`);
+    }
   }
   return env;
 }
@@ -743,6 +750,7 @@ function buildOmpLaunchArgs(baseArgs: readonly string[], probe: boolean, system?
 const ACP_EFFORT_RANKS: Readonly<Record<string, number>> = {
   off: 0,
   none: 0,
+  disabled: 0,
   minimal: 1,
   min: 1,
   rush: 1,
@@ -750,6 +758,7 @@ const ACP_EFFORT_RANKS: Readonly<Record<string, number>> = {
   low: 2,
   auto: 3,
   default: 3,
+  enabled: 3,
   normal: 3,
   medium: 3,
   med: 3,
@@ -785,17 +794,24 @@ export function resolveAcpEffortConfigValue(
   const reqLow = req.toLowerCase();
   if (!req || reqLow === "default") {
     const autoExact = advertised.find((v) => v.toLowerCase() === "auto");
-    return autoExact;
+    if (autoExact) return autoExact;
+    const enabledExact = advertised.find((v) => v.toLowerCase() === "enabled");
+    return enabledExact;
   }
   if (advertised.length === 0) return req;
 
   const exact = advertised.find((v) => v.toLowerCase() === reqLow);
   if (exact) return exact;
 
+  if (reqLow === "off" || reqLow === "none" || reqLow === "disabled") {
+    const offAlias = advertised.find((v) => ["off", "none", "disabled"].includes(v.toLowerCase()));
+    if (offAlias) return offAlias;
+  }
+
   const targetRank = Object.hasOwn(ACP_EFFORT_RANKS, reqLow) ? ACP_EFFORT_RANKS[reqLow]! : 3;
   const positivePool =
     targetRank >= 1
-      ? advertised.filter((v) => !["off", "none", "auto"].includes(v.toLowerCase()))
+      ? advertised.filter((v) => !["off", "none", "disabled", "auto", "enabled"].includes(v.toLowerCase()))
       : [];
   const candidates = positivePool.length > 0 ? positivePool : advertised;
 
@@ -941,7 +957,8 @@ export function parseDshSettingsYamlModels(rawYaml: string, limit: number): AcpM
         id: fullId,
         label: cur.name || cur.id,
         ...(providerName ? { description: providerName } : {}),
-        ...(levels.length > 0 ? { thinkingLevels: levels } : {}),
+        thinkingLevels: levels,
+        ...(levels.length === 0 ? { reasoning: false } : {}),
       });
     }
     cur = null;
@@ -1061,12 +1078,21 @@ export function parseBuddyModelsJson(rawJson: string, limit: number): AcpModelOp
     const label = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
     const vendor = typeof item.vendor === "string" && item.vendor.trim() ? item.vendor.trim() : undefined;
     const isDefault = item.isDefault === true || item.default === true || item.selected === true;
+    const explicitNonReasoning = isExplicitlyNonReasoningItem(item);
+    const explicitLevels = explicitNonReasoning ? [] : extractItemThinkingLevels(item);
+    const thinkingLevels =
+      explicitLevels !== undefined
+        ? explicitLevels
+        : item.supportsReasoning === true || item.reasoning === true
+          ? ["low", "medium", "high"]
+          : undefined;
     out.push({
       id,
       label,
       ...(vendor ? { description: vendor } : {}),
       ...(isDefault ? { isDefault: true } : {}),
-      ...(item.supportsReasoning === true ? { thinkingLevels: ["low", "medium", "high"] } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+      ...(explicitNonReasoning ? { reasoning: false } : {}),
     });
   }
   return out;
@@ -1085,7 +1111,7 @@ export function buildDshModelPatchYaml(modelSpec: string, effort?: string): stri
     "- id: acp",
     "  config:",
     ...(provider ? [`    provider: ${JSON.stringify(provider)}`] : []),
-    `    model: ${JSON.stringify(model)}`,
+    ...(model ? [`    model: ${JSON.stringify(model)}`] : []),
     ...(effort?.trim() ? [`    reasoningEffort: ${JSON.stringify(effort.trim())}`] : []),
     "",
   ];
@@ -1098,11 +1124,11 @@ function prepareDshLaunchPatch(
   model?: string,
   effort?: string,
 ): { args: string[]; cleanup?: () => void } {
-  if (config.id !== "dsh" || !model?.trim()) return { args };
+  if (config.id !== "dsh" || (!model?.trim() && !effort?.trim())) return { args };
   const dir = mkdtempSync(join(tmpdir(), "hp-dsh-patch-"));
   if (process.platform !== "win32") chmodSync(dir, POSIX_PRIVATE_DIR_MODE);
   const patchPath = join(dir, "model.patch.yml");
-  writeFileSync(patchPath, buildDshModelPatchYaml(model, effort), { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+  writeFileSync(patchPath, buildDshModelPatchYaml(model ?? "", effort), { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
   return {
     args: [...args, "--patch", patchPath],
     cleanup: () => {
@@ -1125,7 +1151,14 @@ async function launch(
   system?: string,
   preResolved?: PreparedHarnessLaunch,
   launchModel?: { model?: string; effort?: string },
-): Promise<{ wire: AcpWire; injectedSystem?: string; cliModel?: string; cleanup?: () => void }> {
+): Promise<{
+  wire: AcpWire;
+  injectedSystem?: string;
+  cliModel?: string;
+  cliEffort?: string;
+  isBuiltinBridge?: boolean;
+  cleanup?: () => void;
+}> {
   let env: NodeJS.ProcessEnv;
   let resolved: ResolvedHarnessExecutable;
   if (preResolved) {
@@ -1150,7 +1183,7 @@ async function launch(
       ? buildOmpLaunchArgs(resolved.args, probe, system)
       : { args: resolved.args, injectedSystem: undefined };
   const dshPrep =
-    !probe && !deps.spawn && config.id === "dsh" && launchModel?.model?.trim()
+    !probe && !deps.spawn && config.id === "dsh" && (launchModel?.model?.trim() || launchModel?.effort?.trim())
       ? prepareDshLaunchPatch(config, ompPrep.args, launchModel.model, launchModel.effort)
       : { args: ompPrep.args, cleanup: undefined };
   const isolated =
@@ -1177,6 +1210,8 @@ async function launch(
       wire: new AcpWire(child, limits),
       injectedSystem: ompPrep.injectedSystem,
       cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
+      cliEffort: config.id === "dsh" ? launchModel?.effort?.trim() || undefined : undefined,
+      isBuiltinBridge: resolved.displayArgs.includes("(builtin-acp)"),
       cleanup: combinedCleanup,
     };
   } catch {
@@ -1375,34 +1410,69 @@ class AcpWire {
   }
 }
 
+function normalizeAdvertisedEffortValue(raw: string): string | undefined {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === "enabled") return undefined;
+  if (clean === "disabled") return "off";
+  return clean;
+}
+
 function extractEffortValues(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: string[] = [];
   for (const item of raw) {
-    let val: string | undefined;
-    if (typeof item === "string") val = item.trim().toLowerCase();
+    let rawVal: string | undefined;
+    if (typeof item === "string") rawVal = item;
     else {
       const rec = object(item);
-      val = (string(rec.reasoningEffort) ?? string(rec.effort) ?? string(rec.value) ?? string(rec.id))?.trim().toLowerCase();
+      rawVal = string(rec.reasoningEffort) ?? string(rec.effort) ?? string(rec.value) ?? string(rec.id);
     }
+    const val = rawVal ? normalizeAdvertisedEffortValue(rawVal) : undefined;
     if (val && !out.includes(val)) out.push(val);
   }
-  return out.length > 0 ? out : undefined;
+  return out;
+}
+
+function isExplicitlyNonReasoningItem(item: Json): boolean {
+  const meta = object(item._meta);
+  return (
+    item.supportsReasoning === false ||
+    item.reasoning === false ||
+    item.supportsEffort === false ||
+    item.supportsThinking === false ||
+    meta.supportsReasoning === false ||
+    meta.reasoning === false ||
+    meta.supportsEffort === false ||
+    meta.supportsThinking === false
+  );
 }
 
 function extractItemThinkingLevels(item: Json): string[] | undefined {
+  if (isExplicitlyNonReasoningItem(item)) return [];
   const meta = object(item._meta);
-  return (
-    extractEffortValues(item.thinkingLevels) ??
-    extractEffortValues(item.supportedEffortLevels) ??
-    extractEffortValues(item.supportedReasoningEfforts) ??
-    extractEffortValues(item.efforts) ??
-    extractEffortValues(meta.thinkingLevels) ??
-    extractEffortValues(meta.supportedEffortLevels) ??
-    extractEffortValues(meta.supportedReasoningEfforts) ??
-    extractEffortValues(meta.reasoningEfforts) ??
-    extractEffortValues(meta.efforts)
-  );
+  const candidates = [
+    item.thinkingLevels,
+    item.effortOptions,
+    item.supportedEffortLevels,
+    item.supportedReasoningEfforts,
+    item.reasoningEfforts,
+    item.thinkingOptions,
+    item.efforts,
+    meta.thinkingLevels,
+    meta.effortOptions,
+    meta.supportedEffortLevels,
+    meta.supportedReasoningEfforts,
+    meta.reasoningEfforts,
+    meta.thinkingOptions,
+    meta.efforts,
+    meta.thinking,
+  ];
+  for (const cand of candidates) {
+    if (!Array.isArray(cand)) continue;
+    const extracted = extractEffortValues(cand);
+    if (extracted !== undefined) return extracted;
+  }
+  return undefined;
 }
 
 function flattenConfigOptionEntries(
@@ -1437,6 +1507,7 @@ export function parseAcpModelCatalog(
   config: Json | undefined,
   limit: number,
   thoughtOption?: Json,
+  opts?: { hasConfigOptionsWithoutThought?: boolean },
 ): AcpModelOption[] {
   const current = string(config?.currentValue) ?? string(models.currentModelId);
   const result = new Map<string, AcpModelOption>();
@@ -1456,11 +1527,13 @@ export function parseAcpModelCatalog(
     const rawLabel = string(item.name) ?? string(item.label) ?? id;
     const label = groupName && (configNameCounts.get(rawLabel) ?? 0) > 1 ? `${rawLabel} (${groupName})` : rawLabel;
     const description = string(item.description);
+    const nonReasoning = isExplicitlyNonReasoningItem(item);
     const thinkingLevels = extractItemThinkingLevels(item);
     const existing = result.get(id);
     if (existing) {
       if (!existing.description && description) existing.description = description;
-      if (!existing.thinkingLevels?.length && thinkingLevels?.length) existing.thinkingLevels = thinkingLevels;
+      if (existing.thinkingLevels === undefined && thinkingLevels !== undefined) existing.thinkingLevels = thinkingLevels;
+      if (nonReasoning) existing.reasoning = false;
       if (!existing.isDefault && current === id) existing.isDefault = true;
       return;
     }
@@ -1470,7 +1543,8 @@ export function parseAcpModelCatalog(
       label,
       ...(description ? { description } : {}),
       isDefault: current === id,
-      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+      ...(nonReasoning || (thinkingLevels !== undefined && thinkingLevels.length === 0) ? { reasoning: false } : {}),
     });
   }
 
@@ -1483,35 +1557,54 @@ export function parseAcpModelCatalog(
     add(current);
   }
 
-  // Infer per-family thinking levels from effort-suffixed siblings (e.g. `gemini-4-neon-{low,medium,high,xhigh}`).
-  const familyEfforts = new Map<string, Set<string>>();
+  // Infer per-family thinking levels from effort-suffixed siblings (e.g. `gemini-4-neon-{low,medium,high,xhigh}` or `google/gemini-pro-latest/{low,high}`).
+  const familyEfforts = new Map<string, { levels: Set<string>; variantIds: string[] }>();
+  const matchedVariantIds = new Set<string>();
+  const recordVariant = (stem: string, level: string, variantId: string) => {
+    let bucket = familyEfforts.get(stem);
+    if (!bucket) {
+      bucket = { levels: new Set(), variantIds: [] };
+      familyEfforts.set(stem, bucket);
+    }
+    bucket.levels.add(level);
+    bucket.variantIds.push(variantId);
+    matchedVariantIds.add(variantId);
+  };
   for (const id of result.keys()) {
     const m = ACP_EFFORT_SUFFIX_RE.exec(id);
-    if (!m?.[1] || !m[3]) continue;
-    const stem = m[1];
-    const level = m[3].toLowerCase();
-    let set = familyEfforts.get(stem);
-    if (!set) {
-      set = new Set();
-      familyEfforts.set(stem, set);
+    if (m?.[1] && m[3]) {
+      recordVariant(m[1], m[3].toLowerCase(), id);
+      continue;
     }
-    set.add(level);
+    const sm = ACP_SLASH_EFFORT_SUFFIX_RE.exec(id);
+    if (sm?.[1] && sm[2] && result.has(sm[1])) {
+      recordVariant(sm[1], sm[2].toLowerCase(), id);
+    }
   }
-  for (const [stem, levels] of familyEfforts) {
+  for (const [stem, bucket] of familyEfforts) {
+    const ordered = ACP_EFFORT_ORDER.filter((lvl) => bucket.levels.has(lvl));
+    if (ordered.length === 0) continue;
     const base = result.get(stem);
-    if (base && !base.thinkingLevels?.length && levels.size > 0) {
-      base.thinkingLevels = ACP_EFFORT_ORDER.filter((lvl) => levels.has(lvl));
+    if (base && base.thinkingLevels === undefined) {
+      base.thinkingLevels = [...ordered];
+    }
+    for (const vid of bucket.variantIds) {
+      const vOpt = result.get(vid);
+      if (vOpt && vOpt.thinkingLevels === undefined) {
+        vOpt.thinkingLevels = [...ordered];
+      }
     }
   }
 
   // Attach advertised session-level thought_level options to the active default model if none was declared.
   if (current && thoughtOption) {
     const curOpt = result.get(current);
-    if (curOpt && !curOpt.thinkingLevels?.length) {
+    if (curOpt && curOpt.thinkingLevels === undefined) {
       const thoughtValues = flattenConfigOptionEntries(list(thoughtOption.options))
         .map(({ raw }) => {
           const r = object(raw);
-          return (string(r.value) ?? string(r.id) ?? string(raw))?.trim().toLowerCase();
+          const v = string(r.value) ?? string(r.id) ?? string(raw);
+          return v ? normalizeAdvertisedEffortValue(v) : undefined;
         })
         .filter((v): v is string => Boolean(v));
       if (thoughtValues.length > 0) {
@@ -1520,11 +1613,37 @@ export function parseAcpModelCatalog(
     }
   }
 
+  // When an adapter explicitly uses sibling effort variants (e.g. Antigravity) or explicitly
+  // advertises configOptions without any thought_level option (e.g. Kimi), models lacking
+  // any declared effort capability are explicitly marked `thinkingLevels: []` instead of
+  // falling back to fabricated defaults in downstream UI pickers.
+  if (familyEfforts.size > 0 && thoughtOption) {
+    for (const [id, opt] of result) {
+      if (opt.thinkingLevels === undefined && !familyEfforts.has(id) && !matchedVariantIds.has(id)) {
+        opt.thinkingLevels = [];
+        opt.reasoning = false;
+      }
+    }
+  } else if (opts?.hasConfigOptionsWithoutThought) {
+    for (const [id, opt] of result) {
+      if (opt.thinkingLevels === undefined && !familyEfforts.has(id) && !matchedVariantIds.has(id)) {
+        opt.thinkingLevels = [];
+        opt.reasoning = false;
+      }
+    }
+  }
+
   return [...result.values()];
 }
 
-function modelList(models: Json, config: Json | undefined, limit: number, thoughtOption?: Json): AcpModelOption[] {
-  return parseAcpModelCatalog(models, config, limit, thoughtOption);
+function modelList(
+  models: Json,
+  config: Json | undefined,
+  limit: number,
+  thoughtOption?: Json,
+  opts?: { hasConfigOptionsWithoutThought?: boolean },
+): AcpModelOption[] {
+  return parseAcpModelCatalog(models, config, limit, thoughtOption, opts);
 }
 
 /** Parses `agy models` (`<modelId>\t<Display Name>`) CLI output into ACP model options. */
@@ -1578,10 +1697,14 @@ export function parseOpencodeVerboseModelsOutput(raw: string, limit = ACP_DEFAUL
     const variantKeys = Object.keys(variantsObj)
       .map((k) => k.trim().toLowerCase())
       .filter(Boolean);
+    const caps = object(meta?.capabilities);
+    const explicitNonReasoning = caps.reasoning === false || meta?.reasoning === false;
+    const thinkingLevels = explicitNonReasoning ? [] : variantKeys.length > 0 ? variantKeys : undefined;
     out.push({
       id: head,
       label: name,
-      ...(variantKeys.length > 0 ? { thinkingLevels: variantKeys } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+      ...(explicitNonReasoning ? { reasoning: false } : {}),
     });
   }
   return out;
@@ -1640,12 +1763,16 @@ export function parseOmpModelsJsonOutput(raw: string, limit = ACP_DEFAULT_LIMITS
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const label = string(item.name) ?? id;
-    const thinkingLevels = item.reasoning === false ? undefined : extractEffortValues(item.thinking);
+    const thinkingLevels =
+      item.reasoning === false
+        ? []
+        : extractEffortValues(item.thinking) ?? extractEffortValues(object(item.thinking).efforts);
     out.push({
       id,
       label,
       ...(provider ? { description: provider } : {}),
-      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+      ...(item.reasoning === false ? { reasoning: false } : {}),
     });
   }
   return out;
@@ -1851,10 +1978,14 @@ class AcpSession {
   version?: string;
   model?: string;
   private defaultModel?: string;
+  private defaultEffort?: string;
   private system?: string;
   private readonly cliInjectedSystem?: string;
   private readonly cliPinnedModel?: string;
+  private readonly cliPinnedEffort?: string;
+  private readonly isBuiltinBridge: boolean;
   private readonly launchCleanup?: () => void;
+  private appliedEffort?: string;
   private closing?: Promise<void>;
   private config: Json[] = [];
   private models: Json = {};
@@ -1869,24 +2000,39 @@ class AcpSession {
     wire: AcpWire,
     cliInjectedSystem?: string,
     cliPinnedModel?: string,
+    cliPinnedEffort?: string,
     launchCleanup?: () => void,
+    isBuiltinBridge = false,
   ) {
     this.wire = wire;
     this.harness = config.id;
     this.cwd = cwd;
     this.cliInjectedSystem = cliInjectedSystem;
     this.cliPinnedModel = cliPinnedModel;
+    this.cliPinnedEffort = cliPinnedEffort;
     this.launchCleanup = launchCleanup;
+    this.isBuiltinBridge = isBuiltinBridge;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
   get canLoad() { return this.capabilities.loadSession === true; }
   get canResume() { return this.supports("resume"); }
   get closed() { return !!this.closing || this.wire.dead; }
-  needsCliModelChange(model?: string) {
+  needsEffortResetRestart(effort?: string) {
+    if (this.appliedEffort === undefined) return false;
+    const reqEffort = effort?.trim() || "";
+    if (reqEffort) return false;
+    if (this.isBuiltinBridge) return false;
+    const effortOpt = this.thoughtOption;
+    if (!effortOpt) return false;
+    const resetVal = resolveAcpEffortConfigValue(effortOpt, "") ?? this.defaultEffort;
+    return !resetVal;
+  }
+  needsCliModelChange(model?: string, effort?: string) {
     if (this.harness !== "dsh") return false;
-    const requested = model?.trim() || undefined;
-    return requested !== this.cliPinnedModel;
+    const requestedModel = model?.trim() || undefined;
+    const requestedEffort = effort?.trim() || undefined;
+    return requestedModel !== this.cliPinnedModel || requestedEffort !== this.cliPinnedEffort;
   }
   needsSystemChange(system?: string) {
     const canInject =
@@ -1895,12 +2041,17 @@ class AcpSession {
       (this.harness === "omp" && Boolean(system?.trim()));
     return canInject && this.system !== system;
   }
+  get thoughtOption() { return this.option("thought_level", "reasoning_effort", "effort", "thinking"); }
+  get hasThoughtOption() { return Boolean(this.thoughtOption); }
+  get hasConfigOptions() { return this.config.length > 0; }
   get catalog() {
+    const thoughtOption = this.thoughtOption;
     return modelList(
       this.models,
       this.option("model"),
       this.wire.limits.maxModels,
-      this.option("thought_level", "reasoning_effort", "effort", "thinking"),
+      thoughtOption,
+      { hasConfigOptionsWithoutThought: this.config.length > 0 && !thoughtOption },
     );
   }
   get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
@@ -1974,6 +2125,7 @@ class AcpSession {
     this.earlyConfig = undefined;
     this.model = string(this.option("model")?.currentValue) ?? string(this.models.currentModelId);
     this.defaultModel = this.model;
+    this.defaultEffort = string(this.thoughtOption?.currentValue);
   }
 
   close(): Promise<void> {
@@ -2001,7 +2153,18 @@ class AcpSession {
         return string(this.option("model")?.currentValue);
       }
     };
-    const model = request.model === "" ? this.defaultModel : string(request.model);
+    let model = request.model === undefined || request.model === "" ? this.defaultModel : string(request.model);
+    const reqEffort = request.effort?.trim() || "";
+    if (model && reqEffort && !this.option("thought_level", "reasoning_effort", "effort", "thinking")) {
+      // Support harnesses that expose effort levels as slash-suffixed model variants (e.g. `google/gemini-pro-latest/high`).
+      const modelOpt = this.option("model");
+      const slashVariant = `${model}/${reqEffort.toLowerCase()}`;
+      const hasSlashVariant = flattenConfigOptionEntries(list(modelOpt?.options)).some(({ raw }) => {
+        const rec = object(raw);
+        return (string(rec.value) ?? string(rec.id) ?? string(raw)) === slashVariant;
+      });
+      if (hasSlashVariant) model = slashVariant;
+    }
     if (model && this.model !== model) {
       const id = string(this.option("model")?.id);
       const legacy = () => this.wire.call("session/set_model", { sessionId, modelId: model }, signal);
@@ -2016,11 +2179,44 @@ class AcpSession {
       }
       this.model = selected ?? model;
     }
-    if (request.effort) {
-      const effortOpt = this.option("thought_level", "reasoning_effort", "effort", "thinking");
-      const resolvedEffort = resolveAcpEffortConfigValue(effortOpt, request.effort);
-      if (resolvedEffort) {
-        await set(string(effortOpt?.id) ?? "reasoning_effort", resolvedEffort);
+    const effortOpt = this.option("thought_level", "reasoning_effort", "effort", "thinking");
+    if (reqEffort) {
+      if (effortOpt) {
+        const resolvedEffort = resolveAcpEffortConfigValue(effortOpt, reqEffort);
+        if (resolvedEffort) {
+          try {
+            await set(string(effortOpt.id) ?? "reasoning_effort", resolvedEffort);
+            this.appliedEffort = resolvedEffort;
+          } catch (err) {
+            if (!(err instanceof Failure) || (err.code !== METHOD_NOT_FOUND && err.code !== INVALID_PARAMS)) throw err;
+            this.appliedEffort = undefined;
+          }
+        }
+      } else if (this.config.length === 0) {
+        // Legacy ACP adapter without advertised configOptions: attempt reasoning_effort but tolerate METHOD_NOT_FOUND / INVALID_PARAMS.
+        const resolvedEffort = resolveAcpEffortConfigValue(undefined, reqEffort);
+        if (resolvedEffort) {
+          try {
+            await set("reasoning_effort", resolvedEffort);
+            this.appliedEffort = resolvedEffort;
+          } catch (err) {
+            if (!(err instanceof Failure) || (err.code !== METHOD_NOT_FOUND && err.code !== INVALID_PARAMS)) throw err;
+            this.appliedEffort = undefined;
+          }
+        }
+      } else {
+        // Adapter explicitly advertised configOptions without any thought_level option (non-reasoning model/harness).
+        // Keep appliedEffort intact so if a later turn switches back to a reasoning model with effort="" we still reset it.
+      }
+    } else if (this.appliedEffort !== undefined) {
+      if (effortOpt) {
+        const resetVal = this.isBuiltinBridge
+          ? ""
+          : (resolveAcpEffortConfigValue(effortOpt, "") ?? this.defaultEffort);
+        if (resetVal !== undefined) {
+          await set(string(effortOpt.id) ?? "reasoning_effort", resetVal).catch(() => {});
+          this.appliedEffort = undefined;
+        }
       }
     }
     if (request.mode) {
@@ -2713,6 +2909,57 @@ export class AcpAssistantRunner {
             sessionOpenTransientFailure = false;
           }
         }
+        if (
+          !info.authRequired &&
+          models.length > 0 &&
+          !this.deps.spawn &&
+          !resolved.displayArgs.includes("(builtin-acp)") &&
+          (config.id === "omp" || config.id === "opencode" || config.id === "mimocode") &&
+          models.some((m) => m.thinkingLevels === undefined)
+        ) {
+          deadline.reset();
+          const cliMeta = await probeCliModelsFallback(
+            config,
+            resolved.bin,
+            launchEnv,
+            signal,
+            this.limits.maxModels,
+          ).catch(() => []);
+          if (cliMeta.length > 0) {
+            const sessionThoughtValues =
+              config.id === "omp" && session.thoughtOption
+                ? flattenConfigOptionEntries(list(session.thoughtOption.options))
+                    .map(({ raw }) => {
+                      const r = object(raw);
+                      const v = string(r.value) ?? string(r.id) ?? string(raw);
+                      return v ? normalizeAdvertisedEffortValue(v) : undefined;
+                    })
+                    .filter((v): v is string => Boolean(v))
+                : [];
+            const ompPrefixes = ["off", "auto"].filter((prefix) => sessionThoughtValues.includes(prefix));
+            const metaById = new Map(cliMeta.map((m) => [m.id.toLowerCase(), m]));
+            models = models.map((m) => {
+              if (m.thinkingLevels !== undefined) return m;
+              const hit = metaById.get(m.id.toLowerCase());
+              if (!hit || hit.thinkingLevels === undefined) return m;
+              if (hit.thinkingLevels.length === 0) {
+                return { ...m, thinkingLevels: [], reasoning: false };
+              }
+              const mergedLevels =
+                ompPrefixes.length > 0
+                  ? [...new Set([...ompPrefixes, ...hit.thinkingLevels])]
+                  : [...hit.thinkingLevels];
+              return { ...m, thinkingLevels: mergedLevels };
+            });
+          }
+        }
+        const anyModelHasLevels = models.some((m) => (m.thinkingLevels?.length ?? 0) > 0);
+        const allModelsExplicitlyEmpty = models.length > 0 && models.every((m) => m.thinkingLevels !== undefined && m.thinkingLevels.length === 0);
+        if (session.hasThoughtOption || anyModelHasLevels) {
+          info.supportsEffort = true;
+        } else if ((session.hasConfigOptions && !session.hasThoughtOption) || allModelsExplicitlyEmpty) {
+          info.supportsEffort = false;
+        }
         info.models = models;
         info.supportsModelSelect = session.canSelect || models.length > 0;
         return info;
@@ -2784,7 +3031,8 @@ export class AcpAssistantRunner {
       session &&
       (session.closed ||
         session.needsSystemChange(request.system) ||
-        session.needsCliModelChange(request.model) ||
+        session.needsCliModelChange(request.model, request.effort) ||
+        session.needsEffortResetRestart(request.effort) ||
         session.harness !== harness ||
         (sessionId && sessionId !== session.sessionId))
     ) {
@@ -2811,7 +3059,9 @@ export class AcpAssistantRunner {
         launched.wire,
         launched.injectedSystem,
         launched.cliModel,
+        launched.cliEffort,
         launched.cleanup,
+        launched.isBuiltinBridge,
       );
       slot.session = session;
       await session.initialize(signal);

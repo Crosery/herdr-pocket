@@ -12,16 +12,17 @@ import { Text } from "react-native-paper";
 import { router, Stack } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
-  ACP_EFFORT_STOPS,
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
+  clampAcpModelEffort,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
+  formatEffortLabel,
   formatUserModelDisplayName,
-  getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type ModelRef,
@@ -160,9 +161,19 @@ export default function ModelsScreen() {
       }),
     [acpModelChoices, acpModelSearch, acpModelVisibleLimit, activeAcpModel],
   );
-  const acpSupportsEffort = useMemo(
-    () => getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
-    [activeAcpHarness],
+  const activeAcpHarnessInfo = useMemo(
+    () => mergedAcpHarnesses.find((h) => h.id === activeAcpHarness),
+    [activeAcpHarness, mergedAcpHarnesses],
+  );
+  const acpEffortLevels = useMemo(
+    () =>
+      resolveAcpModelThinkingLevels({
+        harnessId: activeAcpHarness,
+        modelId: activeAcpModel,
+        models: acpModelChoices,
+        supportsEffort: activeAcpHarnessInfo?.supportsEffort,
+      }),
+    [acpModelChoices, activeAcpHarness, activeAcpHarnessInfo?.supportsEffort, activeAcpModel],
   );
 
   useEffect(
@@ -425,9 +436,16 @@ export default function ModelsScreen() {
                       void (async () => {
                         setBusy(true);
                         try {
+                          const nextLevels = resolveAcpModelThinkingLevels({
+                            harnessId: activeAcpHarness,
+                            modelId: "",
+                            models: acpModelChoices,
+                            supportsEffort: activeAcpHarnessInfo?.supportsEffort,
+                          });
+                          const nextEffort = clampAcpModelEffort(nextLevels, activeAcpEffort) ?? "";
                           await changeConfig({
                             executionMode: "acp",
-                            acp: { ...config.acp, harness: activeAcpHarness, model: "" },
+                            acp: { ...config.acp, harness: activeAcpHarness, model: "", effort: nextEffort },
                           });
                           setToast({ text: "已切换为默认模型" });
                         } catch (e) {
@@ -461,9 +479,16 @@ export default function ModelsScreen() {
                           void (async () => {
                             setBusy(true);
                             try {
+                              const nextLevels = resolveAcpModelThinkingLevels({
+                                harnessId: activeAcpHarness,
+                                modelId: m.id,
+                                models: acpModelChoices,
+                                supportsEffort: activeAcpHarnessInfo?.supportsEffort,
+                              });
+                              const nextEffort = clampAcpModelEffort(nextLevels, activeAcpEffort, m.id) ?? "";
                               await changeConfig({
                                 executionMode: "acp",
-                                acp: { ...config.acp, harness: activeAcpHarness, model: m.id },
+                                acp: { ...config.acp, harness: activeAcpHarness, model: m.id, effort: nextEffort },
                               });
                               setToast({
                                 text: `已选择 ${displayLabel}`,
@@ -510,17 +535,18 @@ export default function ModelsScreen() {
                 </View>
               </View>
 
-              {acpSupportsEffort ? (
+              {acpEffortLevels.length >= 2 ? (
                 <View style={{ gap: 6 }}>
                   <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
                     思考深度
                   </Text>
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    {ACP_EFFORT_STOPS.map((stop) => {
-                      const selected = activeAcpEffort === stop.value;
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {["", ...acpEffortLevels].map((lvl) => {
+                      const selected = activeAcpEffort === lvl;
+                      const label = lvl ? formatEffortLabel(lvl, true) : "默认";
                       return (
                         <Pressable
-                          key={stop.value || "default"}
+                          key={lvl || "default"}
                           disabled={busy}
                           onPress={() =>
                             void (async () => {
@@ -528,9 +554,9 @@ export default function ModelsScreen() {
                               try {
                                 await changeConfig({
                                   executionMode: "acp",
-                                  acp: { ...config.acp, harness: activeAcpHarness, effort: stop.value },
+                                  acp: { ...config.acp, harness: activeAcpHarness, effort: lvl },
                                 });
-                                setToast({ text: `思考深度已设为${stop.label}` });
+                                setToast({ text: `思考深度已设为${label}` });
                               } catch (e) {
                                 setToast({ text: (e as Error).message });
                               } finally {
@@ -539,8 +565,10 @@ export default function ModelsScreen() {
                             })()
                           }
                           style={{
-                            flex: 1,
+                            flexGrow: 1,
+                            minWidth: 52,
                             paddingVertical: 7,
+                            paddingHorizontal: 8,
                             borderRadius: radius.sm,
                             alignItems: "center",
                             borderWidth: 1,
@@ -549,13 +577,17 @@ export default function ModelsScreen() {
                           }}
                         >
                           <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.accentText : p.ink }}>
-                            {stop.label}
+                            {label}
                           </Text>
                         </Pressable>
                       );
                     })}
                   </View>
                 </View>
+              ) : acpEffortLevels.length === 1 ? (
+                <Text style={{ fontSize: 12, color: p.muted }}>
+                  思考强度固定：{formatEffortLabel(acpEffortLevels[0], true)}
+                </Text>
               ) : null}
             </View>
           ) : null}

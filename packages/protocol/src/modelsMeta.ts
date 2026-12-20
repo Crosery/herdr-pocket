@@ -280,10 +280,10 @@ export function resolveEffectiveModelId(opts: {
   );
 }
 const NON_REASONING_MODEL_RE =
-  /(?:^|\/)(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$)|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@]))/i;
+  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@])|[^/:]*(?:embedding|embed|translate|whisper|stt|tts)(?:$|[-_@.:]))/i;
 
 const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
-  [/^gemini-4-(?:neon|hydrogen)(?:$|[-_@])/i, ["low", "medium", "high", "xhigh"]],
+  [/^(?:gemini-4-(?:neon|hydrogen)|gemini-helium)(?:$|[-_@])/i, ["low", "medium", "high", "xhigh"]],
   [/^(?:gemini-4-(?:carbon|argon)|gemini-3\.[78])(?:$|[-_@])/i, ["low", "medium", "high"]],
   [/^gemini-(?:live-)?2\.5(?:$|[-_@])/i, ["minimal", "low", "medium", "high"]],
   [/^gemini-3(?:\.[156])?-flash(?:$|[-_@])/i, ["minimal", "low", "medium", "high"]],
@@ -294,6 +294,7 @@ const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly stri
   [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.]6(?:$|[-_@[])/i, ["low", "medium", "high", "max"]],
   [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4[-.]5|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
   [/^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex|mimo-v2\.6)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
+  [/^minimax-m4(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh", "max"]],
   [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:deepseek-)?(?:r1|reasoner|chat|flash|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?)(?:$|[-_.@])/i, ["low", "medium", "high"]],
   [/^(?:o1|o3|o4-mini|gpt-5(?:\.[01]|-(?:mini|nano))?)(?:$|[-_@])/i, ["low", "medium", "high"]],
 ];
@@ -307,6 +308,7 @@ function ownGet<V>(record: Readonly<Record<string, V>> | undefined, key: string)
 const EFFORT_RANK: Record<string, number> = {
   off: 0,
   none: 0,
+  disabled: 0,
   minimal: 1,
   min: 1,
   low: 2,
@@ -369,7 +371,7 @@ export const HARNESS_DEFAULT_THINKING_LEVELS: Record<string, readonly string[]> 
   craft: ["low", "medium", "high"],
   openclaw: ["low", "medium", "high"],
   crosery: ["low", "medium", "high", "xhigh", "max", "auto"],
-  prime: ["low", "medium", "high", "xhigh", "max", "auto"],
+  prime: ["low", "medium", "high", "xhigh", "max"],
   commandcode: ["low", "medium", "high", "xhigh", "max", "auto"],
   reasonix: ["low", "medium", "high", "xhigh", "max", "auto"],
   crush: ["low", "medium", "high", "max"],
@@ -393,7 +395,8 @@ export function normalizeSwitchHarness(raw?: string | null): string {
   const canonical = canonicalUnifloHarnessId(raw);
   if (!canonical) return "generic";
   const h = canonical;
-  if (h.includes("claude") || h === "crosery" || h === "prime" || h === "commandcode" || h === "reasonix") return "claude";
+  if (h.includes("claude") || h === "crosery" || h === "commandcode" || h === "reasonix") return "claude";
+  if (h === "prime") return "prime";
   if (h === "omp" || h.includes("oh-my-pi")) return "omp";
   if (h === "pi" || h.includes("pi-mono")) return "pi";
   if (h.includes("codex")) return "codex";
@@ -419,14 +422,31 @@ export function normalizeSwitchHarness(raw?: string | null): string {
   return h;
 }
 
+function unwrapJsonTupleModelId(raw: string): string {
+  const s = raw.trim();
+  if (!s.startsWith("[")) return s;
+  try {
+    const parsed: unknown = JSON.parse(s);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[1] === "string" && parsed[1].trim()) {
+      const prov = typeof parsed[0] === "string" ? parsed[0].trim() : "";
+      const leaf = parsed[1].trim();
+      return prov && !leaf.includes("/") ? `${prov}/${leaf}` : leaf;
+    }
+  } catch {
+    // not a JSON tuple
+  }
+  return s;
+}
+
 /** Returns true when `modelId` matches an explicit non-reasoning model pattern. */
 export function isNonReasoningModelName(modelId?: string | null): boolean {
-  const base = stripModelEffortSuffix(modelId);
+  const base = stripModelEffortSuffix(unwrapJsonTupleModelId(modelId ?? ""));
   return Boolean(base) && NON_REASONING_MODEL_RE.test(base);
 }
 
 function matchExplicitModelFamilyLevels(baseModel: string): readonly string[] | undefined {
-  const leaf = baseModel.trim().split("/").pop()?.toLowerCase() ?? "";
+  const unwrapped = unwrapJsonTupleModelId(baseModel);
+  const leaf = unwrapped.trim().split("/").pop()?.replace(/^custom-local:/i, "").toLowerCase() ?? "";
   if (!leaf || leaf.startsWith("@")) return undefined;
   const ossMatch = GPT_OSS_EFFORT_RE.exec(leaf);
   if (ossMatch?.[1]) return [ossMatch[1].toLowerCase()];
@@ -463,7 +483,7 @@ export function inferModelThinkingLevels(
     return fallbackLevels;
   }
 
-  const base = stripModelEffortSuffix(trimmed);
+  const base = stripModelEffortSuffix(unwrapJsonTupleModelId(trimmed));
   if (!base || base.startsWith("@")) {
     return fallbackLevels;
   }
