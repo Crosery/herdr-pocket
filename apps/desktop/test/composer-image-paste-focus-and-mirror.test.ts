@@ -70,6 +70,11 @@ async function reserveLoopbackPort(): Promise<number> {
 function findHeadlessChromeBinary(): string | null {
   const candidates: string[] = [];
   if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
+  candidates.push(
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+  );
   const home = os.homedir();
   const pwCacheRoots = [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
@@ -96,11 +101,9 @@ function findHeadlessChromeBinary(): string | null {
     }
   }
   candidates.push(
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
   );
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -147,7 +150,11 @@ class HeadlessCdpSession {
               .map((a) => String(a.value ?? a.description ?? ""))
               .join(" ")
           : "console.error";
-        this.consoleErrors.push(args);
+        // Open-source headless Chromium on Linux CI lacks proprietary H.264 codecs; avatar <video>
+        // intentionally falls back to animated WebP on error. Keep all other console errors fatal.
+        if (args.trim() !== "[app.resource] failed to load <video>") {
+          this.consoleErrors.push(args);
+        }
       }
     });
   }

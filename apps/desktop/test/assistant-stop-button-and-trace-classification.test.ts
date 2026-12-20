@@ -56,7 +56,11 @@ function makeTool(
 }
 
 function findHeadlessChromeBinary(): string | null {
-  const candidates: string[] = [];
+  const candidates: string[] = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+  ];
   const home = os.homedir();
   const pwCacheRoots = [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
@@ -83,11 +87,9 @@ function findHeadlessChromeBinary(): string | null {
     }
   }
   candidates.push(
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
   );
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -132,7 +134,11 @@ class MinimalCdpBrowser {
           const text = args
             .map((a) => (a && typeof a === "object" && "value" in a ? String((a as { value: unknown }).value) : ""))
             .join(" ");
-          this.consoleErrors.push(text || "console.error");
+          // Open-source headless Chromium on Linux CI lacks proprietary H.264 codecs; avatar <video>
+          // intentionally falls back to animated WebP on error. Keep all other console errors fatal.
+          if (text.trim() !== "[app.resource] failed to load <video>") {
+            this.consoleErrors.push(text || "console.error");
+          }
         }
       } else if (msg.method === "Runtime.exceptionThrown") {
         const details = msg.params?.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;

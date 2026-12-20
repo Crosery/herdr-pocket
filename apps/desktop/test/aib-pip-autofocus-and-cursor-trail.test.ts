@@ -55,10 +55,8 @@ function resolveDesktopPackageJson(): string {
 const DESKTOP_PKG_PATH = resolveDesktopPackageJson();
 const DESKTOP_PKG_URL = pathToFileURL(DESKTOP_PKG_PATH).href;
 const desktopRequire = createRequire(DESKTOP_PKG_PATH);
-const hostdRequire = createRequire(path.resolve(REPO_ROOT, "apps/hostd/package.json"));
 const ts = desktopRequire("typescript") as typeof import("typescript");
 const vite = desktopRequire("vite") as typeof import("vite");
-const WsClient = hostdRequire("ws") as typeof import("ws");
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -899,10 +897,10 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
     }
     assert.ok(wsUrl, "Chrome DevTools WebSocket endpoint must come online");
 
-    const ws = new WsClient(wsUrl);
+    const ws = new WebSocket(wsUrl);
     await new Promise<void>((resolveOpen, rejectOpen) => {
-      ws.once("open", () => resolveOpen());
-      ws.once("error", rejectOpen);
+      ws.addEventListener("open", () => resolveOpen(), { once: true });
+      ws.addEventListener("error", () => rejectOpen(new Error("CDP WebSocket open failed")), { once: true });
     });
     t.after(() => {
       try {
@@ -915,8 +913,8 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
     let cdpId = 0;
     const browserErrors: string[] = [];
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-    ws.on("message", (raw) => {
-      const msg = JSON.parse(String(raw)) as {
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
         id?: number;
         method?: string;
         params?: Record<string, unknown>;
