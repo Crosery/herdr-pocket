@@ -36,6 +36,15 @@ import { redact } from "../eventlog.ts";
 import { timeZone, zonedParts } from "./timezone.ts";
 import { selectUrgentReachoutChannels } from "./triagePolicy.ts";
 
+/** Structural group thread ID patterns across WeChat, Feishu, QQ, and generic IM channels. */
+export const GROUP_THREAD_ID_RE =
+  /(?:@chatroom$|^oc_|^(?:group|gid|grp)[:_-]|(?:^|[_:-])(?:grp|group|chatroom)(?:[_:-]|$))/i;
+
+/** Returns true when a threadId structurally identifies a group chat (cannot be downgraded to DM). */
+export function isStructuralGroupThreadId(threadId: string | undefined): boolean {
+  return Boolean(threadId && GROUP_THREAD_ID_RE.test(threadId.trim()));
+}
+
 export interface OutboundAdapterPayload {
   channel: AssistantReachoutChannel;
   urgency: "normal" | "urgent";
@@ -876,7 +885,7 @@ export class SingleOutboundGateway {
       explicitIncidentKey?: boolean;
     },
   ):
-    | { suppressed: true; result: OutboundDispatchResult }
+    | { suppressed: true; result: OutboundDispatchResult; sanitizedNotice: Notice }
     | {
         suppressed: false;
         startedAt: number;
@@ -921,11 +930,22 @@ export class SingleOutboundGateway {
     const latestRec = this.latestIncidentForDedupKey(dedupKey);
     const explicitRec = notice.incidentKey ? this.incidents.get(notice.incidentKey) : undefined;
     let incidentKey = notice.incidentKey?.trim() || dedupKey;
+    const buildSanitizedNotice = (resolvedIncidentKey: string): Notice => ({
+      ...notice,
+      title: cleanTitle,
+      body: cleanBody,
+      ...(cleanDetails !== undefined ? { details: cleanDetails } : {}),
+      dedupKey,
+      incidentKey: resolvedIncidentKey,
+      triageTier: tier,
+      ...(urgency === "urgent" ? { urgent: true } : {}),
+    });
 
     if (!opts?.bypassAckGate) {
       if (opts?.explicitIncidentKey && explicitRec?.acknowledged) {
         return {
           suppressed: true,
+          sanitizedNotice: buildSanitizedNotice(explicitRec.incidentKey),
           result: this.recordSuppressed({
             kind: "proactive_notice",
             status: "suppressed_acked",
@@ -944,6 +964,7 @@ export class SingleOutboundGateway {
         if (latestRec.stateFingerprint === stateFingerprint || latestRec.stateFingerprint === "acked") {
           return {
             suppressed: true,
+            sanitizedNotice: buildSanitizedNotice(latestRec.incidentKey),
             result: this.recordSuppressed({
               kind: "proactive_notice",
               status: "suppressed_acked",
@@ -968,6 +989,7 @@ export class SingleOutboundGateway {
     if (urgency !== "urgent" && isWithinQuietHours(nowMs, this.deps.quietHours)) {
       return {
         suppressed: true,
+        sanitizedNotice: buildSanitizedNotice(incidentKey),
         result: this.recordSuppressed({
           kind: "proactive_notice",
           status: "suppressed_quiet_hours",
@@ -983,16 +1005,7 @@ export class SingleOutboundGateway {
       };
     }
 
-    const sanitizedNotice: Notice = {
-      ...notice,
-      title: cleanTitle,
-      body: cleanBody,
-      ...(cleanDetails !== undefined ? { details: cleanDetails } : {}),
-      dedupKey,
-      incidentKey,
-      triageTier: tier,
-      ...(urgency === "urgent" ? { urgent: true } : {}),
-    };
+    const sanitizedNotice: Notice = buildSanitizedNotice(incidentKey);
     const plainText = this.formatReachoutExternalText(sanitizedNotice);
     const externalTargets = targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch));
     const localTargets = targetChannels.filter((ch) => LOCAL_NOTIFY_CHANNEL_SET.has(ch));
@@ -1297,9 +1310,15 @@ export class SingleOutboundGateway {
       `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(normalizeFingerprintInput(cleanText))}`;
     const incidentKey = dedupKey;
 
+    // Defense-in-depth: structural group thread IDs can NEVER be downgraded to "dm" by caller parameters.
+    const effectiveChatType: "dm" | "group" =
+      req.chatType === "group" || isStructuralGroupThreadId(req.threadId)
+        ? "group"
+        : "dm";
+
     // Cross-channel group write guard (fail-closed unless explicitly confirmed by owner).
     const isCrossChannelGroupWrite =
-      req.chatType === "group" &&
+      effectiveChatType === "group" &&
       Boolean(req.originChannel) &&
       req.originChannel !== req.targetChannel;
     if (isCrossChannelGroupWrite && req.confirmed !== true) {
@@ -1336,7 +1355,7 @@ export class SingleOutboundGateway {
           sourceChannel: req.originChannel,
           threadId: req.threadId,
           replyToMessageId: req.replyToMessageId,
-          chatType: req.chatType,
+          chatType: effectiveChatType,
         });
         if (res.ok) {
           delivered.push(req.targetChannel);
@@ -1362,7 +1381,7 @@ export class SingleOutboundGateway {
             triageTier: 1,
             origin: {
               channel: req.targetChannel,
-              chatType: req.chatType,
+              chatType: effectiveChatType,
               ...(req.threadId ? { threadId: req.threadId } : {}),
               ...(externalMessageId ? { externalMessageId } : {}),
               direction: "outbound_reply",

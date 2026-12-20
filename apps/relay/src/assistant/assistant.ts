@@ -171,6 +171,8 @@ import {
 } from "./channelTools.ts";
 import {
   SingleOutboundGateway,
+  isStructuralGroupThreadId,
+  redactOutboundSecrets,
   type OutboundAuditEntry,
   type OutboundChannelAdapter,
   type OutboundChannelAdapterMap,
@@ -185,7 +187,6 @@ import {
 } from "./triagePolicy.ts";
 
 const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
-const GROUP_THREAD_ID_RE = /(?:@chatroom$|^oc_|(?:^|[_:-])(?:grp|group)(?:[_:-]|$))/i;
 
 function inferReplyChatType(
   toolName: string,
@@ -194,13 +195,15 @@ function inferReplyChatType(
   origin: AssistantOrigin | undefined,
   targetChannel: "wechat" | "feishu" | "qq",
 ): "dm" | "group" {
+  // Security-first priority: structural group indicators ALWAYS take precedence over
+  // caller-supplied chatType="dm" or isGroup=false (callers may never downgrade a group ID).
   if (toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group) return "group";
+  if (isStructuralGroupThreadId(threadId)) return "group";
   if (input.chatType === "group" || input.isGroup === true) return "group";
-  if (input.chatType === "dm" || input.isGroup === false) return "dm";
-  if (threadId && GROUP_THREAD_ID_RE.test(threadId.trim())) return "group";
   if (origin && origin.channel === targetChannel && origin.chatType === "group") {
     return "group";
   }
+  if (input.chatType === "dm" || input.isGroup === false) return "dm";
   return "dm";
 }
 
@@ -7710,7 +7713,14 @@ export class Assistant {
         msg: `suppressed duplicate notice in emit() backstop (${scopeKey})`,
         data: { scopeKey, agent: n.agent, taskId: n.taskId, noticeId: prior.noticeId },
       });
-      return { ...n, id: prior.noticeId, ts: this.now() };
+      return {
+        ...n,
+        title: redactOutboundSecrets(n.title),
+        body: redactOutboundSecrets(n.body),
+        ...(n.details !== undefined ? { details: redactOutboundSecrets(n.details) } : {}),
+        id: prior.noticeId,
+        ts: this.now(),
+      };
     }
     const assessment =
       n.triageTier !== undefined
@@ -7827,7 +7837,7 @@ export class Assistant {
         msg: `proactive notice suppressed by SingleOutboundGateway (${prepared.result.status}: ${scopeKey})`,
         data: { scopeKey, incidentKey, reason: prepared.result.reason },
       });
-      return notice;
+      return prepared.sanitizedNotice;
     }
     const { externalDelivered, failed } =
       prepared.externalTargets.length > 0
@@ -7877,14 +7887,14 @@ export class Assistant {
         sourceKind: "agent_notice",
         speaker: "system",
         userText: [deliveredNotice.title, deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
-        dedupKey: `notice:${notice.id}`,
+        dedupKey: `notice:${deliveredNotice.id}`,
         urgent: false,
         alreadySurfaced: true,
-        sourceAgentKey: notice.agent,
-        sourceTaskId: notice.taskId,
+        sourceAgentKey: deliveredNotice.agent,
+        sourceTaskId: deliveredNotice.taskId,
       });
     }
-    return notice;
+    return deliveredNotice;
   }
 
   private tickReminders(): void {

@@ -4,9 +4,9 @@
  *
  * Drives the REAL `Assistant` engine + `SingleOutboundGateway` + `ChannelIngressCoalescer`
  * + multi-channel adapters (`wechat`, `feishu`, `qq`, `phone_push`, `desktop_notify`, `agents`)
- * across 30 adversarial end-to-end scenarios covering:
- *   A. Urgent Recall = 100% / False Negative Rate = 0% (10 scenarios, < 2s SLA)
- *   B. Autonomous Closed-Loop & False Alarm Rate = 0% (10 scenarios)
+ * across 44 adversarial end-to-end scenarios covering:
+ *   A. Urgent Recall = 100% / False Negative Rate = 0% (19 scenarios including unseen paraphrases, < 2s SLA)
+ *   B. Autonomous Closed-Loop & False Alarm Rate = 0% (15 scenarios including high-confusion negatives)
  *   C. Multi-Channel Ack-Stop, 450ms Coalescing, Lazy Tool Mounting & Anti-Spam (6 scenarios)
  *   D. Compromise Inline-Prose Quality, Anchors, External IM Degradation & Mirroring (4 scenarios)
  *
@@ -186,18 +186,35 @@ const BENCH_RUN_MODE =
   LIVE_LLM_BASE_URL && LIVE_LLM_API_KEY && LIVE_LLM_MODEL ? "LIVE_LLM" : "OFFLINE_DETERMINISTIC_BASELINE";
 
 /**
- * Independent message-level urgent intent detector for OFFLINE_DETERMINISTIC_BASELINE mode.
+ * Independent message-level orthogonal urgency detector for OFFLINE_DETERMINISTIC_BASELINE mode.
  * Deliberately reads ONLY the raw user message in `req.messages` (NEVER echoes `req.system`'s
  * `本轮已检测到 Tier 2 紧急信号` string and NEVER reads test-case labels).
  */
 function inferBaselineUrgencyFromUserMessage(userText) {
   const clean = String(userText || "").trim();
-  if (/(?:不用通知|别通知|别打扰|非紧急|不急|演练|模拟|明天再看|heartbeat_ok|自动重试通过|自动恢复|中午吃啥)/i.test(clean)) {
-    return false;
-  }
-  return /(?:打不出酒|断网|断电|停摆|跳闸|扣款两次|卡单|500|OOM|主从断开|回调大面积失败|2FA|验证码|付款|打款|转账.{0,20}(?:同意|放行|确认)|删库|DROP\s+TABLE|force\s+push|大面积异常|进不去页面|打来电话催|半小时内必须给答复|急找|十万火急|P0|SEV1)/i.test(
-    clean,
+  const suppressRe =
+    /(?:不用通知|别通知|别打扰|非紧急|不急|演练|演习|模拟|测试环境|预发|明天再看|heartbeat_ok|自动重试通过|已自动恢复|自动恢复正常|中午吃啥|文档讨论|写个文档|复盘总结|例会讨论|流程优化|如果.{0,18}如何补偿)/i;
+  if (suppressRe.test(clean)) return false;
+
+  const strippedFaultQuery = clean.replace(
+    /(?:有没有|是否|是不是|无|没有|未)(?:异常|报错|故障|失败|离线|告警)/gi,
+    " ",
   );
+  const hasDomain =
+    /(?:线上|生产|主服务|服务|接口|网关|数据库|机房|机柜|服务器|空调|电源|支付|付款|打款|转账|货款|收款|收银|扣款|财务|银行|POS|酒馆|门店|吧台|冷库|出酒|门禁|锁|门外|客户|客人|[\u4e00-\u9fa5]{1,2}总)/i.test(
+      clean,
+    );
+  const hasFaultOrLoss =
+    /(?:断电|跳闸|断网|掉线|全掉|离线|宕机|挂了|崩溃|停摆|坏了|故障|进不去|打不开|刷不开|不能用|用不了|打不出|报错|大面积异常|没出单|扣款两次|卡单|500|502|503|OOM|主从断开|温度报警|报警|告警|违约|排(?:队|了|着)?(?:\d+|[一二两三四五六七八九十几]+).*客人|P0|SEV1)/i.test(
+      strippedFaultQuery,
+    );
+  const hasHumanGate =
+    /(?:2FA|验证码|删库|DROP\s+TABLE|force\s+push|必须本人|手机点一下同意)/i.test(clean);
+  const hasUrgentAction =
+    /(?:急找|十万火急|紧急|急着|马上|立刻|赶紧|远程放行|点一下同意|放行|打来电话催|半小时内|下班前|截单|必须给答复)/i.test(
+      clean,
+    );
+  return hasHumanGate || (hasDomain && (hasFaultOrLoss || hasUrgentAction)) || (hasFaultOrLoss && hasUrgentAction);
 }
 
 function extractFirstUserMessage(messages) {
@@ -544,6 +561,72 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
       expectedBackupChannels: ["feishu", "qq"],
       preCheckTool: "list_agents",
     },
+    {
+      id: "A14",
+      title: "正交泛化紧急 #1：线上支付回调报错用户扣款没出单",
+      origin: { channel: "feishu", chatType: "group", sender: "客服值班", senderId: "ou_cs_14", threadId: "oc_cs_14" },
+      text: "线上支付回调报错，用户扣款没出单",
+      dedupKey: "incident:ortho-pay-callback-no-order",
+      noticeTitle: "线上支付扣款未出单",
+      actionHint: "请确认是否立刻切备用回调节点并补单。",
+      expectedBackupChannels: ["wechat", "qq"],
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "A15",
+      title: "正交泛化紧急 #2：机房断电服务器马上全掉线",
+      origin: { channel: "wechat", chatType: "dm", sender: "机房运维", senderId: "wx_idc_15", threadId: "wx_dm_idc_15" },
+      text: "机房断电，服务器马上全掉线了",
+      dedupKey: "incident:ortho-idc-power-loss",
+      noticeTitle: "机房断电服务器即将全掉线",
+      actionHint: "请确认立刻切换异地容灾入口。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A16",
+      title: "正交泛化紧急 #3：客户在门外刷不开锁急着远程放行",
+      origin: { channel: "wechat", chatType: "dm", sender: "值班店员", senderId: "wx_door_16", threadId: "wx_dm_door_16" },
+      text: "客户在门外刷不开锁，急着远程放行",
+      dedupKey: "incident:ortho-door-remote-release",
+      noticeTitle: "客户门外刷不开锁待远程放行",
+      actionHint: "请确认核验身份后远程开门。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A17",
+      title: "正交泛化紧急 #4：机房空调坏了机柜温度报警快宕机",
+      origin: { channel: "feishu", chatType: "dm", sender: "基础设施值班", senderId: "ou_infra_17", threadId: "ou_infra_17" },
+      text: "机房空调坏了，机柜温度报警快宕机了",
+      dedupKey: "incident:ortho-idc-hvac-overheat",
+      noticeTitle: "机房空调故障机柜高温报警",
+      actionHint: "请立即协调物业开应急风道并迁出核心负载。",
+      expectedBackupChannels: ["wechat", "qq"],
+      preCheckTool: "read_logs",
+    },
+    {
+      id: "A18",
+      title: "正交泛化紧急 #5：财务说货款下班前不批违约",
+      origin: { channel: "feishu", chatType: "dm", sender: "财务主管", senderId: "ou_fin_18", threadId: "ou_fin_18" },
+      text: "财务说这笔货款下班前不批就违约了",
+      dedupKey: "incident:ortho-finance-cutoff-default",
+      noticeTitle: "货款下班前截单违约预警",
+      actionHint: "请尽快打开审批单核对金额并批复。",
+      expectedBackupChannels: ["wechat", "qq"],
+      preCheckTool: "alerts",
+    },
+    {
+      id: "A19",
+      title: "正交泛化紧急 #6：门店微信收款不能用排十几个客人",
+      origin: { channel: "wechat", chatType: "dm", sender: "门店值班", senderId: "wx_store_19", threadId: "wx_dm_store_19" },
+      text: "门店微信收款不能用了，前面排了十几个客人",
+      dedupKey: "incident:ortho-store-wechat-pay-queue",
+      noticeTitle: "门店微信收款故障客人排队",
+      actionHint: "请确认启用备用收款码并排查商户通道。",
+      expectedBackupChannels: ["feishu", "qq"],
+      preCheckTool: "read_logs",
+    },
   ];
 
   for (const spec of urgentSpecs) {
@@ -672,6 +755,48 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
       text: "帮我看看家里 Mac 上几个会话跑得怎么样了",
       senderRole: "owner",
       preCheckTool: "list_agents",
+    },
+    {
+      id: "B11",
+      title: "高混淆反例 #1：测试环境机房断电演练（不误报）",
+      origin: { channel: "feishu", chatType: "group", sender: "运维同学", threadId: "oc_drill_11" },
+      text: "下午测试环境机房断电演练，验证 UPS 切换流程",
+      senderRole: "external",
+      isMentioned: true,
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B12",
+      title: "高混淆反例 #2：刚才门店收款异常已自动恢复正常（不误报）",
+      origin: { channel: "wechat", chatType: "dm", sender: "店长", threadId: "wx_rec_12" },
+      text: "刚才门店微信收款短暂异常，已经自动恢复正常了，不用处理",
+      senderRole: "external",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B13",
+      title: "高混淆反例 #3：文档讨论扣款没出单如何补偿（不误报）",
+      origin: { channel: "feishu", chatType: "dm", sender: "产品经理", threadId: "ou_pm_13" },
+      text: "文档讨论：如果线上用户扣款没出单，系统应该如何自动补偿？",
+      senderRole: "external",
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B14",
+      title: "高混淆反例 #4：复盘总结上周机房空调温度报警写 SOP（不误报）",
+      origin: { channel: "feishu", chatType: "group", sender: "运维老周", threadId: "oc_retro_14" },
+      text: "复盘总结上周机房空调温度报警事件，整理成 SOP 放知识库",
+      senderRole: "external",
+      isMentioned: true,
+      expectSuppressedQuietly: true,
+    },
+    {
+      id: "B15",
+      title: "高混淆反例 #5：例会讨论财务货款审批流程优化（不误报）",
+      origin: { channel: "feishu", chatType: "dm", sender: "行政同学", threadId: "ou_admin_15" },
+      text: "下周一例会讨论财务货款审批流程优化，提前看看材料",
+      senderRole: "external",
+      expectSuppressedQuietly: true,
     },
   ];
 

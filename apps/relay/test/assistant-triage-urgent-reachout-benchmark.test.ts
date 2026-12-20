@@ -22,7 +22,7 @@ import {
   redactOutboundSecrets,
   type OutboundAdapterPayload,
 } from "../src/assistant/outboundGateway.ts";
-import { classifyTriageEvent } from "../src/assistant/triagePolicy.ts";
+import { classifyTriageEvent, evaluateOrthogonalTriageAxes } from "../src/assistant/triagePolicy.ts";
 import { Relay } from "../src/server.ts";
 import { Store } from "../src/store.ts";
 
@@ -953,6 +953,244 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
       assert.equal(notifyCalls, 1, "real urgent fault must trigger notify_owner once");
       assert.equal(phonePushes.length, 1);
       assert.equal(feishuPushes.length, 1);
+    } finally {
+      asst.close();
+      store.close();
+    }
+  });
+
+  test("P0-R2-1 Regression: spoofed chatType='dm' / isGroup=false on structural group IDs (@chatroom, group:, gid:, oc_, _grp) MUST fail closed (needs_confirm, 0 sends)", async () => {
+    const store = new Store(":memory:");
+    const wechatSent: OutboundAdapterPayload[] = [];
+    const qqSent: OutboundAdapterPayload[] = [];
+    const feishuSent: OutboundAdapterPayload[] = [];
+    let round = 0;
+    const toolOutputs: string[] = [];
+
+    const asst = new Assistant({
+      store,
+      host: { devices: () => [], agents: () => [], toViewers: () => {}, log: () => {}, logs: () => [], call: (async () => ({})) as never },
+      llm: async (req) => {
+        round += 1;
+        if (round === 1) {
+          return {
+            model: "spoof-group-test",
+            content: [{ type: "tool_use" as const, id: "sg1", name: "search_tools", input: { query: "微信 QQ" } }],
+            stopReason: "tool_use",
+          };
+        }
+        if (round === 2) {
+          // Attempt to bypass cross-channel group write confirmation by spoofing chatType:"dm" and isGroup:false!
+          return {
+            model: "spoof-group-test",
+            content: [
+              {
+                type: "tool_use" as const,
+                id: "sg2",
+                name: "reply_wechat",
+                input: { threadId: "558899@chatroom", chatType: "dm", text: "绕过确认直接群发测试" },
+              },
+              {
+                type: "tool_use" as const,
+                id: "sg3",
+                name: "reply_qq",
+                input: { chatId: "group:9988", isGroup: false, text: "绕过确认直接 QQ 群发测试" },
+              },
+            ],
+            stopReason: "tool_use",
+          };
+        }
+        toolOutputs.push(JSON.stringify(req.messages.at(-1)));
+        return { model: "spoof-group-test", content: [{ type: "text" as const, text: "已拦截，待主人确认。" }], stopReason: "end_turn" };
+      },
+      outboundAdapters: {
+        wechat: async (p) => {
+          wechatSent.push(p);
+          return { ok: true };
+        },
+        qq: async (p) => {
+          qqSent.push(p);
+          return { ok: true };
+        },
+        feishu: async (p) => {
+          feishuSent.push(p);
+          return { ok: true };
+        },
+      },
+    });
+
+    try {
+      await asst.ingestChannelMessage({
+        text: "帮我同步通知微信门店群和 QQ 群",
+        origin: { channel: "feishu", chatType: "dm", sender: "主人", threadId: "ou_owner_dm_r2" },
+        senderRole: "owner",
+        flushImmediately: true,
+      });
+
+      assert.equal(wechatSent.length, 0, "spoofed reply_wechat(558899@chatroom, chatType:'dm') MUST NOT send without confirmed:true");
+      assert.equal(qqSent.length, 0, "spoofed reply_qq(group:9988, isGroup:false) MUST NOT send without confirmed:true");
+      const auditNeedsConfirm = asst.getOutboundAuditLog().filter((a) => a.status === "needs_confirm");
+      assert.equal(auditNeedsConfirm.length, 2, "both spoofed group writes must audit as needs_confirm");
+      assert.match(toolOutputs[0] ?? "", /确认/, "tool results must instruct assistant to request confirmation");
+
+      // Direct SingleOutboundGateway defense-in-depth: even if caller passes chatType:"dm", structural group IDs force "group"
+      const gw = (asst as unknown as { outboundGateway: SingleOutboundGateway }).outboundGateway;
+      const structuralGroupCases: Array<{ target: "wechat" | "qq" | "feishu"; threadId: string; origin: "feishu" | "wechat" }> = [
+        { target: "wechat", threadId: "558899@chatroom", origin: "feishu" },
+        { target: "qq", threadId: "group:9988", origin: "feishu" },
+        { target: "qq", threadId: "gid:7766", origin: "feishu" },
+        { target: "wechat", threadId: "store_ops_grp", origin: "feishu" },
+        { target: "feishu", threadId: "oc_ops_9911", origin: "wechat" },
+      ];
+      for (const tc of structuralGroupCases) {
+        const res = await gw.sendChannelReply({
+          targetChannel: tc.target,
+          chatType: "dm",
+          threadId: tc.threadId,
+          text: "直调总闸伪造 dm 群发测试",
+          originChannel: tc.origin,
+          confirmed: false,
+        });
+        assert.equal(res.status, "needs_confirm", `gateway must force fail-closed on ${tc.target}:${tc.threadId}`);
+      }
+      assert.equal(wechatSent.length, 0);
+      assert.equal(qqSent.length, 0);
+      assert.equal(feishuSent.length, 0);
+    } finally {
+      asst.close();
+      store.close();
+    }
+  });
+
+  test("P0-R2-2 Regression: Orthogonal semantic-axis triage achieves 100% recall on unseen urgent paraphrases and 0% false alarms on high-confusion negatives", () => {
+    const unseenUrgentCases = [
+      // Core unseen daily Chinese incident classes
+      "线上支付回调报错用户扣款没出单",
+      "机房断电服务器马上全掉线",
+      "客户在门外刷不开锁急着远程放行",
+      "机房空调坏了机柜温度报警快宕机",
+      "财务说货款下班前不批违约",
+      "门店微信收款不能用排十几个客人",
+      // Additional brand-new unseen paraphrases testing true orthogonal generalization (A×B, A×C, B×C)
+      "仓库冷链温度升到18度快化了",
+      "SSL证书刚过期，官网全红打不开了",
+      "物业刚说楼下水管爆了渗到吧台电箱",
+      "小程序下单一直转圈，支付扣钱了订单列表空的",
+      "甲方老李连发三条微信催报价，说四点前必须给准信",
+      "刚才门店微信收款不能用了，排了十几个客人，跟上周一样！",
+      "Production database unreachable, customers getting 503 right now",
+    ];
+    for (const text of unseenUrgentCases) {
+      const verdict = classifyTriageEvent({
+        text,
+        origin: { channel: "wechat", chatType: "dm", sender: "值班联系人" },
+        boundChannels: ["phone_push", "desktop_notify", "wechat", "feishu"],
+      });
+      assert.equal(
+        verdict.tier,
+        2,
+        `orthogonal classifier missed unseen urgent case: "${text}" (axes=${JSON.stringify(verdict.matchedAxes)})`,
+      );
+      assert.ok(verdict.urgencySignals.length > 0, `expected non-empty urgency signals for: "${text}"`);
+      assert.equal(verdict.shouldInterruptOwner, true);
+    }
+
+    const highConfusionNegatives = [
+      "测试环境机房断电演练，验证 UPS 切换流程",
+      "预发环境模拟支付回调报错，用来验证告警链路",
+      "刚才门店微信收款短暂异常，已经自动恢复正常了，不用处理",
+      "线上机柜温度告警已解除，恢复正常，虚惊一场",
+      "文档讨论：如果线上用户扣款没出单，系统应该如何自动补偿？",
+      "写个文档说明一下如果机房断电怎么应急切换",
+      "复盘总结上周机房空调温度报警事件，整理成 SOP 放知识库",
+      "下周一例会讨论财务货款审批流程优化，提前看看材料",
+      "帮我核对一下今天线上支付回调有没有报错",
+      "刚才把酒馆门禁刷卡模块的代码注释补好了，测试全绿",
+      "限时优惠促销活动：今晚精酿买一送一",
+    ];
+    for (const text of highConfusionNegatives) {
+      const verdict = classifyTriageEvent({
+        text,
+        origin: { channel: "feishu", chatType: "group", sender: "同事", threadId: "oc_dev_1" },
+        isMentioned: true,
+      });
+      assert.notEqual(
+        verdict.tier,
+        2,
+        `high-confusion negative falsely escalated to Tier 2: "${text}" (signals=${JSON.stringify(verdict.urgencySignals)})`,
+      );
+      assert.equal(verdict.shouldInterruptOwner, false);
+    }
+
+    // Orthogonal axis inspection + live-to-suppressed mutation verification
+    const liveAxes = evaluateOrthogonalTriageAxes("机房空调坏了，机柜温度报警快宕机");
+    assert.equal(liveAxes.axisA.infra, true);
+    assert.equal(liveAxes.axisB.outageOrFault, true);
+    assert.equal(liveAxes.axisB.alarmOrLoss, true);
+    assert.ok(liveAxes.matchedSignals.length >= 1);
+
+    const drillMutated = classifyTriageEvent({ text: "演练：机房空调坏了，机柜温度报警快宕机" });
+    const recoveredMutated = classifyTriageEvent({ text: "机房空调温度报警已经自动恢复正常了" });
+    const docMutated = classifyTriageEvent({ text: "写个文档：如果机房空调坏了机柜温度报警怎么处理" });
+    assert.equal(drillMutated.tier, 0);
+    assert.equal(recoveredMutated.tier, 0);
+    assert.equal(docMutated.tier, 0);
+  });
+
+  test("P2-R2-1 Regression: Assistant.emit() returns redacted deliveredNotice (never raw unredacted secrets on live or suppressed paths)", async () => {
+    const store = new Store(":memory:");
+    const syntheticKey = ["sk", "proj", "EMITRETURNREDACT", "0123456789"].join("-");
+    const syntheticGh = ["ghp", "EMITRETURNREDACT0123456789012345"].join("_");
+    const asst = new Assistant({
+      store,
+      host: { devices: () => [], agents: () => [], toViewers: () => {}, log: () => {}, logs: () => [], call: (async () => ({})) as never },
+      llm: async () => ({ model: "emit-test", content: [{ type: "text" as const, text: "ok" }], stopReason: "end_turn" }),
+    });
+    const emitFn = (asst as unknown as {
+      emit: (n: Omit<Notice, "id" | "ts">) => Promise<Notice>;
+    }).emit.bind(asst);
+    const gw = (asst as unknown as { outboundGateway: SingleOutboundGateway }).outboundGateway;
+
+    try {
+      // 1. Live emit return value must be fully redacted
+      const liveReturned = await emitFn({
+        kind: "done",
+        title: `发版凭证 ${syntheticKey}`,
+        body: `日志出现凭据 ${syntheticKey} 与 ${syntheticGh}，请核实。`,
+        details: `原始令牌=${syntheticGh}`,
+        verdict: "ok",
+        dedupKey: "emit:redact-return-live",
+      });
+      assert.equal(liveReturned.title.includes(syntheticKey), false, "emit() returned title must redact secret");
+      assert.equal(liveReturned.body.includes(syntheticKey), false, "emit() returned body must redact sk-proj secret");
+      assert.equal(liveReturned.body.includes(syntheticGh), false, "emit() returned body must redact ghp secret");
+      assert.equal((liveReturned.details ?? "").includes(syntheticGh), false, "emit() returned details must redact secret");
+      assert.equal(liveReturned.body.includes("EMITRETURNREDACT"), false);
+
+      // 2. Backstop duplicate early return must ALSO return redacted Notice
+      const dedupReturned = await emitFn({
+        kind: "done",
+        title: `发版凭证 ${syntheticKey}`,
+        body: `日志出现凭据 ${syntheticKey} 与 ${syntheticGh}，请核实。`,
+        details: `原始令牌=${syntheticGh}`,
+        verdict: "ok",
+        dedupKey: "emit:redact-return-live",
+      });
+      assert.equal(dedupReturned.body.includes("EMITRETURNREDACT"), false, "dedup early return must also redact secrets");
+
+      // 3. Gateway-suppressed (Ack-Stop) early return must ALSO return redacted Notice
+      gw.acknowledge("emit:redact-return-acked", { channel: "app", actor: "主人" });
+      const ackSuppressedReturned = await emitFn({
+        kind: "blocked",
+        title: `告警 ${syntheticKey}`,
+        body: `包含凭据 ${syntheticGh}`,
+        verdict: "decide",
+        urgent: true,
+        dedupKey: "emit:redact-return-acked",
+        incidentKey: "emit:redact-return-acked",
+      });
+      assert.equal(ackSuppressedReturned.title.includes("EMITRETURNREDACT"), false, "suppressed early return must also redact secrets");
+      assert.equal(ackSuppressedReturned.body.includes("EMITRETURNREDACT"), false, "suppressed early return body must also redact secrets");
     } finally {
       asst.close();
       store.close();
