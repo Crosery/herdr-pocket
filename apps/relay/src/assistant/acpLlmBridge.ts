@@ -631,6 +631,37 @@ function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string):
   return res.error || "本地智能体执行未返回内容";
 }
 
+function formatAcpFallbackBusyLabel(reason?: string): string {
+  const clean = (reason ?? "").toLowerCase();
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
+    return "本地智能体响应较慢，正在切换备用模型…";
+  }
+  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
+    return "本地智能体额度受限，正在切换备用模型…";
+  }
+  if (clean === "host_offline") {
+    return "本地电脑离线，正在切换备用模型…";
+  }
+  return "本地智能体暂不可用，正在切换备用模型…";
+}
+
+function formatAcpFallbackNoticeReason(harness: string, reason?: string): string {
+  const clean = (reason ?? "").toLowerCase();
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
+    return `本地智能体 ${harness} 响应超时`;
+  }
+  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
+    return `本地智能体 ${harness} 限流或额度不足`;
+  }
+  if (clean === "model_unavailable") {
+    return `本地智能体 ${harness} 所选模型不可用`;
+  }
+  if (clean === "tool_loop") {
+    return `本地智能体 ${harness} 触发循环保护`;
+  }
+  return `本地智能体 ${harness} 不可用`;
+}
+
 export interface AcpBackedLlmDeps {
   sessionKey: string;
   timeoutMs: number;
@@ -641,6 +672,11 @@ export interface AcpBackedLlmDeps {
   registerStream?: (streamId: string, deviceId: string, onEvent: (event: AcpPromptStreamEvent) => void) => () => void;
   hasStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => boolean;
   markStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
+  clearStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
+  /** Returns true once after explicit user engine/model switch so hostd clears stale cooldown before trying primary. */
+  consumeClearCooldown?: () => boolean;
+  /** Optional notification when hostd rotates a stateful ACP session due to handoff or budget limits. */
+  onSessionRotated?: (info: { harness: string; reason?: string }) => void;
   /** Verified sender-device context injected on round 0 so stateful ACP sessions always know the exact sender device. */
   senderDeviceContext?: string;
   /** Returns whether automatic failover across backup engines & cloud models is enabled (defaults to true). */
@@ -693,6 +729,24 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       });
     };
 
+    const runHttpFallback = async (
+      primaryTag: string,
+      busyReason: string,
+      noticeReasonLabel: string,
+    ): Promise<LlmResult> => {
+      fellBackToHttpLlm = true;
+      deps.onBusy?.(formatAcpFallbackBusyLabel(busyReason));
+      try {
+        const fallbackRes = await deps.fallbackLlm!(req);
+        emitFallbackNotice(noticeReasonLabel, fallbackRes.model);
+        return fallbackRes;
+      } catch (fallbackErr) {
+        if (req.signal?.aborted) throw fallbackErr;
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr ?? "");
+        throw new Error(`${primaryTag}；备用模型回退失败：${clip(oneLine(fbMsg), 220)}`);
+      }
+    };
+
     const hostDev = deps.resolveHostDevice();
     if (!hostDev) {
       deps.onEvent?.(
@@ -700,10 +754,11 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         `ACP host unavailable; ${allowModelFallback && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
       );
       if (allowModelFallback && deps.fallbackLlm) {
-        fellBackToHttpLlm = true;
-        const fallbackRes = await deps.fallbackLlm(req);
-        emitFallbackNotice(`本地电脑离线（${cfg.harness} 不可用）`, fallbackRes.model);
-        return fallbackRes;
+        return runHttpFallback(
+          `host_offline (${cfg.harness})`,
+          "host_offline",
+          `本地电脑离线（${cfg.harness} 不可用）`,
+        );
       }
       throw new Error("当前没有在线的电脑可运行本地智能体");
     }
@@ -716,14 +771,21 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const systemWithTools = exposeRelayTools
       ? buildAcpSystemWithRelayToolProtocol(req.system, req.tools, { disableNativeTools })
       : req.system;
+    const forceNewSession = req.forceNewSession === true;
+    if (forceNewSession) {
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+    }
+    const promptRound = forceNewSession ? 0 : currentRound;
     const statefulSession =
-      currentRound === 0 && Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
-    const prompt = formatAcpRoundPrompt(req.messages, currentRound, req.toolChoice, {
+      !forceNewSession &&
+      promptRound === 0 &&
+      Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
+    const prompt = formatAcpRoundPrompt(req.messages, promptRound, req.toolChoice, {
       statefulSession,
       senderDeviceContext: deps.senderDeviceContext,
       disableNativeTools,
     });
-    const promptImages = extractAcpPromptImages(req.messages, currentRound, { statefulSession });
+    const promptImages = extractAcpPromptImages(req.messages, promptRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
 
     const streamId = `acps_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -812,6 +874,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       : sanitizedExplicitFallbacks.length
         ? sanitizedExplicitFallbacks
         : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
+    const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
     try {
       const promptPromise = deps.callAcpPrompt(
         hostDev.id,
@@ -828,6 +891,8 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           fallbackToRelayModel: allowModelFallback,
           permissionMode: cfg.permissionMode ?? "auto",
           ...(disableNativeTools ? { disableNativeTools: true } : {}),
+          ...(clearCooldown ? { clearCooldown: true } : {}),
+          ...(forceNewSession ? { forceNewSession: true } : {}),
           timeoutMs: deps.timeoutMs,
         },
         deps.timeoutMs + 5_000,
@@ -862,14 +927,19 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         deps.fallbackLlm &&
         !(rpcErr instanceof Error && /permission_required|auth_required|cancelled/.test(rpcErr.message))
       ) {
+        const rpcMsg = clip(oneLine((rpcErr as Error).message ?? String(rpcErr ?? "")), 160);
         deps.onEvent?.(
           "warn",
-          `ACP prompt failed (${clip((rpcErr as Error).message, 160)}); falling back to relay model mode`,
+          `ACP prompt failed (${rpcMsg}); falling back to relay model mode`,
         );
-        fellBackToHttpLlm = true;
-        const fallbackRes = await deps.fallbackLlm(req);
-        emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
-        return fallbackRes;
+        if (/timed?[-_ ]?out|\btimeout\b|超时/i.test(rpcMsg)) {
+          deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+        }
+        return runHttpFallback(
+          `acp_rpc_error (${cfg.harness}: ${rpcMsg})`,
+          rpcMsg,
+          formatAcpFallbackNoticeReason(cfg.harness, rpcMsg),
+        );
       }
       throw rpcErr;
     } finally {
@@ -882,6 +952,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     if (res.ok) {
       const effectiveHarness = res.usedHarness ?? cfg.harness;
       deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
+      if (res.sessionRotated) {
+        deps.onSessionRotated?.({
+          harness: effectiveHarness,
+          reason: res.sessionRotationReason,
+        });
+      }
 
       const acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
       if (res.fellBack && res.usedHarness) {
@@ -959,15 +1035,25 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       };
     }
 
+    const primaryFailureReason = res.reason ?? res.fallbackReason ?? res.error ?? "unavailable";
+    if (
+      primaryFailureReason === "first_token_timeout" ||
+      primaryFailureReason === "timeout" ||
+      primaryFailureReason === "process_exit"
+    ) {
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+    }
+
     if (res.fallbackToModelMode === true && allowModelFallback && deps.fallbackLlm) {
       deps.onEvent?.(
         "warn",
-        `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
+        `ACP returned fallbackToModelMode (${primaryFailureReason}); falling back to relay model mode`,
       );
-      fellBackToHttpLlm = true;
-      const fallbackRes = await deps.fallbackLlm(req);
-      emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
-      return fallbackRes;
+      return runHttpFallback(
+        `acp:${cfg.harness}:${primaryFailureReason}`,
+        primaryFailureReason,
+        formatAcpFallbackNoticeReason(cfg.harness, primaryFailureReason),
+      );
     }
 
     // Thrown outside the RPC transport try/catch so explicit non-retryable responses

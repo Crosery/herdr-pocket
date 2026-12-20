@@ -1135,6 +1135,85 @@ export function parseCdpKeyChord(
   };
 }
 
+/**
+ * In-page expression evaluating whether the currently focused element (piercing Shadow DOM and
+ * same-origin iframes) accepts text input. Used to choose `keyDown`+`text` (editable) vs
+ * `rawKeyDown` without `text`/`unmodifiedText` (non-editable `<canvas>`, `<div>`, `<body>`,
+ * `<button>`, etc.) so macOS AppKit never invokes `NSBeep()` on unhandled text-insertion events.
+ */
+export const SHADOW_PIERCING_IS_EDITABLE_FOCUS_JS = `function(rootDoc) {
+  try {
+    var doc = rootDoc || document;
+    var el = doc.activeElement;
+    var guard = 0;
+    while (el && guard++ < 16) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          var subDoc = el.contentDocument;
+          if (subDoc && subDoc.activeElement && subDoc.activeElement !== el) {
+            doc = subDoc;
+            el = subDoc.activeElement;
+            continue;
+          }
+        } catch (_) {
+          break;
+        }
+      }
+      break;
+    }
+    if (doc && doc.designMode === 'on') return true;
+    if (!el || el === doc.body || el === doc.documentElement) return false;
+    if (el.isContentEditable) return true;
+    var tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (tag === 'INPUT') {
+      if (el.readOnly || el.disabled) return false;
+      var t = (el.getAttribute('type') || 'text').toLowerCase();
+      return !(t === 'button' || t === 'checkbox' || t === 'radio' || t === 'submit' ||
+               t === 'reset' || t === 'image' || t === 'file' || t === 'range' ||
+               t === 'color' || t === 'hidden');
+    }
+    var role = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase();
+    return role === 'textbox' || role === 'searchbox' || role === 'combobox';
+  } catch (_) {
+    return false;
+  }
+}`;
+
+/**
+ * Constructs a CDP `Input.dispatchKeyEvent` down payload.
+ * On editable targets (`<input>`, `<textarea>`, `contenteditable`, ARIA textbox), preserves
+ * `type: "keyDown"` with `text`/`unmodifiedText` so characters are inserted normally.
+ * On non-editable targets (`<canvas>`, `<div>`, `<body>`, `<button>`), emits `type: "rawKeyDown"`
+ * WITHOUT `text`/`unmodifiedText` so games/shortcuts receive full DOM `keydown`+`repeat` events
+ * while macOS AppKit never triggers `NSBeep()` (`systemsoundserverd actionID 4096`).
+ */
+export function buildCdpKeyDownPayload(input: {
+  def: CdpKeyDef;
+  modifiers: number;
+  commands?: string[];
+  isEditableFocus: boolean;
+  isAutoRepeat?: boolean;
+}): Record<string, unknown> {
+  const { def, modifiers, commands, isEditableFocus, isAutoRepeat } = input;
+  const emitText = Boolean(def.text && isEditableFocus);
+  return {
+    type: emitText ? "keyDown" : "rawKeyDown",
+    key: def.key,
+    code: def.code,
+    modifiers,
+    windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+    nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+    ...(isAutoRepeat ? { autoRepeat: true } : {}),
+    ...(emitText ? { text: def.text, unmodifiedText: def.text } : {}),
+    ...(!isAutoRepeat && commands?.length ? { commands } : {}),
+  };
+}
+
 function findPlaywrightBinary(roots: string[], prefix: string, relCandidates: string[]): string | null {
   for (const root of roots) {
     if (!existsSync(root)) continue;
@@ -1527,6 +1606,8 @@ export class CdpSession {
   private pendingMove: { x: number; y: number; button: string } | null = null;
   private lastMousePos: { x: number; y: number } | null = null;
   private readonly heldKeys = new Map<string, { chord: string; modifiers: string[] }>();
+  /** Cached editability of the active element from the latest `ensureInteractiveFocus()` check (avoids per-repeat CDP round-trips). */
+  private lastFocusEditable = false;
   private readonly heldMouseButtons = new Map<"left" | "right" | "middle", { x: number; y: number }>();
   private discreteInputQueue: Promise<void> = Promise.resolve();
   private wheelInFlight = 0;
@@ -2994,16 +3075,20 @@ export class CdpSession {
    * or emitting any synthetic click.
    */
   async ensureInteractiveFocus(): Promise<boolean> {
-    if (this.closed) return false;
+    if (this.closed) {
+      this.lastFocusEditable = false;
+      return false;
+    }
     try {
-      const focused = await this.evalJson<boolean>(
+      const state = await this.evalJson<{ focused: boolean; editable: boolean }>(
         `(function(){
+          var isEditable = ${SHADOW_PIERCING_IS_EDITABLE_FOCUS_JS};
           try {
-            if (document.pointerLockElement) return true;
+            if (document.pointerLockElement) return { focused: true, editable: false };
             var ae = document.activeElement;
             if (ae && ae !== document.body && ae !== document.documentElement) {
               if (typeof window.focus === 'function' && !document.hasFocus()) window.focus();
-              return true;
+              return { focused: true, editable: isEditable(document) };
             }
             if (typeof window.focus === 'function') window.focus();
             var isVis = function(el) {
@@ -3042,18 +3127,20 @@ export class CdpSession {
               }
               if (typeof target.focus === 'function') {
                 try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
-                return document.activeElement === target;
+                return { focused: document.activeElement === target, editable: isEditable(document) };
               }
             }
-            return false;
+            return { focused: false, editable: isEditable(document) };
           } catch (_) {
-            return false;
+            return { focused: false, editable: false };
           }
         })()`,
         INTERACTIVE_FOCUS_TIMEOUT_MS,
       );
-      return Boolean(focused);
+      this.lastFocusEditable = Boolean(state?.editable);
+      return Boolean(state?.focused);
     } catch {
+      this.lastFocusEditable = false;
       return false;
     }
   }
@@ -3095,16 +3182,29 @@ export class CdpSession {
     await this.ensureInteractiveFocus().catch(() => false);
     const mergedModifiers = extraModifiers.length ? extraModifiers : this.collectHeldModifierChords();
     const { def, modifiers, commands } = parseCdpKeyChord(chord, mergedModifiers);
-    await this.cdp("Input.dispatchKeyEvent", {
-      type: def.text ? "keyDown" : "rawKeyDown",
-      key: def.key,
-      code: def.code,
-      modifiers,
-      windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-      nativeVirtualKeyCode: def.windowsVirtualKeyCode,
-      ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}),
-      ...(commands?.length ? { commands } : {}),
-    });
+    await this.cdp(
+      "Input.dispatchKeyEvent",
+      buildCdpKeyDownPayload({
+        def,
+        modifiers,
+        commands,
+        isEditableFocus: this.lastFocusEditable,
+      }),
+    );
+    // In Blink, activating focused <button>/<a href> via Enter requires a keypress (`char`) event
+    // after `rawKeyDown`; sending `char` with "\r" preserves button activation with 0 macOS NSBeep.
+    if (!this.lastFocusEditable && def.key === "Enter" && modifiers === 0 && def.text) {
+      await this.cdp("Input.dispatchKeyEvent", {
+        type: "char",
+        key: def.key,
+        code: def.code,
+        modifiers,
+        text: def.text,
+        unmodifiedText: def.text,
+        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+      });
+    }
     await this.cdp("Input.dispatchKeyEvent", {
       type: "keyUp",
       key: def.key,
@@ -3203,17 +3303,37 @@ export class CdpSession {
           : this.collectHeldModifierChords();
     const { def, modifiers, commands } = parseCdpKeyChord(chord, effectiveModifiers);
     const isAutoRepeat = kind === "down" && opts?.autoRepeat === true;
-    await this.cdp("Input.dispatchKeyEvent", {
-      type: kind === "up" ? "keyUp" : def.text ? "keyDown" : "rawKeyDown",
-      key: def.key,
-      code: def.code,
-      modifiers,
-      windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-      nativeVirtualKeyCode: def.windowsVirtualKeyCode,
-      ...(isAutoRepeat ? { autoRepeat: true } : {}),
-      ...(kind === "down" && def.text ? { text: def.text, unmodifiedText: def.text } : {}),
-      ...(kind === "down" && !isAutoRepeat && commands?.length ? { commands } : {}),
-    });
+    await this.cdp(
+      "Input.dispatchKeyEvent",
+      kind === "up"
+        ? {
+            type: "keyUp",
+            key: def.key,
+            code: def.code,
+            modifiers,
+            windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+            nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+          }
+        : buildCdpKeyDownPayload({
+            def,
+            modifiers,
+            commands,
+            isEditableFocus: this.lastFocusEditable,
+            isAutoRepeat,
+          }),
+    );
+    if (kind === "down" && !this.lastFocusEditable && !isAutoRepeat && def.key === "Enter" && modifiers === 0 && def.text) {
+      await this.cdp("Input.dispatchKeyEvent", {
+        type: "char",
+        key: def.key,
+        code: def.code,
+        modifiers,
+        text: def.text,
+        unmodifiedText: def.text,
+        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+      });
+    }
     if (kind === "down") {
       this.heldKeys.set(normKey, { chord: chord.trim(), modifiers: [...effectiveModifiers] });
     }

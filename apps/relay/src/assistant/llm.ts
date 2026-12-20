@@ -35,6 +35,8 @@ export interface LlmRequest {
   toolChoice?: "auto" | "none";
   maxTokens?: number;
   signal?: AbortSignal;
+  /** When true (after context handoff), stateful ACP bridges bypass session resume and open a fresh session. */
+  forceNewSession?: boolean;
   /** Streamed text of the current answer, as it arrives. */
   onText?: (delta: string) => void;
   /** Called as reasoning/thinking deltas stream before text output. */
@@ -90,6 +92,10 @@ export interface LlmConfig {
   /** No first token of the answer within this long: give up on that model. */
   firstByteMs?: number;
   totalMs?: number;
+  /** Transport-layer circuit-breaker cooldown per normalized `baseUrl` (default `TRANSPORT_COOLDOWN_MS`). */
+  transportCooldownMs?: number;
+  /** Optional clock override for deterministic tests. */
+  now?: () => number;
   /** Fallbacks and slow answers (never the key). */
   log?: (msg: string) => void;
 }
@@ -97,6 +103,11 @@ export interface LlmConfig {
 const SLOW_MS = 8_000;
 const QUOTA_COOLDOWN_MS = 5 * 60_000;
 const NOT_FOUND_COOLDOWN_MS = 10 * 60_000;
+/**
+ * Transport-layer circuit-breaker cooldown (60s) scoped by normalized `baseUrl` (`origin + pathname`).
+ * Prevents N models sharing one unreachable gateway from serially blocking 10s × N on `fetch failed`.
+ */
+export const TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_ANSWER_TOKENS = 1200;
 
 /** Canonical reasoning effort tokens recognized across HTTP LLM wire protocols. */
@@ -185,7 +196,47 @@ function normalizeOpenAiWireEffort(effort: string, model: string): string {
 }
 const QUOTA_ERROR_RE = /\b429\b|quota exhausted|insufficient_quota|weekly limit|FreeUsageLimitError|rate[ _-]?limit/i;
 const MODEL_NOT_FOUND_RE = /\bHTTP\s+404\b|knows no model|model_not_found|model[^\n]{0,40}does not exist|unknown model/i;
+const TRANSPORT_FAILURE_RE =
+  /\bfetch failed\b|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_[A-Z_]+|socket hang up|getaddrinfo|network\s*(?:error|unreachable)/i;
 const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
+
+/** Normalizes an endpoint root URL (`origin + trimmed pathname`) for transport circuit-breaker scoping. */
+export function normalizeTransportBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    const normPath = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.origin.toLowerCase()}${normPath}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+/** Detects network/transport-layer failures (excluding caller aborts and HTTP status errors). */
+export function isTransportFailureError(err: unknown, aborted?: boolean): boolean {
+  if (aborted) return false;
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth++) {
+    if (typeof cur === "string") {
+      if (TRANSPORT_FAILURE_RE.test(cur)) return true;
+      break;
+    }
+    if (typeof cur === "object") {
+      const rec = cur as { message?: unknown; code?: unknown; name?: unknown; cause?: unknown };
+      const parts = [rec.message, rec.code, rec.name]
+        .filter((v): v is string => typeof v === "string" && v.length > 0)
+        .join(" ");
+      if (parts && !/\bHTTP\s+[45]\d{2}\b/.test(parts) && TRANSPORT_FAILURE_RE.test(parts)) {
+        return true;
+      }
+      cur = rec.cause;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
 const VISION_UNSUPPORTED_DETAIL_RE = /image_url|input_image|inlineData|vision|multimodal|image.*not\s+support|unsupported.*image|does not support image/i;
 
 function hasImageBlocks(messages: Msg[]): boolean {
@@ -207,14 +258,21 @@ export class LlmError extends Error {}
 function summarizeHttpFailoverReason(errMsg: string): string {
   if (QUOTA_ERROR_RE.test(errMsg)) return "主模型额度不足或限流";
   if (MODEL_NOT_FOUND_RE.test(errMsg)) return "主模型不可用";
+  if (TRANSPORT_FAILURE_RE.test(errMsg)) return "主模型网络不可达";
   if (/timeout|timed out|first byte|abort/i.test(errMsg)) return "主模型响应超时";
   return "主模型暂时不可用";
 }
 
 export function makeLlm(cfg: LlmConfig): Llm {
   const cooldownUntil = new Map<string, number>();
+  const transportCooldownUntil = new Map<string, number>();
+  const transportCooldownMs =
+    typeof cfg.transportCooldownMs === "number" && Number.isFinite(cfg.transportCooldownMs) && cfg.transportCooldownMs >= 0
+      ? cfg.transportCooldownMs
+      : TRANSPORT_COOLDOWN_MS;
+  const clock = cfg.now ?? Date.now;
   return async (req) => {
-    const now = Date.now();
+    const now = clock();
     const primaryTarget = cfg.targets[0];
     const primaryKey = primaryTarget
       ? `${primaryTarget.provider}\0${primaryTarget.model}\0${primaryTarget.baseUrl}`
@@ -223,15 +281,36 @@ export function makeLlm(cfg: LlmConfig): Llm {
     const cooled: LlmTarget[] = [];
     for (const t of cfg.targets) {
       const k = `${t.provider}\0${t.model}\0${t.baseUrl}`;
-      if ((cooldownUntil.get(k) ?? 0) > now) cooled.push(t);
+      const baseKey = normalizeTransportBaseUrl(t.baseUrl);
+      const modelCooled = (cooldownUntil.get(k) ?? 0) > now;
+      const transportCooled = Boolean(baseKey && (transportCooldownUntil.get(baseKey) ?? 0) > now);
+      if (modelCooled || transportCooled) cooled.push(t);
       else active.push(t);
     }
-    const ordered = active.length ? [...active, ...cooled] : cooled;
+    // When all targets are cooling, probe at most 1 model per transport-cooled baseUrl
+    // so N models sharing one dead gateway never trigger N serial network timeouts.
+    const dedupedCooled: LlmTarget[] = [];
+    const seenCooledTransportBase = new Set<string>();
+    for (const t of cooled) {
+      const baseKey = normalizeTransportBaseUrl(t.baseUrl);
+      const isTransportCooled = Boolean(baseKey && (transportCooldownUntil.get(baseKey) ?? 0) > now);
+      if (isTransportCooled) {
+        if (seenCooledTransportBase.has(baseKey)) continue;
+        seenCooledTransportBase.add(baseKey);
+      }
+      dedupedCooled.push(t);
+    }
+    const ordered = active.length ? [...active, ...dedupedCooled] : dedupedCooled;
+    const failedTransportBasesThisTurn = new Set<string>();
     let last: unknown;
     let firstFailureReason = "";
     for (const t of ordered) {
       if (req.signal?.aborted) throw new LlmError("cancelled");
-      const t0 = Date.now();
+      const baseKey = normalizeTransportBaseUrl(t.baseUrl);
+      if (baseKey && failedTransportBasesThisTurn.has(baseKey)) {
+        continue;
+      }
+      const t0 = clock();
       const key = `${t.provider}\0${t.model}\0${t.baseUrl}`;
       const label = `${t.provider}:${t.model}`;
       try {
@@ -253,7 +332,8 @@ export function makeLlm(cfg: LlmConfig): Llm {
           }
         }
         cooldownUntil.delete(key);
-        const ms = Date.now() - t0;
+        if (baseKey) transportCooldownUntil.delete(baseKey);
+        const ms = clock() - t0;
         if (ms > SLOW_MS) cfg.log?.(`${label} slow: ${ms}ms`);
         if (primaryTarget && key !== primaryKey) {
           return {
@@ -271,18 +351,28 @@ export function makeLlm(cfg: LlmConfig): Llm {
       } catch (e) {
         last = e;
         if (req.signal?.aborted) throw e;
-        const msg = (e as Error).message;
+        const msg = (e as Error).message ?? String(e ?? "");
         if (!firstFailureReason) {
           firstFailureReason = summarizeHttpFailoverReason(msg);
         }
-        if (QUOTA_ERROR_RE.test(msg)) {
-          cooldownUntil.set(key, Date.now() + QUOTA_COOLDOWN_MS);
-          cfg.log?.(`${label} failed (cooldown 5m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
+        if (isTransportFailureError(e, req.signal?.aborted)) {
+          if (baseKey) {
+            failedTransportBasesThisTurn.add(baseKey);
+            if (transportCooldownMs > 0) {
+              transportCooldownUntil.set(baseKey, clock() + transportCooldownMs);
+            }
+          }
+          cfg.log?.(
+            `${label} failed (transport cooldown ${Math.round(transportCooldownMs / 1000)}s) after ${clock() - t0}ms: ${msg.slice(0, 200)}`,
+          );
+        } else if (QUOTA_ERROR_RE.test(msg)) {
+          cooldownUntil.set(key, clock() + QUOTA_COOLDOWN_MS);
+          cfg.log?.(`${label} failed (cooldown 5m) after ${clock() - t0}ms: ${msg.slice(0, 200)}`);
         } else if (MODEL_NOT_FOUND_RE.test(msg)) {
-          cooldownUntil.set(key, Date.now() + NOT_FOUND_COOLDOWN_MS);
-          cfg.log?.(`${label} failed (404 model cooldown 10m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
+          cooldownUntil.set(key, clock() + NOT_FOUND_COOLDOWN_MS);
+          cfg.log?.(`${label} failed (404 model cooldown 10m) after ${clock() - t0}ms: ${msg.slice(0, 200)}`);
         } else {
-          cfg.log?.(`${label} failed after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
+          cfg.log?.(`${label} failed after ${clock() - t0}ms: ${msg.slice(0, 200)}`);
         }
       }
     }

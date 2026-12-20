@@ -925,7 +925,7 @@ export async function withQaBrowser(chrome, run, onEvent = () => {}) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    browser = spawn(executable, ["--headless=new", `--user-data-dir=${profileDir}`, `--remote-debugging-address=${LOOPBACK}`,
+    browser = spawn(executable, ["--headless=new", "--mute-audio", `--user-data-dir=${profileDir}`, `--remote-debugging-address=${LOOPBACK}`,
       "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-dev-shm-usage", "about:blank"], { stdio: "ignore" });
     client = await connect(browser, profileDir, onEvent);

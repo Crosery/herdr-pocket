@@ -2538,6 +2538,10 @@ export interface RpcMethods {
       permissionMode?: AcpPermissionMode;
       /** When true, Relay owns the tool loop (Relay Tool Bridge); disable native harness tools (e.g. Bash/Grep/Read). */
       disableNativeTools?: boolean;
+      /** When true (e.g. immediately after explicit engine/model switch), clear stale cooldown for the primary candidate before attempting. */
+      clearCooldown?: boolean;
+      /** When true (e.g. after structured context handoff compression), evict any auto-resumed session and open a fresh session/new. */
+      forceNewSession?: boolean;
       cwd?: string;
       timeoutMs?: number;
       /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
@@ -2552,6 +2556,10 @@ export interface RpcMethods {
       usedModel?: string;
       fellBack?: boolean;
       fallbackReason?: string;
+      /** True when hostd rotated an oversized or handoff-requested ACP session into a fresh session/new. */
+      sessionRotated?: boolean;
+      /** Machine-readable reason when `sessionRotated` is true (e.g. `relay_handoff` or `session_budget_exceeded`). */
+      sessionRotationReason?: string;
       /** True when all local ACP candidates are unavailable and relay should fall back to Model Mode. */
       fallbackToModelMode?: boolean;
       steps?: string[];

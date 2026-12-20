@@ -8701,6 +8701,8 @@ export class Host {
         fallbackToRelayModel: p?.fallbackToRelayModel === true,
         permissionMode: requestedPermissionMode,
         ...(hasIsolatedCandidate ? { disableNativeTools: true } : {}),
+        ...(p?.clearCooldown === true ? { clearCooldown: true } : {}),
+        ...(p?.forceNewSession === true ? { forceNewSession: true } : {}),
         ...(requestedPermissionMode !== "ask"
           ? {
               onPermissionRequest: (req) =>
@@ -8749,6 +8751,7 @@ export class Host {
         usedModel: res.usedModel,
         fellBack: res.fellBack,
         fallbackReason: res.fallbackReason,
+        ...(res.sessionRotated ? { sessionRotated: true, ...(res.sessionRotationReason ? { sessionRotationReason: res.sessionRotationReason } : {}) } : {}),
         fallbackToModelMode: res.ok ? false : res.fallbackToModelMode,
         steps: res.steps,
         ...(!res.ok ? { error: res.error, reason: res.reason, ...(res.permission ? { permission: res.permission } : {}) } : {}),

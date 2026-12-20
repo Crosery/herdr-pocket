@@ -189,6 +189,15 @@ import {
   extractUrgencySignals,
   type TriageAssessment,
 } from "./triagePolicy.ts";
+import {
+  HANDOFF_CHECKPOINT_SETTING_KEY,
+  HANDOFF_MESSAGE_PREFIX,
+  buildStructuredHandoffPacket,
+  estimateMessagesContextUsage,
+  isContextOverflowError,
+  sanitizePersistedHandoffCheckpoint,
+  type PersistedHandoffCheckpoint,
+} from "./contextHandoff.ts";
 
 const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
 
@@ -370,6 +379,10 @@ export interface AssistantOptions {
   subagentWaitMs?: number;
   subagentPollMs?: number;
   wakeTimeoutMs?: number;
+  /** Optional context window budget override (tokens) for proactive percentage-based context handoff. */
+  contextWindowTokens?: number;
+  /** Optional proactive handoff ratio override (default `CONTEXT_HANDOFF_THRESHOLD_RATIO = 0.75`). */
+  handoffThresholdRatio?: number;
   blockedWakeTimeoutMs?: number;
   wakesPerHour?: number;
   wakesPerDay?: number;
@@ -553,7 +566,14 @@ export function formatUserFacingAssistantError(
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const clean = oneLine(raw).trim();
   const isAcp = ctx?.executionMode === "acp";
-  const harnessName = ctx?.harness?.trim() ? ` ${ctx.harness.trim()}` : "";
+  const harnessTrimmed = ctx?.harness?.trim() ?? "";
+  const harnessName = harnessTrimmed ? ` ${harnessTrimmed} ` : "";
+  const isNetworkFailure =
+    /\bfetch failed\b|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|UND_ERR_[A-Z_]+|socket hang up|getaddrinfo|network\s*(?:error|unreachable)/i.test(
+      clean,
+    );
+  const isTimeoutFailure =
+    /first_token_timeout|timed?[-_ ]?out|\btimeout\b|ETIMEDOUT|deadline[ _-]?exceeded|超时/i.test(clean);
 
   if (/permission_required|需要确认权限/i.test(clean)) {
     const labelMatch = clean.match(/需要确认权限（([^）]{1,120})）/);
@@ -573,7 +593,17 @@ export function formatUserFacingAssistantError(
   if (/harness_unavailable|未检测到可用的/i.test(clean)) {
     return `当前电脑未检测到可用的${harnessName || "本地智能体"}程序，请先确认已安装，或切换其他智能体/模型。`;
   }
-  if (/当前没有在线的电脑|host.*offline|device.*offline|not connected|ECONNREFUSED/i.test(clean)) {
+  // Combined ACP primary failure + backup HTTP model failure (preserve both causes safely without leaking URLs/keys).
+  if (/备用模型回退失败/.test(clean) && isNetworkFailure) {
+    if (/host_offline/i.test(clean)) {
+      return "本地电脑当前离线，且备用 API 模型网络连接失败，请保持电脑在线或在「助理设置 → 模型」核对备用接口地址后重试。";
+    }
+    if (isTimeoutFailure) {
+      return `当前电脑智能体${harnessName}响应超时，切换备用 API 模型时网络连接失败，请稍后重试或在「助理设置 → 模型」核对备用接口地址。`;
+    }
+    return `当前电脑智能体${harnessName}暂不可用，且备用 API 模型网络连接失败，请稍后重试或在「助理设置 → 模型」核对备用接口地址。`;
+  }
+  if (/当前没有在线的电脑|host.*offline|device.*offline|not connected/i.test(clean)) {
     return "当前没有在线的电脑可运行本地智能体，请保持电脑在线，或开启「电脑离线时改用 API 模型」后重试。";
   }
   if (/未选择可用的电脑智能体|未配置可用的文字模型/.test(clean)) {
@@ -584,7 +614,12 @@ export function formatUserFacingAssistantError(
       ? `当前电脑智能体${harnessName}触发限流或额度已用完，请稍后重试或切换其他智能体/模型。`
       : "当前模型触发限流或额度已用完，请稍后重试或切换其他模型。";
   }
-  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|ETIMEDOUT|deadline[ _-]?exceeded|超时/i.test(clean)) {
+  if (isNetworkFailure) {
+    return isAcp
+      ? `连接电脑智能体${harnessName}或备用模型时网络不可达，请检查网络连通性并在「助理设置 → 模型」核对接口地址后重试。`
+      : "当前模型服务网络不可达（连接失败），请检查网络连接或在「助理设置 → 模型」核对接口地址后重试。";
+  }
+  if (isTimeoutFailure) {
     return isAcp
       ? `当前电脑智能体${harnessName}响应超时，请稍后重试或切换响应更快的智能体/模型。`
       : "当前模型响应超时，请稍后重试或切换其他模型。";
@@ -596,6 +631,9 @@ export function formatUserFacingAssistantError(
   }
   if (/output_limit/i.test(clean)) {
     return "本轮输出内容过长已触发保护上限，请缩小范围或分步提问重试。";
+  }
+  if (isContextOverflowError(clean)) {
+    return "本轮上下文内容过长，自动压缩交接后仍超出模型上限；建议新开对话或精简附件后重试。";
   }
   if (/tool_loop/i.test(clean)) {
     return isAcp
@@ -1053,6 +1091,10 @@ export class Assistant {
     { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }
   >();
   private readonly statefulAcpSessions = new Set<string>();
+  /** Set when user explicitly switches ACP engine/model/mode so the next prompt clears stale hostd cooldown. */
+  private acpCooldownResetPending = false;
+  /** Persisted Relay context handoff checkpoint for slicing long threads cleanly across restarts. */
+  private handoffCheckpoint: PersistedHandoffCheckpoint | null = null;
   private subAssistantConfig?: AssistantSubAssistantConfig;
   private subLlm?: Llm;
   private connectors: AssistantConnectorConfig[] = [];
@@ -1087,6 +1129,9 @@ export class Assistant {
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
     this.reminders = this.store.listReminders<Reminder>();
+    this.handoffCheckpoint = sanitizePersistedHandoffCheckpoint(
+      this.store.getSetting(HANDOFF_CHECKPOINT_SETTING_KEY),
+    );
     this.channelCoalescer = new ChannelIngressCoalescer<string>({
       windowMs: opts.coalesceWindowMs ?? CHANNEL_COALESCE_WINDOW_MS,
       now: () => this.now(),
@@ -1245,6 +1290,7 @@ export class Assistant {
       if (m.executionMode !== this.executionMode) {
         this.statefulAcpSessions.clear();
         this.zeroStateAcpCache = undefined;
+        this.acpCooldownResetPending = true;
       }
       this.executionMode = m.executionMode;
     }
@@ -1255,7 +1301,10 @@ export class Assistant {
         (this.acpConfig?.model ?? "") !== (m.acp?.model ?? "");
       const effortChanged = (this.acpConfig?.effort ?? "") !== (m.acp?.effort ?? "");
       this.acpConfig = m.acp;
-      if (changed) this.statefulAcpSessions.clear();
+      if (changed) {
+        this.statefulAcpSessions.clear();
+        this.acpCooldownResetPending = true;
+      }
       if (changed || effortChanged) this.zeroStateAcpCache = undefined;
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
@@ -1310,6 +1359,7 @@ export class Assistant {
       onBusy?: (label: string) => void;
       onAcpSteps?: (steps: string[]) => void;
       onAcpToolStep?: (step: AssistantTraceStep) => void;
+      onSessionRotated?: (info: { harness: string; reason?: string }) => void;
     },
   ): Llm | undefined {
     const explicitConfig = opts?.acpConfigOverride;
@@ -1347,6 +1397,18 @@ export class Assistant {
         : (deviceId, sk, harness) => {
             this.statefulAcpSessions.add(`${deviceId}:${sk}:${harness}`);
           },
+      clearStatefulSession: opts?.lightweight
+        ? undefined
+        : (deviceId, sk, harness) => {
+            this.statefulAcpSessions.delete(`${deviceId}:${sk}:${harness}`);
+          },
+      consumeClearCooldown: opts?.lightweight
+        ? undefined
+        : () => {
+            if (!this.acpCooldownResetPending) return false;
+            this.acpCooldownResetPending = false;
+            return true;
+          },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
       isAutoFailoverEnabled: () => this.autoFailover,
       resolveAutoFallbacks: async (deviceId, primaryHarness) => {
@@ -1365,6 +1427,7 @@ export class Assistant {
       onBusy: opts?.onBusy,
       onAcpSteps: opts?.onAcpSteps,
       onAcpToolStep: opts?.onAcpToolStep,
+      onSessionRotated: opts?.onSessionRotated,
       onEvent: (level, msg) => {
         this.event({ kind: "assistant.acp", level, msg });
       },
@@ -2580,8 +2643,19 @@ export class Assistant {
     this.stopActiveTurn("thread_cleared");
     this.items = [];
     this.statefulAcpSessions.clear();
+    this.clearHandoffCheckpoint();
     this.store.clearAssistantItems();
     this.host.toViewers({ type: "assistant_reset" });
+  }
+
+  private saveHandoffCheckpoint(checkpoint: PersistedHandoffCheckpoint): void {
+    this.handoffCheckpoint = checkpoint;
+    this.store.putSetting(HANDOFF_CHECKPOINT_SETTING_KEY, checkpoint);
+  }
+
+  private clearHandoffCheckpoint(): void {
+    this.handoffCheckpoint = null;
+    this.store.putSetting(HANDOFF_CHECKPOINT_SETTING_KEY, null);
   }
 
   cancelReminder(id: string): boolean {
@@ -3601,7 +3675,32 @@ export class Assistant {
 
   private messagesFromThread(limit = CONTEXT_ITEMS): Msg[] {
     const out: Msg[] = [];
-    for (const it of this.fresh().slice(-limit)) {
+    const freshItems = this.fresh();
+    let sourceItems = freshItems.slice(-limit);
+    const cp = this.handoffCheckpoint;
+    if (cp && freshItems.length > 0) {
+      let sliceFrom = -1;
+      if (cp.anchorItemId) {
+        const idx = freshItems.findIndex((i) => i.id === cp.anchorItemId);
+        if (idx >= 0) sliceFrom = idx + 1;
+      }
+      if (sliceFrom < 0) {
+        const idx = freshItems.findIndex((i) => i.ts > cp.anchorTs);
+        if (idx >= 0) sliceFrom = idx;
+      }
+      if (sliceFrom >= 0) {
+        out.push({
+          role: "user",
+          content: `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${cp.usagePct}%，以下为新会话延续所需关键上下文]\n${cp.summary}`,
+        });
+        out.push({
+          role: "assistant",
+          content: "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。",
+        });
+        sourceItems = freshItems.slice(sliceFrom).slice(-limit);
+      }
+    }
+    for (const it of sourceItems) {
       if (it.error) continue;
       if (it.role === "user") pushUser(out, it.via === "voice" ? `[语音] ${it.text}` : it.text);
       else if (it.role === "notice") pushAssistant(out, this.noticeLine(it));
@@ -3940,6 +4039,17 @@ export class Assistant {
           : opts.occasion === "woken"
             ? ACP_WOKEN_SESSION_KEY
             : ACP_ASSISTANT_SESSION_KEY);
+    messages = [...messages];
+    let forceNewSessionNextCall = false;
+    let emergencyHandoffUsed = false;
+    let proactiveHandoffSeq = 0;
+    const acpHostDevAtStart = useAcpEngine ? this.resolveAcpHostDevice() : undefined;
+    const round0HadStatefulAcp = Boolean(
+      useAcpEngine &&
+        acpHostDevAtStart &&
+        effectiveAcpConfig?.harness &&
+        this.statefulAcpSessions.has(`${acpHostDevAtStart.id}:${acpSessionKey}:${effectiveAcpConfig.harness}`),
+    );
     const activeLlm: Llm | undefined = preferSubLlmForWoken
       ? this.subLlm
       : useAcpEngine
@@ -3973,20 +4083,104 @@ export class Assistant {
               }
               emitLiveDraft(true);
             },
+            onSessionRotated: ({ reason }) => {
+              if (opts.signal?.aborted) return;
+              if (reason !== "session_budget_exceeded") return;
+              const title = "旧会话历史较长，已自动交接至新会话继续";
+              upsertTraceStep({
+                id: `acp-session-rotate-${currentRound}-${this.now()}`,
+                kind: "note",
+                title,
+                status: "done",
+              });
+              if (!steps.includes(title)) steps.push(title);
+              emitLiveDraft(true);
+            },
           })
         : this.llm;
     if (!activeLlm) {
       throw new Error("未配置可用的文字模型");
     }
 
+    const activeModelForBudget = useAcpEngine ? effectiveAcpConfig?.model : this.opts.model;
+    const applyContextHandoff = (
+      mode: "proactive" | "emergency",
+      usagePct: number,
+      emergencyReason?: "context_overflow" | "stale_acp_timeout",
+    ) => {
+      const packet = buildStructuredHandoffPacket(messages, {
+        usagePct,
+        existingSummary: this.handoffCheckpoint?.summary,
+        emergency: mode === "emergency",
+        emergencyReason,
+      });
+      messages.splice(0, messages.length, ...packet.nextMessages);
+      forceNewSessionNextCall = true;
+      proactiveHandoffSeq += 1;
+      if (opts.occasion === "text" && priorEndIdx > 0) {
+        const anchorItem = this.items[priorEndIdx - 1];
+        if (anchorItem) {
+          this.saveHandoffCheckpoint({
+            anchorItemId: anchorItem.id,
+            anchorTs: anchorItem.ts,
+            summary: packet.summary,
+            usagePct: packet.usagePct,
+            updatedAt: this.now(),
+          });
+        }
+      }
+      const detailParts: string[] = [];
+      if (packet.compactedTurns > 0) detailParts.push(`归档 ${packet.compactedTurns} 条历史消息`);
+      if (packet.strippedImages > 0) detailParts.push(`剥离 ${packet.strippedImages} 张历史截图`);
+      upsertTraceStep({
+        id: `context-handoff-${mode}-${proactiveHandoffSeq}-${this.now()}`,
+        kind: "note",
+        title: packet.traceLabel,
+        ...(detailParts.length ? { detail: detailParts.join("，") } : {}),
+        status: "done",
+      });
+      if (!steps.includes(packet.traceLabel)) steps.push(packet.traceLabel);
+      this.event({
+        kind: "assistant.context_handoff",
+        level: mode === "emergency" ? "warn" : "info",
+        msg: `${mode} handoff (${packet.usagePct}%): compacted=${packet.compactedTurns} strippedImages=${packet.strippedImages} bytes=${packet.approxBytesBefore}->${packet.approxBytesAfter}`,
+        data: {
+          mode,
+          usagePct: packet.usagePct,
+          compactedTurns: packet.compactedTurns,
+          strippedImages: packet.strippedImages,
+          approxBytesBefore: packet.approxBytesBefore,
+          approxBytesAfter: packet.approxBytesAfter,
+          ...(emergencyReason ? { emergencyReason } : {}),
+        },
+      });
+      emitLiveDraft(true);
+      return packet;
+    };
+
     let currentRound = 0;
     let notedHttpFailoverKey = "";
-    const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
+    let lastProactiveHandoffRound = -1;
+    const answer = async (override?: { toolChoice?: "auto" | "none" }): Promise<Awaited<ReturnType<Llm>>> => {
       let live = "";
       currentLiveText = "";
       let lastDraft = -Infinity;
       let notedReasoning = false;
       let roundStreamedReasoning = false;
+      const usageBeforeRound = estimateMessagesContextUsage(messages, {
+        system,
+        modelId: activeModelForBudget,
+        contextWindowTokens: this.opts.contextWindowTokens,
+        thresholdRatio: this.opts.handoffThresholdRatio,
+      });
+      if (
+        usageBeforeRound.shouldHandoff &&
+        lastProactiveHandoffRound !== currentRound &&
+        (messages.length > 2 || usageBeforeRound.imageCount > 0)
+      ) {
+        lastProactiveHandoffRound = currentRound;
+        applyContextHandoff("proactive", usageBeforeRound.usagePct);
+      }
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
       const compacted = compactRes ? compactRes.messages : messages;
       if (compactRes && (compactRes.compactedImages > 0 || compactRes.compactedSnapshots > 0)) {
@@ -4005,11 +4199,14 @@ export class Assistant {
           for (const b of m.content) if (b.type === "image") imageCount += 1;
         }
       }
+      const dispatchForceNewSession = forceNewSessionNextCall;
+      forceNewSessionNextCall = false;
       const modelSpan = rootSpan.child("model", "llm.round", {
         round: currentRound,
         ...(goalId ? { goalId } : {}),
         imageCount,
         toolChoice: override?.toolChoice ?? "auto",
+        ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
       });
       try {
         const out = await raceWithAbortSignal(
@@ -4020,6 +4217,7 @@ export class Assistant {
             toolChoice: override?.toolChoice,
             maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
             signal: opts.signal,
+            ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
             onReasoning: (delta) => {
               if (opts.signal?.aborted) return;
               if (!live && !notedReasoning && reportBusy) {
@@ -4145,6 +4343,24 @@ export class Assistant {
         closeActiveThinkingStep();
         thinkingStreaming = false;
         modelSpan.end(opts.signal?.aborted ? "aborted" : "error", err);
+        const errMsg = err instanceof Error ? err.message : String(err ?? "");
+        const overflowErr = isContextOverflowError(err);
+        const staleAcpTimeout =
+          !overflowErr &&
+          currentRound === 0 &&
+          round0HadStatefulAcp &&
+          /first_token_timeout|\btimeout\b|超时/i.test(errMsg);
+        if (!emergencyHandoffUsed && !opts.signal?.aborted && (overflowErr || staleAcpTimeout)) {
+          emergencyHandoffUsed = true;
+          lastProactiveHandoffRound = currentRound;
+          applyContextHandoff(
+            "emergency",
+            Math.max(usageBeforeRound.usagePct, 100),
+            overflowErr ? "context_overflow" : "stale_acp_timeout",
+          );
+          if (reportBusy) this.setBusy(true, "正在交接上下文至新会话重试…");
+          return answer(override);
+        }
         throw err;
       }
     };
