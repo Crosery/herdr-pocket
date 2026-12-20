@@ -318,7 +318,15 @@ import {
 } from "../lib/composerHistory";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
-import { tryHandleNativeClipboardPaste } from "../lib/chatPasteBridge";
+import {
+  computeCaretAfterTokenRemoval,
+  extractClipboardDataFiles,
+  resolveDeferredInsertionSelection,
+  shouldRecoverResetCaret,
+  shouldRestoreComposerFocus,
+  tryHandleNativeClipboardPaste,
+  type ChatPasteInsertRange,
+} from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
@@ -634,19 +642,6 @@ function AgentQuickMenu({
       </div>
     </div>
   );
-}
-
-function extractClipboardFiles(data: DataTransfer | null): File[] {
-  if (!data) return [];
-  if (data.files && data.files.length > 0) return Array.from(data.files);
-  const out: File[] = [];
-  for (const item of Array.from(data.items ?? [])) {
-    if (item.kind === "file") {
-      const f = item.getAsFile();
-      if (f) out.push(f);
-    }
-  }
-  return out;
 }
 
 const ELAPSED_DURATION_TICK_MS = 1_000;
@@ -1250,7 +1245,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const composerComposingRef = useRef(composerComposing);
   composerComposingRef.current = composerComposing;
   const pendingAttTokensRef = useRef<
-    Array<{ tokens: string[]; insertRange?: { start: number; end: number; snapshotValue: string } }>
+    Array<{ tokens: string[]; insertRange?: ChatPasteInsertRange }>
   >([]);
   const compHadChipRef = useRef<boolean | null>(null);
   const [pinBarState, setPinBarState] = useState<ChatRuntimePinBarState>({ visible: false, expanded: false });
@@ -4125,6 +4120,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
   const submitComposerRef = useRef<(overrideText?: string) => void>(() => {});
   const steerComposerRef = useRef<() => void>(() => {});
+  const composerSelectionEpochRef = useRef(0);
   const composer = useComposerInput(
     composerInputValue,
     () => submitComposerRef.current(),
@@ -4135,6 +4131,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setComposerComposing(composing);
     },
     (nextInputVal) => {
+      composerSelectionEpochRef.current += 1;
       const prevInputVal = prevComposerInputRef.current;
       prevComposerInputRef.current = nextInputVal;
       if (!composerComposingRef.current) {
@@ -4798,36 +4795,59 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [activeMode, composer.textareaRef, hasAttMirror, showAttBackdrop, slashChipLayout.indentPx, slashChipLayout.stacked, visible]);
 
   const applyDeferredAttachmentTokens = useCallback(
-    (tokens: string[], insertRange?: { start: number; end: number; snapshotValue: string }) => {
+    (tokens: string[], insertRange?: ChatPasteInsertRange) => {
       if (!tokens.length) return;
       const el = composer.textareaRef.current;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const isFocused = Boolean(el && active === el);
+      const hadFocus = Boolean(insertRange?.hadFocus ?? isFocused);
       const curInput = el ? el.value : composer.readValue();
       const slash = leadingSlashRef.current;
-      let selStart = curInput.length;
-      let selEnd = curInput.length;
-      if (insertRange && curInput === insertRange.snapshotValue) {
-        selStart = insertRange.start;
-        selEnd = insertRange.end;
-      } else if (el && document.activeElement === el) {
-        selStart = el.selectionStart ?? curInput.length;
-        selEnd = el.selectionEnd ?? selStart;
-      }
+      const { start: selStart, end: selEnd } = resolveDeferredInsertionSelection({
+        curInput,
+        insertRange,
+        isFocused,
+        selectionStart: el ? el.selectionStart : null,
+        selectionEnd: el ? el.selectionEnd : null,
+        lastCaret: composerLastCaretRef.current,
+      });
       const { text: nextInput, caret } = insertAttachmentPlaceholders(curInput, selStart, selEnd, tokens);
       const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      const shouldFocus = shouldRestoreComposerFocus(el, active, hadFocus);
       prevComposerInputRef.current = nextInput;
       reconcileComposerAttachments(curInput, nextInput, tokens);
-      // Write synchronously to the DOM textarea and lock the caret BEFORE React commits so WKWebView
-      // can never reset selection to index 0 (left of `[图片 #1]`).
-      composer.applyValue(nextInput, caret, true);
+      // Update `composerLastCaretRef` BEFORE `applyValue` so any synchronous `onSelect` /
+      // `snapComposerCaret` triggered during DOM value/selection updates never sees a stale caret.
       composerLastCaretRef.current = caret;
+      // Write synchronously to the DOM textarea and lock the caret BEFORE React commits so WKWebView
+      // can never reset selection to index 0 (left of `[图片 #1]`), without stealing focus if the
+      // user moved focus to another input/textarea/modal.
+      composer.applyValue(nextInput, caret, shouldFocus);
       setText(nextFull);
+      const selEpoch = composerSelectionEpochRef.current;
       requestAnimationFrame(() => {
         const node = composer.textareaRef.current;
         if (!node || node.value !== nextInput) return;
-        node.focus({ preventScroll: true });
         const clamped = Math.min(caret, node.value.length);
-        node.setSelectionRange(clamped, clamped);
-        composerLastCaretRef.current = clamped;
+        const stillShouldFocus = shouldRestoreComposerFocus(node, document.activeElement, hadFocus);
+        if (stillShouldFocus && document.activeElement !== node) {
+          node.focus({ preventScroll: true });
+        }
+        if (
+          shouldRecoverResetCaret({
+            isFocused: document.activeElement === node,
+            currentValue: node.value,
+            expectedValue: nextInput,
+            selectionStart: node.selectionStart,
+            selectionEnd: node.selectionEnd,
+            expectedCaret: clamped,
+            selectionEpoch: composerSelectionEpochRef.current,
+            expectedSelectionEpoch: selEpoch,
+          })
+        ) {
+          composerLastCaretRef.current = clamped;
+          node.setSelectionRange(clamped, clamped);
+        }
         composer.syncSize();
       });
     },
@@ -4835,27 +4855,30 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   const insertClipboardFallbackText = useCallback(
-    (plainText: string, insertRange?: { start: number; end: number; snapshotValue: string }) => {
+    (plainText: string, insertRange?: ChatPasteInsertRange) => {
       if (!plainText) return;
       const el = composer.textareaRef.current;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const isFocused = Boolean(el && active === el);
+      const hadFocus = Boolean(insertRange?.hadFocus ?? isFocused);
       const curInput = el ? el.value : composer.readValue();
       const slash = leadingSlashRef.current;
-      let selStart = curInput.length;
-      let selEnd = curInput.length;
-      if (insertRange && curInput === insertRange.snapshotValue) {
-        selStart = insertRange.start;
-        selEnd = insertRange.end;
-      } else if (el && document.activeElement === el) {
-        selStart = el.selectionStart ?? curInput.length;
-        selEnd = el.selectionEnd ?? selStart;
-      }
+      const { start: selStart, end: selEnd } = resolveDeferredInsertionSelection({
+        curInput,
+        insertRange,
+        isFocused,
+        selectionStart: el ? el.selectionStart : null,
+        selectionEnd: el ? el.selectionEnd : null,
+        lastCaret: composerLastCaretRef.current,
+      });
       const nextInput = `${curInput.slice(0, selStart)}${plainText}${curInput.slice(selEnd)}`;
       const caret = selStart + plainText.length;
       const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      const shouldFocus = shouldRestoreComposerFocus(el, active, hadFocus);
       prevComposerInputRef.current = nextInput;
       reconcileComposerAttachments(curInput, nextInput);
-      composer.applyValue(nextInput, caret, true);
       composerLastCaretRef.current = caret;
+      composer.applyValue(nextInput, caret, shouldFocus);
       setText(nextFull);
     },
     [composer, reconcileComposerAttachments, setText],
@@ -4872,7 +4895,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const stageAttachmentsAtCursor = useCallback(
     (
       rawAdded: StagedAttachment[],
-      insertRange?: { start: number; end: number; snapshotValue: string },
+      insertRange?: ChatPasteInsertRange,
     ) => {
       if (!rawAdded.length) return;
       const existing = attachmentsRef.current;
@@ -4915,13 +4938,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const handleFiles = useCallback(
     async (
       files: FileList | File[] | null,
-      insertRange?: { start: number; end: number; snapshotValue: string },
+      insertRange?: ChatPasteInsertRange,
     ) => {
       const list = files ? Array.from(files) : [];
       if (!list.length) return;
+      const startAgentKey = activeAgentKeyRef.current;
       try {
         if (native.available()) {
           const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+          if (!mountedRef.current || activeAgentKeyRef.current !== startAgentKey) return;
           if (localId && localId === agent.deviceId) {
             const room = Math.max(0, PUT_LIMITS.files - attachmentsRef.current.length);
             if (room <= 0) {
@@ -4941,6 +4966,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 mime: f.type || undefined,
                 bytes: new Uint8Array(await f.arrayBuffer()),
               });
+              if (!mountedRef.current || activeAgentKeyRef.current !== startAgentKey) return;
               if (!staged) {
                 nativeSupported = false;
                 break;
@@ -4969,11 +4995,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           PUT_LIMITS.fileBytes,
           PUT_LIMITS.totalBytes,
         );
+        if (!mountedRef.current || activeAgentKeyRef.current !== startAgentKey) {
+          for (const att of res.added) revokeAttachment(att);
+          return;
+        }
         if (res.added.length) {
           stageAttachmentsAtCursor(res.added, insertRange);
         }
         if (res.notice) toast(res.notice, true);
       } catch (e) {
+        if (!mountedRef.current || activeAgentKeyRef.current !== startAgentKey) return;
         toast((e as Error).message, true);
       }
     },
@@ -4990,12 +5021,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           return;
         }
         const ta = composer.textareaRef.current;
-        const pickRange =
+        const pickRange: ChatPasteInsertRange | undefined =
           ta && document.activeElement === ta
             ? {
                 start: ta.selectionStart ?? ta.value.length,
                 end: ta.selectionEnd ?? ta.value.length,
                 snapshotValue: ta.value,
+                hadFocus: true,
               }
             : undefined;
         const picked = await native.pickFiles(agent.cwd, room);
@@ -5004,7 +5036,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             const res = stageOsDraggedItems(attachmentsRef.current, picked, PUT_LIMITS.files);
             if (res.added.length > 0) stageAttachmentsAtCursor(res.added, pickRange);
             if (res.notice) toast(res.notice, true);
-            requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+            requestAnimationFrame(() => {
+              const node = composer.textareaRef.current;
+              if (shouldRestoreComposerFocus(node, document.activeElement, true)) {
+                node?.focus({ preventScroll: true });
+              }
+            });
           }
           return;
         }
@@ -5020,11 +5057,86 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const nextAtts = attachmentsRef.current.filter((x) => x.id !== id);
       attachmentsRef.current = nextAtts;
       setAttachments(nextAtts);
+
+      const el = composer.textareaRef.current;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const inRemoveStrip = Boolean(
+        active && el && el.closest(".composer-card")?.querySelector(".hp-drop-wrap")?.contains(active),
+      );
+      const hadFocus = Boolean(el && (active === el || inRemoveStrip));
+      const curInput = el ? el.value : composer.readValue();
+      const selStart = el ? (el.selectionStart ?? curInput.length) : curInput.length;
+      const selEnd = el ? (el.selectionEnd ?? selStart) : selStart;
+      const selDir = (el?.selectionDirection ?? "none") as "forward" | "backward" | "none";
+
+      if (target?.placeholder && curInput.includes(target.placeholder)) {
+        const nextInput = removeAttachmentPlaceholder(curInput, target.placeholder);
+        const slash = leadingSlashRef.current;
+        const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+        const nextRange = computeCaretAfterTokenRemoval(
+          curInput,
+          nextInput,
+          target.placeholder,
+          selStart,
+          selEnd,
+        );
+        const effectiveActive = inRemoveStrip && typeof document !== "undefined" ? document.body : active;
+        const shouldFocus = shouldRestoreComposerFocus(el, effectiveActive, hadFocus);
+        prevComposerInputRef.current = nextInput;
+        composerLastCaretRef.current = nextRange.end;
+        composer.applyValue(nextInput, nextRange.end, shouldFocus);
+        if (el && (document.activeElement === el || shouldFocus) && nextRange.start !== nextRange.end) {
+          el.setSelectionRange(nextRange.start, nextRange.end, selDir);
+        }
+        setText(nextFull);
+        const selEpoch = composerSelectionEpochRef.current;
+        requestAnimationFrame(() => {
+          const node = composer.textareaRef.current;
+          if (!node || node.value !== nextInput) return;
+          const stillShouldFocus = shouldRestoreComposerFocus(node, document.activeElement, hadFocus);
+          if (stillShouldFocus && document.activeElement !== node) {
+            node.focus({ preventScroll: true });
+          }
+          if (
+            document.activeElement === node &&
+            composerSelectionEpochRef.current === selEpoch &&
+            (node.selectionStart !== nextRange.start || node.selectionEnd !== nextRange.end)
+          ) {
+            const clampedStart = Math.min(nextRange.start, node.value.length);
+            const clampedEnd = Math.min(nextRange.end, node.value.length);
+            composerLastCaretRef.current = clampedEnd;
+            node.setSelectionRange(clampedStart, clampedEnd, selDir);
+          }
+          composer.syncSize();
+        });
+        return;
+      }
+
       if (target?.placeholder) {
         setText((prevText) => removeAttachmentPlaceholder(prevText, target.placeholder));
       }
+      if (hadFocus && el) {
+        const selEpoch = composerSelectionEpochRef.current;
+        requestAnimationFrame(() => {
+          const node = composer.textareaRef.current;
+          if (!node || node.value !== curInput) return;
+          const stillShouldFocus = shouldRestoreComposerFocus(node, document.activeElement, hadFocus);
+          if (stillShouldFocus && document.activeElement !== node) {
+            node.focus({ preventScroll: true });
+          }
+          if (
+            document.activeElement === node &&
+            composerSelectionEpochRef.current === selEpoch &&
+            (node.selectionStart !== selStart || node.selectionEnd !== selEnd)
+          ) {
+            const len = node.value.length;
+            node.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len), selDir);
+          }
+          composer.syncSize();
+        });
+      }
     },
-    [setAttachments, setText],
+    [composer, setAttachments, setText],
   );
 
   const prevFocusedRef = useRef(focused);
@@ -5153,10 +5265,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable || target.closest(".term-box, .xterm, .tp-term"))) {
         return;
       }
-      const files = extractClipboardFiles(e.clipboardData);
+      const files = extractClipboardDataFiles(e.clipboardData);
+      const ta = composer.textareaRef.current;
+      const active = document.activeElement;
+      const windowInsertRange: ChatPasteInsertRange | undefined = ta
+        ? {
+            start: active === ta ? (ta.selectionStart ?? ta.value.length) : ta.value.length,
+            end: active === ta ? (ta.selectionEnd ?? ta.value.length) : ta.value.length,
+            snapshotValue: ta.value,
+            hadFocus: active === ta || active === null || active === document.body || active === document.documentElement,
+          }
+        : undefined;
       if (files.length) {
         e.preventDefault();
-        void handleFiles(files);
+        void handleFiles(files, windowInsertRange);
         return;
       }
       tryHandleNativeClipboardPaste({
@@ -5165,8 +5287,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         agentDeviceId: agent.deviceId,
         existingAttachments: attachmentsRef.current,
         maxFiles: PUT_LIMITS.files,
+        insertRange: windowInsertRange,
         resolveLocalHostId: () => Promise.resolve(localHostIdStore.get()).then((id) => id ?? ensureLocalHostDeviceId()),
-        stageAttachments: (added) => stageAttachmentsAtCursor(added),
+        stageAttachments: (added, range) => stageAttachmentsAtCursor(added, range),
         handleFiles,
         onNotice: toast,
       });
@@ -5205,14 +5328,29 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     dragDepthRef.current = 0;
     setDragOver(false);
     const ta = composer.textareaRef.current;
-    const dropRange =
+    const dropHadFocus = Boolean(
+      ta &&
+        (document.activeElement === ta ||
+          document.activeElement === null ||
+          document.activeElement === document.body ||
+          document.activeElement === document.documentElement),
+    );
+    const dropRange: ChatPasteInsertRange | undefined =
       ta && document.activeElement === ta
         ? {
             start: ta.selectionStart ?? ta.value.length,
             end: ta.selectionEnd ?? ta.value.length,
             snapshotValue: ta.value,
+            hadFocus: true,
           }
-        : undefined;
+        : ta
+          ? {
+              start: ta.value.length,
+              end: ta.value.length,
+              snapshotValue: ta.value,
+              hadFocus: dropHadFocus,
+            }
+          : undefined;
     const snap = snapshotDroppedDataTransfer(e.dataTransfer);
     const wsItem = readWorkspaceDrag(e);
     if (wsItem) {
@@ -5242,7 +5380,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               stageAttachmentsAtCursor(res.added, dropRange);
             }
             if (res.notice) toast(res.notice, true);
-            requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+            requestAnimationFrame(() => {
+              const node = composer.textareaRef.current;
+              if (shouldRestoreComposerFocus(node, document.activeElement, dropHadFocus)) {
+                node?.focus({ preventScroll: true });
+              }
+            });
             return;
           }
         }
@@ -5254,7 +5397,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } else if (collected.skippedDirs.length > 0) {
         toast("当前连接不支持直接读取空文件夹或受限目录，请拖入具体文件", true);
       }
-      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        const node = composer.textareaRef.current;
+        if (shouldRestoreComposerFocus(node, document.activeElement, dropHadFocus)) {
+          node?.focus({ preventScroll: true });
+        }
+      });
     })();
   };
 
@@ -7076,6 +7224,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   }
                 }}
                 onMouseDown={() => {
+                  composerSelectionEpochRef.current += 1;
                   composerPointerDownRef.current = true;
                   composerPointerSelectRef.current = true;
                 }}
@@ -7093,6 +7242,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   snapComposerCaret(e.currentTarget, composerPointerSelectRef.current ? "click" : "nav");
                 }}
                 onKeyDown={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Home" ||
+                  e.key === "End" ||
+                  e.key === "PageUp" ||
+                  e.key === "PageDown"
+                ) {
+                  composerSelectionEpochRef.current += 1;
+                }
                 if (composer.isImeGuarded(e)) {
                   composer.textareaProps.onKeyDown(e);
                   return;
@@ -7250,14 +7411,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       const after = e.currentTarget.value.slice(adj.end);
                       const nextInput = `${before}${after}`.replace(/[ \t]{2,}/g, " ");
                       const slash = leadingSlashRef.current;
+                      const nextPos = Math.min(adj.start, nextInput.length);
+                      prevComposerInputRef.current = nextInput;
+                      composerLastCaretRef.current = nextPos;
+                      composer.applyValue(nextInput, nextPos, true);
                       setText(slash ? `${slash.rawToken} ${nextInput}` : nextInput);
                     }
-                    requestAnimationFrame(() => {
-                      const node = composer.textareaRef.current;
-                      if (!node) return;
-                      const nextPos = Math.min(adj.start, node.value.length);
-                      node.setSelectionRange(nextPos, nextPos);
-                    });
                     return;
                   }
                 }
@@ -7281,12 +7440,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 // (e.g. from macOS voice dictation tools) so text syncs immediately and tokens insert inline.
                 composer.cancelStaleComposition();
                 const el = e.currentTarget;
-                const insertRange = {
+                const insertRange: ChatPasteInsertRange = {
                   start: el.selectionStart ?? el.value.length,
                   end: el.selectionEnd ?? el.value.length,
                   snapshotValue: el.value,
+                  hadFocus: document.activeElement === el,
                 };
-                const files = extractClipboardFiles(e.clipboardData);
+                const files = extractClipboardDataFiles(e.clipboardData);
                 if (files.length) {
                   e.preventDefault();
                   void handleFiles(files, insertRange);

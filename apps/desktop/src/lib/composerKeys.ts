@@ -387,7 +387,11 @@ export function resizeComposerTextarea(
     return;
   }
   const prevTop = el.scrollTop;
-  el.style.height = "0px";
+  const isFocused = typeof document !== "undefined" && document.activeElement === el;
+  const savedSelStart = isFocused && typeof el.selectionStart === "number" ? el.selectionStart : null;
+  const savedSelEnd = isFocused && typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+  const savedSelDir = isFocused ? (el.selectionDirection ?? undefined) : undefined;
+  el.style.height = `${minPx}px`;
   const sh = el.scrollHeight;
   const h = Math.min(Math.max(sh, minPx), maxPx);
   const nextOverflow = sh > maxPx ? "auto" : "hidden";
@@ -395,6 +399,22 @@ export function resizeComposerTextarea(
   el.style.overflowY = nextOverflow;
   if (sh > maxPx) el.scrollTop = prevTop;
   else if (el.scrollTop !== 0) el.scrollTop = 0;
+  if (
+    isFocused &&
+    typeof document !== "undefined" &&
+    document.activeElement === el &&
+    savedSelStart !== null &&
+    savedSelEnd !== null &&
+    typeof el.setSelectionRange === "function" &&
+    (el.selectionStart !== savedSelStart || el.selectionEnd !== savedSelEnd)
+  ) {
+    const len = el.value.length;
+    try {
+      el.setSelectionRange(Math.min(savedSelStart, len), Math.min(savedSelEnd, len), savedSelDir);
+    } catch {
+      // ignore synthetic or non-selectable textarea states
+    }
+  }
   textareaLayoutCache.set(el, {
     value: val,
     width: measuredWidth >= MIN_MEASURABLE_WIDTH_PX ? measuredWidth : 0,

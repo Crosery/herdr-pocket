@@ -102,8 +102,19 @@ import {
   type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
+import {
+  captureComposerSelectionSnapshot,
+  clipboardAttachmentsToFiles,
+  extractClipboardDataFiles,
+  isScopedPanePasteEligible,
+  refreshComposerSelectionSnapshot,
+  resolveDeferredInsertionSelection,
+  shouldRestoreComposerFocus,
+  tryHandleAssistantNativeClipboardPaste,
+  type ComposerSelectionSnapshot,
+} from "../lib/chatPasteBridge";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
-import { native } from "../lib/native";
+import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch,
   assistantActionError,
@@ -747,26 +758,84 @@ export function AssistantView({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
+  const paneRootRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const composerEditSeqRef = useRef(0);
+  const composerSelectionEpochRef = useRef(0);
+  const pendingSelectionRestoreRef = useRef<ComposerSelectionSnapshot | null>(null);
+  const composerApiRef = useRef<ReturnType<typeof useComposerInput> | null>(null);
+  const mountedRef = useRef(true);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
   attachmentsRef.current = attachments;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       revokeAttachmentPreviews(attachmentsRef.current);
     };
   }, []);
 
+  const applyPreservedComposerSelection = useCallback((snap: ComposerSelectionSnapshot | null) => {
+    if (!snap) return;
+    const api = composerApiRef.current;
+    const el = api?.textareaRef.current ?? null;
+    if (!el) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const allowFocus = shouldRestoreComposerFocus(el, active, snap.hadFocus);
+    if (!allowFocus) return;
+    if (active !== el) {
+      el.focus({ preventScroll: true });
+    }
+    if (
+      (typeof document === "undefined" || document.activeElement === el) &&
+      el.value === snap.value &&
+      composerSelectionEpochRef.current === snap.selectionEpoch
+    ) {
+      const len = el.value.length;
+      const clampedStart = Math.max(0, Math.min(snap.start, len));
+      const clampedEnd = Math.max(clampedStart, Math.min(snap.end, len));
+      if (el.selectionStart !== clampedStart || el.selectionEnd !== clampedEnd) {
+        el.setSelectionRange(clampedStart, clampedEnd, snap.direction);
+      }
+    }
+    api?.syncSize();
+  }, []);
+
+  useLayoutEffect(() => {
+    const snap = pendingSelectionRestoreRef.current;
+    if (!snap) return;
+    pendingSelectionRestoreRef.current = null;
+    applyPreservedComposerSelection(snap);
+    if (typeof requestAnimationFrame === "function") {
+      const rafId = requestAnimationFrame(() => {
+        applyPreservedComposerSelection(snap);
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [attachments, applyPreservedComposerSelection]);
+
   const addAttachments = useCallback(
-    (incoming: AssistantAttachment[]) => {
+    (incoming: AssistantAttachment[], focusSnap?: ComposerSelectionSnapshot | null) => {
       if (incoming.length === 0) return;
+      const el = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const refreshedSnap = refreshComposerSelectionSnapshot(
+        el,
+        focusSnap ?? null,
+        composerSelectionEpochRef.current,
+        active,
+      );
       composerEditSeqRef.current += 1;
+      if (attachmentsRef.current.length < ASSISTANT_MAX_ATTACHMENTS) {
+        pendingSelectionRestoreRef.current = refreshedSnap;
+      }
       setAttachments((prev) => {
         const room = Math.max(0, ASSISTANT_MAX_ATTACHMENTS - prev.length);
         if (room === 0) {
+          pendingSelectionRestoreRef.current = null;
           revokeAttachmentPreviews(incoming);
           toast(`单次最多附带 ${ASSISTANT_MAX_ATTACHMENTS} 个项目`, true);
           return prev;
@@ -784,6 +853,16 @@ export function AssistantView({
   );
 
   const removeAttachment = useCallback((id: string) => {
+    const el = composerApiRef.current?.textareaRef.current ?? null;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const attStrip = el?.closest(".composer-card")?.querySelector(".asst-att-strip") ?? null;
+    const snap = captureComposerSelectionSnapshot(
+      el,
+      active,
+      composerSelectionEpochRef.current,
+      attStrip,
+    );
+    pendingSelectionRestoreRef.current = snap?.hadFocus ? snap : null;
     composerEditSeqRef.current += 1;
     setAttachments((prev) => {
       const hit = prev.find((x) => x.id === id);
@@ -793,12 +872,99 @@ export function AssistantView({
   }, []);
 
   const attachBrowserFiles = useCallback(
-    async (files: File[]) => {
+    async (files: File[], focusSnap?: ComposerSelectionSnapshot | null) => {
       if (files.length === 0) return;
+      const el = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const initialSnap =
+        focusSnap ??
+        captureComposerSelectionSnapshot(el, active, composerSelectionEpochRef.current);
+      const startServer = settingsStore.get().server;
+      const startResetSeq = assistantStore.get().resetSeq;
       const built = await Promise.all(files.slice(0, ASSISTANT_MAX_ATTACHMENTS).map(createAttachmentFromBrowserFile));
-      addAttachments(built);
+      if (
+        !mountedRef.current ||
+        settingsStore.get().server !== startServer ||
+        assistantStore.get().resetSeq !== startResetSeq
+      ) {
+        revokeAttachmentPreviews(built);
+        return;
+      }
+      addAttachments(built, initialSnap);
     },
     [addAttachments],
+  );
+
+  const attachNativeClipboardItems = useCallback(
+    async (
+      items: readonly ClipboardAttachmentNative[],
+      focusSnap?: ComposerSelectionSnapshot | null,
+    ) => {
+      if (items.length === 0) return;
+      const startServer = settingsStore.get().server;
+      const startResetSeq = assistantStore.get().resetSeq;
+      const built: AssistantAttachment[] = [];
+      for (const item of items.slice(0, ASSISTANT_MAX_ATTACHMENTS)) {
+        if (item.base64) {
+          const decodedFiles = clipboardAttachmentsToFiles([item]);
+          if (decodedFiles.length > 0) {
+            const att = await createAttachmentFromBrowserFile(decodedFiles[0]!);
+            built.push(item.path ? { ...att, path: item.path } : att);
+            continue;
+          }
+        }
+        if (item.path) {
+          built.push(createAttachmentFromOsPath(item.path, item.isDir));
+        }
+      }
+      if (
+        !mountedRef.current ||
+        settingsStore.get().server !== startServer ||
+        assistantStore.get().resetSeq !== startResetSeq
+      ) {
+        revokeAttachmentPreviews(built);
+        return;
+      }
+      if (built.length > 0) {
+        addAttachments(built, focusSnap);
+      }
+    },
+    [addAttachments],
+  );
+
+  const insertClipboardFallbackText = useCallback(
+    (plainText: string, focusSnap?: ComposerSelectionSnapshot | null) => {
+      if (!plainText || !mountedRef.current) return;
+      const api = composerApiRef.current;
+      const el = api?.textareaRef.current ?? null;
+      if (!el) return;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const curValue = el.value;
+      const isFocused = active === el;
+      const { start, end } = resolveDeferredInsertionSelection({
+        curInput: curValue,
+        insertRange: focusSnap
+          ? {
+              start: focusSnap.start,
+              end: focusSnap.end,
+              snapshotValue: focusSnap.value,
+              hadFocus: focusSnap.hadFocus,
+            }
+          : undefined,
+        isFocused,
+        selectionStart: el.selectionStart,
+        selectionEnd: el.selectionEnd,
+        lastCaret: focusSnap?.end ?? null,
+      });
+      const nextValue = `${curValue.slice(0, start)}${plainText}${curValue.slice(end)}`;
+      const nextCaret = start + plainText.length;
+      const shouldFocus = shouldRestoreComposerFocus(el, active, Boolean(focusSnap?.hadFocus));
+      composerEditSeqRef.current += 1;
+      composerSelectionEpochRef.current += 1;
+      api?.applyValue(nextValue, nextCaret, shouldFocus);
+      setText(nextValue);
+    },
+    [],
   );
 
   const intraWindowDragRef = useRef(false);
@@ -911,20 +1077,88 @@ export function AssistantView({
   };
 
   const onComposerPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const files: File[] = [];
-    for (const item of Array.from(dt.items ?? [])) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
+    composerApiRef.current?.cancelStaleComposition();
+    const el = e.currentTarget;
+    const snap = captureComposerSelectionSnapshot(
+      el,
+      typeof document !== "undefined" ? document.activeElement : null,
+      composerSelectionEpochRef.current,
+    );
+    const files = extractClipboardDataFiles(e.clipboardData);
     if (files.length > 0) {
       e.preventDefault();
-      void attachBrowserFiles(files);
+      void attachBrowserFiles(files, snap);
+      return;
     }
+    tryHandleAssistantNativeClipboardPaste({
+      clipboardData: e.clipboardData,
+      preventDefault: () => e.preventDefault(),
+      maxFiles: ASSISTANT_MAX_ATTACHMENTS,
+      onNativeItems: (items) => attachNativeClipboardItems(items, snap),
+      onFallbackText: (plainText) => insertClipboardFallbackText(plainText, snap),
+    });
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onScopedPanePaste = (e: globalThis.ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const root = paneRootRef.current;
+      if (!root || root.getClientRects().length === 0) return;
+      const ta = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const selectionAnchor =
+        typeof window.getSelection === "function" ? (window.getSelection()?.anchorNode ?? null) : null;
+      const hasOpenDialog = Boolean(
+        typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"], [role="alertdialog"], .pk-modal'),
+      );
+      if (
+        !isScopedPanePasteEligible({
+          paneRoot: root,
+          composerTextarea: ta,
+          eventTarget: e.target,
+          activeElement: active,
+          selectionAnchorNode: selectionAnchor,
+          allowBodyFallback: fullStage && !hasOpenDialog,
+        })
+      ) {
+        return;
+      }
+      const dt = e.clipboardData;
+      const files = extractClipboardDataFiles(dt);
+      if (files.length > 0) {
+        e.preventDefault();
+        composerApiRef.current?.cancelStaleComposition();
+        if (ta) ta.focus({ preventScroll: true });
+        const snap = captureComposerSelectionSnapshot(
+          ta,
+          ta ?? active,
+          composerSelectionEpochRef.current,
+        );
+        void attachBrowserFiles(files, snap);
+        return;
+      }
+      const snap = captureComposerSelectionSnapshot(
+        ta,
+        ta ?? active,
+        composerSelectionEpochRef.current,
+      );
+      tryHandleAssistantNativeClipboardPaste({
+        clipboardData: dt,
+        preventDefault: () => {
+          e.preventDefault();
+          composerApiRef.current?.cancelStaleComposition();
+          if (ta) ta.focus({ preventScroll: true });
+        },
+        maxFiles: ASSISTANT_MAX_ATTACHMENTS,
+        onNativeItems: (items) => attachNativeClipboardItems(items, snap),
+        onFallbackText: (plainText) => insertClipboardFallbackText(plainText, snap),
+      });
+    };
+    window.addEventListener("paste", onScopedPanePaste);
+    return () => window.removeEventListener("paste", onScopedPanePaste);
+  }, [attachBrowserFiles, attachNativeClipboardItems, fullStage, insertClipboardFallbackText]);
 
   useEffect(() => acquireAssistantWatch(), []);
 
@@ -1281,10 +1515,12 @@ export function AssistantView({
 
   const handleComposerTextChange = useCallback((next: string) => {
     composerEditSeqRef.current += 1;
+    composerSelectionEpochRef.current += 1;
     setText(next);
   }, []);
 
   const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, handleComposerTextChange);
+  composerApiRef.current = composer;
   clearComposerRef.current = composer.clearValue;
   readComposerRef.current = composer.readValue;
   restoreComposerRef.current = (next: string) => {
@@ -1365,6 +1601,7 @@ export function AssistantView({
 
   return (
     <div
+      ref={paneRootRef}
       className={`${fullStage ? "assistant-pane-root is-full-stage is-dot-stage" : "assistant-pane-root"}${dragOver ? " is-drag-over" : ""}`}
       data-chatui-parity="1"
       onDragEnter={onDragEnter}
@@ -1746,6 +1983,7 @@ export function AssistantView({
                     type="button"
                     className="asst-att-remove"
                     aria-label={`移除 ${att.name}`}
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => removeAttachment(att.id)}
                   >
                     <X size={11} />
@@ -1759,6 +1997,24 @@ export function AssistantView({
           <div className="composer-input-wrap">
             <textarea
               {...composer.textareaProps}
+              onMouseDown={() => {
+                composerSelectionEpochRef.current += 1;
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Home" ||
+                  e.key === "End" ||
+                  e.key === "PageUp" ||
+                  e.key === "PageDown"
+                ) {
+                  composerSelectionEpochRef.current += 1;
+                }
+                composer.textareaProps.onKeyDown(e);
+              }}
               onPaste={onComposerPaste}
               placeholder={`给${assistantName}发消息，或直接拖进文件、图片、片段…`}
             />

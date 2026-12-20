@@ -3129,6 +3129,10 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
     height: 26px;
     min-height: 26px;
     max-height: 64px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-input-wrap textarea,
+  .chat-pane-layer .t3-composer-shell .composer-input-wrap .composer-att-backdrop {
     padding: 2px;
     line-height: calc(20px * var(--ts, 1));
   }
