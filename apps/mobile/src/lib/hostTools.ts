@@ -1,5 +1,6 @@
 import {
   compareVersions,
+  formatHostBusyReasons,
   runToolUpdate,
   type HostToolId,
   type HostTools,
@@ -57,7 +58,8 @@ export function pendingToolMessage(tools: HostTools | null | undefined, id: Host
   if (id === "hostd" && guard.hostd?.rollbackPending) return "等待空闲后回滚";
   if (id === "hostd" && guard.hostd?.status === "armed") return "正在核验后台重启";
   if (guard.deferred?.includes(id)) {
-    const reasons = guard.busyReasons?.length ? `（${guard.busyReasons.join("、")}）` : "";
+    const label = formatHostBusyReasons(guard.busyReasons);
+    const reasons = label ? `（${label}）` : "";
     return `等待空闲后更新${reasons}`;
   }
   const staged = stagedVersion(tools, id);

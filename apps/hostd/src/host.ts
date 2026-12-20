@@ -7998,6 +7998,19 @@ export class Host {
         throw new RpcFailure("bad_request", "autoInstall 必须为布尔值");
       }
       const autoInstall = p.autoInstall;
+      const managedInstall = this.isManagedInstall();
+      if (autoInstall && !managedInstall) {
+        // Refuse before mutating config.json so unmanaged/source checkouts are never polluted on disk.
+        return {
+          ok: false,
+          autoInstall: false,
+          autoCheck: this.settings.config.update.autoCheck,
+          managedInstall: false,
+          triggered: false,
+          message: "当前主机以源码/非托管目录运行，不支持开启后台自动更新，请在该电脑手动更新",
+          tools: { ...this.tools(), guard: this.toolUpdater.guardState() },
+        };
+      }
       const configPath = this.settings.path;
       setClientConfigValue("update.autoInstall", autoInstall, configPath);
       if (autoInstall) {
@@ -8021,11 +8034,10 @@ export class Host {
           // Non-managed/source checkouts have no local watchdog ticket.
         }
       }
-      const managedInstall = this.isManagedInstall();
       const effectiveAutoInstall = this.shouldAutoUpgrade("hostd");
       const triggered = effectiveAutoInstall ? this.triggerPendingAutoUpdates() : false;
       return {
-        ok: true as const,
+        ok: true,
         autoInstall: effectiveAutoInstall,
         autoCheck: this.settings.config.update.autoCheck,
         managedInstall,

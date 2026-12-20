@@ -8,7 +8,7 @@ import { basename, join, posix, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { HostdUpdateReceipt } from "@herdr-pocket/protocol";
+import { formatHostBusyReasons, type HostdUpdateReceipt } from "@herdr-pocket/protocol";
 import {
   APP_ROOT,
   SERVICES,
@@ -212,7 +212,8 @@ export async function preflightHost(root: string, opts?: { allowBusy?: boolean }
     throw new Error("hostd 本机 RPC 或中继连接尚未就绪，暂缓升级");
   }
   if (state.busy && !opts?.allowBusy) {
-    const detail = state.busyReasons?.length ? `（${state.busyReasons.join("、")}）` : "";
+    const label = formatHostBusyReasons(state.busyReasons);
+    const detail = label ? `（${label}）` : "";
     throw new HostBusyError(`当前有活跃任务或操控会话${detail}，已暂缓升级，请空闲后重试`);
   }
   return state;

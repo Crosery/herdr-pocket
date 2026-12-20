@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { linkTarget, setLink } from "@herdr-pocket/update";
-import { runToolUpdate, type ToolUpdateRpc } from "@herdr-pocket/protocol";
+import {
+  formatHostBusyReason,
+  formatHostBusyReasons,
+  runToolUpdate,
+  type ToolUpdateRpc,
+} from "@herdr-pocket/protocol";
 import { Host } from "../src/host.ts";
 import {
   armWatchdog,
@@ -317,9 +322,9 @@ test("rolled_back bad release stays permanently blocked in automatic mode while 
   assert.equal(blocksAutomaticUpgrade(root, TO, t0 + 1_000), false);
 });
 
-test("unmanaged/source-checkout host never falsely reports autoInstall:true even when config has update.autoInstall=true", async (t) => {
+test("unmanaged/source-checkout host rejects tools.setAutoUpdate(true) without polluting config.json and never reports autoInstall:true", async (t) => {
   const { configPath } = makeIsolatedHome(t);
-  writeFileSync(configPath, JSON.stringify({ update: { autoCheck: true, autoInstall: true, checkTools: true } }));
+  writeFileSync(configPath, JSON.stringify({ update: { autoCheck: false, autoInstall: false, checkTools: false } }));
 
   const host = new Host({
     config: { deviceId: "dev-git", server: "http://127.0.0.1", token: "fixture", name: "Source Checkout Mac" },
@@ -335,17 +340,106 @@ test("unmanaged/source-checkout host never falsely reports autoInstall:true even
   devices.set("viewer-1", { id: "viewer-1", kind: "viewer", name: "Desktop", online: true });
   const handlers = (host as unknown as { handlers: Record<string, (p: any, from: string) => Promise<any>> }).handlers;
 
-  const info = await host.callLocal("host.info", {});
-  assert.equal(info.tools?.guard?.autoInstall, false, "unmanaged source checkout must NEVER lie autoInstall:true");
-  assert.equal(info.tools?.guard?.managedInstall, false, "unmanaged source checkout must report managedInstall:false");
-
   const toggleRes = await handlers["tools.setAutoUpdate"]!({ autoInstall: true }, "viewer-1");
-  assert.equal(toggleRes.ok, true);
+  assert.equal(toggleRes.ok, false, "unmanaged source checkout must reject enabling autoInstall");
   assert.equal(toggleRes.managedInstall, false);
   assert.equal(toggleRes.autoInstall, false);
   assert.equal(toggleRes.triggered, false);
+  assert.match(toggleRes.message ?? "", /源码\/非托管目录/);
   assert.equal(toggleRes.tools.guard?.autoInstall, false);
   assert.equal(toggleRes.tools.guard?.managedInstall, false);
+
+  // Disk config.json MUST NOT have been mutated to autoInstall: true!
+  const diskAfter = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.equal(diskAfter.update.autoInstall, false, "unmanaged reject must not pollute config.json on disk");
+  assert.equal(diskAfter.update.autoCheck, false, "unmanaged reject must not mutate autoCheck on disk");
+
+  // Even if config.json already had autoInstall: true on disk, host.info must still truthfully report false.
+  writeFileSync(configPath, JSON.stringify({ update: { autoCheck: true, autoInstall: true, checkTools: true } }));
+  const info = await host.callLocal("host.info", {});
+  assert.equal(info.tools?.guard?.autoInstall, false, "unmanaged source checkout must NEVER lie autoInstall:true");
+  assert.equal(info.tools?.guard?.managedInstall, false, "unmanaged source checkout must report managedInstall:false");
+});
+
+test("real Host + AiBrowserEngine browser.act(op:'finish', actor:'user') closes an idle space end-to-end and rejects nonexistent close_space", async (t) => {
+  const host = new Host({
+    config: { deviceId: "mac-browser-finish", server: "http://127.0.0.1", token: "fixture", name: "Browser Mac" },
+    autoStartUniflo: false,
+    directBootstrapPath: null,
+    autoUpgrade: false,
+    log() {},
+  });
+  t.after(() => host.stop());
+
+  const devices = (host as unknown as { devices: Map<string, any> }).devices;
+  devices.set("viewer-1", { id: "viewer-1", kind: "viewer", name: "Desktop", online: true });
+  const handlers = (host as unknown as { handlers: Record<string, (p: any, from: string) => Promise<any>> }).handlers;
+
+  const aiEngine = getResidentAiBrowserEngine() as unknown as {
+    spaces: Map<string, any>;
+    hasOpenSpaces: () => boolean;
+  };
+  const closedPortals: string[] = [];
+  const spaceId = `sp-finish-e2e-${Date.now()}`;
+  const fakePool = {
+    get: () => undefined,
+    close: (portalId: string) => {
+      closedPortals.push(portalId);
+    },
+    disposeBrowserContext: async () => {},
+  };
+  aiEngine.spaces.set(spaceId, {
+    id: spaceId,
+    portalId: "portal-e2e-1",
+    activePage: "p1",
+    ownership: "user",
+    revision: 1,
+    pages: [{ label: "p1", portalKey: "portal-e2e-1", openedBy: "user", url: "https://example.com", title: "Demo" }],
+    pool: fakePool,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+
+  try {
+    assert.equal(aiEngine.hasOpenSpaces(), true);
+    // Regression guard: legacy nonexistent op "close_space" must reject and leave space untouched.
+    await assert.rejects(
+      handlers["browser.act"]!({ op: "close_space", spaceId, actor: "user" }, "viewer-1"),
+    );
+    assert.equal(aiEngine.spaces.has(spaceId), true);
+
+    // Real protocol op "finish" with actor "user" closes pages and tears down the space cleanly.
+    const finishRes = await handlers["browser.act"]!({ op: "finish", spaceId, actor: "user" }, "viewer-1");
+    assert.equal(finishRes.ok, true);
+    assert.equal(finishRes.spaceId, spaceId);
+    assert.equal(aiEngine.spaces.has(spaceId), false, "space must be removed from resident AiBrowserEngine");
+    assert.deepEqual(closedPortals, ["portal-e2e-1"]);
+  } finally {
+    aiEngine.spaces.delete(spaceId);
+  }
+});
+
+test("formatHostBusyReason & formatHostBusyReasons translate all internal busy codes into plain Chinese with zero raw code leakage", () => {
+  assert.equal(formatHostBusyReason("agent:working(3)"), "3 个智能体正在运行");
+  assert.equal(formatHostBusyReason("control_rpc:browser.act"), "浏览器自动化操作中");
+  assert.equal(formatHostBusyReason("control_rpc:cu.act"), "桌面操控执行中");
+  assert.equal(formatHostBusyReason("control_rpc:actionChain.run"), "行动链执行中");
+  assert.equal(formatHostBusyReason("control_rpc:acp.prompt"), "本地智能体对话中");
+  assert.equal(formatHostBusyReason("control_rpc:portal.input"), "远程界面交互中");
+  assert.equal(formatHostBusyReason("upload:active"), "文件上传中");
+  assert.equal(formatHostBusyReason("pty:creating"), "终端启动中");
+  assert.equal(formatHostBusyReason("terminal:sending"), "终端指令发送中");
+  assert.equal(formatHostBusyReason("session:waking"), "会话唤醒中");
+  assert.equal(formatHostBusyReason("tool_update:component"), "组件升级中");
+  assert.equal(formatHostBusyReason("unknown_future_code"), "正在处理活跃任务");
+
+  const combined = formatHostBusyReasons([
+    "agent:working(2)",
+    "control_rpc:browser.act",
+    "agent:working(2)",
+  ]);
+  assert.equal(combined, "2 个智能体正在运行、浏览器自动化操作中");
+  assert.doesNotMatch(combined, /agent:working|control_rpc:/);
 });
 
 test("runToolUpdate switches to watchReceipt on status disconnect (avoiding double timed-out RPCs per tick) and forwards force:true in manual mode", async () => {
@@ -418,7 +512,8 @@ test("ToolUpdateManager forwards force:true only for explicit manual updates and
 
   const fleetSnap = await mgr.startOrJoinUpdate({ targets: ["hostd"], mode: "fleet", force: true });
   assert.equal(fleetSnap.completed[0]?.status, "deferred");
-  assert.match(fleetSnap.completed[0]?.message ?? "", /agent:working\(1\)/);
+  assert.match(fleetSnap.completed[0]?.message ?? "", /1 个智能体正在运行/);
+  assert.doesNotMatch(fleetSnap.completed[0]?.message ?? "", /agent:working/);
   assert.deepEqual(mgr.guardState().busyReasons, ["agent:working(1)"]);
   assert.equal(seen.length, 0);
 

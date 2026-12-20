@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   compareVersions,
+  formatHostBusyReasons,
   supportsGuardedUpdates,
   type Device,
   type HostToolId,
@@ -464,6 +465,7 @@ export function HostToolCard({
         void onRefresh(false);
       } else {
         setOptimisticAutoInstall(null);
+        if (outcome.managedInstall === false) void onRefresh(false);
       }
       toast(outcome.toastText, outcome.isError);
     } finally {
@@ -480,11 +482,18 @@ export function HostToolCard({
         toast(`${host.name} 清理空闲浏览器空间失败：${res.error}`, true);
         return;
       }
+      if (res.failedCount > 0 && res.closedCount === 0) {
+        toast(`${host.name} 未能关闭浏览器空间，请在该电脑关闭空间或运行 hrp update`, true);
+        return;
+      }
       toast(
         res.closedCount > 0
-          ? `${host.name} 已关闭 ${res.closedCount} 个空闲浏览器空间，正在重新触发升级…`
-          : `${host.name} 未发现打开的浏览器空间，正在重试升级…`,
+          ? `${host.name} 已关闭 ${res.closedCount} 个空闲浏览器空间${res.skippedActiveCount > 0 ? `（保留 ${res.skippedActiveCount} 个运行中空间）` : ""}，正在重新触发升级…`
+          : res.skippedActiveCount > 0
+            ? `${host.name} 仍有 ${res.skippedActiveCount} 个运行中的浏览器空间，请等待完成后重试`
+            : `${host.name} 未发现空闲浏览器空间，正在重试升级…`,
       );
+      if (res.skippedActiveCount > 0 && res.closedCount === 0) return;
       await runSingleTarget("hostd");
     } finally {
       setRecoveringLegacyBusy(false);
@@ -752,7 +761,9 @@ export function HostToolCard({
                 <span>
                   繁忙已推迟（待空闲重试）：
                   {guardView.deferredEntries.map((d) => d.label).join("、")}
-                  {guardView.busyReasons.length > 0 ? `（当前占用：${guardView.busyReasons.join("、")}）` : ""}
+                  {guardView.busyReasons.length > 0
+                    ? `（当前占用：${formatHostBusyReasons(guardView.busyReasons)}）`
+                    : ""}
                 </span>
               </span>
               {effectiveFleetResult?.status !== "deferred" ? (
@@ -938,7 +949,8 @@ export function ToolVersionsSection() {
       const latestAppVer = desktopInfo?.latest || appVersion();
 
       let updatedHosts = 0;
-      let updatedComponents = 0;
+      let completedComponents = 0;
+      let inProgressComponents = 0;
       let deferredHosts = 0;
       const errors: string[] = [];
 
@@ -961,12 +973,14 @@ export function ToolVersionsSection() {
           targets,
           fromVersion: hostVer || host.version,
           targetVersion: hostTargetVer,
+          onToast: toast,
         });
         void refreshHost(host.id, false);
         if (outcome.ok) {
           if (outcome.updatedCount > 0) {
             updatedHosts += 1;
-            updatedComponents += outcome.updatedCount;
+            completedComponents += outcome.completedCount;
+            inProgressComponents += outcome.inProgressCount;
           }
           if (outcome.deferred) deferredHosts += 1;
         } else {
@@ -980,9 +994,11 @@ export function ToolVersionsSection() {
       let startedDesktop = false;
       if (desktopInfo?.hasUpdate && desktopState.installPhase === "idle") {
         startedDesktop = true;
+        inProgressComponents += 1;
         void startUpdateDownload();
       }
 
+      const totalComponents = completedComponents + inProgressComponents;
       if (errors.length > 0) {
         toast(`全家桶更新失败：${errors.slice(0, 2).join("；")}`, true);
       } else if (updatedHosts === 0 && deferredHosts === 0 && !startedDesktop) {
@@ -990,9 +1006,13 @@ export function ToolVersionsSection() {
       } else {
         const parts: string[] = [];
         if (startedDesktop && desktopInfo?.latest) parts.push(`桌面端 v${desktopInfo.latest}`);
-        if (updatedHosts > 0) parts.push(`${updatedHosts} 台电脑共 ${updatedComponents} 项组件`);
+        if (updatedHosts > 0) parts.push(`${updatedHosts} 台电脑共 ${totalComponents - (startedDesktop ? 1 : 0)} 项组件`);
         if (deferredHosts > 0) parts.push(`${deferredHosts} 台繁忙推迟`);
-        toast(`全家桶同步更新完成：${parts.join(" + ")}`);
+        toast(
+          inProgressComponents > 0
+            ? `已启动全家桶同步更新：${parts.join(" + ")}`
+            : `全家桶同步更新完成：${parts.join(" + ")}`,
+        );
       }
     } finally {
       setSuiteUpdating(false);

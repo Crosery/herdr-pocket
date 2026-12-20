@@ -785,7 +785,9 @@ export function startAutoUpdateChecks(
   };
 
   let prevAuto = clientConfigStore.get().config.update.autoCheck;
-  let prevAutoInstall = clientConfigStore.get().config.update.autoInstall;
+  let prevEffectiveAutoInstall = Boolean(
+    clientConfigStore.get().config.update.autoCheck && clientConfigStore.get().config.update.autoInstall,
+  );
   let prevHours = clientConfigStore.get().config.update.checkIntervalHours;
   let prevChannel = clientConfigStore.get().config.update.channel;
 
@@ -854,7 +856,8 @@ export function startAutoUpdateChecks(
         updateStore.set({ info: null, dismissedVersion: null, minimized: false, supersededFrom: null });
       }
     }
-    if (autoInstall && !prevAutoInstall && autoCheck) {
+    const effectiveAutoInstall = Boolean(autoCheck && autoInstall);
+    if (effectiveAutoInstall && !prevEffectiveAutoInstall) {
       const cur = updateStore.get();
       if (
         cur.info?.hasUpdate &&
@@ -867,7 +870,7 @@ export function startAutoUpdateChecks(
         void checkFn("auto");
       }
     }
-    prevAutoInstall = autoInstall;
+    prevEffectiveAutoInstall = effectiveAutoInstall;
     if (autoCheck !== prevAuto || checkIntervalHours !== prevHours) {
       prevAuto = autoCheck;
       prevHours = checkIntervalHours;

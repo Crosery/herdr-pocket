@@ -18,6 +18,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   compareVersions,
+  formatHostBusyReasons,
   isReleaseEligibleForChannel,
   type GuardedUpdateMode,
   type HostdUpdateReceipt,
@@ -752,8 +753,8 @@ export class ToolUpdateManager {
   }
 
   private busyResult(id: HostToolId): ToolUpdateItemResult {
-    const reasons = this.deps.busyReasons?.();
-    const detail = reasons && reasons.length > 0 ? `（${reasons.join("、")}）` : "";
+    const label = formatHostBusyReasons(this.deps.busyReasons?.());
+    const detail = label ? `（${label}）` : "";
     return { id, status: "deferred", ok: false, message: `${id} 正在使用${detail}，空闲后自动重试` };
   }
 

@@ -38,7 +38,9 @@ test("mobile HostTools distinguishes deferred (force-updatable) from armed/rollb
   // Deferred hostd is NOT restart-locked -> button must stay enabled for user force-upgrade!
   assert.equal(api.isToolDeferred(deferredTools, "hostd"), true);
   assert.equal(api.isHostdRestartLocked(deferredTools), false);
-  assert.match(api.pendingToolMessage(deferredTools, "hostd") ?? "", /等待空闲后更新.*agent:working\(1\)/);
+  const pending = api.pendingToolMessage(deferredTools, "hostd") ?? "";
+  assert.match(pending, /等待空闲后更新.*1 个智能体正在运行/);
+  assert.doesNotMatch(pending, /agent:working/);
 
   // Armed / rollbackPending hostd IS restart-locked -> button stays safely disabled.
   assert.equal(

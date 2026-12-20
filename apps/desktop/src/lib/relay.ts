@@ -801,17 +801,18 @@ class SocketClient {
         maybeAutoUpgradeLocalHost();
       }
     });
-    let prevAutoInstall = clientConfigStore.get().config.update.autoInstall;
+    const initUpdate = clientConfigStore.get().config.update;
+    let prevEffectiveAutoInstall = Boolean(initUpdate.autoCheck && initUpdate.autoInstall);
     this.offClientConfig = clientConfigStore.subscribe(() => {
       if (this.closed) return;
       const cfg = clientConfigStore.get();
-      const nowAutoInstall = Boolean(cfg.config.update.autoCheck && cfg.config.update.autoInstall);
-      if (nowAutoInstall && !prevAutoInstall) {
+      const nowEffectiveAutoInstall = Boolean(cfg.config.update.autoCheck && cfg.config.update.autoInstall);
+      if (nowEffectiveAutoInstall && !prevEffectiveAutoInstall) {
         const localId = localHostIdStore.get()?.trim();
         if (localId) clearLocalHostCoUpgradeEntry(localId);
         if (this.welcomed) maybeAutoUpgradeLocalHost();
       }
-      prevAutoInstall = nowAutoInstall;
+      prevEffectiveAutoInstall = nowEffectiveAutoInstall;
     });
   }
 

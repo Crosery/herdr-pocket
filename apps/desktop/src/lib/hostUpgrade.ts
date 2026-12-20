@@ -784,13 +784,15 @@ export async function toggleHostAutoUpdate(opts: {
   const call = opts.rpc ?? rpcCall;
   try {
     const res = await call(opts.hostId, "tools.setAutoUpdate", { autoInstall: opts.next }, 10_000);
-    if (opts.next && res.managedInstall === false) {
+    if ((opts.next && res.managedInstall === false) || res.ok === false) {
       return {
-        ok: true,
+        ok: false,
         autoInstall: false,
-        managedInstall: false,
+        managedInstall: res.managedInstall,
         triggered: false,
-        toastText: `${opts.hostName} 以源码/非托管目录运行，无法自动更新后台服务，请在该电脑手动更新`,
+        toastText:
+          res.message ||
+          `${opts.hostName} 以源码/非托管目录运行，无法自动更新后台服务，请在该电脑手动更新`,
         isError: true,
       };
     }
@@ -840,6 +842,7 @@ export interface SuiteHostPlan {
   targets: HostToolId[];
   fromVersion?: string;
   targetVersion?: string;
+  onToast?: (text: string, isError?: boolean) => void;
 }
 
 export interface SuiteHostOutcome {
@@ -848,6 +851,9 @@ export interface SuiteHostOutcome {
   ok: boolean;
   deferred?: boolean;
   errors: string[];
+  completedCount: number;
+  inProgressCount: number;
+  /** Total non-failed items handled (completedCount + inProgressCount). */
   updatedCount: number;
 }
 
@@ -855,8 +861,9 @@ export interface SuiteHostOutcome {
  * Executes a full-suite update for a single host with truthful result tracking:
  * - Non-hostd components: calls `tools.update` with `force: true`, polls `tools.updateStatus`
  *   until completion (or bounded timeout), and inspects every `completed` item for failures.
- * - `hostd`: invokes `startHostdUpgrade` with `force: true` and reads the actual settled
- *   `hostUpgradeStore` entry so swallowed errors NEVER masquerade as success.
+ * - `hostd`: invokes `startHostdUpgrade` with `force: true` (preserving `onToast` so async restart
+ *   failures always surface to the user), reads the real `hostUpgradeStore` phase, and strictly
+ *   distinguishes `completedCount` (`done`) from `inProgressCount` (`starting`/`running`/`restarting`).
  */
 export async function executeSuiteHostUpdate(
   plan: SuiteHostPlan,
@@ -878,7 +885,8 @@ export async function executeSuiteHostUpdate(
   const includesHostd = plan.targets.includes("hostd");
   const errors: string[] = [];
   let deferred = false;
-  let updatedCount = 0;
+  let completedCount = 0;
+  let inProgressCount = 0;
 
   if (nonHostdTargets.length > 0) {
     try {
@@ -908,7 +916,7 @@ export async function executeSuiteHostUpdate(
           } else if (item.status === "deferred") {
             deferred = true;
           } else {
-            updatedCount += 1;
+            completedCount += 1;
           }
         }
         const missing = nonHostdTargets.filter((id) => !snap.completed.some((c) => c.id === id));
@@ -927,14 +935,19 @@ export async function executeSuiteHostUpdate(
         fromVersion: plan.fromVersion,
         targetVersion: plan.targetVersion,
         force: true,
+        onToast: plan.onToast,
       });
       const state = hostUpgradeStore.get().byHost[plan.hostId];
       if (state?.phase === "failed") {
         errors.push(state.message || "后台更新失败");
       } else if (state?.phase === "deferred") {
         deferred = true;
+      } else if (state?.phase === "done") {
+        completedCount += 1;
+      } else if (state && isHostUpgradeActive(state)) {
+        inProgressCount += 1;
       } else {
-        updatedCount += 1;
+        inProgressCount += 1;
       }
     } catch (err) {
       errors.push((err as Error)?.message || "后台更新失败");
@@ -947,35 +960,50 @@ export async function executeSuiteHostUpdate(
     ok: errors.length === 0,
     ...(deferred ? { deferred } : {}),
     errors,
-    updatedCount,
+    completedCount,
+    inProgressCount,
+    updatedCount: completedCount + inProgressCount,
   };
 }
 
 /**
- * Legacy 0.3.32 busy-false-positive recovery helper: closes idle resident AI browser spaces
- * on the target host so the user can retry upgrading immediately without touching the terminal.
+ * Legacy 0.3.32 busy-false-positive recovery helper: finishes idle resident AI browser spaces
+ * via the real `browser.act({ op: "finish", spaceId, actor: "user" })` RPC while skipping spaces
+ * where an agent is actively working (`ownership === "agentWorking"`).
  */
 export async function closeIdleBrowserSpacesForLegacyUpgrade(
   hostId: string,
   rpc: typeof rpcCall = rpcCall,
-): Promise<{ closedCount: number; error?: string }> {
+): Promise<{ closedCount: number; skippedActiveCount: number; failedCount: number; error?: string }> {
   try {
     const status = await rpc(hostId, "browser.status", {}, 8_000);
     const spaces = Array.isArray(status?.spaces) ? status.spaces : [];
     let closedCount = 0;
+    let skippedActiveCount = 0;
+    let failedCount = 0;
     for (const sp of spaces) {
       if (!sp?.id) continue;
+      if (sp.ownership === "agentWorking") {
+        skippedActiveCount += 1;
+        continue;
+      }
       const res = await rpc(
         hostId,
         "browser.act",
-        { op: "close_space", spaceId: sp.id, actor: "user" } as any,
+        { op: "finish", spaceId: sp.id, actor: "user" },
         10_000,
       ).catch(() => null);
-      if (res?.ok !== false) closedCount += 1;
+      if (res?.ok === true) closedCount += 1;
+      else failedCount += 1;
     }
-    return { closedCount };
+    return { closedCount, skippedActiveCount, failedCount };
   } catch (err) {
-    return { closedCount: 0, error: (err as Error)?.message || "读取浏览器空间失败" };
+    return {
+      closedCount: 0,
+      skippedActiveCount: 0,
+      failedCount: 0,
+      error: (err as Error)?.message || "读取浏览器空间失败",
+    };
   }
 }
 

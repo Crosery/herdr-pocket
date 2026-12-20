@@ -1938,11 +1938,12 @@ export interface RpcMethods {
   "tools.setAutoUpdate": {
     params: { autoInstall: boolean };
     result: {
-      ok: true;
+      ok: boolean;
       autoInstall: boolean;
       autoCheck: boolean;
       managedInstall?: boolean;
       triggered?: boolean;
+      message?: string;
       tools: HostTools;
     };
   };

@@ -53,6 +53,7 @@ const {
 const { describeHostGuard, isLegacyBusyHostdFailure } = await import("../src/views/settings/toolVersionsModel.ts");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { HostToolCard, ToolVersionsSection } = await import("../src/views/settings/ToolVersions.tsx");
+const { startAutoUpdateChecks } = await import("../src/lib/updates.ts");
 hook.deregister();
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
@@ -70,7 +71,12 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
       rpcCalls.push({ hostId, method, params });
       return rpcResponder(hostId, method, params);
     };
-    (globalThis as any).window = { __TAURI_INTERNALS__: {}, __POCKET_APP_VERSION__: "0.3.45" };
+    (globalThis as any).window = {
+      __TAURI_INTERNALS__: {},
+      __POCKET_APP_VERSION__: "0.3.45",
+      addEventListener() {},
+      removeEventListener() {},
+    };
     clientConfigStore.set({
       ...baseConfig,
       loaded: true,
@@ -167,20 +173,25 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
 
     assert.equal(statusPolls, 1, "must poll tools.updateStatus while non-hostd job is running");
     assert.equal(outcome.ok, false, "suite update must NEVER report ok when component or hostd failed");
+    assert.equal(outcome.completedCount, 1);
+    assert.equal(outcome.inProgressCount, 0);
     assert.equal(outcome.updatedCount, 1);
     assert.equal(outcome.errors.length, 2);
     assert.match(outcome.errors[0]!, /uniflo: checksum mismatch/);
     assert.match(outcome.errors[1]!, /0\.3\.32/);
 
-    // Case 2: All targets succeed -> ok: true, zero errors.
+    // Case 2: Non-hostd finishes + hostd is restarting -> inProgressCount=1 (not prematurely counted as completed) & onToast forwarded.
     dismissHostUpgrade("mac-home");
-    const okOutcome = await executeSuiteHostUpdate(
+    let forwardedToast: ((text: string, isError?: boolean) => void) | undefined;
+    const myToast = () => {};
+    const restartingOutcome = await executeSuiteHostUpdate(
       {
         hostId: "mac-home",
         hostName: "家里的 Mac",
         targets: ["hc", "hostd"],
         fromVersion: "0.3.44",
         targetVersion: "0.3.45",
+        onToast: myToast,
       },
       {
         rpc: (async () => ({
@@ -193,7 +204,8 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
           startedAt: 1,
           finishedAt: 2,
         })) as any,
-        runHostd: async (hostId, hostName) => {
+        runHostd: async (hostId, hostName, opts) => {
+          forwardedToast = opts?.onToast;
           hostUpgradeStore.set((cur) => ({
             ...cur,
             byHost: {
@@ -212,9 +224,57 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
         },
       },
     );
-    assert.equal(okOutcome.ok, true);
-    assert.equal(okOutcome.errors.length, 0);
-    assert.equal(okOutcome.updatedCount, 2);
+    assert.equal(forwardedToast, myToast, "executeSuiteHostUpdate must forward onToast to runHostd");
+    assert.equal(restartingOutcome.ok, true);
+    assert.equal(restartingOutcome.errors.length, 0);
+    assert.equal(restartingOutcome.completedCount, 1);
+    assert.equal(restartingOutcome.inProgressCount, 1);
+    assert.equal(restartingOutcome.updatedCount, 2);
+
+    // Case 3: Both non-hostd and hostd reach settled done -> completedCount=2, inProgressCount=0.
+    dismissHostUpgrade("mac-home");
+    const doneOutcome = await executeSuiteHostUpdate(
+      {
+        hostId: "mac-home",
+        hostName: "家里的 Mac",
+        targets: ["hc", "hostd"],
+        fromVersion: "0.3.45",
+        targetVersion: "0.3.45",
+      },
+      {
+        rpc: (async () => ({
+          jobId: "j-suite-3",
+          running: false,
+          targets: ["hc"],
+          completed: [{ id: "hc", ok: true, status: "up_to_date", message: "ok" }],
+          tools: {},
+          hostVersion: "0.3.45",
+          startedAt: 1,
+          finishedAt: 2,
+        })) as any,
+        runHostd: async (hostId, hostName) => {
+          hostUpgradeStore.set((cur) => ({
+            ...cur,
+            byHost: {
+              ...cur.byHost,
+              [hostId]: {
+                hostId,
+                hostName,
+                phase: "done",
+                message: "已是最新版本",
+                startedAt: 1,
+                updatedAt: 2,
+                sawOffline: false,
+              },
+            },
+          }));
+        },
+      },
+    );
+    assert.equal(doneOutcome.ok, true);
+    assert.equal(doneOutcome.completedCount, 2);
+    assert.equal(doneOutcome.inProgressCount, 0);
+    assert.equal(doneOutcome.updatedCount, 2);
   });
 
   test("startHostdUpgrade & closeIdleBrowserSpacesForLegacyUpgrade send force:true and provide 1-click legacy 0.3.32 recovery", async () => {
@@ -240,11 +300,19 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
         };
       }
       if (method === "browser.status") {
-        return { spaces: [{ id: "sp-1" }, { id: "sp-2" }] };
+        return {
+          spaces: [
+            { id: "sp-idle-ok", ownership: "user" },
+            { id: "sp-active-agent", ownership: "agentWorking" },
+            { id: "sp-fail-reject", ownership: "user" },
+          ],
+        };
       }
       if (method === "browser.act") {
-        assert.equal(params.op, "close_space");
+        assert.equal(params.op, "finish", "must send real protocol op 'finish', never nonexistent 'close_space'");
         assert.equal(params.actor, "user");
+        assert.notEqual(params.spaceId, "sp-active-agent", "must skip actively working agent spaces");
+        if (params.spaceId === "sp-fail-reject") throw new Error("simulated browser close failure");
         return { ok: true };
       }
       return {};
@@ -275,7 +343,9 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
     assert.equal(toasts[0]?.isError, true);
 
     const closed = await closeIdleBrowserSpacesForLegacyUpgrade("mac-home", (globalThis as any).__testUpdateAutoRpc);
-    assert.equal(closed.closedCount, 2);
+    assert.equal(closed.closedCount, 1, "must only count responses where res?.ok === true");
+    assert.equal(closed.skippedActiveCount, 1, "must skip agentWorking spaces");
+    assert.equal(closed.failedCount, 1, "must count thrown/failed closes as failedCount, not closedCount");
     assert.equal(closed.error, undefined);
     assert.equal(formatHostdUpgradeError("网络连接超时", "0.3.32"), "网络连接超时");
   });
@@ -371,11 +441,12 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
 
     // Unmanaged source checkout MUST NOT lie as enabled.
     rpcResponder = async () => ({
-      ok: true,
+      ok: false,
       autoInstall: false,
-      autoCheck: true,
+      autoCheck: false,
       managedInstall: false,
       triggered: false,
+      message: "当前电脑以源码/非托管目录运行，无法自动更新后台服务，请在该电脑手动更新",
       tools: { guard: { autoInstall: false, managedInstall: false, staged: {}, deferred: [] } },
     });
     const unmanagedRes = await toggleHostAutoUpdate({
@@ -384,6 +455,7 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
       hostVersion: "0.3.45",
       next: true,
     });
+    assert.equal(unmanagedRes.ok, false);
     assert.equal(unmanagedRes.autoInstall, false);
     assert.equal(unmanagedRes.managedInstall, false);
     assert.equal(unmanagedRes.isError, true);
@@ -439,7 +511,8 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
     assert.match(managedHtml, /本机/);
     assert.match(managedHtml, /data-testid="host-auto-update-toggle-mac-home"/);
     assert.match(managedHtml, /role="switch"/);
-    assert.match(managedHtml, /agent:working\(1\)/);
+    assert.match(managedHtml, /1 个智能体正在运行/);
+    assert.doesNotMatch(managedHtml, /agent:working\(1\)/);
 
     // 2) Unmanaged source checkout card NEVER renders green "本机自动更新：已开启".
     const unmanagedView = describeHostGuard({
@@ -528,6 +601,32 @@ describe("Desktop update force-flag, truthful suite tracking, coUpgrades cooldow
     const chipCss = appCss.slice(blockStart, blockEnd);
     for (const m of chipCss.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
       assert.ok(definedVars.has(m[1]!), `CSS variable ${m[1]} in .tool-guard-chip/.tool-local-chip must be defined`);
+    }
+  });
+
+  test("startAutoUpdateChecks triggers auto check when autoCheck transitions false->true while autoInstall is already true", async () => {
+    delete (globalThis as any).window;
+    clientConfigStore.set({
+      ...baseConfig,
+      loaded: true,
+      config: { ...baseConfig.config, update: { ...baseConfig.config.update, autoCheck: false, autoInstall: true } },
+    });
+    const reasons: string[] = [];
+    const stop = startAutoUpdateChecks(async (reason) => {
+      reasons.push(reason);
+      return null;
+    });
+    try {
+      assert.deepEqual(reasons, []);
+      clientConfigStore.set({
+        ...baseConfig,
+        loaded: true,
+        config: { ...baseConfig.config, update: { ...baseConfig.config.update, autoCheck: true, autoInstall: true } },
+      });
+      await turn();
+      assert.deepEqual(reasons, ["auto"]);
+    } finally {
+      stop();
     }
   });
 
