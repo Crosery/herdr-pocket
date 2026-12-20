@@ -2065,47 +2065,9 @@ export class Assistant {
     return undefined;
   }
 
-  async discoverActionChainModels(deviceId?: string): Promise<ActionChainDiscoverResult> {
-    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
-    const chosen =
-      (deviceId?.trim() ? hosts.find((h) => h.id === deviceId.trim()) : undefined) ?? hosts[0];
-
-    const merged: ActionChainDiscoveredModel[] = [];
-    const seen = new Set<string>();
-    const pushUnique = (item: ActionChainDiscoveredModel) => {
-      const key = `${item.provider}|${item.model.toLowerCase()}|${(item.baseUrl ?? "").toLowerCase()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(item);
-    };
-
-    let hasProxy = false;
-    if (chosen) {
-      try {
-        const res = (await this.ask(
-          chosen.id,
-          "actionChain.discover" as RpcMethod,
-          {} as never,
-          6_000,
-        )) as ActionChainDiscoverResult | undefined;
-        if (res && Array.isArray(res.models)) {
-          hasProxy = Boolean(res.hasProxy);
-          for (const m of res.models) pushUnique(m);
-        }
-      } catch {
-        // Older hostd without `actionChain.discover` still surfaces Relay assistant candidates.
-      }
-    }
-
-    const assistantModels = this.opts.actionChainSecrets?.listAssistantModels() ?? [];
-    for (const m of assistantModels) pushUnique(m);
-
-    merged.sort((a, b) => Number(b.ready) - Number(a.ready));
-    return {
-      ...(chosen ? { hostId: chosen.id, hostName: chosen.name } : {}),
-      models: merged,
-      hasProxy,
-    };
+  async discoverActionChainModels(_deviceId?: string): Promise<ActionChainDiscoverResult> {
+    // Host-side OMP/Pi discovery is retired; never dispatch `actionChain.discover` to hosts.
+    return { models: [], hasProxy: false };
   }
 
   async probeActionChainBackend(opts: {

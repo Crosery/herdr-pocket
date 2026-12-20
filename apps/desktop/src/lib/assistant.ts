@@ -15,7 +15,6 @@ import {
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
-  type ActionChainDiscoverResult,
   type ActionChainProbeResult,
   type AssistantAcpConfig,
   type DecisionBackendConfig,
@@ -2402,15 +2401,6 @@ export async function updateAssistantSettings(patch: AssistantSettingsUpdatePatc
   assistantStore.set({ settings: next });
   if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
   return next;
-}
-
-export async function discoverActionChainModels(deviceId?: string): Promise<ActionChainDiscoverResult> {
-  const server = settingsStore.get().server;
-  if (!server || isMockServer(server)) {
-    return mockApi.discoverActionChainModels();
-  }
-  const q = deviceId?.trim() ? `?deviceId=${encodeURIComponent(deviceId.trim())}` : "";
-  return await assistantApi<ActionChainDiscoverResult>(`/v1/assistant/action-chain/discover${q}`);
 }
 
 export async function probeActionChainBackend(opts: {

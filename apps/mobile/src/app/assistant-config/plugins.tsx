@@ -11,10 +11,11 @@ import {
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
+  applyActionChainProtocolSwitch,
   isNewerSemver,
   resolveActionChainPluginState,
   runActionChainBuiltInSelfCheck,
-  validateActionChainBackendDraft,
+  validateActionChainManualForm,
   type ActionChainSelfCheckResult,
   type AssistantPluginId,
   type AssistantWebhookTool,
@@ -599,12 +600,13 @@ export default function PluginsScreen() {
   };
 
   const handleSaveActionChainBackend = async () => {
-    const validated = validateActionChainBackendDraft(
+    const validated = validateActionChainManualForm(
       {
         provider: acProvider,
         model: acModel,
         baseUrl: acBaseUrl,
         apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
         bypassProxy: acBypassProxy,
         supportsImages: acSupportsImages,
       },
@@ -637,13 +639,45 @@ export default function PluginsScreen() {
     }
   };
 
-  const handleProbeActionChain = async () => {
-    const validated = validateActionChainBackendDraft(
+  const handleClearActionChainApiKey = async () => {
+    const validated = validateActionChainManualForm(
       {
         provider: acProvider,
         model: acModel,
         baseUrl: acBaseUrl,
         apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
+        bypassProxy: acBypassProxy,
+        supportsImages: acSupportsImages,
+      },
+      actionChainBackend,
+    );
+    setAcError(null);
+    setAcSaving(true);
+    try {
+      await updateActionChainSettings({
+        ...(validated.ok ? { actionChainBackend: validated.backend } : {}),
+        actionChainApiKey: null,
+      });
+      setAcApiKey("");
+      setToast("已清除云端加密同步的 API Key");
+    } catch (e) {
+      const msg = (e as Error).message || "清除密钥失败";
+      setAcError(msg);
+      setToast(msg);
+    } finally {
+      setAcSaving(false);
+    }
+  };
+
+  const handleProbeActionChain = async () => {
+    const validated = validateActionChainManualForm(
+      {
+        provider: acProvider,
+        model: acModel,
+        baseUrl: acBaseUrl,
+        apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
         bypassProxy: acBypassProxy,
         supportsImages: acSupportsImages,
       },
@@ -1281,12 +1315,16 @@ export default function PluginsScreen() {
                     label={preset.label}
                     on={acProvider === preset.provider}
                     onPress={() => {
-                      setAcProvider(preset.provider);
-                      setAcModel(preset.model);
-                      setAcBaseUrl(preset.baseUrl);
-                      setAcKeyEnv(preset.apiKeyEnv);
-                      setAcBypassProxy(preset.bypassProxy);
-                      setAcSupportsImages(preset.supportsImages);
+                      const next = applyActionChainProtocolSwitch(
+                        { model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+                        preset,
+                      );
+                      setAcProvider(next.provider);
+                      setAcModel(next.model);
+                      setAcBaseUrl(next.baseUrl);
+                      setAcKeyEnv(next.apiKeyEnv);
+                      setAcBypassProxy(next.bypassProxy);
+                      setAcSupportsImages(next.supportsImages);
                       setAcError(null);
                       setAcProbeNote(null);
                     }}
@@ -1344,6 +1382,18 @@ export default function PluginsScreen() {
                 autoCapitalize="none"
                 secureTextEntry
               />
+              {actionChainHasApiKey ? (
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingTop: 4 }}>
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    disabled={acSaving || busyId === ACTION_CHAIN_PLUGIN_ID}
+                    onPress={() => void handleClearActionChainApiKey()}
+                  >
+                    <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 12 }}>清除密钥</Text>
+                  </PocketButton>
+                </View>
+              ) : null}
             </Field>
             <Field title="宿主机环境变量名（可选）" hint="仅保存大写环境变量名，严禁填写明文密钥">
               <Input

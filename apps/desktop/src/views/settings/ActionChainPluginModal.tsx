@@ -20,8 +20,9 @@ import {
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
+  applyActionChainProtocolSwitch,
   resolveActionChainPluginState,
-  validateActionChainBackendDraft,
+  validateActionChainManualForm,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
   type ActionChainQuickPreset,
@@ -64,6 +65,7 @@ export interface ActionChainPluginModalProps {
   onToggleEnabled: (next: boolean) => Promise<void>;
   onUninstall: () => Promise<void>;
   onSaveBackend: (backend: DecisionBackendConfig, opts?: ActionChainSaveBackendOpts) => Promise<void>;
+  /** @deprecated Unused compatibility prop; host discovery has been removed. */
   onDiscoverModels?: () => Promise<ActionChainDiscoverResult>;
   onProbeBackend?: (backend: DecisionBackendConfig, apiKey?: string) => Promise<ActionChainProbeResult>;
 }
@@ -90,7 +92,6 @@ export function ActionChainPluginPanel({
   const [model, setModel] = useState(initialDraft.model);
   const [baseUrl, setBaseUrl] = useState(initialDraft.baseUrl);
   const [apiKeyEnv, setApiKeyEnv] = useState(initialDraft.apiKeyEnv);
-  const [localAuthSource, setLocalAuthSource] = useState<string | undefined>(initialDraft.localAuthSource);
   const [bypassProxy, setBypassProxy] = useState<boolean | undefined>(initialDraft.bypassProxy);
   const [supportsImages, setSupportsImages] = useState<boolean | undefined>(initialDraft.supportsImages);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
@@ -106,7 +107,6 @@ export function ActionChainPluginPanel({
     setModel(initialDraft.model);
     setBaseUrl(initialDraft.baseUrl);
     setApiKeyEnv(initialDraft.apiKeyEnv);
-    setLocalAuthSource(initialDraft.localAuthSource);
     setBypassProxy(initialDraft.bypassProxy);
     setSupportsImages(initialDraft.supportsImages);
     setValidationError(null);
@@ -128,27 +128,30 @@ export function ActionChainPluginPanel({
   );
   const metrics = useMemo(() => actionChainBenchmarkMetrics(), []);
 
-  /** Switch protocol preset locally in the form only; never auto-saves or sends network requests. */
-  const handleSelectProtocolPreset = useCallback((preset: ActionChainQuickPreset) => {
-    setProvider(preset.provider);
-    setModel(preset.model);
-    setBaseUrl(preset.baseUrl);
-    setApiKeyEnv(preset.apiKeyEnv);
-    setLocalAuthSource(undefined);
-    setBypassProxy(preset.bypassProxy);
-    setSupportsImages(preset.supportsImages);
-    setValidationError(null);
-    setProbeResult(null);
-  }, []);
+  /** Switch protocol locally without wiping user-typed custom model/URL/env fields. */
+  const handleSelectProtocolPreset = useCallback(
+    (preset: ActionChainQuickPreset) => {
+      const next = applyActionChainProtocolSwitch({ model, baseUrl, apiKeyEnv }, preset);
+      setProvider(next.provider);
+      setModel(next.model);
+      setBaseUrl(next.baseUrl);
+      setApiKeyEnv(next.apiKeyEnv);
+      setBypassProxy(next.bypassProxy);
+      setSupportsImages(next.supportsImages);
+      setValidationError(null);
+      setProbeResult(null);
+    },
+    [apiKeyEnv, baseUrl, model],
+  );
 
   const handleSaveBackend = useCallback(async () => {
-    const validated = validateActionChainBackendDraft(
+    const validated = validateActionChainManualForm(
       {
         provider,
         model,
         baseUrl,
         apiKeyEnv,
-        localAuthSource,
+        localAuthSource: "",
         bypassProxy,
         supportsImages,
       },
@@ -177,7 +180,6 @@ export function ActionChainPluginPanel({
     apiKeyEnv,
     baseUrl,
     bypassProxy,
-    localAuthSource,
     model,
     onSaveBackend,
     provider,
@@ -187,11 +189,15 @@ export function ActionChainPluginPanel({
   ]);
 
   const handleClearApiKey = useCallback(async () => {
-    const validated = validateActionChainBackendDraft(
-      { provider, model, baseUrl, apiKeyEnv, localAuthSource, bypassProxy, supportsImages },
+    const validated = validateActionChainManualForm(
+      { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
-    if (!validated.ok) return;
+    if (!validated.ok) {
+      setValidationError(validated.message);
+      toast(validated.message, true);
+      return;
+    }
     setSaving(true);
     try {
       await onSaveBackend(validated.backend, { apiKey: null });
@@ -202,12 +208,12 @@ export function ActionChainPluginPanel({
     } finally {
       setSaving(false);
     }
-  }, [apiKeyEnv, baseUrl, bypassProxy, localAuthSource, model, onSaveBackend, provider, savedBackend, supportsImages, toast]);
+  }, [apiKeyEnv, baseUrl, bypassProxy, model, onSaveBackend, provider, savedBackend, supportsImages, toast]);
 
   const handleProbeBackend = useCallback(async () => {
     if (!onProbeBackend) return;
-    const validated = validateActionChainBackendDraft(
-      { provider, model, baseUrl, apiKeyEnv, localAuthSource, bypassProxy, supportsImages },
+    const validated = validateActionChainManualForm(
+      { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
     if (!validated.ok) {
@@ -238,7 +244,6 @@ export function ActionChainPluginPanel({
     apiKeyEnv,
     baseUrl,
     bypassProxy,
-    localAuthSource,
     model,
     onProbeBackend,
     provider,
@@ -380,9 +385,9 @@ export function ActionChainPluginPanel({
           })}
         </div>
 
-        <div className="ac-form-grid">
+        {savedBackend?.provider === "mock" ? (
           <div className="ac-field">
-            <label className="ac-field-label">决策协议</label>
+            <label className="ac-field-label">当前为离线模拟引擎（测试用）</label>
             <PocketSelect
               size="sm"
               ariaLabel="决策协议"
@@ -393,9 +398,10 @@ export function ActionChainPluginPanel({
               }}
               options={providerOptions}
             />
-            <span className="ac-field-hint">支持 Gemini Decisions、OpenAI 兼容接口与 SystemOne</span>
           </div>
+        ) : null}
 
+        <div className="ac-form-grid">
           <div className="ac-field">
             <label className="ac-field-label" htmlFor="ac-model-input">
               决策模型名称

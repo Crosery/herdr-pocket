@@ -4550,43 +4550,6 @@ export const mockApi = {
     };
     return mockApi.assistantSettings();
   },
-  discoverActionChainModels() {
-    return {
-      hostId: "demo-mac",
-      hostName: "Demo Mac",
-      hasProxy: false,
-      models: [
-        {
-          id: "omp:demo:ui-decision-4b",
-          label: "ui-decision-4b",
-          source: "omp" as const,
-          sourceLabel: "OMP · decision",
-          provider: "openai_json" as const,
-          model: "ui-decision-4b",
-          baseUrl: "https://decision.example.com/v1/chat/completions",
-          localAuthSource: "omp:decision",
-          bypassProxy: true,
-          supportsImages: false,
-          ready: true,
-          authHint: "自动复用本机 OMP 凭据",
-        },
-        {
-          id: "google:gemini-decision-2",
-          label: "Google Gemini Decision 2",
-          source: "google" as const,
-          sourceLabel: "Google 官方",
-          provider: "gemini_decisions" as const,
-          model: "gemini-decision-2",
-          baseUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
-          apiKeyEnv: "GEMINI_API_KEY",
-          bypassProxy: false,
-          supportsImages: true,
-          ready: true,
-          authHint: "支持图像与文本联合快决策",
-        },
-      ],
-    };
-  },
   probeActionChainBackend(backend: { provider: "systemone" | "openai_json" | "gemini_decisions" | "mock"; model?: string; baseUrl?: string }) {
     return {
       ok: true,
