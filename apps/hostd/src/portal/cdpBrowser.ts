@@ -2884,7 +2884,7 @@ export class CdpSession {
     x2: number,
     y2: number,
     steps = 8,
-    opts?: { button?: "left" | "right" | "middle"; durationMs?: number },
+    opts?: { button?: "left" | "right" | "middle"; durationMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const button = opts?.button ?? "left";
     const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
@@ -2898,25 +2898,43 @@ export class CdpSession {
     const sy = Math.round(y1);
     const ex = Math.round(x2);
     const ey = Math.round(y2);
+    if (opts?.signal?.aborted) return;
     this.lastMousePos = { x: sx, y: sy };
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: sx, y: sy, button: "none", buttons: 0 });
     await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: sx, y: sy, button, buttons: buttonsMask, clickCount: 1 });
     this.heldMouseButtons.set(button, { x: sx, y: sy });
+    let lastX = sx;
+    let lastY = sy;
     try {
       for (let i = 1; i <= clampedSteps; i += 1) {
+        if (this.closed || opts?.signal?.aborted) break;
         const ix = Math.round(x1 + ((x2 - x1) * i) / clampedSteps);
         const iy = Math.round(y1 + ((y2 - y1) * i) / clampedSteps);
+        lastX = ix;
+        lastY = iy;
         this.lastMousePos = { x: ix, y: iy };
         this.heldMouseButtons.set(button, { x: ix, y: iy });
         await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: ix, y: iy, button, buttons: buttonsMask });
-        if (stepDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, stepDelayMs));
+        if (stepDelayMs > 0 && !opts?.signal?.aborted) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(() => {
+              opts?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, stepDelayMs);
+            const onAbort = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            opts?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
         }
       }
     } finally {
       this.heldMouseButtons.delete(button);
-      this.lastMousePos = { x: ex, y: ey };
-      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: ex, y: ey, button, buttons: 0, clickCount: 1 });
+      const releaseX = opts?.signal?.aborted ? lastX : ex;
+      const releaseY = opts?.signal?.aborted ? lastY : ey;
+      this.lastMousePos = { x: releaseX, y: releaseY };
+      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: releaseX, y: releaseY, button, buttons: 0, clickCount: 1 }).catch(() => {});
     }
   }
 
@@ -3100,17 +3118,20 @@ export class CdpSession {
   /**
    * Presses and holds one or more keys simultaneously for `holdMs` with continuous `autoRepeat: true`
    * ticks at `KEY_HOLD_REPEAT_INTERVAL_MS`, interactive canvas/video focus protection, modifier
-   * bitmask propagation, and guaranteed reverse-order release inside `finally`.
+   * bitmask propagation, instant `AbortSignal` interruption, and guaranteed reverse-order release inside `finally`.
    */
-  async holdKeys(chords: string[], holdMs: number): Promise<void> {
+  async holdKeys(chords: string[], holdMs: number, opts?: { signal?: AbortSignal }): Promise<void> {
     const unique = [...new Set(chords.map((c) => c.trim()).filter(Boolean))].slice(0, MAX_CONCURRENT_HOLD_KEYS);
-    if (!unique.length) return;
+    if (!unique.length || opts?.signal?.aborted) return;
     const boundedMs = Math.max(MIN_KEY_HOLD_MS, Math.min(MAX_KEY_HOLD_MS, Math.round(holdMs)));
     const pressed: string[] = [];
     const activeModifiers: string[] = this.collectHeldModifierChords();
+    const signal = opts?.signal;
     await this.ensureInteractiveFocus().catch(() => false);
+    if (signal?.aborted) return;
     try {
       for (const chord of unique) {
+        if (this.closed || signal?.aborted) break;
         if (CdpSession.isModifierChord(chord) && !activeModifiers.includes(chord)) {
           activeModifiers.push(chord);
         }
@@ -3122,17 +3143,28 @@ export class CdpSession {
       let nextRepeatAt = holdStartedAt + KEY_HOLD_REPEAT_INTERVAL_MS;
       const nonModifierPressed = pressed.filter((c) => !CdpSession.isModifierChord(c));
       const repeatTargets = nonModifierPressed.length > 0 ? nonModifierPressed : pressed;
-      while (!this.closed) {
+      while (!this.closed && !signal?.aborted) {
         const now = Date.now();
         if (now >= deadline) break;
         const targetWakeAt = Math.min(nextRepeatAt, deadline);
         const sleepMs = Math.max(0, targetWakeAt - now);
         if (sleepMs > 0) {
-          await new Promise((r) => setTimeout(r, sleepMs));
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) return resolve();
+            const t = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, sleepMs);
+            const onAbort = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
         }
-        if (this.closed || Date.now() >= deadline) break;
+        if (this.closed || signal?.aborted || Date.now() >= deadline) break;
         for (const chord of repeatTargets) {
-          if (this.closed || Date.now() >= deadline) break;
+          if (this.closed || signal?.aborted || Date.now() >= deadline) break;
           await this.keyHalf("down", chord, activeModifiers, { autoRepeat: true, skipFocus: true });
         }
         nextRepeatAt += KEY_HOLD_REPEAT_INTERVAL_MS;

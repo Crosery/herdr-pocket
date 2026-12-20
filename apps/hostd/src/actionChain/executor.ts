@@ -195,11 +195,16 @@ function expandMicroBatchWithRefs(
           slotKey: step.slotKey ?? refDef.slotKey,
           text: step.text ?? refDef.text,
           key: step.key ?? refDef.key,
+          keys: step.keys ?? refDef.keys,
+          holdMs: step.holdMs ?? refDef.holdMs,
           modifiers: step.modifiers ?? refDef.modifiers,
+          button: step.button ?? refDef.button,
           url: step.url ?? refDef.url,
           appName: step.appName ?? refDef.appName,
           scrollDelta: step.scrollDelta ?? refDef.scrollDelta,
           dragDelta: step.dragDelta ?? refDef.dragDelta,
+          dragSteps: step.dragSteps ?? refDef.dragSteps,
+          dragDurationMs: step.dragDurationMs ?? refDef.dragDurationMs,
           point: step.point ?? refDef.point,
           waitMs: step.waitMs ?? refDef.waitMs,
         });
@@ -1327,12 +1332,19 @@ export async function runActionChain(
       // 9. Execute action (or atomic microBatch) + 2-Phase trimmedMAD Frame-Diff Early Exit
       const expandedMicroSteps =
         microExpansion && microExpansion.steps.length > 0
-          ? microExpansion.steps.map((ms) => ({
-              ...ms,
-              ...(ms.slotKey && spec.goal.textSlots[ms.slotKey] !== undefined
-                ? { text: spec.goal.textSlots[ms.slotKey] }
-                : {}),
-            }))
+          ? microExpansion.steps.map((ms) => {
+              const refCand = ms.refId
+                ? (filteredCandidates.find((c) => c.ref === ms.refId) ??
+                  activeCandidates.find((c) => c.ref === ms.refId))
+                : undefined;
+              return {
+                ...ms,
+                ...(!ms.point && refCand ? { point: refCand.center } : {}),
+                ...(ms.slotKey && spec.goal.textSlots[ms.slotKey] !== undefined
+                  ? { text: spec.goal.textSlots[ms.slotKey] }
+                  : {}),
+              };
+            })
           : undefined;
 
       const baselineFrame = deps.driver.frameSlot.peek();
