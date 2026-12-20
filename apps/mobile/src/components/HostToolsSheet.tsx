@@ -17,6 +17,7 @@ import {
   createHostToolSession,
   formatMobileHostdError,
   isHostdRestartLocked,
+  isMobileLegacyBusyError,
   isToolDeferred,
   newerToolVersion,
   pendingToolMessage,
@@ -129,6 +130,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
   const [hostVersion, setHostVersion] = useState<string>("");
   const [checking, setChecking] = useState(false);
   const [togglingAuto, setTogglingAuto] = useState(false);
+  const [recoveringLegacy, setRecoveringLegacy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -221,6 +223,34 @@ function HostToolPanel({ activeHost, link, selectHost }: {
       setHostVersion(snapshot.hostVersion);
     }
     setNote(outcome.message);
+  };
+
+  const handleCloseSpacesAndRetryLegacy = async () => {
+    const session = sessionRef.current;
+    if (!online || !session || session.closed || recoveringLegacy || isJobRunning) return;
+    setRecoveringLegacy(true);
+    setUpdateError(null);
+    setNote(null);
+    try {
+      const res = await session.closeIdleBrowserSpacesForLegacyUpgrade();
+      if (session.closed) return;
+      if (res.error) {
+        setUpdateError(`清理空闲浏览器空间失败：${res.error}`);
+        return;
+      }
+      if (res.skippedActiveCount > 0 && res.closedCount === 0) {
+        setUpdateError(`该电脑仍有 ${res.skippedActiveCount} 个运行中的浏览器空间，请等待完成后重试`);
+        return;
+      }
+      setNote(
+        res.closedCount > 0
+          ? `已关闭 ${res.closedCount} 个空闲浏览器空间，正在重试升级…`
+          : "未发现空闲浏览器空间，正在重试升级…",
+      );
+      await runUpdate(["hostd"], false, true);
+    } finally {
+      setRecoveringLegacy(false);
+    }
   };
 
   const handleToggleAutoUpdate = async (next: boolean) => {
@@ -342,8 +372,21 @@ function HostToolPanel({ activeHost, link, selectHost }: {
       ) : null}
 
       {updateError || error ? (
-        <Card style={{ padding: space.md, backgroundColor: p.errorContainer }}>
+        <Card style={{ padding: space.md, backgroundColor: p.errorContainer, gap: space.sm }}>
           <Text style={{ color: p.error, fontSize: 13.5 }}>{updateError ?? error}</Text>
+          {isMobileLegacyBusyError(updateError) ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                loading={recoveringLegacy}
+                disabled={busy || recoveringLegacy || !online}
+                onPress={() => void handleCloseSpacesAndRetryLegacy()}
+              >
+                清理空闲空间并重试
+              </PocketButton>
+            </View>
+          ) : null}
         </Card>
       ) : null}
 

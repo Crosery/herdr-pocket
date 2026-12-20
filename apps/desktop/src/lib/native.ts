@@ -257,6 +257,15 @@ export interface ClipboardAttachmentNative extends DraggedOsItemNative {
   base64?: string;
 }
 
+export interface LocalHostdUpgradeResult {
+  ok: boolean;
+  binary: string;
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  message: string;
+}
+
 export interface LocalTermDataEvent {
   id: string;
   data: string;
@@ -1395,6 +1404,17 @@ export const native = {
           includeBase64: includeBase64 ?? null,
         }).catch(() => [])
       : [],
+  /** Runs the local `hrp`/`herdr-pocket update` CLI directly on `[本机]` to bypass legacy `hostd` busy false positives. */
+  upgradeLocalHostd: async (opts?: {
+    channel?: "stable" | "beta";
+    targetVersion?: string;
+  }): Promise<LocalHostdUpgradeResult> =>
+    inTauri()
+      ? invoke<LocalHostdUpgradeResult>("upgrade_local_hostd", {
+          channel: opts?.channel ?? null,
+          targetVersion: opts?.targetVersion ?? null,
+        })
+      : Promise.reject(new Error("仅桌面端支持本机直连升级")),
   workspaceStateLoad: async (): Promise<string | null> =>
     inTauri() ? invoke<string | null>("workspace_state_load").catch(() => null) : null,
   workspaceStateSave: async (raw: string): Promise<void> =>

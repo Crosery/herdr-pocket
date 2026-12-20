@@ -77,12 +77,17 @@ export function isToolDeferred(tools: HostTools | null | undefined, id: HostTool
   return Boolean(tools?.guard?.deferred?.includes(id));
 }
 
+/** True when a mobile hostd failure message indicates a legacy daemon falsely rejected an explicit update as busy. */
+export function isMobileLegacyBusyError(raw: string | null | undefined): boolean {
+  return Boolean(raw && /当前有活跃任务或操控会话|误判为繁忙/.test(raw));
+}
+
 /** Translates legacy 0.3.32 false-busy rejection into actionable recovery guidance. */
 export function formatMobileHostdError(raw: string, hostVersion?: string): string {
   const clean = raw.trim();
   if (/当前有活跃任务或操控会话/.test(clean)) {
     const ver = hostVersion ? bareVersion(hostVersion) : "";
-    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可先清理空闲浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
   }
   return clean || "更新失败";
 }
@@ -144,7 +149,14 @@ export function computeHostToolUpdates({
   };
 }
 
-type ToolMethod = "tools.check" | "host.info" | "tools.update" | "tools.updateStatus" | "tools.setAutoUpdate";
+type ToolMethod =
+  | "tools.check"
+  | "host.info"
+  | "tools.update"
+  | "tools.updateStatus"
+  | "tools.setAutoUpdate"
+  | "browser.status"
+  | "browser.act";
 type ToolCall = (id: string, method: ToolMethod, params: RpcParams<ToolMethod>, timeoutMs: number) => Promise<unknown>;
 type UpdateOptions = Pick<ToolUpdateClientOptions, "tools" | "targets" | "fromVersion" | "onProgress" | "sleep"> & {
   batch: boolean;
@@ -214,12 +226,53 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     return signal.aborted ? undefined : res;
   }
 
+  /** Finishes idle resident AI browser spaces via real `browser.act({ op: "finish" })`, skipping `agentWorking`. */
+  async function closeIdleBrowserSpacesForLegacyUpgrade(): Promise<{
+    closedCount: number;
+    skippedActiveCount: number;
+    failedCount: number;
+    error?: string;
+  }> {
+    if (signal.aborted) return { closedCount: 0, skippedActiveCount: 0, failedCount: 0 };
+    try {
+      const status = (await rpc(hostId, "browser.status", {}, 8_000)) as RpcResult<"browser.status">;
+      const spaces = Array.isArray(status?.spaces) ? status.spaces : [];
+      let closedCount = 0;
+      let skippedActiveCount = 0;
+      let failedCount = 0;
+      for (const sp of spaces) {
+        if (!sp?.id) continue;
+        if (sp.ownership === "agentWorking") {
+          skippedActiveCount += 1;
+          continue;
+        }
+        const res = (await rpc(
+          hostId,
+          "browser.act",
+          { op: "finish", spaceId: sp.id, actor: "user" },
+          10_000,
+        ).catch(() => null)) as RpcResult<"browser.act"> | null;
+        if (res?.ok === true) closedCount += 1;
+        else failedCount += 1;
+      }
+      return { closedCount, skippedActiveCount, failedCount };
+    } catch (err) {
+      return {
+        closedCount: 0,
+        skippedActiveCount: 0,
+        failedCount: 0,
+        error: (err as Error)?.message || "读取浏览器空间失败",
+      };
+    }
+  }
+
   return {
     hostId,
     close,
     load,
     update,
     setAutoUpdate,
+    closeIdleBrowserSpacesForLegacyUpgrade,
     get updating() { return updating; },
     get closed() { return signal.aborted; },
   };

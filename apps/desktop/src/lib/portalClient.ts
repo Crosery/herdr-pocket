@@ -482,14 +482,14 @@ let state: PortalState = initialState;
 const listeners = new Set<() => void>();
 const unsupportedHostVersions = new Map<string, string>();
 const PORTAL_WATCHER_GRACE_MS = 120_000;
-const hostPortalWatchers = new Map<
-  string,
-  {
-    refs: number;
-    disposeTimer?: ReturnType<typeof setTimeout>;
-    stop: () => void;
-  }
->();
+interface HostPortalWatcherEntry {
+  refs: number;
+  disposeTimer?: ReturnType<typeof setTimeout>;
+  stop: () => void;
+  suspended?: boolean;
+}
+const hostPortalWatchers = new Map<string, HostPortalWatcherEntry>();
+const hostPortalSuspensions = new Map<string, number>();
 
 function hostVersionKey(hostId: string): string {
   const dev = liveStore.get().devices[hostId];
@@ -528,10 +528,18 @@ export function markHostPortalUnsupported(hostId: string): void {
 
 export function getPortalWatcherSnapshotForTest(
   hostId: string,
-): { refs: number; hasDisposeTimer: boolean } | null {
+): { refs: number; hasDisposeTimer: boolean; suspended?: boolean } | null {
   const cur = hostPortalWatchers.get(hostId);
   if (!cur) return null;
-  return { refs: cur.refs, hasDisposeTimer: cur.disposeTimer !== undefined };
+  return {
+    refs: cur.refs,
+    hasDisposeTimer: cur.disposeTimer !== undefined,
+    ...(cur.suspended ? { suspended: true } : {}),
+  };
+}
+
+export function isHostPortalSuspended(hostId: string): boolean {
+  return (hostPortalSuspensions.get(hostId) ?? 0) > 0;
 }
 
 const CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
@@ -648,6 +656,7 @@ export function resetPortalClientStateForTest(): void {
     w.stop();
   }
   hostPortalWatchers.clear();
+  hostPortalSuspensions.clear();
   state = initialState;
 }
 
@@ -1431,32 +1440,7 @@ export function subscribeHostPortals(hostId: string): () => void {
   return subscribeAgentPortalUpdates(hostId, "");
 }
 
-export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): () => void {
-  const releaseWatcher = () => {
-    const cur = hostPortalWatchers.get(hostId);
-    if (!cur) return;
-    cur.refs = Math.max(0, cur.refs - 1);
-    if (cur.refs <= 0 && cur.disposeTimer === undefined) {
-      cur.disposeTimer = setTimeout(() => {
-        const latest = hostPortalWatchers.get(hostId);
-        if (latest === cur && cur.refs <= 0) {
-          hostPortalWatchers.delete(hostId);
-          cur.stop();
-        }
-      }, PORTAL_WATCHER_GRACE_MS);
-    }
-  };
-
-  const existing = hostPortalWatchers.get(hostId);
-  if (existing) {
-    if (existing.disposeTimer !== undefined) {
-      clearTimeout(existing.disposeTimer);
-      existing.disposeTimer = undefined;
-    }
-    existing.refs += 1;
-    return releaseWatcher;
-  }
-
+function attachHostPortalWatcherStream(hostId: string, entry: HostPortalWatcherEntry): void {
   let alive = true;
   let streamFailed = false;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -1547,15 +1531,100 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
     },
   );
 
-  const entry: { refs: number; disposeTimer?: ReturnType<typeof setTimeout>; stop: () => void } = {
+  entry.suspended = false;
+  entry.stop = () => {
+    alive = false;
+    stopRecoveryTimer();
+    unsub();
+  };
+}
+
+/**
+ * Immediately tears down the global `"portal"` stream for `hostId` (bypassing the 120s grace delay)
+ * and prevents new watcher streams from opening until the returned `resume()` callback is invoked.
+ * Required to upgrade legacy `hostd` builds (such as v0.3.32) that treat passive portal streams as
+ * active work and reject `tools.update`.
+ */
+export function suspendHostPortalWatcher(hostId: string): () => void {
+  hostPortalSuspensions.set(hostId, (hostPortalSuspensions.get(hostId) ?? 0) + 1);
+  const cur = hostPortalWatchers.get(hostId);
+  if (cur) {
+    if (cur.disposeTimer !== undefined) {
+      clearTimeout(cur.disposeTimer);
+      cur.disposeTimer = undefined;
+    }
+    if (!cur.suspended) {
+      const stopNow = cur.stop;
+      cur.suspended = true;
+      cur.stop = () => {};
+      stopNow();
+    }
+    if (cur.refs <= 0) {
+      hostPortalWatchers.delete(hostId);
+    }
+  }
+
+  let resumed = false;
+  return () => {
+    if (resumed) return;
+    resumed = true;
+    const left = Math.max(0, (hostPortalSuspensions.get(hostId) ?? 0) - 1);
+    if (left > 0) {
+      hostPortalSuspensions.set(hostId, left);
+      return;
+    }
+    hostPortalSuspensions.delete(hostId);
+    const latest = hostPortalWatchers.get(hostId);
+    if (!latest || !latest.suspended) return;
+    if (latest.refs > 0) {
+      attachHostPortalWatcherStream(hostId, latest);
+    } else {
+      hostPortalWatchers.delete(hostId);
+    }
+  };
+}
+
+export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): () => void {
+  const releaseWatcher = () => {
+    const cur = hostPortalWatchers.get(hostId);
+    if (!cur) return;
+    cur.refs = Math.max(0, cur.refs - 1);
+    if (cur.refs <= 0) {
+      if (cur.suspended) {
+        hostPortalWatchers.delete(hostId);
+        return;
+      }
+      if (cur.disposeTimer === undefined) {
+        cur.disposeTimer = setTimeout(() => {
+          const latest = hostPortalWatchers.get(hostId);
+          if (latest === cur && cur.refs <= 0) {
+            hostPortalWatchers.delete(hostId);
+            cur.stop();
+          }
+        }, PORTAL_WATCHER_GRACE_MS);
+      }
+    }
+  };
+
+  const existing = hostPortalWatchers.get(hostId);
+  if (existing) {
+    if (existing.disposeTimer !== undefined) {
+      clearTimeout(existing.disposeTimer);
+      existing.disposeTimer = undefined;
+    }
+    existing.refs += 1;
+    return releaseWatcher;
+  }
+
+  const entry: HostPortalWatcherEntry = {
     refs: 1,
-    stop: () => {
-      alive = false;
-      stopRecoveryTimer();
-      unsub();
-    },
+    suspended: isHostPortalSuspended(hostId),
+    stop: () => {},
   };
   hostPortalWatchers.set(hostId, entry);
+  if (!entry.suspended) {
+    attachHostPortalWatcherStream(hostId, entry);
+  }
 
   return releaseWatcher;
 }

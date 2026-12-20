@@ -7,6 +7,8 @@ import { appVersion, isTauri } from "./bridge";
 import { clientConfigStore } from "./config";
 import { localHostIdStore } from "./fonts";
 import { logger } from "./log";
+import { native, type LocalHostdUpgradeResult } from "./native";
+import { suspendHostPortalWatcher } from "./portalClient";
 import { rpcCall } from "./relay";
 import { createStore, liveStore } from "./store";
 
@@ -40,6 +42,24 @@ export interface HostUpgradeState {
 export const HOST_UPGRADE_TIMEOUT_MS = TOOL_UPDATE_TIMEOUT_MS;
 const RECONNECT_SAME_VERSION_GRACE_MS = 12_000;
 const DONE_BANNER_LINGER_MS = 8_000;
+/** Brief settle window (ms) after closing the local portal watcher so relay & legacy hostd observe disconnect before retrying. */
+export const LEGACY_PORTAL_CLOSE_SETTLE_MS = 350;
+const LEGACY_BUSY_ERROR_RE = /当前有活跃任务或操控会话|误判为繁忙/;
+
+export function isLegacyBusyRejection(raw: string | undefined): boolean {
+  return Boolean(raw && LEGACY_BUSY_ERROR_RE.test(raw));
+}
+
+export function resolveUpgradeChannel(targetVersion?: string): "beta" | "stable" {
+  const probe = bareVersion(targetVersion) || bareVersion(appVersion());
+  return /-(?:beta|alpha|rc)\b/i.test(probe) ? "beta" : "stable";
+}
+
+function isSnapshotLegacyBusyHostd(snap: ToolUpdateJobSnapshot | undefined): boolean {
+  const item = snap?.completed?.find((c) => c.id === "hostd");
+  if (!item) return false;
+  return (!item.ok || item.status === "failed" || item.status === "deferred") && isLegacyBusyRejection(item.message);
+}
 
 export const hostUpgradeStore = createStore<HostUpgradeState>({ byHost: {}, tick: 0 });
 
@@ -64,7 +84,7 @@ export function formatHostdUpgradeError(raw: string, fromVersion?: string): stri
   const clean = raw.trim();
   if (/当前有活跃任务或操控会话/.test(clean)) {
     const ver = bareVersion(fromVersion);
-    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可点击下方重试或本机直连升级，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
   }
   return clean || "升级失败";
 }
@@ -309,6 +329,177 @@ export function dismissHostUpgrade(hostId: string): void {
   patchEntry(hostId, null);
 }
 
+export interface LegacyHostdRecoveryDeps {
+  rpc?: typeof rpcCall;
+  runLocalCli?: (opts?: { channel?: "stable" | "beta"; targetVersion?: string }) => Promise<LocalHostdUpgradeResult>;
+  suspendPortal?: (hostId: string) => () => void;
+  isLocalHost?: boolean;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function hasCallableTauriInvoke(): boolean {
+  const g = globalThis as { __TAURI_INTERNALS__?: { invoke?: unknown } };
+  return typeof g.__TAURI_INTERNALS__?.invoke === "function";
+}
+
+function defaultIsLocalHostTarget(hostId: string): boolean {
+  return Boolean(isTauri() && hasCallableTauriInvoke() && localHostIdStore.get() && localHostIdStore.get() === hostId);
+}
+
+/**
+ * Runs the whitelisted local `hrp`/`herdr-pocket update` CLI directly on `[本机]` to bypass
+ * legacy hostd false-busy rejections (e.g. v0.3.32). Refuses unmanaged source checkouts.
+ */
+export async function runLocalNativeHostdUpgrade(
+  hostId: string,
+  hostName: string,
+  opts: {
+    fromVersion?: string;
+    targetVersion?: string;
+    tools?: HostTools;
+    onToast?: (text: string, isError?: boolean) => void;
+    runLocalCli?: LegacyHostdRecoveryDeps["runLocalCli"];
+  } = {},
+): Promise<{ ok: boolean; message: string }> {
+  if (opts.onToast) toastCallbacks.set(hostId, opts.onToast);
+  const liveDev = liveStore.get().devices[hostId];
+  const fromVersion = bareVersion(opts.fromVersion || liveDev?.version) || undefined;
+  const targetVersion = bareVersion(opts.targetVersion) || undefined;
+  const now = Date.now();
+
+  if (opts.tools?.guard?.managedInstall === false) {
+    const msg = "当前主机以源码/非托管目录运行，暂不支持本机直连升级，请在该电脑手动更新";
+    patchEntry(hostId, {
+      hostId,
+      hostName,
+      phase: "failed",
+      fromVersion,
+      targetVersion,
+      message: msg,
+      startedAt: now,
+      updatedAt: now,
+      sawOffline: false,
+      settledSeq: nextHostInventorySeq(),
+    });
+    emitToast(hostId, `${hostName}：${msg}`, true);
+    return { ok: false, message: msg };
+  }
+
+  stopPoll(hostId);
+  const runningEntry: HostUpgradeEntry = {
+    hostId,
+    hostName,
+    phase: "running",
+    guarded: false,
+    fromVersion,
+    targetVersion,
+    message: "正在通过本机 CLI 直接升级后台服务（绕过旧版繁忙限制）…",
+    startedAt: now,
+    updatedAt: now,
+    sawOffline: false,
+  };
+  patchEntry(hostId, runningEntry);
+
+  const runCli = opts.runLocalCli ?? native.upgradeLocalHostd;
+  try {
+    const res = await runCli({
+      channel: resolveUpgradeChannel(targetVersion),
+      ...(targetVersion ? { targetVersion } : {}),
+    });
+    if (res.ok) {
+      const restartedAt = Date.now();
+      const msg = targetVersion
+        ? `本机 CLI 已安装 v${targetVersion}，正在等待后台重新上线…`
+        : res.message || "本机 CLI 已完成更新，正在等待后台重新上线…";
+      patchEntry(hostId, {
+        ...runningEntry,
+        phase: "restarting",
+        guarded: false,
+        message: msg,
+        updatedAt: restartedAt,
+      });
+      emitToast(hostId, `${hostName}：${msg}`, false);
+      sweepAllHosts(restartedAt);
+      return { ok: true, message: msg };
+    }
+    const errMsg = res.message || res.stderr || "本机直连升级失败";
+    patchEntry(hostId, {
+      ...runningEntry,
+      phase: "failed",
+      message: errMsg,
+      updatedAt: Date.now(),
+      settledSeq: nextHostInventorySeq(),
+    });
+    emitToast(hostId, `${hostName} 本机直连升级失败：${errMsg}`, true);
+    return { ok: false, message: errMsg };
+  } catch (err) {
+    const errMsg = (err as Error)?.message || "本机直连升级失败";
+    patchEntry(hostId, {
+      ...runningEntry,
+      phase: "failed",
+      message: errMsg,
+      updatedAt: Date.now(),
+      settledSeq: nextHostInventorySeq(),
+    });
+    emitToast(hostId, `${hostName} 本机直连升级失败：${errMsg}`, true);
+    return { ok: false, message: errMsg };
+  }
+}
+
+export type LegacyHostdRecoveryResult =
+  | { mode: "local_cli"; ok: boolean; message: string }
+  | { mode: "remote_retry"; snapshot?: ToolUpdateJobSnapshot; error?: string };
+
+/**
+ * Automated fallback when a legacy hostd rejects an explicit update with a false-busy error:
+ * - On `[本机]` (co-located Tauri app): runs the whitelisted local CLI directly.
+ * - On remote hosts: immediately tears down the global `portal` watcher stream (bypassing the
+ *   120s grace delay), finishes idle AI browser spaces, waits briefly for disconnect propagation,
+ *   retries `tools.update` once, and restores the portal watcher in `finally`.
+ */
+export async function tryRecoverLegacyHostdUpgrade(
+  hostId: string,
+  hostName: string,
+  opts: LegacyHostdRecoveryDeps & {
+    fromVersion?: string;
+    targetVersion?: string;
+    tools?: HostTools;
+    onToast?: (text: string, isError?: boolean) => void;
+  } = {},
+): Promise<LegacyHostdRecoveryResult> {
+  const isLocal = opts.isLocalHost ?? defaultIsLocalHostTarget(hostId);
+  if (isLocal) {
+    const res = await runLocalNativeHostdUpgrade(hostId, hostName, {
+      fromVersion: opts.fromVersion,
+      targetVersion: opts.targetVersion,
+      tools: opts.tools,
+      onToast: opts.onToast,
+      runLocalCli: opts.runLocalCli,
+    });
+    return { mode: "local_cli", ...res };
+  }
+
+  const call = opts.rpc ?? rpcCall;
+  const suspendPortal = opts.suspendPortal ?? suspendHostPortalWatcher;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const resumePortal = suspendPortal(hostId);
+  try {
+    await closeIdleBrowserSpacesForLegacyUpgrade(hostId, call).catch(() => undefined);
+    await sleep(LEGACY_PORTAL_CLOSE_SETTLE_MS);
+    const retrySnap = await call(
+      hostId,
+      "tools.update",
+      { targets: ["hostd"], waitMs: 3_000, force: true },
+      20_000,
+    );
+    return { mode: "remote_retry", snapshot: retrySnap };
+  } catch (err) {
+    return { mode: "remote_retry", error: (err as Error)?.message || "重试升级失败" };
+  } finally {
+    resumePortal();
+  }
+}
+
 /**
  * Starts (or attaches to) a remote `hostd` self-update for `hostId`, persisting progress across
  * Settings tab switches and watching `liveStore.devices[hostId]` until the upgraded version comes
@@ -317,7 +508,7 @@ export function dismissHostUpgrade(hostId: string): void {
 export async function startHostdUpgrade(
   hostId: string,
   hostName: string,
-  opts: {
+  opts: LegacyHostdRecoveryDeps & {
     fromVersion?: string;
     targetVersion?: string;
     mode?: "automatic";
@@ -340,6 +531,7 @@ export async function startHostdUpgrade(
   const fromVersion = bareVersion(opts.fromVersion || liveDev?.version) || undefined;
   const targetVersion = bareVersion(opts.targetVersion) || undefined;
   const now = Date.now();
+  const call = opts.rpc ?? rpcCall;
 
   const start: HostUpgradeEntry = {
     hostId,
@@ -357,15 +549,45 @@ export async function startHostdUpgrade(
   try {
     // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
     // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
-    const snap = await rpcCall(
+    let snap = await call(
       hostId,
       "tools.update",
       { targets: ["hostd"], waitMs: 3_000, ...(opts.force ? { force: true } : {}) },
       20_000,
     );
     if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
+    if (isSnapshotLegacyBusyHostd(snap)) {
+      const recovered = await tryRecoverLegacyHostdUpgrade(hostId, hostName, {
+        fromVersion,
+        targetVersion,
+        tools: opts.tools,
+        onToast: opts.onToast,
+        rpc: opts.rpc,
+        runLocalCli: opts.runLocalCli,
+        suspendPortal: opts.suspendPortal,
+        isLocalHost: opts.isLocalHost,
+        sleep: opts.sleep,
+      });
+      if (recovered.mode === "local_cli") return;
+      if (signal.aborted) return;
+      if (recovered.snapshot) {
+        snap = recovered.snapshot;
+      }
+    }
     if (snap.handoffId || snap.completed.some((item) => item.id === "hostd" && item.handoffId)) {
-      await trackUpdate({ hostId, hostName, targets: ["hostd"], fromVersion, targetVersion }, {}, signal, undefined, snap);
+      await trackUpdate(
+        { hostId, hostName, targets: ["hostd"], tools: opts.tools, fromVersion, targetVersion },
+        {
+          rpc: opts.rpc,
+          runLocalCli: opts.runLocalCli,
+          suspendPortal: opts.suspendPortal,
+          isLocalHost: opts.isLocalHost,
+          sleep: opts.sleep,
+        },
+        signal,
+        undefined,
+        snap,
+      );
       return;
     }
     applySnapshot(hostId, snap);
@@ -384,7 +606,7 @@ export async function startHostdUpgrade(
         return;
       }
       inFlight = true;
-      void rpcCall(hostId, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
+      void call(hostId, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
         .then((next) => {
           if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== latest) return;
           consecutiveErrors = 0;
@@ -466,6 +688,9 @@ export interface FleetUpdateOptions {
   rpc?: ToolUpdateRpc;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  runLocalCli?: LegacyHostdRecoveryDeps["runLocalCli"];
+  suspendPortal?: LegacyHostdRecoveryDeps["suspendPortal"];
+  isLocalHost?: boolean;
   onResult?: (result: FleetUpdateResult) => void;
   onProgress?: (hostId: string, snapshot: ToolUpdateJobSnapshot, restarting: boolean) => void;
 }
@@ -566,6 +791,88 @@ async function trackUpdate(
   signal.removeEventListener("abort", stop);
   const current = hostUpgradeStore.get().byHost[hostId];
   if (trackedHosts.get(hostId) === controller) trackedHosts.delete(hostId);
+
+  // Automatic legacy busy fallback for explicit manual/fleet updates (e.g. "一键更新" on v0.3.32)
+  if (
+    !controller.signal.aborted &&
+    trackHost &&
+    mode !== "automatic" &&
+    (outcome.status === "failed" || outcome.status === "deferred") &&
+    isLegacyBusyRejection(outcome.message)
+  ) {
+    const recovered = await tryRecoverLegacyHostdUpgrade(hostId, hostName, {
+      fromVersion: fromVersion || current?.fromVersion,
+      targetVersion: targetVersion || current?.targetVersion,
+      tools: entry.tools ?? undefined,
+      onToast: mode !== "fleet" ? toastCallbacks.get(hostId) : undefined,
+      rpc: (opts.rpc as typeof rpcCall | undefined) ?? rpcCall,
+      runLocalCli: opts.runLocalCli,
+      suspendPortal: opts.suspendPortal,
+      isLocalHost: opts.isLocalHost,
+      sleep: opts.sleep,
+    });
+    const settledAfter = nextHostInventorySeq();
+    if (recovered.mode === "local_cli") {
+      return {
+        hostId,
+        status: recovered.ok ? "completed" : "failed",
+        message: recovered.message,
+        settledSeq: settledAfter,
+      };
+    }
+    if (recovered.snapshot && !isSnapshotLegacyBusyHostd(recovered.snapshot)) {
+      const retrySnap = recovered.snapshot;
+      const retryItem = retrySnap.completed.find((c) => c.id === "hostd");
+      if (retrySnap.handoffId || retryItem?.handoffId) {
+        const retried = await runToolUpdate({
+          hostId,
+          targets: ["hostd"],
+          mode,
+          tools: entry.tools ?? undefined,
+          fromVersion,
+          targetVersion,
+          initial: retrySnap,
+          signal: controller.signal,
+          now: opts.now,
+          sleep: opts.sleep,
+          rpc: opts.rpc ?? rpcCall,
+        });
+        const retryPhase = retried.status === "completed" ? "done" : retried.status === "deferred" ? "deferred" : "failed";
+        const retryMsg =
+          retryPhase === "failed" ? formatHostdUpgradeError(retried.message, fromVersion) : retried.message;
+        const ts = Date.now();
+        if (current) {
+          patchEntry(hostId, {
+            ...current,
+            phase: retryPhase,
+            updatedAt: ts,
+            settledSeq: settledAfter,
+            message: retryMsg,
+            handoffId: retried.receipt?.id ?? retried.snapshot?.handoffId,
+            jobId: retried.snapshot?.jobId,
+            targetVersion: retried.receipt?.toVersion ?? current.targetVersion,
+          });
+          if (retryPhase === "done") scheduleDoneClear(hostId, ts);
+        }
+        return { hostId, ...retried, message: retryMsg, settledSeq: settledAfter };
+      }
+      if (retrySnap.running || retryItem?.ok) {
+        if (current) {
+          patchEntry(hostId, { ...current, guarded: false });
+        }
+        applySnapshot(hostId, retrySnap);
+        const st = hostUpgradeStore.get().byHost[hostId];
+        return {
+          hostId,
+          status: st?.phase === "failed" ? "failed" : "completed",
+          message: st?.message || "已暂停预览并重新启动后台更新",
+          snapshot: retrySnap,
+          settledSeq: settledAfter,
+        };
+      }
+    }
+  }
+
   const settledSeq = nextHostInventorySeq();
   if (!controller.signal.aborted && trackHost && current?.guarded) {
     const phase = outcome.status === "completed" ? "done" : outcome.status === "deferred" ? "deferred" : "failed";
@@ -683,6 +990,7 @@ export interface DispatchHostToolUpdateOptions {
   targets: HostToolId[];
   fromVersion?: string;
   targetVersion?: string;
+  tools?: HostTools;
   /** Explicit user-initiated manual/force update bypasses busy deferral on supporting daemons. */
   force?: boolean;
   onToast?: (text: string, isError?: boolean) => void;
@@ -693,6 +1001,7 @@ export interface DispatchHostToolUpdateOptions {
     opts: {
       fromVersion?: string;
       targetVersion?: string;
+      tools?: HostTools;
       force?: boolean;
       onToast?: (text: string, isError?: boolean) => void;
     },
@@ -730,6 +1039,7 @@ export async function dispatchHostToolUpdate(
     await runHostd(opts.hostId, opts.hostName, {
       fromVersion: opts.fromVersion,
       targetVersion: opts.targetVersion,
+      tools: opts.tools,
       ...(opts.force ? { force: true } : {}),
       onToast: opts.onToast,
     });
@@ -840,6 +1150,7 @@ export interface SuiteHostPlan {
   hostId: string;
   hostName: string;
   targets: HostToolId[];
+  tools?: HostTools;
   fromVersion?: string;
   targetVersion?: string;
   onToast?: (text: string, isError?: boolean) => void;
@@ -934,6 +1245,7 @@ export async function executeSuiteHostUpdate(
       await runHostd(plan.hostId, plan.hostName, {
         fromVersion: plan.fromVersion,
         targetVersion: plan.targetVersion,
+        tools: plan.tools,
         force: true,
         onToast: plan.onToast,
       });
