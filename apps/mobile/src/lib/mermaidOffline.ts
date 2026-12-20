@@ -2,8 +2,11 @@
  * Pure-TypeScript offline Mermaid parser & vector SVG renderer for Herdr Pocket Mobile.
  *
  * Zero React Native or WebView runtime dependencies:
- * - Renders `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`/`stateDiagram-v2`, and `pie`
+ * - Renders `flowchart`/`graph`, `sequenceDiagram`, and `stateDiagram`/`stateDiagram-v2`
  *   to self-contained, theme-synced vector SVG strings for `react-native-svg` (`SvgXml`).
+ * - Renders other recognized Mermaid diagram families (`classDiagram`, `erDiagram`, `gantt`,
+ *   `pie`, `mindmap`, `timeline`, `gitGraph`, etc.) as clean structured summary cards with
+ *   instant source toggle.
  * - Strictly escapes all text & rejects unsafe/malformed partial streaming lines so callers
  *   can hold the previous valid diagram without flicker or XSS risk.
  * - Bounded LRU cache (`MOBILE_MERMAID_CACHE_MAX`) keyed by `(dark, normalizedSource)`.
@@ -107,6 +110,48 @@ function hasUnclosedStreamingToken(line: string): boolean {
   return false;
 }
 
+/** Strips Mermaid ER crow's-foot relationship arrows (`||--o{`, `}o--||`) before brace balance checks. */
+const ER_RELATION_CONNECTOR_RE = /(?:\|\||\|o|o\||\}\||\}o|\|\{|o\{)(?:--|\.\.)(?:\|\||\|o|o\||\}\||\}o|\|\{|o\{)/g;
+
+/** Rejects unbalanced quotes/brackets across a whole multi-line diagram or dangling tail operators. */
+function hasUnclosedWholeDiagramTokens(bodyLines: string[]): boolean {
+  let sqDepth = 0;
+  let parenDepth = 0;
+  let curlyDepth = 0;
+  let lastNonEmpty = "";
+
+  for (const raw of bodyLines) {
+    const line = raw.replace(/%%.*$/, "").replace(ER_RELATION_CONNECTOR_RE, " ");
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    lastNonEmpty = trimmed;
+
+    let inDouble = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i]!;
+      if (ch === '"' && line[i - 1] !== "\\") {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inDouble) continue;
+      if (ch === "[") sqDepth += 1;
+      else if (ch === "]") sqDepth -= 1;
+      else if (ch === "(") parenDepth += 1;
+      else if (ch === ")") parenDepth -= 1;
+      else if (ch === "{") curlyDepth += 1;
+      else if (ch === "}") curlyDepth -= 1;
+      if (sqDepth < 0 || parenDepth < 0 || curlyDepth < 0) return true;
+    }
+    if (inDouble) return true;
+  }
+
+  if (sqDepth !== 0 || parenDepth !== 0 || curlyDepth !== 0) return true;
+  if (/(?:<-->|<==>|-->|---|-\.->|==>|->>|-->>)\s*(?:\|[^|]*)?$/.test(lastNonEmpty)) {
+    return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 1. Flowchart / Graph offline parser & SVG builder
 // ---------------------------------------------------------------------------
@@ -158,9 +203,148 @@ function parseNodeToken(rawToken: string): { id: string; label?: string; shape: 
   return null;
 }
 
-const FLOW_EDGE_OP_RE =
-  /^(.*?)\s*(<-->|<==>|-\.->|-->|==>|---|-\.-)\s*(?:\|\s*"?([^"|]*?)"?\s*\|)?\s*(.+)$/;
-const FLOW_TEXT_EDGE_RE = /^(.*?)\s*--\s+"?([^"-]+?)"?\s+-->\s*(.+)$/;
+interface ParsedFlowChainEdge {
+  lhs: string;
+  rhs: string;
+  label: string;
+  dashed: boolean;
+  bidirectional: boolean;
+}
+
+const EDGE_OP_PREFIXES = ["<-->", "<==>", "-.->", "-->", "==>", "---", "-.-"] as const;
+
+/**
+ * Splits single or chained flowchart edge statements such as:
+ * - `A[Start] --> B[Mid] --> C[End]`
+ * - `A -->|x| B -->|y| C`
+ * - `A -- "label" --> B --> C`
+ * strictly outside quotes, brackets, parentheses, and braces.
+ */
+function parseChainedFlowEdges(line: string): ParsedFlowChainEdge[] | null {
+  const segments: string[] = [];
+  const ops: Array<{ label: string; dashed: boolean; bidirectional: boolean }> = [];
+
+  let segStart = 0;
+  let inDouble = false;
+  let sq = 0;
+  let paren = 0;
+  let curly = 0;
+  let i = 0;
+  const n = line.length;
+
+  while (i < n) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (ch === '"' && line[i - 1] !== "\\") inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      sq += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      sq = Math.max(0, sq - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      paren += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      paren = Math.max(0, paren - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      curly += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      curly = Math.max(0, curly - 1);
+      i += 1;
+      continue;
+    }
+
+    if (sq === 0 && paren === 0 && curly === 0) {
+      // Match inline text edge: `-- "text" -->` or `-- text -->`
+      if (line.startsWith("-- ", i)) {
+        const arrowIdx = line.indexOf(" -->", i + 3);
+        if (arrowIdx > i + 3) {
+          const lhsPart = line.slice(segStart, i).trim();
+          const labelRaw = line.slice(i + 3, arrowIdx).trim().replace(/^"(.*)"$/, "$1");
+          if (lhsPart) {
+            segments.push(lhsPart);
+            ops.push({ label: labelRaw, dashed: false, bidirectional: false });
+            i = arrowIdx + 4;
+            while (i < n && /\s/.test(line[i]!)) i += 1;
+            segStart = i;
+            continue;
+          }
+        }
+      }
+
+      // Match standard edge operators (`<-->`, `-.->`, `-->`, `==>`, `---`, `-.-`)
+      let matchedOp: string | null = null;
+      for (const op of EDGE_OP_PREFIXES) {
+        if (line.startsWith(op, i)) {
+          matchedOp = op;
+          break;
+        }
+      }
+      if (matchedOp) {
+        const lhsPart = line.slice(segStart, i).trim();
+        if (!lhsPart) return null;
+        let cursor = i + matchedOp.length;
+        while (cursor < n && /\s/.test(line[cursor]!)) cursor += 1;
+        let label = "";
+        if (cursor < n && line[cursor] === "|") {
+          const closePipe = line.indexOf("|", cursor + 1);
+          if (closePipe < 0) return null;
+          label = line.slice(cursor + 1, closePipe).trim().replace(/^"(.*)"$/, "$1");
+          cursor = closePipe + 1;
+          while (cursor < n && /\s/.test(line[cursor]!)) cursor += 1;
+        }
+        segments.push(lhsPart);
+        ops.push({
+          label,
+          dashed: matchedOp.includes("."),
+          bidirectional: matchedOp.startsWith("<"),
+        });
+        i = cursor;
+        segStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  if (ops.length === 0) return null;
+  const tail = line.slice(segStart).trim();
+  if (!tail) return null;
+  segments.push(tail);
+
+  const edges: ParsedFlowChainEdge[] = [];
+  for (let idx = 0; idx < ops.length; idx += 1) {
+    edges.push({
+      lhs: segments[idx]!,
+      rhs: segments[idx + 1]!,
+      label: ops[idx]!.label,
+      dashed: ops[idx]!.dashed,
+      bidirectional: ops[idx]!.bidirectional,
+    });
+  }
+  return edges;
+}
 
 function renderFlowchartOffline(
   lines: string[],
@@ -230,34 +414,23 @@ function renderFlowchartOffline(
       continue;
     }
 
-    // Try `-- text -->` edge first
-    const textEdge = FLOW_TEXT_EDGE_RE.exec(line);
-    if (textEdge) {
-      const lhs = parseNodeToken(textEdge[1]!);
-      const rhs = parseNodeToken(textEdge[3]!);
-      if (!lhs || !rhs) return { kind: "invalid", reason: "invalid_edge_endpoint" };
-      upsertNode(lhs);
-      upsertNode(rhs);
-      edges.push({ from: lhs.id, to: rhs.id, label: textEdge[2]!.trim(), dashed: false, bidirectional: false });
-      continue;
-    }
-
-    const edgeMatch = FLOW_EDGE_OP_RE.exec(line);
-    if (edgeMatch) {
-      const lhs = parseNodeToken(edgeMatch[1]!);
-      const op = edgeMatch[2]!;
-      const label = (edgeMatch[3] ?? "").trim();
-      const rhs = parseNodeToken(edgeMatch[4]!);
-      if (!lhs || !rhs) return { kind: "invalid", reason: "invalid_edge_endpoint" };
-      upsertNode(lhs);
-      upsertNode(rhs);
-      edges.push({
-        from: lhs.id,
-        to: rhs.id,
-        label,
-        dashed: op.includes("."),
-        bidirectional: op.startsWith("<"),
-      });
+    // Parse single or chained edges (`A --> B`, `A[Start] --> B[Mid] --> C[End]`, `A -->|x| B -->|y| C`)
+    const chained = parseChainedFlowEdges(line);
+    if (chained) {
+      for (const step of chained) {
+        const lhs = parseNodeToken(step.lhs);
+        const rhs = parseNodeToken(step.rhs);
+        if (!lhs || !rhs) return { kind: "invalid", reason: "invalid_edge_endpoint" };
+        upsertNode(lhs);
+        upsertNode(rhs);
+        edges.push({
+          from: lhs.id,
+          to: rhs.id,
+          label: step.label,
+          dashed: step.dashed,
+          bidirectional: step.bidirectional,
+        });
+      }
       continue;
     }
 
@@ -709,7 +882,7 @@ export function renderMobileMermaidOffline(
     result = renderStateDiagramOffline(body, palette);
   } else {
     const known = OTHER_MERMAID_HEADERS.find((h) => h.re.test(header));
-    if (known && body.length > 0 && !body.some(hasUnclosedStreamingToken)) {
+    if (known && body.length > 0 && !hasUnclosedWholeDiagramTokens(body)) {
       result = {
         kind: "structured",
         diagramLabel: known.label,

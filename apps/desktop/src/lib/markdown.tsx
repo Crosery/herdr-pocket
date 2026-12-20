@@ -81,7 +81,6 @@ function StandardCodeFence({ lang, code }: { lang: string; code: string }) {
 function CodeFence({
   lang,
   code,
-  closed = true,
   streaming = false,
 }: {
   lang: string;
@@ -90,7 +89,9 @@ function CodeFence({
   streaming?: boolean;
 }) {
   if (isMermaidFenceLanguage(lang)) {
-    return <MermaidDiagramBlock code={code} streaming={Boolean(streaming || !closed)} />;
+    // Only honor live streaming double-buffering when the enclosing message is actually streaming;
+    // a finalized message (`streaming === false`) with a truncated unclosed fence must degrade cleanly.
+    return <MermaidDiagramBlock code={code} streaming={Boolean(streaming)} />;
   }
   return <StandardCodeFence lang={lang} code={code} />;
 }

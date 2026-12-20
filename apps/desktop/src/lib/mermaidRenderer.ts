@@ -306,7 +306,23 @@ export function buildMermaidThemeConfig(scheme: MermaidColorScheme): MermaidConf
           activationBorderColor: "#60A5FA",
           sectionBkgColor: "#16171C",
           altSectionBkgColor: "#1E2027",
-          gridColor: "#2A2D37",
+          sectionBkgColor2: "#1A1C22",
+          excludeBkgColor: "#272932",
+          gridColor: "#333745",
+          taskBkgColor: "#1D4ED8",
+          taskBorderColor: "#60A5FA",
+          taskTextColor: "#F4F4F5",
+          taskTextLightColor: "#F4F4F5",
+          taskTextDarkColor: "#F4F4F5",
+          taskTextOutsideColor: "#E4E4E7",
+          taskTextClickableColor: "#93C5FD",
+          activeTaskBkgColor: "#1E3A8A",
+          activeTaskBorderColor: "#60A5FA",
+          doneTaskBkgColor: "#2A303E",
+          doneTaskBorderColor: "#525B70",
+          critBkgColor: "#7F1D1D",
+          critBorderColor: "#F87171",
+          todayLineColor: "#60A5FA",
           cScale0: "#242731",
           cScale1: "#1E293B",
           cScale2: "#1B352F",
@@ -351,7 +367,23 @@ export function buildMermaidThemeConfig(scheme: MermaidColorScheme): MermaidConf
           activationBorderColor: "#2563EB",
           sectionBkgColor: "#FFFFFF",
           altSectionBkgColor: "#F8F9FA",
+          sectionBkgColor2: "#F1F3F5",
+          excludeBkgColor: "#E5E7EB",
           gridColor: "#E5E7EB",
+          taskBkgColor: "#DBEAFE",
+          taskBorderColor: "#3B82F6",
+          taskTextColor: "#111827",
+          taskTextLightColor: "#111827",
+          taskTextDarkColor: "#111827",
+          taskTextOutsideColor: "#111827",
+          taskTextClickableColor: "#1D4ED8",
+          activeTaskBkgColor: "#BFDBFE",
+          activeTaskBorderColor: "#2563EB",
+          doneTaskBkgColor: "#E2E8F0",
+          doneTaskBorderColor: "#94A3B8",
+          critBkgColor: "#FEE2E2",
+          critBorderColor: "#DC2626",
+          todayLineColor: "#2563EB",
           cScale0: "#FFFFFF",
           cScale1: "#EFF6FF",
           cScale2: "#DCFCE7",
@@ -361,20 +393,12 @@ export function buildMermaidThemeConfig(scheme: MermaidColorScheme): MermaidConf
 }
 
 // ---------------------------------------------------------------------------
-// Defense-in-depth SVG validation & XSS sanitizer
+// Defense-in-depth SVG validation, CSS scoping & XSS sanitizer
 // ---------------------------------------------------------------------------
 
 const MERMAID_ERROR_SVG_RE =
   /aria-roledescription\s*=\s*["']error["']|\bclass\s*=\s*["'][^"']*\berror-icon\b|Syntax error in text/i;
-const DANGEROUS_TAG_BLOCK_RE =
-  /<(script|iframe|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
-const DANGEROUS_TAG_SINGLE_RE =
-  /<\/?(?:script|iframe|object|embed|applet|base|meta|link|form)\b[^>]*\/?>/gi;
-const INLINE_EVENT_ATTR_RE =
-  /\s+on[a-z][a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const URI_ATTR_RE =
-  /\s+((?:xlink:)?href|src|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-const UNSAFE_URI_SCHEME_RE = /^(?:javascript|vbscript|data\s*:\s*text\/html):/i;
+
 const FORBIDDEN_SVG_ELEMENTS = new Set([
   "script",
   "iframe",
@@ -385,10 +409,82 @@ const FORBIDDEN_SVG_ELEMENTS = new Set([
   "meta",
   "link",
   "form",
+  "input",
+  "textarea",
+  "button",
+  "select",
+  // SMIL animation & event handler elements (blocks `<set attributeName="href" to="javascript:...">`)
+  "set",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "animatecolor",
+  "discard",
+  "handler",
+  "listener",
+  // External resource / media fetch elements (blocks network exfiltration & SVG-in-image XSS)
+  "feimage",
+  "image",
+  "img",
+  "audio",
+  "video",
+  "source",
+  "track",
+  "picture",
 ]);
+
+/** Strict plain-text formatting allowlist permitted inside `<foreignObject>`. */
+const FOREIGN_OBJECT_ALLOWED_TAGS = new Set([
+  "div",
+  "span",
+  "p",
+  "br",
+  "b",
+  "i",
+  "strong",
+  "em",
+  "code",
+  "pre",
+  "ul",
+  "ol",
+  "li",
+  "sub",
+  "sup",
+  "small",
+  "hr",
+]);
+
+const FORBIDDEN_TAG_NAMES_PATTERN = Array.from(FORBIDDEN_SVG_ELEMENTS).join("|");
+const DANGEROUS_TAG_BLOCK_RE = new RegExp(
+  `<(${FORBIDDEN_TAG_NAMES_PATTERN})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`,
+  "gi",
+);
+const DANGEROUS_TAG_SINGLE_RE = new RegExp(
+  `<\\/?(?:${FORBIDDEN_TAG_NAMES_PATTERN})\\b[^>]*\\/?>`,
+  "gi",
+);
+const INLINE_EVENT_ATTR_RE =
+  /\s+on[a-z][a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+const URI_ATTR_RE =
+  /\s+((?:xlink:)?href|src|srcset|poster|background|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+const STYLE_ATTR_RE = /\s+style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+/** Blocks ALL `javascript:`, `vbscript:`, and `data:` schemes (including `data:text/html` & `data:image/svg+xml`). */
+const UNSAFE_URI_SCHEME_RE = /^(?:javascript|vbscript|data)\s*:/i;
+const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][\w:.-]*$/;
+const SAFE_SVG_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SAFE_CSS_FRAGMENT_URL_RE = /^url\(\s*(?:"(#[A-Za-z_][\w:.-]*)"|'(#[A-Za-z_][\w:.-]*)'|(#[A-Za-z_][\w:.-]*))\s*\)$/i;
+const HOST_ESCAPE_SELECTOR_RE = /(?:^|[\s>+~,(])(?:html|body|:root|:host)(?=$|[\s>+~,.#[:)])/i;
+const DANGEROUS_CSS_VALUE_RE = /(?:expression\s*\(|behavior\s*:|-moz-binding\s*:|@import|image-set\s*\(|javascript\s*:|vbscript\s*:|data\s*:)/i;
+
+let sanitizedSvgIdSeq = 0;
 
 function decodeEntitiesForUriCheck(value: string): string {
   return value
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;/gi, "\t")
+    .replace(/&newline;/gi, "\n")
+    .replace(/&amp;/gi, "&")
     .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
       const n = parseInt(hex, 16);
       return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
@@ -400,9 +496,272 @@ function decodeEntitiesForUriCheck(value: string): string {
     .replace(/[\u0000-\u0020]+/g, "");
 }
 
-function isUnsafeSvgUri(raw: string): boolean {
+function isUnsafeSvgUri(raw: string, tagName?: string): boolean {
   const normalized = decodeEntitiesForUriCheck(raw);
-  return UNSAFE_URI_SCHEME_RE.test(normalized);
+  if (!normalized) return false;
+  if (UNSAFE_URI_SCHEME_RE.test(normalized)) return true;
+  const tag = tagName?.toLowerCase();
+  // `<use>` may ONLY reference same-document `#id` fragments (never external `http(s)://`, `//`, or `data:`).
+  if (tag === "use") {
+    return !SAFE_FRAGMENT_REF_RE.test(normalized);
+  }
+  // Never allow protocol-relative external fetches or arbitrary non-http(s) protocols on SVG links/attrs.
+  if (normalized.startsWith("#")) return false;
+  if (/^https?:\/\//i.test(normalized)) return false;
+  return true;
+}
+
+function decodeCssEscapesForCheck(text: string): string {
+  return text.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n])/g, (_full, hex?: string, ch?: string) => {
+    if (hex) {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    }
+    return ch ?? "";
+  });
+}
+
+function sanitizeCssDeclarations(rawDecls: string, allowFragmentUrls: boolean): string {
+  const kept: string[] = [];
+  let cur = "";
+  let quote = "";
+  let parenDepth = 0;
+
+  const flush = () => {
+    const decl = cur.trim();
+    cur = "";
+    if (!decl) return;
+    const colonIdx = decl.indexOf(":");
+    if (colonIdx <= 0) return;
+    const prop = decl.slice(0, colonIdx).trim();
+    const val = decl.slice(colonIdx + 1).trim();
+    if (!prop || !val) return;
+    const decodedFull = decodeCssEscapesForCheck(`${prop}:${val}`);
+    if (DANGEROUS_CSS_VALUE_RE.test(decodedFull)) return;
+    if (/^(?:behavior|-moz-binding)$/i.test(decodeCssEscapesForCheck(prop).trim())) return;
+
+    // Inspect every `url(...)` call inside the CSS value.
+    const urlCalls = decodedFull.match(/url\s*\([^)]*\)/gi);
+    if (urlCalls) {
+      if (!allowFragmentUrls) return;
+      for (const call of urlCalls) {
+        if (!SAFE_CSS_FRAGMENT_URL_RE.test(call.trim())) return;
+      }
+    }
+    kept.push(`${prop}: ${val}`);
+  };
+
+  for (let i = 0; i < rawDecls.length; i += 1) {
+    const ch = rawDecls[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === quote && rawDecls[i - 1] !== "\\") quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    if (ch === ";" && parenDepth === 0) {
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+  return kept.join("; ");
+}
+
+function splitTopLevelSelectors(selectorList: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < selectorList.length; i += 1) {
+    const ch = selectorList[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === quote && selectorList[i - 1] !== "\\") quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    if (ch === "," && paren === 0 && bracket === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function scopeSingleSelector(rawSelector: string, rootId: string): string | null {
+  const sel = rawSelector.trim();
+  if (!sel) return null;
+  const decoded = decodeCssEscapesForCheck(sel);
+  // Drop any rule targeting outer document elements or bare universal selectors.
+  if (HOST_ESCAPE_SELECTOR_RE.test(decoded)) return null;
+  if (sel === "*" || /^\*(?:$|[\s>+~])/.test(sel)) return null;
+  if (decoded.includes("@")) return null;
+
+  const rootPrefix = `#${rootId}`;
+  if (sel.startsWith(rootPrefix)) {
+    const nextCh = sel[rootPrefix.length];
+    if (!nextCh || /[\s>+~.:[\]]/.test(nextCh)) {
+      return sel;
+    }
+  }
+  if (/^svg(?=$|[\s>+~.:[\]])/i.test(sel)) {
+    return `svg${rootPrefix}${sel.slice(3)}`;
+  }
+  return `${rootPrefix} ${sel}`;
+}
+
+/**
+ * Strips `@import`/`@charset`/`url(...)`/`expression(...)` and scopes every CSS rule strictly
+ * beneath `#<rootId>` so SVG `<style>` blocks can never leak styles or trigger external requests.
+ */
+export function sanitizeAndScopeMermaidCss(rawCss: string, rootId: string): string {
+  if (!rawCss || !SAFE_SVG_ID_RE.test(rootId)) return "";
+  const noComments = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  const parseRules = (css: string, depth: number): string => {
+    if (depth > 4) return "";
+    const out: string[] = [];
+    let i = 0;
+    const len = css.length;
+
+    while (i < len) {
+      while (i < len && /\s/.test(css[i]!)) i += 1;
+      if (i >= len) break;
+
+      // Read prelude up to `{` or `;` (respecting quoted strings & parens)
+      const preludeStart = i;
+      let quote = "";
+      let paren = 0;
+      let term = "";
+      while (i < len) {
+        const ch = css[i]!;
+        if (quote) {
+          if (ch === quote && css[i - 1] !== "\\") quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "(") {
+          paren += 1;
+        } else if (ch === ")" && paren > 0) {
+          paren -= 1;
+        } else if ((ch === "{" || ch === ";") && paren === 0) {
+          term = ch;
+          break;
+        }
+        i += 1;
+      }
+
+      const prelude = css.slice(preludeStart, i).trim();
+      if (term === ";") {
+        // Drop all statement at-rules (`@import`, `@charset`, `@namespace`, etc.)
+        i += 1;
+        continue;
+      }
+      if (term !== "{") break;
+
+      // Extract balanced `{ ... }` block
+      i += 1;
+      const bodyStart = i;
+      let braceDepth = 1;
+      quote = "";
+      while (i < len && braceDepth > 0) {
+        const ch = css[i]!;
+        if (quote) {
+          if (ch === quote && css[i - 1] !== "\\") quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "{") {
+          braceDepth += 1;
+        } else if (ch === "}") {
+          braceDepth -= 1;
+          if (braceDepth === 0) break;
+        }
+        i += 1;
+      }
+      const body = css.slice(bodyStart, i);
+      if (i < len && css[i] === "}") i += 1;
+
+      if (!prelude) continue;
+      const decodedPrelude = decodeCssEscapesForCheck(prelude);
+
+      if (decodedPrelude.startsWith("@")) {
+        if (/^@(?:-\w+-)?keyframes\s+[A-Za-z0-9_-]+$/i.test(decodedPrelude)) {
+          // Sanitize keyframe step declarations without escaping keyframes.
+          const stepOut: string[] = [];
+          const stepRe = /([^{}]+)\{([^{}]*)\}/g;
+          let m: RegExpExecArray | null;
+          while ((m = stepRe.exec(body)) !== null) {
+            const stepSel = m[1]!.trim();
+            if (!/^(?:from|to|\d+(?:\.\d+)?%(?:\s*,\s*\d+(?:\.\d+)?%)*)$/i.test(stepSel)) continue;
+            const cleanDecls = sanitizeCssDeclarations(m[2]!, false);
+            if (cleanDecls) stepOut.push(`${stepSel} { ${cleanDecls}; }`);
+          }
+          if (stepOut.length > 0) {
+            out.push(`${prelude} { ${stepOut.join(" ")} }`);
+          }
+        } else if (/^@media\b/i.test(decodedPrelude) && !DANGEROUS_CSS_VALUE_RE.test(decodedPrelude)) {
+          const nested = parseRules(body, depth + 1);
+          if (nested) out.push(`${prelude} { ${nested} }`);
+        }
+        // All other at-rules (`@font-face`, `@import`, `@page`, `@layer`, etc.) are dropped.
+        continue;
+      }
+
+      const cleanDecls = sanitizeCssDeclarations(body, true);
+      if (!cleanDecls) continue;
+
+      const scopedSelectors = splitTopLevelSelectors(prelude)
+        .map((s) => scopeSingleSelector(s, rootId))
+        .filter((s): s is string => Boolean(s));
+      if (scopedSelectors.length === 0) continue;
+
+      out.push(`${scopedSelectors.join(", ")} { ${cleanDecls}; }`);
+    }
+
+    return out.join("\n");
+  };
+
+  return parseRules(noComments, 0);
+}
+
+function sanitizeForeignObjectSubtreeNodeFallback(html: string): string {
+  const withoutBlocks = html.replace(/<(style|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  return withoutBlocks.replace(
+    /<(\/?)([A-Za-z][A-Za-z0-9:._-]*)(\s[^<>]*?)?(\/?)>/g,
+    (full, closing: string, rawTag: string, attrs = "", selfClose = "") => {
+      const tag = rawTag.toLowerCase();
+      if (tag === "foreignobject") return full;
+      if (!FOREIGN_OBJECT_ALLOWED_TAGS.has(tag)) return "";
+      if (closing) return `</${tag}>`;
+      const safeAttrs = attrs
+        .replace(INLINE_EVENT_ATTR_RE, "")
+        .replace(URI_ATTR_RE, "")
+        .replace(STYLE_ATTR_RE, (_sFull: string, dq?: string, sq?: string, bare?: string) => {
+          const clean = sanitizeCssDeclarations(dq ?? sq ?? bare ?? "", false);
+          return clean ? ` style="${clean.replace(/"/g, "'")}"` : "";
+        });
+      return `<${tag}${safeAttrs}${selfClose}>`;
+    },
+  );
 }
 
 function extractSvgDimensions(svgText: string): { width: number; height: number } {
@@ -428,20 +787,40 @@ function extractSvgDimensions(svgText: string): { width: number; height: number 
   };
 }
 
-function stripUnsafeSvgTagAttributes(rawSvg: string): string {
-  // Remove forbidden elements first, then sanitize attributes strictly inside opening tags
-  // so literal text inside `<text>`/`<tspan>` (e.g. `onError=retry`) is never corrupted.
-  const withoutForbidden = rawSvg
-    .replace(DANGEROUS_TAG_BLOCK_RE, "")
-    .replace(DANGEROUS_TAG_SINGLE_RE, "");
-  return withoutForbidden.replace(
-    /<([A-Za-z][A-Za-z0-9:._-]*)(\s[^<>]*?)(\/?)>/g,
+function stripUnsafeSvgTagAttributes(rawSvg: string, rootId: string): string {
+  // Remove forbidden elements (script, SMIL, feImage, image, img, etc.) first.
+  let out = rawSvg.replace(DANGEROUS_TAG_BLOCK_RE, "").replace(DANGEROUS_TAG_SINGLE_RE, "");
+
+  // Enforce strict plain-text whitelist inside any `<foreignObject>...</foreignObject>` block.
+  out = out.replace(
+    /(<foreignObject\b[^>]*>)([\s\S]*?)(<\/foreignObject\s*>)/gi,
+    (_m, open: string, inner: string, close: string) =>
+      `${open}${sanitizeForeignObjectSubtreeNodeFallback(inner)}${close}`,
+  );
+
+  // Sanitize & root-scope all `<style>` blocks.
+  out = out.replace(
+    /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi,
+    (_m, cssText: string) => {
+      const scoped = sanitizeAndScopeMermaidCss(cssText, rootId);
+      return scoped ? `<style>${scoped}</style>` : "";
+    },
+  );
+
+  // Sanitize attributes strictly inside opening tags (quote-aware so `data:image/svg+xml,<svg>`
+  // inside quoted attrs is matched completely, while literal text inside `<tspan>` stays intact).
+  return out.replace(
+    /<([A-Za-z][A-Za-z0-9:._-]*)(\s(?:(?:"[^"]*"|'[^']*'|[^<>"'])*?))(\/?)>/g,
     (_full, tagName: string, attrs: string, selfClose: string) => {
       const cleanedAttrs = attrs
         .replace(INLINE_EVENT_ATTR_RE, "")
         .replace(URI_ATTR_RE, (attrFull, _attr: string, dq?: string, sq?: string, bare?: string) => {
           const val = dq ?? sq ?? bare ?? "";
-          return isUnsafeSvgUri(val) ? "" : attrFull;
+          return isUnsafeSvgUri(val, tagName) ? "" : attrFull;
+        })
+        .replace(STYLE_ATTR_RE, (_sFull: string, dq?: string, sq?: string, bare?: string) => {
+          const clean = sanitizeCssDeclarations(dq ?? sq ?? bare ?? "", true);
+          return clean ? ` style="${clean.replace(/"/g, "'")}"` : "";
         });
       return `<${tagName}${cleanedAttrs}${selfClose}>`;
     },
@@ -450,7 +829,9 @@ function stripUnsafeSvgTagAttributes(rawSvg: string): string {
 
 /**
  * Validates that an SVG produced by Mermaid is non-error, well-formed, and completely stripped of
- * executable script elements, inline event attributes, and unsafe `javascript:` / `data:text/html` URIs.
+ * executable script elements, SMIL/event elements, external fetches, `<foreignObject>` HTML
+ * escapes, inline event handlers, unsafe URI schemes (`javascript:`, `vbscript:`, `data:`),
+ * and unscoped `<style>` CSS leaks.
  */
 export function sanitizeAndValidateMermaidSvg(
   rawSvg: string,
@@ -463,8 +844,7 @@ export function sanitizeAndValidateMermaidSvg(
   let cleaned: string;
 
   // In browser environments, parse with Chrome/WebKit's inert HTML5 DOMParser so HTML-serialized
-  // Mermaid SVGs (e.g. `<br>`, `&nbsp;`, escaped literal text) parse cleanly without XML false-rejects
-  // while every real hostile element, `on*` attribute, and unsafe URI is stripped before insertion.
+  // Mermaid SVGs parse cleanly while every hostile element, attribute, URI, and CSS rule is stripped.
   if (typeof DOMParser !== "undefined") {
     try {
       const doc = new DOMParser().parseFromString(trimmed, "text/html");
@@ -478,13 +858,58 @@ export function sanitizeAndValidateMermaidSvg(
       ) {
         return null;
       }
+
+      const existingId = root.getAttribute("id")?.trim() ?? "";
+      const rootId = SAFE_SVG_ID_RE.test(existingId) ? existingId : `hp-mmd-svg-${++sanitizedSvgIdSeq}`;
+      root.setAttribute("id", rootId);
+
       const allNodes = [root, ...Array.from(root.querySelectorAll("*"))];
       for (const el of allNodes) {
+        if (!el.isConnected) continue;
         const tag = el.localName.toLowerCase();
         if (el !== root && FORBIDDEN_SVG_ELEMENTS.has(tag)) {
           el.remove();
           continue;
         }
+
+        const inForeignObject = el !== root && tag !== "foreignobject" && Boolean(el.closest("foreignObject, foreignobject"));
+        if (inForeignObject) {
+          if (!FOREIGN_OBJECT_ALLOWED_TAGS.has(tag)) {
+            el.remove();
+            continue;
+          }
+          for (const attr of Array.from(el.attributes)) {
+            const nameLower = attr.name.toLowerCase();
+            if (
+              nameLower.startsWith("on") ||
+              nameLower === "src" ||
+              nameLower === "href" ||
+              nameLower === "xlink:href" ||
+              nameLower === "action" ||
+              nameLower === "formaction" ||
+              nameLower === "srcset" ||
+              nameLower === "poster" ||
+              nameLower === "background"
+            ) {
+              el.removeAttribute(attr.name);
+              continue;
+            }
+            if (nameLower === "style") {
+              const safeInline = sanitizeCssDeclarations(attr.value, false);
+              if (safeInline) el.setAttribute("style", safeInline);
+              else el.removeAttribute("style");
+            }
+          }
+          continue;
+        }
+
+        if (tag === "style") {
+          const scopedCss = sanitizeAndScopeMermaidCss(el.textContent ?? "", rootId);
+          if (scopedCss) el.textContent = scopedCss;
+          else el.remove();
+          continue;
+        }
+
         for (const attr of Array.from(el.attributes)) {
           const nameLower = attr.name.toLowerCase();
           if (nameLower.startsWith("on")) {
@@ -492,14 +917,24 @@ export function sanitizeAndValidateMermaidSvg(
             continue;
           }
           if (
-            (nameLower === "href" ||
-              nameLower === "xlink:href" ||
-              nameLower === "src" ||
-              nameLower === "action" ||
-              nameLower === "formaction") &&
-            isUnsafeSvgUri(attr.value)
+            nameLower === "href" ||
+            nameLower === "xlink:href" ||
+            nameLower === "src" ||
+            nameLower === "srcset" ||
+            nameLower === "poster" ||
+            nameLower === "background" ||
+            nameLower === "action" ||
+            nameLower === "formaction"
           ) {
-            el.removeAttribute(attr.name);
+            if (isUnsafeSvgUri(attr.value, tag)) {
+              el.removeAttribute(attr.name);
+            }
+            continue;
+          }
+          if (nameLower === "style") {
+            const safeInline = sanitizeCssDeclarations(attr.value, true);
+            if (safeInline) el.setAttribute("style", safeInline);
+            else el.removeAttribute("style");
           }
         }
       }
@@ -509,7 +944,13 @@ export function sanitizeAndValidateMermaidSvg(
       return null;
     }
   } else {
-    cleaned = stripUnsafeSvgTagAttributes(trimmed);
+    const idMatch = /<svg\b[^>]*\bid\s*=\s*["']([^"']+)["']/i.exec(trimmed);
+    const existingId = idMatch?.[1]?.trim() ?? "";
+    const rootId = SAFE_SVG_ID_RE.test(existingId) ? existingId : `hp-mmd-svg-${++sanitizedSvgIdSeq}`;
+    cleaned = stripUnsafeSvgTagAttributes(trimmed, rootId);
+    if (!/\bid\s*=\s*["'][^"']+["']/i.test(/<svg\b[^>]*>/i.exec(cleaned)?.[0] ?? "")) {
+      cleaned = cleaned.replace(/<svg\b/i, `<svg id="${rootId}"`);
+    }
     if (!cleaned.includes('data-hp-mermaid-svg="true"')) {
       cleaned = cleaned.replace(/<svg\b/i, '<svg data-hp-mermaid-svg="true"');
     }

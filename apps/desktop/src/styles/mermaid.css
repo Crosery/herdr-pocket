@@ -185,7 +185,7 @@
   justify-content: center;
   background: var(--surface-2);
   box-sizing: border-box;
-  min-height: 120px;
+  min-height: 72px;
 }
 
 .md-mermaid-svg-slot {

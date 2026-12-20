@@ -18,6 +18,7 @@ import {
   isMermaidFenceLanguage,
   MERMAID_SVG_CACHE_MAX,
   normalizeMermaidSource,
+  sanitizeAndScopeMermaidCss,
   sanitizeAndValidateMermaidSvg,
   setCachedMermaidDiagram,
   trimMermaidSvgCache,
@@ -356,7 +357,7 @@ class HeadlessCdpSession {
   }
 }
 
-function createMermaidTestHarnessPlugin(): Plugin {
+function createMermaidTestHarnessPlugin(onLeakRequest: (url: string) => void): Plugin {
   const virtualId = "/@mermaid-test-harness.tsx";
   const resolvedVirtualId = "\0mermaid-test-harness.tsx";
 
@@ -364,7 +365,14 @@ function createMermaidTestHarnessPlugin(): Plugin {
     name: "herdr-mermaid-test-harness",
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        const urlPath = (req.url || "").split("?")[0];
+        const urlPath = (req.url || "").split("?")[0] || "";
+        if (urlPath.startsWith("/__leak_")) {
+          onLeakRequest(urlPath);
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "text/plain");
+          res.end("leak-detected");
+          return;
+        }
         if (urlPath === "/__mermaid-harness.html") {
           const rawHtml = `<!doctype html>
 <html lang="zh-CN" data-theme="light">
@@ -403,7 +411,11 @@ import "/src/styles/tokens.css";
 import "/src/styles/app.css";
 import "/src/styles/mermaid.css";
 import { RichMarkdown } from "/src/lib/markdown.tsx";
-import { clearMermaidSvgCacheForTest, getMermaidSvgCacheStats } from "/src/lib/mermaidRenderer.ts";
+import {
+  clearMermaidSvgCacheForTest,
+  getMermaidSvgCacheStats,
+  sanitizeAndValidateMermaidSvg,
+} from "/src/lib/mermaidRenderer.ts";
 
 // Provide deterministic clipboard spy for Copy button testing in headless Chrome.
 window.__COPIED_TEXTS__ = [];
@@ -427,6 +439,8 @@ function HarnessApp() {
     markdown: "",
     streaming: false,
     mountKey: 1,
+    spacerHeight: 0,
+    offscreenMarkdown: "",
   });
   updateHarnessState = (patch) => {
     setState((prev) => ({ ...prev, ...patch }));
@@ -439,6 +453,23 @@ function HarnessApp() {
       text: state.markdown,
       streaming: state.streaming,
     }),
+    state.spacerHeight > 0
+      ? React.createElement("div", {
+          "data-testid": "offscreen-spacer",
+          style: { height: state.spacerHeight + "px" },
+        })
+      : null,
+    state.offscreenMarkdown
+      ? React.createElement(
+          "div",
+          { "data-testid": "offscreen-mermaid-host" },
+          React.createElement(RichMarkdown, {
+            key: "offscreen-" + state.mountKey,
+            text: state.offscreenMarkdown,
+            streaming: false,
+          }),
+        )
+      : null,
   );
 }
 
@@ -459,6 +490,9 @@ window.__MERMAID_HARNESS__ = {
   },
   clearCache() {
     clearMermaidSvgCacheForTest();
+  },
+  sanitizeSvg(raw) {
+    return sanitizeAndValidateMermaidSvg(raw);
   },
 };
 `;
@@ -545,11 +579,29 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
     trimMermaidSvgCache(0);
     assert.equal(getMermaidSvgCacheStats().size, 0);
 
-    // 5. Defense-in-depth SVG sanitizer blocks XSS payloads & rejects Mermaid error bomb SVGs
+    // 5. Defense-in-depth SVG sanitizer blocks all 4 P0 bypass families (data:, SMIL, foreignObject/feImage, CSS escape)
     const hostileSvg = [
-      '<svg viewBox="0 0 200 100">',
+      '<svg id="mmd-sec-1" viewBox="0 0 200 100">',
+      "<style>",
+      '@import url("https://evil.invalid/leak.css");',
+      "body { display: none !important; }",
+      "* { opacity: 0 !important; }",
+      ".exfil { background: url(https://evil.invalid/bg.png); }",
+      ".ok-node { fill: #2563EB; }",
+      "</style>",
       "<script>window.__PWN = 1;</script>",
-      '<g onclick="alert(1)" onload="evil()"><a href="javascript:alert(2)" xlink:href="&#106;avascript:alert(3)"><rect width="50" height="20" onerror="x()"/></a></g>',
+      '<g onclick="alert(1)" onload="evil()">',
+      '<a href="javascript:alert(2)" xlink:href="&#106;avascript:alert(3)"><rect width="50" height="20" onerror="x()"/></a>',
+      '<a href="data:text/html,<script>alert(4)</script>">html-data</a>',
+      '<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCg1KTwvc2NyaXB0Pg==">b64-data</a>',
+      '<use xlink:href="data:image/svg+xml,<svg onload=alert(6)>"></use>',
+      '<use href="https://evil.invalid/ext.svg#icon"></use>',
+      '<use href="#internal-marker"></use>',
+      '<a href="https://example.com"><set attributeName="href" to="javascript:alert(7)"/><animate attributeName="opacity" to="0"/></a>',
+      '<feImage href="https://evil.invalid/fe.png"/>',
+      '<image href="https://evil.invalid/img.png"/>',
+      '<foreignObject width="120" height="40"><img src="https://evil.invalid/fo.png"/><div style="background:url(https://evil.invalid/fo-bg);color:#111"><b>安全文本</b></div><style>body{visibility:hidden}</style></foreignObject>',
+      "</g>",
       "<text><tspan>Retry onError=fallback</tspan></text>",
       '<iframe src="https://evil.invalid"></iframe>',
       "</svg>",
@@ -558,11 +610,32 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
     assert.ok(sanitized, "valid SVG container should survive after stripping hostile payloads");
     assert.doesNotMatch(sanitized.svg, /<script/i);
     assert.doesNotMatch(sanitized.svg, /<iframe/i);
+    assert.doesNotMatch(sanitized.svg, /<(?:set|animate|animatemotion|animatetransform|handler|feimage|image|img)\b/i);
     assert.doesNotMatch(sanitized.svg, /<[^>]*\bon(?:click|load|error)\s*=/i);
     assert.doesNotMatch(sanitized.svg, /javascript:/i);
+    assert.doesNotMatch(sanitized.svg, /data\s*:/i);
+    assert.doesNotMatch(sanitized.svg, /evil\.invalid/i);
+    assert.doesNotMatch(sanitized.svg, /@import/i);
+    assert.doesNotMatch(sanitized.svg, /\bbody\s*\{/i);
+    assert.ok(sanitized.svg.includes("#mmd-sec-1 .ok-node"), "safe SVG CSS rules must be scoped under root SVG id");
+    assert.ok(sanitized.svg.includes('href="#internal-marker"'), "same-document <use href='#id'> must remain permitted");
+    assert.ok(sanitized.svg.includes("<b>安全文本</b>"), "safe plain-text formatting inside <foreignObject> must remain");
     assert.ok(sanitized.svg.includes("<tspan>Retry onError=fallback</tspan>"), "legitimate SVG text containing onError= must remain intact");
     assert.equal(sanitized.width, 200);
     assert.equal(sanitized.height, 100);
+
+    // Direct CSS scoper unit checks
+    const scopedCss = sanitizeAndScopeMermaidCss(
+      '@import url("https://evil.invalid/x.css"); body { display: none !important; } html { opacity: 0; } * { color: red; } .node { fill: #fff; background: url(https://evil.invalid/p); } #g1 .edge { marker-end: url(#arr); }',
+      "g1",
+    );
+    assert.doesNotMatch(scopedCss, /@import|body|html|evil\.invalid/i);
+    assert.ok(scopedCss.includes("#g1 .node"));
+    assert.ok(scopedCss.includes("url(#arr)"));
+
+    // Dark-mode Gantt tokens must never fall back to lightgrey (#e0e0e0)
+    assert.equal(darkCfg.themeVariables?.doneTaskBkgColor, "#2A303E");
+    assert.equal(darkCfg.themeVariables?.taskTextDarkColor, "#F4F4F5");
 
     // Error bomb SVGs must be completely rejected as null
     assert.equal(
@@ -582,6 +655,7 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
     let vite: ViteDevServer | null = null;
     let browser: HeadlessCdpSession | null = null;
     const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-mermaid-cache-"));
+    const leakRequests: string[] = [];
 
     try {
       const ephemeralPort = await reserveLoopbackPort();
@@ -589,7 +663,7 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
         root: DESKTOP_ROOT,
         cacheDir: viteCacheDir,
         configFile: false,
-        plugins: [react(), createMermaidTestHarnessPlugin()],
+        plugins: [react(), createMermaidTestHarnessPlugin((u) => leakRequests.push(u))],
         resolve: {
           alias: {
             "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts"),
@@ -1175,6 +1249,300 @@ describe("Module #6: Real-Time Zero-Flicker Mermaid Renderer", () => {
           );
         }
       }
+
+      // =====================================================================
+      // 7. P0-1 Real-Browser Adversarial SVG Sanitizer Probe:
+      //    Verify 0 outbound leak requests, 0 host body CSS escape, 0 XSS!
+      // =====================================================================
+      await browser.setViewport(1360, 860);
+      const leakOrigin = `http://127.0.0.1:${ephemeralPort}`;
+      const adversarialRawSvg = [
+        '<svg id="adv-svg-1" viewBox="0 0 240 120">',
+        "<style>",
+        `@import url("${leakOrigin}/__leak_import.css");`,
+        "body { display: none !important; }",
+        "* { visibility: hidden !important; }",
+        `.exfil { background: url(${leakOrigin}/__leak_css_url.png); }`,
+        ".safe-bar { fill: #2563EB; }",
+        "</style>",
+        '<a href="data:text/html,<script>window.__XSS_PWNED=11</script>">d1</a>',
+        '<a href="data:text/html;base64,PHNjcmlwdD53aW5kb3cuX19YU1NfUFdORUQ9MTI8L3NjcmlwdD4=">d2</a>',
+        '<use xlink:href="data:image/svg+xml,<svg onload=window.__XSS_PWNED=13>"></use>',
+        `<use href="${leakOrigin}/__leak_use.svg#x"></use>`,
+        '<a href="https://example.com"><set attributeName="href" to="javascript:window.__XSS_PWNED=14"/></a>',
+        `<feImage href="${leakOrigin}/__leak_feimage.png"/>`,
+        `<image href="${leakOrigin}/__leak_image.png"/>`,
+        `<foreignObject width="120" height="40"><img src="${leakOrigin}/__leak_fo_img.png" onerror="window.__XSS_PWNED=15"/><div style="background:url(${leakOrigin}/__leak_fo_style.png)"><span>保留文字</span></div><style>body{display:none!important}</style></foreignObject>`,
+        '<rect class="safe-bar" width="40" height="20"/>',
+        "</svg>",
+      ].join("");
+
+      const advBrowserAudit = await browser.eval<{
+        sanitizedOk: boolean;
+        bodyDisplay: string;
+        bodyVisibility: string;
+        pwned: number;
+        forbiddenNodes: number;
+        hasDataUri: boolean;
+      }>(`(() => {
+        window.__XSS_PWNED = 0;
+        const res = window.__MERMAID_HARNESS__.sanitizeSvg(${JSON.stringify(adversarialRawSvg)});
+        if (!res) return { sanitizedOk: false, bodyDisplay: "", bodyVisibility: "", pwned: -1, forbiddenNodes: -1, hasDataUri: true };
+        const host = document.createElement("div");
+        host.id = "adv-svg-mount";
+        host.innerHTML = res.svg;
+        document.body.appendChild(host);
+        const cs = getComputedStyle(document.body);
+        const forbiddenNodes = host.querySelectorAll("script,set,animate,animateMotion,animateTransform,handler,feImage,image,img,iframe,object,embed").length;
+        const hasDataUri = /data\\s*:/i.test(res.svg);
+        const out = {
+          sanitizedOk: true,
+          bodyDisplay: cs.display,
+          bodyVisibility: cs.visibility,
+          pwned: window.__XSS_PWNED,
+          forbiddenNodes,
+          hasDataUri,
+        };
+        return out;
+      })()`);
+      await new Promise((r) => setTimeout(r, 120));
+      await browser.eval(`document.getElementById("adv-svg-mount")?.remove()`);
+      assert.equal(advBrowserAudit.sanitizedOk, true);
+      assert.notEqual(advBrowserAudit.bodyDisplay, "none", "Host document.body must NOT be hidden by SVG <style>");
+      assert.notEqual(advBrowserAudit.bodyVisibility, "hidden", "Host document.body must NOT be made hidden by SVG <style>");
+      assert.equal(advBrowserAudit.pwned, 0, "Zero adversarial XSS execution allowed");
+      assert.equal(advBrowserAudit.forbiddenNodes, 0, "Zero SMIL/feImage/image/img/script elements allowed");
+      assert.equal(advBrowserAudit.hasDataUri, false, "Zero data: URIs allowed in sanitized SVG");
+      assert.deepEqual(leakRequests, [], `Zero outbound leak requests allowed, got: ${JSON.stringify(leakRequests)}`);
+
+      // =====================================================================
+      // 8. P1-1 Regression: Finalized message (`streaming: false`) with unclosed
+      //    truncated Mermaid fence in the SAME React slot must clear prior valid
+      //    diagram A and gracefully degrade to highlighted source + gentle note!
+      // =====================================================================
+      const validSlotA = [
+        "```mermaid",
+        "flowchart LR",
+        '  SlotA["前置合法图A"] --> SlotB["节点B"]',
+        "```",
+      ].join("\n");
+      const truncatedSlotB = [
+        "```mermaid",
+        "flowchart TD",
+        '  TruncatedNode["被截断的图B"] --> [',
+      ].join("\n");
+
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: validSlotA,
+          streaming: false,
+          theme: "light",
+          mountKey: 10,
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="mermaid-svg-slot"] svg')?.textContent?.includes("前置合法图A"))`,
+        "P1-1 slot A rendered",
+      );
+      // Reuse the EXACT SAME mountKey=10 slot for finalized truncated diagram B (`streaming: false`, unclosed fence)
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: truncatedSlotB,
+          streaming: false,
+          mountKey: 10,
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `document.querySelector('[data-testid="mermaid-diagram-card"]')?.getAttribute("data-mermaid-state") === "fallback"`,
+        "P1-1 finalized truncated unclosed fence degraded cleanly to fallback",
+      );
+      const p11Audit = await browser.eval<{
+        staleSvgCount: number;
+        hasFallbackNote: boolean;
+        hasTruncatedSource: boolean;
+        hasStaleTextA: boolean;
+      }>(`({
+        staleSvgCount: document.querySelectorAll('[data-testid="mermaid-svg-slot"] svg').length,
+        hasFallbackNote: Boolean(document.querySelector('[data-testid="mermaid-fallback-note"]')),
+        hasTruncatedSource: Boolean(document.querySelector('[data-testid="mermaid-code-view"]')?.textContent?.includes("被截断的图B")),
+        hasStaleTextA: Boolean(document.querySelector('[data-testid="mermaid-diagram-card"]')?.textContent?.includes("前置合法图A")),
+      })`);
+      assert.equal(p11Audit.staleSvgCount, 0, "Stale SVG from Diagram A must be completely cleared");
+      assert.equal(p11Audit.hasStaleTextA, false, "Diagram A content must never leak into truncated Diagram B");
+      assert.equal(p11Audit.hasFallbackNote, true, "Finalized truncated fence must show gentle fallback hint");
+      assert.equal(p11Audit.hasTruncatedSource, true, "Finalized truncated fence must show highlighted source code");
+
+      // =====================================================================
+      // 9. P1-2 Regression: Dark-Mode Gantt `:done` Task Contrast Audit (>= 4.5 WCAG)
+      // =====================================================================
+      const ganttMd = [
+        "```mermaid",
+        "gantt",
+        "  title 发布排期",
+        "  dateFormat YYYY-MM-DD",
+        "  section 核心能力",
+        "  双缓冲引擎 :done, d1, 2026-12-01, 4d",
+        "  安全清洗   :active, d2, after d1, 3d",
+        "  全端验收   :crit, d3, after d2, 2d",
+        "```",
+      ].join("\n");
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: ganttMd,
+          streaming: false,
+          theme: "dark",
+          mountKey: 11,
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="mermaid-svg-slot"] svg .done0, [data-testid="mermaid-svg-slot"] svg .done1'))`,
+        "Dark mode Gantt :done task rendered",
+      );
+      const ganttAudit = await browser.eval<{
+        barFill: string;
+        textFill: string;
+        barLuminance: number;
+        contrastRatio: number;
+      }>(`(() => {
+        const parseRgb = (cssColor) => {
+          const m = /rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/i.exec(cssColor || "");
+          if (!m) return null;
+          return [Number(m[1]), Number(m[2]), Number(m[3])];
+        };
+        const lum = ([r, g, b]) => {
+          const f = (c) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const bar = document.querySelector('[data-testid="mermaid-svg-slot"] svg rect.done0, [data-testid="mermaid-svg-slot"] svg rect.done1');
+        const txt = document.querySelector('[data-testid="mermaid-svg-slot"] svg text.doneText0, [data-testid="mermaid-svg-slot"] svg text.doneText1');
+        const barFill = bar ? getComputedStyle(bar).fill : "";
+        const textFill = txt ? getComputedStyle(txt).fill : "";
+        const bRgb = parseRgb(barFill) || [255, 255, 255];
+        const tRgb = parseRgb(textFill) || [255, 255, 255];
+        const l1 = lum(bRgb);
+        const l2 = lum(tRgb);
+        const contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        return { barFill, textFill, barLuminance: l1, contrastRatio: contrast };
+      })()`);
+      assert.ok(
+        ganttAudit.barLuminance < 0.15,
+        `Dark-mode Gantt :done bar must be dark (luminance < 0.15), got ${ganttAudit.barFill} (L=${ganttAudit.barLuminance.toFixed(3)})`,
+      );
+      assert.ok(
+        ganttAudit.contrastRatio >= 4.5,
+        `Dark-mode Gantt :done text contrast must be >= 4.5, got ${ganttAudit.contrastRatio.toFixed(2)} (text=${ganttAudit.textFill}, bar=${ganttAudit.barFill})`,
+      );
+
+      // =====================================================================
+      // 10. P1-3 Regression: Release `lockedMinHeight` after streaming ends +
+      //     `IntersectionObserver` offscreen lazy rendering
+      // =====================================================================
+      const tallMd = [
+        "```mermaid",
+        "flowchart TD",
+        "  T1[步骤1] --> T2[步骤2]",
+        "  T2 --> T3[步骤3]",
+        "  T3 --> T4[步骤4]",
+        "  T4 --> T5[步骤5]",
+        "  T5 --> T6[步骤6]",
+        "  T6 --> T7[步骤7]",
+        "  T7 --> T8[步骤8]",
+        "```",
+      ].join("\n");
+      const shortMd = [
+        "```mermaid",
+        "flowchart LR",
+        "  S1[短节点A] --> S2[短节点B]",
+        "```",
+      ].join("\n");
+      const offscreenMd = [
+        "```mermaid",
+        "flowchart LR",
+        "  Off1[离屏节点1] --> Off2[离屏节点2]",
+        "```",
+      ].join("\n");
+
+      // Stream tall diagram first (`streaming: true`) so lockedMinHeight grows large
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: tallMd,
+          streaming: true,
+          theme: "light",
+          mountKey: 12,
+          spacerHeight: 0,
+          offscreenMarkdown: "",
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="mermaid-svg-slot"] svg')?.textContent?.includes("步骤8"))`,
+        "Tall streaming diagram rendered",
+      );
+      const tallStageHeight = await browser.eval<number>(
+        `Math.round(document.querySelector('[data-testid="mermaid-canvas-wrap"]').getBoundingClientRect().height)`,
+      );
+      assert.ok(tallStageHeight > 400, `Expected tall diagram stage > 400px, got ${tallStageHeight}px`);
+
+      // Switch SAME slot (`mountKey: 12`) to short finalized diagram (`streaming: false`)
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: shortMd,
+          streaming: false,
+          mountKey: 12,
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="mermaid-svg-slot"] svg')?.textContent?.includes("短节点B"))`,
+        "Short diagram replaced tall diagram",
+      );
+      await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+      const shortStageAudit = await browser.eval<{ height: number; inlineMinHeight: string }>(`(() => {
+        const el = document.querySelector('[data-testid="mermaid-canvas-wrap"]');
+        return {
+          height: Math.round(el.getBoundingClientRect().height),
+          inlineMinHeight: el.style.minHeight || "",
+        };
+      })()`);
+      assert.equal(shortStageAudit.inlineMinHeight, "", "Finalized non-streaming diagram must release inline minHeight lock");
+      assert.ok(
+        shortStageAudit.height < tallStageHeight - 150,
+        `Short diagram height (${shortStageAudit.height}px) must drop cleanly from tall diagram (${tallStageHeight}px)`,
+      );
+
+      // Offscreen lazy rendering via IntersectionObserver: mount 2600px below viewport
+      await browser.eval(`window.__MERMAID_HARNESS__.clearCache(); window.scrollTo(0, 0);`);
+      await browser.eval(
+        `window.__MERMAID_HARNESS__.setState(${JSON.stringify({
+          markdown: shortMd,
+          streaming: false,
+          mountKey: 13,
+          spacerHeight: 2600,
+          offscreenMarkdown: offscreenMd,
+        })})`,
+      );
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="offscreen-mermaid-host"] [data-testid="mermaid-diagram-card"]'))`,
+        "Offscreen Mermaid card mounted below viewport",
+      );
+      await new Promise((r) => setTimeout(r, 220));
+      const beforeScroll = await browser.eval<{ visibleAttr: string | null; hasSvg: boolean }>(`(() => {
+        const card = document.querySelector('[data-testid="offscreen-mermaid-host"] [data-testid="mermaid-diagram-card"]');
+        return {
+          visibleAttr: card?.getAttribute("data-mermaid-visible") ?? null,
+          hasSvg: Boolean(card?.querySelector('[data-testid="mermaid-svg-slot"] svg')),
+        };
+      })()`);
+      assert.equal(beforeScroll.visibleAttr, "false", "Offscreen Mermaid card must stay data-mermaid-visible=false before scrolling");
+      assert.equal(beforeScroll.hasSvg, false, "Offscreen Mermaid card must NOT render SVG before entering viewport margin");
+
+      // Scroll offscreen card into view -> must immediately render!
+      await browser.eval(`document.querySelector('[data-testid="offscreen-mermaid-host"]')?.scrollIntoView()`);
+      await browser.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="offscreen-mermaid-host"] [data-testid="mermaid-svg-slot"] svg')?.textContent?.includes("离屏节点2"))`,
+        "Offscreen Mermaid card rendered immediately upon scrolling into viewport",
+      );
 
       assert.deepEqual(browser.pageErrors, [], "Zero uncaught page errors allowed");
       assert.deepEqual(browser.consoleErrors, [], "Zero console errors allowed");

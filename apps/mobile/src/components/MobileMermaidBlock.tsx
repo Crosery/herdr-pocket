@@ -13,12 +13,16 @@ import { usePalette } from "../theme/theme";
 import { fonts, radius } from "../theme/tokens";
 
 const COPY_FEEDBACK_MS = 1600;
-const MIN_STAGE_HEIGHT_DP = 112;
+const MIN_STAGE_HEIGHT_DP = 72;
+
+type ValidMobileMermaid = Extract<MobileMermaidRenderResult, { kind: "svg" | "structured" }>;
 
 export const MobileMermaidBlock = memo(function MobileMermaidBlock({
   content,
+  streaming = false,
 }: {
   content: string;
+  streaming?: boolean;
 }) {
   const p = usePalette();
   const [viewMode, setViewMode] = useState<"chart" | "code">("chart");
@@ -26,7 +30,6 @@ export const MobileMermaidBlock = memo(function MobileMermaidBlock({
   const [zoomOpen, setZoomOpen] = useState(false);
   const [lockedHeight, setLockedHeight] = useState<number>(MIN_STAGE_HEIGHT_DP);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastValidRef = useRef<Extract<MobileMermaidRenderResult, { kind: "svg" | "structured" }> | null>(null);
 
   const raw = useMemo(() => (content.endsWith("\n") ? content.slice(0, -1) : content), [content]);
 
@@ -50,11 +53,29 @@ export const MobileMermaidBlock = memo(function MobileMermaidBlock({
     [raw, mermaidPalette],
   );
 
-  // Double-buffer valid frames so streaming incomplete lines never flash blank or show an error bomb.
-  if (parsed.kind === "svg" || parsed.kind === "structured") {
-    lastValidRef.current = parsed;
-  }
-  const activeDiagram = parsed.kind === "invalid" ? lastValidRef.current : parsed;
+  // React 19 StrictMode-pure double-buffer state (zero ref mutation inside render body).
+  const [lastValid, setLastValid] = useState<ValidMobileMermaid | null>(() =>
+    parsed.kind === "svg" || parsed.kind === "structured" ? parsed : null,
+  );
+
+  useEffect(() => {
+    if (parsed.kind === "svg" || parsed.kind === "structured") {
+      setLastValid(parsed);
+    } else if (!streaming) {
+      setLastValid(null);
+      setLockedHeight(MIN_STAGE_HEIGHT_DP);
+    }
+  }, [parsed, streaming]);
+
+  // Release streaming height lock once finalized so short diagrams never retain tall whitespace.
+  useEffect(() => {
+    if (!streaming) {
+      setLockedHeight(MIN_STAGE_HEIGHT_DP);
+    }
+  }, [streaming]);
+
+  const activeDiagram =
+    parsed.kind !== "invalid" ? parsed : streaming ? lastValid : null;
   const isSvgReady = activeDiagram?.kind === "svg";
   const effectiveView: "chart" | "code" = activeDiagram ? viewMode : "code";
 
@@ -229,7 +250,7 @@ export const MobileMermaidBlock = memo(function MobileMermaidBlock({
           horizontal
           nestedScrollEnabled
           showsHorizontalScrollIndicator
-          style={{ minHeight: lockedHeight }}
+          style={streaming ? { minHeight: lockedHeight } : undefined}
           contentContainerStyle={{
             padding: 12,
             alignItems: "center",
@@ -237,6 +258,7 @@ export const MobileMermaidBlock = memo(function MobileMermaidBlock({
             minWidth: "100%",
           }}
           onLayout={(ev) => {
+            if (!streaming) return;
             const h = Math.ceil(ev.nativeEvent.layout.height);
             if (h > lockedHeight) setLockedHeight(h);
           }}

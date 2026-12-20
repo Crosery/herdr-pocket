@@ -119,6 +119,47 @@ test("Mobile Mermaid: recognizes mermaid fence headers and renders flowchart / s
   assert.equal(ganttRes.kind, "structured");
   if (ganttRes.kind !== "structured") return;
   assert.equal(ganttRes.diagramLabel, "甘特图");
+
+  // P1-4: Chained flowchart arrows (plain + labeled)
+  const chainedRes = renderMobileMermaidOffline(
+    "flowchart LR\n  A[Start] --> B[Mid] --> C[End]",
+    LIGHT_PALETTE,
+  );
+  assert.equal(chainedRes.kind, "svg");
+  if (chainedRes.kind !== "svg") return;
+  assert.equal(chainedRes.nodeCount, 3);
+  assert.equal(chainedRes.edgeCount, 2);
+  assert.ok(chainedRes.svg.includes("Start"));
+  assert.ok(chainedRes.svg.includes("Mid"));
+  assert.ok(chainedRes.svg.includes("End"));
+
+  const labeledChainRes = renderMobileMermaidOffline(
+    "flowchart TD\n  A -->|x| B -->|y| C",
+    LIGHT_PALETTE,
+  );
+  assert.equal(labeledChainRes.kind, "svg");
+  if (labeledChainRes.kind !== "svg") return;
+  assert.equal(labeledChainRes.nodeCount, 3);
+  assert.equal(labeledChainRes.edgeCount, 2);
+  assert.ok(labeledChainRes.svg.includes(">x<"));
+  assert.ok(labeledChainRes.svg.includes(">y<"));
+
+  // P1-4: Multi-line balanced braces in classDiagram & erDiagram must NOT be misclassified as invalid
+  const classRes = renderMobileMermaidOffline(
+    ["classDiagram", "  class Animal {", "    +String name", "    +speak() void", "  }"].join("\n"),
+    LIGHT_PALETTE,
+  );
+  assert.equal(classRes.kind, "structured");
+  if (classRes.kind !== "structured") return;
+  assert.equal(classRes.diagramLabel, "类图");
+
+  const erRes = renderMobileMermaidOffline(
+    ["erDiagram", "  USER {", "    int id PK", "    string email", "  }", "  USER ||--o{ ORDER : places"].join("\n"),
+    LIGHT_PALETTE,
+  );
+  assert.equal(erRes.kind, "structured");
+  if (erRes.kind !== "structured") return;
+  assert.equal(erRes.diagramLabel, "实体关系图");
 });
 
 test("Mobile Mermaid: rejects half-typed streaming syntax lines so Mobile double-buffer keeps previous valid frame without flicker", () => {
@@ -127,6 +168,7 @@ test("Mobile Mermaid: rejects half-typed streaming syntax lines so Mobile double
     "flowchart TD\n  A --> B[",
     "flowchart TD\n  A -->",
     'flowchart TD\n  subgraph G["未闭合分组"]\n    A["节点"]',
+    "classDiagram\n  class Animal {\n    +String name",
     "sequenceDiagram\n  A->>",
     "not-a-diagram ???",
   ];
@@ -157,13 +199,16 @@ test("Mobile Mermaid: escapes all XML/HTML XSS payloads cleanly and enforces bou
   assert.equal(normalizeMobileMermaidSource("  a\r\nb  "), "a\nb");
 });
 
-test("Mobile Mermaid: wires MobileMermaidBlock into md.tsx with SvgXml, double-buffer ref, Chart/Source/Copy/Zoom controls and zero emoji", async () => {
+test("Mobile Mermaid: wires MobileMermaidBlock into md.tsx with SvgXml, React 19 pure state/effect, Chart/Source/Copy/Zoom controls and zero emoji", async () => {
   const mdSrc = await readMobileSource("../src/components/md.tsx");
   const blockSrc = await readMobileSource("../src/components/MobileMermaidBlock.tsx");
   assert.ok(/isMermaidFenceInfo/.test(mdSrc));
   assert.ok(/MobileMermaidBlock/.test(mdSrc));
   assert.ok(/SvgXml/.test(blockSrc));
-  assert.ok(/lastValidRef/.test(blockSrc));
+  // StrictMode purity: must NOT mutate a ref during render body (`lastValidRef.current = ...`)
+  assert.equal(/lastValidRef\.current\s*=/.test(blockSrc), false);
+  assert.ok(/useState<ValidMobileMermaid \| null>/.test(blockSrc));
+  assert.ok(/streaming/.test(blockSrc));
   assert.ok(/图表/.test(blockSrc));
   assert.ok(/源码/.test(blockSrc));
   assert.ok(/复制/.test(blockSrc));

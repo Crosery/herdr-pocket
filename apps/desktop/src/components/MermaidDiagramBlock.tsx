@@ -40,10 +40,12 @@ import { PocketModal } from "./PocketUI";
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 const COPY_FEEDBACK_DURATION_MS = 1400;
+/** Pre-fetch margin around the viewport so offscreen historical diagrams render just before scrolling in. */
+const MERMAID_VIEWPORT_ROOT_MARGIN = "240px 0px";
 
 export interface MermaidDiagramBlockProps {
   code: string;
-  /** True while the enclosing message or Markdown code fence is still streaming. */
+  /** True while the enclosing message is actively streaming tokens. */
   streaming?: boolean;
   /** Optional explicit color scheme override; defaults to live `useActiveColorScheme()`. */
   scheme?: MermaidColorScheme;
@@ -82,9 +84,14 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
   const [zoomOpen, setZoomOpen] = useState(false);
   const [zoomScale, setZoomScale] = useState<number>(MERMAID_ZOOM_DEFAULT);
   const [lockedMinHeight, setLockedMinHeight] = useState<number>(0);
+  // Defer offscreen historical diagram rendering & theme re-renders until near viewport.
+  const [isNearViewport, setIsNearViewport] = useState<boolean>(
+    () => typeof IntersectionObserver === "undefined",
+  );
 
   const requestGenRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const stageSlotRef = useRef<HTMLDivElement | null>(null);
   const committedRef = useRef<CommittedDiagram | null>(committed);
   committedRef.current = committed;
@@ -101,7 +108,34 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     };
   }, []);
 
-  // Offscreen double-buffered render pipeline: never unmount previous valid SVG while updating.
+  // Track viewport proximity via IntersectionObserver so offscreen diagrams never block the main thread.
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") {
+      setIsNearViewport(true);
+      return;
+    }
+    const el = cardRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setIsNearViewport(entry.isIntersecting);
+      },
+      { rootMargin: MERMAID_VIEWPORT_ROOT_MARGIN },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  // Release monotonic streaming height lock as soon as streaming ends so short diagrams never retain tall blanks.
+  useEffect(() => {
+    if (!streaming) {
+      setLockedMinHeight(0);
+    }
+  }, [streaming]);
+
+  // Offscreen double-buffered render pipeline: never unmount previous valid SVG while streaming.
   useEffect(() => {
     if (cachedHit) {
       setCommitted((prev) =>
@@ -119,9 +153,16 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
 
     if (!normalizedCode) {
       if (!streaming) {
+        setCommitted(null);
+        setLockedMinHeight(0);
         setSyntaxFallback(true);
         setFallbackNote("图表内容为空，已显示源码视图");
       }
+      return;
+    }
+
+    // Offscreen non-streaming diagrams wait until scrolled within MERMAID_VIEWPORT_ROOT_MARGIN.
+    if (!isNearViewport && !streaming) {
       return;
     }
 
@@ -151,7 +192,9 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
         return;
       }
 
-      // Stream is completely finished and final syntax is invalid -> graceful clean source fallback.
+      // Finalized message failed parsing -> clear any stale diagram from slot & degrade cleanly to source.
+      setCommitted(null);
+      setLockedMinHeight(0);
       setSyntaxFallback(true);
       setFallbackNote(
         outcome.reason === "too_large"
@@ -178,11 +221,12 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
         clearTimeout(timer);
       }
     };
-  }, [activeScheme, cachedHit, normalizedCode, streaming]);
+  }, [activeScheme, cachedHit, isNearViewport, normalizedCode, streaming]);
 
-  // Monotonic height locking: preserve max rendered height so streaming never causes scroll jumps.
+  // Monotonic height locking strictly while `streaming === true` to prevent scroll-jump jitter
+  // without leaving residual empty height after switching to a shorter finalized diagram.
   useIsomorphicLayoutEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !streaming) return;
     const slot = stageSlotRef.current;
     if (!slot || !displayDiagram) return;
 
@@ -199,7 +243,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     const ro = new ResizeObserver(measure);
     ro.observe(slot);
     return () => ro.disconnect();
-  }, [displayDiagram?.svg]);
+  }, [displayDiagram?.svg, streaming]);
 
   const handleCopy = useCallback(() => {
     void copyToClipboard(code).then((ok) => {
@@ -246,15 +290,17 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
         : "准备图表";
 
   const cardState = syntaxFallback ? "fallback" : streaming ? "streaming" : displayDiagram ? "ready" : "loading";
-  const stageStyle = lockedMinHeight > 0 ? { minHeight: `${lockedMinHeight + 32}px` } : undefined;
+  const stageStyle = streaming && lockedMinHeight > 0 ? { minHeight: `${lockedMinHeight + 32}px` } : undefined;
   const zoomWidthPercent = Math.round(zoomScale * 100);
 
   return (
     <div
+      ref={cardRef}
       className="md-mermaid-card"
       data-testid="mermaid-diagram-card"
       data-mermaid-state={cardState}
       data-mermaid-theme={activeScheme}
+      data-mermaid-visible={isNearViewport ? "true" : "false"}
       data-hp-mermaid-foreground="true"
     >
       <div className="md-mermaid-bar">
