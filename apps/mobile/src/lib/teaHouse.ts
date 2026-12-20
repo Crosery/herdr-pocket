@@ -104,6 +104,7 @@ export interface TeaHouseStoreState {
   createGroup: (title: string, memberIdentityIds: string[]) => Promise<TeaRoomSummary>;
   leaveRoom: (roomId: string) => Promise<void>;
   setPeerPinned: (peerIdentityId: string, pinned: boolean) => Promise<void>;
+  removePeer: (peerIdentityId: string) => Promise<void>;
   createInvite: (kind: TeaInviteKind, roomId?: string, ttlMs?: number) => Promise<TeaActiveInvite>;
   revokeActiveInvite: () => Promise<void>;
   previewInvite: (linkOrToken: string) => Promise<TeaPendingInvitePreview>;
@@ -392,7 +393,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           onIncomingMessage: (msg, room) => {
             if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
             if (get().activeRoomId === msg.roomId) return;
-            const roomTitle = room?.title || msg.senderDisplayName || "茶会好友";
+            const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
             set({
               latestIncomingAlert: {
                 id: msg.msgId,
@@ -510,9 +511,18 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (useAssistant.getState().teaHouseEnabled !== true) return;
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "茶话会尚未就绪");
     }
     await activeEngine.setPeerPinned(peerIdentityId, pinned);
+  },
+
+  async removePeer(peerIdentityId: string): Promise<void> {
+    if (useAssistant.getState().teaHouseEnabled !== true) return;
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶话会尚未就绪");
+    }
+    await activeEngine.removePeer(peerIdentityId);
   },
 
   async createInvite(

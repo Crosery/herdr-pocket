@@ -36,6 +36,7 @@ import { createStore, liveStore, settingsStore } from "./store";
 
 export type TeaRosterFilter = "all" | "dm" | "group";
 export type TeaSideCardTab = "assistant" | "teahouse";
+export type TeaSideSubView = "chats" | "contacts" | "card";
 
 export interface TeaActiveInviteState {
   invite: TeaInviteCreated;
@@ -61,13 +62,17 @@ export interface TeaIncomingMessageAlert {
 }
 
 export interface TeaHouseStoreState extends TeaEngineSnapshot {
-  /** Active tab inside the unified right-hand side card (`#assistant-profile`): `助理` | `茶会`. */
+  /** Active tab inside the unified right-hand side card (`#assistant-profile`): `助理` | `茶话会`. */
   sideTab: TeaSideCardTab;
-  /** Currently open inline E2EE chat room inside `#assistant-profile`'s Tea House view (null = TYPE cards view). */
+  /** Sub-view inside the phone-proportioned Tea Circle companion panel (`消息` | `好友` | `名片`). */
+  sideSubView: TeaSideSubView;
+  /** Whether the desktop Tea Circle side panel is expanded into 2-column split (list + thread). */
+  sideExpanded: boolean;
+  /** Currently open inline chat room inside `#assistant-profile`'s Tea Circle view (null = list view). */
   sideThreadRoomId: string | null;
-  /** True while the user is actively viewing a Tea House surface (full-stage or side-thread). */
+  /** True while the user is actively viewing a Tea Circle surface (full-stage or side-thread). */
   teaSurfaceActive: boolean;
-  /** Active filter pill (`全部 / 茶友 / 茶桌群聊`) in full-stage Tea House. */
+  /** Active filter pill (`全部 / 好友 / 群聊`) in full-stage Tea Circle. */
   filter: TeaRosterFilter;
   /** Active modals owned by Tea House. */
   inviteModalOpen: boolean;
@@ -98,6 +103,8 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   unreadByRoom: {},
   activeRoomId: null,
   sideTab: "assistant",
+  sideSubView: "chats",
+  sideExpanded: false,
   sideThreadRoomId: null,
   teaSurfaceActive: false,
   filter: "all",
@@ -117,8 +124,9 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
 export const teaHouseStore = createStore<TeaHouseStoreState>({ ...INITIAL_TEA_STATE });
 
 const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
-const DEMO_DEFAULT_USER_NAME = "我的茶号";
+const DEMO_DEFAULT_USER_NAME = "我的茶话会";
 const DEFAULT_TEA_AVATAR_ID = "xiaoyang-color";
+const LIVE_ANIMATED_XIAOYANG_ASSET = "companions/color-xiaoyang/working.webp";
 let ephemeralDemoVaultSecret: string | null = null;
 
 function vaultSyncKeyStorageKey(serverUrl: string): string {
@@ -282,6 +290,8 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   }
 
   const prevSideTab = teaHouseStore.get().sideTab;
+  const prevSideSubView = teaHouseStore.get().sideSubView;
+  const prevSideExpanded = teaHouseStore.get().sideExpanded;
   stopTeaHouse();
   activeServerKey = key;
 
@@ -321,7 +331,7 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
       const cur = teaHouseStore.get();
       const viewingThisRoom = cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId);
       if (viewingThisRoom) return;
-      const roomTitle = room?.title || msg.senderDisplayName || "茶会好友";
+      const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
       const preview = msg.verified ? msg.text.replace(/\s+/g, " ").trim() : "收到一条新消息";
       teaHouseStore.set((prev) => ({
         ...prev,
@@ -345,6 +355,8 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   teaHouseStore.set((prev) => ({
     ...prev,
     sideTab: prevSideTab,
+    sideSubView: prevSideSubView,
+    sideExpanded: prevSideExpanded,
     isDemoMode: demoMode,
     vaultSyncKey: pairSecret,
   }));
@@ -393,6 +405,33 @@ export function resolveTeaAvatarSrc(avatarId?: string | null): string {
   return resolveSidebarAssistantAvatarSrc(avatarId || DEFAULT_TEA_AVATAR_ID, assetUrl);
 }
 
+/**
+ * Resolves the pure-white official animated avatar for Tea Circle hero cards, invite stages,
+ * and active thread headers (using the real animated WebP for the default lamb companion,
+ * and pure-white official portraits for all other built-in companions).
+ */
+export function resolveTeaAnimatedAvatarSrc(avatarId?: string | null): string {
+  const clean = (avatarId ?? "").trim();
+  if (
+    !clean ||
+    clean === DEFAULT_TEA_AVATAR_ID ||
+    clean === "xiaoyang" ||
+    clean === "xiaoyang-ink" ||
+    clean === "xiaoyang-pocket" ||
+    clean.startsWith("xiaoyang-ink-")
+  ) {
+    return assetUrl(LIVE_ANIMATED_XIAOYANG_ASSET);
+  }
+  return resolveTeaAvatarSrc(clean);
+}
+
+const ASSISTANT_CONSULT_MSG_RE = /^(?:【[^】]{1,16}(?:请教|回复|协同|同步|摘要)】|\[助理(?:协同|请教|回复)\])/;
+
+/** Identifies transparent assistant-to-assistant collaboration records inside the shared timeline. */
+export function isAssistantConsultMessage(text: string): boolean {
+  return ASSISTANT_CONSULT_MSG_RE.test(text.trim());
+}
+
 export function resolveTeaSelfName(identity: TeaPublicIdentity | null | undefined): string {
   return identity?.displayName?.trim() || TEA_FALLBACK_DISPLAY_NAME;
 }
@@ -409,8 +448,34 @@ export function setTeaSideTab(tab: TeaSideCardTab): void {
   teaHouseStore.set((prev) => ({
     ...prev,
     sideTab: tab,
-    ...(tab === "assistant" ? { sideThreadRoomId: null } : {}),
+    ...(tab === "assistant" ? { sideThreadRoomId: null, sideExpanded: false } : {}),
   }));
+}
+
+export function setTeaSideSubView(view: TeaSideSubView): void {
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    sideSubView: view,
+    ...(view !== "chats" && !prev.sideExpanded ? { sideThreadRoomId: null } : {}),
+  }));
+}
+
+export function setTeaSideExpanded(expanded: boolean): void {
+  teaHouseStore.set((prev) => {
+    const nextRoomId = expanded
+      ? prev.sideThreadRoomId ?? prev.activeRoomId ?? prev.rooms[0]?.id ?? null
+      : null;
+    return {
+      ...prev,
+      sideExpanded: expanded,
+      sideThreadRoomId: nextRoomId,
+      ...(nextRoomId ? { activeRoomId: nextRoomId } : {}),
+    };
+  });
+}
+
+export function toggleTeaSideExpanded(): void {
+  setTeaSideExpanded(!teaHouseStore.get().sideExpanded);
 }
 
 export function openTeaSideThread(roomId: string | null): void {
@@ -418,6 +483,7 @@ export function openTeaSideThread(roomId: string | null): void {
   teaHouseStore.set((prev) => ({
     ...prev,
     sideTab: "teahouse",
+    ...(roomId ? { sideSubView: "chats" as TeaSideSubView } : {}),
     sideThreadRoomId: roomId,
     ...(roomId ? { activeRoomId: roomId } : {}),
   }));
@@ -463,11 +529,25 @@ export async function createTeaGroup(title: string, memberIds: string[]): Promis
 
 export async function leaveTeaRoom(roomId: string): Promise<void> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶会");
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
   await eng.leaveRoom(roomId);
   teaHouseStore.set((prev) => ({
     ...prev,
     sideThreadRoomId: prev.sideThreadRoomId === roomId ? null : prev.sideThreadRoomId,
+  }));
+}
+
+export async function removeTeaPeer(peerIdentityId: string): Promise<void> {
+  const eng = await ensureTeaHouseStarted();
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  await eng.removePeer(peerIdentityId);
+  const snap = eng.getSnapshot();
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    sideThreadRoomId:
+      prev.sideThreadRoomId && snap.rooms.some((r) => r.id === prev.sideThreadRoomId)
+        ? prev.sideThreadRoomId
+        : null,
   }));
 }
 

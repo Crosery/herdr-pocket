@@ -28,6 +28,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Users,
   Webhook,
   X,
 } from "lucide-react";
@@ -347,6 +348,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const name = useAssistantDisplayName();
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaSideTab = teaHouseStore.use(s => s.sideTab);
+  const teaSideSubView = teaHouseStore.use(s => s.sideSubView);
+  const teaSideExpanded = teaHouseStore.use(s => s.sideExpanded);
   const teaSideThreadRoomId = teaHouseStore.use(s => s.sideThreadRoomId);
   const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
@@ -373,6 +376,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   if (!mounted) return null;
   const activeSideTab = teaHouseEnabled ? teaSideTab : "assistant";
   const inTeaThread = activeSideTab === "teahouse" && Boolean(teaSideThreadRoomId);
+  const inTeaWide = activeSideTab === "teahouse" && teaSideExpanded && teaSideSubView === "chats";
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
   const count = stats ?? summary;
@@ -390,6 +394,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const cardClass = [
     "v3-dot-card",
     activeSideTab === "teahouse" ? "is-tea-side" : "",
+    inTeaWide ? "is-tea-wide" : "",
     inTeaThread ? "is-tea-thread" : "",
   ].filter(Boolean).join(" ");
   return (
@@ -399,7 +404,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label={activeSideTab === "teahouse" ? "茶会侧栏卡片" : "助理资料与设备"}
+      aria-label={activeSideTab === "teahouse" ? "茶话会侧栏卡片" : "助理资料与设备"}
     >
       {activeSideTab === "teahouse" ? (
         <>
@@ -413,7 +418,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <ArrowLeft size={14} aria-hidden="true" />
               <span>返回</span>
             </button>
-            <strong className="v3-dot-tea-title truncate">茶会</strong>
+            <strong className="v3-dot-tea-title truncate">茶话会</strong>
             <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
           </div>
           <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
@@ -455,9 +460,14 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
             <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
           </PocketButton>
           {teaHouseEnabled ? (
-            <PocketButton variant="ghost" data-testid="dot-teahouse-row" onClick={() => setTeaSideTab("teahouse")}>
-              <Lock size={15} />
-              <span>茶会</span>
+            <PocketButton
+              variant="ghost"
+              data-testid="dot-teahouse-row"
+              data-compat-label="茶会"
+              onClick={() => setTeaSideTab("teahouse")}
+            >
+              <Users size={15} />
+              <span>茶话会</span>
               {teaUnread > 0 ? <em className="tea-tab-dot num">{teaUnread}</em> : null}
               <ChevronRight size={14} />
             </PocketButton>

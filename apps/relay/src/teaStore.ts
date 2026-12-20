@@ -854,12 +854,60 @@ export class TeaStore {
       .prepare("UPDATE tea_peers SET pinned = ?, updated_at = ? WHERE owner_identity_id = ? AND peer_identity_id = ?")
       .run(pinned ? 1 : 0, now, caller.identityId, peerIdentityId);
     if (Number(res.changes) === 0) {
-      throw new TeaHttpError(404, "peer_not_found", "未找到该茶友");
+      throw new TeaHttpError(404, "peer_not_found", "未找到该好友");
     }
     const boot = this.getBootstrap(deviceId);
     const peer = boot.peers.find((p) => p.peerIdentityId === peerIdentityId);
-    if (!peer) throw new TeaHttpError(404, "peer_not_found", "未找到该茶友");
+    if (!peer) throw new TeaHttpError(404, "peer_not_found", "未找到该好友");
     return { peer, notifyDevices: this.devicesForIdentities([caller.identityId]) };
+  }
+
+  /**
+   * Atomically unlinks a bidirectional Tea Circle friend relationship and marks both
+   * participants as left in their deterministic 1v1 DM room so neither side can push new
+   * messages or consultations after removal.
+   */
+  removePeer(
+    deviceId: string,
+    peerIdentityId: string,
+    now = Date.now(),
+  ): { roomId: string; affectedIdentityIds: string[]; notifyDevices: string[] } {
+    const caller = this.requireBoundIdentity(deviceId);
+    if (!peerIdentityId || peerIdentityId === caller.identityId) {
+      throw new TeaHttpError(400, "invalid_peer", "无效的好友标识");
+    }
+    return this.runInTx(() => {
+      const link = this.db
+        .prepare("SELECT 1 AS ok FROM tea_peers WHERE owner_identity_id = ? AND peer_identity_id = ?")
+        .get(caller.identityId, peerIdentityId) as { ok: number } | undefined;
+      if (!link) {
+        throw new TeaHttpError(404, "peer_not_found", "未找到该好友");
+      }
+      this.db
+        .prepare(
+          `DELETE FROM tea_peers
+           WHERE (owner_identity_id = ? AND peer_identity_id = ?)
+              OR (owner_identity_id = ? AND peer_identity_id = ?)`,
+        )
+        .run(caller.identityId, peerIdentityId, peerIdentityId, caller.identityId);
+
+      const dmRoomId = deterministicTeaDmRoomId(caller.identityId, peerIdentityId);
+      this.db
+        .prepare(
+          `UPDATE tea_room_members
+           SET left_at = COALESCE(left_at, ?)
+           WHERE room_id = ? AND identity_id IN (?, ?)`,
+        )
+        .run(now, dmRoomId, caller.identityId, peerIdentityId);
+      this.db.prepare("UPDATE tea_rooms SET updated_at = ? WHERE id = ?").run(now, dmRoomId);
+
+      const affectedIdentityIds = [caller.identityId, peerIdentityId];
+      return {
+        roomId: dmRoomId,
+        affectedIdentityIds,
+        notifyDevices: this.devicesForIdentities(affectedIdentityIds),
+      };
+    });
   }
 
   createInvite(
@@ -886,7 +934,7 @@ export class TeaStore {
         )
         .get(params.roomId, caller.identityId) as { id: string; title: string; kind: string } | undefined;
       if (!membership || membership.kind !== "group") {
-        throw new TeaHttpError(403, "not_group_member", "仅群成员可创建该茶桌群聊的临时邀请链接");
+        throw new TeaHttpError(403, "not_group_member", "仅群成员可创建该群聊的临时邀请链接");
       }
       roomId = membership.id;
       roomTitle = membership.title;
@@ -1468,9 +1516,9 @@ export class TeaStore {
       consultId: row.consult_id,
       roomId: row.room_id,
       requesterIdentityId: row.requester_identity_id,
-      requesterDisplayName: reqId?.displayName ?? "茶友",
+      requesterDisplayName: reqId?.displayName ?? "好友",
       targetIdentityId: row.target_identity_id,
-      targetDisplayName: tgtId?.displayName ?? "茶友",
+      targetDisplayName: tgtId?.displayName ?? "好友",
       question: row.question,
       reply: row.reply,
       status: row.status === "answered" ? "answered" : "pending",

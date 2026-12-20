@@ -1,5 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
@@ -918,6 +921,24 @@ export class Relay {
       const code = lm[1] === "p" && isPairCode(value) ? parsePairInput(value)?.code : undefined;
       const landing = code ? pairLanding(server, code) : lm[1] === "j" && isJoinId(value) ? joinLanding(server, value) : null;
       sendPage(res, landing ? 200 : 404, landing ?? notFoundLanding(), req.method === "HEAD");
+      return;
+    }
+
+    // Public allowlisted pure-white official avatar assets for the Tea Circle invite landing card.
+    const teaAvatarMatch = /^\/tea\/avatar\/([a-z0-9-]+)(?:\.webp)?$/i.exec(path);
+    if (teaAvatarMatch && (req.method === "GET" || req.method === "HEAD")) {
+      const avatarBytes = readTeaAvatarAsset(teaAvatarMatch[1]!);
+      if (!avatarBytes) {
+        sendError(res, 404, "not_found", "not found");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "image/webp",
+        "Content-Length": avatarBytes.length,
+        "Cache-Control": "public, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(req.method === "HEAD" ? undefined : avatarBytes);
       return;
     }
 
@@ -3037,6 +3058,29 @@ export class Relay {
         sendJson(res, 200, { peer });
         return;
       }
+      if (peerMatch && req.method === "DELETE") {
+        const peerId = decodeURIComponent(peerMatch[1]!);
+        const caller = this.tea.requireBoundIdentity(auth.id);
+        const removed = this.tea.removePeer(auth.id, peerId);
+        // Push peer_removed to caller's devices (removing peerId) and peer's devices (removing caller.identityId).
+        const callerDevices = this.tea.devicesForIdentities([caller.identityId]);
+        const peerDevices = this.tea.devicesForIdentities([peerId]);
+        this.sendToViewerDevices(callerDevices, {
+          type: "tea_event",
+          event: { kind: "peer_removed", peerIdentityId: peerId, roomId: removed.roomId },
+        });
+        this.sendToViewerDevices(peerDevices, {
+          type: "tea_event",
+          event: { kind: "peer_removed", peerIdentityId: caller.identityId, roomId: removed.roomId },
+        });
+        this.sendToViewerDevices(removed.notifyDevices, {
+          type: "tea_room_update",
+          roomId: removed.roomId,
+          reason: "member_left",
+        });
+        sendJson(res, 200, { ok: true, roomId: removed.roomId });
+        return;
+      }
 
       if (path === "/v1/tea/invites" && req.method === "POST") {
         const body = (await readJson(req, 16 * 1024)) ?? {};
@@ -4147,6 +4191,51 @@ function escapeTeaHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const RELAY_SRC_DIR = dirname(fileURLToPath(import.meta.url));
+const MONOREPO_DESKTOP_ASSETS_DIR = resolve(RELAY_SRC_DIR, "../../desktop/public/assets");
+
+const TEA_AVATAR_ASSET_MAP: Readonly<Record<string, string>> = {
+  "xiaoyang-live": "companions/color-xiaoyang/working.webp",
+  "xiaoyang-color": "companions/color-xiaoyang/working.webp",
+  "xiaoyang-night": "avatars/xiaoyang-night.webp",
+  "kuro-cat": "avatars/kuro-cat.webp",
+  "shiba-dev": "avatars/shiba-dev.webp",
+  "fox-architect": "avatars/fox-architect.webp",
+  "panda-ops": "avatars/panda-ops.webp",
+};
+
+const teaAvatarBufferCache = new Map<string, Buffer>();
+
+function resolveTeaLandingAvatarSlug(rawAvatarId?: string | null): string {
+  const key = (rawAvatarId ?? "").trim().toLowerCase();
+  if (key && Object.hasOwn(TEA_AVATAR_ASSET_MAP, key)) return key;
+  return "xiaoyang-live";
+}
+
+function readTeaAvatarAsset(rawSlug: string): Buffer | null {
+  const slug = rawSlug.trim().toLowerCase();
+  const rel = TEA_AVATAR_ASSET_MAP[slug];
+  if (!rel) return null;
+  const cached = teaAvatarBufferCache.get(slug);
+  if (cached) return cached;
+  const fromWebDist = webAsset(`assets/${rel}`);
+  if (fromWebDist) {
+    teaAvatarBufferCache.set(slug, fromWebDist.body);
+    return fromWebDist.body;
+  }
+  const devPath = resolve(MONOREPO_DESKTOP_ASSETS_DIR, rel);
+  if (existsSync(devPath)) {
+    try {
+      const buf = readFileSync(devPath);
+      teaAvatarBufferCache.set(slug, buf);
+      return buf;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function renderTeaInviteLandingHtml(
   serverUrl: string,
   preview: {
@@ -4156,6 +4245,7 @@ function renderTeaInviteLandingHtml(
     expiresAt: number;
     creator: {
       displayName: string;
+      avatarId?: string;
       statusText?: string;
       specialties?: string[];
       bio?: string;
@@ -4163,16 +4253,22 @@ function renderTeaInviteLandingHtml(
   },
 ): string {
   const safeName = escapeTeaHtml(preview.creator.displayName);
-  const monogram = escapeTeaHtml([...preview.creator.displayName.trim()][0] ?? "茶");
   const safeToken = encodeURIComponent(preview.token);
+  const baseServer = serverUrl.replace(/\/+$/, "");
   const deepBase = `herdrpocket://tea/invite/${safeToken}`;
-  const webBase = `${serverUrl.replace(/\/+$/, "")}/?teaInvite=${safeToken}`;
+  const webBase = `${baseServer}/?teaInvite=${safeToken}`;
+  const avatarSlug = resolveTeaLandingAvatarSlug(preview.creator.avatarId);
+  const avatarUrl = `../avatar/${encodeURIComponent(avatarSlug)}`;
   const specs = (preview.creator.specialties ?? []).slice(0, 6);
-  const bioLine = preview.creator.bio || preview.creator.statusText || "邀请你和你的小羊加入茶会";
-  const heading =
-    preview.kind === "group" && preview.roomTitle
-      ? `邀请你加入群聊「${escapeTeaHtml(preview.roomTitle)}」`
-      : "邀请你加为茶会好友";
+  const bioLine =
+    preview.creator.bio ||
+    preview.creator.statusText ||
+    "确认后，你们和各自的助理都可以在茶话会里即时互通";
+  const isGroup = preview.kind === "group" && Boolean(preview.roomTitle);
+  const titleHeading = isGroup
+    ? `邀请你加入群聊「${escapeTeaHtml(preview.roomTitle!)}」`
+    : `${safeName} 邀请你加入茶话会`;
+  const bridgeLeft = isGroup ? escapeTeaHtml(preview.roomTitle!) : safeName;
   const specTagsHtml = specs.length
     ? `<div class="specs">${specs.map((s) => `<span class="spec">${escapeTeaHtml(s)}</span>`).join("")}</div>`
     : "";
@@ -4182,47 +4278,47 @@ function renderTeaInviteLandingHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${safeName} 邀请你加入 Herdr Pocket 茶会</title>
+  <title>${safeName} 邀请你加入 Herdr Pocket 茶话会</title>
   <style>
     :root {
       color-scheme: light dark;
-      --bg-0: #fff7fb;
-      --bg-1: #f5f3ff;
-      --bg-2: #fdf2f8;
-      --card-bg: rgba(255, 255, 255, 0.88);
-      --card-border: rgba(219, 39, 119, 0.14);
-      --card-shadow: 0 28px 70px rgba(15, 23, 42, 0.11), 0 4px 18px rgba(219, 39, 119, 0.08);
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f8f9fa;
+      --surface-3: #f1f3f5;
       --ink: #111827;
-      --sub: #4b5563;
-      --muted: #6b7280;
-      --faint: #9ca3af;
-      --rose: #db2777;
-      --rose-2: #f43f5e;
-      --rose-soft: rgba(219, 39, 119, 0.08);
-      --rose-line: rgba(219, 39, 119, 0.22);
-      --surface-2: rgba(244, 244, 245, 0.92);
-      --line: rgba(17, 24, 39, 0.09);
-      --quote-bg: rgba(253, 242, 248, 0.65);
+      --muted: #52525b;
+      --faint: #71717a;
+      --line: rgba(15, 23, 42, 0.09);
+      --line-strong: rgba(15, 23, 42, 0.16);
+      --hairline: rgba(17, 24, 39, 0.12);
+      --primary: #18181b;
+      --primary-hover: #27272a;
+      --on-primary: #ffffff;
+      --grid-dot: rgba(17, 24, 39, 0.06);
+      --pulse-ring: rgba(24, 24, 27, 0.18);
+      --pulse-glow: rgba(24, 24, 27, 0.08);
+      --card-shadow: 0 24px 64px rgba(15, 23, 42, 0.10), 0 4px 16px rgba(15, 23, 42, 0.05);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg-0: #0c0a12;
-        --bg-1: #141022;
-        --bg-2: #1c1020;
-        --card-bg: rgba(24, 21, 33, 0.86);
-        --card-border: rgba(244, 114, 182, 0.2);
-        --card-shadow: 0 32px 80px rgba(0, 0, 0, 0.52), 0 4px 20px rgba(219, 39, 119, 0.16);
-        --ink: #f8fafc;
-        --sub: #cbd5e1;
-        --muted: #94a3b8;
-        --faint: #64748b;
-        --rose: #f472b6;
-        --rose-2: #fb7185;
-        --rose-soft: rgba(244, 114, 182, 0.14);
-        --rose-line: rgba(244, 114, 182, 0.28);
-        --surface-2: rgba(39, 36, 52, 0.9);
-        --line: rgba(255, 255, 255, 0.1);
-        --quote-bg: rgba(244, 114, 182, 0.09);
+        --bg: #09090b;
+        --surface: #111114;
+        --surface-2: #18181c;
+        --surface-3: #222228;
+        --ink: #f4f4f5;
+        --muted: #a1a1aa;
+        --faint: #71717a;
+        --line: rgba(255, 255, 255, 0.08);
+        --line-strong: rgba(255, 255, 255, 0.15);
+        --hairline: rgba(255, 255, 255, 0.12);
+        --primary: #fafafa;
+        --primary-hover: #e4e4e7;
+        --on-primary: #09090b;
+        --grid-dot: rgba(255, 255, 255, 0.06);
+        --pulse-ring: rgba(250, 250, 250, 0.24);
+        --pulse-glow: rgba(250, 250, 250, 0.10);
+        --card-shadow: 0 28px 72px rgba(0, 0, 0, 0.65);
       }
     }
     * { box-sizing: border-box; }
@@ -4231,220 +4327,188 @@ function renderTeaInviteLandingHtml(
       min-height: 100vh;
       display: grid;
       place-items: center;
-      padding: 24px 18px;
+      padding: 24px 16px;
       overflow-x: hidden;
       position: relative;
-      background:
-        radial-gradient(640px 420px at 14% 12%, rgba(244, 114, 182, 0.22), transparent 62%),
-        radial-gradient(560px 440px at 88% 18%, rgba(167, 139, 250, 0.2), transparent 64%),
-        radial-gradient(520px 380px at 50% 94%, rgba(251, 113, 133, 0.15), transparent 65%),
-        linear-gradient(155deg, var(--bg-0) 0%, var(--bg-1) 52%, var(--bg-2) 100%);
+      background-color: var(--bg);
       color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
       -webkit-font-smoothing: antialiased;
     }
     .aura {
       position: fixed;
-      inset: -12%;
+      inset: 0;
       pointer-events: none;
-      background:
-        radial-gradient(circle at 28% 28%, rgba(219, 39, 119, 0.14), transparent 36%),
-        radial-gradient(circle at 74% 68%, rgba(129, 140, 248, 0.14), transparent 40%);
-      filter: blur(42px);
-      animation: auraDrift 11s ease-in-out infinite alternate;
-    }
-    @keyframes auraDrift {
-      0% { transform: translate3d(-1.5%, -1%, 0) scale(1); }
-      100% { transform: translate3d(1.5%, 1.5%, 0) scale(1.06); }
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
     }
     .card {
       position: relative;
       z-index: 1;
       width: 100%;
-      max-width: 432px;
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 28px;
-      padding: 28px 26px 24px;
+      max-width: 404px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-radius: 20px;
+      padding: 26px 24px 22px;
       box-shadow: var(--card-shadow);
-      backdrop-filter: blur(24px) saturate(150%);
-      -webkit-backdrop-filter: blur(24px) saturate(150%);
       text-align: center;
-      overflow: hidden;
-      animation: cardSpringIn 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    }
-    .card::before {
-      content: "";
-      position: absolute;
-      inset: 0 0 auto 0;
-      height: 3px;
-      background: linear-gradient(90deg, transparent, var(--rose), var(--rose-2), #a78bfa, transparent);
-      opacity: 0.85;
-    }
-    @keyframes cardSpringIn {
-      from { opacity: 0; transform: translateY(18px) scale(0.965); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
     }
     .brand-pill {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      padding: 5px 12px 5px 8px;
+      gap: 6px;
+      padding: 3px 10px;
       border-radius: 999px;
-      background: var(--rose-soft);
-      border: 1px solid var(--rose-line);
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--rose);
-      letter-spacing: 0.02em;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--muted);
+      letter-spacing: 0.01em;
     }
     .brand-dot {
-      width: 7px;
-      height: 7px;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
-      background: var(--rose);
-      box-shadow: 0 0 0 0 rgba(219, 39, 119, 0.5);
-      animation: dotPulse 2.2s ease-out infinite;
+      background: var(--ink);
     }
-    @keyframes dotPulse {
-      0% { box-shadow: 0 0 0 0 rgba(219, 39, 119, 0.48); }
-      70% { box-shadow: 0 0 0 8px rgba(219, 39, 119, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(219, 39, 119, 0); }
-    }
-    /* Two-assistant luminous connection bridge */
-    .bridge {
+    .orbit-stage {
+      position: relative;
+      height: 124px;
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 14px;
-      margin: 22px auto 16px;
+      margin: 14px auto 12px;
     }
-    .medallion-wrap {
+    .orbit-ring {
+      position: absolute;
+      border-radius: 50%;
+      border: 1px dashed var(--hairline);
+      pointer-events: none;
+    }
+    .orbit-ring.r1 {
+      width: 108px;
+      height: 108px;
+      border-color: var(--line-strong);
+      animation: teaOrbitSpin 18s linear infinite;
+    }
+    .orbit-ring.r1::before {
+      content: "";
+      position: absolute;
+      top: -3px;
+      left: 50%;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--ink);
+      box-shadow: 0 0 8px var(--pulse-ring);
+    }
+    .orbit-ring.r2 {
+      width: 146px;
+      height: 146px;
+      opacity: 0.65;
+      animation: teaOrbitSpinRev 28s linear infinite;
+    }
+    .orbit-ring.r2::before {
+      content: "";
+      position: absolute;
+      bottom: -2.5px;
+      left: 50%;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    @keyframes teaOrbitSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes teaOrbitSpinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+    .av-btn {
       position: relative;
+      z-index: 2;
       width: 76px;
       height: 76px;
-      display: grid;
-      place-items: center;
-    }
-    .medallion-ring {
-      position: absolute;
-      inset: -4px;
-      border-radius: 26px;
-      background: conic-gradient(from 0deg, var(--rose), #fb7185, #a78bfa, var(--rose));
-      opacity: 0.42;
-      animation: ringSpin 9s linear infinite;
-    }
-    .medallion-ring.is-peer {
-      animation-direction: reverse;
-      opacity: 0.24;
-    }
-    @keyframes ringSpin {
-      from { transform: rotate(0deg); }
-      to { transform: rotate(360deg); }
-    }
-    .avatar {
-      position: relative;
-      z-index: 1;
-      width: 72px;
-      height: 72px;
-      border-radius: 24px;
+      border-radius: 50%;
+      border: 1.5px solid var(--hairline);
       background: #ffffff;
-      border: 2px solid #ffffff;
-      box-shadow: 0 10px 24px rgba(219, 39, 119, 0.16);
-      color: #db2777;
-      font-size: 28px;
-      font-weight: 800;
-      display: grid;
-      place-items: center;
-      overflow: hidden;
+      padding: 2px;
+      cursor: pointer;
+      box-shadow: 0 0 0 0 var(--pulse-ring);
+      animation: teaAvatarPulse 3.2s ease-in-out infinite;
+      transition: transform 180ms ease;
     }
-    .avatar.is-you {
-      background: linear-gradient(145deg, #fff1f2, #ffffff);
-      color: #be185d;
-      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+    .av-btn:hover { transform: scale(1.04); }
+    .av-btn.is-flash { animation: teaAvatarFlash 520ms ease; }
+    .av-btn img {
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      object-fit: cover;
+      display: block;
+      background: #ffffff;
     }
-    .avatar-caption {
-      position: absolute;
-      bottom: -8px;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 2;
-      padding: 1px 7px;
-      border-radius: 999px;
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      font-size: 10px;
-      font-weight: 700;
-      color: var(--sub);
-      white-space: nowrap;
-      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+    @keyframes teaAvatarPulse {
+      0%, 100% { box-shadow: 0 0 0 0 var(--pulse-ring), 0 0 22px var(--pulse-glow); }
+      50% { box-shadow: 0 0 0 9px transparent, 0 0 30px var(--pulse-ring); }
+    }
+    @keyframes teaAvatarFlash {
+      0% { box-shadow: 0 0 0 0 var(--ink); transform: scale(1); }
+      45% { box-shadow: 0 0 0 14px transparent; transform: scale(1.06); }
+      100% { box-shadow: 0 0 0 0 transparent; transform: scale(1); }
     }
     .beam {
-      position: relative;
-      width: 76px;
-      height: 24px;
       display: flex;
       align-items: center;
       justify-content: center;
-    }
-    .beam-track {
-      width: 100%;
-      height: 2px;
-      border-radius: 999px;
-      background: linear-gradient(90deg, rgba(219, 39, 119, 0.18), rgba(219, 39, 119, 0.55), rgba(167, 139, 250, 0.25));
-      position: relative;
-      overflow: hidden;
-    }
-    .beam-spark {
-      position: absolute;
-      top: -2px;
-      left: -24px;
-      width: 28px;
-      height: 6px;
-      border-radius: 999px;
-      background: linear-gradient(90deg, transparent, var(--rose), #ffffff);
-      animation: beamFlow 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-    }
-    @keyframes beamFlow {
-      0% { transform: translateX(0); opacity: 0; }
-      20% { opacity: 1; }
-      80% { opacity: 1; }
-      100% { transform: translateX(102px); opacity: 0; }
+      gap: 10px;
+      margin: 0 auto 14px;
+      width: 228px;
+      max-width: 100%;
     }
     .beam-node {
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--muted);
+      white-space: nowrap;
+      max-width: 86px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .beam-line {
+      position: relative;
+      flex: 1;
+      height: 1px;
+      background: var(--hairline);
+      overflow: hidden;
+    }
+    .beam-line::after {
+      content: "";
       position: absolute;
-      width: 24px;
-      height: 24px;
+      top: -1px;
+      left: -35%;
+      width: 35%;
+      height: 3px;
       border-radius: 999px;
-      background: #ffffff;
-      border: 1px solid var(--rose-line);
-      box-shadow: 0 4px 12px rgba(219, 39, 119, 0.18);
-      display: grid;
-      place-items: center;
-      color: #db2777;
+      background: var(--ink);
+      animation: teaSignalFlow 2.4s ease-in-out infinite;
+    }
+    @keyframes teaSignalFlow {
+      0% { left: -35%; opacity: 0; }
+      25% { opacity: 0.9; }
+      75% { opacity: 0.9; }
+      100% { left: 105%; opacity: 0; }
     }
     h1 {
-      margin: 12px 0 0;
-      font-size: 23px;
-      font-weight: 800;
+      margin: 0;
+      font-size: 18.5px;
+      font-weight: 750;
       letter-spacing: -0.02em;
       color: var(--ink);
+      line-height: 1.35;
     }
     .sub {
       margin: 6px 0 0;
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--rose);
-      line-height: 1.45;
-    }
-    .bio {
-      margin: 14px 0 0;
-      padding: 11px 14px;
-      border-radius: 14px;
-      background: var(--quote-bg);
-      border: 1px solid var(--rose-line);
       font-size: 13px;
-      color: var(--sub);
+      color: var(--muted);
       line-height: 1.55;
     }
     .specs {
@@ -4455,32 +4519,24 @@ function renderTeaInviteLandingHtml(
       margin-top: 14px;
     }
     .spec {
-      padding: 4px 11px;
-      border-radius: 999px;
-      background: var(--rose-soft);
-      border: 1px solid var(--rose-line);
-      color: var(--rose);
-      font-size: 12px;
-      font-weight: 650;
-      animation: chipRise 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    }
-    .spec:nth-child(2) { animation-delay: 50ms; }
-    .spec:nth-child(3) { animation-delay: 100ms; }
-    .spec:nth-child(4) { animation-delay: 150ms; }
-    @keyframes chipRise {
-      from { opacity: 0; transform: translateY(6px) scale(0.95); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
-    .timer-wrap {
-      margin-top: 16px;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 12px;
+      padding: 3px 10px;
       border-radius: 999px;
       background: var(--surface-2);
       border: 1px solid var(--line);
-      font-size: 12px;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .timer-wrap {
+      margin-top: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--muted);
       font-variant-numeric: tabular-nums;
@@ -4488,8 +4544,8 @@ function renderTeaInviteLandingHtml(
     .actions {
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      margin-top: 22px;
+      gap: 8px;
+      margin-top: 18px;
     }
     .actions-secondary {
       display: grid;
@@ -4497,68 +4553,60 @@ function renderTeaInviteLandingHtml(
       gap: 8px;
     }
     .btn {
-      position: relative;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 7px;
+      gap: 6px;
       width: 100%;
-      height: 46px;
-      padding: 0 16px;
-      border-radius: 14px;
-      border: 1px solid transparent;
-      font-size: 14.5px;
-      font-weight: 700;
+      height: 40px;
+      padding: 0 14px;
+      border-radius: 11px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 650;
       text-decoration: none;
       cursor: pointer;
-      overflow: hidden;
-      transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, background-color 140ms ease, border-color 140ms ease;
+      white-space: nowrap;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
     }
-    .btn:active { transform: scale(0.98); }
+    .btn:hover { background: var(--surface-2); border-color: var(--line-strong); }
+    .btn:active { transform: scale(0.985); }
     .btn-primary {
-      background: linear-gradient(135deg, #db2777 0%, #f43f5e 100%);
-      color: #ffffff;
-      box-shadow: 0 10px 24px rgba(219, 39, 119, 0.3);
-    }
-    .btn-primary::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.26) 50%, transparent 75%);
-      transform: translateX(-110%);
-      animation: btnSweep 3.4s ease-in-out infinite;
-    }
-    @keyframes btnSweep {
-      0%, 58% { transform: translateX(-110%); }
-      100% { transform: translateX(110%); }
+      background: var(--primary);
+      color: var(--on-primary);
+      border-color: var(--primary);
     }
     .btn-primary:hover {
-      transform: translateY(-1px);
-      box-shadow: 0 14px 30px rgba(219, 39, 119, 0.38);
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
     }
     .btn-soft {
-      height: 41px;
-      font-size: 13px;
-      font-weight: 650;
+      height: 36px;
+      font-size: 12.5px;
       background: var(--surface-2);
-      color: var(--ink);
       border-color: var(--line);
     }
-    .btn-soft:hover { border-color: var(--rose-line); }
     .btn-ghost {
-      height: 41px;
-      font-size: 13px;
-      font-weight: 650;
-      background: transparent;
-      color: var(--sub);
+      height: 36px;
+      font-size: 12.5px;
+      background: var(--surface);
+      color: var(--muted);
       border-color: var(--line);
     }
-    .btn-ghost:hover { background: var(--surface-2); color: var(--ink); }
+    .btn-ghost:hover { color: var(--ink); }
     .hint {
-      margin-top: 14px;
-      font-size: 12px;
-      color: var(--muted);
-      line-height: 1.55;
+      margin-top: 12px;
+      font-size: 11.5px;
+      color: var(--faint);
+      line-height: 1.5;
+    }
+    html[data-app-focused="false"] *,
+    html[data-app-focused="false"] *::before,
+    html[data-app-focused="false"] *::after {
+      animation: none !important;
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -4567,51 +4615,35 @@ function renderTeaInviteLandingHtml(
 </head>
 <body>
   <div class="aura" aria-hidden="true"></div>
-  <main class="card">
-    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket 茶会邀请</div>
-    <div class="bridge" aria-hidden="true">
-      <div class="medallion-wrap">
-        <div class="medallion-ring"></div>
-        <div class="avatar">${monogram}</div>
-        <span class="avatar-caption">${safeName}</span>
-      </div>
-      <div class="beam">
-        <div class="beam-track"><div class="beam-spark"></div></div>
-        <div class="beam-node">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-        </div>
-      </div>
-      <div class="medallion-wrap">
-        <div class="medallion-ring is-peer"></div>
-        <div class="avatar is-you">
-          <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-            <circle cx="18" cy="18" r="14" fill="#fff1f2" stroke="#f472b6" stroke-width="1.6"/>
-            <path d="M11 16c0-4.2 3.1-7.2 7-7.2s7 3 7 7.2c0 4.3-3.1 7.8-7 7.8s-7-3.5-7-7.8Z" fill="#ffffff" stroke="#18181b" stroke-width="1.7"/>
-            <circle cx="15.2" cy="16.4" r="1.35" fill="#18181b"/>
-            <circle cx="20.8" cy="16.4" r="1.35" fill="#18181b"/>
-            <path d="M16.2 19.6c.55.65 1.15.95 1.8.95s1.25-.3 1.8-.95" stroke="#db2777" stroke-width="1.5" stroke-linecap="round"/>
-            <path d="M9.6 13.5c-1.4.4-2.1 1.7-1.6 3.1.4 1.1 1.6 1.5 2.7 1.1M26.4 13.5c1.4.4 2.1 1.7 1.6 3.1-.4 1.1-1.6 1.5-2.7 1.1" stroke="#18181b" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-        </div>
-        <span class="avatar-caption">你的小羊</span>
-      </div>
+  <main class="card" data-testid="tea-invite-landing-card">
+    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 茶话会</div>
+    <div class="orbit-stage">
+      <div class="orbit-ring r2" aria-hidden="true"></div>
+      <div class="orbit-ring r1" aria-hidden="true"></div>
+      <button type="button" class="av-btn" id="btn-avatar-pulse" title="点击触发头像光晕脉冲" aria-label="${safeName} 的动态头像">
+        <img src="${escapeTeaHtml(avatarUrl)}" alt="${safeName} 动态头像" />
+      </button>
     </div>
-    <h1>${safeName}</h1>
-    <p class="sub">${heading}</p>
-    <p class="bio">${escapeTeaHtml(bioLine)}</p>
+    <div class="beam" aria-hidden="true">
+      <span class="beam-node">${bridgeLeft}</span>
+      <span class="beam-line"></span>
+      <span class="beam-node">你的助理</span>
+    </div>
+    <h1>${titleHeading}</h1>
+    <p class="sub">${escapeTeaHtml(bioLine)}</p>
     ${specTagsHtml}
     <div class="timer-wrap">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
       <span id="tea-countdown" data-expires="${preview.expiresAt}">单次有效 · 正在计算剩余时间…</span>
     </div>
     <div class="actions">
       <a class="btn btn-primary" id="btn-open-app" href="${escapeTeaHtml(deepBase)}">打开 Herdr Pocket 添加好友</a>
       <div class="actions-secondary">
         <a class="btn btn-soft" id="btn-open-web" href="${escapeTeaHtml(webBase)}">在网页版打开</a>
-        <button class="btn btn-ghost" id="btn-copy-link" type="button">复制邀请链接</button>
+        <button class="btn btn-ghost" id="btn-copy-link" type="button">复制链接</button>
       </div>
     </div>
-    <div class="hint" id="copy-status">打开应用后会弹出好友确认卡片，确认后两只小羊即可互相交流与请教。</div>
+    <div class="hint" id="copy-status">打开应用后会弹出确认添加好友卡片，桌面端与手机端均可直接唤起。</div>
   </main>
   <script>
     (function () {
@@ -4621,16 +4653,34 @@ function renderTeaInviteLandingHtml(
       var appBtn = document.getElementById("btn-open-app");
       var webBtn = document.getElementById("btn-open-web");
       var copyBtn = document.getElementById("btn-copy-link");
+      var avBtn = document.getElementById("btn-avatar-pulse");
       var statusEl = document.getElementById("copy-status");
       var cdEl = document.getElementById("tea-countdown");
       if (appBtn) appBtn.setAttribute("href", appLink);
       if (webBtn) webBtn.setAttribute("href", webLink);
+      function syncFocus() {
+        var active = !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+        document.documentElement.setAttribute("data-app-focused", active ? "true" : "false");
+      }
+      syncFocus();
+      document.addEventListener("visibilitychange", syncFocus);
+      window.addEventListener("focus", syncFocus);
+      window.addEventListener("blur", syncFocus);
+      if (avBtn) {
+        avBtn.addEventListener("click", function () {
+          avBtn.classList.remove("is-flash");
+          void avBtn.offsetWidth;
+          avBtn.classList.add("is-flash");
+        });
+      }
       var expiresAt = Number(cdEl && cdEl.getAttribute("data-expires")) || 0;
+      var cdTimer = null;
       function updateCountdown() {
         if (!cdEl || !expiresAt) return;
         var remain = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
         if (remain <= 0) {
           cdEl.textContent = "该邀请链接已过期，请联系好友重新发送";
+          if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
           return;
         }
         var m = String(Math.floor(remain / 60)).padStart(2, "0");
@@ -4638,7 +4688,9 @@ function renderTeaInviteLandingHtml(
         cdEl.textContent = "单次有效 · 剩余 " + m + ":" + s;
       }
       updateCountdown();
-      setInterval(updateCountdown, 1000);
+      if (expiresAt > Date.now()) {
+        cdTimer = setInterval(updateCountdown, 1000);
+      }
       if (copyBtn) {
         copyBtn.addEventListener("click", function () {
           var full = window.location.href;
@@ -4675,8 +4727,29 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>邀请链接已失效 · Herdr Pocket 茶会</title>
+  <title>邀请链接已失效 · Herdr Pocket 茶话会</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --ink: #111827;
+      --muted: #52525b;
+      --hairline: rgba(17, 24, 39, 0.12);
+      --primary: #18181b;
+      --on-primary: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #09090b;
+        --surface: #111114;
+        --ink: #f4f4f5;
+        --muted: #a1a1aa;
+        --hairline: rgba(255, 255, 255, 0.12);
+        --primary: #fafafa;
+        --on-primary: #09090b;
+      }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -4684,34 +4757,34 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
       display: grid;
       place-items: center;
       padding: 20px;
-      background: #f8f9fb;
-      color: #18181b;
+      background: var(--bg);
+      color: var(--ink);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
     }
     .card {
       width: 100%;
       max-width: 380px;
-      background: #ffffff;
-      border: 1px solid #eceef2;
-      border-radius: 22px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-radius: 20px;
       padding: 28px 24px;
       text-align: center;
-      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.06);
+      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
     }
-    h1 { margin: 0 0 8px; font-size: 18px; }
-    p { margin: 0 0 20px; font-size: 13.5px; color: #71717a; line-height: 1.55; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 750; }
+    p { margin: 0 0 20px; font-size: 13.5px; color: var(--muted); line-height: 1.55; }
     a {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      height: 42px;
+      height: 40px;
       padding: 0 20px;
-      border-radius: 12px;
-      background: #db2777;
-      color: #ffffff;
+      border-radius: 11px;
+      background: var(--primary);
+      color: var(--on-primary);
       text-decoration: none;
       font-weight: 650;
-      font-size: 14px;
+      font-size: 13.5px;
     }
   </style>
 </head>
