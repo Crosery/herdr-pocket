@@ -68,6 +68,12 @@ import {
 import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
+import {
+  PocketMonacoEditor,
+  type MonacoInitialCursor,
+  type PocketMonacoEditorHandle,
+} from "../components/PocketMonacoEditor";
+import { IsolatedHtmlPreviewStage } from "../components/IsolatedHtmlPreviewStage";
 import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
@@ -158,16 +164,9 @@ import { openFileTab, openSettingsFrame, openWebTab, shellStore, updateResolvedF
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
 import {
-  createLogicalHistory,
-  extractLogicalPlainTextPaste,
   LARGE_EDITOR_FAST_COPY_CHARS,
   LARGE_EDITOR_VIRTUAL_SELECT_LINES,
-  popLogicalRedo,
-  popLogicalUndo,
-  pushLogicalUndo,
-  runGuardedLogicalCut,
   shouldUseLogicalEditorSelectAll,
-  type LogicalHistoryState,
 } from "../lib/editorLogicalEdit";
 import { logger } from "../lib/log";
 
@@ -175,8 +174,9 @@ type FileTab = { id: string; kind: "file"; agent: string; path: string; title: s
 type WebTab = { id: string; kind: "web"; url: string; title: string; pinned?: boolean };
 type WbTab = FileTab | WebTab;
 
-// Keep named threshold reference visible for editor guardrails.
+// Keep named threshold references visible for editor guardrails.
 void LARGE_EDITOR_VIRTUAL_SELECT_LINES;
+void LARGE_EDITOR_FAST_COPY_CHARS;
 
 interface WorkbenchState {
   tabs: WbTab[];
@@ -2328,6 +2328,7 @@ export function FileViewer({
   onHeadState?: (s: FileViewerHeadState) => void;
 }) {
   const toast = useToast();
+  const windowHidden = useWindowHidden();
   const [data, setData] = useState<ReadResult | null>(null);
   const [text, setText] = useState("");
   const [textComplete, setTextComplete] = useState(false);
@@ -2341,41 +2342,22 @@ export function FileViewer({
   const mtimeSourceRef = useRef<"rpc" | "local">("rpc");
   const lastFullTextRef = useRef("");
   const savingRef = useRef(false);
-  const editorRef = useRef<HTMLTextAreaElement | null>(null);
-  const editorGutterRef = useRef<HTMLPreElement | null>(null);
-  const editorMountedRef = useRef(true);
-  const editorTabKey = `${tab.absPath || tab.path}`;
-  const editorTabKeyRef = useRef(editorTabKey);
-  editorTabKeyRef.current = editorTabKey;
+  const editorRef = useRef<PocketMonacoEditorHandle | null>(null);
+  const [initialEditCursor, setInitialEditCursor] = useState<MonacoInitialCursor | null>(null);
+  const pendingInitialCursorRef = useRef<MonacoInitialCursor | null>(null);
   const editingStateRef = useRef(false);
   editingStateRef.current = editing;
-  const draftStateRef = useRef("");
-  draftStateRef.current = draft;
-  const logicalCutGenRef = useRef(0);
-  const logicalHistoryRef = useRef<LogicalHistoryState>(createLogicalHistory());
   const [editorAllSelected, setEditorAllSelected] = useState(false);
-  const editorAllSelectedRef = useRef(false);
-  editorAllSelectedRef.current = editorAllSelected;
-  useEffect(() => {
-    editorMountedRef.current = true;
-    return () => {
-      editorMountedRef.current = false;
-      logicalCutGenRef.current += 1;
-    };
-  }, []);
   useEffect(() => {
     setEditorAllSelected(false);
-    logicalCutGenRef.current += 1;
-    logicalHistoryRef.current = createLogicalHistory();
-  }, [editing, tab.absPath, tab.path]);
-
-  const applyLogicalDraftMutation = useCallback((before: string, after: string) => {
-    logicalCutGenRef.current += 1;
-    logicalHistoryRef.current = pushLogicalUndo(logicalHistoryRef.current, before, after);
-    draftStateRef.current = after;
-    setDraft(after);
-    setEditorAllSelected(false);
-  }, []);
+    setInitialEditCursor(null);
+  }, [tab.absPath, tab.path]);
+  useEffect(() => {
+    if (!editing) {
+      setEditorAllSelected(false);
+      setInitialEditCursor(null);
+    }
+  }, [editing]);
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const mdContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingExitPreviewRef = useRef<boolean | null>(null);
@@ -2387,7 +2369,6 @@ export function FileViewer({
   const [mdFindState, setMdFindState] = useState<{ count: number; error?: string }>({ count: 0 });
   const [mdHighlightRects, setMdHighlightRects] = useState<ViewerMdHighlightRect[]>([]);
   const mdRangesRef = useRef<Array<{ node: Text; start: number; end: number }>>([]);
-  const lastEditorMatchRef = useRef<{ start: number; end: number } | null>(null);
   const viewerFindOpenRef = useRef(viewerFindOpen);
   viewerFindOpenRef.current = viewerFindOpen;
   const [loadWarning, setLoadWarning] = useState<{
@@ -2671,6 +2652,7 @@ export function FileViewer({
         agent: agentKey, path: tab.absPath || tab.path, cwd: agentCwd,
       }) : undefined,
       fallbackBundleOnLocalMiss: Boolean(agentDeviceId && agentKey),
+      fastFailLocalMissing: isLocalOwner,
       onLocalError: (err) => {
         logger.warn("files", "htmlPreview.local.failed", {
           path: localTargetPath,
@@ -3235,39 +3217,63 @@ export function FileViewer({
   const canRequestEdit = Boolean(deferSource && !data && agentKey && agentDeviceId && activeHtml &&
     (fileSize == null || fileSize <= FILES_LIMITS.writeMax));
   const canEdit = editability.canEdit || canRequestEdit;
+  const startEditWithCursor = useCallback(
+    (cursor: MonacoInitialCursor | null) => {
+      if (canRequestEdit) {
+        pendingInitialCursorRef.current = cursor;
+        setEditRequestedFor(htmlKey);
+        setPreview(false);
+        return;
+      }
+      if (!editability.canEdit) {
+        if (editability.reason) toast(editability.reason, true);
+        return;
+      }
+      setDraft(text);
+      setInitialEditCursor(cursor);
+      setEditing(true);
+      setConflictOpen(false);
+      setDiscardOpen(false);
+      pendingExitPreviewRef.current = null;
+      requestAnimationFrame(() => {
+        if (cursor) {
+          editorRef.current?.setPositionAndReveal(cursor.lineNumber, cursor.column, cursor.scrollTop);
+        } else {
+          editorRef.current?.focus();
+        }
+      });
+    },
+    [canRequestEdit, editability.canEdit, editability.reason, htmlKey, text, toast],
+  );
+
   const startEdit = useCallback(() => {
-    if (canRequestEdit) {
-      setEditRequestedFor(htmlKey);
-      setPreview(false);
-      return;
-    }
-    if (!editability.canEdit) {
-      if (editability.reason) toast(editability.reason, true);
-      return;
-    }
-    setDraft(text);
-    setEditing(true);
-    setConflictOpen(false);
-    setDiscardOpen(false);
-    pendingExitPreviewRef.current = null;
-    requestAnimationFrame(() => {
-      editorRef.current?.focus();
-    });
-  }, [canRequestEdit, editability.canEdit, editability.reason, htmlKey, text, toast]);
+    startEditWithCursor(null);
+  }, [startEditWithCursor]);
+
+  const handleDoubleClickCodeLine = useCallback(
+    (cursor: MonacoInitialCursor) => {
+      startEditWithCursor(cursor);
+    },
+    [startEditWithCursor],
+  );
 
   useEffect(() => {
     if (!editRequestedFor) return;
     if (editRequestedFor !== htmlKey || preview || error) {
       setEditRequestedFor(null);
+      pendingInitialCursorRef.current = null;
     } else if (data) {
+      const nextCursor = pendingInitialCursorRef.current;
+      pendingInitialCursorRef.current = null;
       setEditRequestedFor(null);
-      startEdit(); // Re-check eligibility against the actual, complete source.
+      startEditWithCursor(nextCursor); // Re-check eligibility against the actual, complete source.
     }
-  }, [data, editRequestedFor, error, htmlKey, preview, startEdit]);
+  }, [data, editRequestedFor, error, htmlKey, preview, startEditWithCursor]);
 
   const commitDiscardExit = useCallback(() => {
     setDiscardOpen(false);
     setEditing(false);
+    setInitialEditCursor(null);
     setDraft(text);
     const pendingPreview = pendingExitPreviewRef.current;
     pendingExitPreviewRef.current = null;
@@ -3282,12 +3288,14 @@ export function FileViewer({
       return;
     }
     setEditing(false);
+    setInitialEditCursor(null);
     setDraft(text);
   }, [dirty, editing, text]);
 
   const requestPreviewMode = useCallback(
     (nextPreview: boolean) => {
       setEditRequestedFor(null);
+      pendingInitialCursorRef.current = null;
       if (editing) {
         if (dirty) {
           pendingExitPreviewRef.current = nextPreview;
@@ -3295,6 +3303,7 @@ export function FileViewer({
           return;
         }
         setEditing(false);
+        setInitialEditCursor(null);
         setDraft(text);
       }
       setPreview(nextPreview);
@@ -3407,165 +3416,6 @@ export function FileViewer({
       setReloadingConflict(false);
     }
   }, [read, reloadingConflict, toast]);
-
-  const handleEditorKeyDown = useCallback(
-    (ev: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      const el = ev.currentTarget;
-      const mod = ev.metaKey || ev.ctrlKey;
-      const lowerKey = ev.key.toLowerCase();
-
-      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "s") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (dirty && !saving) void saveEdit(false);
-        return;
-      }
-
-      // Large multi-line HTML/code files trigger O(N^2) line-box selection layout/paint in
-      // WebKit & Chromium (~5s freeze at 500 KiB) if native Cmd+A paints DOM selection rects.
-      // Track logical select-all in O(1) and copy directly from the raw string on Cmd+C.
-      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "a") {
-        if (shouldUseLogicalEditorSelectAll(el.value)) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if ((el.selectionEnd ?? 0) !== (el.selectionStart ?? 0)) {
-            const caret = el.selectionStart ?? 0;
-            el.setSelectionRange(caret, caret);
-          }
-          setEditorAllSelected(true);
-          return;
-        }
-      }
-
-      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "c") {
-        if (editorAllSelectedRef.current) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          void copyToClipboard(el.value).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
-          return;
-        }
-        const start = el.selectionStart ?? 0;
-        const end = el.selectionEnd ?? 0;
-        if (end - start >= LARGE_EDITOR_FAST_COPY_CHARS) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          void copyToClipboard(el.value.slice(start, end)).then((ok) => toast(ok ? "已复制选中源码" : "复制失败", !ok));
-          return;
-        }
-      }
-
-      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "z") {
-        const res = popLogicalUndo(logicalHistoryRef.current, el.value);
-        if (res.matched) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          logicalCutGenRef.current += 1;
-          logicalHistoryRef.current = res.history;
-          draftStateRef.current = res.nextDraft;
-          setDraft(res.nextDraft);
-          setEditorAllSelected(false);
-          return;
-        }
-      }
-
-      if (mod && !ev.altKey && ((ev.shiftKey && lowerKey === "z") || (!ev.shiftKey && lowerKey === "y"))) {
-        const res = popLogicalRedo(logicalHistoryRef.current, el.value);
-        if (res.matched) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          logicalCutGenRef.current += 1;
-          logicalHistoryRef.current = res.history;
-          draftStateRef.current = res.nextDraft;
-          setDraft(res.nextDraft);
-          setEditorAllSelected(false);
-          return;
-        }
-      }
-
-      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "x" && editorAllSelectedRef.current) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const snapshot = el.value;
-        const cutGen = ++logicalCutGenRef.current;
-        const cutTabKey = editorTabKeyRef.current;
-        void runGuardedLogicalCut({
-          snapshot,
-          cutGen,
-          tabKey: cutTabKey,
-          writeClipboard: copyToClipboard,
-          isStillMounted: () => editorMountedRef.current,
-          isStillEditingSameTab: (key) => editingStateRef.current && editorTabKeyRef.current === key,
-          getCurrentGen: () => logicalCutGenRef.current,
-          getCurrentDraft: () => draftStateRef.current,
-          applyCut: (snap) => {
-            applyLogicalDraftMutation(snap, "");
-          },
-        }).then((outcome) => {
-          if (outcome === "cut") {
-            toast("已剪切全部源码");
-          } else if (outcome === "copy_failed") {
-            toast("复制失败，已保留原内容", true);
-          } else if (outcome === "stale_gen" || outcome === "stale_draft") {
-            toast("已复制原内容（编辑区已变更，未清空）");
-          }
-        });
-        return;
-      }
-
-      if (editorAllSelectedRef.current) {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          setEditorAllSelected(false);
-          return;
-        }
-        if (ev.key === "Backspace" || ev.key === "Delete") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          applyLogicalDraftMutation(el.value, "");
-          return;
-        }
-        if (!mod && !ev.altKey && !ev.nativeEvent.isComposing && ev.key.length === 1) {
-          ev.preventDefault();
-          applyLogicalDraftMutation(el.value, ev.key);
-          return;
-        }
-        if (
-          ev.key.startsWith("Arrow") ||
-          ev.key === "Home" ||
-          ev.key === "End" ||
-          ev.key === "PageUp" ||
-          ev.key === "PageDown"
-        ) {
-          setEditorAllSelected(false);
-        }
-      }
-
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (viewerFindOpenRef.current) {
-          setViewerFindOpen(false);
-          return;
-        }
-        cancelEdit();
-        return;
-      }
-      if (ev.key === "Tab") {
-        ev.preventDefault();
-        const applied = applyEditorTabIndent(el.value, el.selectionStart, el.selectionEnd, ev.shiftKey);
-        logicalCutGenRef.current += 1;
-        setEditorAllSelected(false);
-        setDraft(applied.value);
-        requestAnimationFrame(() => {
-          if (editorRef.current) {
-            editorRef.current.setSelectionRange(applied.selectionStart, applied.selectionEnd);
-          }
-        });
-      }
-    },
-    [applyLogicalDraftMutation, cancelEdit, dirty, saveEdit, saving, toast],
-  );
 
   const saveEditNoForce = useCallback(() => {
     void saveEdit(false);
@@ -3793,12 +3643,6 @@ export function FileViewer({
 
   const draftLineCount = useMemo(() => (editing ? draft.split("\n").length : 0), [draft, editing]);
   const draftByteSize = useMemo(() => (editing ? utf8ByteLength(draft) : 0), [draft, editing]);
-  const editorLineNumbers = useMemo(() => {
-    if (!editing) return "";
-    const out: string[] = [];
-    for (let i = 1; i <= draftLineCount; i += 1) out.push(String(i));
-    return out.join("\n");
-  }, [draftLineCount, editing]);
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
   const preferredLocalMedia = (isVideoExt || isAudioExt) ? (localHttpMediaUrl || localStreamUrl) : localStreamUrl;
@@ -3843,75 +3687,15 @@ export function FileViewer({
   const supportsViewerFind = editing || isMarkdownPreviewActive;
 
   useEffect(() => {
-    if (!supportsViewerFind && viewerFindOpen) {
+    if ((!isMarkdownPreviewActive || editing) && viewerFindOpen) {
       setViewerFindOpen(false);
     }
-  }, [supportsViewerFind, viewerFindOpen]);
-
-  // Editor-mode in-file search over `draft`.
-  const editorFindResult = useMemo(() => {
-    if (!viewerFindOpen || !editing || !viewerFindQuery) {
-      return { matches: [] as Array<{ start: number; end: number }>, error: undefined as string | undefined };
-    }
-    const compiled = buildSafeSearchMatcher(viewerFindQuery, viewerFindOptions);
-    if (compiled.error) {
-      return { matches: [] as Array<{ start: number; end: number }>, error: compiled.error };
-    }
-    if (!compiled.regex) {
-      return { matches: [] as Array<{ start: number; end: number }>, error: undefined };
-    }
-    const hits: Array<{ start: number; end: number }> = [];
-    compiled.regex.lastIndex = 0;
-    while (hits.length < MAX_VIEWER_FIND_MATCHES) {
-      const m = compiled.regex.exec(draft);
-      if (!m) break;
-      const len = m[0].length;
-      if (len === 0) {
-        compiled.regex.lastIndex += 1;
-        if (compiled.regex.lastIndex > draft.length) break;
-        continue;
-      }
-      hits.push({ start: m.index, end: m.index + len });
-    }
-    return { matches: hits, error: undefined };
-  }, [draft, editing, viewerFindOpen, viewerFindOptions, viewerFindQuery]);
+  }, [editing, isMarkdownPreviewActive, viewerFindOpen]);
 
   // Reset match index whenever query, options, or active find mode change.
   useEffect(() => {
     setViewerFindIdx(0);
-  }, [editing, isMarkdownPreviewActive, viewerFindOptions, viewerFindQuery]);
-
-  // Scroll the editor textarea (and synced gutter) to the active match without stealing FindBar focus.
-  useEffect(() => {
-    if (!viewerFindOpen || !editing) {
-      lastEditorMatchRef.current = null;
-      return;
-    }
-    const count = editorFindResult.matches.length;
-    if (count === 0) {
-      lastEditorMatchRef.current = null;
-      return;
-    }
-    const clampedIdx = ((viewerFindIdx % count) + count) % count;
-    const hit = editorFindResult.matches[clampedIdx]!;
-    lastEditorMatchRef.current = hit;
-    const ta = editorRef.current;
-    if (!ta) return;
-    let lineIndex = 0;
-    for (let i = 0; i < hit.start && i < draft.length; i += 1) {
-      if (draft.charCodeAt(i) === 10) lineIndex += 1;
-    }
-    const computedLh =
-      typeof window !== "undefined" && typeof window.getComputedStyle === "function"
-        ? Number.parseFloat(window.getComputedStyle(ta).lineHeight)
-        : Number.NaN;
-    const lineHeight = Number.isFinite(computedLh) && computedLh > 0 ? computedLh : DEFAULT_EDITOR_LINE_HEIGHT_PX;
-    const targetTop = Math.max(0, Math.round(lineIndex * lineHeight - (ta.clientHeight || 300) * 0.4));
-    ta.scrollTop = targetTop;
-    if (editorGutterRef.current) {
-      editorGutterRef.current.scrollTop = targetTop;
-    }
-  }, [draft, editing, editorFindResult.matches, viewerFindIdx, viewerFindOpen]);
+  }, [isMarkdownPreviewActive, viewerFindOptions, viewerFindQuery]);
 
   // Measure non-destructive Range highlight rects over Markdown preview DOM (zero React DOM mutation).
   const syncMarkdownHighlights = useCallback((shouldScrollActive: boolean) => {
@@ -4026,8 +3810,8 @@ export function FileViewer({
     return () => ro.disconnect();
   }, [isMarkdownPreviewActive, mdFindState.count, syncMarkdownHighlights, text, viewerFindOpen, viewerFindOptions, viewerFindQuery]);
 
-  const activeViewerFindCount = editing ? editorFindResult.matches.length : mdFindState.count;
-  const activeViewerFindError = editing ? editorFindResult.error : mdFindState.error;
+  const activeViewerFindCount = mdFindState.count;
+  const activeViewerFindError = mdFindState.error;
 
   const stepViewerFindMatch = useCallback(
     (delta: 1 | -1) => {
@@ -4038,17 +3822,8 @@ export function FileViewer({
   );
 
   const handleCloseViewerFind = useCallback(() => {
-    const pendingHit = editing ? lastEditorMatchRef.current : null;
     setViewerFindOpen(false);
-    if (pendingHit && editorRef.current) {
-      requestAnimationFrame(() => {
-        const ta = editorRef.current;
-        if (!ta || !ta.isConnected) return;
-        ta.focus();
-        ta.setSelectionRange(pendingHit.start, pendingHit.end);
-      });
-    }
-  }, [editing]);
+  }, []);
 
   const supportsViewerFindRef = useRef(supportsViewerFind);
   supportsViewerFindRef.current = supportsViewerFind;
@@ -4064,6 +3839,12 @@ export function FileViewer({
       if (!detail) return;
       if (!supportsViewerFindRef.current) return;
       if (!isPaneElementActive(viewerRootRef.current)) return;
+      if (editingStateRef.current) {
+        if (detail.action === "open") {
+          editorRef.current?.openFind(detail.seedQuery);
+        }
+        return;
+      }
       if (detail.action === "open") {
         if (detail.seedQuery) setViewerFindQuery(detail.seedQuery);
         setViewerFindOpen(true);
@@ -4474,139 +4255,26 @@ export function FileViewer({
                 </span>
               ) : null}
               <span className="viewer-editor-hint">
-                {platform === "macos" ? "⌘S" : "Ctrl+S"} 保存 · Tab 缩进 · Esc 退出
+                {platform === "macos" ? "⌘S 保存 · ⌘F 查找 · ⌘D 多光标 · F1 命令 · Esc 退出" : "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+D 多光标 · F1 命令 · Esc 退出"}
               </span>
             </div>
-            {viewerFindOpen ? (
-              <div
-                style={{
-                  flex: "none",
-                  display: "flex",
-                  justifyContent: "flex-end",
-                  padding: "6px 12px",
-                  borderBottom: "1px solid var(--divider)",
-                  background: "var(--surface-2)",
-                }}
-              >
-                <PaneFindBar
-                  open={viewerFindOpen}
-                  query={viewerFindQuery}
-                  onQueryChange={setViewerFindQuery}
-                  options={viewerFindOptions}
-                  onOptionsChange={setViewerFindOptions}
-                  matchCount={activeViewerFindCount}
-                  activeIndex={viewerFindIdx}
-                  error={activeViewerFindError}
-                  onNext={() => stepViewerFindMatch(1)}
-                  onPrev={() => stepViewerFindMatch(-1)}
-                  onClose={handleCloseViewerFind}
-                  placeholder="在编辑器中查找…"
-                  focusSeq={viewerFindFocusSeq}
-                />
-              </div>
-            ) : null}
-            <div className="viewer-editor-wrap">
-              <pre ref={editorGutterRef} className="viewer-editor-gutter mono" aria-hidden="true">
-                {editorLineNumbers}
-              </pre>
-              <textarea
-                ref={editorRef}
-                className={`viewer-editor mono${editorAllSelected ? " is-all-selected" : ""}`}
-                data-all-selected={editorAllSelected ? "1" : undefined}
-                value={draft}
-                wrap="off"
-                spellCheck={false}
-                autoCapitalize="off"
-                autoComplete="off"
-                autoCorrect="off"
-                aria-label={`编辑 ${tab.title || tab.path}`}
-                onChange={(ev) => {
-                  logicalCutGenRef.current += 1;
-                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
-                  setDraft(ev.target.value);
-                }}
-                onPointerDown={() => {
-                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
-                }}
-                onBlur={() => {
-                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
-                }}
-                onPaste={(ev) => {
-                  if (!editorAllSelectedRef.current) return;
-                  ev.preventDefault();
-                  const pasted = extractLogicalPlainTextPaste(ev.clipboardData);
-                  if (pasted === null) return;
-                  applyLogicalDraftMutation(ev.currentTarget.value, pasted);
-                }}
-                onCopy={(ev) => {
-                  const el = ev.currentTarget;
-                  const useNativeMacOffload = isTauri() && detectPlatform() === "macos";
-                  if (editorAllSelectedRef.current) {
-                    ev.preventDefault();
-                    if (useNativeMacOffload && el.value.length >= LARGE_EDITOR_FAST_COPY_CHARS) {
-                      void copyToClipboard(el.value).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
-                      return;
-                    }
-                    try {
-                      ev.clipboardData.setData("text/plain", el.value);
-                    } catch {
-                      void copyToClipboard(el.value);
-                    }
-                    return;
-                  }
-                  const start = el.selectionStart ?? 0;
-                  const end = el.selectionEnd ?? 0;
-                  const len = end - start;
-                  // Bypass WKWebView/Chromium synchronous attributed-string copy serialization on large text selections.
-                  if (len >= LARGE_EDITOR_FAST_COPY_CHARS) {
-                    ev.preventDefault();
-                    const slice = el.value.slice(start, end);
-                    if (useNativeMacOffload) {
-                      void copyToClipboard(slice).then((ok) => toast(ok ? "已复制选中源码" : "复制失败", !ok));
-                      return;
-                    }
-                    try {
-                      ev.clipboardData.setData("text/plain", slice);
-                    } catch {
-                      void copyToClipboard(slice);
-                    }
-                  }
-                }}
-                onCut={(ev) => {
-                  if (!editorAllSelectedRef.current) return;
-                  ev.preventDefault();
-                  const el = ev.currentTarget;
-                  const snapshot = el.value;
-                  const cutGen = ++logicalCutGenRef.current;
-                  const cutTabKey = editorTabKeyRef.current;
-                  void runGuardedLogicalCut({
-                    snapshot,
-                    cutGen,
-                    tabKey: cutTabKey,
-                    writeClipboard: copyToClipboard,
-                    isStillMounted: () => editorMountedRef.current,
-                    isStillEditingSameTab: (key) => editingStateRef.current && editorTabKeyRef.current === key,
-                    getCurrentGen: () => logicalCutGenRef.current,
-                    getCurrentDraft: () => draftStateRef.current,
-                    applyCut: (snap) => {
-                      applyLogicalDraftMutation(snap, "");
-                    },
-                  }).then((outcome) => {
-                    if (outcome === "cut") {
-                      toast("已剪切全部源码");
-                    } else if (outcome === "copy_failed") {
-                      toast("复制失败，已保留原内容", true);
-                    }
-                  });
-                }}
-                onScroll={(ev) => {
-                  if (editorGutterRef.current) {
-                    editorGutterRef.current.scrollTop = ev.currentTarget.scrollTop;
-                  }
-                }}
-                onKeyDown={handleEditorKeyDown}
-              />
-            </div>
+            <PocketMonacoEditor
+              ref={editorRef}
+              fileKey={codeViewerKey}
+              filePath={tab.path || tab.title}
+              codeLang={codeLang}
+              value={draft}
+              onChange={setDraft}
+              onSave={() => {
+                if (dirty && !saving) void saveEdit(false);
+              }}
+              onRequestExit={cancelEdit}
+              onAllSelectedChange={setEditorAllSelected}
+              initialCursor={initialEditCursor}
+              dirty={dirty}
+              saving={saving}
+              active={active}
+            />
           </div>
         ) : effectiveMediaSrc && (isVideo || isVideoExt) ? (
           <PocketVideoPlayer
@@ -4805,6 +4473,20 @@ export function FileViewer({
               return <div className="faint" style={{ padding: 16 }}>读取中…</div>;
             }
             if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
+              if (activeHtmlUrl && native.browserSupported()) {
+                return (
+                  <IsolatedHtmlPreviewStage
+                    surfaceId={`file-html:${tab.deviceId ?? "local"}:${tab.absPath ?? tab.path}`}
+                    url={`${activeHtmlUrl}${activeHtmlUrl.includes("#") ? "" : `#r${saveRev}`}`}
+                    title={tab.title || tab.path}
+                    byteSize={htmlDecision.byteSize}
+                    active={active}
+                    hidden={windowHidden}
+                    onViewSource={() => requestPreviewMode(false)}
+                    onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
+                  />
+                );
+              }
               const canOpenIsolated = Boolean(canRevealLocal || (activeHtmlUrl && native.browserSupported()));
               return (
                 <div className="viewer-html-safe-guard" data-testid="html-heavy-safe-preview-card">
@@ -4923,6 +4605,7 @@ export function FileViewer({
             tokenizedLines={renderRichCodeLines ? tokenizedCodeLines : undefined}
             highlightStartLine={hlStart}
             highlightEndLine={hlEnd}
+            onDoubleClickLine={canEdit ? handleDoubleClickCodeLine : undefined}
           />
         )}
         {showTextTruncationNotice ? (
@@ -5340,6 +5023,7 @@ export function WebPane({
               isLocalHost: true,
               trigger: "first-panel",
               reloadPanels: false,
+              targetUrl: openUrl,
             });
           }
         })
@@ -5458,6 +5142,7 @@ export function WebPane({
         isLocalHost: true,
         trigger: "focus",
         reloadPanels: false,
+        targetUrl: currentUrlRef.current,
       });
     };
     window.addEventListener("focus", onFocusRefresh);

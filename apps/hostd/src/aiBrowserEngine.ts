@@ -5,10 +5,13 @@ import { tmpdir } from "node:os";
 import { formatWithOptions } from "node:util";
 import type {
   BrowserCursorOverlay,
+  BrowserFinishDisposition,
   BrowserLoadState,
   BrowserNetworkBodyResult,
   BrowserNetworkEntry,
+  BrowserSavedStateReceipt,
   BrowserSpaceAuthState,
+  BrowserSpaceOverviewEntry,
   BrowserSpaceOwnership,
   BrowserSpacePageSummary,
   BrowserSpaceSummary,
@@ -73,6 +76,14 @@ export class BrowserActionError extends Error {
 const WORK_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const MAX_TIMELINE_ENTRIES = 200;
 const MAX_TIMELINE_NETWORK_SAMPLE = 8;
+/** Bounded active browser space quota before LRU eviction of disposable idle AI spaces. */
+export const MAX_ACTIVE_BROWSER_SPACES = 6;
+/** Idle timeout after which ephemeral disposable AI spaces are automatically reaped (10 minutes). */
+export const EPHEMERAL_IDLE_REAP_MS = 10 * 60_000;
+/** Idle timeout after which idle non-user AI spaces are automatically reaped (30 minutes). */
+export const FINISHED_AGENT_IDLE_REAP_MS = 30 * 60_000;
+/** Periodic background idle-reaper sweep cadence (60 seconds, unref'd so process exits cleanly). */
+export const BROWSER_IDLE_REAPER_INTERVAL_MS = 60_000;
 const AUTH_HANDOFF_REASON_RE = /(?:login|log[\s-]*in|sign[\s-]*in|mfa|2fa|otp|captcha|auth|sso|登录|认证|验证|扫码|二次验证)/i;
 /** Declarative batch step count bounds (1..32 actions in a single RPC). */
 const BATCH_MIN_ACTIONS = 1;
@@ -411,6 +422,7 @@ export function resolveWaitForFunctionArgs(
 }
 
 const STRICT_READ_ONLY_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>([
+  "spaces",
   "snapshot",
   "net_list",
   "net_body",
@@ -458,6 +470,19 @@ function extractOrigin(url?: string): string | undefined {
     // ignore non-http URLs (e.g. about:blank)
   }
   return undefined;
+}
+
+function extractHostname(url?: string): string {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.hostname.toLowerCase();
+    }
+  } catch {
+    // ignore non-http URLs
+  }
+  return "";
 }
 
 function makeEngineError(code: string, message: string): Error & { code: string } {
@@ -1532,6 +1557,12 @@ export class AiBrowserEngine {
   private workProfilePools = new Map<string, { pool: CdpBrowserPool; unsubPopup: () => void; unsubDestroyed: () => void }>();
   private profileReadyBarriers = new Map<string, Promise<BrowserSpaceAuthState>>();
   private prewarmedClaimBySpace = new Map<string, CdpSession>();
+  private activeSpaceOps = new Map<string, number>();
+  private readonly maxActiveSpaces: number;
+  private readonly ephemeralIdleReapMs: number;
+  private readonly finishedAgentIdleReapMs: number;
+  private readonly now: () => number;
+  private reaperTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts?: {
     pool?: CdpBrowserPool;
@@ -1540,12 +1571,21 @@ export class AiBrowserEngine {
     hooks?: AiBrowserEngineHooks;
     onLog?: AiBrowserLogFn;
     logBuffer?: LogBuffer;
+    maxActiveSpaces?: number;
+    ephemeralIdleReapMs?: number;
+    finishedAgentIdleReapMs?: number;
+    reaperIntervalMs?: number;
+    now?: () => number;
   }) {
     this.hooks = opts?.hooks ?? {};
     this.logFn = opts?.onLog ?? null;
     this.logBuffer = opts?.logBuffer ?? null;
     this.profileRoot = opts?.profileRoot ?? join(stateDir(), "ai-browser");
     this.createIsolatedProfilePool = opts?.createIsolatedProfilePool;
+    this.maxActiveSpaces = Math.max(1, Math.floor(opts?.maxActiveSpaces ?? MAX_ACTIVE_BROWSER_SPACES));
+    this.ephemeralIdleReapMs = Math.max(0, opts?.ephemeralIdleReapMs ?? EPHEMERAL_IDLE_REAP_MS);
+    this.finishedAgentIdleReapMs = Math.max(0, opts?.finishedAgentIdleReapMs ?? FINISHED_AGENT_IDLE_REAP_MS);
+    this.now = opts?.now ?? (() => Date.now());
     // Allow dedicated OS-isolated persistent work profiles only when a real per-profile pool factory exists
     // (production default or explicit injected factory); single-pool mocks without a factory fail closed.
     this.supportsIsolatedWorkProfiles = !opts?.pool || Boolean(opts?.createIsolatedProfilePool);
@@ -1556,6 +1596,17 @@ export class AiBrowserEngine {
     this.unsubDestroyed = this.pool.onTargetDestroyed((targetId) => {
       this.handleTargetDestroyed(targetId);
     });
+    const reaperIntervalMs = opts?.reaperIntervalMs ?? BROWSER_IDLE_REAPER_INTERVAL_MS;
+    if (reaperIntervalMs > 0) {
+      this.reaperTimer = setInterval(() => {
+        try {
+          this.reapIdleSpaces();
+        } catch {
+          // best-effort background reaper
+        }
+      }, reaperIntervalMs);
+      this.reaperTimer.unref?.();
+    }
   }
 
   private getOrCreateWorkProfilePool(safeProfileId: string): CdpBrowserPool {
@@ -2027,6 +2078,116 @@ export class AiBrowserEngine {
     return job;
   }
 
+  private hasActiveSpaceLock(spaceId: string): boolean {
+    if ((this.activeSpaceOps.get(spaceId) ?? 0) > 0) return true;
+    const prefix = `${spaceId}:`;
+    for (const k of this.pageWriteLocks.keys()) {
+      if (k.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  private enterSpaceOp(spaceId: string): void {
+    this.activeSpaceOps.set(spaceId, (this.activeSpaceOps.get(spaceId) ?? 0) + 1);
+  }
+
+  private leaveSpaceOp(spaceId: string): void {
+    const next = (this.activeSpaceOps.get(spaceId) ?? 1) - 1;
+    if (next <= 0) this.activeSpaceOps.delete(spaceId);
+    else this.activeSpaceOps.set(spaceId, next);
+  }
+
+  /** Never auto-reap human-owned spaces, human handoff spaces, auth-blackout spaces, or spaces actively running ops. */
+  private isSpaceProtectedFromReap(sp: ManagedSpace): boolean {
+    if (sp.ownership === "user" || sp.ownership === "agentHandoff") return true;
+    if (sp.authBlackout) return true;
+    if (this.hasActiveSpaceLock(sp.id)) return true;
+    return false;
+  }
+
+  /** Reaps idle disposable AI spaces past their configured idle threshold. Never touches user/handoff/active spaces. */
+  reapIdleSpaces(nowMs = this.now()): string[] {
+    const reaped: string[] = [];
+    for (const sp of [...this.spaces.values()]) {
+      if (this.isSpaceProtectedFromReap(sp)) continue;
+      const idleMs = Math.max(0, nowMs - sp.updatedAt);
+      const threshold = sp.browserContextId ? this.ephemeralIdleReapMs : this.finishedAgentIdleReapMs;
+      if (threshold > 0 && idleMs >= threshold) {
+        this.closeSpacePages(sp, sp.pages);
+        this.teardownSpace(sp, sp.browserContextId ? "ephemeral_idle_reaped" : "agent_idle_reaped");
+        reaped.push(sp.id);
+      }
+    }
+    return reaped;
+  }
+
+  /** Enforces bounded active-space quota by evicting oldest disposable AI spaces (ephemeral first, LRU). */
+  private evictDisposableSpacesForQuota(targetMax: number, excludeSpaceId?: string): string[] {
+    const evicted: string[] = [];
+    while (this.spaces.size > targetMax) {
+      const candidates = [...this.spaces.values()].filter(
+        (sp) => sp.id !== excludeSpaceId && !this.isSpaceProtectedFromReap(sp),
+      );
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => {
+        const aEph = a.browserContextId ? 0 : 1;
+        const bEph = b.browserContextId ? 0 : 1;
+        if (aEph !== bEph) return aEph - bEph;
+        return a.updatedAt - b.updatedAt;
+      });
+      const victim = candidates[0]!;
+      this.closeSpacePages(victim, victim.pages);
+      this.teardownSpace(victim, "quota_lru_evict");
+      evicted.push(victim.id);
+    }
+    return evicted;
+  }
+
+  listSpaceOverviews(nowMs = this.now()): BrowserSpaceOverviewEntry[] {
+    return [...this.spaces.values()].map((sp) => {
+      const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+      const activeSess = activePg ? sp.pool.get(activePg.portalKey) : undefined;
+      const url = activeSess?.url || activePg?.url || "about:blank";
+      const title = activeSess?.title || activePg?.title || url || sp.name;
+      return {
+        spaceId: sp.id,
+        name: sp.name,
+        domain: extractHostname(url),
+        url,
+        title,
+        ownership: sp.ownership,
+        profileMode: sp.browserContextId ? "ephemeral" : "persistent",
+        profileId: sp.profileId,
+        authState: sp.authState,
+        pageCount: sp.pages.length,
+        idleMs: Math.max(0, nowMs - sp.updatedAt),
+        createdAt: sp.createdAt,
+      };
+    });
+  }
+
+  private async captureSavedStateReceipt(sp: ManagedSpace): Promise<BrowserSavedStateReceipt> {
+    const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+    const activeSess = activePg ? sp.pool.get(activePg.portalKey) : undefined;
+    const url = activeSess?.url || activePg?.url || "about:blank";
+    const title = activeSess?.title || activePg?.title || url || sp.name;
+    const cookiesPersisted = !sp.browserContextId;
+    if (cookiesPersisted && activeSess && typeof activeSess.rawCdp === "function") {
+      // Flush persistent profile cookies before target teardown (best-effort; never throws).
+      await activeSess
+        .rawCdp("Network.getCookies", url && url !== "about:blank" ? { urls: [url] } : {}, 3_000)
+        .catch(() => null);
+    }
+    return {
+      domain: extractHostname(url),
+      url,
+      title,
+      profileId: sp.profileId,
+      cookiesPersisted,
+      savedAt: this.now(),
+    };
+  }
+
   private async allocateNewSpace(opts: {
     id?: string;
     name?: string;
@@ -2038,6 +2199,8 @@ export class AiBrowserEngine {
     auth?: "optional" | "required";
     background?: boolean;
   }): Promise<ManagedSpace> {
+    this.reapIdleSpaces();
+    this.evictDisposableSpacesForQuota(Math.max(0, this.maxActiveSpaces - 1));
     const isUser = opts.actor === "user";
     const isEphemeral = opts.profileMode === "ephemeral";
     const rawProfileId = opts.profileId?.trim() || "";
@@ -2103,7 +2266,7 @@ export class AiBrowserEngine {
       : resolvedWorkProfileId
         ? `独立工作 Profile · ${resolvedWorkProfileId}`
         : "Pocket 持久";
-    const now = Date.now();
+    const now = this.now();
     const sp: ManagedSpace = {
       id,
       name:
@@ -2135,6 +2298,8 @@ export class AiBrowserEngine {
       await this.ensureProfileReady(sp, opts.auth ?? "optional");
     }
     this.spaces.set(sp.id, sp);
+    // Re-enforce bounded quota synchronously after async BrowserContext/profile creation so concurrent opens cannot overshoot.
+    this.evictDisposableSpacesForQuota(this.maxActiveSpaces, sp.id);
     if (!(opts.background && this.hasForegroundWorkingSpace(sp.id))) {
       this.activeSpaceId = sp.id;
     }
@@ -3560,6 +3725,22 @@ export class AiBrowserEngine {
       };
     }
 
+    if (op === "spaces") {
+      this.reapIdleSpaces();
+      const spaces = this.listSpaceOverviews();
+      return {
+        ok: true,
+        spaceId: this.activeSpaceId ?? "none",
+        page: "p1",
+        ownership: "user",
+        spaces,
+        note:
+          spaces.length > 0
+            ? `当前有 ${spaces.length} 个活跃浏览器空间（上限 ${this.maxActiveSpaces}）`
+            : "当前没有活跃的 AI 浏览器空间",
+      };
+    }
+
     if (op === "doctor") {
       const info = await this.pool.resolveBinaryInfo();
       const guiBin = await findChromiumBinary(process.platform, process.env, { headedOnly: true });
@@ -3714,19 +3895,50 @@ export class AiBrowserEngine {
         });
         isNewSpace = true;
       } else {
-        const candidate =
-          (this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined) ??
-          this.spaces.values().next().value;
-        // Never silently reuse a persistent/mismatched space when caller asked for ephemeral or a different profile.
-        const candidateMode: "persistent" | "ephemeral" = candidate?.browserContextId ? "ephemeral" : "persistent";
-        const canReuseCandidate =
-          candidate !== undefined &&
-          params.profileMode !== "ephemeral" &&
-          (!params.profileMode || candidateMode === params.profileMode) &&
-          (!params.profileId?.trim() || candidate.profileId === params.profileId.trim()) &&
-          !(params.auth === "required" && Boolean(candidate.browserContextId));
-        if (canReuseCandidate) {
-          sp = candidate;
+        this.reapIdleSpaces();
+        const wantProfileId = params.profileId?.trim() || "";
+        const isCompatibleImplicitSpace = (candidate: ManagedSpace): boolean => {
+          if (params.profileMode === "ephemeral") return false;
+          const candidateMode: "persistent" | "ephemeral" = candidate.browserContextId ? "ephemeral" : "persistent";
+          if (params.profileMode && candidateMode !== params.profileMode) return false;
+          if (!params.profileMode && candidateMode === "ephemeral") return false;
+          if (wantProfileId && candidate.profileId !== wantProfileId) return false;
+          if (params.auth === "required" && Boolean(candidate.browserContextId)) return false;
+          if (!isUserActor) {
+            // Never silently hijack human-owned or login-handoff spaces on implicit agent open; isolate into a fresh space instead.
+            if (candidate.ownership === "user" || candidate.ownership === "agentHandoff") return false;
+            if (candidate.ownerAgentId && (!reqAgentKey || candidate.ownerAgentId !== reqAgentKey)) return false;
+          }
+          return true;
+        };
+
+        const targetDomain = extractHostname(url);
+        let picked: ManagedSpace | undefined;
+        if (!isUserActor && targetDomain) {
+          const domainMatches = [...this.spaces.values()]
+            .filter((s) => {
+              if (!isCompatibleImplicitSpace(s)) return false;
+              return s.pages.some((p) => extractHostname(s.pool.get(p.portalKey)?.url || p.url) === targetDomain);
+            })
+            .sort((a, b) => {
+              const aActive = a.id === this.activeSpaceId ? 1 : 0;
+              const bActive = b.id === this.activeSpaceId ? 1 : 0;
+              if (aActive !== bActive) return bActive - aActive;
+              return b.updatedAt - a.updatedAt;
+            });
+          picked = domainMatches[0];
+        }
+        if (!picked) {
+          const activeCandidate = this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined;
+          if (activeCandidate && isCompatibleImplicitSpace(activeCandidate)) {
+            picked = activeCandidate;
+          } else if (isUserActor) {
+            const firstCompat = [...this.spaces.values()].find(isCompatibleImplicitSpace);
+            if (firstCompat) picked = firstCompat;
+          }
+        }
+        if (picked) {
+          sp = picked;
         } else {
           sp = await this.allocateNewSpace({
             name: params.label?.trim() || "",
@@ -3874,7 +4086,7 @@ export class AiBrowserEngine {
           } else {
             this.clearSpaceCursors(spaceRef);
           }
-          spaceRef.updatedAt = Date.now();
+          spaceRef.updatedAt = this.now();
           if (!(params.background && this.hasForegroundWorkingSpace(spaceRef.id))) {
             this.activeSpaceId = spaceRef.id;
           }
@@ -3914,7 +4126,7 @@ export class AiBrowserEngine {
           this.emitSpaceLifecycleLog("destroyed", spaceRef, { reason: "open_failed" });
         } else if (this.spaces.has(spaceRef.id) && this.hasAnySessionCursor(spaceRef)) {
           this.clearSpaceCursors(spaceRef);
-          spaceRef.updatedAt = Date.now();
+          spaceRef.updatedAt = this.now();
           this.emitSpaceChanged(spaceRef);
         }
         throw err;
@@ -3948,50 +4160,80 @@ export class AiBrowserEngine {
     if (op === "finish") {
       const preErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
       if (preErr) return preErr;
-      return this.withSpaceLocks(sp.id, sp.pages.map((p) => p.label), async () => {
-        if (!this.spaces.has(sp.id)) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
-        const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
-        if (revErr) return revErr;
-        const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
-        if (guardErr) return guardErr;
-        if (isUserActor) {
-          this.closeSpacePages(sp, sp.pages);
-          this.emitSpaceFinishLogs(sp, "user", 0);
-          this.teardownSpace(sp, "user_finish");
-          return { ok: true, spaceId: sp.id, page: label, ownership: "user", revision: sp.revision, note: "已关闭浏览器空间" };
-        }
-        const prevOwnership = sp.ownership;
-        const keep = new Set(params.keep ?? []);
-        const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
-        this.closeSpacePages(sp, toClose);
-        sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
-        sp.cursor = undefined;
-        if (sp.pages.length === 0) {
-          this.emitSpaceFinishLogs(sp, "agent", 0);
-          this.teardownSpace(sp, "agent_finish");
-        } else {
-          sp.ownership = "user";
-          sp.handoffOriginated = false;
-          sp.ownerAgentId = undefined;
-          sp.statusText = undefined;
-          sp.handoffReason = undefined;
-          for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
-          sp.revision += 1;
-          if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
-          await this.flushPendingViewport(sp);
-          sp.updatedAt = Date.now();
-          this.emitSpaceFinishLogs(sp, "agent", sp.pages.length, prevOwnership);
-          this.emitSpaceChanged(sp);
-        }
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: sp.pages.length ? sp.activePage : label,
-          ownership: "user",
-          revision: sp.revision,
-          note: "已结束本次 AI 浏览任务空间",
-        };
-      });
+      this.enterSpaceOp(sp.id);
+      try {
+        return await this.withSpaceLocks(sp.id, sp.pages.map((p) => p.label), async () => {
+          if (!this.spaces.has(sp.id)) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
+          const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
+          if (revErr) return revErr;
+          const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
+          if (guardErr) return guardErr;
+          const disposition: BrowserFinishDisposition | undefined = params.disposition;
+          const wantSaveState = params.saveState === true || disposition === "save_and_close";
+          const savedState = wantSaveState ? await this.captureSavedStateReceipt(sp) : undefined;
+          if (isUserActor) {
+            this.closeSpacePages(sp, sp.pages);
+            this.emitSpaceFinishLogs(sp, "user", 0);
+            this.teardownSpace(sp, disposition === "save_and_close" ? "user_save_and_close" : "user_finish");
+            return {
+              ok: true,
+              spaceId: sp.id,
+              page: label,
+              ownership: "user",
+              revision: sp.revision,
+              spaceDestroyed: true,
+              ...(savedState ? { savedState } : {}),
+              note: savedState ? "已保存会话状态并关闭浏览器空间" : "已关闭浏览器空间",
+            };
+          }
+          const prevOwnership = sp.ownership;
+          const keep =
+            disposition === "destroy" || disposition === "save_and_close"
+              ? new Set<string>()
+              : disposition === "keep_for_user"
+                ? new Set(params.keep && params.keep.length > 0 ? params.keep : [sp.activePage])
+                : new Set(params.keep ?? []);
+          const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
+          this.closeSpacePages(sp, toClose);
+          sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
+          sp.cursor = undefined;
+          let spaceDestroyed = false;
+          if (sp.pages.length === 0) {
+            this.emitSpaceFinishLogs(sp, "agent", 0);
+            this.teardownSpace(sp, disposition === "save_and_close" ? "agent_save_and_close" : "agent_finish");
+            spaceDestroyed = true;
+          } else {
+            sp.ownership = "user";
+            sp.handoffOriginated = false;
+            sp.ownerAgentId = undefined;
+            sp.statusText = undefined;
+            sp.handoffReason = undefined;
+            for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
+            sp.revision += 1;
+            if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
+            await this.flushPendingViewport(sp);
+            sp.updatedAt = this.now();
+            this.emitSpaceFinishLogs(sp, "agent", sp.pages.length, prevOwnership);
+            this.emitSpaceChanged(sp);
+          }
+          return {
+            ok: true,
+            spaceId: sp.id,
+            page: sp.pages.length ? sp.activePage : label,
+            ownership: "user",
+            revision: sp.revision,
+            spaceDestroyed,
+            ...(savedState ? { savedState } : {}),
+            note: spaceDestroyed
+              ? savedState
+                ? "已保存会话状态并关闭销毁本次 AI 浏览任务空间"
+                : "已关闭并销毁本次 AI 浏览任务空间"
+              : "已结束本次 AI 浏览任务空间并交由你继续查看",
+          };
+        });
+      } finally {
+        this.leaveSpaceOp(sp.id);
+      }
     }
 
     if (op === "handoff") {
@@ -7633,6 +7875,11 @@ export class AiBrowserEngine {
   }
 
   shutdown(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = null;
+    }
+    this.activeSpaceOps.clear();
     this.unsubPopup();
     this.unsubDestroyed();
     for (const sp of this.spaces.values()) {

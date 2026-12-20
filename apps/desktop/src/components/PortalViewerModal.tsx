@@ -70,7 +70,7 @@ import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
-import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "./PocketUI";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { PortalRemoteStage, type RemoteControlMode, type StageStreamMetrics } from "./PortalRemoteStage";
@@ -395,6 +395,8 @@ export function PortalViewerModal({
               stageRect={stageRect}
               surface="full"
               portalId={item.id}
+              persistWhileWorking={false}
+              trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
             />
             <AiBrowserCursorOverlay
               cursor={item.aiBrowserCursor}
@@ -419,6 +421,8 @@ export function PortalViewerModal({
             surface="full"
             spaceId={cuState.sessionId}
             portalId={item.id}
+            persistWhileWorking={false}
+            trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
           />
           <AiBrowserCursorOverlay
             cursor={cuState.cursor}

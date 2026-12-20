@@ -4545,6 +4545,21 @@ export class CdpBrowserPool {
         // ignore
       }
       if (killProc) {
+        if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+          // On Windows, proc.kill("SIGTERM") only terminates the top-level chrome.exe and can leave
+          // crashpad/GPU children holding user-data-dir locks. Fire a detached tree kill in parallel.
+          try {
+            const killer = spawn("taskkill", ["/T", "/F", "/PID", String(proc.pid)], {
+              stdio: "ignore",
+              windowsHide: true,
+              detached: true,
+            });
+            killer.on("error", () => {});
+            killer.unref();
+          } catch {
+            // ignore best-effort taskkill errors
+          }
+        }
         try {
           proc.kill("SIGTERM");
         } catch {

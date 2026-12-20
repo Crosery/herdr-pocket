@@ -1381,10 +1381,19 @@ export class Assistant {
     const resolveConfig = (): AssistantAcpConfig | undefined => {
       const base = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
       if (!base?.harness) return undefined;
-      if (opts?.permissionModeOverride && base.permissionMode !== opts.permissionModeOverride) {
-        return { ...base, permissionMode: opts.permissionModeOverride };
+      let next = base;
+      if (opts?.permissionModeOverride && next.permissionMode !== opts.permissionModeOverride) {
+        next = { ...next, permissionMode: opts.permissionModeOverride };
       }
-      return base;
+      // Background wakes (`assistant:woken`) and sub-assistant (`assistant:sub`) ACP turns avoid
+      // burning 1.8-2.9s on serial auto-thinking judge calls when effort is unset or "auto".
+      if (opts?.lightweight) {
+        const eff = (next.effort ?? "").trim().toLowerCase();
+        if (!eff || eff === "auto") {
+          next = { ...next, effort: "low" };
+        }
+      }
+      return next;
     };
     return createAcpBackedLlm({
       sessionKey,
@@ -6316,6 +6325,14 @@ export class Assistant {
           isBackgroundTask: turn.isBackgroundTask,
           requiresIsolatedBrowserOpen: turn.requiresIsolatedBrowserOpen,
           getPinnedBrowserSpace: (devId) => turn.browserSpaces?.get(devId)?.spaceId,
+          clearPinnedBrowserSpace: (devId, spaceId) => {
+            if (!turn.browserSpaces) return;
+            const prev = turn.browserSpaces.get(devId);
+            if (!prev) return;
+            if (!spaceId || prev.spaceId === spaceId) {
+              turn.browserSpaces.delete(devId);
+            }
+          },
           setPinnedBrowserSpace: (devId, spaceId, meta) => {
             if (!turn.browserSpaces) return;
             const prev = turn.browserSpaces.get(devId);

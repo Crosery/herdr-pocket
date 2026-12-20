@@ -110,15 +110,28 @@ describe("Track 10C: CDP non-editable key dispatch prevents macOS NSBeep while p
     const addr = server.address();
     assert.ok(addr && typeof addr !== "string");
     const url = `http://127.0.0.1:${addr.port}/`;
-    t.after(() => server.close());
-
     const tmpDir = mkdtempSync(join(tmpdir(), "hp-track10c-cdp-"));
-    t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-
     // Use full system Chrome on macOS (preferHeadlessShell: false) to exercise the real AppKit NSBeep path.
     const mgr = new CdpBrowserPool(tmpDir, { preferHeadlessShell: process.platform !== "darwin" });
-    t.after(() => {
-      mgr.closeAll();
+    t.after(async () => {
+      try {
+        mgr.closeAll();
+      } catch {
+        // ignore best-effort browser shutdown
+      }
+      try {
+        server.closeAllConnections?.();
+        server.close();
+      } catch {
+        // ignore best-effort server shutdown
+      }
+      // Give Windows Chromium subprocesses a brief moment to release profile file handles before removing tmpDir.
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+      } catch {
+        // ignore best-effort temp cleanup on Windows file locks
+      }
     });
 
     try {

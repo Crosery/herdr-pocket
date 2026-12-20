@@ -95,6 +95,43 @@ pub struct CookieAutoSyncRequest {
     pub force: Option<bool>,
     #[serde(default, alias = "reload_panels")]
     pub reload_panels: Option<bool>,
+    #[serde(default, alias = "target_url", alias = "url")]
+    pub target_url: Option<String>,
+}
+
+/// Returns `true` when `url` is a local preview, loopback, blank, blob, or data URL that never
+/// requires importing cookies from the user's system browser (avoiding 120–260ms Chrome DB/Keychain work).
+pub fn should_skip_auto_cookie_sync_for_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("pocket-local://")
+        || lower.starts_with("file://")
+        || lower.starts_with("about:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("data:")
+    {
+        return true;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        return matches!(
+            host,
+            "localhost" | "127.0.0.1" | "::1" | "pocket-local.localhost"
+        );
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2947,29 +2984,51 @@ pub async fn cookie_auto_sync(
     interactive: Option<bool>,
     force: Option<bool>,
     reload_panels: Option<bool>,
+    target_url: Option<String>,
 ) -> Result<CookieAutoSyncResult, String> {
-    let (target, space_id, preferred_source, last_fingerprint, interactive, force, reload_panels) =
-        if let Some(r) = req {
-            (
-                r.target,
-                r.space_id,
-                r.preferred_source,
-                r.last_fingerprint,
-                r.interactive.unwrap_or(false),
-                r.force.unwrap_or(false),
-                r.reload_panels.unwrap_or(false),
-            )
-        } else {
-            (
-                target.unwrap_or_else(|| "native".to_string()),
-                space_id,
-                preferred_source,
-                last_fingerprint,
-                interactive.unwrap_or(false),
-                force.unwrap_or(false),
-                reload_panels.unwrap_or(false),
-            )
-        };
+    let (
+        target,
+        space_id,
+        preferred_source,
+        last_fingerprint,
+        interactive,
+        force,
+        reload_panels,
+        target_url,
+    ) = if let Some(r) = req {
+        (
+            r.target,
+            r.space_id,
+            r.preferred_source,
+            r.last_fingerprint,
+            r.interactive.unwrap_or(false),
+            r.force.unwrap_or(false),
+            r.reload_panels.unwrap_or(false),
+            r.target_url,
+        )
+    } else {
+        (
+            target.unwrap_or_else(|| "native".to_string()),
+            space_id,
+            preferred_source,
+            last_fingerprint,
+            interactive.unwrap_or(false),
+            force.unwrap_or(false),
+            reload_panels.unwrap_or(false),
+            target_url,
+        )
+    };
+
+    if !interactive
+        && target_url
+            .as_deref()
+            .is_some_and(should_skip_auto_cookie_sync_for_url)
+    {
+        return Ok(CookieAutoSyncResult::status_only(
+            "unchanged",
+            Some("本地或预览地址无需同步浏览器 Cookie".into()),
+        ));
+    }
 
     let cfg = crate::config::native();
     if cfg.browser_cookie_import == "off" {
@@ -4271,5 +4330,40 @@ mod tests {
             "Chromium decrypt for target=native (WKWebView) must skip SIDCC/__Secure-*PSIDCC"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_skip_auto_cookie_sync_for_local_and_preview_urls() {
+        for skip_url in [
+            "pocket-local://localhost/cap/abc123/report.html",
+            "POCKET-LOCAL://localhost/cap/xyz/index.html",
+            "file:///tmp/demo/report.html",
+            "http://127.0.0.1:7420/preview/abc/document",
+            "https://127.0.0.1:8443/app",
+            "http://localhost:5173/",
+            "http://[::1]:3000/page",
+            "http://pocket-local.localhost/cap/123/index.html",
+            "about:blank",
+            "blob:https://pocket.example.com/uuid-1",
+            "data:text/html,<h1>hi</h1>",
+        ] {
+            assert!(
+                should_skip_auto_cookie_sync_for_url(skip_url),
+                "Expected local/preview URL to skip auto cookie sync: {skip_url}"
+            );
+        }
+
+        for sync_url in [
+            "",
+            "https://github.com/Crosery/herdr-pocket",
+            "https://x.com/home",
+            "http://example.com:8080/dashboard",
+            "https://localhost.example.com/login",
+        ] {
+            assert!(
+                !should_skip_auto_cookie_sync_for_url(sync_url),
+                "Expected remote/empty URL NOT to skip auto cookie sync: {sync_url}"
+            );
+        }
     }
 }

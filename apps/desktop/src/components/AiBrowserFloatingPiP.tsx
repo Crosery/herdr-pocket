@@ -70,7 +70,19 @@ import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
-import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
+import {
+  animatePipFlip,
+  animatePipRestoreEnter,
+  animatePipTuckExit,
+  cancelActivePipMotion,
+  PIP_COLLAPSE_DURATION_MS,
+  PIP_COLLAPSE_EASING,
+  PIP_EXPAND_DURATION_MS,
+  PIP_EXPAND_EASING,
+  PIP_SNAP_DOCK_DURATION_MS,
+  type PipRectLike,
+} from "../lib/pipMotion";
 import { browserHubCacheStore } from "./BrowserSpacesHub";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import { overlayStore, PocketHintButton, PocketTooltip, useToast } from "./PocketUI";
@@ -224,6 +236,8 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
         pageKey={guardedItem.aiBrowserPageLabel}
         pageUrl={guardedItem.url}
         hidden={hidden}
+        persistWhileWorking={false}
+        trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
       />
       <AiBrowserCursorOverlay
         cursor={cursor}
@@ -1074,6 +1088,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
     if (e.nativeEvent.isTrusted) currentTarget.setPointerCapture?.(pointerId);
     cancelGesture.current = cancel;
+    cancelActivePipMotion(el);
     el.dataset.gesturing = edge ?? "drag";
     currentTarget.addEventListener("lostpointercapture", onCancel);
     window.addEventListener("pointermove", onMove);
@@ -1087,6 +1102,59 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const isFloatingTopRightPip = Boolean(
     activeItem && !isTucked && !suspendedByInline && !isDocked && (box.x === null || box.y === null),
   );
+
+  const pendingFlipRef = useRef<{ rect: PipRectLike; durationMs: number; easing: string } | null>(null);
+  const wasTuckedRef = useRef<boolean>(Boolean(isTucked));
+  const tuckExitCancelRef = useRef<(() => void) | null>(null);
+
+  const capturePipFlip = useCallback((durationMs: number, easing: string) => {
+    const el = rootRef.current;
+    if (!el || el.dataset.gesturing) return;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      pendingFlipRef.current = {
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        durationMs,
+        easing,
+      };
+    }
+  }, []);
+
+  const triggerAnimatedTuck = useCallback((commit: () => void) => {
+    tuckExitCancelRef.current?.();
+    tuckExitCancelRef.current = animatePipTuckExit(rootRef.current, () => {
+      tuckExitCancelRef.current = null;
+      commit();
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      tuckExitCancelRef.current?.();
+      cancelActivePipMotion(rootRef.current);
+    };
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    const prevTucked = wasTuckedRef.current;
+    wasTuckedRef.current = Boolean(isTucked);
+    if (!activeItem || isTucked || suspendedByInline) return;
+    const el = rootRef.current;
+    if (!el) return;
+    const origin = !isDocked && (box.x === null || box.y === null) ? "top right" : "top left";
+    if (prevTucked && !isTucked) {
+      return animatePipRestoreEnter(el, origin);
+    }
+    const pending = pendingFlipRef.current;
+    if (pending) {
+      pendingFlipRef.current = null;
+      return animatePipFlip(el, pending.rect, {
+        durationMs: pending.durationMs,
+        easing: pending.easing,
+        origin,
+      });
+    }
+  }, [activeItem, box.x, box.y, collapsed, isDocked, isTucked, suspendedByInline]);
 
   useIsomorphicLayoutEffect(() => {
     if (!isFloatingTopRightPip) return;
@@ -1142,11 +1210,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
           onPointerDown={(ev) => startGesture(ev)}
           onClick={(ev) => {
             if (collapsed && !(ev.target as HTMLElement | null)?.closest(".aib-pip-actions")) {
+              capturePipFlip(PIP_EXPAND_DURATION_MS, PIP_EXPAND_EASING);
               emitPipAction("expand", activeItem);
               setCollapsed(false);
             }
           }}
           onDoubleClick={() => {
+            capturePipFlip(PIP_SNAP_DOCK_DURATION_MS, PIP_EXPAND_EASING);
             setBox(INITIAL_BOX);
             emitPipAction("snap_dock", activeItem);
           }}
@@ -1174,7 +1244,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                 data-testid="aib-pip-tuck-all-btn"
                 onClick={() => {
                   emitPipAction("collapse", activeItem);
-                  tuckAll();
+                  triggerAnimatedTuck(() => tuckAll());
                 }}
               >
                 <span>全部收起</span>
@@ -1188,7 +1258,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               data-testid="aib-pip-tuck-btn"
               onClick={() => {
                 emitPipAction("collapse", activeItem);
-                setAgentFloatingTucked(dockAgentKey, true);
+                triggerAnimatedTuck(() => setAgentFloatingTucked(dockAgentKey, true));
               }}
             >
               <Minimize2 size={12} />
@@ -1200,6 +1270,10 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               aria-label={collapsed ? "展开浮窗" : "收起"}
               onClick={() => {
                 setCollapsed((v) => {
+                  capturePipFlip(
+                    v ? PIP_EXPAND_DURATION_MS : PIP_COLLAPSE_DURATION_MS,
+                    v ? PIP_EXPAND_EASING : PIP_COLLAPSE_EASING,
+                  );
                   emitPipAction(v ? "expand" : "collapse", activeItem);
                   return !v;
                 });

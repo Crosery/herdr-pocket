@@ -508,6 +508,7 @@ describe("P0 Bug A2 & A3: foregroundTurnActiveByAgent deadlock breaker & cross-h
     } finally {
       h.stop();
       wss.close();
+      server.closeAllConnections?.();
       server.close();
     }
   });
@@ -626,6 +627,7 @@ describe("P0 Bug A2 & A3: foregroundTurnActiveByAgent deadlock breaker & cross-h
     } finally {
       h.stop();
       wss.close();
+      server.closeAllConnections?.();
       server.close();
     }
   });
@@ -1028,7 +1030,7 @@ describe("P0 Bug B2: hostd ptyTermios transition detection & real Unix PTY recov
       assert.equal(res.zd_restored, true, "ZDOTDIR must be restored to user custom dir");
       assert.equal(res.rc_seen, true, "user .zshrc must observe user custom ZDOTDIR");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -1133,7 +1135,7 @@ describe("P0 Bug B2: hostd ptyTermios transition detection & real Unix PTY recov
         assert.equal(r.opost2, true, `${r.label}: OPOST must stay 1 after command #2`);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

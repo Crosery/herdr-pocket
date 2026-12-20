@@ -2064,6 +2064,10 @@ export interface RpcMethods {
       label?: string;
       reason?: string;
       keep?: string[];
+      /** When true on `op: "finish"`, flushes/records persistent profile state before closing and destroying AI tabs. */
+      saveState?: boolean;
+      /** Explicit post-task lifecycle disposition for `op: "finish"`. */
+      disposition?: BrowserFinishDisposition;
       snapshotId?: string;
       scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
       root?: string;
@@ -2240,6 +2244,12 @@ export interface RpcMethods {
       screenshotBase64?: string;
       verified?: { satisfied: boolean; reason: string; actual?: Record<string, unknown> };
       tabs?: BrowserSpacePageSummary[];
+      /** Active browser spaces overview returned by read-only `op: "spaces"`. */
+      spaces?: BrowserSpaceOverviewEntry[];
+      /** Persistence receipt returned by `op: "finish"` when `saveState: true` or `disposition: "save_and_close"`. */
+      savedState?: BrowserSavedStateReceipt;
+      /** True when `op: "finish"` tore down and destroyed the browser space completely. */
+      spaceDestroyed?: boolean;
       doctor?: Record<string, unknown>;
       cursor?: BrowserCursorOverlay;
       ambiguousCandidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
@@ -2697,7 +2707,34 @@ export interface BrowserTimelineEntry {
   consoleErrors: string[];
 }
 
+export type BrowserFinishDisposition = "destroy" | "keep_for_user" | "save_and_close";
+
+export interface BrowserSpaceOverviewEntry {
+  spaceId: string;
+  name: string;
+  domain: string;
+  url: string;
+  title: string;
+  ownership: BrowserSpaceOwnership;
+  profileMode: "persistent" | "ephemeral";
+  profileId: string;
+  authState?: BrowserSpaceAuthState;
+  pageCount: number;
+  idleMs: number;
+  createdAt: number;
+}
+
+export interface BrowserSavedStateReceipt {
+  domain: string;
+  url: string;
+  title: string;
+  profileId: string;
+  cookiesPersisted: boolean;
+  savedAt: number;
+}
+
 export type BrowserActOp =
+  | "spaces"
   | "open"
   | "navigate"
   | "back"

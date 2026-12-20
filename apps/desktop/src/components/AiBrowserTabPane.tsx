@@ -166,7 +166,7 @@ import {
   isAiCursorOverlayVisible,
   projectCursorToStage,
 } from "./AiBrowserCursorOverlay";
-import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
 import { BrowserAnnotationOverlay } from "./BrowserAnnotationOverlay";
 import { BrowserFindBar } from "./BrowserFindBar";
 import {
@@ -3189,6 +3189,8 @@ export function AiBrowserTabPane({
           portalId={resolvedPortalId}
           pageKey={activePage?.label ?? livePageLabel}
           hidden={!hasLiveSession || cefNativeActive || active === false}
+          persistWhileWorking={false}
+          trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
         />
         <AiBrowserCursorOverlay
           cursor={activeCursor}

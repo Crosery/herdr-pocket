@@ -224,14 +224,25 @@ const HIGH_LEVERAGE_INTERACTIVE_TOOLS = new Set([
 
 /** Parameter and description summary budgets for ACP Relay Tool Bridge prompts. */
 const TOOL_SCHEMA_SUMMARY_LIMITS = {
-  defaultMaxProps: 20,
+  defaultMaxProps: 10,
   interactiveMaxProps: 64,
-  defaultMaxDescChars: 160,
-  interactiveMaxDescChars: 420,
+  defaultMaxDescChars: 64,
+  interactiveMaxDescChars: 240,
 } as const;
 
 const BROWSER_ACT_CHAINING_HINT =
-  '多步连续操作优先用 op="batch" 传 actions 数组一次执行，可配 screenshotAfter: true / visualDiffAfter: true / snapshotAfter: true 减少往返。';
+  '多步操作优先 op="batch" 传 actions，支持 screenshotAfter/visualDiffAfter/snapshotAfter。';
+
+function compactNonInteractiveDescription(raw: string, maxChars: number): string {
+  const single = oneLine(raw || "");
+  if (!single) return "";
+  if (single.length <= maxChars) return single;
+  const firstClauseEnd = single.search(/[。；;]/);
+  if (firstClauseEnd > 0 && firstClauseEnd <= maxChars) {
+    return single.slice(0, firstClauseEnd);
+  }
+  return clip(single, maxChars);
+}
 
 export function summarizeToolSchema(tool: ToolDef): string {
   const schema = isPlainObject(tool.input_schema) ? tool.input_schema : {};
@@ -245,8 +256,10 @@ export function summarizeToolSchema(tool: ToolDef): string {
   const propSummary = props
     .slice(0, maxProps)
     .map((k) => (reqSet.has(k) ? `${k}*` : k))
-    .join(", ");
-  const baseDesc = clip(oneLine(tool.description || ""), maxDescChars);
+    .join(isInteractive ? "," : ",");
+  const baseDesc = isInteractive
+    ? clip(oneLine(tool.description || ""), maxDescChars)
+    : compactNonInteractiveDescription(tool.description || "", maxDescChars);
   const needsBrowserChainHint =
     tool.name === "browser_act" &&
     (!baseDesc.includes("batch") || !baseDesc.includes("screenshotAfter"));
@@ -256,6 +269,81 @@ export function summarizeToolSchema(tool: ToolDef): string {
       : BROWSER_ACT_CHAINING_HINT
     : baseDesc;
   return `- ${tool.name}(${propSummary}): ${desc}`;
+}
+
+export interface SplitAcpSystemResult {
+  stableSystem: string;
+  volatileContext: string;
+}
+
+const VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
+const VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
+const MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
+
+/**
+ * Separates byte-stable system instructions (persona, rules, frozen core memory, tool protocol)
+ * from per-minute / per-turn volatile context (`# 现况（HH:MM 的快照）` and `当前话题联想到的记忆：`).
+ * Keeping ACP `params.system` byte-identical across turns preserves warm ACP processes and
+ * upstream KV prompt-cache prefix hits while still delivering 100% live state in the turn prompt.
+ */
+export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcpSystemResult {
+  if (!system) return { stableSystem: "", volatileContext: "" };
+  const lines = system.split("\n");
+  const stableLines: string[] = [];
+  const volatileChunks: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (VOLATILE_STATUS_HEADING_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (i < lines.length && !/^#\s+/.test(lines[i]!)) {
+        const sub = lines[i]!;
+        if (/^\[当前消息发送设备[：:]/.test(sub.trim())) {
+          // Verified client-device binding only changes on cross-device switches (not per-minute);
+          // preserve in stableSystem so ACP system + prompt both stay device-accurate without breaking KV cache.
+          stableLines.push(sub);
+        } else {
+          chunk.push(sub);
+        }
+        i += 1;
+      }
+      const trimmedChunk = chunk.join("\n").trim();
+      if (trimmedChunk) volatileChunks.push(trimmedChunk);
+      continue;
+    }
+
+    if (VOLATILE_RECALLED_MEMORY_HEADER_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (i < lines.length) {
+        const nextLine = lines[i]!;
+        if (
+          MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
+          /^#\s+/.test(nextLine) ||
+          nextLine.trim() === ""
+        ) {
+          break;
+        }
+        chunk.push(nextLine);
+        i += 1;
+      }
+      const trimmedChunk = chunk.join("\n").trim();
+      if (trimmedChunk) volatileChunks.push(trimmedChunk);
+      continue;
+    }
+
+    stableLines.push(line);
+    i += 1;
+  }
+
+  const stableSystem = stableLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const volatileContext = volatileChunks.join("\n\n").trim();
+  return { stableSystem, volatileContext };
 }
 
 /**
@@ -286,17 +374,15 @@ export function buildAcpSystemWithRelayToolProtocol(
   const toolLines = tools.map(summarizeToolSchema).join("\n");
   const isolateNative = opts?.disableNativeTools !== false;
   const nativeToolGuidance = isolateNative
-    ? "严格禁止调用你自身内置的任何本机 Shell/Bash/终端/文件读写/代码搜索/网页抓取工具（包括严禁执行 `true`、`:`、`grep`、`find`、`cat` 等空操作或磁盘扫描探测命令）；所有工具调用一律直接输出上面的纯文本 JSON 交给中枢执行。"
-    : "凡涉及上述跨设备中枢工具（如远端浏览器、桌面操控、其他电脑 Agent、日历、记忆等），一律直接输出上面的纯文本 JSON 交给中枢执行；执行本机命令或本地技能（如 `lark-cli`、`gh`、`git`）时可正常使用你自身工具，但严禁执行 `true`、`:` 等空操作或反复重复无效命令。";
+    ? "禁止调用自身内置的 Shell/Bash/终端/文件/搜索/网页工具（严禁 true/grep/find 等空操作或扫描）；均以纯文本 JSON 交给中枢执行。"
+    : "跨设备中枢工具用上述纯文本 JSON 调用；本机命令或本地技能（lark-cli/gh/git）可照常使用，严禁 true 等空操作。";
   return [
     baseSystem,
     "",
-    "## 跨设备中枢工具调用协议（Relay Tool Bridge）",
-    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接以纯文本输出如下 JSON（不要夹杂多余解释）：",
-    '{"tool_calls":[{"name":"工具名","input":{"参数名":"参数值"}}]}',
+    "## 中枢工具协议",
+    '需要调用跨设备中枢工具时仅输出纯文本 JSON：{"tool_calls":[{"name":"工具名","input":{"参数":"值"}}]}；闲聊或无需工具时直接中文回复，不暴露 JSON。',
     nativeToolGuidance,
-    "中枢执行完工具后会把真实结果（含远端设备返回的数据）发给你，你再继续下一步或用自然中文回复用户。普通闲聊或无需上述跨设备中枢工具时，直接正常用中文回答即可，不要暴露工具协议名或 JSON。",
-    "可用中枢工具（带 * 为必填参数）：",
+    "可用工具（*必填）：",
     toolLines,
   ].join("\n");
 }
@@ -330,6 +416,7 @@ export function formatAcpRoundPrompt(
     statefulSession?: boolean;
     forceNewSession?: boolean;
     senderDeviceContext?: string;
+    volatileContext?: string;
     disableNativeTools?: boolean;
   },
 ): string {
@@ -379,10 +466,11 @@ export function formatAcpRoundPrompt(
   };
 
   if (!isToolContinuation) {
+    const volatilePrefix = opts?.volatileContext?.trim() ? `${opts.volatileContext.trim()}\n\n` : "";
     const senderPrefix = opts?.senderDeviceContext?.trim() ? `${opts.senderDeviceContext.trim()}\n\n` : "";
     const historyPrefix = buildHistoryPrefix();
-    if (!historyPrefix) return `${senderPrefix}${latestText}`;
-    return `${historyPrefix}[当前用户消息]\n${senderPrefix}${latestText}`;
+    if (!historyPrefix) return `${volatilePrefix}${senderPrefix}${latestText}`;
+    return `${historyPrefix}${volatilePrefix}[当前用户消息]\n${senderPrefix}${latestText}`;
   }
 
   const isolateNative = opts?.disableNativeTools !== false;
@@ -824,9 +912,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
 
     const exposeRelayTools = req.tools.length > 0 && req.toolChoice !== "none";
     const disableNativeTools = shouldDisableAcpNativeTools(cfg.harness, req.tools.length > 0);
+    const { stableSystem, volatileContext } = splitAcpStableSystemAndVolatileContext(req.system);
     const systemWithTools = exposeRelayTools
-      ? buildAcpSystemWithRelayToolProtocol(req.system, req.tools, { disableNativeTools })
-      : req.system;
+      ? buildAcpSystemWithRelayToolProtocol(stableSystem, req.tools, { disableNativeTools })
+      : stableSystem;
     const forceNewSession = req.forceNewSession === true;
     if (forceNewSession) {
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
@@ -839,6 +928,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       statefulSession,
       forceNewSession,
       senderDeviceContext: deps.senderDeviceContext,
+      volatileContext: currentRound === 0 || forceNewSession ? volatileContext : undefined,
       disableNativeTools,
     });
     const promptImages = extractAcpPromptImages(req.messages, forceNewSession ? 0 : currentRound, { statefulSession });

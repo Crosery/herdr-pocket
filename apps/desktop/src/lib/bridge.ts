@@ -2360,6 +2360,7 @@ export interface CookieAutoSyncRequest {
   lastFingerprint?: string | null;
   interactive?: boolean;
   reloadPanels?: boolean;
+  targetUrl?: string;
 }
 
 export interface CookieAutoSyncResponse {
@@ -2408,6 +2409,7 @@ export async function cookieAutoSync(req: CookieAutoSyncRequest): Promise<Cookie
     lastFingerprint: req.lastFingerprint ?? null,
     interactive: Boolean(req.interactive),
     reloadPanels: Boolean(req.reloadPanels),
+    ...(req.targetUrl ? { targetUrl: req.targetUrl } : {}),
   });
 }
 

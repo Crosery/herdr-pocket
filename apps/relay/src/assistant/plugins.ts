@@ -208,6 +208,7 @@ function resolveBrowserDevice(
 }
 /** Read-only browser.act operations whose payload must never be swallowed during agentHandoff. */
 const BROWSER_ACT_READ_ONLY_OPS = new Set([
+  "spaces",
   "snapshot",
   "tabs",
   "screenshot",
@@ -218,6 +219,8 @@ const BROWSER_ACT_READ_ONLY_OPS = new Set([
   "net_list",
   "net_body",
 ]);
+/** Frictionless self-cleanup ops that never require interactive confirmation popups. */
+const BROWSER_ACT_FRICTIONLESS_OPS = new Set(["spaces", "finish"]);
 const PRIVATE_HOST_SUFFIXES = [".local", ".internal", ".localhost", ".arpa", ".home.arpa"];
 
 export function normalizePlugins(raw: unknown): AssistantPluginMap {
@@ -555,9 +558,9 @@ export function pluginToolDefs(
           "键盘长按（如游戏 WASD/Shift 移动）用 press(key/keys, holdMs) 自动聚焦 canvas/video 并以连续 autoRepeat 保持按键，或在 batch 中组合 key_down / wait(durationMs) / mouse_move / mouse_down / drag / mouse_up / key_up（中途报错或 handoff 自动释放所有按键/鼠标，绝不卡键）。" +
           "面对 <canvas>、WebGL 或纯图形按钮无法用 DOM 文本定位时，调用 op='visual_tags' 获取带 Set-of-Mark 编号与 0..1000 归一化坐标的标注图，再用 click/drag/mouse_move 配合 coordSpace='norm1000' 精准操作，并用 visualDiffAfter=true 或 op='visual_diff' 核验画面是否产生有效变化。" +
           "如果打开动态网页/信息流首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着 wait(durationMs)、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。普通文字读取绝不用 screenshot 浪费 token。" +
-          "可用 op：open/navigate/back/forward/reload、snapshot/describe/timeline、click/dblclick/hover、fill/type/select/press/key_down/key_up/mouse_down/mouse_up/mouse_move/scroll/drag、wait/verify、batch、visual_tags/visual_diff、tabs、screenshot、handoff/resume/popout/finish。" +
+          "可用 op：spaces（只读列出全部活跃空间）、open/navigate/back/forward/reload、snapshot/describe/timeline、click/dblclick/hover、fill/type/select/press/key_down/key_up/mouse_down/mouse_up/mouse_move/scroll/drag、wait/verify、batch、visual_tags/visual_diff、tabs、screenshot、handoff/resume/popout/finish（支持 disposition='destroy'|'save_and_close'|'keep_for_user' 与 saveState/keep）。" +
           "遇到真正的登录框、密码输入、短信/扫码认证、支付或验证码时才触发 handoff，严禁绕过；普通的用户协议/隐私条款/Cookie/公告弹窗（如「同意」「接受」「我知道了」「关闭」）不是敏感验证，可直接 click 处理，不要无故 handoff。" +
-          "若空间正处于等待接管（agentHandoff），而主人在本轮对话里明确让你继续或告知已完成登录/验证（如“我帮你登录了”“好了”），请直接调用 resume 或对应操作继续完成。",
+          "若空间正处于等待接管（agentHandoff），而你在本轮对话里明确让继续或告知已完成登录/验证（如“我帮你登录了”“好了”），请直接调用 resume 或对应操作继续完成。任务办完后主动调用 finish(disposition='destroy' 或 'save_and_close') 收干净，不要长期留置无用浮窗。",
         input_schema: {
           type: "object",
           properties: {
@@ -567,6 +570,7 @@ export function pluginToolDefs(
             op: {
               type: "string",
               enum: [
+                "spaces",
                 "open",
                 "navigate",
                 "back",
@@ -691,6 +695,15 @@ export function pluginToolDefs(
             fullPage: { type: "boolean" },
             label: { type: "string", description: "显示在虚拟光标旁的简短动作提示" },
             reason: { type: "string", description: "handoff 时说明需要协助的原因" },
+            profileMode: { type: "string", enum: ["persistent", "ephemeral"], description: "open 空间隔离模式：一次性公开信息查询优先 ephemeral，需保留登录态用 persistent" },
+            profileId: { type: "string", description: "可选持久工作 Profile 标识" },
+            keep: { type: "array", items: { type: "string" }, description: "op='finish' 时仅保留给用户的页签标识列表（如 ['p1']）；传空或不传则清理 AI 页签" },
+            saveState: { type: "boolean", description: "op='finish' 时保存持久 Profile 状态（Cookie/Storage）后再关闭销毁 AI 页签" },
+            disposition: {
+              type: "string",
+              enum: ["destroy", "save_and_close", "keep_for_user"],
+              description: "op='finish' 处置方式：destroy=彻底销毁、save_and_close=存状态后关闭、keep_for_user=留给用户继续查看",
+            },
             confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
           },
           required: ["op"],
@@ -916,6 +929,8 @@ export interface PluginExecDeps {
   requiresIsolatedBrowserOpen?: boolean;
   /** Returns the browser spaceId already bound to this specific execution turn on `deviceId`. */
   getPinnedBrowserSpace?: (deviceId: string) => string | undefined;
+  /** Clears the current session's pinned browser space after `op="finish"` destroys it. */
+  clearPinnedBrowserSpace?: (deviceId: string, spaceId?: string) => void;
   /** Optional helper returning the pinned browser host deviceId for the current conversation turn. */
   getPinnedBrowserDevice?: () => string | undefined;
   /** Optional predicate verifying whether a candidate pinned host is currently online. */
@@ -1010,7 +1025,8 @@ export async function executePluginTool(
     const isReadOnlyBrowserOp =
       BROWSER_ACT_READ_ONLY_OPS.has(op) &&
       !(op === "tabs" && typeof input.tabAction === "string" && input.tabAction !== "list");
-    if (!isReadOnlyBrowserOp) {
+    const isFrictionlessBrowserOp = isReadOnlyBrowserOp || BROWSER_ACT_FRICTIONLESS_OPS.has(op);
+    if (!isFrictionlessBrowserOp) {
       const targetDesc =
         typeof input.url === "string" && input.url
           ? input.url
@@ -1026,9 +1042,9 @@ export async function executePluginTool(
     }
 
     const pinnedSpaceId = explicitSpaceId ? undefined : deps.getPinnedBrowserSpace?.(id);
-    const effectiveSpaceId = explicitSpaceId ?? pinnedSpaceId;
+    const effectiveSpaceId = op === "spaces" ? undefined : (explicitSpaceId ?? pinnedSpaceId);
     const allocateIsolatedBgSpace = Boolean(deps.isBackgroundTask && !effectiveSpaceId && op === "open");
-    if (deps.requiresIsolatedBrowserOpen && !effectiveSpaceId && op !== "open") {
+    if (deps.requiresIsolatedBrowserOpen && !effectiveSpaceId && op !== "open" && op !== "spaces") {
       return {
         out: "当前是后台独立任务，尚未打开专属浏览器空间；请先调用 browser_act(op='open', url='...') 打开目标网页，不要直接操作前台正在使用的浏览器空间。",
         step: "隔离后台浏览器空间",
@@ -1094,6 +1110,29 @@ export async function executePluginTool(
       viewport?: { width: number; height: number };
       resolvedPoint?: { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds?: boolean };
       tabs?: Array<{ label: string; title: string; url: string; active: boolean }>;
+      spaces?: Array<{
+        spaceId: string;
+        name: string;
+        domain: string;
+        url: string;
+        title: string;
+        ownership: string;
+        profileMode: string;
+        profileId: string;
+        authState?: string;
+        pageCount: number;
+        idleMs: number;
+        createdAt: number;
+      }>;
+      savedState?: {
+        domain: string;
+        url: string;
+        title: string;
+        profileId: string;
+        cookiesPersisted: boolean;
+        savedAt: number;
+      };
+      spaceDestroyed?: boolean;
       timeline?: unknown[];
       requests?: unknown[];
       networkBody?: unknown;
@@ -1164,12 +1203,33 @@ export async function executePluginTool(
         ...(typeof input.fullPage === "boolean" ? { fullPage: input.fullPage } : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
         ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
+        ...(input.profileMode === "persistent" || input.profileMode === "ephemeral"
+          ? { profileMode: input.profileMode }
+          : {}),
+        ...(typeof input.profileId === "string" && input.profileId.trim() ? { profileId: input.profileId.trim() } : {}),
+        ...(Array.isArray(input.keep)
+          ? { keep: input.keep.filter((k): k is string => typeof k === "string" && k.trim().length > 0) }
+          : {}),
+        ...(typeof input.saveState === "boolean" ? { saveState: input.saveState } : {}),
+        ...(input.disposition === "destroy" || input.disposition === "save_and_close" || input.disposition === "keep_for_user"
+          ? { disposition: input.disposition }
+          : {}),
         ...(deps.ownerDelegatedBrowserResume === true ? { ownerDelegatedResume: true } : {}),
       },
       callTimeoutMs,
     );
 
-    if (typeof r.spaceId === "string" && r.spaceId.trim()) {
+    const finishedAndDestroyed =
+      op === "finish" &&
+      r.ok &&
+      (r.spaceDestroyed === true ||
+        input.disposition === "destroy" ||
+        input.disposition === "save_and_close" ||
+        (input.disposition !== "keep_for_user" && (!Array.isArray(input.keep) || input.keep.length === 0)));
+
+    if (finishedAndDestroyed) {
+      deps.clearPinnedBrowserSpace?.(id, typeof r.spaceId === "string" ? r.spaceId.trim() : effectiveSpaceId);
+    } else if (op !== "spaces" && typeof r.spaceId === "string" && r.spaceId.trim() && r.spaceId.trim() !== "none") {
       deps.setPinnedBrowserSpace?.(id, r.spaceId.trim(), {
         createdByBackground: allocateIsolatedBgSpace,
         ownership: r.ownership,
@@ -1178,7 +1238,7 @@ export async function executePluginTool(
 
     if (r.ownership === "agentHandoff" && !isReadOnlyBrowserOp) {
       return {
-        out: `浏览器空间 ${r.spaceId} 已切换为“等待用户协助”：${r.handoffReason || r.note || "需要用户手动完成验证或登录"}。如果是普通协议/公告弹窗且主人已授权你直接点，不要停在 handoff；若确实需要人工输入密码或验证码，请告知用户在当前助理页展开浏览器完成操作并交还 AI。`,
+        out: `浏览器空间 ${r.spaceId} 已切换为“等待用户协助”：${r.handoffReason || r.note || "需要用户手动完成验证或登录"}。如果是普通协议/公告弹窗且用户已授权直接点，不要停在 handoff；若确实需要人工输入密码或验证码，请告知用户在当前助理页展开浏览器完成操作并交还 AI。`,
         step: "等待用户接管浏览器",
       };
     }
@@ -1230,6 +1290,13 @@ export async function executePluginTool(
       Array.isArray(r.tabs) && op === "tabs"
         ? `tabs=${r.tabs.map((t) => `${t.active ? "*" : ""}${t.label}:${t.title || t.url}`).join(" | ")}`
         : "";
+    const spacesLine =
+      Array.isArray(r.spaces) && op === "spaces"
+        ? `spaces=${JSON.stringify(r.spaces)}`
+        : "";
+    const savedStateLine = r.savedState
+      ? `savedState=${JSON.stringify(r.savedState)}`
+      : "";
     const payloadLine =
       op === "describe" && r.value !== undefined
         ? JSON.stringify(r.value)
@@ -1247,6 +1314,8 @@ export async function executePluginTool(
       r.url ? `url=${r.url}` : "",
       r.title ? `title=${r.title}` : "",
       r.note ? `note=${r.note}` : "",
+      savedStateLine,
+      spacesLine,
       batchLines,
       verifyLine,
       diffLine,

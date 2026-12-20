@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from "react";
 import {
   AppWindow,
   ChevronUp,
@@ -54,6 +54,15 @@ import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shell
 import { createLatestFrameQueue } from "../lib/previewFrames";
 import { computePortalFrameRect, resolvePortalFrameLayoutDims, type ContainedFrameRect } from "../lib/portalStageCoords";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
+import {
+  animatePipFlip,
+  cancelActivePipMotion,
+  PIP_COLLAPSE_DURATION_MS,
+  PIP_COLLAPSE_EASING,
+  PIP_EXPAND_DURATION_MS,
+  PIP_EXPAND_EASING,
+  type PipRectLike,
+} from "../lib/pipMotion";
 import { PocketButton, PocketIconButton, PocketHintButton, PocketTooltip } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
@@ -64,6 +73,7 @@ function normalizeLocalScreenPerm(raw: string | undefined): LocalScreenPerm {
   return "unknown";
 }
 
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
 const PIP_MIN_W = 188;
 const PIP_MAX_W = 880;
 const PIP_MIN_H = 144;
@@ -1322,6 +1332,48 @@ export function SessionPortalPiP({
 
   const dockHostId = agent?.deviceId ?? current?.hostId ?? "";
   const dockAgentKey = agent?.key ?? current?.agentKey ?? effectiveAgentKeys[0] ?? "";
+  const setFolded = useCallback(
+    (nextCollapsed: boolean) => {
+      clearHoverTimer();
+      setHoveredBackIdx(null);
+      userExpandedRef.current = !nextCollapsed;
+      setCollapsed(nextCollapsed);
+    },
+    [clearHoverTimer],
+  );
+
+  const pendingSessionFlipRef = useRef<{ rect: PipRectLike; durationMs: number; easing: string } | null>(null);
+  const handleAnimatedToggleCollapse = useCallback(() => {
+    const el = rootRef.current;
+    if (el && !gesture) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        pendingSessionFlipRef.current = {
+          rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+          durationMs: collapsed ? PIP_EXPAND_DURATION_MS : PIP_COLLAPSE_DURATION_MS,
+          easing: collapsed ? PIP_EXPAND_EASING : PIP_COLLAPSE_EASING,
+        };
+      }
+    }
+    setFolded(!collapsed);
+  }, [collapsed, gesture, setFolded]);
+
+  useIsomorphicLayoutEffect(() => {
+    const pending = pendingSessionFlipRef.current;
+    if (!pending) return;
+    pendingSessionFlipRef.current = null;
+    const origin = box.x === null || box.y === null ? "top right" : "top left";
+    return animatePipFlip(rootRef.current, pending.rect, {
+      durationMs: pending.durationMs,
+      easing: pending.easing,
+      origin,
+    });
+  }, [box.x, box.y, collapsed]);
+
+  useEffect(() => {
+    return () => cancelActivePipMotion(rootRef.current);
+  }, []);
+
   const handleDockToTab = useCallback(() => {
     if (!current) return;
     if (!dockAgentKey) {
@@ -1353,13 +1405,6 @@ export function SessionPortalPiP({
     userExpandedRef.current = true;
     setStackLayout(next);
     setCollapsed(false);
-  };
-
-  const setFolded = (nextCollapsed: boolean) => {
-    clearHoverTimer();
-    setHoveredBackIdx(null);
-    userExpandedRef.current = !nextCollapsed;
-    setCollapsed(nextCollapsed);
   };
 
   const currentAnchorRect = () => {
@@ -1913,7 +1958,7 @@ export function SessionPortalPiP({
             quality={62}
             bitmapCacheRef={bitmapCacheRef}
             onStartHeaderDrag={startMoveDrag}
-            onToggleCollapse={() => setFolded(!collapsed)}
+            onToggleCollapse={handleAnimatedToggleCollapse}
             onTuckToHeader={handleTuckToHeader}
             onTuckAll={totalOverlays > 1 && !isMulti ? handleTuckAll : undefined}
             onDockToTab={dockAgentKey ? handleDockToTab : undefined}

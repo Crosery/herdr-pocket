@@ -2969,7 +2969,18 @@ export class Host {
       }
       return;
     }
-    this.ws.send(json);
+    // Mirror Relay's `shouldBypassWsCompression`: JPEG/WebP `portal_frame` payloads are already compressed,
+    // so bypassing perMessageDeflate avoids ~150-200ms zlib queueing & CPU burn on both hostd and relay.
+    const isPortalFrame =
+      f.type === "stream_event" &&
+      json.length >= 1024 &&
+      typeof (f.event as { kind?: unknown } | null | undefined)?.kind === "string" &&
+      (f.event as { kind?: string }).kind === "portal_frame";
+    if (isPortalFrame) {
+      this.ws.send(json, { compress: false });
+    } else {
+      this.ws.send(json);
+    }
   }
 
   // -------------------------------------------------------------------------

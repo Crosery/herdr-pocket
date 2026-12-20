@@ -227,6 +227,39 @@ export const ACP_SESSION_HANDOFF_MAX_BYTES = 512 * 1024;
 export const ACP_SESSION_HANDOFF_MAX_IMAGES = 8;
 /** Accumulated turn budget per auto-resumed ACP session before proactive handoff rotation (100 turns). */
 export const ACP_SESSION_HANDOFF_MAX_TURNS = 100;
+/** Tighter byte budget for background wake/sub-assistant ACP sessions (`assistant:woken`, `assistant:sub`, etc.) (128 KiB). */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_BYTES = 128 * 1024;
+/** Tighter screenshot budget for background wake/sub-assistant ACP sessions. */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_IMAGES = 4;
+/** Tighter turn budget for background wake/sub-assistant ACP sessions (16 turns). */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_TURNS = 16;
+
+export function isBackgroundAcpSessionKey(sessionKey: string): boolean {
+  return (
+    sessionKey === "assistant:woken" ||
+    sessionKey === "assistant:sub" ||
+    sessionKey.startsWith("assistant:cal:") ||
+    sessionKey.startsWith("assistant:reminder")
+  );
+}
+
+export function resolveAcpSessionBudget(
+  sessionKey: string,
+  limits: { maxSessionBytes: number; maxSessionImages: number; maxSessionTurns: number } = ACP_DEFAULT_LIMITS,
+): { maxBytes: number; maxImages: number; maxTurns: number } {
+  if (isBackgroundAcpSessionKey(sessionKey)) {
+    return {
+      maxBytes: Math.min(limits.maxSessionBytes, ACP_BACKGROUND_SESSION_HANDOFF_MAX_BYTES),
+      maxImages: Math.min(limits.maxSessionImages, ACP_BACKGROUND_SESSION_HANDOFF_MAX_IMAGES),
+      maxTurns: Math.min(limits.maxSessionTurns, ACP_BACKGROUND_SESSION_HANDOFF_MAX_TURNS),
+    };
+  }
+  return {
+    maxBytes: limits.maxSessionBytes,
+    maxImages: limits.maxSessionImages,
+    maxTurns: limits.maxSessionTurns,
+  };
+}
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
@@ -2373,6 +2406,9 @@ class AcpSession {
   private configRevision = 0;
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
+  private loadingReplay = false;
+  loadReplayBytes = 0;
+  loadReplayImages = 0;
 
   constructor(
     config: AcpHarnessConfig,
@@ -2488,6 +2524,9 @@ class AcpSession {
     let data: Json;
     if (sessionId !== undefined) {
       if (!string(sessionId) || (!this.canLoad && !this.canResume)) throw new Failure("resume_failed");
+      this.loadingReplay = true;
+      this.loadReplayBytes = 0;
+      this.loadReplayImages = 0;
       try {
         if (this.canLoad) {
           data = await this.wire.call("session/load", params, signal, timeoutMs).catch((error: unknown) => {
@@ -2498,10 +2537,14 @@ class AcpSession {
       } catch (error) {
         if (reasonOf(error) === "rpc_error") throw new Failure("resume_failed");
         throw error;
+      } finally {
+        this.loadingReplay = false;
       }
       if (data.sessionId !== undefined && data.sessionId !== sessionId) throw new Failure("resume_failed");
       this.sessionId = sessionId;
     } else {
+      this.loadReplayBytes = 0;
+      this.loadReplayImages = 0;
       data = await this.wire.call("session/new", params, signal, timeoutMs);
       this.sessionId = string(data.sessionId);
       if (!this.sessionId) throw new Failure("protocol_error");
@@ -2786,6 +2829,24 @@ class AcpSession {
       } else if (!this.sessionId && typeof params.sessionId === "string") {
         this.earlyConfig = { id: params.sessionId, options };
       }
+    }
+    // Track replay volume during session/load so legacy multi-MB transcripts without prior
+    // telemetry are detected immediately and rotated to a fresh session.
+    if (this.loadingReplay && !turn) {
+      try {
+        this.loadReplayBytes += Buffer.byteLength(JSON.stringify(update), "utf8");
+      } catch {
+        // ignore unserializable payloads
+      }
+      const rawContent = update.content;
+      if (Array.isArray(rawContent)) {
+        for (const item of rawContent) {
+          if (object(item).type === "image") this.loadReplayImages += 1;
+        }
+      } else if (object(rawContent).type === "image") {
+        this.loadReplayImages += 1;
+      }
+      return;
     }
     // History replay during load, foreign sessions and post-response updates are not new output.
     if (!turn || !kind) return;
@@ -3537,6 +3598,8 @@ export class AcpAssistantRunner {
       if (session.canLoad || session.canResume) {
         const existing = this.sessions.get(key);
         const sameSession = existing?.sessionId === session.sessionId!;
+        const observedBytes = Math.max(sameSession ? (existing?.approxBytes ?? 0) : 0, session.loadReplayBytes);
+        const observedImages = Math.max(sameSession ? (existing?.imageCount ?? 0) : 0, session.loadReplayImages);
         remember(
           this.sessions,
           key,
@@ -3546,6 +3609,8 @@ export class AcpAssistantRunner {
             harness,
             sessionKey,
             sessionId: session.sessionId!,
+            ...(observedBytes > 0 ? { approxBytes: observedBytes } : {}),
+            ...(observedImages > 0 ? { imageCount: observedImages } : {}),
           },
           this.limits.maxCacheEntries,
         );
@@ -3640,13 +3705,14 @@ export class AcpAssistantRunner {
           const explicitSessionId = candidate.harness === request.harness ? request.sessionId : undefined;
           const candidateSavedKey = savedKey({ cwd, sessionKey: request.sessionKey, harness: candidate.harness });
           const existingSaved = !explicitSessionId ? this.sessions.get(candidateSavedKey) : undefined;
+          const sessionBudget = resolveAcpSessionBudget(request.sessionKey, this.limits);
           const budgetExceeded =
             Boolean(existingSaved) &&
-            ((existingSaved!.approxBytes ?? 0) >= this.limits.maxSessionBytes ||
-              (existingSaved!.imageCount ?? 0) >= this.limits.maxSessionImages ||
-              (existingSaved!.turnCount ?? 0) >= this.limits.maxSessionTurns);
-          const shouldRotate = !explicitSessionId && (request.forceNewSession === true || budgetExceeded);
-          const sessionRotationReason = shouldRotate
+            ((existingSaved!.approxBytes ?? 0) >= sessionBudget.maxBytes ||
+              (existingSaved!.imageCount ?? 0) >= sessionBudget.maxImages ||
+              (existingSaved!.turnCount ?? 0) >= sessionBudget.maxTurns);
+          let shouldRotate = !explicitSessionId && (request.forceNewSession === true || budgetExceeded);
+          let sessionRotationReason = shouldRotate
             ? (request.forceNewSession === true ? "relay_handoff" : "session_budget_exceeded")
             : undefined;
           if (shouldRotate) {
@@ -3658,15 +3724,39 @@ export class AcpAssistantRunner {
               this.deps.onSessionsChange?.(this.snapshotSessions());
             }
           }
-          const hadAutoLoadedSession = !explicitSessionId && !shouldRotate && this.sessions.has(candidateSavedKey);
+          let hadAutoLoadedSession = !explicitSessionId && !shouldRotate && this.sessions.has(candidateSavedKey);
           try {
-            const session = await this.attach(slot, {
+            let session = await this.attach(slot, {
               ...request,
               ...candidate,
               cwd,
               sessionId: explicitSessionId,
               forceNewSession: shouldRotate,
             }, signal);
+            // If an auto-resumed legacy session replayed more bytes/images than allowed for this sessionKey,
+            // evict it right away and open a clean session/new before prompting.
+            if (
+              !explicitSessionId &&
+              !shouldRotate &&
+              (session.loadReplayBytes >= sessionBudget.maxBytes ||
+                session.loadReplayImages >= sessionBudget.maxImages)
+            ) {
+              shouldRotate = true;
+              sessionRotationReason = "session_budget_exceeded";
+              hadAutoLoadedSession = false;
+              await session.close();
+              delete slot.session;
+              if (this.sessions.delete(candidateSavedKey)) {
+                this.deps.onSessionsChange?.(this.snapshotSessions());
+              }
+              session = await this.attach(slot, {
+                ...request,
+                ...candidate,
+                cwd,
+                sessionId: undefined,
+                forceNewSession: true,
+              }, signal);
+            }
             notify({ type: "ready" });
             const stopReason = await session.prompt(turn, signal);
             // Update persisted ACP session volume telemetry so future turns auto-rotate before bloat stalls.

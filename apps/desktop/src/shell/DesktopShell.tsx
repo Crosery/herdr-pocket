@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { shouldDesktopShellYieldKeyToMonaco } from "../lib/monacoSetup";
 import { installPlainCopyGuard } from "../lib/plainCopyGuard";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
@@ -1997,6 +1998,10 @@ export const DesktopShell = memo(function DesktopShell({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
+      if (!imeBusy && shouldDesktopShellYieldKeyToMonaco(e)) {
+        return;
+      }
       if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
         const s = shellStore.get();
         const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !s.settings && !s.palette;
@@ -2028,7 +2033,6 @@ export const DesktopShell = memo(function DesktopShell({
         }
       }
       const lowerKey = e.key.toLowerCase();
-      const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
       const dispatchOpenPaneFind = () => {
         const cur = shellStore.get();
         if (cur.palette) return;

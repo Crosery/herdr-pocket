@@ -87,6 +87,7 @@ import {
   teaHouseStore,
 } from "./lib/teaHouse";
 import { logger } from "./lib/log";
+import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import {
   popL3Surface,
@@ -802,6 +803,7 @@ function PocketAppShell() {
       // The desktop shell has its own shortcuts (shell/shortcuts.ts).
       if (!mobileRef.current) return;
       const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
+      if (!imeBusy && shouldDesktopShellYieldKeyToMonaco(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
       if (!imeBusy && mod && !e.altKey && lowerKey === "g" && isAnyPaneFindOpen()) {

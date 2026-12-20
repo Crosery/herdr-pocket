@@ -85,7 +85,6 @@ test("Linux X11 missing xdotool rejects injectInput() with clear install error i
 
 test("PortalManager.sendInput propagates applyInput errors as explicit errors and emits structured warning logs", async (t) => {
   const stateDir = mkdtempSync(join(tmpdir(), "hp-issue97-portal-"));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 
   const warnings: Array<{ level: string; msg: string; data?: Record<string, unknown> }> = [];
   const pm = new PortalManager({
@@ -107,7 +106,13 @@ test("PortalManager.sendInput propagates applyInput errors as explicit errors an
       warnings.push({ level, msg, data });
     },
   });
-  t.after(() => pm.stop());
+  t.after(() => {
+    try {
+      pm.stop();
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 
   const caps = await pm.capabilities(true);
   assert.equal(caps.canInjectInput, false);
