@@ -161,14 +161,22 @@ type ToolCall = (id: string, method: ToolMethod, params: RpcParams<ToolMethod>, 
 type UpdateOptions = Pick<ToolUpdateClientOptions, "tools" | "targets" | "fromVersion" | "onProgress" | "sleep"> & {
   batch: boolean;
   force?: boolean;
+  /** Keep mobile's own `"portal"` streams suspended until restart/settlement (legacy v0.3.32 recovery). */
+  suspendPortalDuringUpdate?: boolean;
 };
 
 // Preserve the sheet's inventory read budgets. Only an explicit refresh asks the host to probe upstream.
 const CHECK_TIMEOUT_MS = 15_000;
 const INVENTORY_TIMEOUT_MS = 8_000;
+const LEGACY_PORTAL_SUSPEND_SETTLE_MS = 350;
 
 /** One visible host on one paired link. A host restart does not replace the viewer's link. */
-export function createHostToolSession(hostId: string, link: AbortSignal, rpc: ToolCall) {
+export function createHostToolSession(
+  hostId: string,
+  link: AbortSignal,
+  rpc: ToolCall,
+  suspendPortal?: (hostId: string) => () => void,
+) {
   const controller = new AbortController();
   const { signal } = controller;
   let revision = 0;
@@ -201,21 +209,39 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     }
   }
 
-  async function update({ batch, force, ...options }: UpdateOptions) {
+  async function update({ batch, force, suspendPortalDuringUpdate, onProgress, sleep, ...options }: UpdateOptions) {
     if (signal.aborted || updating) return;
     updating = true;
     revision++;
+    let releasePortal: (() => void) | null = null;
+    if (suspendPortalDuringUpdate && suspendPortal) {
+      releasePortal = suspendPortal(hostId);
+      const waitFn = sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      await waitFn(LEGACY_PORTAL_SUSPEND_SETTLE_MS);
+    }
+    const releaseNow = () => {
+      if (!releasePortal) return;
+      const fn = releasePortal;
+      releasePortal = null;
+      fn();
+    };
     try {
       const result = await runToolUpdate({
         ...options,
         hostId,
         rpc: rpc as ToolUpdateRpc,
         signal,
+        sleep,
+        onProgress: (snap, restarting) => {
+          if (restarting) releaseNow();
+          onProgress?.(snap, restarting);
+        },
         ...(batch ? { mode: "fleet" } : {}),
         ...(force && !batch ? { force: true } : {}),
       });
       if (!signal.aborted) return result;
     } finally {
+      releaseNow();
       updating = false;
     }
   }
@@ -273,6 +299,7 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     update,
     setAutoUpdate,
     closeIdleBrowserSpacesForLegacyUpgrade,
+    suspendPortalStreams: () => (suspendPortal ? suspendPortal(hostId) : () => undefined),
     get updating() { return updating; },
     get closed() { return signal.aborted; },
   };

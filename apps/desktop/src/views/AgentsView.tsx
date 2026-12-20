@@ -1257,6 +1257,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     const draft = getComposerDraft(agent.key);
     pendingAttTokensRef.current = [];
+    composerPointerDownRef.current = false;
+    composerPointerSelectRef.current = false;
+    composerLastCaretRef.current = null;
     setTextState(draft.text);
     setAttachmentsState(draft.attachments);
     setUsageOpen(false);
@@ -4169,6 +4172,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const clearComposerInputOnly = (isOverride: boolean) => {
     if (isOverride) return;
     prevComposerInputRef.current = "";
+    composerPointerDownRef.current = false;
+    composerPointerSelectRef.current = false;
+    composerLastCaretRef.current = null;
     resetPromptHistoryBrowse();
     setText("");
     composer.clearValue();
@@ -4180,6 +4186,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevComposerInputRef.current = "";
     pendingAttTokensRef.current = [];
     attachmentsRef.current = [];
+    composerPointerDownRef.current = false;
+    composerPointerSelectRef.current = false;
+    composerLastCaretRef.current = null;
     resetPromptHistoryBrowse();
     clearComposerDraft(agent.key, { revoke });
     setTextState("");
@@ -4680,10 +4689,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     if (!visible) {
       composerPointerDownRef.current = false;
+      composerPointerSelectRef.current = false;
       return;
     }
     const clearPointer = () => {
       composerPointerDownRef.current = false;
+      composerPointerSelectRef.current = false;
     };
     window.addEventListener("mouseup", clearPointer);
     window.addEventListener("pointerup", clearPointer);
@@ -7384,8 +7395,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   );
                   if (step) {
                     e.preventDefault();
-                    el.setSelectionRange(step.start, step.end, step.direction);
                     composerLastCaretRef.current = step.direction === "backward" ? step.start : step.end;
+                    el.setSelectionRange(step.start, step.end, step.direction);
                     return;
                   }
                 }

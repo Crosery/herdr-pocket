@@ -433,18 +433,64 @@ fn build_local_hostd_upgrade_args(
     Ok(args)
 }
 
-fn find_local_hostd_cli_path() -> Option<PathBuf> {
-    if let Some(p) = find_program_path("herdr-pocket").or_else(|| find_program_path("hrp")) {
-        return Some(p);
-    }
+fn parse_node_version_dir_semver(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split(['.', '-', '+']);
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn find_managed_local_hostd_cli_in_home(home: &std::path::Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
-    if let Some(home) = home_dir() {
-        let candidate = home.join(".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket");
-        if is_program(&candidate) {
-            return Some(candidate);
+    {
+        for rel in [
+            ".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/hrp",
+        ] {
+            let candidate = home.join(rel);
+            if is_program(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let bases: Vec<PathBuf> = [
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            Some(home.join("AppData/Local")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for base in bases {
+            for rel in [
+                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
+                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
+                "Programs/herdr-pocket/current/apps/hostd/bin/hrp.cmd",
+                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
+                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
+            ] {
+                let candidate = base.join(rel);
+                if is_program(&candidate) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
+}
+
+fn find_local_hostd_cli_path() -> Option<PathBuf> {
+    // Always prioritize the managed installation over PATH so a developer symlink in
+    // `~/.local/bin/hrp` pointing at a Git checkout never shadows a real managed daemon install.
+    if let Some(home) = home_dir() {
+        if let Some(managed) = find_managed_local_hostd_cli_in_home(&home) {
+            return Some(managed);
+        }
+    }
+    find_program_path("herdr-pocket").or_else(|| find_program_path("hrp"))
 }
 
 /// Detects when a resolved CLI binary lives inside a Git working tree (unmanaged source checkout)
@@ -477,24 +523,40 @@ fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi:
             push_unique(parent.to_path_buf());
         }
     }
+    // Preserve the user's existing PATH (asdf, mise, nodenv, custom Node) BEFORE system fallbacks
+    // so `/usr/bin` never shadows newer user-managed runtimes.
+    if let Some(existing) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&existing) {
+            push_unique(entry);
+        }
+    }
     #[cfg(not(windows))]
     {
         if let Some(home) = home_dir() {
             push_unique(home.join(".local/bin"));
             push_unique(home.join(".volta/bin"));
             push_unique(home.join(".fnm/current/bin"));
+            push_unique(home.join(".asdf/shims"));
+            push_unique(home.join(".local/share/mise/shims"));
+            push_unique(home.join(".nodenv/shims"));
             push_unique(home.join(".bun/bin"));
             push_unique(home.join(".cargo/bin"));
-            // Include the highest-versioned nvm node bin if present (GUI apps miss shell rc PATH).
+            // Include the numerically highest-versioned nvm node bin (GUI apps miss shell rc PATH).
             let nvm_versions = home.join(".nvm/versions/node");
             if let Ok(rd) = std::fs::read_dir(&nvm_versions) {
-                let mut bins: Vec<PathBuf> = rd
+                let mut bins: Vec<((u64, u64, u64), PathBuf)> = rd
                     .flatten()
-                    .map(|e| e.path().join("bin"))
-                    .filter(|p| p.is_dir())
+                    .filter_map(|e| {
+                        let bin_dir = e.path().join("bin");
+                        if !bin_dir.is_dir() {
+                            return None;
+                        }
+                        let ver = parse_node_version_dir_semver(&e.file_name().to_string_lossy());
+                        Some((ver, bin_dir))
+                    })
                     .collect();
-                bins.sort();
-                if let Some(latest) = bins.pop() {
+                bins.sort_by_key(|(ver, _)| *ver);
+                if let Some((_, latest)) = bins.pop() {
                     push_unique(latest);
                 }
             }
@@ -503,11 +565,6 @@ fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi:
         push_unique(PathBuf::from("/usr/local/bin"));
         push_unique(PathBuf::from("/usr/bin"));
         push_unique(PathBuf::from("/bin"));
-    }
-    if let Some(existing) = std::env::var_os("PATH") {
-        for entry in std::env::split_paths(&existing) {
-            push_unique(entry);
-        }
     }
     std::env::join_paths(path_entries).ok()
 }
@@ -587,14 +644,20 @@ fn run_local_hostd_upgrade_with_bin(
     }
     let _cleanup = TempFileCleanup(out_path.clone(), err_path.clone());
 
-    let out_file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
+    let mut out_opts = std::fs::OpenOptions::new();
+    out_opts.create_new(true).write(true);
+    let mut err_opts = std::fs::OpenOptions::new();
+    err_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        out_opts.mode(0o600);
+        err_opts.mode(0o600);
+    }
+    let out_file = out_opts
         .open(&out_path)
         .map_err(|e| format!("创建升级输出暂存文件失败: {e}"))?;
-    let err_file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
+    let err_file = err_opts
         .open(&err_path)
         .map_err(|e| format!("创建升级错误暂存文件失败: {e}"))?;
 
@@ -2324,6 +2387,46 @@ mod tests {
         );
         assert!(src_res.is_err());
         assert!(src_res.err().unwrap().contains("源码仓库目录"));
+
+        // 5) Numeric semver sorting for nvm directories (v22.x > v9.x)
+        assert!(
+            super::parse_node_version_dir_semver("v22.14.0")
+                > super::parse_node_version_dir_semver("v9.11.2")
+        );
+        assert!(
+            super::parse_node_version_dir_semver("v20.10.1")
+                > super::parse_node_version_dir_semver("v20.9.9")
+        );
+
+        // 6) Managed home install is found prior to PATH fallback
+        let fake_home = root.join("fake-home");
+        let managed_bin = fake_home.join(".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket");
+        std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        std::fs::write(&managed_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&managed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            super::find_managed_local_hostd_cli_in_home(&fake_home),
+            Some(managed_bin)
+        );
+
+        // 7) Existing user PATH entries precede `/usr/bin` so system Node never shadows asdf/mise/nodenv
+        let joined = super::build_local_hostd_upgrade_path_env(&mock_ok).unwrap();
+        let entries: Vec<std::path::PathBuf> = std::env::split_paths(&joined).collect();
+        if let Some(existing) = std::env::var_os("PATH") {
+            if let Some(first_existing) = std::env::split_paths(&existing)
+                .find(|p| p != std::path::Path::new("/usr/bin") && p != std::path::Path::new("/bin"))
+            {
+                let idx_existing = entries.iter().position(|p| p == &first_existing);
+                let idx_usr_bin = entries.iter().position(|p| p == std::path::Path::new("/usr/bin"));
+                if let (Some(ie), Some(iu)) = (idx_existing, idx_usr_bin) {
+                    assert!(
+                        ie < iu,
+                        "existing PATH entry {:?} (idx={ie}) must precede /usr/bin (idx={iu})",
+                        first_existing
+                    );
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

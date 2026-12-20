@@ -538,6 +538,7 @@ class SocketLink implements Link {
   private direct = new Map<string, DirectLink>();
   private lastGoodDirectAddr = new Map<string, string>();
   private directTry = new Map<string, DirectAttempt>();
+  private suspendedPortalHosts = new Map<string, number>();
   private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
   readonly traffic = new TransportTraffic();
 
@@ -990,7 +991,38 @@ class SocketLink implements Link {
     return link?.open && link.kind !== "webrtc-p2p" ? { addr: link.addr, port: link.port } : null;
   }
 
+  suspendPortalStreams(to: string): () => void {
+    const nextCount = (this.suspendedPortalHosts.get(to) ?? 0) + 1;
+    this.suspendedPortalHosts.set(to, nextCount);
+    if (nextCount === 1) {
+      for (const s of [...this.streams.values()]) {
+        if (s.to !== to || s.stream !== "portal") continue;
+        if (s.via) s.via.unsubscribe(s.id);
+        else this.send({ type: "stream_unsubscribe", id: s.id, to });
+      }
+    }
+    let resumed = false;
+    return () => {
+      if (resumed) return;
+      resumed = true;
+      const left = Math.max(0, (this.suspendedPortalHosts.get(to) ?? 0) - 1);
+      if (left > 0) {
+        this.suspendedPortalHosts.set(to, left);
+        return;
+      }
+      this.suspendedPortalHosts.delete(to);
+      if (this.closed) return;
+      for (const s of [...this.streams.values()]) {
+        if (s.to !== to || s.stream !== "portal") continue;
+        this.openStream(s);
+      }
+    };
+  }
+
   private openStream(s: Stream) {
+    if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) {
+      return;
+    }
     const latestParams = this.resolveStreamParams(s);
     if (s.via) {
       const id = s.id;
@@ -1353,6 +1385,16 @@ export function subscribe(to: string, stream: StreamKind, params: unknown, onEve
   }
   const resolved = typeof params === "function" ? (params as () => unknown)() : params;
   return current.subscribe(to, stream, resolved, onEvent, onState);
+}
+
+/**
+ * Immediately tears down all active `"portal"` streams for `to` (both host list and frame streams)
+ * until the returned `resume()` callback runs. Required when upgrading legacy v0.3.32 hosts that
+ * treat passive portal streams as active work.
+ */
+export function suspendHostPortalStreams(to: string): () => void {
+  if (!to || !(current instanceof SocketLink)) return () => undefined;
+  return current.suspendPortalStreams(to);
 }
 
 export function getDirectEndpoint(to: string): { addr: string; port: number } | null {

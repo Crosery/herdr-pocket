@@ -260,7 +260,7 @@ export interface ClipboardAttachmentNative extends DraggedOsItemNative {
 export interface LocalHostdUpgradeResult {
   ok: boolean;
   binary: string;
-  exitCode?: number;
+  exitCode?: number | null;
   stdout?: string;
   stderr?: string;
   message: string;

@@ -8,7 +8,7 @@ import {
   type HostTools,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
-import { call, currentLinkLifetime } from "../lib/relay";
+import { call, currentLinkLifetime, suspendHostPortalStreams } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { relTime } from "../lib/format";
 import {
@@ -138,7 +138,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
   const sessionRef = useRef<ReturnType<typeof createHostToolSession> | null>(null);
 
   useLayoutEffect(() => {
-    const session = createHostToolSession(hostId, link, call);
+    const session = createHostToolSession(hostId, link, call, suspendHostPortalStreams);
     sessionRef.current = session;
     return () => {
       session.close();
@@ -176,7 +176,12 @@ function HostToolPanel({ activeHost, link, selectHost }: {
     void loadHost(true);
   };
 
-  const runUpdate = async (targets: HostToolId[], batch = false, force = !batch) => {
+  const runUpdate = async (
+    targets: HostToolId[],
+    batch = false,
+    force = !batch,
+    suspendPortalDuringUpdate = false,
+  ) => {
     const session = sessionRef.current;
     if (!online || !session || session.closed || session.updating) return;
     // Hold the selected computer even if it goes offline and the list reorders during restart.
@@ -199,6 +204,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
     const outcome = await session.update({
       batch,
       force,
+      suspendPortalDuringUpdate,
       tools: tools ?? undefined,
       targets,
       fromVersion,
@@ -244,10 +250,10 @@ function HostToolPanel({ activeHost, link, selectHost }: {
       }
       setNote(
         res.closedCount > 0
-          ? `已关闭 ${res.closedCount} 个空闲浏览器空间，正在重试升级…`
-          : "未发现空闲浏览器空间，正在重试升级…",
+          ? `已暂停预览并关闭 ${res.closedCount} 个空闲浏览器空间，正在重试升级…`
+          : "已暂停预览并准备重试升级…",
       );
-      await runUpdate(["hostd"], false, true);
+      await runUpdate(["hostd"], false, true, true);
     } finally {
       setRecoveringLegacy(false);
     }

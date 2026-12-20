@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -476,12 +477,28 @@ describe("Assistant Stop button (Desktop & Mobile) and strict compactTraceMode c
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser acceptance");
 
+    const ephemeralPort = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.on("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === "string") {
+          srv.close(() => reject(new Error("Failed to resolve ephemeral loopback port")));
+          return;
+        }
+        const { port } = addr;
+        srv.close((err) => (err ? reject(err) : resolve(port)));
+      });
+    });
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-stop-cache-"));
     const { createServer } = await import("vite");
     const vite = await createServer({
       root: DESKTOP_ROOT,
       configFile: path.join(DESKTOP_ROOT, "vite.config.ts"),
+      cacheDir: viteCacheDir,
       logLevel: "silent",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
+      server: { host: "127.0.0.1", port: ephemeralPort, strictPort: true },
     });
     await vite.listen();
     const resolvedUrl = vite.resolvedUrls?.local?.[0];
@@ -492,6 +509,11 @@ describe("Assistant Stop button (Desktop & Mobile) and strict compactTraceMode c
       await browser.close();
       (vite.httpServer as { closeAllConnections?: () => void } | null)?.closeAllConnections?.();
       await vite.close();
+      try {
+        fs.rmSync(viteCacheDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup failure
+      }
     });
     await browser.setViewport(1280, 800);
 
@@ -499,34 +521,44 @@ describe("Assistant Stop button (Desktop & Mobile) and strict compactTraceMode c
       browser.consoleErrors.length = 0;
       browser.pageExceptions.length = 0;
 
-      await browser.navigate(resolvedUrl);
-      await browser.waitFor(`document.readyState === "complete" && document.querySelector("#root")`);
-
-      // Seed demo://local session + theme preference and reload straight into the real desktop AssistantView
-      await browser.eval(`(() => {
-        localStorage.clear();
-        localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
-          server: "demo://local",
-          token: "demo-token",
-          deviceId: "demo-viewer",
-          deviceName: "Demo Mac",
-        }));
-        localStorage.setItem("herdr-pocket-client-prefs-v1", JSON.stringify({
-          theme: ${JSON.stringify(theme)},
-          onboarding: "done",
-          tutorialStatus: 2,
-          lastServer: "demo://local",
-        }));
-        localStorage.setItem("herdr-pocket.demo-lifecycle-v1", JSON.stringify({
-          onboardingCompleted: true,
-          onboardingCompletedAt: Date.now(),
-          assistantStageMode: "assistant",
-        }));
-        localStorage.setItem("herdr.assistantOnboardingDismissedByServer.v1", JSON.stringify({
-          "demo://local": { status: "completed", version: 99, updatedAt: Date.now() },
-        }));
-      })()`);
-      await browser.navigate(resolvedUrl);
+      await browser.navigate("about:blank");
+      // Seed demo://local session + theme preference BEFORE page scripts execute so tutorial overlay never boots
+      const added = (await browser.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `
+          if (location.protocol !== "about:") {
+            localStorage.clear();
+            sessionStorage.clear();
+            localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
+              server: "demo://local",
+              token: "demo-token",
+              deviceId: "demo-viewer",
+              deviceName: "Demo Mac",
+            }));
+            localStorage.setItem("herdr-pocket-client-prefs-v1", JSON.stringify({
+              theme: ${JSON.stringify(theme)},
+              onboarding: "done",
+              tutorialStatus: 2,
+              lastServer: "demo://local",
+            }));
+            localStorage.setItem("herdr-pocket.demo-lifecycle-v1", JSON.stringify({
+              onboardingCompleted: true,
+              onboardingCompletedAt: Date.now(),
+              assistantStageMode: "assistant",
+            }));
+            localStorage.setItem("herdr.assistantOnboardingDismissedByServer.v1", JSON.stringify({
+              "demo://local": { status: "completed", version: 99, updatedAt: Date.now() },
+            }));
+          }
+        `,
+      })) as { identifier?: string };
+      try {
+        await browser.navigate(resolvedUrl);
+        await browser.waitFor(`document.readyState === "complete" && document.querySelector("#root")`);
+      } finally {
+        if (added?.identifier) {
+          await browser.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }).catch(() => {});
+        }
+      }
 
       // Open the Personal Assistant view if DesktopShell landed on the agent workspace
       await browser.waitFor(

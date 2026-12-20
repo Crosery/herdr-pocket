@@ -1018,11 +1018,13 @@ describe("Hotfix 2: Composer image-paste focus, caret preservation & CSS mirror 
 
     let vite: ViteDevServer | null = null;
     let browser: HeadlessCdpSession | null = null;
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-paste-cache-"));
 
     try {
       const ephemeralPort = await reserveLoopbackPort();
       vite = await createViteServer({
         root: DESKTOP_ROOT,
+        cacheDir: viteCacheDir,
         server: { host: "127.0.0.1", port: ephemeralPort, strictPort: true },
         logLevel: "silent",
       });
@@ -1522,6 +1524,11 @@ describe("Hotfix 2: Composer image-paste focus, caret preservation & CSS mirror 
     } finally {
       await browser?.close();
       await vite?.close();
+      try {
+        fs.rmSync(viteCacheDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup failure
+      }
     }
   });
 });

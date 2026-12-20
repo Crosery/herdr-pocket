@@ -60,3 +60,102 @@ test("closeIdleBrowserSpacesForLegacyUpgrade calls real browser.act finish and s
     ],
   );
 });
+
+test("mobile legacy retry suspends own portal streams until hostd enters restarting or settles", async () => {
+  const events: string[] = [];
+  let polls = 0;
+  const link = new AbortController();
+  const session = createHostToolSession(
+    "host-legacy",
+    link.signal,
+    async (_id, method) => {
+      events.push(`rpc:${method}`);
+      if (method === "tools.update") {
+        assert.equal(events.includes("suspend:host-legacy"), true, "portal must be suspended before retry RPC");
+        assert.equal(events.includes("resume:host-legacy"), false, "portal must stay suspended during update");
+        return {
+          jobId: "job-m1",
+          running: true,
+          handoffId: "ho-m1",
+          targets: ["hostd"],
+          completed: [],
+          tools: {},
+          hostVersion: "0.3.32",
+          startedAt: 1,
+        };
+      }
+      if (method === "tools.updateStatus") {
+        polls += 1;
+        assert.equal(events.includes("resume:host-legacy"), false, "portal must remain suspended while downloading before restart");
+        return {
+          jobId: "job-m1",
+          running: false,
+          handoffId: "ho-m1",
+          targets: ["hostd"],
+          completed: [
+            {
+              id: "hostd",
+              ok: true,
+              status: "restarting",
+              fromVersion: "0.3.32",
+              toVersion: "0.3.44",
+              handoffId: "ho-m1",
+              message: "正在重启至 v0.3.44",
+            },
+          ],
+          tools: {},
+          hostVersion: "0.3.32",
+          startedAt: 1,
+          finishedAt: 2,
+        };
+      }
+      if (method === "host.info") {
+        // Once hostd transitioned into restarting, portal should already be released cleanly.
+        assert.equal(events.includes("resume:host-legacy"), true, "portal should resume once restarting begins");
+        return {
+          version: "0.3.44",
+          tools: {
+            guard: {
+              hostd: {
+                id: "ho-m1",
+                fromVersion: "0.3.32",
+                toVersion: "0.3.44",
+                status: "healthy",
+                startedAt: 1,
+                updatedAt: 3,
+              },
+            },
+          },
+        };
+      }
+      return {};
+    },
+    (hostId) => {
+      events.push(`suspend:${hostId}`);
+      return () => events.push(`resume:${hostId}`);
+    },
+  );
+
+  const outcome = await session.update({
+    batch: false,
+    force: true,
+    suspendPortalDuringUpdate: true,
+    targets: ["hostd"],
+    fromVersion: "0.3.32",
+    sleep: async () => {
+      events.push("sleep");
+    },
+  });
+
+  assert.equal(polls, 1);
+  assert.equal(outcome?.status, "completed");
+  assert.deepEqual(events, [
+    "suspend:host-legacy",
+    "sleep",
+    "rpc:tools.update",
+    "sleep",
+    "rpc:tools.updateStatus",
+    "resume:host-legacy",
+    "rpc:host.info",
+  ]);
+});

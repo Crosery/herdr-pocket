@@ -176,12 +176,32 @@ export function evaluateHostUpgradeDevice(
 
 const trackedHosts = new Map<string, AbortController>();
 const pollTimers = new Map<string, ReturnType<typeof setInterval>>();
+const portalHoldReleases = new Map<string, () => void>();
 const doneClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const toastCallbacks = new Map<string, (text: string, isError?: boolean) => void>();
 let watcherInstalled = false;
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 
+function releasePortalHold(hostId: string): void {
+  const fn = portalHoldReleases.get(hostId);
+  if (!fn) return;
+  portalHoldReleases.delete(hostId);
+  try {
+    fn();
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+function holdPortalUntilSettled(hostId: string, release: () => void): void {
+  releasePortalHold(hostId);
+  portalHoldReleases.set(hostId, release);
+}
+
 function patchEntry(hostId: string, entry: HostUpgradeEntry | null): void {
+  if (!entry || entry.phase === "restarting" || entry.phase === "done" || entry.phase === "failed" || entry.phase === "deferred") {
+    releasePortalHold(hostId);
+  }
   hostUpgradeStore.set((cur) => {
     const nextMap = { ...cur.byHost };
     if (entry) nextMap[hostId] = entry;
@@ -209,6 +229,7 @@ function scheduleDoneClear(hostId: string, updatedAt: number): void {
       patchEntry(hostId, null);
     }
   }, DONE_BANNER_LINGER_MS);
+  (timer as unknown as { unref?: () => void }).unref?.();
   doneClearTimers.set(hostId, timer);
 }
 
@@ -448,14 +469,65 @@ export async function runLocalNativeHostdUpgrade(
 
 export type LegacyHostdRecoveryResult =
   | { mode: "local_cli"; ok: boolean; message: string }
-  | { mode: "remote_retry"; snapshot?: ToolUpdateJobSnapshot; error?: string };
+  | { mode: "remote_retry"; snapshot?: ToolUpdateJobSnapshot; error?: string; releasePortal?: () => void };
+
+/**
+ * Resolves the expected `targetVersion` when tracking a remote host upgrade after legacy recovery.
+ * Legacy v0.3.32 daemons default to the stable release channel (e.g. 0.3.44), so passing a desktop
+ * beta version (e.g. 0.3.45-beta.2) as `targetVersion` would trigger a false version-mismatch error
+ * in `runToolUpdate`. Prefer the host's own reported `toVersion` or `tools.hostd.latest` instead.
+ */
+function resolveLegacyRemoteTargetVersion(
+  snapshot: ToolUpdateJobSnapshot | undefined,
+  tools: HostTools | null | undefined,
+  requestedTargetVersion: string | undefined,
+  fromVersion: string | undefined,
+): string | undefined {
+  const item = snapshot?.completed?.find((c) => c.id === "hostd");
+  const itemTo = bareVersion(item?.toVersion);
+  if (itemTo) return itemTo;
+  const hostLatest = bareVersion(tools?.latest?.hostd);
+  if (hostLatest) return hostLatest;
+  const req = bareVersion(requestedTargetVersion);
+  // If desktop is on a prerelease channel (`-beta`, `-rc`, etc.) while the remote host is a legacy
+  // daemon upgrading via its default stable channel, omit strict targetVersion pinning so the host's
+  // own receipt/toVersion governs verification.
+  if (req && /-/.test(req) && fromVersion && !/-/.test(fromVersion)) {
+    return undefined;
+  }
+  return req || undefined;
+}
+
+/** Waits for an active host upgrade entry to reach a terminal phase (used by fleet canary gating). */
+async function waitForHostUpgradeSettlement(
+  hostId: string,
+  signal: AbortSignal,
+  sleep: (ms: number) => Promise<void>,
+  maxWaitMs = HOST_UPGRADE_TIMEOUT_MS,
+): Promise<HostUpgradeEntry | undefined> {
+  const deadline = Date.now() + maxWaitMs;
+  while (!signal.aborted) {
+    const cur = hostUpgradeStore.get().byHost[hostId];
+    if (!cur || !isHostUpgradeActive(cur)) return cur;
+    sweepAllHosts();
+    const afterSweep = hostUpgradeStore.get().byHost[hostId];
+    if (!afterSweep || !isHostUpgradeActive(afterSweep)) return afterSweep;
+    if (Date.now() >= deadline) return afterSweep;
+    await sleep(500);
+  }
+  return hostUpgradeStore.get().byHost[hostId];
+}
 
 /**
  * Automated fallback when a legacy hostd rejects an explicit update with a false-busy error:
  * - On `[本机]` (co-located Tauri app): runs the whitelisted local CLI directly.
- * - On remote hosts: immediately tears down the global `portal` watcher stream (bypassing the
- *   120s grace delay), finishes idle AI browser spaces, waits briefly for disconnect propagation,
- *   retries `tools.update` once, and restores the portal watcher in `finally`.
+ * - On remote hosts: immediately tears down all `"portal"` streams (global watcher + per-portal
+ *   frame streams, bypassing the 120s grace delay), finishes idle AI browser spaces, waits briefly
+ *   for disconnect propagation, and retries `tools.update` once.
+ * - CRITICAL (v0.3.32 two-stage preflight): when `retrySnap.running === true`, the legacy daemon
+ *   still has to download the release and run a SECOND `preflightHost()` inside `beforeActivate`,
+ *   so we MUST keep portal streams suspended until the caller transitions into `restarting` or a
+ *   terminal state via the returned `releasePortal()` callback!
  */
 export async function tryRecoverLegacyHostdUpgrade(
   hostId: string,
@@ -465,6 +537,7 @@ export async function tryRecoverLegacyHostdUpgrade(
     targetVersion?: string;
     tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
+    holdPortalWhileRunning?: boolean;
   } = {},
 ): Promise<LegacyHostdRecoveryResult> {
   const isLocal = opts.isLocalHost ?? defaultIsLocalHostTarget(hostId);
@@ -483,6 +556,7 @@ export async function tryRecoverLegacyHostdUpgrade(
   const suspendPortal = opts.suspendPortal ?? suspendHostPortalWatcher;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const resumePortal = suspendPortal(hostId);
+  let transferReleaseToCaller = false;
   try {
     await closeIdleBrowserSpacesForLegacyUpgrade(hostId, call).catch(() => undefined);
     await sleep(LEGACY_PORTAL_CLOSE_SETTLE_MS);
@@ -492,11 +566,18 @@ export async function tryRecoverLegacyHostdUpgrade(
       { targets: ["hostd"], waitMs: 3_000, force: true },
       20_000,
     );
+    const stillRunning = Boolean(retrySnap?.running && !isSnapshotLegacyBusyHostd(retrySnap));
+    if (stillRunning && opts.holdPortalWhileRunning !== false) {
+      transferReleaseToCaller = true;
+      return { mode: "remote_retry", snapshot: retrySnap, releasePortal: resumePortal };
+    }
     return { mode: "remote_retry", snapshot: retrySnap };
   } catch (err) {
     return { mode: "remote_retry", error: (err as Error)?.message || "重试升级失败" };
   } finally {
-    resumePortal();
+    if (!transferReleaseToCaller) {
+      resumePortal();
+    }
   }
 }
 
@@ -556,6 +637,7 @@ export async function startHostdUpgrade(
       20_000,
     );
     if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
+    let recoveredLegacy = false;
     if (isSnapshotLegacyBusyHostd(snap)) {
       const recovered = await tryRecoverLegacyHostdUpgrade(hostId, hostName, {
         fromVersion,
@@ -567,33 +649,51 @@ export async function startHostdUpgrade(
         suspendPortal: opts.suspendPortal,
         isLocalHost: opts.isLocalHost,
         sleep: opts.sleep,
+        holdPortalWhileRunning: true,
       });
       if (recovered.mode === "local_cli") return;
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        recovered.releasePortal?.();
+        return;
+      }
+      if (recovered.releasePortal) {
+        holdPortalUntilSettled(hostId, recovered.releasePortal);
+      }
       if (recovered.snapshot) {
         snap = recovered.snapshot;
+        recoveredLegacy = true;
       }
     }
     if (snap.handoffId || snap.completed.some((item) => item.id === "hostd" && item.handoffId)) {
-      await trackUpdate(
-        { hostId, hostName, targets: ["hostd"], tools: opts.tools, fromVersion, targetVersion },
-        {
-          rpc: opts.rpc,
-          runLocalCli: opts.runLocalCli,
-          suspendPortal: opts.suspendPortal,
-          isLocalHost: opts.isLocalHost,
-          sleep: opts.sleep,
-        },
-        signal,
-        undefined,
-        snap,
-      );
+      const effectiveTargetVersion = recoveredLegacy
+        ? resolveLegacyRemoteTargetVersion(snap, opts.tools, targetVersion, fromVersion)
+        : targetVersion;
+      try {
+        await trackUpdate(
+          { hostId, hostName, targets: ["hostd"], tools: opts.tools, fromVersion, targetVersion: effectiveTargetVersion },
+          {
+            rpc: opts.rpc,
+            runLocalCli: opts.runLocalCli,
+            suspendPortal: opts.suspendPortal,
+            isLocalHost: opts.isLocalHost,
+            sleep: opts.sleep,
+          },
+          signal,
+          undefined,
+          snap,
+        );
+      } finally {
+        releasePortalHold(hostId);
+      }
       return;
     }
     applySnapshot(hostId, snap);
 
     const after = hostUpgradeStore.get().byHost[hostId];
-    if (!after || after.phase !== "running" || !snap.running) return;
+    if (!after || after.phase !== "running" || !snap.running) {
+      releasePortalHold(hostId);
+      return;
+    }
 
     stopPoll(hostId);
     let inFlight = false;
@@ -775,6 +875,9 @@ async function trackUpdate(
       const current = hostUpgradeStore.get().byHost[hostId];
       if (trackHost && current?.guarded) {
         const item = snapshot.completed.find((c) => c.id === "hostd");
+        if (restarting) {
+          releasePortalHold(hostId);
+        }
         patchEntry(hostId, {
           ...current,
           phase: restarting ? "restarting" : "running",
@@ -810,9 +913,31 @@ async function trackUpdate(
       suspendPortal: opts.suspendPortal,
       isLocalHost: opts.isLocalHost,
       sleep: opts.sleep,
+      holdPortalWhileRunning: true,
     });
-    const settledAfter = nextHostInventorySeq();
     if (recovered.mode === "local_cli") {
+      if (recovered.ok && mode === "fleet") {
+        // Fleet canary MUST wait until the local daemon actually reconnects on the newer version
+        // instead of releasing wave 2 while still `restarting`.
+        const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+        const settled = await waitForHostUpgradeSettlement(hostId, controller.signal, sleepFn);
+        const settledAfter = nextHostInventorySeq();
+        if (settled?.phase === "done") {
+          return {
+            hostId,
+            status: "completed",
+            message: settled.message,
+            settledSeq: settledAfter,
+          };
+        }
+        return {
+          hostId,
+          status: settled?.phase === "failed" ? "failed" : "deferred",
+          message: settled?.message || "本机 CLI 已触发重启，等待重连验证超时",
+          settledSeq: settledAfter,
+        };
+      }
+      const settledAfter = nextHostInventorySeq();
       return {
         hostId,
         status: recovered.ok ? "completed" : "failed",
@@ -820,55 +945,93 @@ async function trackUpdate(
         settledSeq: settledAfter,
       };
     }
-    if (recovered.snapshot && !isSnapshotLegacyBusyHostd(recovered.snapshot)) {
-      const retrySnap = recovered.snapshot;
-      const retryItem = retrySnap.completed.find((c) => c.id === "hostd");
-      if (retrySnap.handoffId || retryItem?.handoffId) {
-        const retried = await runToolUpdate({
-          hostId,
-          targets: ["hostd"],
-          mode,
-          tools: entry.tools ?? undefined,
-          fromVersion,
-          targetVersion,
-          initial: retrySnap,
-          signal: controller.signal,
-          now: opts.now,
-          sleep: opts.sleep,
-          rpc: opts.rpc ?? rpcCall,
-        });
-        const retryPhase = retried.status === "completed" ? "done" : retried.status === "deferred" ? "deferred" : "failed";
-        const retryMsg =
-          retryPhase === "failed" ? formatHostdUpgradeError(retried.message, fromVersion) : retried.message;
-        const ts = Date.now();
-        if (current) {
-          patchEntry(hostId, {
-            ...current,
-            phase: retryPhase,
-            updatedAt: ts,
-            settledSeq: settledAfter,
-            message: retryMsg,
-            handoffId: retried.receipt?.id ?? retried.snapshot?.handoffId,
-            jobId: retried.snapshot?.jobId,
-            targetVersion: retried.receipt?.toVersion ?? current.targetVersion,
+    const releaseRemotePortal = recovered.releasePortal;
+    try {
+      if (recovered.snapshot && !isSnapshotLegacyBusyHostd(recovered.snapshot)) {
+        const retrySnap = recovered.snapshot;
+        const retryItem = retrySnap.completed.find((c) => c.id === "hostd");
+        const effectiveTargetVersion = resolveLegacyRemoteTargetVersion(
+          retrySnap,
+          entry.tools,
+          targetVersion || current?.targetVersion,
+          fromVersion || current?.fromVersion,
+        );
+        if (retrySnap.handoffId || retryItem?.handoffId) {
+          let releasedOnRestart = false;
+          const retried = await runToolUpdate({
+            hostId,
+            targets: ["hostd"],
+            mode,
+            tools: entry.tools ?? undefined,
+            fromVersion,
+            targetVersion: effectiveTargetVersion,
+            initial: retrySnap,
+            signal: controller.signal,
+            now: opts.now,
+            sleep: opts.sleep,
+            rpc: opts.rpc ?? rpcCall,
+            onProgress(snap, restarting) {
+              if (restarting && !releasedOnRestart) {
+                releasedOnRestart = true;
+                releaseRemotePortal?.();
+              }
+              publishFleetEvent(() => opts.onProgress?.(hostId, snap, restarting));
+            },
           });
-          if (retryPhase === "done") scheduleDoneClear(hostId, ts);
+          const settledAfter = nextHostInventorySeq();
+          const retryPhase = retried.status === "completed" ? "done" : retried.status === "deferred" ? "deferred" : "failed";
+          const retryMsg =
+            retryPhase === "failed" ? formatHostdUpgradeError(retried.message, fromVersion) : retried.message;
+          const ts = Date.now();
+          if (current) {
+            patchEntry(hostId, {
+              ...current,
+              phase: retryPhase,
+              updatedAt: ts,
+              settledSeq: settledAfter,
+              message: retryMsg,
+              handoffId: retried.receipt?.id ?? retried.snapshot?.handoffId,
+              jobId: retried.snapshot?.jobId,
+              targetVersion: retried.receipt?.toVersion ?? current.targetVersion,
+            });
+            if (retryPhase === "done") scheduleDoneClear(hostId, ts);
+          }
+          return { hostId, ...retried, message: retryMsg, settledSeq: settledAfter };
         }
-        return { hostId, ...retried, message: retryMsg, settledSeq: settledAfter };
+        if (retrySnap.running || retryItem?.ok) {
+          if (releaseRemotePortal) {
+            holdPortalUntilSettled(hostId, releaseRemotePortal);
+          }
+          if (current) {
+            patchEntry(hostId, { ...current, guarded: false });
+          }
+          applySnapshot(hostId, retrySnap);
+          const st = hostUpgradeStore.get().byHost[hostId];
+          if (mode === "fleet" && st && isHostUpgradeActive(st)) {
+            const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+            const settled = await waitForHostUpgradeSettlement(hostId, controller.signal, sleepFn);
+            const settledAfter = nextHostInventorySeq();
+            return {
+              hostId,
+              status: settled?.phase === "done" ? "completed" : settled?.phase === "failed" ? "failed" : "deferred",
+              message: settled?.message || "已暂停预览并重新启动后台更新",
+              snapshot: retrySnap,
+              settledSeq: settledAfter,
+            };
+          }
+          const settledAfter = nextHostInventorySeq();
+          return {
+            hostId,
+            status: st?.phase === "failed" ? "failed" : "completed",
+            message: st?.message || "已暂停预览并重新启动后台更新",
+            snapshot: retrySnap,
+            settledSeq: settledAfter,
+          };
+        }
       }
-      if (retrySnap.running || retryItem?.ok) {
-        if (current) {
-          patchEntry(hostId, { ...current, guarded: false });
-        }
-        applySnapshot(hostId, retrySnap);
-        const st = hostUpgradeStore.get().byHost[hostId];
-        return {
-          hostId,
-          status: st?.phase === "failed" ? "failed" : "completed",
-          message: st?.message || "已暂停预览并重新启动后台更新",
-          snapshot: retrySnap,
-          settledSeq: settledAfter,
-        };
+    } finally {
+      if (releaseRemotePortal && !portalHoldReleases.has(hostId)) {
+        releaseRemotePortal();
       }
     }
   }

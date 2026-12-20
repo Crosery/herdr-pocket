@@ -523,8 +523,14 @@ interface HostPortalWatcherEntry {
   stop: () => void;
   suspended?: boolean;
 }
+interface HostPortalFrameSubController {
+  suspend: () => void;
+  resume: () => void;
+  isSuspended: () => boolean;
+}
 const hostPortalWatchers = new Map<string, HostPortalWatcherEntry>();
 const hostPortalSuspensions = new Map<string, number>();
+const activePortalFrameSubscriptions = new Map<string, Set<HostPortalFrameSubController>>();
 
 function hostVersionKey(hostId: string): string {
   const dev = liveStore.get().devices[hostId];
@@ -563,13 +569,29 @@ export function markHostPortalUnsupported(hostId: string): void {
 
 export function getPortalWatcherSnapshotForTest(
   hostId: string,
-): { refs: number; hasDisposeTimer: boolean; suspended?: boolean } | null {
+): {
+  refs: number;
+  hasDisposeTimer: boolean;
+  suspended?: boolean;
+  frameSubs: number;
+  suspendedFrameSubs: number;
+} | null {
   const cur = hostPortalWatchers.get(hostId);
+  const frameSet = activePortalFrameSubscriptions.get(hostId);
+  const frameSubs = frameSet?.size ?? 0;
+  let suspendedFrameSubs = 0;
+  if (frameSet) {
+    for (const sub of frameSet) {
+      if (sub.isSuspended()) suspendedFrameSubs += 1;
+    }
+  }
   if (!cur) return null;
   return {
     refs: cur.refs,
     hasDisposeTimer: cur.disposeTimer !== undefined,
     ...(cur.suspended ? { suspended: true } : {}),
+    frameSubs,
+    suspendedFrameSubs,
   };
 }
 
@@ -690,8 +712,12 @@ export function resetPortalClientStateForTest(): void {
     }
     w.stop();
   }
+  for (const set of activePortalFrameSubscriptions.values()) {
+    for (const sub of set) sub.suspend();
+  }
   hostPortalWatchers.clear();
   hostPortalSuspensions.clear();
+  activePortalFrameSubscriptions.clear();
   state = initialState;
 }
 
@@ -1598,6 +1624,12 @@ export function suspendHostPortalWatcher(hostId: string): () => void {
       hostPortalWatchers.delete(hostId);
     }
   }
+  const frameSubs = activePortalFrameSubscriptions.get(hostId);
+  if (frameSubs) {
+    for (const sub of [...frameSubs]) {
+      sub.suspend();
+    }
+  }
 
   let resumed = false;
   return () => {
@@ -1610,11 +1642,18 @@ export function suspendHostPortalWatcher(hostId: string): () => void {
     }
     hostPortalSuspensions.delete(hostId);
     const latest = hostPortalWatchers.get(hostId);
-    if (!latest || !latest.suspended) return;
-    if (latest.refs > 0) {
-      attachHostPortalWatcherStream(hostId, latest);
-    } else {
-      hostPortalWatchers.delete(hostId);
+    if (latest && latest.suspended) {
+      if (latest.refs > 0) {
+        attachHostPortalWatcherStream(hostId, latest);
+      } else {
+        hostPortalWatchers.delete(hostId);
+      }
+    }
+    const latestFrameSubs = activePortalFrameSubscriptions.get(hostId);
+    if (latestFrameSubs) {
+      for (const sub of [...latestFrameSubs]) {
+        sub.resume();
+      }
     }
   };
 }
@@ -2026,9 +2065,10 @@ export function subscribePortalFrames(
     let unsubClosed: (() => void) | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamSuspended = false;
 
-    const stopSubscription = () => {
-      alive = false;
+    const detachStreamAndTimers = () => {
+      streamLive = false;
       pendingAckSeq = lastAckedSeq;
       if (initialFallbackTimer !== null) {
         clearTimeout(initialFallbackTimer);
@@ -2047,6 +2087,37 @@ export function subscribePortalFrames(
         unsubStream = null;
         fn();
       }
+    };
+
+    const frameSubCtrl: HostPortalFrameSubController = {
+      suspend: () => {
+        if (!alive || streamSuspended) return;
+        streamSuspended = true;
+        detachStreamAndTimers();
+      },
+      resume: () => {
+        if (!alive || !streamSuspended || isPortalMarkedClosed(hostId, portalId)) return;
+        streamSuspended = false;
+        attachStreamAndTimers();
+      },
+      isSuspended: () => streamSuspended,
+    };
+    let hostFrameSet = activePortalFrameSubscriptions.get(hostId);
+    if (!hostFrameSet) {
+      hostFrameSet = new Set();
+      activePortalFrameSubscriptions.set(hostId, hostFrameSet);
+    }
+    hostFrameSet.add(frameSubCtrl);
+
+    const stopSubscription = () => {
+      alive = false;
+      streamSuspended = false;
+      const set = activePortalFrameSubscriptions.get(hostId);
+      if (set) {
+        set.delete(frameSubCtrl);
+        if (set.size === 0) activePortalFrameSubscriptions.delete(hostId);
+      }
+      detachStreamAndTimers();
       if (unsubClosed) {
         const fn = unsubClosed;
         unsubClosed = null;
@@ -2060,45 +2131,12 @@ export function subscribePortalFrames(
       }
     });
 
-    // Politely reprobe P2P on remote Portal viewport open when outside cooldown so video media
-    // streams can upgrade off Relay without hammering fresh stall bans.
-    nudgeDirectForPortal(hostId);
-    // Defer the one-shot fallback RPC capture briefly so a live push frame from subscribeStream
-    // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
-    initialFallbackTimer = setTimeout(() => {
-      initialFallbackTimer = null;
-      if (!alive || lastStreamActivityAt > 0 || state.framesById[portalId] || isPortalMarkedClosed(hostId, portalId)) {
-        return;
-      }
-      void capture().catch((err) => {
-        if (!alive) return;
-        if (isPortalClosedError(err)) {
-          markPortalClosed(hostId, portalId);
-          stopSubscription();
-          return;
-        }
-        consecutivePollErrors += 1;
-        const curItem = state.itemsById[portalId];
-        if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
-          ingestPortalStreamEvent(
-            {
-              kind: "portal_event",
-              action: "updated",
-              item: { ...curItem, streamError: (err as Error)?.message || "暂时无法获取远端画面" },
-              at: Date.now(),
-            },
-            hostId,
-          );
-        }
-      });
-    }, 350);
-
     const flushAck = () => {
       if (ackTimer !== null) {
         clearTimeout(ackTimer);
         ackTimer = null;
       }
-      if (!alive || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
+      if (!alive || streamSuspended || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
       if (isPortalMarkedClosed(hostId, portalId)) {
         stopSubscription();
         return;
@@ -2141,7 +2179,7 @@ export function subscribePortalFrames(
         })
         .finally(() => {
           ackInFlight = false;
-          if (!alive || isPortalMarkedClosed(hostId, portalId) || pendingAckSeq <= lastAckedSeq) return;
+          if (!alive || streamSuspended || isPortalMarkedClosed(hostId, portalId) || pendingAckSeq <= lastAckedSeq) return;
           if (consecutiveAckTimeouts >= 2) {
             const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
             ackTimer = setTimeout(flushAck, backoffMs);
@@ -2158,96 +2196,24 @@ export function subscribePortalFrames(
         });
     };
 
-    unsubStream = subscribeStream(
-      hostId,
-      "portal",
-      {
-        portalId,
-        fps,
-        binaryFrames: true,
-        ...(opts.maxWidth ? { maxWidth: opts.maxWidth } : {}),
-        ...(opts.quality ? { quality: opts.quality } : {}),
-        ...(opts.showCursor !== undefined ? { showCursor: opts.showCursor } : {}),
-      },
-      (ev) => {
-        if (!alive) return;
-        if (ev?.kind === "portal_event" && ev.action === "closed" && ev.item?.id === portalId) {
-          ingestPortalStreamEvent(ev, hostId);
-          stopSubscription();
-          return;
-        }
-        if (isPortalMarkedClosed(hostId, portalId)) {
-          stopSubscription();
-          return;
-        }
-        if (ev?.portalId === portalId) {
-          if (ev.kind === "portal_frame" && (ev.data || ev.rawBytes) && !progress.accept(ev.seq)) return;
-          if (ev.kind === "portal_heartbeat" && ev.idle && !busy && progress.requestRepair(ev.lastSentSeq)) {
-            void capture().catch(err => { if (isPortalClosedError(err)) stopSubscription(); });
-          }
-        }
-        const hasFrameYet = Boolean(state.framesById[portalId]);
-        if (
-          ev?.portalId === portalId &&
-          (ev?.kind === "portal_frame" || (ev?.kind === "portal_heartbeat" && hasFrameYet))
-        ) {
-          lastStreamActivityAt = Date.now();
-          consecutivePollErrors = 0;
-        }
-        if (ev?.kind === "portal_frame" && ev.portalId === portalId && typeof ev.seq === "number") {
-          if (ev.seq > pendingAckSeq) {
-            pendingAckSeq = ev.seq;
-            // On LAN, return credit on receipt instead of waiting a display frame for a pair.
-            // A slow ACK still leaves just one request and the latest cumulative sequence.
-            pendingLanAck = ev.transport === "lan-p2p";
-            if (consecutiveAckTimeouts >= 2) {
-              if (ackTimer === null && !ackInFlight) {
-                const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
-                ackTimer = setTimeout(flushAck, backoffMs);
-              }
-            } else if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
-              flushAck();
-            } else if (ackTimer === null && !ackInFlight) {
-              ackTimer = setTimeout(
-                flushAck,
-                isLocalLoopbackHost || ev.transport === "local"
-                  ? PORTAL_ACK_COALESCE_LOCAL_MS
-                  : PORTAL_ACK_COALESCE_REMOTE_MS,
-              );
-            }
-          }
-        }
-        ingestPortalStreamEvent(ev, hostId);
-      },
-      (st) => {
-        if (alive && st?.kind === "live") {
-          streamLive = true;
-          if (lastStreamActivityAt === 0 && state.framesById[portalId]) {
-            lastStreamActivityAt = Date.now();
-          }
-        }
-        if (alive && st?.kind === "error") streamLive = false;
-      },
-    );
-
-    // Fallback RPC poll kicks in whenever no first frame has arrived OR push stream goes quiet (>= 2600ms).
     const pollInterval = Math.max(450, Math.round(1000 / Math.max(1, Math.min(4, fps))));
     let lastErrorPollAt = 0;
-    pollTimer = setInterval(() => {
-      if (!alive || busy || isPortalMarkedClosed(hostId, portalId)) return;
-      const hasFrame = Boolean(state.framesById[portalId]);
-      if (hasFrame && streamLive && lastStreamActivityAt > 0 && Date.now() - lastStreamActivityAt < 2600) return;
-      if (state.itemsById[portalId]?.streamError) {
-        const now = Date.now();
-        if (now - lastErrorPollAt < 4000) return;
-        lastErrorPollAt = now;
-      }
-      void capture()
-        .then((res) => {
-          if (res) consecutivePollErrors = 0;
-        })
-        .catch((err) => {
-          if (!alive) return;
+
+    const attachStreamAndTimers = () => {
+      if (!alive || streamSuspended || isPortalMarkedClosed(hostId, portalId)) return;
+      detachStreamAndTimers();
+      // Politely reprobe P2P on remote Portal viewport open when outside cooldown so video media
+      // streams can upgrade off Relay without hammering fresh stall bans.
+      nudgeDirectForPortal(hostId);
+      // Defer the one-shot fallback RPC capture briefly so a live push frame from subscribeStream
+      // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
+      initialFallbackTimer = setTimeout(() => {
+        initialFallbackTimer = null;
+        if (!alive || streamSuspended || lastStreamActivityAt > 0 || state.framesById[portalId] || isPortalMarkedClosed(hostId, portalId)) {
+          return;
+        }
+        void capture().catch((err) => {
+          if (!alive || streamSuspended) return;
           if (isPortalClosedError(err)) {
             markPortalClosed(hostId, portalId);
             stopSubscription();
@@ -2255,19 +2221,134 @@ export function subscribePortalFrames(
           }
           consecutivePollErrors += 1;
           const curItem = state.itemsById[portalId];
-          if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 3) {
+          if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
             ingestPortalStreamEvent(
               {
                 kind: "portal_event",
                 action: "updated",
-                item: { ...curItem, streamError: (err as Error)?.message || "画面流连接超时，请点击重连" },
+                item: { ...curItem, streamError: (err as Error)?.message || "暂时无法获取远端画面" },
                 at: Date.now(),
               },
               hostId,
             );
           }
         });
-    }, pollInterval);
+      }, 350);
+
+      unsubStream = subscribeStream(
+        hostId,
+        "portal",
+        {
+          portalId,
+          fps,
+          binaryFrames: true,
+          ...(opts.maxWidth ? { maxWidth: opts.maxWidth } : {}),
+          ...(opts.quality ? { quality: opts.quality } : {}),
+          ...(opts.showCursor !== undefined ? { showCursor: opts.showCursor } : {}),
+        },
+        (ev) => {
+          if (!alive || streamSuspended) return;
+          if (ev?.kind === "portal_event" && ev.action === "closed" && ev.item?.id === portalId) {
+            ingestPortalStreamEvent(ev, hostId);
+            stopSubscription();
+            return;
+          }
+          if (isPortalMarkedClosed(hostId, portalId)) {
+            stopSubscription();
+            return;
+          }
+          if (ev?.portalId === portalId) {
+            if (ev.kind === "portal_frame" && (ev.data || ev.rawBytes) && !progress.accept(ev.seq)) return;
+            if (ev.kind === "portal_heartbeat" && ev.idle && !busy && progress.requestRepair(ev.lastSentSeq)) {
+              void capture().catch(err => { if (isPortalClosedError(err)) stopSubscription(); });
+            }
+          }
+          const hasFrameYet = Boolean(state.framesById[portalId]);
+          if (
+            ev?.portalId === portalId &&
+            (ev?.kind === "portal_frame" || (ev?.kind === "portal_heartbeat" && hasFrameYet))
+          ) {
+            lastStreamActivityAt = Date.now();
+            consecutivePollErrors = 0;
+          }
+          if (ev?.kind === "portal_frame" && ev.portalId === portalId && typeof ev.seq === "number") {
+            if (ev.seq > pendingAckSeq) {
+              pendingAckSeq = ev.seq;
+              // On LAN, return credit on receipt instead of waiting a display frame for a pair.
+              // A slow ACK still leaves just one request and the latest cumulative sequence.
+              pendingLanAck = ev.transport === "lan-p2p";
+              if (consecutiveAckTimeouts >= 2) {
+                if (ackTimer === null && !ackInFlight) {
+                  const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
+                  ackTimer = setTimeout(flushAck, backoffMs);
+                }
+              } else if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
+                flushAck();
+              } else if (ackTimer === null && !ackInFlight) {
+                ackTimer = setTimeout(
+                  flushAck,
+                  isLocalLoopbackHost || ev.transport === "local"
+                    ? PORTAL_ACK_COALESCE_LOCAL_MS
+                    : PORTAL_ACK_COALESCE_REMOTE_MS,
+                );
+              }
+            }
+          }
+          ingestPortalStreamEvent(ev, hostId);
+        },
+        (st) => {
+          if (alive && !streamSuspended && st?.kind === "live") {
+            streamLive = true;
+            if (lastStreamActivityAt === 0 && state.framesById[portalId]) {
+              lastStreamActivityAt = Date.now();
+            }
+          }
+          if (alive && st?.kind === "error") streamLive = false;
+        },
+      );
+
+      pollTimer = setInterval(() => {
+        if (!alive || streamSuspended || busy || isPortalMarkedClosed(hostId, portalId)) return;
+        const hasFrame = Boolean(state.framesById[portalId]);
+        if (hasFrame && streamLive && lastStreamActivityAt > 0 && Date.now() - lastStreamActivityAt < 2600) return;
+        if (state.itemsById[portalId]?.streamError) {
+          const now = Date.now();
+          if (now - lastErrorPollAt < 4000) return;
+          lastErrorPollAt = now;
+        }
+        void capture()
+          .then((res) => {
+            if (res) consecutivePollErrors = 0;
+          })
+          .catch((err) => {
+            if (!alive || streamSuspended) return;
+            if (isPortalClosedError(err)) {
+              markPortalClosed(hostId, portalId);
+              stopSubscription();
+              return;
+            }
+            consecutivePollErrors += 1;
+            const curItem = state.itemsById[portalId];
+            if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 3) {
+              ingestPortalStreamEvent(
+                {
+                  kind: "portal_event",
+                  action: "updated",
+                  item: { ...curItem, streamError: (err as Error)?.message || "画面流连接超时，请点击重连" },
+                  at: Date.now(),
+                },
+                hostId,
+              );
+            }
+          });
+      }, pollInterval);
+    };
+
+    if (isHostPortalSuspended(hostId)) {
+      streamSuspended = true;
+    } else {
+      attachStreamAndTimers();
+    }
 
     stopImpl = stopSubscription;
   };
