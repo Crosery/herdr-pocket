@@ -52,8 +52,8 @@
   min-width: 0;
 }
 
-.composer-textarea-stage > textarea,
-.composer-att-backdrop {
+.composer-input-wrap .composer-textarea-stage > textarea,
+.composer-input-wrap .composer-textarea-stage > .composer-att-backdrop {
   width: 100%;
   min-width: 0;
   font: inherit;
@@ -79,6 +79,13 @@
   line-break: auto;
   box-sizing: border-box;
   -webkit-font-smoothing: antialiased;
+}
+
+@media (hover: none) and (pointer: coarse), (max-width: 640px) {
+  .composer-input-wrap .composer-textarea-stage > textarea,
+  .composer-input-wrap .composer-textarea-stage > .composer-att-backdrop {
+    font-size: max(16px, calc(15px * var(--ts, 1)));
+  }
 }
 
 .composer-att-backdrop {

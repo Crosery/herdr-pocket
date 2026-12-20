@@ -23,6 +23,7 @@ import {
   formatUserModelDisplayName,
   mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels,
+  resolveHttpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type ModelRef,
@@ -590,7 +591,62 @@ export default function ModelsScreen() {
                 </Text>
               ) : null}
             </View>
-          ) : null}
+          ) : (() => {
+            const primaryHttp = models[0];
+            if (!primaryHttp) return null;
+            const httpLevels = resolveHttpModelThinkingLevels({
+              modelId: primaryHttp.model,
+              provider: primaryHttp.provider,
+              protocol: providers.get(primaryHttp.provider)?.protocol,
+            });
+            const activeHttpEffort = primaryHttp.effort?.trim().toLowerCase() || "";
+            if (httpLevels.length < 2) return null;
+            return (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
+                  思考深度 · {formatUserModelDisplayName(primaryHttp.model)}
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {["", ...httpLevels].map((lvl) => {
+                    const selected = activeHttpEffort === lvl;
+                    const label = lvl ? formatEffortLabel(lvl, true) : "默认";
+                    return (
+                      <Pressable
+                        key={lvl || "default"}
+                        disabled={busy}
+                        onPress={() => {
+                          const updatedMain: ModelRef = {
+                            provider: primaryHttp.provider,
+                            model: primaryHttp.model,
+                            ...(lvl ? { effort: lvl } : {}),
+                          };
+                          void save(
+                            [updatedMain, ...models.slice(1)],
+                            `思考深度已设为${label}`,
+                          );
+                        }}
+                        style={{
+                          flexGrow: 1,
+                          minWidth: 52,
+                          paddingVertical: 7,
+                          paddingHorizontal: 8,
+                          borderRadius: radius.sm,
+                          alignItems: "center",
+                          borderWidth: 1,
+                          borderColor: selected ? p.primary : p.divider,
+                          backgroundColor: selected ? p.accentContainer : p.surface2,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.accentText : p.ink }}>
+                          {label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            );
+          })()}
           <RowDivider />
           <Row
             icon="auto-fix"
@@ -886,6 +942,7 @@ function ModelItem({
             >
               {m.model}
             </Text>
+            {m.effort ? <Pill text={formatEffortLabel(m.effort, true)} /> : null}
             {fastest ? <Pill text="最快" tone="good" /> : null}
           </View>
           <Text numberOfLines={1} style={{ color: provider ? p.faint : p.error, fontSize: 11.5 }}>

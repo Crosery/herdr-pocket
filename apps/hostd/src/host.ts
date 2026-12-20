@@ -4,6 +4,7 @@ import {
   loadAcpSavedSessions,
   persistAcpSavedSessions,
   resolveAssistantHome,
+  shouldIsolateNativeToolsForHarness,
   type AcpSavedSession,
 } from "./acpAssistantRunner.ts";
 import { analyzeShellCommandForTrust, ensureWorkspaceTrustForCommand, prepareShellCommandTrust } from "./codexTrust.ts";
@@ -8452,6 +8453,12 @@ export class Host {
         }
       }
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
+      const fallbacks = Array.isArray(p?.fallbacks) ? p.fallbacks : undefined;
+      const requestedDisableNativeTools = p?.disableNativeTools === true;
+      const hasIsolatedCandidate =
+        requestedDisableNativeTools &&
+        (shouldIsolateNativeToolsForHarness(harness, true) ||
+          Boolean(fallbacks?.some((f) => shouldIsolateNativeToolsForHarness(f?.harness, true))));
       const requestedPermissionMode =
         p?.permissionMode === "ask" ? "ask" : p?.permissionMode === "full" ? "full" : "auto";
       const resolvedCwd =
@@ -8464,9 +8471,10 @@ export class Host {
         harness,
         model: typeof p?.model === "string" && p.model.trim() ? p.model.trim() : undefined,
         effort: typeof p?.effort === "string" && p.effort.trim() ? p.effort.trim() : undefined,
-        fallbacks: Array.isArray(p?.fallbacks) ? p.fallbacks : undefined,
+        fallbacks,
         fallbackToRelayModel: p?.fallbackToRelayModel === true,
         permissionMode: requestedPermissionMode,
+        ...(hasIsolatedCandidate ? { disableNativeTools: true } : {}),
         ...(requestedPermissionMode !== "ask"
           ? {
               onPermissionRequest: (req) =>

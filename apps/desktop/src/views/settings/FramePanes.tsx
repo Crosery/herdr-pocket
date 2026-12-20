@@ -1473,9 +1473,13 @@ export function MachinesPane({
 
   const runUpgradeHostd = useCallback(
     async (hostId: string, hostName: string, fromVersion?: string) => {
+      const dev = liveStore.get().devices[hostId];
+      const latestHint = dev?.tools?.latest?.hostd;
       await startHostdUpgrade(hostId, hostName, {
-        fromVersion,
-        targetVersion: appVersion(),
+        fromVersion: fromVersion || dev?.version,
+        ...(latestHint ? { targetVersion: latestHint } : {}),
+        force: true,
+        tools: dev?.tools,
         onToast: toast,
       });
     },

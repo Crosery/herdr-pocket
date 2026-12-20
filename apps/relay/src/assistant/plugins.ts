@@ -934,6 +934,10 @@ export interface PluginExecDeps {
   actionChainEnabled?: boolean;
   actionChainBackend?: DecisionBackendConfig | null;
   actionChainApiKey?: string;
+  /** Optional per-turn abort signal for immediate mid-turn cancellation/steer. */
+  signal?: AbortSignal;
+  /** Best-effort fire-and-forget cancellation hook for an in-flight host actionChain.run RPC. */
+  cancelActionChain?: (deviceId: string, runId?: string) => void;
   teaTools?: TeaToolsRuntime | null;
 }
 
@@ -1483,7 +1487,7 @@ export async function executePluginTool(
 
   if (name === "run_action_chain") {
     if (deps.actionChainEnabled !== true) {
-      throw new Error("行动链快决策插件（实验性）未开启，请先在「设置 › 实验性功能」启用");
+      throw new Error("行动链快决策插件（实验性）未开启，请先在「设置 › 扩展」启用");
     }
     const rawParams: ActionChainRunParams = {
       goal: input.goal as ActionChainRunParams["goal"],
@@ -1537,12 +1541,50 @@ export async function executePluginTool(
       ...(hardenedParams as unknown as Record<string, unknown>),
       ...(deps.actionChainApiKey ? { _apiKey: deps.actionChainApiKey } : {}),
     };
-    const res = await deps.callHost<ActionChainRunResult>(
+    const signal = deps.signal;
+    let cancelSent = false;
+    const fireActionChainCancel = () => {
+      if (cancelSent) return;
+      cancelSent = true;
+      if (deps.cancelActionChain) {
+        void Promise.resolve(deps.cancelActionChain(id)).catch(() => {});
+      } else {
+        void deps.callHost(id, "actionChain.cancel", {}, 5_000).catch(() => {});
+      }
+    };
+    if (signal?.aborted) {
+      fireActionChainCancel();
+      throw new Error("cancelled");
+    }
+    const runPromise = deps.callHost<ActionChainRunResult>(
       id,
       "actionChain.run",
       rpcPayload,
       rpcTimeoutMs,
     );
+    let onAbort: (() => void) | undefined;
+    let res: ActionChainRunResult;
+    try {
+      res = await (signal
+        ? new Promise<ActionChainRunResult>((resolve, reject) => {
+            onAbort = () => {
+              fireActionChainCancel();
+              runPromise.catch(() => {});
+              reject(new Error("cancelled"));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            runPromise.then(resolve, reject);
+          })
+        : runPromise);
+    } finally {
+      if (onAbort && signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
 
     const lines = [
       `状态：${res.status}${res.handoffSignal ? ` ${res.handoffSignal}` : res.status === "handoff_required" ? ` ${ACTION_CHAIN_HANDOFF_SIGNAL}` : ""}`,

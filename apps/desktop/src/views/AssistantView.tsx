@@ -45,6 +45,7 @@ import {
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels,
+  resolveHttpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type Agent,
@@ -102,8 +103,19 @@ import {
   type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
+import {
+  captureComposerSelectionSnapshot,
+  clipboardAttachmentsToFiles,
+  extractClipboardDataFiles,
+  isScopedPanePasteEligible,
+  refreshComposerSelectionSnapshot,
+  resolveDeferredInsertionSelection,
+  shouldRestoreComposerFocus,
+  tryHandleAssistantNativeClipboardPaste,
+  type ComposerSelectionSnapshot,
+} from "../lib/chatPasteBridge";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
-import { native } from "../lib/native";
+import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch,
   assistantActionError,
@@ -121,6 +133,7 @@ import {
   loadAssistantConfig,
   saveAssistantConfigWithRevRetry,
   sendToAssistant,
+  stopAssistantTurn,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
@@ -133,6 +146,7 @@ import {
   resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
+  stopAgentDriverTurn,
 } from "../lib/assistantDriver";
 import {
   createTaskFromAssistant,
@@ -437,14 +451,16 @@ export function AssistantView({
 
   const effectiveThinkingTarget = useMemo(() => {
     if (driverMode === "agent") {
-      return { modelId: "", harnessId: "", supportsEffort: false };
+      return { kind: "none" as const, modelId: "", harnessId: "", protocol: undefined as string | undefined, supportsEffort: false };
     }
     if (isAcpExecution) {
       const liveModels = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models ?? [];
       const seeded = mergeAcpHarnessModelChoices(activeAcpHarness, liveModels)[0]?.id || "";
       return {
+        kind: "acp" as const,
         modelId: assistantCfg?.acp?.model?.trim() || seeded,
         harnessId: activeAcpHarness,
+        protocol: undefined as string | undefined,
         supportsEffort: getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
       };
     }
@@ -452,27 +468,31 @@ export function AssistantView({
       const liveModels = acpHarnesses.find((h) => h.id === firstReadyZeroStateHarness.id)?.models ?? [];
       const seeded = mergeAcpHarnessModelChoices(firstReadyZeroStateHarness.id, liveModels)[0]?.id || "";
       return {
+        kind: "acp" as const,
         modelId: seeded,
         harnessId: firstReadyZeroStateHarness.id,
+        protocol: undefined as string | undefined,
         supportsEffort: getCommonAcpHarnessEntry(firstReadyZeroStateHarness.id)?.supportsEffort !== false,
       };
     }
     if (primaryModel) {
+      const providerInfo = assistantCfg?.providers?.find((p) => p.id === primaryModel.provider);
       return {
+        kind: "http" as const,
         modelId: primaryModel.model,
         harnessId: primaryModel.provider,
-        supportsEffort: false,
+        protocol: providerInfo?.protocol,
+        supportsEffort: true,
       };
     }
-    return { modelId: "", harnessId: "", supportsEffort: false };
-  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+    return { kind: "none" as const, modelId: "", harnessId: "", protocol: undefined as string | undefined, supportsEffort: false };
+  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, assistantCfg?.providers, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const acpModelsCacheVersion = useAcpModelsCacheVersion();
 
   useEffect(() => {
     if (driverMode === "agent") return;
-    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
-    if (!isEffectiveAcp) return;
+    if (effectiveThinkingTarget.kind !== "acp") return;
     const targetHarness = effectiveThinkingTarget.harnessId;
     if (!targetHarness) return;
     const liveHarness = acpHarnesses.find((h) => h.id === targetHarness);
@@ -486,17 +506,22 @@ export function AssistantView({
     assistantCfg?.acp?.deviceId,
     driverMode,
     effectiveThinkingTarget.harnessId,
-    firstReadyZeroStateHarness,
-    isAcpExecution,
-    primaryModel,
+    effectiveThinkingTarget.kind,
   ]);
 
   const effectiveThinkingLevels = useMemo(() => {
     void acpModelsCacheVersion;
-    if (driverMode === "agent" || !effectiveThinkingTarget.harnessId) return [];
-    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
-    if (!isEffectiveAcp) return [];
+    if (driverMode === "agent" || effectiveThinkingTarget.kind === "none") return [];
+    if (effectiveThinkingTarget.kind === "http") {
+      const resolved = resolveHttpModelThinkingLevels({
+        modelId: effectiveThinkingTarget.modelId,
+        provider: effectiveThinkingTarget.harnessId,
+        protocol: effectiveThinkingTarget.protocol,
+      });
+      return resolved.length >= 2 ? resolved : [];
+    }
     const harnessId = effectiveThinkingTarget.harnessId;
+    if (!harnessId) return [];
     const liveHarness = acpHarnesses.find((h) => h.id === harnessId);
     const cachedModels = getCachedAcpModelsMap(assistantCfg?.acp?.deviceId)[harnessId] ?? [];
     const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
@@ -509,20 +534,25 @@ export function AssistantView({
     });
     // Hide the clickable effort dropdown when a model has 0 levels or only 1 fixed level.
     return resolved.length >= 2 ? resolved : [];
-  }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+  }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget]);
 
   const effectiveCurrentThinking = useMemo(() => {
     if (effectiveThinkingLevels.length === 0) return "";
+    if (effectiveThinkingTarget.kind === "http") {
+      const rawHttpEffort = primaryModel?.effort?.trim();
+      const candidate = rawHttpEffort || "medium";
+      return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
+    }
     const rawEffort = assistantCfg?.acp?.effort?.trim();
     const inferred = !rawEffort && effectiveThinkingTarget.modelId
       ? inferAgentModelAndThinking(effectiveThinkingTarget.harnessId, effectiveThinkingTarget.modelId).currentThinking
       : undefined;
     const candidate = rawEffort || inferred || "medium";
     return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
-  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget]);
+  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget, primaryModel?.effort]);
 
   const switchToAcpHarness = useCallback(
-    async (harnessId: string, modelId?: string) => {
+    async (harnessId: string, modelId?: string, explicitEffort?: string) => {
       setAssistantDriverMode("model");
       setDriverMenuMode(null);
       const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
@@ -539,7 +569,12 @@ export function AssistantView({
         models: mergedChoices,
         supportsEffort: liveHarness?.supportsEffort,
       });
-      const baseEffort = harnessChanged ? undefined : baseCfg.acp?.effort;
+      const baseEffort =
+        explicitEffort !== undefined
+          ? explicitEffort
+          : harnessChanged
+            ? undefined
+            : baseCfg.acp?.effort;
       const clampedEffort = clampAcpModelEffort(nextLevels, baseEffort, cleanModel);
       const preservedPermMode =
         baseCfg.acp?.permissionMode === "ask"
@@ -580,10 +615,11 @@ export function AssistantView({
         }));
         if (engineSwitchSeqRef.current === seq) {
           setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          const effortSuffix = clampedEffort ? ` · ${formatEffortLabel(clampedEffort, true)}` : "";
           toast(
             cleanModel
-              ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}`
-              : `已切换至 ${formatAcpHarnessLabel(harnessId)}`,
+              ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}${effortSuffix}`
+              : `已切换至 ${formatAcpHarnessLabel(harnessId)}${effortSuffix}`,
           );
         }
       } catch (e) {
@@ -594,6 +630,49 @@ export function AssistantView({
       }
     },
     [acpHarnesses, assistantCfg, toast],
+  );
+
+  const switchHttpModelEffort = useCallback(
+    async (effort: string | undefined, targetRef?: ModelRef) => {
+      setAssistantDriverMode("model");
+      const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
+      if (!baseCfg) return;
+      const currentModels = baseCfg.models ?? [];
+      const ref = targetRef ?? currentModels[0];
+      if (!ref) return;
+      const cleanEffort = effort?.trim().toLowerCase() || undefined;
+      const updateModelsList = (list: readonly ModelRef[]): ModelRef[] => {
+        const idx = list.findIndex((m) => m.provider === ref.provider && m.model === ref.model);
+        const existing = idx >= 0 ? list[idx]! : ref;
+        const updated: ModelRef = {
+          provider: existing.provider,
+          model: existing.model,
+          ...(cleanEffort ? { effort: cleanEffort } : {}),
+        };
+        if (idx < 0) return [updated, ...list];
+        if (idx === 0) return [updated, ...list.slice(1)];
+        return [updated, ...list.filter((_, i) => i !== idx)];
+      };
+      const nextModels = updateModelsList(currentModels);
+      const seq = ++engineSwitchSeqRef.current;
+      setOptimisticPatch({ seq, executionMode: "model", models: nextModels });
+      try {
+        await saveAssistantConfigWithRevRetry((latest) => ({
+          rev: latest.rev,
+          executionMode: "model",
+          models: updateModelsList(latest.models ?? []),
+        }));
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+        }
+      } catch (e) {
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(assistantActionError(e, "更新思考等级失败"), true);
+        }
+      }
+    },
+    [assistantCfg, toast],
   );
 
   const switchAcpEffort = useCallback(
@@ -747,26 +826,84 @@ export function AssistantView({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
+  const paneRootRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const composerEditSeqRef = useRef(0);
+  const composerSelectionEpochRef = useRef(0);
+  const pendingSelectionRestoreRef = useRef<ComposerSelectionSnapshot | null>(null);
+  const composerApiRef = useRef<ReturnType<typeof useComposerInput> | null>(null);
+  const mountedRef = useRef(true);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
   attachmentsRef.current = attachments;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       revokeAttachmentPreviews(attachmentsRef.current);
     };
   }, []);
 
+  const applyPreservedComposerSelection = useCallback((snap: ComposerSelectionSnapshot | null) => {
+    if (!snap) return;
+    const api = composerApiRef.current;
+    const el = api?.textareaRef.current ?? null;
+    if (!el) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const allowFocus = shouldRestoreComposerFocus(el, active, snap.hadFocus);
+    if (!allowFocus) return;
+    if (active !== el) {
+      el.focus({ preventScroll: true });
+    }
+    if (
+      (typeof document === "undefined" || document.activeElement === el) &&
+      el.value === snap.value &&
+      composerSelectionEpochRef.current === snap.selectionEpoch
+    ) {
+      const len = el.value.length;
+      const clampedStart = Math.max(0, Math.min(snap.start, len));
+      const clampedEnd = Math.max(clampedStart, Math.min(snap.end, len));
+      if (el.selectionStart !== clampedStart || el.selectionEnd !== clampedEnd) {
+        el.setSelectionRange(clampedStart, clampedEnd, snap.direction);
+      }
+    }
+    api?.syncSize();
+  }, []);
+
+  useLayoutEffect(() => {
+    const snap = pendingSelectionRestoreRef.current;
+    if (!snap) return;
+    pendingSelectionRestoreRef.current = null;
+    applyPreservedComposerSelection(snap);
+    if (typeof requestAnimationFrame === "function") {
+      const rafId = requestAnimationFrame(() => {
+        applyPreservedComposerSelection(snap);
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [attachments, applyPreservedComposerSelection]);
+
   const addAttachments = useCallback(
-    (incoming: AssistantAttachment[]) => {
+    (incoming: AssistantAttachment[], focusSnap?: ComposerSelectionSnapshot | null) => {
       if (incoming.length === 0) return;
+      const el = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const refreshedSnap = refreshComposerSelectionSnapshot(
+        el,
+        focusSnap ?? null,
+        composerSelectionEpochRef.current,
+        active,
+      );
       composerEditSeqRef.current += 1;
+      if (attachmentsRef.current.length < ASSISTANT_MAX_ATTACHMENTS) {
+        pendingSelectionRestoreRef.current = refreshedSnap;
+      }
       setAttachments((prev) => {
         const room = Math.max(0, ASSISTANT_MAX_ATTACHMENTS - prev.length);
         if (room === 0) {
+          pendingSelectionRestoreRef.current = null;
           revokeAttachmentPreviews(incoming);
           toast(`单次最多附带 ${ASSISTANT_MAX_ATTACHMENTS} 个项目`, true);
           return prev;
@@ -784,6 +921,16 @@ export function AssistantView({
   );
 
   const removeAttachment = useCallback((id: string) => {
+    const el = composerApiRef.current?.textareaRef.current ?? null;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const attStrip = el?.closest(".composer-card")?.querySelector(".asst-att-strip") ?? null;
+    const snap = captureComposerSelectionSnapshot(
+      el,
+      active,
+      composerSelectionEpochRef.current,
+      attStrip,
+    );
+    pendingSelectionRestoreRef.current = snap?.hadFocus ? snap : null;
     composerEditSeqRef.current += 1;
     setAttachments((prev) => {
       const hit = prev.find((x) => x.id === id);
@@ -793,12 +940,99 @@ export function AssistantView({
   }, []);
 
   const attachBrowserFiles = useCallback(
-    async (files: File[]) => {
+    async (files: File[], focusSnap?: ComposerSelectionSnapshot | null) => {
       if (files.length === 0) return;
+      const el = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const initialSnap =
+        focusSnap ??
+        captureComposerSelectionSnapshot(el, active, composerSelectionEpochRef.current);
+      const startServer = settingsStore.get().server;
+      const startResetSeq = assistantStore.get().resetSeq;
       const built = await Promise.all(files.slice(0, ASSISTANT_MAX_ATTACHMENTS).map(createAttachmentFromBrowserFile));
-      addAttachments(built);
+      if (
+        !mountedRef.current ||
+        settingsStore.get().server !== startServer ||
+        assistantStore.get().resetSeq !== startResetSeq
+      ) {
+        revokeAttachmentPreviews(built);
+        return;
+      }
+      addAttachments(built, initialSnap);
     },
     [addAttachments],
+  );
+
+  const attachNativeClipboardItems = useCallback(
+    async (
+      items: readonly ClipboardAttachmentNative[],
+      focusSnap?: ComposerSelectionSnapshot | null,
+    ) => {
+      if (items.length === 0) return;
+      const startServer = settingsStore.get().server;
+      const startResetSeq = assistantStore.get().resetSeq;
+      const built: AssistantAttachment[] = [];
+      for (const item of items.slice(0, ASSISTANT_MAX_ATTACHMENTS)) {
+        if (item.base64) {
+          const decodedFiles = clipboardAttachmentsToFiles([item]);
+          if (decodedFiles.length > 0) {
+            const att = await createAttachmentFromBrowserFile(decodedFiles[0]!);
+            built.push(item.path ? { ...att, path: item.path } : att);
+            continue;
+          }
+        }
+        if (item.path) {
+          built.push(createAttachmentFromOsPath(item.path, item.isDir));
+        }
+      }
+      if (
+        !mountedRef.current ||
+        settingsStore.get().server !== startServer ||
+        assistantStore.get().resetSeq !== startResetSeq
+      ) {
+        revokeAttachmentPreviews(built);
+        return;
+      }
+      if (built.length > 0) {
+        addAttachments(built, focusSnap);
+      }
+    },
+    [addAttachments],
+  );
+
+  const insertClipboardFallbackText = useCallback(
+    (plainText: string, focusSnap?: ComposerSelectionSnapshot | null) => {
+      if (!plainText || !mountedRef.current) return;
+      const api = composerApiRef.current;
+      const el = api?.textareaRef.current ?? null;
+      if (!el) return;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const curValue = el.value;
+      const isFocused = active === el;
+      const { start, end } = resolveDeferredInsertionSelection({
+        curInput: curValue,
+        insertRange: focusSnap
+          ? {
+              start: focusSnap.start,
+              end: focusSnap.end,
+              snapshotValue: focusSnap.value,
+              hadFocus: focusSnap.hadFocus,
+            }
+          : undefined,
+        isFocused,
+        selectionStart: el.selectionStart,
+        selectionEnd: el.selectionEnd,
+        lastCaret: focusSnap?.end ?? null,
+      });
+      const nextValue = `${curValue.slice(0, start)}${plainText}${curValue.slice(end)}`;
+      const nextCaret = start + plainText.length;
+      const shouldFocus = shouldRestoreComposerFocus(el, active, Boolean(focusSnap?.hadFocus));
+      composerEditSeqRef.current += 1;
+      composerSelectionEpochRef.current += 1;
+      api?.applyValue(nextValue, nextCaret, shouldFocus);
+      setText(nextValue);
+    },
+    [],
   );
 
   const intraWindowDragRef = useRef(false);
@@ -911,20 +1145,88 @@ export function AssistantView({
   };
 
   const onComposerPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const files: File[] = [];
-    for (const item of Array.from(dt.items ?? [])) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
+    composerApiRef.current?.cancelStaleComposition();
+    const el = e.currentTarget;
+    const snap = captureComposerSelectionSnapshot(
+      el,
+      typeof document !== "undefined" ? document.activeElement : null,
+      composerSelectionEpochRef.current,
+    );
+    const files = extractClipboardDataFiles(e.clipboardData);
     if (files.length > 0) {
       e.preventDefault();
-      void attachBrowserFiles(files);
+      void attachBrowserFiles(files, snap);
+      return;
     }
+    tryHandleAssistantNativeClipboardPaste({
+      clipboardData: e.clipboardData,
+      preventDefault: () => e.preventDefault(),
+      maxFiles: ASSISTANT_MAX_ATTACHMENTS,
+      onNativeItems: (items) => attachNativeClipboardItems(items, snap),
+      onFallbackText: (plainText) => insertClipboardFallbackText(plainText, snap),
+    });
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onScopedPanePaste = (e: globalThis.ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const root = paneRootRef.current;
+      if (!root || root.getClientRects().length === 0) return;
+      const ta = composerApiRef.current?.textareaRef.current ?? null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const selectionAnchor =
+        typeof window.getSelection === "function" ? (window.getSelection()?.anchorNode ?? null) : null;
+      const hasOpenDialog = Boolean(
+        typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"], [role="alertdialog"], .pk-modal'),
+      );
+      if (
+        !isScopedPanePasteEligible({
+          paneRoot: root,
+          composerTextarea: ta,
+          eventTarget: e.target,
+          activeElement: active,
+          selectionAnchorNode: selectionAnchor,
+          allowBodyFallback: fullStage && !hasOpenDialog,
+        })
+      ) {
+        return;
+      }
+      const dt = e.clipboardData;
+      const files = extractClipboardDataFiles(dt);
+      if (files.length > 0) {
+        e.preventDefault();
+        composerApiRef.current?.cancelStaleComposition();
+        if (ta) ta.focus({ preventScroll: true });
+        const snap = captureComposerSelectionSnapshot(
+          ta,
+          ta ?? active,
+          composerSelectionEpochRef.current,
+        );
+        void attachBrowserFiles(files, snap);
+        return;
+      }
+      const snap = captureComposerSelectionSnapshot(
+        ta,
+        ta ?? active,
+        composerSelectionEpochRef.current,
+      );
+      tryHandleAssistantNativeClipboardPaste({
+        clipboardData: dt,
+        preventDefault: () => {
+          e.preventDefault();
+          composerApiRef.current?.cancelStaleComposition();
+          if (ta) ta.focus({ preventScroll: true });
+        },
+        maxFiles: ASSISTANT_MAX_ATTACHMENTS,
+        onNativeItems: (items) => attachNativeClipboardItems(items, snap),
+        onFallbackText: (plainText) => insertClipboardFallbackText(plainText, snap),
+      });
+    };
+    window.addEventListener("paste", onScopedPanePaste);
+    return () => window.removeEventListener("paste", onScopedPanePaste);
+  }, [attachBrowserFiles, attachNativeClipboardItems, fullStage, insertClipboardFallbackText]);
 
   useEffect(() => acquireAssistantWatch(), []);
 
@@ -1281,10 +1583,12 @@ export function AssistantView({
 
   const handleComposerTextChange = useCallback((next: string) => {
     composerEditSeqRef.current += 1;
+    composerSelectionEpochRef.current += 1;
     setText(next);
   }, []);
 
   const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, handleComposerTextChange);
+  composerApiRef.current = composer;
   clearComposerRef.current = composer.clearValue;
   readComposerRef.current = composer.readValue;
   restoreComposerRef.current = (next: string) => {
@@ -1365,6 +1669,7 @@ export function AssistantView({
 
   return (
     <div
+      ref={paneRootRef}
       className={`${fullStage ? "assistant-pane-root is-full-stage is-dot-stage" : "assistant-pane-root"}${dragOver ? " is-drag-over" : ""}`}
       data-chatui-parity="1"
       onDragEnter={onDragEnter}
@@ -1746,6 +2051,7 @@ export function AssistantView({
                     type="button"
                     className="asst-att-remove"
                     aria-label={`移除 ${att.name}`}
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => removeAttachment(att.id)}
                   >
                     <X size={11} />
@@ -1759,6 +2065,24 @@ export function AssistantView({
           <div className="composer-input-wrap">
             <textarea
               {...composer.textareaProps}
+              onMouseDown={() => {
+                composerSelectionEpochRef.current += 1;
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Home" ||
+                  e.key === "End" ||
+                  e.key === "PageUp" ||
+                  e.key === "PageDown"
+                ) {
+                  composerSelectionEpochRef.current += 1;
+                }
+                composer.textareaProps.onKeyDown(e);
+              }}
               onPaste={onComposerPaste}
               placeholder={`给${assistantName}发消息，或直接拖进文件、图片、片段…`}
             />
@@ -1873,12 +2197,21 @@ export function AssistantView({
                     <EffortSliderControl
                       levels={effectiveThinkingLevels}
                       currentLevel={effectiveCurrentThinking || "medium"}
+                      allowReselect={
+                        effectiveThinkingTarget.kind === "http"
+                          ? !primaryModel?.effort
+                          : !assistantCfg?.acp?.effort
+                      }
                       modelLabel={
                         effectiveThinkingTarget.modelId ||
                         (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)
                       }
                       onSelect={(lvl) => {
-                        void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                        if (effectiveThinkingTarget.kind === "http") {
+                          void switchHttpModelEffort(lvl);
+                        } else {
+                          void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                        }
                       }}
                       onOpenModels={() => setDriverMenuMode("model")}
                     />
@@ -1901,9 +2234,10 @@ export function AssistantView({
                       activeAgentKey={effectiveDriverAgent?.key ?? null}
                       onlineAgents={onlineAgents}
                       devicesMap={devicesMap}
-                      onSelectAcp={(harnessId, modelId) => void switchToAcpHarness(harnessId, modelId)}
+                      onSelectAcp={(harnessId, modelId, effort) => void switchToAcpHarness(harnessId, modelId, effort)}
                       onSelectEffort={(effort) => void switchAcpEffort(effort)}
                       onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
+                      onSelectHttpEffort={(effort, ref) => void switchHttpModelEffort(effort, ref)}
                       onSelectLiveAgent={(a) => {
                         setAssistantDriverMode("agent", a.key);
                         setDriverMenuMode(null);
@@ -1947,7 +2281,49 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
-              {!canSendNow && (voice || isMockServer(server)) && !inCall ? (
+              {busy ? (
+                <>
+                  {canSendNow ? (
+                    <PocketButton
+                      size="sm"
+                      className="composer-send is-dot-action"
+                      data-testid="assistant-send-btn"
+                      disabled={sending}
+                      aria-label="发送并切换指令"
+                      title="立即中断当前回复并执行新指令"
+                      onClick={() => void send(composer.readValue())}
+                    >
+                      <ArrowUp size={15} />
+                    </PocketButton>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="composer-stop-btn is-dot-action"
+                    data-testid="assistant-stop-btn"
+                    aria-label="停止当前回复"
+                    title="停止当前回复"
+                    onClick={() => {
+                      if (driverMode === "agent") {
+                        const tasks: Array<Promise<unknown>> = [stopAgentDriverTurn(effectiveDriverAgent)];
+                        if (relayBusy) {
+                          tasks.push(stopAssistantTurn());
+                        }
+                        void Promise.all(tasks).catch((e) => {
+                          toast(assistantActionError(e, "停止回复失败"), true);
+                        });
+                        return;
+                      }
+                      void stopAssistantTurn().catch((e) => {
+                        toast(assistantActionError(e, "停止回复失败"), true);
+                      });
+                    }}
+                  >
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                      <rect x="2" y="2" width="8" height="8" rx="1.5" />
+                    </svg>
+                  </button>
+                </>
+              ) : !canSendNow && (voice || isMockServer(server)) && !inCall ? (
                 <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
@@ -1955,6 +2331,7 @@ export function AssistantView({
                 <PocketButton
                   size="sm"
                   className="composer-send is-dot-action"
+                  data-testid="assistant-send-btn"
                   disabled={!canSendNow || sending}
                   aria-label="发送"
                   onClick={() => void send(composer.readValue())}

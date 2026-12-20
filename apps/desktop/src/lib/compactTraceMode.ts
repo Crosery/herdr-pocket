@@ -157,6 +157,7 @@ export interface ClassifiedTraceEntry {
 }
 
 const CANCEL_TOOL_NAME_RE = /(?:cancel|kill|stop|abort|terminate|manage_task)/i;
+const ACTION_CHAIN_TOOL_NAME_RE = /^(?:run_action_chain|action_chain|actionChain(?:\.run)?)$/i;
 const SHELL_TOOL_NAME_RE = /(?:^|[_-])(?:bash|shell|exec|run_command|command|terminal|cmd|sh|zsh|powershell)(?:$|[_-])/i;
 const READ_TOOL_NAME_RE = /(?:^|[_-])(?:read|view|cat|open|list_dir|ls|stat)(?:$|[_-])/i;
 const EDIT_TOOL_NAME_RE = /(?:^|[_-])(?:edit|write|patch|replace|multi_replace|create_file|save|apply)(?:$|[_-])/i;
@@ -165,7 +166,7 @@ const WEB_TOOL_NAME_RE = /(?:^|[_-])(?:web|fetch|http|curl|browser|search_web|re
 const SUBAGENT_TOOL_NAME_RE = /(?:^|[_-])(?:subagent|agent|swarm|spawn|delegate|invoke_subagent)(?:$|[_-])/i;
 
 const SCREENSHOT_STEP_RE = /(?:截取画面|截屏|屏幕截图|screenshot|capture_screen|visual_diff|视觉校验|校验画面)/i;
-const CLICK_STEP_RE = /(?:点击元素|点击坐标|双击|右键|拖拽|悬停|移动鼠标|操作桌面|桌面操控|行动链|批量操作|click|dblclick|hover|drag|mouse|opencu_click|run_action_chain|action_chain|computer_act|\bbatch\b)/i;
+const CLICK_STEP_RE = /(?:点击元素|点击坐标|双击|右键|拖拽|悬停|移动鼠标|操作桌面|桌面操控|批量操作|click|dblclick|hover|drag|mouse|opencu_click|computer_act|\bbatch\b)/i;
 const WAIT_STEP_RE = /(?:等待页面|等待就绪|等待加载|等待稳定|等待\s*\d|wait_for|browser_wait|\bwait\b|sleep)/i;
 const INPUT_STEP_RE = /(?:输入文本|输入文字|填写输入|填写表单|发送按键|按键|按住按键|松开按键|快捷键|粘贴|选择下拉|fill|type_text|\btype\b|press|hotkey|key_down|key_up|select_option|paste)/i;
 const SCROLL_STEP_RE = /(?:滚动页面|向上滚|向下滚|滚轮|scroll|wheel)/i;
@@ -300,6 +301,20 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   const summary = (step.summary ?? "").trim();
   const signal = `${name} ${summary}`;
 
+  // Classify "行动链执行" strictly by structured tool name so shell/search command arguments
+  // (e.g. `grep -rl "run_action_chain"`) are NEVER misclassified as action-chain execution.
+  if (ACTION_CHAIN_TOOL_NAME_RE.test(name)) {
+    return { iconKind: "click", verb: "行动链执行" };
+  }
+  // Explicit shell/code-search tools must never be hijacked by keywords inside command arguments
+  // (e.g. `grep -rl "computer_act"` or `rg "OpenCU"` must stay `运行命令`, never `操控桌面`).
+  if (SHELL_TOOL_NAME_RE.test(name)) {
+    return { iconKind: "shell", verb: "运行命令" };
+  }
+  if (SEARCH_TOOL_NAME_RE.test(name) && !/^(?:web_search|search_web|internet_search|google_search)$/i.test(name)) {
+    return { iconKind: "search", verb: "搜索代码" };
+  }
+
   // Fine-grained semantic icons so browser, desktop, memory, schedule, and social steps
   // each display their own distinct visual cue rather than collapsing into one generic icon.
   if (SOCIAL_STEP_RE.test(signal)) return { iconKind: "social", verb: "茶会协作" };
@@ -311,8 +326,12 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   }
   if (CLICK_STEP_RE.test(signal)) {
     if (/批量操作|\bbatch\b/i.test(signal)) return { iconKind: "click", verb: "批量操作" };
-    if (/行动链|action_chain/i.test(signal)) return { iconKind: "click", verb: "行动链执行" };
-    if (/操作桌面|桌面操控|computer_act/i.test(signal)) return { iconKind: "click", verb: "操控桌面" };
+    if (
+      /^(?:computer_act|computer|desktop_act)$/i.test(name) ||
+      (!SHELL_TOOL_NAME_RE.test(name) && /操作桌面|桌面操控|computer_act/i.test(signal))
+    ) {
+      return { iconKind: "click", verb: "操控桌面" };
+    }
     if (/拖拽|drag/i.test(signal)) return { iconKind: "click", verb: "拖拽元素" };
     return { iconKind: "click", verb: "点击元素" };
   }

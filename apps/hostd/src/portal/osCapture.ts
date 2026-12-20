@@ -1127,6 +1127,7 @@ func buildWindowListJson() -> Data {
   let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
   let info = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
   let blockedOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "Spotlight", "Herdr Pocket", "herdr-pocket-desktop"]
+  var bundleIdByPid: [Int: String] = [:]
   for w in info {
     guard let wid = w[kCGWindowNumber as String] as? Int,
           let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
@@ -1139,15 +1140,31 @@ func buildWindowListJson() -> Data {
     let title = (w[kCGWindowName as String] as? String) ?? ""
     if blockedOwners.contains(owner) || title == "WatermarkWidget" { continue }
     let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+    let bundleId: String
+    if pid > 0 {
+      if let cached = bundleIdByPid[pid] {
+        bundleId = cached
+      } else {
+        let resolved = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier ?? ""
+        bundleIdByPid[pid] = resolved
+        bundleId = resolved
+      }
+    } else {
+      bundleId = ""
+    }
     let bx = (b["X"] as? Double) ?? 0
     let by = (b["Y"] as? Double) ?? 0
-    out.append([
+    var entry: [String: Any] = [
       "id": String(wid),
       "appName": owner,
       "title": title.isEmpty ? owner : title,
       "pid": pid,
       "bounds": ["x": Int(bx), "y": Int(by), "width": Int(bw), "height": Int(bh)]
-    ])
+    ]
+    if !bundleId.isEmpty {
+      entry["bundleId"] = bundleId
+    }
+    out.append(entry)
   }
   return (try? JSONSerialization.data(withJSONObject: out)) ?? Data("[]".utf8)
 }
@@ -1171,6 +1188,7 @@ final class StreamReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   let cond = NSCondition()
   var latestBuffer: CVImageBuffer?
   var latestSeq: UInt64 = 0
+  var latestFrameAtMs: Int64 = 0
   var stoppedError: Error?
 
   func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -1186,6 +1204,7 @@ final class StreamReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     latestBuffer = buf
     latestSeq &+= 1
     if latestSeq == 0 { latestSeq = 1 }
+    latestFrameAtMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
     cond.broadcast()
     cond.unlock()
   }
@@ -1201,6 +1220,7 @@ final class StreamReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     cond.lock()
     latestBuffer = nil
     latestSeq = 0
+    latestFrameAtMs = 0
     stoppedError = nil
     cond.unlock()
   }
@@ -1372,7 +1392,7 @@ final class PortalEngine: @unchecked Sendable {
   }
 
   @available(macOS 14.0, *)
-  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0) -> (code: Int32, out: Data, err: String) {
+  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0, freshSinceMs: Int64 = 0) -> (code: Int32, out: Data, err: String) {
     if !CGPreflightScreenCaptureAccess() {
       return (2, Data(), "screen_recording_denied\\n")
     }
@@ -1516,9 +1536,10 @@ final class PortalEngine: @unchecked Sendable {
       }
       let buf = recv.latestBuffer
       let seq = recv.latestSeq
+      let frameAtMs = recv.latestFrameAtMs
       recv.cond.unlock()
-
-      if let pxBuf = buf {
+      let streamFreshForAction = freshSinceMs <= 0 || frameAtMs >= freshSinceMs
+      if streamFreshForAction, let pxBuf = buf {
         let w = CVPixelBufferGetWidth(pxBuf)
         let h = CVPixelBufferGetHeight(pxBuf)
         if abs(w - outW) <= 2 && abs(h - outH) <= 2 {
@@ -1553,14 +1574,34 @@ final class PortalEngine: @unchecked Sendable {
       }
     }
 
+    let shotCfg = SCStreamConfiguration()
+    shotCfg.width = outW
+    shotCfg.height = outH
+    shotCfg.scalesToFit = true
+    shotCfg.showsCursor = showCursor
+    shotCfg.pixelFormat = kCVPixelFormatType_32BGRA
     do {
       let outImg = try runSync {
-        try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: shotCfg)
       }
       guard let jpeg = encodeJpeg(outImg, quality: quality) else {
         return (1, Data(), "encode_failed\\n")
       }
-      return (0, jpeg, cursorMetaString(w: outImg.width, h: outImg.height, bounds: bounds))
+      var fallbackSeq: UInt64 = 0
+      if let active = slot {
+        let recv = active.receiver
+        recv.cond.lock()
+        fallbackSeq = recv.latestSeq
+        recv.cond.unlock()
+        if fallbackSeq > 0 && abs(outImg.width - outW) <= 2 && abs(outImg.height - outH) <= 2 {
+          let cacheKey = "\\(cfgKey):q\\(Int((quality * 100).rounded()))"
+          capLock.lock()
+          active.lastAccessAt = Date()
+          active.cachedFrameJpeg = (fallbackSeq, cacheKey, jpeg, outImg.width, outImg.height)
+          capLock.unlock()
+        }
+      }
+      return (0, jpeg, cursorMetaString(w: outImg.width, h: outImg.height, bounds: bounds, seq: fallbackSeq))
     } catch {
       return (1, Data(), "capture_err:\\(error)\\n")
     }
@@ -1754,8 +1795,9 @@ final class PortalEngine: @unchecked Sendable {
       let showCursor = args.count >= 5 ? (args[4] != "0") : true
       let fps = args.count >= 6 ? (Int(args[5]) ?? 30) : 30
       let sinceSeq = args.count >= 7 ? (UInt64(args[6]) ?? 0) : 0
+      let freshSinceMs = args.count >= 8 ? (Int64(args[7]) ?? 0) : 0
       if #available(macOS 14.0, *) {
-        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq)
+        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq, freshSinceMs: freshSinceMs)
       } else {
         return (1, Data(), "unsupported_macos_version\\n")
       }
@@ -1904,6 +1946,8 @@ export interface CaptureWindowOptions {
   showCursor?: boolean;
   fps?: number;
   sinceNativeSeq?: string;
+  /** Minimum epoch ms timestamp required from persistent SCStream before falling back to SCScreenshotManager. */
+  freshSinceMs?: number;
   skipBase64?: boolean;
 }
 
@@ -3016,12 +3060,16 @@ export class OsCaptureDriver {
             try {
               var name = p.name();
               var pid = p.unixId();
+              var bundleId = "";
+              try { bundleId = p.bundleIdentifier() || ""; } catch (e2) {}
               var wins = p.windows();
               for (var i = 0; i < wins.length; i++) {
                 var w = wins[i];
                 var pos = w.position();
                 var sz = w.size();
-                out.push({ id: "jxa:" + pid + ":" + i, appName: name, title: w.name() || name, pid: pid, bounds: { x: pos[0], y: pos[1], width: sz[0], height: sz[1] } });
+                var item = { id: "jxa:" + pid + ":" + i, appName: name, title: w.name() || name, pid: pid, bounds: { x: pos[0], y: pos[1], width: sz[0], height: sz[1] } };
+                if (bundleId) item.bundleId = bundleId;
+                out.push(item);
               }
             } catch (e) {}
           }
@@ -3256,11 +3304,15 @@ export class OsCaptureDriver {
     const explicitFps = opts?.fps;
     const fps = Math.max(1, Math.min(480, Math.round(explicitFps ?? 30)));
     const sinceNativeSeq = opts?.sinceNativeSeq;
+    const freshSinceMs =
+      typeof opts?.freshSinceMs === "number" && Number.isFinite(opts.freshSinceMs) && opts.freshSinceMs > 0
+        ? Math.floor(opts.freshSinceMs)
+        : undefined;
     const skipBase64 = Boolean(opts?.skipBase64);
     const cacheKey = `${windowId}:${maxWidth}:${quality}:${showCursor ? 1 : 0}`;
     const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 120 ? 1 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
 
-    const cached = !sinceNativeSeq ? this.lastFrameCache.get(cacheKey) : undefined;
+    const cached = !sinceNativeSeq && !freshSinceMs ? this.lastFrameCache.get(cacheKey) : undefined;
     if (cached && cached.frame && !cached.frame.unchanged) {
       const ageMs = this.monotonicNowMs() - cached.at;
       if (ageMs >= 0 && ageMs < cacheTtlMs) {
@@ -3269,7 +3321,11 @@ export class OsCaptureDriver {
       }
     }
 
-    const inflightKey = sinceNativeSeq ? `${cacheKey}:s${sinceNativeSeq}` : cacheKey;
+    const inflightKey = freshSinceMs
+      ? `${cacheKey}:f${freshSinceMs}`
+      : sinceNativeSeq
+        ? `${cacheKey}:s${sinceNativeSeq}`
+        : cacheKey;
     const existing = this.captureInflight.get(inflightKey);
     if (existing) {
       const f = await existing;
@@ -3283,6 +3339,7 @@ export class OsCaptureDriver {
       showCursor,
       fps,
       sinceNativeSeq,
+      freshSinceMs,
       skipBase64,
     })
       .then((frame) => {
@@ -3309,7 +3366,15 @@ export class OsCaptureDriver {
 
   private async captureWindowUncached(
     windowId: string,
-    opts: { maxWidth: number; quality: number; showCursor: boolean; fps: number; sinceNativeSeq?: string; skipBase64: boolean },
+    opts: {
+      maxWidth: number;
+      quality: number;
+      showCursor: boolean;
+      fps: number;
+      sinceNativeSeq?: string;
+      freshSinceMs?: number;
+      skipBase64: boolean;
+    },
   ): Promise<CaptureWindowResult | null> {
     const t0 = Date.now();
     const x11 = this.x11;
@@ -3335,7 +3400,11 @@ export class OsCaptureDriver {
             String(opts.quality),
             opts.showCursor ? "1" : "0",
             String(opts.fps),
-            ...(opts.sinceNativeSeq ? [opts.sinceNativeSeq] : []),
+            ...(opts.freshSinceMs
+              ? [opts.sinceNativeSeq ?? "0", String(opts.freshSinceMs)]
+              : opts.sinceNativeSeq
+                ? [opts.sinceNativeSeq]
+                : []),
           ];
           const execOut = await this.execMacHelper(helper, macArgs, 4800);
           if (execOut) {

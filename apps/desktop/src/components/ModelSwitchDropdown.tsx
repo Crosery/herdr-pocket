@@ -78,6 +78,7 @@ export function EffortSliderControl({
   currentLevel,
   disabled,
   compact = false,
+  allowReselect = false,
   modelLabel,
   stopTestIdPrefix,
   onSelect,
@@ -87,6 +88,8 @@ export function EffortSliderControl({
   currentLevel?: string;
   disabled?: boolean;
   compact?: boolean;
+  /** When true (e.g. clicking an effort stop on a browsed non-active harness), clicking the visually selected stop still fires `onSelect`. */
+  allowReselect?: boolean;
   modelLabel?: string;
   stopTestIdPrefix?: string;
   onSelect: (lvl: string) => void;
@@ -125,7 +128,7 @@ export function EffortSliderControl({
 
   const commitLevelIfChanged = (chosen: string | undefined) => {
     if (!chosen) return;
-    if (chosen.toLowerCase() === normCurrent) return;
+    if (!allowReselect && chosen.toLowerCase() === normCurrent) return;
     onSelect(chosen);
   };
 

@@ -24,6 +24,8 @@ export interface AiBrowserCursorOverlayProps {
   portalId?: string;
   pageKey?: string;
   hidden?: boolean;
+  /** Keep the virtual cursor persistently rendered while `ownership === "agentWorking"` (default `true`). */
+  persistWhileWorking?: boolean;
 }
 
 export type CursorOpKind = "click" | "dblclick" | "type" | "scroll" | "drag" | "hover" | "move";
@@ -96,19 +98,22 @@ function sanitizeCursorLabel(rawLabel: string | undefined, surface: AiBrowserCur
 /**
  * Pure visibility predicate shared between `AiBrowserCursorOverlay`, `AiBrowserTabPane`,
  * and `AiBrowserFloatingPiP`. Strictly permits rendering ONLY in `agentWorking` with a
- * finite, fresh (`<= 5500ms`) cursor payload and `!hidden`.
+ * finite, fresh (`<= 5500ms`) cursor payload (or persistently while `persistWhileWorking`
+ * is true in `agentWorking`) and `!hidden`.
  */
 export function isAiCursorOverlayVisible(args: {
   cursor?: BrowserCursorOverlay;
   ownership?: BrowserSpaceOwnership;
   hidden?: boolean;
   nowMs?: number;
+  persistWhileWorking?: boolean;
 }): boolean {
   if (args.hidden) return false;
   if (args.ownership !== "agentWorking") return false;
   const c = args.cursor;
   if (!c) return false;
   if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.at)) return false;
+  if (args.persistWhileWorking) return true;
   const now = args.nowMs ?? Date.now();
   return now - c.at <= AI_CURSOR_STALE_MS;
 }
@@ -224,6 +229,7 @@ export function AiBrowserCursorOverlay({
   portalId,
   pageKey: _pageKey,
   hidden = false,
+  persistWhileWorking = true,
 }: AiBrowserCursorOverlayProps) {
   const [docHidden, setDocHidden] = useState<boolean>(
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
@@ -258,9 +264,9 @@ export function AiBrowserCursorOverlay({
     }
   }, [ownership]);
 
-  // Auto-fade expiration timer for cursor freshness
+  // Auto-fade expiration timer for cursor freshness (disabled when `persistWhileWorking` keeps cursor visible during active work)
   useEffect(() => {
-    if (!cursor || ownership !== "agentWorking" || hidden || docHidden) return;
+    if (persistWhileWorking || !cursor || ownership !== "agentWorking" || hidden || docHidden) return;
     const now = Date.now();
     setNowTick(now);
     const elapsed = Math.max(0, now - cursor.at);
@@ -270,7 +276,7 @@ export function AiBrowserCursorOverlay({
       setNowTick(Date.now());
     }, remaining + 32);
     return () => clearTimeout(timer);
-  }, [cursor?.at, docHidden, hidden, ownership]);
+  }, [cursor?.at, docHidden, hidden, ownership, persistWhileWorking]);
 
   const effectiveHidden = hidden || docHidden;
   const visible = isAiCursorOverlayVisible({
@@ -278,6 +284,7 @@ export function AiBrowserCursorOverlay({
     ownership,
     hidden: effectiveHidden,
     nowMs: nowTick,
+    persistWhileWorking,
   });
 
   const projected = useMemo(() => {

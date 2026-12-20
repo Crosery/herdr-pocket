@@ -364,6 +364,405 @@ fn local_host_device_id() -> Option<String> {
     config_str(&cfg, &["deviceId", "device_id"])
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalHostdUpgradeResult {
+    ok: bool,
+    exit_code: Option<i32>,
+    binary: String,
+    stdout: String,
+    stderr: String,
+    message: String,
+}
+
+const LOCAL_HOSTD_UPGRADE_TIMEOUT_SECS: u64 = 120;
+const LOCAL_HOSTD_UPGRADE_OUTPUT_CAP_BYTES: usize = 4096;
+static LOCAL_HOSTD_UPGRADE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn is_valid_hostd_semver(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 48 || !raw.is_ascii() {
+        return false;
+    }
+    let (core, pre) = match raw.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (raw, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    if let Some(p) = pre {
+        if p.is_empty()
+            || p.starts_with('.')
+            || p.ends_with('.')
+            || p.contains("..")
+            || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_local_hostd_upgrade_args(
+    channel: Option<&str>,
+    target_version: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut args = vec!["update".to_string()];
+    if let Some(ch_raw) = channel {
+        let ch = ch_raw.trim();
+        if !ch.is_empty() {
+            if ch != "stable" && ch != "beta" {
+                return Err(format!("不支持的更新通道: {ch}"));
+            }
+            args.push("--channel".to_string());
+            args.push(ch.to_string());
+        }
+    }
+    if let Some(ver_raw) = target_version {
+        let ver = ver_raw.trim().trim_start_matches(['v', 'V']);
+        if !ver.is_empty() {
+            if !is_valid_hostd_semver(ver) {
+                return Err(format!("目标版本号格式无效: {ver_raw}"));
+            }
+            args.push("--version".to_string());
+            args.push(ver.to_string());
+        }
+    }
+    Ok(args)
+}
+
+fn parse_node_version_dir_semver(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split(['.', '-', '+']);
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn find_managed_local_hostd_cli_in_home(home: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        for rel in [
+            ".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/hrp",
+        ] {
+            let candidate = home.join(rel);
+            if is_program(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let bases: Vec<PathBuf> = [
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            Some(home.join("AppData/Local")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for base in bases {
+            for rel in [
+                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
+                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
+                "Programs/herdr-pocket/current/apps/hostd/bin/hrp.cmd",
+                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
+                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
+            ] {
+                let candidate = base.join(rel);
+                if is_program(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_local_hostd_cli_path() -> Option<PathBuf> {
+    // Always prioritize the managed installation over PATH so a developer symlink in
+    // `~/.local/bin/hrp` pointing at a Git checkout never shadows a real managed daemon install.
+    if let Some(home) = home_dir() {
+        if let Some(managed) = find_managed_local_hostd_cli_in_home(&home) {
+            return Some(managed);
+        }
+    }
+    find_program_path("herdr-pocket").or_else(|| find_program_path("hrp"))
+}
+
+/// Detects when a resolved CLI binary lives inside a Git working tree (unmanaged source checkout)
+/// so one-click local upgrades never clobber a developer's source directory.
+fn is_unmanaged_source_checkout_binary(bin: &std::path::Path) -> bool {
+    let resolved = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let mut cur = resolved.parent();
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi::OsString> {
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            path_entries.push(p);
+        }
+    };
+    if let Some(parent) = bin.parent() {
+        push_unique(parent.to_path_buf());
+    }
+    if let Ok(canon) = std::fs::canonicalize(bin) {
+        if let Some(parent) = canon.parent() {
+            push_unique(parent.to_path_buf());
+        }
+    }
+    // Preserve the user's existing PATH (asdf, mise, nodenv, custom Node) BEFORE system fallbacks
+    // so `/usr/bin` never shadows newer user-managed runtimes.
+    if let Some(existing) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&existing) {
+            push_unique(entry);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = home_dir() {
+            push_unique(home.join(".local/bin"));
+            push_unique(home.join(".volta/bin"));
+            push_unique(home.join(".fnm/current/bin"));
+            push_unique(home.join(".asdf/shims"));
+            push_unique(home.join(".local/share/mise/shims"));
+            push_unique(home.join(".nodenv/shims"));
+            push_unique(home.join(".bun/bin"));
+            push_unique(home.join(".cargo/bin"));
+            // Include the numerically highest-versioned nvm node bin (GUI apps miss shell rc PATH).
+            let nvm_versions = home.join(".nvm/versions/node");
+            if let Ok(rd) = std::fs::read_dir(&nvm_versions) {
+                let mut bins: Vec<((u64, u64, u64), PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let bin_dir = e.path().join("bin");
+                        if !bin_dir.is_dir() {
+                            return None;
+                        }
+                        let ver = parse_node_version_dir_semver(&e.file_name().to_string_lossy());
+                        Some((ver, bin_dir))
+                    })
+                    .collect();
+                bins.sort_by_key(|(ver, _)| *ver);
+                if let Some((_, latest)) = bins.pop() {
+                    push_unique(latest);
+                }
+            }
+        }
+        push_unique(PathBuf::from("/opt/homebrew/bin"));
+        push_unique(PathBuf::from("/usr/local/bin"));
+        push_unique(PathBuf::from("/usr/bin"));
+        push_unique(PathBuf::from("/bin"));
+        push_unique(PathBuf::from("/usr/sbin"));
+        push_unique(PathBuf::from("/sbin"));
+    }
+    std::env::join_paths(path_entries).ok()
+}
+
+fn read_capped_output_file(path: &std::path::Path) -> String {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; LOCAL_HOSTD_UPGRADE_OUTPUT_CAP_BYTES + 1];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match std::io::Read::read(&mut f, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(total);
+    trim_cli_output(buf)
+}
+
+fn trim_cli_output(bytes: Vec<u8>) -> String {
+    let s = String::from_utf8_lossy(&bytes);
+    let trimmed = s.trim();
+    if trimmed.len() <= LOCAL_HOSTD_UPGRADE_OUTPUT_CAP_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = LOCAL_HOSTD_UPGRADE_OUTPUT_CAP_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &trimmed[..end])
+}
+
+fn run_local_hostd_upgrade_with_bin(
+    bin: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<LocalHostdUpgradeResult, String> {
+    if is_unmanaged_source_checkout_binary(bin) {
+        return Err("当前本机后台 CLI 位于源码仓库目录，不支持自动直连升级，请在该仓库手动更新".to_string());
+    }
+    if LOCAL_HOSTD_UPGRADE_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("本机后台直连升级正在进行中，请稍候".to_string());
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            LOCAL_HOSTD_UPGRADE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = ResetGuard;
+
+    // Capture stdout/stderr into private temp files instead of OS pipes so restarted daemon
+    // grandchildren that inherit FDs can never cause a pipe EOF hang after `hrp update` exits.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let out_path = std::env::temp_dir().join(format!("herdr-pocket-local-upgrade-{pid}-{stamp}.out"));
+    let err_path = std::env::temp_dir().join(format!("herdr-pocket-local-upgrade-{pid}-{stamp}.err"));
+    struct TempFileCleanup(PathBuf, PathBuf);
+    impl Drop for TempFileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = TempFileCleanup(out_path.clone(), err_path.clone());
+
+    let mut out_opts = std::fs::OpenOptions::new();
+    out_opts.create_new(true).write(true);
+    let mut err_opts = std::fs::OpenOptions::new();
+    err_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        out_opts.mode(0o600);
+        err_opts.mode(0o600);
+    }
+    let out_file = out_opts
+        .open(&out_path)
+        .map_err(|e| format!("创建升级输出暂存文件失败: {e}"))?;
+    let err_file = err_opts
+        .open(&err_path)
+        .map_err(|e| format!("创建升级错误暂存文件失败: {e}"))?;
+
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::from(err_file));
+    if let Some(joined) = build_local_hostd_upgrade_path_env(bin) {
+        cmd.env("PATH", joined);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动本机升级命令失败: {e}"))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("本机升级执行超过 {} 秒已超时", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => break Err(format!("等待本机升级进程失败: {e}")),
+        }
+    };
+    let stdout = read_capped_output_file(&out_path);
+    let stderr = read_capped_output_file(&err_path);
+    let exit_status = status?;
+    let ok = exit_status.success();
+    let exit_code = exit_status.code();
+    let bin_str = bin.display().to_string();
+    let message = if ok {
+        "本机 CLI 已完成更新，正在等待后台重新上线…".to_string()
+    } else if !stderr.is_empty() {
+        stderr.lines().last().unwrap_or(&stderr).trim().to_string()
+    } else if !stdout.is_empty() {
+        stdout.lines().last().unwrap_or(&stdout).trim().to_string()
+    } else {
+        format!("本机升级命令退出异常（code={:?}）", exit_code)
+    };
+    if ok {
+        logging::info(
+            "update.local_hostd",
+            "local hostd CLI upgrade succeeded",
+            json!({ "args": args, "exitCode": exit_code }),
+        );
+    } else {
+        logging::warn(
+            "update.local_hostd",
+            "local hostd CLI upgrade failed",
+            json!({ "args": args, "exitCode": exit_code, "stderr": stderr }),
+        );
+    }
+    Ok(LocalHostdUpgradeResult {
+        ok,
+        exit_code,
+        binary: bin_str,
+        stdout,
+        stderr,
+        message,
+    })
+}
+
+fn run_local_hostd_upgrade_blocking(
+    channel: Option<String>,
+    target_version: Option<String>,
+) -> Result<LocalHostdUpgradeResult, String> {
+    let args = build_local_hostd_upgrade_args(channel.as_deref(), target_version.as_deref())?;
+    let bin = find_local_hostd_cli_path()
+        .ok_or_else(|| "未在本机找到 herdr-pocket / hrp 命令行，请先完成本机后台安装".to_string())?;
+    run_local_hostd_upgrade_with_bin(
+        &bin,
+        &args,
+        Duration::from_secs(LOCAL_HOSTD_UPGRADE_TIMEOUT_SECS),
+    )
+}
+
+/// Runs the local `herdr-pocket update` CLI directly on this machine (whitelisted binary + strict
+/// channel/semver args, zero shell) so legacy local hostd instances (e.g. v0.3.32) that falsely
+/// reject remote RPC upgrades can upgrade in one click from Desktop Settings.
+#[tauri::command]
+async fn upgrade_local_hostd(
+    channel: Option<String>,
+    target_version: Option<String>,
+) -> Result<LocalHostdUpgradeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_local_hostd_upgrade_blocking(channel, target_version)
+    })
+    .await
+    .map_err(|e| format!("本机升级任务异常中止: {e}"))?
+}
+
 /// The socket probes block (up to 300 ms for Uniflo): they run on the blocking pool.
 #[tauri::command]
 async fn hostd_status() -> HostdLocalStatus {
@@ -887,6 +1286,7 @@ pub fn run() {
             save_auth,
             clear_auth,
             hostd_status,
+            upgrade_local_hostd,
             hostd_local_pair_code,
             relay_http_request,
             local_host_device_id,
@@ -1883,5 +2283,153 @@ mod tests {
         assert!(super::validate_relay_http_target("http://198.51.100.19", "//evil.example/v1/pair").is_err());
         assert!(super::validate_relay_http_target("http://198.51.100.19", "/v1/../etc/passwd").is_err());
         assert!(super::validate_relay_http_target("http://198.51.100.19", "/v1/pair\r\nX-Inject: 1").is_err());
+    }
+
+    #[test]
+    fn build_local_hostd_upgrade_args_validates_strict_channel_and_semver() {
+        assert_eq!(
+            super::build_local_hostd_upgrade_args(None, None).unwrap(),
+            vec!["update"]
+        );
+        assert_eq!(
+            super::build_local_hostd_upgrade_args(Some("beta"), Some("v0.3.45-beta.2")).unwrap(),
+            vec!["update", "--channel", "beta", "--version", "0.3.45-beta.2"]
+        );
+        assert_eq!(
+            super::build_local_hostd_upgrade_args(Some("stable"), Some("0.3.45")).unwrap(),
+            vec!["update", "--channel", "stable", "--version", "0.3.45"]
+        );
+        // Strict rejection of shell metacharacters, unknown channels, and traversal payloads
+        assert!(super::build_local_hostd_upgrade_args(Some("nightly"), None).is_err());
+        assert!(super::build_local_hostd_upgrade_args(Some("beta; rm -rf /"), None).is_err());
+        assert!(super::build_local_hostd_upgrade_args(None, Some("0.3.45; id")).is_err());
+        assert!(super::build_local_hostd_upgrade_args(None, Some("--from=evil")).is_err());
+        assert!(super::build_local_hostd_upgrade_args(None, Some("0.3.45..1")).is_err());
+        assert!(super::build_local_hostd_upgrade_args(None, Some("0.3.45\n--force")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_local_hostd_upgrade_handles_grandchild_fd_inheritance_timeout_lock_and_source_guard() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("herdr-pocket-local-upg-test-{nanos}"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1) Mock CLI that spawns a background grandchild keeping stdout/stderr FDs open:
+        // must return immediately once parent exits instead of hanging on pipe EOF.
+        let mock_ok = root.join("mock-hrp-ok");
+        std::fs::write(
+            &mock_ok,
+            "#!/bin/sh\necho \"args:$*\"\n(sleep 5) &\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let args = vec![
+            "update".to_string(),
+            "--channel".to_string(),
+            "beta".to_string(),
+            "--version".to_string(),
+            "0.3.45-beta.2".to_string(),
+        ];
+        let res = super::run_local_hostd_upgrade_with_bin(&mock_ok, &args, Duration::from_secs(3))
+            .expect("grandchild FD inheritance must not block or fail");
+        assert!(res.ok);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.stdout.contains("args:update --channel beta --version 0.3.45-beta.2"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should exit immediately without waiting 5s for grandchild FD close (elapsed={:?})",
+            started.elapsed()
+        );
+
+        // 2) Single-flight lock rejects concurrent invocation
+        let mock_slow = root.join("mock-hrp-slow");
+        std::fs::write(&mock_slow, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&mock_slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_path = mock_slow.clone();
+        let t = std::thread::spawn(move || {
+            super::run_local_hostd_upgrade_with_bin(
+                &slow_path,
+                &["update".to_string()],
+                Duration::from_millis(450),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let concurrent = super::run_local_hostd_upgrade_with_bin(
+            &mock_ok,
+            &["update".to_string()],
+            Duration::from_secs(1),
+        );
+        assert!(concurrent.is_err());
+        assert!(concurrent.err().unwrap().contains("正在进行中"));
+        // 3) Timeout cleanly kills hung upgrade process and releases lock
+        let timed_out = t.join().unwrap();
+        assert!(timed_out.is_err());
+        assert!(timed_out.err().unwrap().contains("超时"));
+
+        // 4) Unmanaged source checkout (.git ancestor) is strictly refused
+        let repo_dir = root.join("source-checkout");
+        let bin_dir = repo_dir.join("apps/hostd/bin");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let src_bin = bin_dir.join("herdr-pocket");
+        std::fs::write(&src_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src_res = super::run_local_hostd_upgrade_with_bin(
+            &src_bin,
+            &["update".to_string()],
+            Duration::from_secs(1),
+        );
+        assert!(src_res.is_err());
+        assert!(src_res.err().unwrap().contains("源码仓库目录"));
+
+        // 5) Numeric semver sorting for nvm directories (v22.x > v9.x)
+        assert!(
+            super::parse_node_version_dir_semver("v22.14.0")
+                > super::parse_node_version_dir_semver("v9.11.2")
+        );
+        assert!(
+            super::parse_node_version_dir_semver("v20.10.1")
+                > super::parse_node_version_dir_semver("v20.9.9")
+        );
+
+        // 6) Managed home install is found prior to PATH fallback
+        let fake_home = root.join("fake-home");
+        let managed_bin = fake_home.join(".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket");
+        std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        std::fs::write(&managed_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&managed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            super::find_managed_local_hostd_cli_in_home(&fake_home),
+            Some(managed_bin)
+        );
+
+        // 7) Existing user PATH entries precede `/usr/bin` so system Node never shadows asdf/mise/nodenv
+        let joined = super::build_local_hostd_upgrade_path_env(&mock_ok).unwrap();
+        let entries: Vec<std::path::PathBuf> = std::env::split_paths(&joined).collect();
+        if let Some(existing) = std::env::var_os("PATH") {
+            if let Some(first_existing) = std::env::split_paths(&existing)
+                .find(|p| p != std::path::Path::new("/usr/bin") && p != std::path::Path::new("/bin"))
+            {
+                let idx_existing = entries.iter().position(|p| p == &first_existing);
+                let idx_usr_bin = entries.iter().position(|p| p == std::path::Path::new("/usr/bin"));
+                if let (Some(ie), Some(iu)) = (idx_existing, idx_usr_bin) {
+                    assert!(
+                        ie < iu,
+                        "existing PATH entry {:?} (idx={ie}) must precede /usr/bin (idx={iu})",
+                        first_existing
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2499,6 +2499,8 @@ export interface RpcMethods {
       /** Optional screenshot/image blocks forwarded natively when supported by the target harness. */
       images?: AcpPromptImageBlock[];
       permissionMode?: AcpPermissionMode;
+      /** When true, Relay owns the tool loop (Relay Tool Bridge); disable native harness tools (e.g. Bash/Grep/Read). */
+      disableNativeTools?: boolean;
       cwd?: string;
       timeoutMs?: number;
       /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
@@ -2936,6 +2938,7 @@ export interface HostPortalCapabilities {
 export interface RemoteWindowInfo {
   id: string;
   appName: string;
+  bundleId?: string;
   title: string;
   bounds?: { x: number; y: number; width: number; height: number };
   pid?: number;
@@ -2988,6 +2991,8 @@ export interface PortalItem {
   aiBrowserStatusText?: string;
   aiBrowserNetworkCount?: number;
   aiBrowserCursor?: BrowserCursorOverlay;
+  /** Monotonic timestamp stamped on genuine AI browser open/action/cursor transitions (excludes background network/frame churn). */
+  aiBrowserLastActionAt?: number;
   aiBrowserPages?: PortalAiBrowserPage[];
   /** Optional Computer Use (Daily-AC/opencu, MIT) live state attached to a window/display portal. */
   computerUse?: PortalComputerUseState;
@@ -3343,6 +3348,7 @@ export interface HarnessSwitchPlan {
 }
 
 import {
+  DEFAULT_HTTP_MODEL_THINKING_LEVELS,
   HARNESS_DEFAULT_THINKING_LEVELS,
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
@@ -3359,6 +3365,7 @@ import {
   parseTerminalModelAndThinking,
   refinesCodexFamily,
   resolveEffectiveModelId,
+  resolveHttpModelThinkingLevels,
   resolveThinkingLevelsForModel,
   sameModelId,
   sanitizePlausibleModelId,
@@ -3366,10 +3373,12 @@ import {
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
   type OmpModelRole,
+  type ResolveHttpModelThinkingLevelsInput,
   type ResolveThinkingLevelsInput,
 } from "./modelsMeta.ts";
 
 export {
+  DEFAULT_HTTP_MODEL_THINKING_LEVELS,
   HARNESS_DEFAULT_THINKING_LEVELS,
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
@@ -3386,6 +3395,7 @@ export {
   parseTerminalModelAndThinking,
   refinesCodexFamily,
   resolveEffectiveModelId,
+  resolveHttpModelThinkingLevels,
   resolveThinkingLevelsForModel,
   sameModelId,
   sanitizePlausibleModelId,
@@ -3393,6 +3403,7 @@ export {
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
   type OmpModelRole,
+  type ResolveHttpModelThinkingLevelsInput,
   type ResolveThinkingLevelsInput,
 };
 
@@ -3956,6 +3967,8 @@ export interface ProviderView {
 export interface ModelRef {
   provider: string;
   model: string;
+  /** Optional reasoning/thinking effort level for this HTTP API model (e.g. "low", "medium", "high", "xhigh", "max"). */
+  effort?: string;
 }
 
 export type VoiceProviderId = "moss-live" | "openai-realtime";

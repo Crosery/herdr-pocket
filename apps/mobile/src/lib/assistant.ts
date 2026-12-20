@@ -1246,6 +1246,23 @@ export async function sendToAssistant(text: string): Promise<void> {
   }
 }
 
+export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boolean }> {
+  const server = useSettings.getState().server;
+  optimisticBusyLatch = null;
+  serverBusy = false;
+  serverBusyLabel = null;
+  serverBusyMutationSeq = ++liveMutationSeq;
+  useAssistant.setState({ busy: false, busyLabel: null });
+  if (isMockServer(server)) {
+    return mockAssistant.stop();
+  }
+  const r = await api<{ ok?: boolean; stopped?: boolean }>("/v1/assistant/stop", {
+    method: "POST",
+    body: {},
+  });
+  return { ok: r?.ok !== false, stopped: Boolean(r?.stopped) };
+}
+
 export async function decideAction(id: string, decision: "confirm" | "cancel"): Promise<void> {
   if (isMockServer(useSettings.getState().server)) {
     mockAssistant.decide(id, decision);

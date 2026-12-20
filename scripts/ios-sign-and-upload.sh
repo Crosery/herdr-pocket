@@ -30,6 +30,64 @@ Optional environment variables:
 EOF
 }
 
+# Normalize CFBundleShortVersionString for App Store Connect / TestFlight (ITMS-90060):
+# Apple requires 1 to 3 period-separated non-negative integers (e.g. 0.3.45) with NO prerelease
+# suffixes like "-beta.2" or build metadata.
+normalize_ios_short_version() {
+  local raw="${1:-}"
+  raw="${raw#v}"
+  raw="${raw#V}"
+  if [[ "$raw" =~ ^([0-9]+(\.[0-9]+){0,2})([-+].*)?$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  echo "::error::Invalid CFBundleShortVersionString '$1' (cannot normalize to Apple X.Y.Z format)" >&2
+  return 1
+}
+
+# Validate CFBundleVersion (must be 1 to 3 period-separated non-negative integers, e.g. 304502).
+validate_ios_bundle_version() {
+  local raw="${1:-}"
+  if [[ "$raw" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+    printf '%s' "$raw"
+    return 0
+  fi
+  echo "::error::Invalid CFBundleVersion '$1' (Apple requires 1 to 3 period-separated integers)" >&2
+  return 1
+}
+
+# Normalize CFBundleShortVersionString in an app bundle's Info.plist (and nested PlugIns/*.appex)
+# before codesigning so App Store Connect accepts prerelease tags like 0.3.45-beta.2 while
+# preserving the strictly monotonic CFBundleVersion (e.g. 304502).
+normalize_app_bundle_versions() {
+  local app_dir="$1"
+  local info_plist="$app_dir/Info.plist"
+  local raw_short raw_build norm_short norm_build
+  raw_short=$(plutil -extract CFBundleShortVersionString raw -o - "$info_plist")
+  raw_build=$(plutil -extract CFBundleVersion raw -o - "$info_plist")
+  norm_short=$(normalize_ios_short_version "$raw_short")
+  norm_build=$(validate_ios_bundle_version "$raw_build")
+
+  if [ "$norm_short" != "$raw_short" ]; then
+    plutil -replace CFBundleShortVersionString -string "$norm_short" "$info_plist"
+    echo "Normalized CFBundleShortVersionString for App Store Connect: $raw_short -> $norm_short (CFBundleVersion=$norm_build)"
+  fi
+
+  if [ -d "$app_dir/PlugIns" ]; then
+    while IFS= read -r -d '' appex; do
+      local ext_plist="$appex/Info.plist"
+      if [ -f "$ext_plist" ]; then
+        plutil -replace CFBundleShortVersionString -string "$norm_short" "$ext_plist"
+        plutil -replace CFBundleVersion -string "$norm_build" "$ext_plist"
+      fi
+    done < <(find "$app_dir/PlugIns" -maxdepth 1 -name "*.appex" -print0)
+  fi
+}
+
+if [ "${IOS_SIGN_LIB_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 APP_INPUT=""
 IPA_INPUT=""
 OUT_IPA=""
@@ -250,6 +308,7 @@ else
 fi
 
 INFO_PLIST="$APP_DST/Info.plist"
+normalize_app_bundle_versions "$APP_DST"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw -o - "$INFO_PLIST")
 SHORT_VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$INFO_PLIST")
 BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$INFO_PLIST")
@@ -374,7 +433,7 @@ if [ "$DO_UPLOAD" = "true" ] || [ "$DO_VALIDATE_ONLY" = "true" ]; then
         break
       fi
       # Never retry hard rejections (rate limit, duplicate build, invalid auth, bundle validation).
-      if grep -qE "ITMS-90382|ITMS-90189|ITMS-90062|AuthenticationFailure|401|403|Redundant Binary Upload" "$LOG_FILE"; then
+      if grep -qE "ITMS-90382|ITMS-90189|ITMS-90062|ITMS-90060|ITMS-90059|AuthenticationFailure|401|403|Redundant Binary Upload" "$LOG_FILE"; then
         echo "::error::App Store Connect rejected upload (non-retryable); check log above" >&2
         exit 1
       fi

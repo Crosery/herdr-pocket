@@ -7,7 +7,7 @@
  *   - ollama: Ollama native chat (/api/chat, NDJSON)
  * No SDK: the relay keeps its runtime dependency list at `ws` + `qrcode` only.
  */
-import type { ModelAuth, ModelProtocol } from "@herdr-pocket/protocol";
+import { isNonReasoningModelName, type ModelAuth, type ModelProtocol } from "@herdr-pocket/protocol";
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -67,6 +67,10 @@ export interface LlmTarget {
   headers?: Record<string, string>;
   /** OpenAI Chat protocol: `max_tokens` unless the vendor wants `max_completion_tokens`. */
   maxTokensField?: "max_tokens" | "max_completion_tokens";
+  /** Optional reasoning/thinking effort level forwarded on the wire for reasoning-capable HTTP API models. */
+  reasoningEffort?: string;
+  /** Alias for `reasoningEffort` accepted for compatibility with `ModelRef.effort`. */
+  effort?: string;
   /** Merged into every request body last, e.g. `{"thinking":{"type":"disabled"}}`. */
   extraBody?: Record<string, unknown>;
 }
@@ -84,6 +88,92 @@ export interface LlmConfig {
 const SLOW_MS = 8_000;
 const QUOTA_COOLDOWN_MS = 5 * 60_000;
 const NOT_FOUND_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_MAX_ANSWER_TOKENS = 1200;
+
+/** Canonical reasoning effort tokens recognized across HTTP LLM wire protocols. */
+const VALID_WIRE_EFFORT_VALUES = new Set([
+  "off",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+/** Anthropic Messages API thinking token budgets per effort tier (minimum 1024 per API spec). */
+const ANTHROPIC_THINKING_BUDGET_TOKENS: Readonly<Record<string, number>> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 6144,
+  high: 12288,
+  xhigh: 20480,
+  max: 32768,
+};
+
+/** Google Gemini 2.5 thinking token budgets per effort tier. */
+const GEMINI_THINKING_BUDGET_TOKENS: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 512,
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 24576,
+};
+
+/** Google Gemini 3/4 `thinkingConfig.thinkingLevel` enum mapping. */
+const GEMINI_THINKING_LEVELS: Readonly<Record<string, string>> = {
+  minimal: "MINIMAL",
+  low: "LOW",
+  medium: "MEDIUM",
+  high: "HIGH",
+  xhigh: "HIGH",
+  max: "HIGH",
+};
+
+const OPENAI_NATIVE_MODEL_LEAF_RE = /^(?:gpt-|o[134](?:$|-)|(?:.*-)?codex)/i;
+const OPENAI_XHIGH_CAPABLE_LEAF_RE = /^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex)(?:$|[-_.@])/i;
+/** Claude 4.7+ / 5.x native models use adaptive thinking (`thinking: { type: "adaptive" }` + `output_config.effort`, no `budget_tokens`). */
+const ANTHROPIC_ADAPTIVE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i;
+/** Claude 4.5 / 4.6 native models accept `output_config.effort` alongside `thinking.budget_tokens`. */
+const ANTHROPIC_OUTPUT_CONFIG_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.][56](?:$|[-_@[])/i;
+const ANTHROPIC_XHIGH_CAPABLE_LEAF_RE = ANTHROPIC_ADAPTIVE_LEAF_RE;
+const GEMINI_LEVEL_API_LEAF_RE = /^gemini-(?:[3-9]|helium)/i;
+
+function modelLeafLower(model: string): string {
+  const clean = model.trim().replace(/^custom-local:/i, "");
+  const slash = clean.lastIndexOf("/");
+  return (slash >= 0 ? clean.slice(slash + 1) : clean).toLowerCase();
+}
+
+/**
+ * Resolves the normalized wire reasoning effort for a target, returning `undefined` when
+ * unset, `"auto"`/`"default"`, invalid, or targeting an explicitly non-reasoning model.
+ */
+export function resolveWireReasoningEffort(t: Pick<LlmTarget, "model" | "reasoningEffort" | "effort">): string | undefined {
+  const raw = (t.reasoningEffort ?? t.effort ?? "").trim().toLowerCase();
+  if (!raw || raw === "auto" || raw === "default") return undefined;
+  if (!VALID_WIRE_EFFORT_VALUES.has(raw)) return undefined;
+  if (isNonReasoningModelName(t.model)) return undefined;
+  return raw;
+}
+
+function normalizeOpenAiWireEffort(effort: string, model: string): string {
+  if (effort === "off") return "none";
+  const leaf = modelLeafLower(model);
+  if (OPENAI_NATIVE_MODEL_LEAF_RE.test(leaf)) {
+    if (effort === "max" || effort === "ultra") {
+      return OPENAI_XHIGH_CAPABLE_LEAF_RE.test(leaf) ? "xhigh" : "high";
+    }
+    return effort;
+  }
+  if (effort === "ultra") return "max";
+  return effort;
+}
 const QUOTA_ERROR_RE = /\b429\b|quota exhausted|insufficient_quota|weekly limit|FreeUsageLimitError|rate[ _-]?limit/i;
 const MODEL_NOT_FOUND_RE = /\bHTTP\s+404\b|knows no model|model_not_found|model[^\n]{0,40}does not exist|unknown model/i;
 const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
@@ -168,8 +258,11 @@ export function makeLlm(cfg: LlmConfig): Llm {
 export async function testModel(t: LlmTarget, signal?: AbortSignal): Promise<{ ok: boolean; firstMs?: number; totalMs?: number; reply?: string; error?: string }> {
   const t0 = Date.now();
   let first = 0;
+  // Connectivity probes use a tiny 256-token budget; omit reasoningEffort so high/xhigh thinking
+  // does not exhaust the probe token cap and produce false "empty answer (hit max_tokens)" errors.
+  const probeTarget: LlmTarget = { ...t, reasoningEffort: undefined, effort: undefined };
   try {
-    const r = await once(t, { targets: [t], firstByteMs: 20_000, totalMs: 30_000 }, {
+    const r = await once(probeTarget, { targets: [probeTarget], firstByteMs: 20_000, totalMs: 30_000 }, {
       system: "你在接受连通测试。只回一个字。",
       messages: [{ role: "user", content: "回一个字：好" }],
       tools: [],
@@ -497,14 +590,33 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify({ ...anthropicBody(t, req), ...t.extraBody }),
+        body: JSON.stringify(mergeAnthropicBody(anthropicBody(t, req), t.extraBody)),
       });
     } else if (t.protocol === "gemini") {
+      const baseGemini = geminiBody(t, req);
+      const extraGenCfg =
+        t.extraBody?.generationConfig &&
+        typeof t.extraBody.generationConfig === "object" &&
+        !Array.isArray(t.extraBody.generationConfig)
+          ? (t.extraBody.generationConfig as Record<string, unknown>)
+          : undefined;
+      const mergedGemini = {
+        ...baseGemini,
+        ...t.extraBody,
+        ...(extraGenCfg
+          ? {
+              generationConfig: {
+                ...(baseGemini.generationConfig as Record<string, unknown>),
+                ...extraGenCfg,
+              },
+            }
+          : {}),
+      };
       res = await fetch(`${geminiRoot(base)}/models/${encodeURIComponent(t.model)}:streamGenerateContent?alt=sse`, {
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify({ ...geminiBody(req), ...t.extraBody }),
+        body: JSON.stringify(mergedGemini),
       });
     } else if (t.protocol === "ollama") {
       res = await fetch(`${ollamaRoot(base)}/api/chat`, {
@@ -522,15 +634,16 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
       });
     } else {
       const isMimo = base.includes("xiaomimimo.com") || t.provider === "mimo";
+      const explicitEffort = resolveWireReasoningEffort(t);
       const autoExtra = isMimo
         ? req.tools.length === 0 || req.toolChoice === "none"
-          ? !t.extraBody || t.extraBody.thinking === undefined
+          ? !explicitEffort && (!t.extraBody || t.extraBody.thinking === undefined)
             ? { thinking: { type: "disabled" } }
             : undefined
           : {
-              ...(t.extraBody?.reasoning_effort === undefined ? { reasoning_effort: "low" } : {}),
+              ...(!explicitEffort && t.extraBody?.reasoning_effort === undefined ? { reasoning_effort: "low" } : {}),
               ...(t.extraBody?.parallel_tool_calls === undefined ? { parallel_tool_calls: true } : {}),
-              ...(t.extraBody?.max_tokens === undefined && (req.maxTokens ?? 1200) < 2048 ? { max_tokens: 2048 } : {}),
+              ...(t.extraBody?.max_tokens === undefined && (req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS) < 2048 ? { max_tokens: 2048 } : {}),
             }
         : undefined;
       res = await fetchWithRootV1Fallback(`${base}/chat/completions`, base, "/chat/completions", {
@@ -668,12 +781,58 @@ function toAnthropicContent(content: string | ContentBlock[]): string | Array<Re
 }
 
 function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const requestedMaxTokens = req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS;
+  const effort = resolveWireReasoningEffort(t);
+  let maxTokens = requestedMaxTokens;
+  let thinkingFields: Record<string, unknown> | undefined;
+
+  if (effort === "off" || effort === "none") {
+    thinkingFields = { thinking: { type: "disabled" } };
+  } else if (effort) {
+    const budgetTokens = ANTHROPIC_THINKING_BUDGET_TOKENS[effort] ?? ANTHROPIC_THINKING_BUDGET_TOKENS.medium!;
+    const leaf = modelLeafLower(t.model);
+    const outputEffort =
+      effort === "minimal"
+        ? "low"
+        : effort === "ultra"
+          ? "max"
+          : effort === "xhigh"
+            ? ANTHROPIC_XHIGH_CAPABLE_LEAF_RE.test(leaf)
+              ? "xhigh"
+              : "max"
+            : effort;
+
+    if (ANTHROPIC_ADAPTIVE_LEAF_RE.test(leaf)) {
+      // Claude 4.7+ / 5.x native models use adaptive thinking + output_config.effort (reject budget_tokens).
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        output_config: { effort: outputEffort },
+        thinking: { type: "adaptive" },
+      };
+    } else if (ANTHROPIC_OUTPUT_CONFIG_LEAF_RE.test(leaf)) {
+      // Claude 4.5 / 4.6 native models accept both output_config.effort and thinking.budget_tokens.
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        output_config: { effort: outputEffort },
+        thinking: { type: "enabled", budget_tokens: budgetTokens },
+      };
+    } else {
+      // Claude 3.7 / 4.0 / 4.1 and third-party Anthropic-compatible proxies (DeepSeek/GLM/MiniMax/Kimi)
+      // reject unknown `output_config` with HTTP 400; send standard `thinking.budget_tokens` only.
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        thinking: { type: "enabled", budget_tokens: budgetTokens },
+      };
+    }
+  }
+
   return {
     model: t.model,
-    max_tokens: req.maxTokens ?? 1200,
+    max_tokens: maxTokens,
     stream: true,
     system: req.system,
     messages: req.messages.map(({ role, content }) => ({ role, content: toAnthropicContent(content) })),
+    ...(thinkingFields ?? {}),
     ...(req.tools.length
       ? {
           tools: req.tools,
@@ -681,6 +840,40 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
         }
       : {}),
   };
+}
+
+/**
+ * Merges `extraBody` into an Anthropic Messages payload while preserving API invariants:
+ * - If `extraBody` disables thinking (`thinking.type === "disabled"`), strip synthesized `output_config`.
+ * - If `thinking.budget_tokens` is active, guarantee `max_tokens > budget_tokens` even when `extraBody`
+ *   overrides `max_tokens` to a smaller number (preventing HTTP 400 `max_tokens < budget_tokens`).
+ */
+function mergeAnthropicBody(
+  baseBody: Record<string, unknown>,
+  extraBody?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!extraBody) return baseBody;
+  const merged: Record<string, unknown> = { ...baseBody, ...extraBody };
+  const thinking =
+    merged.thinking && typeof merged.thinking === "object" && !Array.isArray(merged.thinking)
+      ? (merged.thinking as Record<string, unknown>)
+      : undefined;
+  if (thinking?.type === "disabled" && !("output_config" in extraBody)) {
+    delete merged.output_config;
+  }
+  const budget = typeof thinking?.budget_tokens === "number" ? thinking.budget_tokens : 0;
+  const maxTokens = typeof merged.max_tokens === "number" ? merged.max_tokens : 0;
+  if (budget > 0 && maxTokens <= budget) {
+    if (typeof extraBody.max_tokens === "number" && extraBody.max_tokens > 1024) {
+      merged.thinking = {
+        ...thinking,
+        budget_tokens: Math.max(1024, extraBody.max_tokens - 1024),
+      };
+    } else {
+      merged.max_tokens = budget + DEFAULT_MAX_ANSWER_TOKENS;
+    }
+  }
+  return merged;
 }
 
 /**
@@ -761,11 +954,13 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
 // ---------------------------------------------------------------------------
 
 function openaiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const effort = resolveWireReasoningEffort(t);
   return {
     model: t.model,
     stream: true,
-    [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? 1200,
+    [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
     messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages)],
+    ...(effort ? { reasoning_effort: normalizeOpenAiWireEffort(effort, t.model) } : {}),
     ...(req.tools.length
       ? {
           tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })),
@@ -914,12 +1109,14 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const effort = resolveWireReasoningEffort(t);
   return {
     model: t.model,
     stream: true,
     instructions: req.system,
-    max_output_tokens: Math.max(16, req.maxTokens ?? 1200),
+    max_output_tokens: Math.max(16, req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS),
     input: toResponsesInput(req.messages),
+    ...(effort ? { reasoning: { effort: normalizeOpenAiWireEffort(effort, t.model) } } : {}),
     ...(req.tools.length
       ? {
           tools: req.tools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })),
@@ -1042,7 +1239,26 @@ export function toGeminiContents(msgs: Msg[]): Array<Record<string, unknown>> {
   return out;
 }
 
-function geminiBody(req: LlmRequest): Record<string, unknown> {
+function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const generationConfig: Record<string, unknown> = {
+    maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
+  };
+  const effort = resolveWireReasoningEffort(t);
+  if (effort) {
+    if (effort === "off" || effort === "none") {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    } else if (GEMINI_LEVEL_API_LEAF_RE.test(modelLeafLower(t.model))) {
+      generationConfig.thinkingConfig = {
+        includeThoughts: true,
+        thinkingLevel: GEMINI_THINKING_LEVELS[effort] ?? "HIGH",
+      };
+    } else {
+      generationConfig.thinkingConfig = {
+        includeThoughts: true,
+        thinkingBudget: GEMINI_THINKING_BUDGET_TOKENS[effort] ?? GEMINI_THINKING_BUDGET_TOKENS.medium!,
+      };
+    }
+  }
   return {
     systemInstruction: { parts: [{ text: req.system }] },
     contents: toGeminiContents(req.messages),
@@ -1052,7 +1268,7 @@ function geminiBody(req: LlmRequest): Record<string, unknown> {
           ...(req.toolChoice === "none" ? { toolConfig: { functionCallingConfig: { mode: "NONE" } } } : {}),
         }
       : {}),
-    generationConfig: { maxOutputTokens: req.maxTokens ?? 1200 },
+    generationConfig,
   };
 }
 
@@ -1138,10 +1354,22 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const effort = resolveWireReasoningEffort(t);
+  const thinkField =
+    effort === "off" || effort === "none"
+      ? { think: false }
+      : effort === "minimal" || effort === "low"
+        ? { think: "low" }
+        : effort === "medium"
+          ? { think: "medium" }
+          : effort
+            ? { think: "high" }
+            : undefined;
   return {
     model: t.model,
     stream: true,
     messages: [{ role: "system", content: req.system }, ...toOllamaMessages(req.messages)],
+    ...(thinkField ?? {}),
     ...(req.tools.length
       ? { tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }
       : {}),

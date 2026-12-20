@@ -23,6 +23,8 @@ import { PocketButton, PocketSwitch, useToast } from "../../components/PocketUI"
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
 import { localHostIdStore } from "../../lib/fonts";
+import { native } from "../../lib/native";
+import { suspendHostPortalWatcher } from "../../lib/portalClient";
 import { checkForUpdate, startUpdateDownload, updateStore } from "../../lib/updates";
 import {
   clearLocalHostCoUpgradeEntry,
@@ -33,8 +35,10 @@ import {
   fleetUpdateStore,
   hostUpgradeStore,
   isHostUpgradeActive,
+  LEGACY_PORTAL_CLOSE_SETTLE_MS,
   maybeAutoUpgradeLocalHost,
   nextHostInventorySeq,
+  runLocalNativeHostdUpgrade,
   toggleHostAutoUpdate,
   type FleetUpdateEntry,
   type FleetUpdateResult,
@@ -344,6 +348,7 @@ export function HostToolCard({
       hostId: host.id,
       hostName: host.name,
       targets: [id],
+      tools,
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
       force: true,
@@ -360,6 +365,7 @@ export function HostToolCard({
       hostId: host.id,
       hostName: host.name,
       targets,
+      tools,
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
       force: true,
@@ -473,29 +479,45 @@ export function HostToolCard({
     }
   };
 
-  const handleCloseSpacesAndRetryLegacy = async () => {
+  const canDirectLocalCliUpgrade = Boolean(isLocalHost && native.available() && guardView.managedInstall);
+
+  const handleLocalCliLegacyUpgrade = async () => {
     if (recoveringLegacyBusy || hostUpgradeActive || fleetRunning) return;
     setRecoveringLegacyBusy(true);
     try {
+      await runLocalNativeHostdUpgrade(host.id, host.name, {
+        fromVersion: hostVer || host.version,
+        targetVersion: hostTargetVer,
+        tools,
+        onToast: toast,
+      });
+    } finally {
+      setRecoveringLegacyBusy(false);
+    }
+  };
+
+  const handleCloseSpacesAndRetryLegacy = async () => {
+    if (recoveringLegacyBusy || hostUpgradeActive || fleetRunning) return;
+    setRecoveringLegacyBusy(true);
+    const resumePortal = suspendHostPortalWatcher(host.id);
+    try {
       const res = await closeIdleBrowserSpacesForLegacyUpgrade(host.id);
       if (res.error) {
-        toast(`${host.name} 清理空闲浏览器空间失败：${res.error}`, true);
+        toast(`${host.name} 暂停预览并尝试清理浏览器空间失败：${res.error}`, true);
+      } else if (res.skippedActiveCount > 0 && res.closedCount === 0) {
+        toast(`${host.name} 仍有 ${res.skippedActiveCount} 个运行中的浏览器空间，请等待完成后重试`, true);
         return;
+      } else {
+        toast(
+          res.closedCount > 0
+            ? `${host.name} 已暂停预览并关闭 ${res.closedCount} 个空闲浏览器空间，正在重试升级…`
+            : `${host.name} 已暂停本机预览流，正在重试升级…`,
+        );
       }
-      if (res.failedCount > 0 && res.closedCount === 0) {
-        toast(`${host.name} 未能关闭浏览器空间，请在该电脑关闭空间或运行 hrp update`, true);
-        return;
-      }
-      toast(
-        res.closedCount > 0
-          ? `${host.name} 已关闭 ${res.closedCount} 个空闲浏览器空间${res.skippedActiveCount > 0 ? `（保留 ${res.skippedActiveCount} 个运行中空间）` : ""}，正在重新触发升级…`
-          : res.skippedActiveCount > 0
-            ? `${host.name} 仍有 ${res.skippedActiveCount} 个运行中的浏览器空间，请等待完成后重试`
-            : `${host.name} 未发现空闲浏览器空间，正在重试升级…`,
-      );
-      if (res.skippedActiveCount > 0 && res.closedCount === 0) return;
+      await new Promise<void>((r) => setTimeout(r, LEGACY_PORTAL_CLOSE_SETTLE_MS));
       await runSingleTarget("hostd");
     } finally {
+      resumePortal();
       setRecoveringLegacyBusy(false);
     }
   };
@@ -698,15 +720,27 @@ export function HostToolCard({
           <AlertTriangle size={12.5} />
           <span>{effectiveHostUpgrade.message}</span>
           <div className="row wrap" style={{ gap: 6, marginLeft: "auto" }}>
+            {canDirectLocalCliUpgrade ? (
+              <PocketButton
+                size="sm"
+                variant="primary"
+                disabled={recoveringLegacyBusy || hostUpgradeActive || fleetRunning}
+                data-testid={`host-legacy-local-cli-upgrade-${host.id}`}
+                onClick={() => void handleLocalCliLegacyUpgrade()}
+              >
+                <ArrowUpCircle size={11.5} className={recoveringLegacyBusy ? "pk-spin" : undefined} />
+                <span>{recoveringLegacyBusy ? "正在直连升级…" : "本机直连升级"}</span>
+              </PocketButton>
+            ) : null}
             <PocketButton
               size="sm"
-              variant="primary"
+              variant={canDirectLocalCliUpgrade ? "soft" : "primary"}
               disabled={recoveringLegacyBusy || hostUpgradeActive || fleetRunning}
               data-testid={`host-legacy-close-retry-${host.id}`}
               onClick={() => void handleCloseSpacesAndRetryLegacy()}
             >
               <RefreshCw size={11.5} className={recoveringLegacyBusy ? "pk-spin" : undefined} />
-              <span>{recoveringLegacyBusy ? "正在清理并重试…" : "关闭空闲空间并重试"}</span>
+              <span>{recoveringLegacyBusy ? "正在暂停预览并重试…" : "暂停预览/关闭空闲空间并重试"}</span>
             </PocketButton>
             <PocketButton
               size="sm"
@@ -971,6 +1005,7 @@ export function ToolVersionsSection() {
           hostId: host.id,
           hostName: host.name,
           targets,
+          tools,
           fromVersion: hostVer || host.version,
           targetVersion: hostTargetVer,
           onToast: toast,

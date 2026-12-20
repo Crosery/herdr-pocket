@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
-import { stateDir } from "@herdr-pocket/update";
+import { configDir, stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import {
   evaluateAssistantToolPermission,
@@ -196,6 +196,22 @@ const ACP_MIN_PROBE_CONCURRENCY = 2;
 const ACP_INTERACTIVE_PERMISSION_NOTIFY_DELAY_MS = 50;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
 const ACP_EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+/** Maximum consecutive identical `(toolName, detail)` invocations before tripping the ACP tool-loop circuit breaker. */
+export const ACP_IDENTICAL_TOOL_LOOP_LIMIT = 3;
+/** Degenerate no-op shell commands (`true` / `:`) that indicate an ACP tool-calling stall. */
+const ACP_NOOP_SHELL_COMMAND_RE = /^\s*(?:true|:)\s*$/;
+const ACP_SHELL_TOOL_NAMES = new Set([
+  "bash",
+  "sh",
+  "zsh",
+  "shell",
+  "exec",
+  "execute",
+  "run_command",
+  "terminal",
+  "execute_command",
+  "run_shell_command",
+]);
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
 const ACP_SLASH_EFFORT_SUFFIX_RE = /^(.+?)\/(none|minimal|low|medium|high|xhigh|max)$/i;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
@@ -213,6 +229,149 @@ export function resolveAssistantHome(env: NodeJS.ProcessEnv = process.env): stri
   const override = env.HERDR_POCKET_ASSISTANT_HOME?.trim();
   if (override && isAbsolute(override)) return override;
   return join(stateDir(env), "assistant-home");
+}
+
+/** Subdirectory storing atomic per-harness ACP model & thinking-level capability caches. */
+export const ACP_CATALOG_DISK_CACHE_DIR_NAME = "acp-catalog-cache";
+/** Version stamp for serialized ACP capability cache payloads on disk. */
+const ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION = 1;
+
+export interface AcpCatalogDiskCacheEntry {
+  readonly schemaVersion: number;
+  readonly harnessId: string;
+  readonly updatedAt: number;
+  readonly version?: string;
+  readonly supportsEffort?: boolean;
+  readonly models: AcpModelOption[];
+}
+
+/**
+ * Resolves the per-harness atomic capability cache path under `HERDR_POCKET_HOME`
+ * (when explicitly configured) or the host state directory (`stateDir(env)`).
+ */
+export function resolveAcpCatalogCachePath(
+  harnessId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const safeId = harnessId.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_") || "unknown";
+  const baseDir = env.HERDR_POCKET_HOME?.trim() ? configDir(env) : stateDir(env);
+  return join(baseDir, ACP_CATALOG_DISK_CACHE_DIR_NAME, `${safeId}.json`);
+}
+
+function sanitizeDiskCachedModelOption(raw: unknown): AcpModelOption | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = string(rec.id);
+  if (!id) return null;
+  const label = string(rec.label) ?? id;
+  const description = string(rec.description);
+  const isDefault = rec.isDefault === true ? true : undefined;
+  const reasoning = typeof rec.reasoning === "boolean" ? rec.reasoning : undefined;
+  let thinkingLevels: string[] | undefined;
+  if (Array.isArray(rec.thinkingLevels)) {
+    const clean = rec.thinkingLevels
+      .map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""))
+      .filter(Boolean);
+    thinkingLevels = [...new Set(clean)];
+  }
+  return {
+    id,
+    label,
+    ...(description ? { description } : {}),
+    ...(isDefault ? { isDefault: true } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+  };
+}
+
+/** Reads a validated per-harness ACP capability snapshot from disk, or returns `null` when absent/invalid. */
+export function readAcpCatalogDiskCache(
+  harnessId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  limit = ACP_DEFAULT_LIMITS.maxModels,
+): AcpCatalogDiskCacheEntry | null {
+  try {
+    const cachePath = resolveAcpCatalogCachePath(harnessId, env);
+    if (!existsSync(cachePath)) return null;
+    const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schemaVersion !== ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION) return null;
+    if (!Array.isArray(obj.models) || obj.models.length === 0) return null;
+    const models: AcpModelOption[] = [];
+    const seen = new Set<string>();
+    for (const item of obj.models) {
+      if (models.length >= limit) break;
+      const clean = sanitizeDiskCachedModelOption(item);
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      models.push(clean);
+    }
+    if (models.length === 0) return null;
+    const updatedAt =
+      typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
+        ? obj.updatedAt
+        : 0;
+    const version = string(obj.version);
+    const supportsEffort = typeof obj.supportsEffort === "boolean" ? obj.supportsEffort : undefined;
+    return {
+      schemaVersion: ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+      harnessId: string(obj.harnessId) ?? harnessId,
+      updatedAt,
+      ...(version ? { version } : {}),
+      ...(supportsEffort !== undefined ? { supportsEffort } : {}),
+      models,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Atomically persists a probed ACP harness capability catalog (`tmp` + `renameSync`) with owner-only permissions. */
+export function writeAcpCatalogDiskCache(
+  harnessId: string,
+  entry: { models: readonly AcpModelOption[]; supportsEffort?: boolean; version?: string; updatedAt?: number },
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!Array.isArray(entry.models) || entry.models.length === 0) return;
+  try {
+    const cachePath = resolveAcpCatalogCachePath(harnessId, env);
+    const dir = dirname(cachePath);
+    mkdirSync(dir, { recursive: true, mode: POSIX_PRIVATE_DIR_MODE });
+    const sanitized: AcpModelOption[] = [];
+    const seen = new Set<string>();
+    for (const item of entry.models) {
+      if (sanitized.length >= ACP_DEFAULT_LIMITS.maxModels) break;
+      const clean = sanitizeDiskCachedModelOption(item);
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      sanitized.push(clean);
+    }
+    if (sanitized.length === 0) return;
+    const payload: AcpCatalogDiskCacheEntry = {
+      schemaVersion: ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+      harnessId: harnessId.trim().toLowerCase(),
+      updatedAt: entry.updatedAt ?? Date.now(),
+      ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.supportsEffort !== undefined ? { supportsEffort: entry.supportsEffort } : {}),
+      models: sanitized,
+    };
+    const serialized = JSON.stringify(payload, null, 2);
+    const tmpPath = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+    try {
+      renameSync(tmpPath, cachePath);
+    } catch {
+      writeFileSync(cachePath, serialized, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore best-effort temp cleanup
+      }
+    }
+  } catch {
+    // Disk cache persistence is best-effort and must never fail live discovery.
+  }
 }
 
 export function loadAcpSavedSessions(filePath: string): AcpSavedSession[] {
@@ -304,6 +463,8 @@ export interface AcpSessionRequest {
   model?: string;
   effort?: string;
   mode?: string;
+  /** When true, Relay owns tool execution; disable native harness CLI tools and deny stray native permission prompts. */
+  disableNativeTools?: boolean;
   configOptions?: Readonly<Record<string, string | boolean>>;
   signal?: AbortSignal;
 }
@@ -326,7 +487,7 @@ export interface AcpPromptRequest extends AcpSessionRequest {
 export type AcpFailureReason =
   | "rate_limit" | "quota" | "timeout" | "first_token_timeout" | "model_unavailable" | "harness_unavailable"
   | "process_exit" | "auth_required" | "upstream_unavailable" | "protocol_error" | "permission_required"
-  | "cancelled" | "closed" | "queue_full" | "invalid_request" | "resume_failed" | "output_limit" | "rpc_error";
+  | "tool_loop" | "cancelled" | "closed" | "queue_full" | "invalid_request" | "resume_failed" | "output_limit" | "rpc_error";
 export interface AcpAttempt extends AcpFallbackCandidate {
   harness: AcpHarnessId;
   status: "ok" | "failed" | "skipped";
@@ -388,8 +549,31 @@ function rpcFailure(error: Json): Failure {
 }
 const RETRYABLE = new Set<AcpFailureReason>([
   "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
-  "process_exit", "auth_required", "upstream_unavailable",
+  "process_exit", "auth_required", "upstream_unavailable", "tool_loop",
 ]);
+/** Per-turn runaway loop aborts close & reset the session cleanly without locking single-harness users out for 5 minutes. */
+const NO_COOLDOWN_RETRYABLE_REASONS: ReadonlySet<AcpFailureReason> = new Set(["tool_loop"]);
+/**
+ * ACP harnesses known to enter runaway conflicting native-tool loops during Relay-owned JSON tool loops.
+ * Only these harnesses isolate native tools; all other harnesses (Claude Code, Codex, OMP, Antigravity,
+ * Pi, OpenCode, etc.) retain native tools under `acpToolPolicy` so local skills (`lark-cli`, `gh`, `git`) keep working.
+ */
+export const HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION: ReadonlySet<string> = new Set([
+  "workbuddy",
+  "codebuddy",
+]);
+export function shouldIsolateNativeToolsForHarness(
+  harness: string | undefined,
+  requested?: boolean,
+): boolean {
+  return (
+    requested === true &&
+    Boolean(harness && HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION.has(harness.trim().toLowerCase()))
+  );
+}
+/** Concise reminder sent on subsequent turns of the same live ACP session once the full inline system prompt was already delivered. */
+const INLINE_SYSTEM_PROMPT_REMINDER =
+  "[系统指令沿用本会话首轮设定，请继续遵守上述角色与工具协议。]";
 
 function findTrustedExecutable(bin: string, env: NodeJS.ProcessEnv, includeDefaultSystemBins: boolean): string | undefined {
   if (isAbsolute(bin)) {
@@ -1141,6 +1325,44 @@ function prepareDshLaunchPatch(
   };
 }
 
+function prepareBuddyLaunchArgs(
+  config: AcpHarnessConfig,
+  baseArgs: readonly string[],
+  probe: boolean,
+  opts: { disableNativeTools?: boolean; system?: string },
+): { args: string[]; injectedSystem?: string; cleanup?: () => void } {
+  if (probe || (config.id !== "workbuddy" && config.id !== "codebuddy")) {
+    return { args: [...baseArgs] };
+  }
+  const args = [...baseArgs];
+  if (opts.disableNativeTools === true && !args.includes("--tools")) {
+    args.push("--tools", "");
+  }
+  let injectedSystem: string | undefined;
+  let cleanup: (() => void) | undefined;
+  if (
+    typeof opts.system === "string" &&
+    opts.system.trim() &&
+    !args.includes("--system-prompt-file") &&
+    !args.includes("--system-prompt")
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "hp-buddy-sys-"));
+    if (process.platform !== "win32") chmodSync(dir, POSIX_PRIVATE_DIR_MODE);
+    const sysPath = join(dir, "system-prompt.md");
+    writeFileSync(sysPath, opts.system, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+    args.push("--system-prompt-file", sysPath);
+    injectedSystem = opts.system;
+    cleanup = () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }
+  return { args, injectedSystem, cleanup };
+}
+
 async function launch(
   config: AcpHarnessConfig,
   cwd: string,
@@ -1151,12 +1373,14 @@ async function launch(
   system?: string,
   preResolved?: PreparedHarnessLaunch,
   launchModel?: { model?: string; effort?: string },
+  disableNativeTools = false,
 ): Promise<{
   wire: AcpWire;
   injectedSystem?: string;
   cliModel?: string;
   cliEffort?: string;
   isBuiltinBridge?: boolean;
+  nativeToolsDisabled?: boolean;
   cleanup?: () => void;
 }> {
   let env: NodeJS.ProcessEnv;
@@ -1178,21 +1402,27 @@ async function launch(
     await ensureCodexProjectTrust(cwd, { codexHome: home });
     if (signal.aborted) throw new Failure("cancelled");
   }
+  const isBuiltinBridge = resolved.displayArgs.includes("(builtin-acp)");
   const ompPrep =
-    config.id === "omp" && !resolved.displayArgs.includes("(builtin-acp)")
+    config.id === "omp" && !isBuiltinBridge
       ? buildOmpLaunchArgs(resolved.args, probe, system)
       : { args: resolved.args, injectedSystem: undefined };
+  const buddyPrep =
+    !isBuiltinBridge && (config.id === "workbuddy" || config.id === "codebuddy")
+      ? prepareBuddyLaunchArgs(config, ompPrep.args, probe, { disableNativeTools, system })
+      : { args: ompPrep.args, injectedSystem: undefined, cleanup: undefined };
   const dshPrep =
     !probe && !deps.spawn && config.id === "dsh" && (launchModel?.model?.trim() || launchModel?.effort?.trim())
-      ? prepareDshLaunchPatch(config, ompPrep.args, launchModel.model, launchModel.effort)
-      : { args: ompPrep.args, cleanup: undefined };
+      ? prepareDshLaunchPatch(config, buddyPrep.args, launchModel.model, launchModel.effort)
+      : { args: buddyPrep.args, cleanup: undefined };
   const isolated =
-    probe && !deps.spawn && !resolved.displayArgs.includes("(builtin-acp)")
+    probe && !deps.spawn && !isBuiltinBridge
       ? prepareIsolatedProbeArgs(config, dshPrep.args, env)
       : { args: dshPrep.args };
   const combinedCleanup =
-    dshPrep.cleanup || isolated.cleanup
+    buddyPrep.cleanup || dshPrep.cleanup || isolated.cleanup
       ? () => {
+          buddyPrep.cleanup?.();
           dshPrep.cleanup?.();
           isolated.cleanup?.();
         }
@@ -1208,10 +1438,11 @@ async function launch(
     });
     return {
       wire: new AcpWire(child, limits),
-      injectedSystem: ompPrep.injectedSystem,
+      injectedSystem: ompPrep.injectedSystem ?? buddyPrep.injectedSystem,
       cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
       cliEffort: config.id === "dsh" ? launchModel?.effort?.trim() || undefined : undefined,
-      isBuiltinBridge: resolved.displayArgs.includes("(builtin-acp)"),
+      isBuiltinBridge,
+      nativeToolsDisabled: !probe && disableNativeTools,
       cleanup: combinedCleanup,
     };
   } catch {
@@ -1916,10 +2147,15 @@ async function probeCliModelsFallback(
     const modelsPath = join(dir, "models.json");
     if (existsSync(modelsPath)) {
       try {
-        return parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
+        const parsed = parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
+        if (parsed.length > 0) return parsed;
       } catch {
-        return [];
+        // fall through to atomic disk capability cache
       }
+    }
+    const diskCached = readAcpCatalogDiskCache(config.id, env, limit);
+    if (diskCached?.models.length) {
+      return diskCached.models;
     }
     return [];
   }
@@ -1954,6 +2190,72 @@ function safeTool(tool: Json, cwd: string): boolean {
   });
 }
 
+function isShellLikeTool(step: AcpToolStep, rawTool: Json): boolean {
+  const kind = (step.kind ?? string(rawTool.kind) ?? "").trim().toLowerCase();
+  if (kind === "execute" || kind === "command") return true;
+  const toolName = (step.toolName ?? "").trim().toLowerCase();
+  if (toolName && ACP_SHELL_TOOL_NAMES.has(toolName)) return true;
+  const title = (step.title ?? string(rawTool.title) ?? "").trim();
+  return /^(?:bash|sh|zsh|shell|exec|execute|run_command|terminal)\b/i.test(title);
+}
+
+function extractToolCommandText(step: AcpToolStep, rawTool: Json): string {
+  const rawInput = object(rawTool.rawInput);
+  for (const key of ["command", "cmd", "script"]) {
+    const val = rawInput[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  if (typeof step.detail === "string" && step.detail.trim()) return step.detail.trim();
+  const title = (step.title ?? string(rawTool.title) ?? "").trim();
+  const inlineMatch = /^(?:bash|sh|zsh|shell|exec|execute|run_command|terminal)\s*[:(]\s*(.+?)\s*\)?$/i.exec(title);
+  if (inlineMatch?.[1]) return inlineMatch[1].trim().replace(/^["']|["']$/g, "");
+  return "";
+}
+
+/**
+ * Deterministic per-turn tool-loop circuit breaker:
+ * 1) Immediately breaks on degenerate no-op shell commands (`true` / `:`).
+ * 2) Breaks when `>= ACP_IDENTICAL_TOOL_LOOP_LIMIT` (3) consecutive distinct invocations repeat
+ *    the exact same `(toolName, detail)` signature (deduplicated per `toolCallId` so streaming
+ *    `tool_call_update` frames for one call never false-positive).
+ */
+function checkAndTrackToolLoop(turn: Turn, step: AcpToolStep, rawTool: Json, isUpdate: boolean): boolean {
+  const cmd = extractToolCommandText(step, rawTool);
+  if (cmd && isShellLikeTool(step, rawTool) && ACP_NOOP_SHELL_COMMAND_RE.test(cmd)) {
+    return true;
+  }
+  const normTool = (step.toolName || step.kind || string(rawTool.kind) || step.title || "").trim().toLowerCase();
+  const normDetail = (cmd || step.detail || "").trim();
+  if (!normTool && !normDetail) return false;
+  const sig = `${normTool}\0${normDetail}`;
+
+  if (step.toolCallId) {
+    const prevSig = turn.countedToolCallSigs.get(step.toolCallId);
+    if (prevSig !== undefined) {
+      // Refine stored signature if initial `tool_call` omitted detail and `tool_call_update` supplies it,
+      // without double-counting the same invocation.
+      if (prevSig.endsWith("\0") && normDetail) {
+        turn.countedToolCallSigs.set(step.toolCallId, sig);
+        if (turn.lastToolLoopSig === prevSig) {
+          turn.lastToolLoopSig = sig;
+        }
+      }
+      return false;
+    }
+    turn.countedToolCallSigs.set(step.toolCallId, sig);
+  } else if (isUpdate) {
+    return false;
+  }
+
+  if (sig === turn.lastToolLoopSig) {
+    turn.identicalToolLoopStreak += 1;
+  } else {
+    turn.lastToolLoopSig = sig;
+    turn.identicalToolLoopStreak = 1;
+  }
+  return turn.identicalToolLoopStreak >= ACP_IDENTICAL_TOOL_LOOP_LIMIT;
+}
+
 interface Turn {
   id: string;
   request: AcpPromptRequest;
@@ -1964,6 +2266,10 @@ interface Turn {
   steps: string[];
   toolStepsById: Map<string, AcpToolStep>;
   recordedStepIds: Set<string>;
+  countedToolCallSigs: Map<string, string>;
+  lastToolLoopSig: string;
+  identicalToolLoopStreak: number;
+  loopBroken: boolean;
   unsafeToRetry: boolean;
   permission?: AcpToolStep;
   firstToken?: NodeJS.Timeout;
@@ -1980,10 +2286,13 @@ class AcpSession {
   private defaultModel?: string;
   private defaultEffort?: string;
   private system?: string;
+  private inlineSystemPromptHash?: string;
+  private inlineSystemPromptSent = false;
   private readonly cliInjectedSystem?: string;
   private readonly cliPinnedModel?: string;
   private readonly cliPinnedEffort?: string;
   private readonly isBuiltinBridge: boolean;
+  private readonly nativeToolsDisabled: boolean;
   private readonly launchCleanup?: () => void;
   private appliedEffort?: string;
   private closing?: Promise<void>;
@@ -2003,6 +2312,7 @@ class AcpSession {
     cliPinnedEffort?: string,
     launchCleanup?: () => void,
     isBuiltinBridge = false,
+    nativeToolsDisabled = false,
   ) {
     this.wire = wire;
     this.harness = config.id;
@@ -2012,6 +2322,7 @@ class AcpSession {
     this.cliPinnedEffort = cliPinnedEffort;
     this.launchCleanup = launchCleanup;
     this.isBuiltinBridge = isBuiltinBridge;
+    this.nativeToolsDisabled = nativeToolsDisabled;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
@@ -2034,11 +2345,15 @@ class AcpSession {
     const requestedEffort = effort?.trim() || undefined;
     return requestedModel !== this.cliPinnedModel || requestedEffort !== this.cliPinnedEffort;
   }
+  needsNativeToolsChange(disableNativeTools?: boolean) {
+    return Boolean(disableNativeTools) !== this.nativeToolsDisabled;
+  }
   needsSystemChange(system?: string) {
     const canInject =
       this.supports("systemPrompt") ||
       this.cliInjectedSystem !== undefined ||
-      (this.harness === "omp" && Boolean(system?.trim()));
+      ((this.harness === "omp" || this.harness === "workbuddy" || this.harness === "codebuddy") &&
+        Boolean(system?.trim()));
     return canInject && this.system !== system;
   }
   get thoughtOption() { return this.option("thought_level", "reasoning_effort", "effort", "thinking"); }
@@ -2247,6 +2562,25 @@ class AcpSession {
       const locations = list(tool.locations)
         .map((loc) => string(object(loc).path))
         .filter((p): p is string => Boolean(p));
+      if (this.nativeToolsDisabled || shouldIsolateNativeToolsForHarness(this.harness, turn?.request.disableNativeTools)) {
+        const rejectOpt = permOptions.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+        this.wire.send({
+          id,
+          result: {
+            outcome: rejectOpt
+              ? { outcome: "selected", optionId: rejectOpt.optionId }
+              : { outcome: "cancelled" },
+          },
+        });
+        if (turn && !turn.loopBroken) {
+          const deniedStep = toolStep(tool);
+          if (checkAndTrackToolLoop(turn, deniedStep, tool, false)) {
+            turn.loopBroken = true;
+            this.wire.interrupt("tool_loop", this.sessionId);
+          }
+        }
+        return;
+      }
       const allowOnce = rawOptions.find((v) => v.kind === "allow_once");
       const autoOptionId =
         turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd)
@@ -2416,6 +2750,11 @@ class AcpSession {
         if (stepId) turn.recordedStepIds.add(stepId);
       }
       turn.request.onToolStep?.(step);
+      if (!turn.loopBroken && checkAndTrackToolLoop(turn, step, update, kind === "tool_call_update")) {
+        turn.loopBroken = true;
+        this.wire.interrupt("tool_loop", this.sessionId);
+        return;
+      }
     } else turn.notify({ type: "update", update: kind });
   }
 
@@ -2425,7 +2764,17 @@ class AcpSession {
     turn.signal = signal;
     this.turn = turn;
     const { limits } = this.wire;
-    const prompt: Json[] = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
+    const prompt: Json[] = [];
+    let pendingInlineSystemHash: string | undefined;
+    if (request.system && !this.system) {
+      const nextSystemHash = createHash("sha256").update(request.system).digest("hex");
+      if (this.inlineSystemPromptSent && this.inlineSystemPromptHash === nextSystemHash) {
+        prompt.push({ type: "text", text: INLINE_SYSTEM_PROMPT_REMINDER });
+      } else {
+        prompt.push({ type: "text", text: request.system });
+        pendingInlineSystemHash = nextSystemHash;
+      }
+    }
     const validImages = (request.images ?? []).filter(
       (img) => img && typeof img.mimeType === "string" && /^image\/[a-z0-9.+-]+$/i.test(img.mimeType.trim()) && typeof img.data === "string" && img.data.trim().length > 0,
     );
@@ -2446,6 +2795,10 @@ class AcpSession {
       const reason = string(response.stopReason);
       if (!reason) throw new Failure("protocol_error");
       if (reason === "cancelled") throw new Failure("cancelled");
+      if (pendingInlineSystemHash !== undefined) {
+        this.inlineSystemPromptHash = pendingInlineSystemHash;
+        this.inlineSystemPromptSent = true;
+      }
       return reason;
     } finally {
       clearTimeout(turn.firstToken);
@@ -2772,6 +3125,11 @@ export class AcpAssistantRunner {
   }
   dispose() { return this.close(); }
 
+  private shouldUseDiskCatalogCache(env: NodeJS.ProcessEnv): boolean {
+    if (!this.deps.spawn) return true;
+    return Boolean(env.HERDR_POCKET_HOME?.trim() || env.HERDR_POCKET_STATE?.trim());
+  }
+
   private async probe(config: AcpHarnessConfig, options: ProbeOptions) {
     const cwd = resolve(options.cwd ?? process.cwd());
     const key = JSON.stringify(["probe", cwd, config.id]);
@@ -2791,6 +3149,9 @@ export class AcpAssistantRunner {
         const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
         const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
         if (resolved) {
+          const diskCached = this.shouldUseDiskCatalogCache(preEnv)
+            ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels)
+            : null;
           const fastActive: AcpHarnessInfo = {
             id: config.id,
             label: config.label ?? config.id,
@@ -2800,6 +3161,9 @@ export class AcpAssistantRunner {
             probeStatus: "installed",
             supportsModelSelect: true,
             supportsSessionResume: true,
+            ...(diskCached?.version ? { version: diskCached.version } : {}),
+            ...(diskCached?.supportsEffort !== undefined ? { supportsEffort: diskCached.supportsEffort } : {}),
+            ...(diskCached?.models.length ? { models: diskCached.models } : {}),
           };
           return structuredClone(fastActive);
         }
@@ -2823,12 +3187,18 @@ export class AcpAssistantRunner {
       info.args = resolved.displayArgs;
     }
     if (options.fastScan && !options.refresh) {
+      const diskCached = this.shouldUseDiskCatalogCache(preEnv)
+        ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels)
+        : null;
       const fastInfo: AcpHarnessInfo = {
         ...info,
         available: true,
         probeStatus: "installed",
         supportsModelSelect: true,
         supportsSessionResume: true,
+        ...(diskCached?.version ? { version: diskCached.version } : {}),
+        ...(diskCached?.supportsEffort !== undefined ? { supportsEffort: diskCached.supportsEffort } : {}),
+        ...(diskCached?.models.length ? { models: diskCached.models } : {}),
       };
       if (!this.closing) {
         void this.probe(config, { cwd, refresh: false }).catch(() => {});
@@ -2953,6 +3323,15 @@ export class AcpAssistantRunner {
             });
           }
         }
+        if (!info.authRequired && models.length === 0 && this.shouldUseDiskCatalogCache(preEnv)) {
+          const diskCached = readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels);
+          if (diskCached?.models.length) {
+            models = diskCached.models;
+            if (diskCached.supportsEffort !== undefined && info.supportsEffort === undefined) {
+              info.supportsEffort = diskCached.supportsEffort;
+            }
+          }
+        }
         const anyModelHasLevels = models.some((m) => (m.thinkingLevels?.length ?? 0) > 0);
         const allModelsExplicitlyEmpty = models.length > 0 && models.every((m) => m.thinkingLevels !== undefined && m.thinkingLevels.length === 0);
         if (session.hasThoughtOption || anyModelHasLevels) {
@@ -2962,6 +3341,18 @@ export class AcpAssistantRunner {
         }
         info.models = models;
         info.supportsModelSelect = session.canSelect || models.length > 0;
+        if (!info.authRequired && models.length > 0 && this.shouldUseDiskCatalogCache(preEnv)) {
+          writeAcpCatalogDiskCache(
+            config.id,
+            {
+              models,
+              supportsEffort: info.supportsEffort,
+              version: info.version,
+              updatedAt: this.now(),
+            },
+            preEnv,
+          );
+        }
         return info;
       } finally {
         deadline.clear();
@@ -3026,11 +3417,13 @@ export class AcpAssistantRunner {
     if (!config) throw new Failure("harness_unavailable");
     const key = savedKey({ cwd, sessionKey, harness });
     const sessionId = request.sessionId ?? this.sessions.get(key)?.sessionId;
+    const isolateNativeTools = shouldIsolateNativeToolsForHarness(harness, request.disableNativeTools);
     let session = slot.session;
     if (
       session &&
       (session.closed ||
         session.needsSystemChange(request.system) ||
+        session.needsNativeToolsChange(isolateNativeTools) ||
         session.needsCliModelChange(request.model, request.effort) ||
         session.needsEffortResetRestart(request.effort) ||
         session.harness !== harness ||
@@ -3052,6 +3445,7 @@ export class AcpAssistantRunner {
         request.system,
         undefined,
         { model: request.model, effort: request.effort },
+        isolateNativeTools,
       );
       session = new AcpSession(
         config,
@@ -3062,6 +3456,7 @@ export class AcpAssistantRunner {
         launched.cliEffort,
         launched.cleanup,
         launched.isBuiltinBridge,
+        launched.nativeToolsDisabled === true,
       );
       slot.session = session;
       await session.initialize(signal);
@@ -3129,6 +3524,10 @@ export class AcpAssistantRunner {
             steps: [],
             toolStepsById: new Map(),
             recordedStepIds: new Set(),
+            countedToolCallSigs: new Map(),
+            lastToolLoopSig: "",
+            identicalToolLoopStreak: 0,
+            loopBroken: false,
             unsafeToRetry: false,
           };
           try {
@@ -3154,10 +3553,13 @@ export class AcpAssistantRunner {
               await slot.session?.close();
               delete slot.session;
             }
-            if (!RETRYABLE.has(reason) || signal.aborted || turn.unsafeToRetry) return failure(reason, false, turn);
-            const cooldownUntil = this.now() + this.limits.cooldownMs;
-            attempt.cooldownUntil = cooldownUntil;
-            remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
+            const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
+            if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
+            if (!NO_COOLDOWN_RETRYABLE_REASONS.has(reason)) {
+              const cooldownUntil = this.now() + this.limits.cooldownMs;
+              attempt.cooldownUntil = cooldownUntil;
+              remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
+            }
             fallbackReason ??= reason;
           }
         }

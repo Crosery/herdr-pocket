@@ -58,6 +58,7 @@ let state: AssistantDriverState = {
 };
 
 const listeners = new Set<() => void>();
+let driverStopSeq = 0;
 
 function emit(next: AssistantDriverState, savePrefs = false): void {
   state = next;
@@ -142,7 +143,50 @@ export function appendAgentDriverNotice(text: string, steps?: string[]): void {
 }
 
 export function clearAgentDriverThread(): void {
+  driverStopSeq += 1;
   emit({ ...state, messages: [], busy: false });
+}
+
+/**
+ * Interrupts the bound live Agent terminal turn when `driverMode === "agent"`,
+ * settles any in-flight streaming `drv-a-*` draft bubbles cleanly, clears `busy`,
+ * and dispatches `terminal.interrupt` to the target host agent.
+ */
+export async function stopAgentDriverTurn(
+  agent: Pick<Agent, "key" | "deviceId" | "title" | "localId"> | null | undefined,
+  opts?: { rpcCallImpl?: typeof rpcCall },
+): Promise<{ ok: boolean; stopped: boolean }> {
+  driverStopSeq += 1;
+  const hadActive = state.busy || state.messages.some((m) => m.streaming || m.thinkingStreaming);
+  const settledMessages = state.messages.map((m) => {
+    if (!m.streaming && !m.thinkingStreaming) return m;
+    const finalizedTrace = m.traceSteps?.map((step) =>
+      step.status === "running" ? { ...step, status: "done" as const } : step,
+    );
+    return {
+      ...m,
+      text: m.text.trim() ? m.text : "已停止当前回复。",
+      streaming: false,
+      thinkingStreaming: false,
+      ...(finalizedTrace ? { traceSteps: finalizedTrace } : {}),
+    };
+  });
+  emit({ ...state, messages: settledMessages, busy: false });
+  if (!agent) {
+    return { ok: true, stopped: hadActive };
+  }
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    return { ok: true, stopped: true };
+  }
+  const invokeRpc = opts?.rpcCallImpl ?? rpcCall;
+  await invokeRpc(
+    agent.deviceId,
+    "terminal.interrupt",
+    { agent: agent.key },
+    AGENT_DRIVER_RPC_TIMEOUT_MS,
+  );
+  return { ok: true, stopped: true };
 }
 
 /**
@@ -152,9 +196,11 @@ export function clearAgentDriverThread(): void {
 export async function sendViaAgentDriver(
   text: string,
   agent: Pick<Agent, "key" | "deviceId" | "title" | "localId" | "harness" | "sessionKey" | "programPid" | "sessionClearedAt">,
+  opts?: { rpcCallImpl?: typeof rpcCall },
 ): Promise<void> {
   const clean = text.trim();
   if (!clean) return;
+  const myStopSeq = driverStopSeq;
   const label = agent.title?.trim() || agent.localId || agent.key;
   const userMsg: AgentDriverMessage = {
     id: `drv-u-${Date.now().toString(36)}`,
@@ -197,8 +243,9 @@ export async function sendViaAgentDriver(
   };
   emit({ ...state, messages: [...state.messages, liveDraft], busy: true });
 
+  const invokeRpc = opts?.rpcCallImpl ?? rpcCall;
   try {
-    await rpcCall(
+    await invokeRpc(
       agent.deviceId,
       "agent.operatorMessage",
       {
@@ -212,6 +259,7 @@ export async function sendViaAgentDriver(
       },
       AGENT_DRIVER_RPC_TIMEOUT_MS,
     );
+    if (driverStopSeq !== myStopSeq) return;
     const ack: AgentDriverMessage = {
       id: draftId,
       role: "assistant",
@@ -234,6 +282,7 @@ export async function sendViaAgentDriver(
       busy: false,
     });
   } catch (err) {
+    if (driverStopSeq !== myStopSeq) return;
     const errMsg = (err as Error)?.message || "连接异常";
     const fail: AgentDriverMessage = {
       id: draftId,

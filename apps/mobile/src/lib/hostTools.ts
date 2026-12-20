@@ -77,12 +77,17 @@ export function isToolDeferred(tools: HostTools | null | undefined, id: HostTool
   return Boolean(tools?.guard?.deferred?.includes(id));
 }
 
+/** True when a mobile hostd failure message indicates a legacy daemon falsely rejected an explicit update as busy. */
+export function isMobileLegacyBusyError(raw: string | null | undefined): boolean {
+  return Boolean(raw && /当前有活跃任务或操控会话|误判为繁忙/.test(raw));
+}
+
 /** Translates legacy 0.3.32 false-busy rejection into actionable recovery guidance. */
 export function formatMobileHostdError(raw: string, hostVersion?: string): string {
   const clean = raw.trim();
   if (/当前有活跃任务或操控会话/.test(clean)) {
     const ver = hostVersion ? bareVersion(hostVersion) : "";
-    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可先清理空闲浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
   }
   return clean || "更新失败";
 }
@@ -144,19 +149,34 @@ export function computeHostToolUpdates({
   };
 }
 
-type ToolMethod = "tools.check" | "host.info" | "tools.update" | "tools.updateStatus" | "tools.setAutoUpdate";
+type ToolMethod =
+  | "tools.check"
+  | "host.info"
+  | "tools.update"
+  | "tools.updateStatus"
+  | "tools.setAutoUpdate"
+  | "browser.status"
+  | "browser.act";
 type ToolCall = (id: string, method: ToolMethod, params: RpcParams<ToolMethod>, timeoutMs: number) => Promise<unknown>;
 type UpdateOptions = Pick<ToolUpdateClientOptions, "tools" | "targets" | "fromVersion" | "onProgress" | "sleep"> & {
   batch: boolean;
   force?: boolean;
+  /** Keep mobile's own `"portal"` streams suspended until restart/settlement (legacy v0.3.32 recovery). */
+  suspendPortalDuringUpdate?: boolean;
 };
 
 // Preserve the sheet's inventory read budgets. Only an explicit refresh asks the host to probe upstream.
 const CHECK_TIMEOUT_MS = 15_000;
 const INVENTORY_TIMEOUT_MS = 8_000;
+const LEGACY_PORTAL_SUSPEND_SETTLE_MS = 350;
 
 /** One visible host on one paired link. A host restart does not replace the viewer's link. */
-export function createHostToolSession(hostId: string, link: AbortSignal, rpc: ToolCall) {
+export function createHostToolSession(
+  hostId: string,
+  link: AbortSignal,
+  rpc: ToolCall,
+  suspendPortal?: (hostId: string) => () => void,
+) {
   const controller = new AbortController();
   const { signal } = controller;
   let revision = 0;
@@ -189,21 +209,39 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     }
   }
 
-  async function update({ batch, force, ...options }: UpdateOptions) {
+  async function update({ batch, force, suspendPortalDuringUpdate, onProgress, sleep, ...options }: UpdateOptions) {
     if (signal.aborted || updating) return;
     updating = true;
     revision++;
+    let releasePortal: (() => void) | null = null;
+    if (suspendPortalDuringUpdate && suspendPortal) {
+      releasePortal = suspendPortal(hostId);
+      const waitFn = sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      await waitFn(LEGACY_PORTAL_SUSPEND_SETTLE_MS);
+    }
+    const releaseNow = () => {
+      if (!releasePortal) return;
+      const fn = releasePortal;
+      releasePortal = null;
+      fn();
+    };
     try {
       const result = await runToolUpdate({
         ...options,
         hostId,
         rpc: rpc as ToolUpdateRpc,
         signal,
+        sleep,
+        onProgress: (snap, restarting) => {
+          if (restarting) releaseNow();
+          onProgress?.(snap, restarting);
+        },
         ...(batch ? { mode: "fleet" } : {}),
         ...(force && !batch ? { force: true } : {}),
       });
       if (!signal.aborted) return result;
     } finally {
+      releaseNow();
       updating = false;
     }
   }
@@ -214,12 +252,54 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     return signal.aborted ? undefined : res;
   }
 
+  /** Finishes idle resident AI browser spaces via real `browser.act({ op: "finish" })`, skipping `agentWorking`. */
+  async function closeIdleBrowserSpacesForLegacyUpgrade(): Promise<{
+    closedCount: number;
+    skippedActiveCount: number;
+    failedCount: number;
+    error?: string;
+  }> {
+    if (signal.aborted) return { closedCount: 0, skippedActiveCount: 0, failedCount: 0 };
+    try {
+      const status = (await rpc(hostId, "browser.status", {}, 8_000)) as RpcResult<"browser.status">;
+      const spaces = Array.isArray(status?.spaces) ? status.spaces : [];
+      let closedCount = 0;
+      let skippedActiveCount = 0;
+      let failedCount = 0;
+      for (const sp of spaces) {
+        if (!sp?.id) continue;
+        if (sp.ownership === "agentWorking") {
+          skippedActiveCount += 1;
+          continue;
+        }
+        const res = (await rpc(
+          hostId,
+          "browser.act",
+          { op: "finish", spaceId: sp.id, actor: "user" },
+          10_000,
+        ).catch(() => null)) as RpcResult<"browser.act"> | null;
+        if (res?.ok === true) closedCount += 1;
+        else failedCount += 1;
+      }
+      return { closedCount, skippedActiveCount, failedCount };
+    } catch (err) {
+      return {
+        closedCount: 0,
+        skippedActiveCount: 0,
+        failedCount: 0,
+        error: (err as Error)?.message || "读取浏览器空间失败",
+      };
+    }
+  }
+
   return {
     hostId,
     close,
     load,
     update,
     setAutoUpdate,
+    closeIdleBrowserSpacesForLegacyUpgrade,
+    suspendPortalStreams: () => (suspendPortal ? suspendPortal(hostId) : () => undefined),
     get updating() { return updating; },
     get closed() { return signal.aborted; },
   };

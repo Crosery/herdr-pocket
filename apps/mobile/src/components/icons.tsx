@@ -23,6 +23,7 @@ export type CuteIconName =
   | "chevronRight"
   | "alert"
   | "pause"
+  | "stop"
   | "close"
   | "grid"
   | "screens"
@@ -170,6 +171,8 @@ function shape(name: CuteIconName, ink: string, fill: string, w: number) {
           <Path d="M10 9.3 V14.7 M14 9.3 V14.7" {...line} />
         </G>
       );
+    case "stop":
+      return <Rect x={6.5} y={6.5} width={11} height={11} rx={2.5} {...body} />;
     case "close":
       return <Path d="M7 7 L17 17 M17 7 L7 17" {...line} />;
     case "grid":

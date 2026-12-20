@@ -2490,7 +2490,9 @@ export class CdpSession {
             ? {
                 cursorX: Math.min(1, Math.max(0, this.cursorOverlay.x / Math.max(1, this.viewportW))),
                 cursorY: Math.min(1, Math.max(0, this.cursorOverlay.y / Math.max(1, this.viewportH))),
-                cursorVisible: now - this.cursorOverlay.at < 5000,
+                // Cursor overlay lifecycle is owned deterministically by ownership (`setCursorOverlay(null)`
+                // on ownership exit / close), never dropped by a magic 5s timeout mid-thinking.
+                cursorVisible: true,
               }
             : {}),
           at: now,
@@ -3801,7 +3803,9 @@ export class CdpSession {
               ? {
                   cursorX: Math.min(1, Math.max(0, this.cursorOverlay.x / Math.max(1, this.viewportW))),
                   cursorY: Math.min(1, Math.max(0, this.cursorOverlay.y / Math.max(1, this.viewportH))),
-                  cursorVisible: now - this.cursorOverlay.at < 5000,
+                  // Cursor overlay lifecycle is owned deterministically by ownership (`setCursorOverlay(null)`
+                  // on ownership exit / close), never dropped by a magic 5s timeout mid-thinking.
+                  cursorVisible: true,
                 }
               : {}),
             at: now,

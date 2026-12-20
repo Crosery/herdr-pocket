@@ -1761,6 +1761,56 @@ export class AiBrowserEngine {
     return false;
   }
 
+  /**
+   * Preserves the live virtual cursor position (or defaults to viewport center when first opened)
+   * and refreshes its timestamp & label across `open`/`navigate`/`reload`/`back`/`forward`/non-pointer
+   * ops while `sp.ownership === "agentWorking"`. Clears cursors immediately if ownership is no longer
+   * `agentWorking`.
+   */
+  private refreshWorkingCursor(
+    sp: ManagedSpace,
+    curSess: CdpSession | undefined,
+    opts: { op: string; label: string },
+  ): void {
+    if (sp.ownership !== "agentWorking") {
+      this.clearSpaceCursors(sp);
+      return;
+    }
+    const viewportW =
+      (curSess && Number.isFinite(curSess.viewportW) && curSess.viewportW > 0 ? curSess.viewportW : undefined) ??
+      (sp.cursor && Number.isFinite(sp.cursor.viewportW) && sp.cursor.viewportW > 0 ? sp.cursor.viewportW : undefined) ??
+      sp.lastViewport?.width ??
+      1280;
+    const viewportH =
+      (curSess && Number.isFinite(curSess.viewportH) && curSess.viewportH > 0 ? curSess.viewportH : undefined) ??
+      (sp.cursor && Number.isFinite(sp.cursor.viewportH) && sp.cursor.viewportH > 0 ? sp.cursor.viewportH : undefined) ??
+      sp.lastViewport?.height ??
+      820;
+    const prev = sp.cursor;
+    const hasPrev = Boolean(prev && Number.isFinite(prev.x) && Number.isFinite(prev.y));
+    const prevVw = prev && Number.isFinite(prev.viewportW) && prev.viewportW > 0 ? prev.viewportW : viewportW;
+    const prevVh = prev && Number.isFinite(prev.viewportH) && prev.viewportH > 0 ? prev.viewportH : viewportH;
+    const x = hasPrev
+      ? Math.max(0, Math.min(viewportW, Math.round((prev!.x / prevVw) * viewportW)))
+      : Math.round(viewportW / 2);
+    const y = hasPrev
+      ? Math.max(0, Math.min(viewportH, Math.round((prev!.y / prevVh) * viewportH)))
+      : Math.round(viewportH / 2);
+    const overlay: BrowserCursorOverlay = {
+      x,
+      y,
+      viewportW,
+      viewportH,
+      label: opts.label,
+      op: opts.op,
+      at: Date.now(),
+    };
+    sp.cursor = overlay;
+    if (curSess && typeof curSess.setCursorOverlay === "function") {
+      curSess.setCursorOverlay(overlay);
+    }
+  }
+
   private recordCursorOverlay(
     sp: ManagedSpace,
     curSess: CdpSession,
@@ -3772,7 +3822,14 @@ export class AiBrowserEngine {
             spaceRef.lastViewport = reqVp;
             spaceRef.pendingViewport = reqVp;
           }
-          this.clearSpaceCursors(spaceRef);
+          if (!isUserActor && spaceRef.ownership === "agentWorking") {
+            this.refreshWorkingCursor(spaceRef, undefined, {
+              op: "open",
+              label: params.label || "正在打开页面",
+            });
+          } else {
+            this.clearSpaceCursors(spaceRef);
+          }
           const { page: pg, sess, created } = await this.ensurePage(
             spaceRef,
             params.page,
@@ -3808,8 +3865,15 @@ export class AiBrowserEngine {
             }
           }
 
-          this.clearSpaceCursors(spaceRef);
           spaceRef.statusText = params.label || `已打开 ${pg.title || pg.url}`;
+          if (!isUserActor && spaceRef.ownership === "agentWorking") {
+            this.refreshWorkingCursor(spaceRef, sess, {
+              op: "open",
+              label: spaceRef.statusText,
+            });
+          } else {
+            this.clearSpaceCursors(spaceRef);
+          }
           spaceRef.updatedAt = Date.now();
           if (!(params.background && this.hasForegroundWorkingSpace(spaceRef.id))) {
             this.activeSpaceId = spaceRef.id;
@@ -4212,7 +4276,11 @@ export class AiBrowserEngine {
           if (action === "open") {
             const nextLabel = params.page?.trim() || `p${sp.nextPageNum++}`;
             const targetUrl = params.url?.trim() || "about:blank";
-            this.clearSpaceCursors(sp);
+            if (!isUserActor && sp.ownership === "agentWorking") {
+              this.refreshWorkingCursor(sp, undefined, { op: "open", label: params.label || "打开新页签" });
+            } else {
+              this.clearSpaceCursors(sp);
+            }
             const { page: npg, sess } = await this.ensurePage(
               sp,
               nextLabel,
@@ -4226,7 +4294,12 @@ export class AiBrowserEngine {
               await sess.bringToFront();
             }
             await this.applySpaceViewportToSession(sp, sess);
-            this.clearSpaceCursors(sp);
+            if (!isUserActor && sp.ownership === "agentWorking") {
+              sp.statusText = params.label || `已打开 ${npg.title || npg.url}`;
+              this.refreshWorkingCursor(sp, sess, { op: "open", label: sp.statusText });
+            } else {
+              this.clearSpaceCursors(sp);
+            }
             sp.revision += 1;
             sp.updatedAt = Date.now();
             this.captureThumbnailAsync(sp, sess);
@@ -4250,10 +4323,15 @@ export class AiBrowserEngine {
             const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
             if (!hit) throw makeEngineError("not_found", `未找到页签：${want ?? ""}`);
             sp.activePage = hit.label;
-            this.clearSpaceCursors(sp);
+            const sess = sp.pool.get(hit.portalKey);
+            if (!isUserActor && sp.ownership === "agentWorking") {
+              sp.statusText = params.label || `切换页签 ${hit.label}`;
+              this.refreshWorkingCursor(sp, sess, { op: "tabs", label: sp.statusText });
+            } else {
+              this.clearSpaceCursors(sp);
+            }
             sp.revision += 1;
             sp.updatedAt = Date.now();
-            const sess = sp.pool.get(hit.portalKey);
             if (sess) {
               if (typeof sp.pool.activateTarget === "function") {
                 await sp.pool.activateTarget(hit.targetId);
@@ -4398,11 +4476,18 @@ export class AiBrowserEngine {
       if (op === "navigate") {
         const targetUrl = params.url?.trim();
         if (!targetUrl) throw new Error("navigate 需要提供 url");
-        this.clearSpaceCursors(sp);
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op: "navigate", label: params.label || "正在导航" });
+        } else {
+          this.clearSpaceCursors(sp);
+        }
         const fastNav = params.fastOpen === true;
         const nav = await curSess.navigateTo(targetUrl, params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
         sp.statusText = params.label || `导航到 ${curPg.title || curPg.url}`;
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op: "navigate", label: sp.statusText });
+        }
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
@@ -4427,10 +4512,18 @@ export class AiBrowserEngine {
       }
 
       if (op === "reload") {
-        this.clearSpaceCursors(sp);
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op: "reload", label: params.label || "刷新页面" });
+        } else {
+          this.clearSpaceCursors(sp);
+        }
         const fastNav = params.fastOpen === true;
         const nav = await curSess.reload(params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
+        sp.statusText = params.label || `刷新 ${curPg.title || curPg.url}`;
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op: "reload", label: sp.statusText });
+        }
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
@@ -4454,10 +4547,19 @@ export class AiBrowserEngine {
       }
 
       if (op === "back" || op === "forward") {
-        this.clearSpaceCursors(sp);
+        const navLabel = params.label || (op === "back" ? "后退" : "前进");
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op, label: navLabel });
+        } else {
+          this.clearSpaceCursors(sp);
+        }
         const fastNav = params.fastOpen === true;
         const nav = await curSess.goBackOrForward(op, 10_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
+        sp.statusText = navLabel;
+        if (sp.ownership === "agentWorking" && params.actor !== "user") {
+          this.refreshWorkingCursor(sp, curSess, { op, label: navLabel });
+        }
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
@@ -5934,10 +6036,23 @@ export class AiBrowserEngine {
         });
       };
 
+      const prevCursorAt = sp.cursor?.at ?? 0;
       try {
         const res = await runPageOp(curPg, curSess);
         if (!res.viewport && curSess.viewportW > 0 && curSess.viewportH > 0) {
           res.viewport = { width: curSess.viewportW, height: curSess.viewportH };
+        }
+        if (
+          sp.ownership === "agentWorking" &&
+          params.actor !== "user" &&
+          (!sp.cursor || sp.cursor.at === prevCursorAt)
+        ) {
+          this.refreshWorkingCursor(sp, curSess, {
+            op,
+            label: params.label || sp.statusText || "AI 操作中",
+          });
+          sp.updatedAt = Date.now();
+          this.emitSpaceChanged(sp);
         }
         const elapsedMs = Math.max(0, Date.now() - actionT0);
         emitTimeline(res.ok, res.code, res.ok ? undefined : res.note);
@@ -5993,12 +6108,21 @@ export class AiBrowserEngine {
             ms: elapsedMs,
           });
         }
-        if (this.hasAnySessionCursor(sp)) {
-          this.clearSpaceCursors(sp);
-          if (this.spaces.has(sp.id)) {
-            sp.updatedAt = Date.now();
-            this.emitSpaceChanged(sp);
+        if (sp.ownership !== "agentWorking") {
+          if (this.hasAnySessionCursor(sp)) {
+            this.clearSpaceCursors(sp);
+            if (this.spaces.has(sp.id)) {
+              sp.updatedAt = Date.now();
+              this.emitSpaceChanged(sp);
+            }
           }
+        } else if (this.spaces.has(sp.id)) {
+          this.refreshWorkingCursor(sp, curSess, {
+            op,
+            label: sp.statusText || "AI 操作中",
+          });
+          sp.updatedAt = Date.now();
+          this.emitSpaceChanged(sp);
         }
         throw err;
       }

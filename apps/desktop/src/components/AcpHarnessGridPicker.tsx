@@ -506,7 +506,7 @@ export function AssistantReplyEnginePanel({
               onRefreshHarnesses={() => void loadHarnesses(true)}
               driverMode="model"
               activeAgentKey={null}
-              onSelectAcp={(harnessId, modelId) => {
+              onSelectAcp={(harnessId, modelId, explicitEffort) => {
                 const harnessChanged = harnessId !== acp.harness;
                 const cleanModel = modelId?.trim() || undefined;
                 const liveHarness = harnesses.find((h) => h.id === harnessId);
@@ -521,7 +521,11 @@ export function AssistantReplyEnginePanel({
                 });
                 const nextEffort = clampAcpModelEffort(
                   nextLevels,
-                  harnessChanged ? undefined : acp.effort,
+                  explicitEffort !== undefined
+                    ? explicitEffort
+                    : harnessChanged
+                      ? undefined
+                      : acp.effort,
                   cleanModel,
                 );
                 const nextAcp: AssistantAcpConfig = {
@@ -550,13 +554,17 @@ export function AssistantReplyEnginePanel({
                 setMode("model");
                 setSavingEngine(true);
                 void saveAssistantConfigWithRevRetry((latest) => {
-                  const reordered = ref
-                    ? [ref, ...latest.models.filter((m) => !(m.provider === ref.provider && m.model === ref.model))]
+                  const latestMatch = ref
+                    ? latest.models.find((m) => m.provider === ref.provider && m.model === ref.model)
+                    : undefined;
+                  const resolvedRef = ref ? { ...ref, ...(latestMatch?.effort !== undefined ? { effort: latestMatch.effort } : {}) } : undefined;
+                  const reordered = resolvedRef
+                    ? [resolvedRef, ...latest.models.filter((m) => !(m.provider === resolvedRef.provider && m.model === resolvedRef.model))]
                     : latest.models;
                   return {
                     rev: latest.rev,
                     executionMode: "model",
-                    ...(ref ? { models: reordered } : {}),
+                    ...(resolvedRef ? { models: reordered } : {}),
                   };
                 })
                   .then(
@@ -572,6 +580,55 @@ export function AssistantReplyEnginePanel({
                       const latest = assistantConfigStore.get().config;
                       if (latest) syncLocalFromConfig(latest);
                       toast(assistantActionError(e, "切换失败"), true);
+                    },
+                  )
+                  .finally(() => {
+                    if (seq === saveSeqRef.current) {
+                      pendingSaveSeqRef.current = 0;
+                      setSavingEngine(false);
+                    }
+                  });
+              }}
+              onSelectHttpEffort={(effort, ref) => {
+                if (!cfg) return;
+                const target = ref ?? cfg.models?.[0];
+                if (!target) return;
+                const cleanEffort = effort?.trim().toLowerCase() || undefined;
+                const seq = ++saveSeqRef.current;
+                pendingSaveSeqRef.current = seq;
+                setMode("model");
+                setSavingEngine(true);
+                void saveAssistantConfigWithRevRetry((latest) => {
+                  const list = latest.models ?? [];
+                  const idx = list.findIndex((m) => m.provider === target.provider && m.model === target.model);
+                  const existing = idx >= 0 ? list[idx]! : target;
+                  const updated = {
+                    provider: existing.provider,
+                    model: existing.model,
+                    ...(cleanEffort ? { effort: cleanEffort } : {}),
+                  };
+                  const nextModels =
+                    idx < 0
+                      ? [updated, ...list]
+                      : [updated, ...list.filter((_, i) => i !== idx)];
+                  return {
+                    rev: latest.rev,
+                    executionMode: "model",
+                    models: nextModels,
+                  };
+                })
+                  .then(
+                    (saved) => {
+                      if (seq !== saveSeqRef.current) return;
+                      pendingSaveSeqRef.current = 0;
+                      syncLocalFromConfig(saved);
+                    },
+                    (e) => {
+                      if (seq !== saveSeqRef.current) return;
+                      pendingSaveSeqRef.current = 0;
+                      const latest = assistantConfigStore.get().config;
+                      if (latest) syncLocalFromConfig(latest);
+                      toast(assistantActionError(e, "更新思考等级失败"), true);
                     },
                   )
                   .finally(() => {

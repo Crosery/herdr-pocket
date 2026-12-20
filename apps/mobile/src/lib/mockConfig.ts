@@ -9,6 +9,7 @@ import {
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   applyAssistantOnboardingPatch,
   createDefaultUserLifecycleState,
+  isNonReasoningModelName,
   voiceCatalogFor,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -371,7 +372,12 @@ export const mockConfig = {
         if (!model) fail(400, "bad_request", "模型名是空的。");
         if (seen.has(`${m.provider}:${model}`)) continue;
         seen.add(`${m.provider}:${model}`);
-        next.models.push({ provider: m.provider, model });
+        const rawEffort = text(m.effort, 32)?.toLowerCase();
+        const effort =
+          rawEffort && rawEffort !== "auto" && rawEffort !== "default" && !isNonReasoningModelName(model)
+            ? rawEffort
+            : undefined;
+        next.models.push({ provider: m.provider, model, ...(effort ? { effort } : {}) });
       }
     }
     if (change.voice) applyVoice(next, change.voice);

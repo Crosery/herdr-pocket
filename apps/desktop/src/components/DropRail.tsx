@@ -223,6 +223,7 @@ export function DropRail({
                   className="hp-drop-remove"
                   aria-label={`移除 ${item.name}`}
                   title="移除附件"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onRemove(item.id)}
                 >
                   <X size={10} strokeWidth={2.5} />
@@ -266,6 +267,7 @@ export function DropRail({
                 className="hp-drop-pill-x"
                 aria-label={`移除 ${item.name}`}
                 title="移除附件"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onRemove(item.id)}
               >
                 <X size={11} />

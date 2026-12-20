@@ -45,7 +45,17 @@ function tryExtractToolCallsFromJsonCandidate(
     const name = raw.name.trim();
     if (!name || !allowedToolNames.has(name)) continue;
     const rawInput = raw.input ?? raw.arguments ?? raw.args ?? {};
-    const input = isPlainObject(rawInput) ? rawInput : {};
+    let input: Record<string, unknown> = {};
+    if (isPlainObject(rawInput)) {
+      input = rawInput;
+    } else if (typeof rawInput === "string" && rawInput.trim()) {
+      try {
+        const parsedInput = JSON.parse(rawInput);
+        if (isPlainObject(parsedInput)) input = parsedInput;
+      } catch {
+        // Ignore malformed stringified tool arguments and fall back to empty object.
+      }
+    }
     const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `${seqPrefix}_${i + 1}`;
     calls.push({ type: "tool_use", id, name, input });
   }
@@ -53,9 +63,43 @@ function tryExtractToolCallsFromJsonCandidate(
 }
 
 /**
+ * Scans forward from `openBraceIdx` (`{`) to its matching closing `}`, accurately tracking
+ * JSON string literals and backslash escapes so trailing prose containing `}` or strings
+ * containing braces never break JSON extraction.
+ */
+function findBalancedJsonObjectEnd(text: string, openBraceIdx: number): number {
+  if (openBraceIdx < 0 || text[openBraceIdx] !== "{") return -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
  * Parses structured Relay tool-call envelopes emitted by local ACP coding agent harnesses:
  *   {"tool_calls":[{"name":"browser_act","input":{"device":"家里的 Mac","op":"open","url":"..."}}]}
- * Supports raw JSON, fenced ```json blocks, and brief natural prose preceding a JSON envelope.
+ * Supports raw JSON, fenced ```json blocks, and brief natural prose preceding/following a JSON envelope.
  */
 export function parseAcpStructuredToolCalls(
   rawText: string,
@@ -88,19 +132,27 @@ export function parseAcpStructuredToolCalls(
     }
   }
 
-  // 3. Trailing balanced JSON object containing "tool_calls"
-  const markerIdx = rawText.indexOf('"tool_calls"');
-  if (markerIdx >= 0) {
-    const braceStart = rawText.lastIndexOf("{", markerIdx);
-    const braceEnd = rawText.lastIndexOf("}");
-    if (braceStart >= 0 && braceEnd > markerIdx) {
-      const slice = rawText.slice(braceStart, braceEnd + 1).trim();
-      const sliceCalls = tryExtractToolCallsFromJsonCandidate(slice, allowedToolNames, seqPrefix);
-      if (sliceCalls) {
-        const stripped = `${rawText.slice(0, braceStart)}${rawText.slice(braceEnd + 1)}`.trim();
-        return { calls: sliceCalls, cleanText: stripped };
+  // 3. Balanced JSON object containing "tool_calls" (string/escape aware; safe with trailing `}` in prose)
+  let searchPos = 0;
+  while (searchPos < rawText.length) {
+    const markerIdx = rawText.indexOf('"tool_calls"', searchPos);
+    if (markerIdx < 0) break;
+    let braceCursor = markerIdx - 1;
+    while (braceCursor >= 0) {
+      const braceStart = rawText.lastIndexOf("{", braceCursor);
+      if (braceStart < 0) break;
+      const braceEnd = findBalancedJsonObjectEnd(rawText, braceStart);
+      if (braceEnd > markerIdx) {
+        const slice = rawText.slice(braceStart, braceEnd + 1).trim();
+        const sliceCalls = tryExtractToolCallsFromJsonCandidate(slice, allowedToolNames, seqPrefix);
+        if (sliceCalls) {
+          const stripped = `${rawText.slice(0, braceStart)}${rawText.slice(braceEnd + 1)}`.trim();
+          return { calls: sliceCalls, cleanText: stripped };
+        }
       }
+      braceCursor = braceStart - 1;
     }
+    searchPos = markerIdx + '"tool_calls"'.length;
   }
 
   return { calls: [], cleanText: rawText };
@@ -203,15 +255,43 @@ export function summarizeToolSchema(tool: ToolDef): string {
   return `- ${tool.name}(${propSummary}): ${desc}`;
 }
 
-export function buildAcpSystemWithRelayToolProtocol(baseSystem: string, tools: readonly ToolDef[]): string {
+/**
+ * ACP harnesses known to enter runaway native-tool loops (`bash("true")`, disk-wide `grep`)
+ * when paired with Relay-owned JSON tool loops. Only these harnesses isolate native tools;
+ * all other harnesses (Claude Code, Codex, OMP, Antigravity, Pi, OpenCode, etc.) retain full
+ * native tool capabilities under `acpToolPolicy` so local skills (`lark-cli`, `gh`, `git`) keep working.
+ */
+export const HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION: ReadonlySet<string> = new Set([
+  "workbuddy",
+  "codebuddy",
+]);
+
+export function shouldDisableAcpNativeTools(
+  harness: string | undefined,
+  hasRelayTools: boolean,
+): boolean {
+  if (!hasRelayTools || !harness) return false;
+  return HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION.has(harness.trim().toLowerCase());
+}
+
+export function buildAcpSystemWithRelayToolProtocol(
+  baseSystem: string,
+  tools: readonly ToolDef[],
+  opts?: { disableNativeTools?: boolean },
+): string {
   if (!tools.length) return baseSystem;
   const toolLines = tools.map(summarizeToolSchema).join("\n");
+  const isolateNative = opts?.disableNativeTools !== false;
+  const nativeToolGuidance = isolateNative
+    ? "严格禁止调用你自身内置的任何本机 Shell/Bash/终端/文件读写/代码搜索/网页抓取工具（包括严禁执行 `true`、`:`、`grep`、`find`、`cat` 等空操作或磁盘扫描探测命令）；所有工具调用一律直接输出上面的纯文本 JSON 交给中枢执行。"
+    : "凡涉及上述跨设备中枢工具（如远端浏览器、桌面操控、其他电脑 Agent、日历、记忆等），一律直接输出上面的纯文本 JSON 交给中枢执行；执行本机命令或本地技能（如 `lark-cli`、`gh`、`git`）时可正常使用你自身工具，但严禁执行 `true`、`:` 等空操作或反复重复无效命令。";
   return [
     baseSystem,
     "",
     "## 跨设备中枢工具调用协议（Relay Tool Bridge）",
-    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接输出如下纯 JSON（不要夹杂多余解释）：",
+    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接以纯文本输出如下 JSON（不要夹杂多余解释）：",
     '{"tool_calls":[{"name":"工具名","input":{"参数名":"参数值"}}]}',
+    nativeToolGuidance,
     "中枢执行完工具后会把真实结果（含远端设备返回的数据）发给你，你再继续下一步或用自然中文回复用户。普通闲聊或无需上述跨设备中枢工具时，直接正常用中文回答即可，不要暴露工具协议名或 JSON。",
     "可用中枢工具（带 * 为必填参数）：",
     toolLines,
@@ -240,7 +320,7 @@ export function formatAcpRoundPrompt(
   messages: readonly Msg[],
   round: number,
   toolChoice?: "auto" | "none",
-  opts?: { statefulSession?: boolean; senderDeviceContext?: string },
+  opts?: { statefulSession?: boolean; senderDeviceContext?: string; disableNativeTools?: boolean },
 ): string {
   if (messages.length === 0) return "";
   const latest = messages[messages.length - 1]!;
@@ -260,10 +340,15 @@ export function formatAcpRoundPrompt(
     return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n[当前用户消息]\n${senderPrefix}${latestText}`;
   }
 
+  const isolateNative = opts?.disableNativeTools !== false;
   const suffix =
     toolChoice === "none"
-      ? "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，不要再输出 tool_calls JSON。"
-      : "\n\n如需继续调用中枢工具，请继续只输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
+      ? isolateNative
+        ? "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，禁止调用内置 Shell/Bash/文件工具，也不要再输出 tool_calls JSON。"
+        : "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，不要再输出 tool_calls JSON。"
+      : isolateNative
+        ? "\n\n禁止调用内置 Shell/Bash/文件/搜索工具（严禁执行 true/grep 等命令）。如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。"
+        : "\n\n如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
   return `${latestText}${suffix}`;
 }
 
@@ -615,12 +700,17 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const currentRound = roundCounter++;
     deps.onBusy?.(currentRound > 0 ? "正在汇总结果…" : "正在思考…");
 
-    const systemWithTools = buildAcpSystemWithRelayToolProtocol(req.system, req.tools);
+    const exposeRelayTools = req.tools.length > 0 && req.toolChoice !== "none";
+    const disableNativeTools = shouldDisableAcpNativeTools(cfg.harness, req.tools.length > 0);
+    const systemWithTools = exposeRelayTools
+      ? buildAcpSystemWithRelayToolProtocol(req.system, req.tools, { disableNativeTools })
+      : req.system;
     const statefulSession =
       currentRound === 0 && Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
     const prompt = formatAcpRoundPrompt(req.messages, currentRound, req.toolChoice, {
       statefulSession,
       senderDeviceContext: deps.senderDeviceContext,
+      disableNativeTools,
     });
     const promptImages = extractAcpPromptImages(req.messages, currentRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
@@ -631,7 +721,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let streamedReasoning = "";
     const seenToolSteps = new Map<string, SeenAcpToolState>();
 
-    const unregister = deps.registerStream?.(streamId, hostDev.id, (ev) => {
+    let streamUnregistered = false;
+    const rawUnregister = deps.registerStream?.(streamId, hostDev.id, (ev) => {
+      if (req.signal?.aborted) return;
       if (ev.kind === "reasoning") {
         if (!ev.delta) return;
         streamedReasoning += ev.delta;
@@ -686,6 +778,11 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         }
       }
     });
+    const unregister = () => {
+      if (streamUnregistered) return;
+      streamUnregistered = true;
+      rawUnregister?.();
+    };
 
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
@@ -705,6 +802,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
           fallbackToRelayModel: cfg.fallbackToModel !== false,
           permissionMode: cfg.permissionMode ?? "auto",
+          ...(disableNativeTools ? { disableNativeTools: true } : {}),
           timeoutMs: deps.timeoutMs,
         },
         deps.timeoutMs + 5_000,
@@ -712,12 +810,14 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       res = await (req.signal
         ? new Promise<RpcResult<"acp.prompt">>((resolve, reject) => {
             onAbort = () => {
+              unregister();
               if (!cancelSent) {
                 cancelSent = true;
                 void Promise.resolve(
                   deps.callAcpCancel?.(hostDev.id, { sessionKey: deps.sessionKey }, ACP_CANCEL_RPC_TIMEOUT_MS),
                 ).catch(() => {});
               }
+              promptPromise.catch(() => {});
               reject(new Error("cancelled"));
             };
             if (req.signal!.aborted) {
@@ -751,10 +851,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       if (onAbort && req.signal) {
         req.signal.removeEventListener("abort", onAbort);
       }
-      unregister?.();
+      unregister();
     }
 
-    if (res.ok && res.text.trim()) {
+    if (res.ok) {
       const effectiveHarness = res.usedHarness ?? cfg.harness;
       deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
 
@@ -775,35 +875,62 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         deps.onAcpSteps?.(acpSteps);
       }
 
-      const parsed =
-        req.toolChoice === "none"
-          ? { calls: [], cleanText: res.text }
-          : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
+      if (res.text.trim()) {
+        const parsed =
+          req.toolChoice === "none"
+            ? { calls: [], cleanText: res.text }
+            : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
 
-      if (parsed.calls.length > 0) {
-        const content: ContentBlock[] = [];
-        if (parsed.cleanText.trim()) {
-          content.push({ type: "text", text: parsed.cleanText.trim() });
+        if (parsed.calls.length > 0) {
+          const content: ContentBlock[] = [];
+          if (parsed.cleanText.trim()) {
+            content.push({ type: "text", text: parsed.cleanText.trim() });
+          }
+          content.push(...parsed.calls);
+          return {
+            model: usedModelLabel,
+            stopReason: "tool_use",
+            ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
+            content,
+          };
         }
-        content.push(...parsed.calls);
+
+        if (emittedSafeLen === 0) {
+          req.onText?.(res.text);
+        } else if (res.text.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && res.text.length > emittedSafeLen) {
+          req.onText?.(res.text.slice(emittedSafeLen));
+        }
         return {
           model: usedModelLabel,
-          stopReason: "tool_use",
+          stopReason: "end_turn",
           ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-          content,
+          content: [{ type: "text", text: res.text }],
         };
       }
 
+      // Graceful empty-text completion: when native or Relay tool steps completed (or turn settled ok),
+      // avoid crashing the whole turn with a hard error.
+      const completedStepLabels = [
+        ...[...seenToolSteps.values()].map((s) => s.step.title).filter(Boolean),
+        ...acpSteps.filter(Boolean),
+      ];
+      const uniqueCompleted = [...new Set(completedStepLabels)];
+      const gracefulText =
+        uniqueCompleted.length > 0
+          ? `已完成操作（${clip(oneLine(uniqueCompleted.slice(-2).join("；")), 120)}），没有额外输出文字。`
+          : currentRound > 0
+            ? "刚才的操作已经执行完了，没有额外补充说明。"
+            : streamedReasoning.trim()
+              ? clip(oneLine(streamedReasoning.trim()), 200)
+              : "刚才没有返回文字结果，可以再说一声我重新跑一遍。";
       if (emittedSafeLen === 0) {
-        req.onText?.(res.text);
-      } else if (res.text.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && res.text.length > emittedSafeLen) {
-        req.onText?.(res.text.slice(emittedSafeLen));
+        req.onText?.(gracefulText);
       }
       return {
         model: usedModelLabel,
         stopReason: "end_turn",
         ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-        content: [{ type: "text", text: res.text }],
+        content: [{ type: "text", text: gracefulText }],
       };
     }
 

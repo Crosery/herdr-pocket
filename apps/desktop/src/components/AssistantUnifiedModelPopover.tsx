@@ -22,6 +22,7 @@ import {
   formatUserModelDisplayName,
   mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels,
+  resolveHttpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type Agent,
@@ -46,9 +47,11 @@ export interface AssistantUnifiedModelPopoverProps {
   activeAgentKey: string | null;
   onlineAgents?: readonly Agent[];
   devicesMap?: Readonly<Record<string, Device>>;
-  onSelectAcp: (harnessId: string, modelId?: string) => void;
+  onSelectAcp: (harnessId: string, modelId?: string, effort?: string) => void;
   onSelectEffort?: (effort: string | undefined) => void;
   onSelectHttpModel: (ref?: ModelRef) => void;
+  /** Optional callback to persist thinking/reasoning effort for a cloud HTTP API model (and activate it). */
+  onSelectHttpEffort?: (effort: string | undefined, ref?: ModelRef) => void;
   onSelectLiveAgent?: (agent: Agent) => void;
   onOpenSettings?: () => void;
   onOpenProviderSettings?: () => void;
@@ -77,6 +80,7 @@ export function AssistantUnifiedModelPopover({
   onSelectAcp,
   onSelectEffort,
   onSelectHttpModel,
+  onSelectHttpEffort,
   onSelectLiveAgent,
   onOpenSettings,
   onOpenProviderSettings,
@@ -275,29 +279,98 @@ export function AssistantUnifiedModelPopover({
     };
   }, [cfg?.models, effectiveLiveModelsByHarness, mergedHarnesses, onlineAgents, showAllSearchHits, trimmedQuery]);
 
+  const activeHttpModel = cfg?.models?.[0] ?? null;
+  const activeHttpProvider = useMemo(
+    () => (activeHttpModel ? cfg?.providers?.find((p) => p.id === activeHttpModel.provider) : undefined),
+    [activeHttpModel, cfg?.providers],
+  );
+
+  const browsedAcpCandidateModel = useMemo(() => {
+    if (!activePaneHarnessId) return undefined;
+    if (activePaneHarnessId === currentAcpHarness && currentAcpModel) return currentAcpModel;
+    return activeModelChoices.find((m) => m.isDefault)?.id || activeModelChoices[0]?.id || undefined;
+  }, [activeModelChoices, activePaneHarnessId, currentAcpHarness, currentAcpModel]);
+
   const effortLevels = useMemo(() => {
-    if (pane === "api-models" || pane === "live-sessions") return [];
+    if (pane === "live-sessions") return [];
+    if (pane === "api-models") {
+      if (!onSelectHttpEffort || !activeHttpModel) return [];
+      return resolveHttpModelThinkingLevels({
+        modelId: activeHttpModel.model,
+        provider: activeHttpModel.provider,
+        protocol: activeHttpProvider?.protocol,
+      });
+    }
     const harnessId = activePaneHarnessId || currentAcpHarness;
-    const candidateModel =
-      harnessId === currentAcpHarness && currentAcpModel
-        ? currentAcpModel
-        : activeModelChoices.find((m) => m.isDefault)?.id || activeModelChoices[0]?.id || undefined;
     return resolveAcpModelThinkingLevels({
       harnessId,
-      modelId: candidateModel,
+      modelId: browsedAcpCandidateModel,
       models: activeModelChoices,
       supportsEffort: activePaneHarness?.supportsEffort,
     });
-  }, [activeModelChoices, activePaneHarness?.supportsEffort, activePaneHarnessId, currentAcpHarness, currentAcpModel, pane]);
+  }, [
+    activeHttpModel,
+    activeHttpProvider?.protocol,
+    activeModelChoices,
+    activePaneHarness?.supportsEffort,
+    activePaneHarnessId,
+    browsedAcpCandidateModel,
+    currentAcpHarness,
+    onSelectHttpEffort,
+    pane,
+  ]);
 
   const isViewingActiveHarness = selectedAcp
     ? activePaneHarnessId === selectedAcp.harness
     : isAcpActive && activePaneHarnessId === currentAcpHarness;
-  const showEffortSlider = Boolean(onSelectEffort) && effortLevels.length >= 2 && isViewingActiveHarness;
+  const isViewingActiveHttpModel = driverMode === "model" && !isAcpActive && pane === "api-models";
+  const browsedHarnessUnavailable = Boolean(activePaneHarness?.probed && !activePaneHarness.available);
+
+  const showEffortSlider =
+    pane === "api-models"
+      ? Boolean(onSelectHttpEffort) && effortLevels.length >= 2
+      : pane !== "live-sessions" &&
+        Boolean(onSelectEffort) &&
+        !browsedHarnessUnavailable &&
+        effortLevels.length >= 2;
+
+  const currentPaneRawEffort =
+    pane === "api-models"
+      ? (activeHttpModel?.effort?.trim() || "")
+      : isViewingActiveHarness
+        ? currentEffort
+        : "";
 
   const effectiveEffortValue = useMemo(
-    () => (effortLevels.length > 0 ? clampThinkingLevel(effortLevels, currentEffort || "medium") || effortLevels[0]! : ""),
-    [currentEffort, effortLevels],
+    () => (effortLevels.length > 0 ? clampThinkingLevel(effortLevels, currentPaneRawEffort || "medium") || effortLevels[0]! : ""),
+    [currentPaneRawEffort, effortLevels],
+  );
+
+  const handleEffortSelect = useCallback(
+    (lvl: string) => {
+      const nextEffort = lvl || undefined;
+      if (pane === "api-models") {
+        onSelectHttpEffort?.(nextEffort, activeHttpModel ?? undefined);
+        return;
+      }
+      if (isViewingActiveHarness) {
+        onSelectEffort?.(nextEffort);
+        return;
+      }
+      if (activePaneHarnessId) {
+        onSelectAcp(activePaneHarnessId, browsedAcpCandidateModel, nextEffort);
+      }
+    },
+    [
+      activeHttpModel,
+      activePaneHarnessId,
+      browsedAcpCandidateModel,
+      isViewingActiveHarness,
+      onSelectAcp,
+      onSelectEffort,
+      onSelectHttpEffort,
+      pane,
+    ],
   );
 
   return (
@@ -794,20 +867,29 @@ export function AssistantUnifiedModelPopover({
 
       {/* Bottom 40px Stepped Effort Slider / Pill Bar + Settings Action */}
       <div className={`v3-ump-foot${showEffortSlider ? " has-effort-slider" : ""}`}>
-        {showEffortSlider && onSelectEffort ? (
+        {showEffortSlider ? (
           <div className="v3-ump-effort-slider-wrap">
             <EffortSliderControl
               compact
+              allowReselect={
+                pane === "api-models"
+                  ? !isViewingActiveHttpModel || !currentPaneRawEffort
+                  : !isViewingActiveHarness || !currentPaneRawEffort
+              }
               levels={effortLevels}
               currentLevel={effectiveEffortValue}
               stopTestIdPrefix="ump-effort"
-              onSelect={(lvl) => onSelectEffort(lvl || undefined)}
+              onSelect={handleEffortSelect}
             />
           </div>
         ) : (
           <span className="v3-ump-foot-hint" data-testid="ump-effort-unsupported-hint">
             {pane === "api-models"
-              ? "按顺序自动故障切换"
+              ? onSelectHttpEffort && activeHttpModel && effortLevels.length === 0
+                ? "当前模型不支持调节思考强度"
+                : effortLevels.length === 1
+                  ? `思考强度固定：${formatEffortLabel(effortLevels[0], true)}`
+                  : "按顺序自动故障切换"
               : pane === "live-sessions"
                 ? "直接转发到选定终端会话"
                 : !isViewingActiveHarness && activePaneHarness?.supportsEffort !== false && effortLevels.length > 0
