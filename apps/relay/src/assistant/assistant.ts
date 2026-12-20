@@ -779,6 +779,64 @@ const WAKE_ROUNDS = 4;
 const DEFAULT_BLOCKED_DELAY_MS = 4000;
 const WAKE_CONCURRENCY = 2;
 const TOUCH_WINDOW_MS = 10 * 60_000;
+/** Max per-agent wake fingerprints retained in memory to bound long-lived relay usage. */
+const MAX_WAKE_FINGERPRINTS = 512;
+/** Truncated SHA-256 hex digest length (96 bits) used for normalized terminal wake fingerprints. */
+const WAKE_FINGERPRINT_HASH_HEX_LEN = 24;
+/** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
+const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
+
+type WakeFingerprint = {
+  lastEventId: string;
+  wants: string;
+  terminalHash: string;
+  verdict: NoticeVerdict;
+  interactionToken: string;
+};
+
+/**
+ * Normalizes a terminal tail snapshot for deterministic wake fingerprinting.
+ * Strips purely volatile UI chrome (ANSI escapes, spinner glyphs, wall-clock timestamps,
+ * and live elapsed/countdown timers like `11:05`, `用时 12s`, `3m 15s`) while preserving
+ * all semantic prompts, errors, tool names, and status changes.
+ */
+export function normalizeTerminalForWakeFingerprint(terminal: string): string {
+  if (!terminal) return "";
+  const stripped = terminal
+    // ANSI CSI / OSC escape sequences
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // Braille & animated spinner glyphs
+    .replace(/[\u2800-\u28ff◐◓◑◒◴◷◶◵✻✽✶✳✢]/g, "")
+    // ISO timestamps and HH:MM(:SS) wall-clock strings
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<TS>")
+    .replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b/g, "<CLOCK>")
+    // Chinese elapsed/wait/countdown durations: 用时 12s / 耗时 3分12秒 / 还有 25 分钟 / 22 分钟后
+    .replace(
+      /(?:用时|耗时|已用时?|已等待?|等了|运行了?|还有|剩余|等待?|约)\s*\d+(?:\.\d+)?\s*(?:小时|时|分钟|分|秒|ms|s|m|h)(?:\s*\d+(?:\.\d+)?\s*(?:分钟|分|秒|s|m))?/gi,
+      "<ELAPSED>",
+    )
+    .replace(/\d+(?:\.\d+)?\s*(?:小时|分钟|分|秒)(?:后|之后)/g, "<ELAPSED>后")
+    // English elapsed/countdown durations: elapsed 12s / in 3m 15s / (12s) / · 3m 15s
+    .replace(
+      /\b(?:elapsed|waiting|for|in|after)\s+\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|m|min|mins|h|hr|hrs)(?:\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|m|min|mins))?\b/gi,
+      "<ELAPSED>",
+    )
+    .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|s|m|h)(?:\s+\d+(?:\.\d+)?\s*(?:s|m))?\s*\)/gi, "(<ELAPSED>)")
+    .replace(/(?:^|[\s·|•-])\d+(?:\.\d+)?(?:h(?:\s*\d+(?:\.\d+)?m)?|m(?:\s*\d+(?:\.\d+)?s)?|ms|s)\b/gi, " <ELAPSED>");
+  return stripped
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+function hashTerminalForWakeFingerprint(terminal: string): string {
+  const norm = normalizeTerminalForWakeFingerprint(terminal);
+  if (!norm) return "";
+  return createHash("sha256").update(norm).digest("hex").slice(0, WAKE_FINGERPRINT_HASH_HEX_LEN);
+}
+
 const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", omp: "omp", opencode: "OpenCode", gemini: "Gemini" };
 const STATUS_ZH: Record<AgentStatus, string> = { blocked: "需要你", working: "工作中", done: "已完成", idle: "空闲", unknown: "未知" };
 
@@ -804,6 +862,10 @@ export class Assistant {
   private workingSince = new Map<string, number>();
   /** Last conversation event id processed by wakeFinished for each agent (deterministic run boundary). */
   private lastWakeEventId = new Map<string, string>();
+  /** Bounded per-agent fingerprint of the last emitted proactive notice for deterministic delta gating. */
+  private lastEmittedWakeFingerprint = new Map<string, WakeFingerprint>();
+  /** Active in-flight wake signatures per agent to prevent concurrent duplicate LLM wakes on identical state. */
+  private inFlightWakeSignatures = new Map<string, Set<string>>();
   /** Frozen core memory prompt snapshot cached by mesh revision to preserve LLM prompt cache prefixes. */
   private coreMemoryPromptCache?: { revision: number; lines: string[]; ids: Set<string> };
   /** Last timestamp automatic idle Sleep-Time consolidation ran (ms). */
@@ -5383,13 +5445,99 @@ export class Assistant {
     return this.host.agents().find((x) => x.key === key);
   }
 
-  /** Same agent, same kind of event: at most once per gap. */
+  /** Same agent, same kind of event: at most once per gap (used for blind fallbacks with no observable state). */
   private gapPassed(key: string, kind: string): boolean {
     const gapKey = `${key}:${kind}`;
-    const last = this.lastNotice.get(gapKey) ?? 0;
-    if (this.now() - last < (this.opts.noticeGapMs ?? 120_000)) return false;
+    const last = this.lastNotice.get(gapKey);
+    if (last !== undefined && this.now() - last < (this.opts.noticeGapMs ?? 120_000)) return false;
     this.lastNotice.set(gapKey, this.now());
     return true;
+  }
+
+  /** Deterministic token capturing explicit user interactions with an agent (`send`/`keys`/`interrupt`/`close`/`create`). */
+  private agentInteractionToken(key: string): string {
+    const touchedAt = this.touched.get(key) ?? 0;
+    let lastActionId = "";
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const act = this.items[i]?.action;
+      if (act && act.agent === key && act.state === "done") {
+        lastActionId = act.id;
+        break;
+      }
+    }
+    return `${touchedAt}:${lastActionId}`;
+  }
+
+  /** Returns the active fingerprint for `key`, clearing it if the user explicitly interacted with the agent since emission. */
+  private activeWakeFingerprint(
+    key: string,
+    interactionToken: string,
+  ): { fp?: WakeFingerprint; userInteracted: boolean } {
+    const fp = this.lastEmittedWakeFingerprint.get(key);
+    if (!fp) return { fp: undefined, userInteracted: false };
+    if (fp.interactionToken !== interactionToken) {
+      this.lastEmittedWakeFingerprint.delete(key);
+      return { fp: undefined, userInteracted: true };
+    }
+    return { fp, userInteracted: false };
+  }
+
+  private recordWakeFingerprint(key: string, fp: WakeFingerprint): void {
+    this.lastEmittedWakeFingerprint.delete(key);
+    this.lastEmittedWakeFingerprint.set(key, fp);
+    while (this.lastEmittedWakeFingerprint.size > MAX_WAKE_FINGERPRINTS) {
+      const oldest = this.lastEmittedWakeFingerprint.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastEmittedWakeFingerprint.delete(oldest);
+    }
+  }
+
+  private clearWakeFingerprint(key: string): void {
+    this.lastEmittedWakeFingerprint.delete(key);
+  }
+
+  private isExactWakeFingerprintMatch(
+    fp: WakeFingerprint,
+    lastEventId: string,
+    wants: string,
+    terminalHash: string,
+  ): boolean {
+    return fp.lastEventId === lastEventId && fp.wants === wants && fp.terminalHash === terminalHash;
+  }
+
+  private isUnchangedNonProgressRepeat(
+    priorFp: WakeFingerprint,
+    verdict: NoticeVerdict,
+    lastEventId: string,
+    wants: string,
+    terminalHash: string,
+  ): boolean {
+    if (!NON_PROGRESS_WAKE_VERDICTS.has(verdict) || priorFp.verdict !== verdict) {
+      return false;
+    }
+    const hasStructuredIdentity = Boolean(lastEventId || wants);
+    if (hasStructuredIdentity) {
+      return priorFp.lastEventId === lastEventId && priorFp.wants === wants;
+    }
+    return Boolean(terminalHash) && priorFp.terminalHash === terminalHash;
+  }
+
+  private acquireInFlightWake(key: string, sig: string): boolean {
+    let set = this.inFlightWakeSignatures.get(key);
+    if (set?.has(sig)) return false;
+    if (!set) {
+      set = new Set<string>();
+      this.inFlightWakeSignatures.set(key, set);
+    }
+    set.add(sig);
+    return true;
+  }
+
+  private releaseInFlightWake(key: string, sig: string): void {
+    const set = this.inFlightWakeSignatures.get(key);
+    if (!set) return;
+    set.delete(sig);
+    if (set.size === 0) this.inFlightWakeSignatures.delete(key);
   }
 
   /** An agent has been waiting for the person for a few seconds: say what it wants. */
@@ -5398,18 +5546,56 @@ export class Assistant {
     const a = this.agentByKey(key);
     if (!a || a.status !== "blocked" || a.restoredQuiet) return;
     const watching = this.watchers(key, "blocked");
-    if (!watching.length && !this.gapPassed(key, "blocked")) return;
-    for (const r of watching) this.cancelReminder(r.id);
+    const interactionToken = this.agentInteractionToken(key);
+    const { fp: prevFp } = this.activeWakeFingerprint(key, interactionToken);
     const handle = this.handleOf(a);
-    const material = await this.blockedMaterial(a, handle, watching);
-    const looked = material
-      ? await this.look(
-          material,
-          false,
-          this.opts.blockedWakeTimeoutMs ?? 25_000,
-          watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
-        )
-      : null;
+    const blocked = await this.blockedMaterial(a, handle, watching);
+    if (this.closed) return;
+
+    // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) skips LLM and emit.
+    if (
+      !watching.length &&
+      blocked &&
+      prevFp &&
+      this.isExactWakeFingerprintMatch(prevFp, blocked.lastEventId, blocked.wants, blocked.terminalHash)
+    ) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed unchanged blocked poll for ${handle}`,
+        data: { agent: key, lastEventId: blocked.lastEventId, verdict: prevFp.verdict },
+      });
+      return;
+    }
+    if (!watching.length && !blocked && !this.gapPassed(key, "blocked")) return;
+
+    const priorFp = prevFp;
+    if (prevFp && blocked) this.clearWakeFingerprint(key);
+
+    const inFlightSig = blocked ? `${blocked.lastEventId}\0${blocked.wants}\0${blocked.terminalHash}` : "";
+    if (!watching.length && inFlightSig && !this.acquireInFlightWake(key, inFlightSig)) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed concurrent duplicate blocked wake for ${handle}`,
+        data: { agent: key, lastEventId: blocked?.lastEventId },
+      });
+      return;
+    }
+
+    for (const r of watching) this.cancelReminder(r.id);
+    let looked: ParsedWakeWithMemories | null = null;
+    try {
+      looked = blocked
+        ? await this.look(
+            blocked.material,
+            false,
+            this.opts.blockedWakeTimeoutMs ?? 25_000,
+            watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
+          )
+        : null;
+    } finally {
+      if (inFlightSig) this.releaseInFlightWake(key, inFlightSig);
+    }
+
     // Approved at the desk while the assistant was looking: nothing left to tell.
     if (!watching.length && this.agentByKey(key)?.status !== "blocked") return;
     // If the model verified the live screen and found it is not actually blocked (false alarm:
@@ -5419,6 +5605,13 @@ export class Assistant {
       looked &&
       (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")
     ) {
+      if (blocked && priorFp && blocked.lastEventId === priorFp.lastEventId && blocked.wants === priorFp.wants) {
+        this.recordWakeFingerprint(key, {
+          ...priorFp,
+          terminalHash: blocked.terminalHash,
+          interactionToken,
+        });
+      }
       this.event({
         kind: "wake",
         msg: `suppressed false blocked alert for ${handle} (${looked.verdict})`,
@@ -5431,9 +5624,40 @@ export class Assistant {
       told && (told.verdict === "failed" || told.verdict === "paused")
         ? told.verdict
         : "decide";
+
+    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict when lastEventId & wants are unchanged.
+    const latestPriorFp = this.activeWakeFingerprint(key, interactionToken).fp ?? priorFp;
+    if (
+      !watching.length &&
+      blocked &&
+      latestPriorFp &&
+      this.isUnchangedNonProgressRepeat(
+        latestPriorFp,
+        verdict,
+        blocked.lastEventId,
+        blocked.wants,
+        blocked.terminalHash,
+      )
+    ) {
+      this.recordWakeFingerprint(key, {
+        lastEventId: blocked.lastEventId,
+        wants: blocked.wants,
+        terminalHash: blocked.terminalHash,
+        verdict: latestPriorFp.verdict,
+        interactionToken,
+      });
+      this.event({
+        kind: "wake",
+        msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`,
+        data: { agent: key, verdict, lastEventId: blocked.lastEventId },
+      });
+      return;
+    }
+
     const title = verdict === "decide" ? `${handle} · 等你` : `${handle} · ${VERDICT_TITLE[verdict]}`;
     const say = told?.say ?? `${handle}在等你。`;
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
+    this.lastNotice.set(`${key}:blocked`, this.now());
     const emitted = await this.emit({
       kind: watching.length ? "reminder" : "blocked",
       targetIdentity: noticeIdentity(a),
@@ -5443,6 +5667,15 @@ export class Assistant {
       details: told?.details || undefined,
       agent: key,
     });
+    if (blocked) {
+      this.recordWakeFingerprint(key, {
+        lastEventId: blocked.lastEventId,
+        wants: blocked.wants,
+        terminalHash: blocked.terminalHash,
+        verdict,
+        interactionToken,
+      });
+    }
     if (told?.memories.length) {
       this.captureAgentTurnMemories(a, emitted, told, undefined);
     }
@@ -5474,32 +5707,117 @@ export class Assistant {
         await this.lookAtMany(group);
         return;
       }
-      if (!this.gapPassed(stop.key, "done")) return drop();
     }
     drop();
-    for (const r of watching) this.cancelReminder(r.id);
+
+    const interactionToken = this.agentInteractionToken(stop.key);
+    const { fp: prevFp, userInteracted } = this.activeWakeFingerprint(stop.key, interactionToken);
     const handle = this.handleOf(a);
-    const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching);
-    const looked = finished
-      ? await this.look(
-          finished.material,
-          true,
-          this.opts.wakeTimeoutMs ?? 60_000,
-          watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
-        )
-      : null;
+    const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching, userInteracted);
+    if (this.closed) return;
+
+    // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) or zero new events skips LLM.
+    if (
+      !watching.length &&
+      finished &&
+      prevFp &&
+      this.isExactWakeFingerprintMatch(prevFp, finished.lastEventId, finished.wants, finished.terminalHash)
+    ) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed unchanged stop poll for ${handle}`,
+        data: { agent: stop.key, lastEventId: finished.lastEventId, verdict: prevFp.verdict },
+      });
+      return;
+    }
+    if (!watching.length && finished && !finished.hasNewEvents && !finished.material) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed unchanged stop poll for ${handle} (no new events after watermark)`,
+        data: { agent: stop.key, lastEventId: finished.lastEventId },
+      });
+      return;
+    }
+    if (!watching.length && !finished && !this.gapPassed(stop.key, "done")) return;
+
+    const priorFp = prevFp;
+    if (prevFp && finished) this.clearWakeFingerprint(stop.key);
+
+    const inFlightSig = finished ? `${finished.lastEventId}\0${finished.wants}\0${finished.terminalHash}` : "";
+    if (!watching.length && inFlightSig && !this.acquireInFlightWake(stop.key, inFlightSig)) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed concurrent duplicate stop wake for ${handle}`,
+        data: { agent: stop.key, lastEventId: finished?.lastEventId },
+      });
+      return;
+    }
+
+    for (const r of watching) this.cancelReminder(r.id);
+    let looked: ParsedWakeWithMemories | null = null;
+    try {
+      looked = finished?.material
+        ? await this.look(
+            finished.material,
+            true,
+            this.opts.wakeTimeoutMs ?? 60_000,
+            watching.length > 0 ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY,
+          )
+        : null;
+    } finally {
+      if (inFlightSig) this.releaseInFlightWake(stop.key, inFlightSig);
+    }
+
     if (finished?.lastEventId) {
       this.lastWakeEventId.set(stop.key, finished.lastEventId);
     }
     if (looked?.verdict === "skip" && !watching.length) {
+      if (finished && priorFp && finished.lastEventId === priorFp.lastEventId && finished.wants === priorFp.wants) {
+        this.recordWakeFingerprint(stop.key, {
+          ...priorFp,
+          terminalHash: finished.terminalHash,
+          interactionToken,
+        });
+      }
       this.event({ kind: "wake", msg: `looked at ${this.handleOf(a)}: nothing to tell`, data: { agent: stop.key } });
       return;
     }
     const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
     // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known.
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
+
+    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict when lastEventId & wants are unchanged.
+    const latestPriorFp = this.activeWakeFingerprint(stop.key, interactionToken).fp ?? priorFp;
+    if (
+      !watching.length &&
+      finished &&
+      latestPriorFp &&
+      this.isUnchangedNonProgressRepeat(
+        latestPriorFp,
+        verdict,
+        finished.lastEventId,
+        finished.wants,
+        finished.terminalHash,
+      )
+    ) {
+      this.recordWakeFingerprint(stop.key, {
+        lastEventId: finished.lastEventId,
+        wants: finished.wants,
+        terminalHash: finished.terminalHash,
+        verdict: latestPriorFp.verdict,
+        interactionToken,
+      });
+      this.event({
+        kind: "wake",
+        msg: `suppressed repeat ${verdict} stop notice for ${handle} (state unchanged)`,
+        data: { agent: stop.key, verdict, lastEventId: finished.lastEventId },
+      });
+      return;
+    }
+
     const say = told?.say ?? `${handle}停了。`;
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
+    this.lastNotice.set(`${stop.key}:done`, this.now());
     const emitted = await this.emit({
       kind: watching.length ? "reminder" : "done",
       targetIdentity: noticeIdentity(a),
@@ -5509,6 +5827,15 @@ export class Assistant {
       details: told?.details || undefined,
       agent: stop.key,
     });
+    if (finished) {
+      this.recordWakeFingerprint(stop.key, {
+        lastEventId: finished.lastEventId,
+        wants: finished.wants,
+        terminalHash: finished.terminalHash,
+        verdict,
+        interactionToken,
+      });
+    }
     if (told) {
       this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
       this.captureAgentTurnMemories(a, emitted, told, finished?.askedExcerpt);
@@ -5656,24 +5983,62 @@ export class Assistant {
     handle: string,
     ranMs: number,
     watching: Reminder[],
-  ): Promise<{ material: string; lastEventId?: string; askedExcerpt?: string; askedText?: string; spokenText?: string; saidText?: string } | null> {
+    userInteracted = false,
+  ): Promise<{
+    material: string;
+    hasNewEvents: boolean;
+    lastEventId: string;
+    wants: string;
+    terminalHash: string;
+    askedExcerpt?: string;
+    askedText?: string;
+    spokenText?: string;
+    saidText?: string;
+  } | null> {
     const events = await this.recentEvents(a, 120);
-    const lastEventId = events.length > 0 ? events[events.length - 1]!.id : undefined;
+    const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
 
     // Deterministic run-slice boundary: start after the last event already processed by a prior wake,
     // capturing the initial input through every intermediate user input & agent reply until completion.
     const prevWatermarkId = this.lastWakeEventId.get(a.key);
     const prevWatermarkIdx = prevWatermarkId ? events.findIndex((e) => e.id === prevWatermarkId) : -1;
+    const hasNewEvents = !(prevWatermarkIdx >= 0 && prevWatermarkIdx === events.length - 1);
+    const prevEventWasAssistant =
+      prevWatermarkIdx >= 0 &&
+      events[prevWatermarkIdx]?.kind === "assistant_message" &&
+      Boolean(events[prevWatermarkIdx]?.text.trim());
     const searchStart = prevWatermarkIdx >= 0 ? prevWatermarkIdx + 1 : 0;
 
+    const pendingCall = findPendingBlockedToolCall(events.slice(-10));
+    const wants = pendingCall ? `${pendingCall.name}：${clip(oneLine(toolInput(pendingCall.input)), 300)}` : "";
+
+    // When watermark already sits on the final event, never fall back to the full stale `events` array.
+    // Only explicit reminder watchers (`watching.length > 0`) may inspect the latest completed turn context.
+    if (!hasNewEvents && !watching.length && prevEventWasAssistant && !userInteracted) {
+      return {
+        material: "",
+        hasNewEvents: false,
+        lastEventId,
+        wants,
+        terminalHash: "",
+      };
+    }
+
+    const sliceStart = !hasNewEvents && watching.length > 0 ? 0 : searchStart;
     const userIndices: number[] = [];
-    for (let i = searchStart; i < events.length; i += 1) {
+    for (let i = sliceStart; i < events.length; i += 1) {
       const ev = events[i]!;
       if (ev.kind === "user_message" && !ev.synthetic) userIndices.push(i);
     }
     const latestAskedIdx = userIndices.length > 0 ? userIndices[userIndices.length - 1]! : -1;
     const asked = latestAskedIdx >= 0 ? events[latestAskedIdx] : undefined;
-    const turnEvents = latestAskedIdx >= 0 ? events.slice(latestAskedIdx + 1) : events;
+    const turnEvents = !hasNewEvents && !watching.length
+      ? []
+      : latestAskedIdx >= 0
+        ? events.slice(latestAskedIdx + 1)
+        : prevWatermarkIdx >= 0 && !watching.length
+          ? events.slice(searchStart)
+          : events;
 
     // Capture full running -> done multi-step trajectory ONLY for exchanges belonging to this working run
     // (after prior wake watermark, or at/after this agent's workingSince start — never leaking stale prior turns).
@@ -5724,7 +6089,19 @@ export class Assistant {
         /* host offline or unsupported */
       }
     }
-    if (!said && !did.length && !terminal) return null;
+    const terminalHash = hashTerminalForWakeFingerprint(terminal);
+    if (!said && !did.length && !terminal) {
+      if (!hasNewEvents) {
+        return {
+          material: "",
+          hasNewEvents: false,
+          lastEventId,
+          wants,
+          terminalHash,
+        };
+      }
+      return null;
+    }
     const askedText = asked?.kind === "user_message" ? clip(asked.text.trim(), 600) : undefined;
     const spoken = asked?.kind === "user_message" ? this.relayedFrom(a.key, asked.text) : undefined;
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
@@ -5766,7 +6143,10 @@ export class Assistant {
     });
     return {
       material,
+      hasNewEvents,
       lastEventId,
+      wants,
+      terminalHash,
       askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
       askedText,
       spokenText: spoken,
@@ -6002,7 +6382,11 @@ export class Assistant {
   }
 
   /** What a waiting agent shows and wants to run (5.5); null when neither can be read. */
-  private async blockedMaterial(a: Agent, handle: string, watching: Reminder[]): Promise<string | null> {
+  private async blockedMaterial(
+    a: Agent,
+    handle: string,
+    watching: Reminder[],
+  ): Promise<{ material: string; lastEventId: string; wants: string; terminalHash: string } | null> {
     let terminal = "";
     try {
       const r = await this.host.call(a.deviceId, "terminal.read", { agent: a.key, lines: 40 }, 6000);
@@ -6010,19 +6394,23 @@ export class Assistant {
     } catch {
       /* the conversation may still say what it wants */
     }
-    const call = findPendingBlockedToolCall(await this.recentEvents(a, 10));
-    const wants = call ? `${call.name}：${clip(oneLine(toolInput(call.input)), 300)}` : undefined;
+    const events = await this.recentEvents(a, 10);
+    const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
+    const call = findPendingBlockedToolCall(events);
+    const wants = call ? `${call.name}：${clip(oneLine(toolInput(call.input)), 300)}` : "";
     if (!terminal && !wants) return null;
-    return wakeBlocked({
+    const terminalHash = hashTerminalForWakeFingerprint(terminal);
+    const material = wakeBlocked({
       handle,
       harness: HARNESS_NAMES[a.harness] ?? a.harness,
       device: this.deviceName(a.deviceId),
       duration: span(this.now() - (a.statusSince ?? this.now())),
       key: a.key,
       reminder: watching.map((r) => r.text).join("\n") || undefined,
-      wants,
+      wants: wants || undefined,
       terminal: terminal || undefined,
     });
+    return { material, lastEventId, wants, terminalHash };
   }
 
   private async emit(n: Omit<Notice, "id" | "ts">): Promise<Notice> {
