@@ -127,6 +127,10 @@ export const ACTION_CHAIN_MAX_TEXT_SLOTS = 24;
 export const ACTION_CHAIN_MAX_SLOT_VALUE_CHARS = 2_000;
 export const ACTION_CHAIN_MAX_EXTRA_RISK_KEYWORDS = 32;
 export const ACTION_CHAIN_MAX_WAIT_MS = 5_000;
+export const ACTION_CHAIN_MAX_HOLD_MS = 15_000;
+export const ACTION_CHAIN_MAX_CHORD_KEYS = 4;
+export const ACTION_CHAIN_MAX_DRAG_STEPS = 60;
+export const ACTION_CHAIN_MAX_DRAG_DURATION_MS = 5_000;
 export const ACTION_CHAIN_MAX_SCROLL_DELTA = 4_000;
 export const ACTION_CHAIN_MAX_URL_CHARS = 512;
 export const ACTION_CHAIN_MAX_MODEL_CHARS = 120;
@@ -153,14 +157,26 @@ export const ACTION_CHAIN_ACTION_KINDS = [
   "desktop_wait_stable",
   // Universal / cross-target & legacy-compatible verbs
   "click",
+  "dblclick",
+  "right_click",
+  "mouse_move",
+  "mouse_down",
+  "mouse_up",
+  "drag",
   "fill",
   "press",
+  "key_down",
+  "key_up",
+  "key_hold",
   "scroll",
   "navigate",
   "wait",
   "batch",
   "opencu_click",
   "opencu_key",
+  "opencu_type",
+  "opencu_drag",
+  "opencu_scroll",
   "custom",
 ] as const;
 
@@ -214,11 +230,16 @@ export interface ActionChainMicroStep {
   slotKey?: string;
   text?: string;
   key?: string;
+  keys?: string[];
+  holdMs?: number;
   modifiers?: string[];
+  button?: "left" | "right" | "middle";
   url?: string;
   appName?: string;
   scrollDelta?: ActionChainScrollDelta;
   dragDelta?: ActionChainDragDelta;
+  dragSteps?: number;
+  dragDurationMs?: number;
   point?: ActionChainPoint;
   waitMs?: number;
 }
@@ -231,12 +252,17 @@ export interface ActionChainActionDef {
   targetMode?: ActionChainTargetMode;
   slotKey?: string;
   key?: string;
+  keys?: string[];
+  holdMs?: number;
   modifiers?: string[];
+  button?: "left" | "right" | "middle";
   text?: string;
   url?: string;
   appName?: string;
   scrollDelta?: ActionChainScrollDelta;
   dragDelta?: ActionChainDragDelta;
+  dragSteps?: number;
+  dragDurationMs?: number;
   point?: ActionChainPoint;
   waitMs?: number;
   microBatch?: ActionChainMicroStep[];
@@ -341,8 +367,12 @@ export interface ActionChainTargetConfig {
   appName?: string;
   windowId?: string;
   displayId?: string;
+  /** Optional OpenCU target identifier (e.g. `"host"` or `"android:<serial>"`). */
+  target?: string;
   spaceId?: string;
   page?: string;
+  /** Optional browser URL to open when `mode === "browser"` and no `spaceId` is open. */
+  url?: string;
 }
 
 export interface ActionChainBudgets {
@@ -352,11 +382,26 @@ export interface ActionChainBudgets {
   confEscalateFloor?: number;
 }
 
+export interface ActionChainTacticalPlannerConfig {
+  /** Enables the upper-tier short-horizon tactical planner ahead of the lower-tier action-chain executor. */
+  enabled?: boolean;
+  /** Optional OpenAI-compatible multimodal chat completions base URL (validated http/https, zero embedded credentials). */
+  baseUrl?: string;
+  model?: string;
+  /** Environment variable name holding the planner API key (never stores a raw secret). */
+  apiKeyEnv?: string;
+  timeoutMs?: number;
+  bypassProxy?: boolean;
+  /** Whether to fall back to the deterministic strategy planner when LLM output is invalid/unavailable (default true). */
+  fallbackOnError?: boolean;
+}
+
 export interface ActionChainRunParams {
   goal: ActionChainGoal;
   actions?: ActionChainActionDef[];
   target?: ActionChainTargetConfig;
   backend?: DecisionBackendConfig;
+  tacticalPlanner?: ActionChainTacticalPlannerConfig;
   budgets?: ActionChainBudgets;
   runId?: string;
 }
@@ -450,6 +495,7 @@ export interface NormalizedActionChainRun {
   actions: ActionChainActionDef[];
   target: Required<Pick<ActionChainTargetConfig, "mode">> & Omit<ActionChainTargetConfig, "mode">;
   backend: DecisionBackendConfig;
+  tacticalPlanner?: ActionChainTacticalPlannerConfig;
   budgets: Required<ActionChainBudgets>;
 }
 
@@ -840,6 +886,31 @@ function validateModifiers(raw: unknown, field: string): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function validateChordKeys(raw: unknown, field: string): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new ActionChainValidationError(field, "must be an array of key strings");
+  }
+  if (raw.length > ACTION_CHAIN_MAX_CHORD_KEYS) {
+    throw new ActionChainValidationError(
+      field,
+      `exceeds maximum chord keys (${ACTION_CHAIN_MAX_CHORD_KEYS})`,
+    );
+  }
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const k = cleanNonEmptyString(raw[i], 48, `${field}[${i}]`);
+    if (!out.includes(k)) out.push(k);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateMouseButton(raw: unknown, field: string): "left" | "right" | "middle" | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (raw === "left" || raw === "right" || raw === "middle") return raw;
+  throw new ActionChainValidationError(field, 'must be "left", "right", or "middle"');
+}
+
 function validateMicroStep(raw: unknown, field: string): ActionChainMicroStep {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ActionChainValidationError(field, "must be an object");
@@ -874,6 +945,20 @@ function validateMicroStep(raw: unknown, field: string): ActionChainMicroStep {
     obj.waitMs !== undefined
       ? clampInt(obj.waitMs, 0, 0, ACTION_CHAIN_MAX_WAIT_MS, `${field}.waitMs`)
       : undefined;
+  const holdMs =
+    obj.holdMs !== undefined
+      ? clampInt(obj.holdMs, 0, 0, ACTION_CHAIN_MAX_HOLD_MS, `${field}.holdMs`)
+      : undefined;
+  const dragSteps =
+    obj.dragSteps !== undefined
+      ? clampInt(obj.dragSteps, 8, 1, ACTION_CHAIN_MAX_DRAG_STEPS, `${field}.dragSteps`)
+      : undefined;
+  const dragDurationMs =
+    obj.dragDurationMs !== undefined
+      ? clampInt(obj.dragDurationMs, 0, 0, ACTION_CHAIN_MAX_DRAG_DURATION_MS, `${field}.dragDurationMs`)
+      : undefined;
+  const keys = validateChordKeys(obj.keys, `${field}.keys`);
+  const button = validateMouseButton(obj.button, `${field}.button`);
 
   return {
     ...(actionId ? { actionId } : {}),
@@ -883,11 +968,16 @@ function validateMicroStep(raw: unknown, field: string): ActionChainMicroStep {
     ...(cleanOptionalString(obj.slotKey, ACTION_CHAIN_MAX_ID_CHARS, `${field}.slotKey`) ? { slotKey: String(obj.slotKey).trim() } : {}),
     ...(cleanOptionalString(obj.text, ACTION_CHAIN_MAX_SLOT_VALUE_CHARS, `${field}.text`) ? { text: String(obj.text) } : {}),
     ...(cleanOptionalString(obj.key, 48, `${field}.key`) ? { key: String(obj.key).trim() } : {}),
+    ...(keys ? { keys } : {}),
+    ...(holdMs !== undefined ? { holdMs } : {}),
     ...(validateModifiers(obj.modifiers, `${field}.modifiers`) ? { modifiers: validateModifiers(obj.modifiers, `${field}.modifiers`) } : {}),
+    ...(button ? { button } : {}),
     ...(url ? { url } : {}),
     ...(cleanOptionalString(obj.appName, 120, `${field}.appName`) ? { appName: String(obj.appName).trim() } : {}),
     ...(validateScrollDelta(obj.scrollDelta, `${field}.scrollDelta`) ? { scrollDelta: validateScrollDelta(obj.scrollDelta, `${field}.scrollDelta`) } : {}),
     ...(validateDragDelta(obj.dragDelta, `${field}.dragDelta`) ? { dragDelta: validateDragDelta(obj.dragDelta, `${field}.dragDelta`) } : {}),
+    ...(dragSteps !== undefined ? { dragSteps } : {}),
+    ...(dragDurationMs !== undefined ? { dragDurationMs } : {}),
     ...(validatePoint(obj.point, `${field}.point`) ? { point: validatePoint(obj.point, `${field}.point`) } : {}),
     ...(waitMs !== undefined ? { waitMs } : {}),
   };
@@ -953,13 +1043,27 @@ function validateActionDefs(rawActions: unknown, mode: "desktop" | "browser"): A
 
     const slotKey = cleanOptionalString(obj.slotKey, ACTION_CHAIN_MAX_ID_CHARS, `${field}.slotKey`);
     const key = cleanOptionalString(obj.key, 48, `${field}.key`);
+    const keys = validateChordKeys(obj.keys, `${field}.keys`);
+    const holdMs =
+      obj.holdMs !== undefined
+        ? clampInt(obj.holdMs, 0, 0, ACTION_CHAIN_MAX_HOLD_MS, `${field}.holdMs`)
+        : undefined;
     const modifiers = validateModifiers(obj.modifiers, `${field}.modifiers`);
+    const button = validateMouseButton(obj.button, `${field}.button`);
     const text = obj.text !== undefined ? cleanOptionalString(obj.text, ACTION_CHAIN_MAX_SLOT_VALUE_CHARS, `${field}.text`) : undefined;
     const url = cleanOptionalString(obj.url, ACTION_CHAIN_MAX_URL_CHARS, `${field}.url`);
     if (url) validateSafeHttpUrl(url, `${field}.url`);
     const appName = cleanOptionalString(obj.appName, 120, `${field}.appName`);
     const scrollDelta = validateScrollDelta(obj.scrollDelta, `${field}.scrollDelta`);
     const dragDelta = validateDragDelta(obj.dragDelta, `${field}.dragDelta`);
+    const dragSteps =
+      obj.dragSteps !== undefined
+        ? clampInt(obj.dragSteps, 8, 1, ACTION_CHAIN_MAX_DRAG_STEPS, `${field}.dragSteps`)
+        : undefined;
+    const dragDurationMs =
+      obj.dragDurationMs !== undefined
+        ? clampInt(obj.dragDurationMs, 0, 0, ACTION_CHAIN_MAX_DRAG_DURATION_MS, `${field}.dragDurationMs`)
+        : undefined;
     const point = validatePoint(obj.point, `${field}.point`);
     const waitMs =
       obj.waitMs !== undefined
@@ -997,12 +1101,17 @@ function validateActionDefs(rawActions: unknown, mode: "desktop" | "browser"): A
       ...(targetMode ? { targetMode } : {}),
       ...(slotKey ? { slotKey } : {}),
       ...(key ? { key } : {}),
+      ...(keys ? { keys } : {}),
+      ...(holdMs !== undefined ? { holdMs } : {}),
       ...(modifiers ? { modifiers } : {}),
+      ...(button ? { button } : {}),
       ...(text !== undefined ? { text } : {}),
       ...(url ? { url } : {}),
       ...(appName ? { appName } : {}),
       ...(scrollDelta ? { scrollDelta } : {}),
       ...(dragDelta ? { dragDelta } : {}),
+      ...(dragSteps !== undefined ? { dragSteps } : {}),
+      ...(dragDurationMs !== undefined ? { dragDurationMs } : {}),
       ...(point ? { point } : {}),
       ...(waitMs !== undefined ? { waitMs } : {}),
       ...(microBatch ? { microBatch } : {}),
@@ -1186,12 +1295,16 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
       }
       targetMode = t.mode;
     }
+    const targetUrl = cleanOptionalString(t.url, ACTION_CHAIN_MAX_URL_CHARS, "target.url");
+    if (targetUrl) validateSafeHttpUrl(targetUrl, "target.url");
     targetExtras = {
       ...(cleanOptionalString(t.appName, 120, "target.appName") ? { appName: String(t.appName).trim() } : {}),
       ...(cleanOptionalString(t.windowId, 120, "target.windowId") ? { windowId: String(t.windowId).trim() } : {}),
       ...(cleanOptionalString(t.displayId, 64, "target.displayId") ? { displayId: String(t.displayId).trim() } : {}),
+      ...(cleanOptionalString(t.target, 120, "target.target") ? { target: String(t.target).trim() } : {}),
       ...(cleanOptionalString(t.spaceId, 64, "target.spaceId") ? { spaceId: String(t.spaceId).trim() } : {}),
       ...(cleanOptionalString(t.page, 32, "target.page") ? { page: String(t.page).trim() } : {}),
+      ...(targetUrl ? { url: targetUrl } : {}),
     };
   }
 
@@ -1237,6 +1350,49 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
     "budgets.confEscalateFloor",
   );
 
+  let tacticalPlanner: ActionChainTacticalPlannerConfig | undefined;
+  if (obj.tacticalPlanner !== undefined && obj.tacticalPlanner !== null) {
+    if (typeof obj.tacticalPlanner !== "object" || Array.isArray(obj.tacticalPlanner)) {
+      throw new ActionChainValidationError("tacticalPlanner", "must be an object");
+    }
+    const tp = obj.tacticalPlanner as Record<string, unknown>;
+    if (tp.enabled !== undefined && typeof tp.enabled !== "boolean") {
+      throw new ActionChainValidationError("tacticalPlanner.enabled", "must be a boolean");
+    }
+    const tpBaseUrlRaw = cleanOptionalString(tp.baseUrl, ACTION_CHAIN_MAX_URL_CHARS, "tacticalPlanner.baseUrl");
+    const tpBaseUrl = tpBaseUrlRaw ? validateSafeHttpUrl(tpBaseUrlRaw, "tacticalPlanner.baseUrl") : undefined;
+    const tpModel = cleanOptionalString(tp.model, ACTION_CHAIN_MAX_MODEL_CHARS, "tacticalPlanner.model");
+    let tpApiKeyEnv: string | undefined;
+    if (tp.apiKeyEnv !== undefined && tp.apiKeyEnv !== null && String(tp.apiKeyEnv).trim() !== "") {
+      if (typeof tp.apiKeyEnv !== "string" || !VALID_ENV_NAME_RE.test(tp.apiKeyEnv.trim())) {
+        throw new ActionChainValidationError(
+          "tacticalPlanner.apiKeyEnv",
+          "must be an environment variable name (e.g. ACTION_CHAIN_LLM_API_KEY), never a raw secret",
+        );
+      }
+      tpApiKeyEnv = tp.apiKeyEnv.trim().slice(0, ACTION_CHAIN_MAX_ENV_NAME_CHARS);
+    }
+    const tpTimeoutMs =
+      tp.timeoutMs !== undefined
+        ? clampInt(
+            tp.timeoutMs,
+            ACTION_CHAIN_API_TIMEOUT_MS,
+            ACTION_CHAIN_MIN_API_TIMEOUT_MS,
+            ACTION_CHAIN_MAX_API_TIMEOUT_MS,
+            "tacticalPlanner.timeoutMs",
+          )
+        : undefined;
+    tacticalPlanner = {
+      enabled: tp.enabled !== false,
+      ...(tpBaseUrl ? { baseUrl: tpBaseUrl } : {}),
+      ...(tpModel ? { model: tpModel } : {}),
+      ...(tpApiKeyEnv ? { apiKeyEnv: tpApiKeyEnv } : {}),
+      ...(tpTimeoutMs !== undefined ? { timeoutMs: tpTimeoutMs } : {}),
+      ...(typeof tp.bypassProxy === "boolean" ? { bypassProxy: tp.bypassProxy } : {}),
+      ...(typeof tp.fallbackOnError === "boolean" ? { fallbackOnError: tp.fallbackOnError } : {}),
+    };
+  }
+
   const runId =
     cleanOptionalString(obj.runId, 64, "runId") ??
     `ac_${Date.now().toString(36)}_${Math.floor(performance.now() * 1000).toString(36)}`;
@@ -1271,6 +1427,7 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
     actions,
     target: { mode: targetMode, ...targetExtras },
     backend: { ...backend, apiTimeoutMs },
+    ...(tacticalPlanner ? { tacticalPlanner } : {}),
     budgets: { maxSteps, maxWallMs, apiTimeoutMs, confEscalateFloor },
   };
 }

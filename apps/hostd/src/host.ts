@@ -8541,10 +8541,13 @@ export class Host {
         const transientApiKey = typeof rawObj._apiKey === "string" ? rawObj._apiKey : undefined;
         delete rawObj._apiKey;
         const cleanParams = rawObj as unknown as typeof p;
+        const browserEngine =
+          cleanParams?.target?.mode === "browser" ? getResidentAiBrowserEngine() : undefined;
         const resolved = resolveLocalActionChainApiKey(cleanParams?.backend, { apiKey: transientApiKey });
         return await runHostActionChain(cleanParams, {
           capture: this.portal.capture,
           cuEngine,
+          browserEngine,
           apiKey: resolved.apiKey || undefined,
         });
       } catch (err) {
