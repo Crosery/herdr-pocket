@@ -68,7 +68,6 @@ import {
 } from "../../lib/hrpOptional";
 import {
   assistantStore,
-  discoverActionChainModels,
   loadAssistantSettings,
   probeActionChainBackend,
   resolveAssistantPlugins,
@@ -839,7 +838,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         },
       });
     }
-    toast(opts?.enable ? "已一键接入并启用行动链决策模型" : "已保存行动链决策模型参数");
+    toast(opts?.enable ? "已保存并启用行动链决策模型" : "已保存行动链决策模型参数");
   };
 
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
@@ -2716,7 +2715,6 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               setActionChainModalOpen(false);
             }}
             onSaveBackend={handleSaveActionChainBackend}
-            onDiscoverModels={() => discoverActionChainModels(selectedCuHostId || initialCuHostId || undefined)}
             onProbeBackend={(backend, apiKey) =>
               probeActionChainBackend({
                 deviceId: selectedCuHostId || initialCuHostId || undefined,

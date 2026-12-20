@@ -11,10 +11,11 @@ import {
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
+  applyActionChainProtocolSwitch,
   isNewerSemver,
   resolveActionChainPluginState,
   runActionChainBuiltInSelfCheck,
-  validateActionChainBackendDraft,
+  validateActionChainManualForm,
   type ActionChainSelfCheckResult,
   type AssistantPluginId,
   type AssistantWebhookTool,
@@ -205,6 +206,8 @@ export default function PluginsScreen() {
   const [acModel, setAcModel] = useState(initialAcDraft.model);
   const [acBaseUrl, setAcBaseUrl] = useState(initialAcDraft.baseUrl);
   const [acKeyEnv, setAcKeyEnv] = useState(initialAcDraft.apiKeyEnv);
+  const [acBypassProxy, setAcBypassProxy] = useState<boolean | undefined>(initialAcDraft.bypassProxy);
+  const [acSupportsImages, setAcSupportsImages] = useState<boolean | undefined>(initialAcDraft.supportsImages);
   const [acApiKey, setAcApiKey] = useState("");
   const [acError, setAcError] = useState<string | null>(null);
   const [acSaving, setAcSaving] = useState(false);
@@ -217,6 +220,8 @@ export default function PluginsScreen() {
     setAcModel(initialAcDraft.model);
     setAcBaseUrl(initialAcDraft.baseUrl);
     setAcKeyEnv(initialAcDraft.apiKeyEnv);
+    setAcBypassProxy(initialAcDraft.bypassProxy);
+    setAcSupportsImages(initialAcDraft.supportsImages);
     setAcError(null);
   }, [initialAcDraft]);
 
@@ -595,8 +600,16 @@ export default function PluginsScreen() {
   };
 
   const handleSaveActionChainBackend = async () => {
-    const validated = validateActionChainBackendDraft(
-      { provider: acProvider, model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+    const validated = validateActionChainManualForm(
+      {
+        provider: acProvider,
+        model: acModel,
+        baseUrl: acBaseUrl,
+        apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
+        bypassProxy: acBypassProxy,
+        supportsImages: acSupportsImages,
+      },
       actionChainBackend,
     );
     if (!validated.ok) {
@@ -626,9 +639,48 @@ export default function PluginsScreen() {
     }
   };
 
+  const handleClearActionChainApiKey = async () => {
+    const validated = validateActionChainManualForm(
+      {
+        provider: acProvider,
+        model: acModel,
+        baseUrl: acBaseUrl,
+        apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
+        bypassProxy: acBypassProxy,
+        supportsImages: acSupportsImages,
+      },
+      actionChainBackend,
+    );
+    setAcError(null);
+    setAcSaving(true);
+    try {
+      await updateActionChainSettings({
+        ...(validated.ok ? { actionChainBackend: validated.backend } : {}),
+        actionChainApiKey: null,
+      });
+      setAcApiKey("");
+      setToast("已清除云端加密同步的 API Key");
+    } catch (e) {
+      const msg = (e as Error).message || "清除密钥失败";
+      setAcError(msg);
+      setToast(msg);
+    } finally {
+      setAcSaving(false);
+    }
+  };
+
   const handleProbeActionChain = async () => {
-    const validated = validateActionChainBackendDraft(
-      { provider: acProvider, model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+    const validated = validateActionChainManualForm(
+      {
+        provider: acProvider,
+        model: acModel,
+        baseUrl: acBaseUrl,
+        apiKeyEnv: acKeyEnv,
+        localAuthSource: "",
+        bypassProxy: acBypassProxy,
+        supportsImages: acSupportsImages,
+      },
       actionChainBackend,
     );
     if (!validated.ok) {
@@ -1254,49 +1306,54 @@ export default function PluginsScreen() {
           </Card>
 
           <Card style={{ padding: space.md, gap: space.md }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>一键快速接入</Text>
-            <PocketChips>
-              {ACTION_CHAIN_QUICK_PRESETS.map((preset) => (
-                <PocketChip
-                  key={preset.id}
-                  label={preset.label}
-                  on={acProvider === preset.provider && (preset.model ? acModel === preset.model : true)}
-                  onPress={() => {
-                    setAcProvider(preset.provider);
-                    if (preset.model) setAcModel(preset.model);
-                    if (preset.baseUrl) setAcBaseUrl(preset.baseUrl);
-                    setAcKeyEnv(preset.apiKeyEnv);
-                    setAcError(null);
-                    setAcProbeNote(null);
-                    setToast(`已填入「${preset.label}」模板`);
-                  }}
-                />
-              ))}
-            </PocketChips>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>决策模型与协议设置</Text>
             <Field title="决策协议">
               <PocketChips>
-                {acProviders.map((opt) => (
+                {ACTION_CHAIN_QUICK_PRESETS.map((preset) => (
                   <PocketChip
-                    key={opt.value}
-                    label={opt.label}
-                    on={acProvider === opt.value}
+                    key={preset.id}
+                    label={preset.label}
+                    on={acProvider === preset.provider}
                     onPress={() => {
-                      setAcProvider(opt.value);
+                      const next = applyActionChainProtocolSwitch(
+                        { model: acModel, baseUrl: acBaseUrl, apiKeyEnv: acKeyEnv },
+                        preset,
+                      );
+                      setAcProvider(next.provider);
+                      setAcModel(next.model);
+                      setAcBaseUrl(next.baseUrl);
+                      setAcKeyEnv(next.apiKeyEnv);
+                      setAcBypassProxy(next.bypassProxy);
+                      setAcSupportsImages(next.supportsImages);
                       setAcError(null);
+                      setAcProbeNote(null);
                     }}
                   />
                 ))}
+                {acProviders
+                  .filter((opt) => !ACTION_CHAIN_QUICK_PRESETS.some((preset) => preset.provider === opt.value))
+                  .map((opt) => (
+                    <PocketChip
+                      key={opt.value}
+                      label={opt.label}
+                      on={acProvider === opt.value}
+                      onPress={() => {
+                        setAcProvider(opt.value);
+                        setAcError(null);
+                        setAcProbeNote(null);
+                      }}
+                    />
+                  ))}
               </PocketChips>
             </Field>
-            <Field title="决策模型名称" hint="可选；留空时使用中继或宿主机默认快决策模型">
+            <Field title="决策模型名称" hint="填写目标模型 ID；留空时使用服务端默认决策模型">
               <Input
                 value={acModel}
                 onChangeText={(v) => {
                   setAcModel(v);
                   setAcError(null);
                 }}
-                placeholder="例如 ui-decision-4b / gpt-4.1-mini"
+                placeholder="例如 gemini-decision-2 / gpt-4.1-mini"
                 autoCapitalize="none"
               />
             </Field>
@@ -1311,7 +1368,34 @@ export default function PluginsScreen() {
                 autoCapitalize="none"
               />
             </Field>
-            <Field title="凭据环境变量名（可选）" hint="仅保存大写环境变量名，严禁填写明文密钥">
+            <Field
+              title={actionChainHasApiKey ? `API Key（中继加密同步 · 已保存${actionChainKeyPreview ? ` ${actionChainKeyPreview}` : ""}）` : "API Key（中继加密同步）"}
+              hint="中继加密保存，多端自动同步，留空保持当前密钥"
+            >
+              <Input
+                value={acApiKey}
+                onChangeText={(v) => {
+                  setAcApiKey(v);
+                  setAcError(null);
+                }}
+                placeholder={actionChainHasApiKey ? "留空保持当前密钥，输入新值可覆盖" : "直接粘贴 API Key，留空时改用宿主机环境变量"}
+                autoCapitalize="none"
+                secureTextEntry
+              />
+              {actionChainHasApiKey ? (
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingTop: 4 }}>
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    disabled={acSaving || busyId === ACTION_CHAIN_PLUGIN_ID}
+                    onPress={() => void handleClearActionChainApiKey()}
+                  >
+                    <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 12 }}>清除密钥</Text>
+                  </PocketButton>
+                </View>
+              ) : null}
+            </Field>
+            <Field title="宿主机环境变量名（可选）" hint="仅保存大写环境变量名，严禁填写明文密钥">
               <Input
                 value={acKeyEnv}
                 onChangeText={(v) => {
@@ -1322,21 +1406,34 @@ export default function PluginsScreen() {
                 autoCapitalize="characters"
               />
             </Field>
-            <Field
-              title={actionChainHasApiKey ? `API Key（已加密保存${actionChainKeyPreview ? ` ${actionChainKeyPreview}` : ""}）` : "API Key（加密同步，可选）"}
-              hint="经中继加密保存并全端同步，不以明文回传"
-            >
-              <Input
-                value={acApiKey}
-                onChangeText={(v) => {
-                  setAcApiKey(v);
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>跳过本机代理直连</Text>
+                <Text style={{ fontSize: 11.5, color: p.muted }}>直连局域网或自建决策网关，不走系统代理</Text>
+              </View>
+              <Toggle
+                label="跳过本机代理直连"
+                value={Boolean(acBypassProxy)}
+                onChange={(v) => {
+                  setAcBypassProxy(v);
                   setAcError(null);
                 }}
-                placeholder={actionChainHasApiKey ? "留空保持原密钥，输入新值可覆盖" : "粘贴 API Key 或留空使用本机环境"}
-                autoCapitalize="none"
-                secureTextEntry
               />
-            </Field>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>发送屏幕图像帧</Text>
+                <Text style={{ fontSize: 11.5, color: p.muted }}>多模态决策模型可附带当前画面截图</Text>
+              </View>
+              <Toggle
+                label="发送屏幕图像帧"
+                value={Boolean(acSupportsImages)}
+                onChange={(v) => {
+                  setAcSupportsImages(v);
+                  setAcError(null);
+                }}
+              />
+            </View>
             {acError ? (
               <Text style={{ color: p.error, fontSize: 12.5 }}>{acError}</Text>
             ) : null}
