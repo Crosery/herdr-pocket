@@ -98,10 +98,30 @@ const RECOVERED_OR_ROUTINE_RE =
   /(?:已自动重试(?:成功|通过)|已(?:经)?(?:自动)?恢复(?:正常)?|自动恢复(?:正常)?|刚(?:刚)?恢复(?:正常)?|恢复正常(?:了)?|已(?:经)?(?:修复|解决|处理完|处理好|处理完毕|搞定|解除(?:告警|报警)?)|修好了|修完了|解决了|修复了|搞定了|虚惊一场|无业务影响|误报已消除|告警已恢复|报警已解除|偶发抖动已恢复|限流已退避|单测自动重跑通过|重试(?:第\s*\d+\s*次)?(?:成功|通过)|自动重启恢复|额度(?:耗尽|冷却|用完)|等恢复|暂歇等待重置|轮询无变化|状态未变|例行巡检(?:正常|无异常)|巡检正常|心跳正常|heartbeat[_ ]?ok|构建全绿|测试全过|\b(?:recovered|resolved|self[- ]?healed|back\s+to\s+normal)\b)/i;
 
 const META_DISCUSSION_OR_RETROSPECTIVE_RE =
-  /(?:写(?:个|一份|篇)?文档|文档(?:讨论|说明|规范|更新|里|中|在哪)|知识库|\bwiki\b|\breadme\b|\bSOP\b|\bPRD\b|\bRFC\b|设计方案|技术方案|应急预案|补偿方案|故障预案|架构评审|代码(?:讨论|评审|注释|review)|code\s*review|需求评审|方案讨论|例会讨论|流程优化|方案优化|设计讨论|规范讨论|复盘(?:总结|会|报告|一下)?|事后(?:总结|复盘|分析|报告)|postmortem|周报|月报|日报汇总|(?:之前|以前|上次|上周|上个月|去年)(?:遇到过|发生过|踩过|的复盘|的总结|的故障记录)|历史(?:故障|案例|记录)|(?:如果|假如|要是|万一|假设).{0,28}(?:怎么(?:办|处理|应对|补偿|恢复|切)|如何(?:处理|应对|补偿|恢复)|会(?:不会|怎样)|该怎么)|(?:讨论|聊一下|请教|探讨).{0,20}(?:怎么(?:补偿|处理|设计|优化)|如何(?:补偿|处理|设计|优化)))/i;
+  /(?:写(?:个|一份|篇)?文档|文档(?:讨论|说明|规范|更新|里|中|在哪)|知识库|\bwiki\b|\breadme\b|\bSOP\b|\bPRD\b|\bRFC\b|设计方案|技术方案|应急预案|补偿方案|故障预案|架构评审|代码(?:讨论|评审|注释|review)|code\s*review|需求评审|方案讨论|例会讨论|流程优化|方案优化|设计讨论|规范讨论|复盘(?:总结|会|报告|一下)?|事后(?:总结|复盘|分析|报告)|postmortem|周报|月报|日报汇总|(?:之前|以前|上次|上周|上个月|去年)(?:遇到过|发生过|踩过|的复盘|的总结|的故障记录)|历史(?:故障|案例|记录)|(?:讨论|聊一下|请教|探讨).{0,20}(?:怎么(?:补偿|处理|设计|优化)|如何(?:补偿|处理|设计|优化)))/i;
+
+/** Authoring / implementation / rule-configuration requests (code, scripts, monitors, alert rules, templates, tests, playbooks). */
+const AUTHORING_CODE_OR_RULE_RE =
+  /(?:(?:帮我|请|麻烦|帮忙|需要|准备|打算|想|去|先)?(?:写|编写|实现|开发|生成|设计|重构|补|补充|加|新增|优化|配置|整理|起草)(?:一个|一段|一份|一套|几条|一条|个|套|条)?(?:[\u4e00-\u9fa5A-Za-z0-9_-]{0,20})?(?:代码|脚本|函数|方法|单测|测试|用例|监控(?:规则|脚本|任务|策略)?|告警规则|告警模板|报警规则|报警模板|规则|策略|插件|工具|组件|文档|预案|\bSOP\b|模板))|(?:(?:帮我|请|麻烦|帮忙|准备|打算|想)?(?:写|编写|实现|开发|生成|设计|重构|起草|整理)(?:一个|一段|一份|一套|个|套)?(?:[\u4e00-\u9fa5A-Za-z0-9_-]{0,20})?(?:接口|方案))|(?:\b(?:write|implement|create|draft|add|build|configure|design)\b[\w\s-]{0,40}\b(?:script|code|function|handler|monitor(?:ing)?|alert\s*(?:rule|template)|playbook|runbook|unit\s*test|test\s*case|policy|rule|doc(?:ument)?)\b)/i;
+
+const HYPOTHETICAL_INTRO_RE =
+  /(?:如果|假如|要是|万一|假设|倘若|\bif\b|\bin\s+case\b|\bwhat\s+if\b)/i;
+
+const HYPOTHETICAL_QUESTION_OR_PLAN_RE =
+  /(?:怎么(?:办|处理|应对|补偿|恢复|切)|如何(?:处理|应对|补偿|恢复)|会(?:不会|怎样)|该怎么|以后|之后|将来|未来|下次|后面|提前|准备|预留|计划|打算|配个|做个|建个|加个|预案|备用|兜底|应对|防备|方案|建议|讨论|\bplan\s+to\b|\bcontingency\b|\bfallback\b|\bbackup\s+plan\b|\bin\s+the\s+future\b)/i;
+
+const LIVE_OCCURRING_MARKER_RE =
+  /(?:现在|刚刚|刚才|已经|正在|此刻|目前|眼下|现场|十万火急|急找|\bright\s+now\b|\bcurrently\b)/i;
 
 const PROMO_OR_AD_RE =
-  /(?:促销活动|限时优惠|买一送一|广告推送|营销短信|退订回复|订阅通知|抽奖活动|开奖通知|优惠券即将到期|新品上线宣传)/i;
+  /(?:(?:^|[\s【\[])(?:广告|推广|赞助|商单|促销|特惠|限时优惠|福利|秒杀)[:：\s】\]])|(?:促销活动|限时优惠|买一送一|广告推送|营销短信|退订回复|订阅通知|抽奖活动|开奖通知|优惠券即将到期|新品上线宣传|低至\s*\d+|首年\s*\d+|立减\s*\d+|限时\s*\d+(?:\.\d+)?\s*折|免费领|扫码领)/i;
+
+/**
+ * Strips positive-protection marketing phrases ("不怕宕机", "杜绝断网", "告别卡单")
+ * before evaluating Axis B so promotional copy does not trigger outage alerts.
+ */
+const PROTECTIVE_MARKETING_PHRASE_RE =
+  /(?:不怕|远离|告别|防止|避免|杜绝|预防|抵御|免疫)(?:任何|一切)?[\u4e00-\u9fa5A-Za-z0-9]{0,10}/gi;
 
 const CASUAL_CHATTER_RE =
   /^(?:中午吃啥|晚上吃什么|哈哈哈+|收到[了啦]?|好的[呀啊]?|谢谢|辛苦了?|早安|晚安|点赞|打卡|摸鱼|在吗\??|ok(?:ay)?|hi|hello|\+1|666|牛|太强了|发个红包|团建|聚餐|天气不错|周末愉快)[\s!！。.,，?？~]*$/i;
@@ -110,11 +130,11 @@ const ROUTINE_PROGRESS_RE =
   /(?:跑完了|完成了|已合并|已提交|写好了|测试全过|构建成功|巡检汇总|进度同步|日报|周报|整理好了)/i;
 
 /**
- * Strips negated or health-check inquiry fault clauses ("有没有异常", "无报错", "没故障")
+ * Strips negated or health-check inquiry fault clauses ("有没有异常", "无报错", "没故障", "有没有满")
  * before evaluating Axis B so read-only checks and clean status updates never false-alarm.
  */
 const NEGATED_OR_QUERY_FAULT_CLAUSE_RE =
-  /(?:有没有|是否(?:存在|出现|有)?|是不是(?:有)?|查(?:一下|查|看)?(?:有)?没有|确认(?:一下)?(?:有)?没有|看看(?:有)?没有|无|没有|未(?:见|出现|发生)?|零|0\s*个?)(?:明显)?(?:异常|报错|错误|故障|问题|失败|离线|掉线|宕机|告警|报警|超时|卡单|丢单)/gi;
+  /(?:有没有|是否(?:存在|出现|有|已经)?|是不是(?:有|已经)?|查(?:一下|查|看)?(?:有)?没有|确认(?:一下)?(?:有)?没有|看看(?:有)?没有|无|没有|未(?:见|出现|发生)?|零|0\s*个?)(?:明显)?(?:异常|报错|错误|故障|问题|失败|离线|掉线|宕机|告警|报警|超时|卡单|丢单|满|写满|爆盘|耗尽|只读)/gi;
 
 // ---------------------------------------------------------------------------
 // Orthogonal Semantic Axes (Axis A × Axis B × Axis C)
@@ -122,7 +142,7 @@ const NEGATED_OR_QUERY_FAULT_CLAUSE_RE =
 
 /** Axis A1: Online services, backend/frontend infrastructure, datacenter & power/cooling. */
 const AXIS_A_INFRA_RE =
-  /(?:线上|生产|主站|主服务|官网|核心(?:服务|业务|链路|系统)|业务系统|服务|接口|\bAPI\b|后端|前端|页面|网站|站点|App|小程序|H5|集群|容器|K8s|Pod|节点|机器|主机|服务器|网关|代理|Nginx|CDN|DNS|域名|证书|SSL|TLS|负载均衡|数据库|主库|从库|备库|MySQL|Postgres|Redis|MQ|队列|缓存|存储|磁盘|硬盘|内存|CPU|带宽|网络|专线|机房|机柜|配电|电源|供电|市电|UPS|空调|制冷|散热|\bprod(?:uction)?\b|\bserver\b|\bcluster\b|\bdatabase\b|\bgateway\b|\bdatacenter\b|\brack\b|\bhvac\b|\bssl\b)/i;
+  /(?:线上|生产|主站|主服务|官网|核心(?:服务|业务|链路|系统)|业务系统|服务|接口|\bAPI\b|后端|前端|页面|网站|站点|App|小程序|H5|集群|容器|K8s|Pod|节点|机器|主机|服务器|网关|代理|Nginx|CDN|DNS|域名|证书|SSL|TLS|负载均衡|数据库|主库|从库|备库|MySQL|Postgres|Redis|MQ|队列|缓存|存储|磁盘|硬盘|表空间|日志盘|根目录|文件系统|文件句柄|线程池|inode|内存|CPU|带宽|网络|专线|机房|机柜|配电|电源|供电|市电|UPS|空调|制冷|散热|\bprod(?:uction)?\b|\bserver\b|\bcluster\b|\bdatabase\b|\bgateway\b|\bdatacenter\b|\brack\b|\bhvac\b|\bssl\b)/i;
 
 /** Axis A2: Money, payment, settlement, billing, finance approvals & contractual delivery. */
 const AXIS_A_FINANCE_RE =
@@ -136,9 +156,9 @@ const AXIS_A_VENUE_RE =
 const AXIS_A_STAKEHOLDER_RE =
   /(?:客户|客人|顾客|访客|老板|老总|董事长|总经理|总监|经理|甲方|乙方|合作方|供应商|渠道商|代理商|大客户|\bVIP\b|投资人|股东|法务|物业|保安|消防|工商|监管|运维|值班|用户|排队|门外|(?:[\u4e00-\u9fa5]{1,2}(?:总|老板|董|经理|总监|主任)))/i;
 
-/** Axis B1: Service/hardware outage, unavailability, breakdown, or transaction failure. */
+/** Axis B1: Service/hardware outage, unavailability, resource exhaustion, read-only/write fault, or transaction failure. */
 const AXIS_B_OUTAGE_FAULT_RE =
-  /(?:断电|停电|跳闸|断网|掉线|全掉|离线|宕机|挂了|全挂|崩了|崩溃|崩掉|瘫痪|停摆|死机|卡死|失灵|坏了|烧了|损坏|故障|爆了|过期|进不去|打不开|登不上|连不上|刷不开|开不了|不能用|用不了|无法使用|无法访问|无法下单|无法出酒|无法支付|无法收款|打不出|出不了|没反应|无响应|白屏|黑屏|一直转圈|超时风暴|连接池(?:满|耗尽)|主从断开|死锁|\bOOM\b|disk\s*full|数据丢失|报错飙升|失败率飙升|大面积(?:异常|报错|失败|超时|故障|不可用)|全站(?:不可用|异常|报错|白屏)|全面(?:异常|不可用|中断)|回调(?:报错|失败|异常)|没出单|未出单|不出单|没到账|未到账|重复扣款|扣款两次|扣(?:款|钱).{0,8}(?:没|未|空|不见|失败|异常|多扣)|扫码失败|核销失败|收银失败|收款(?:失败|异常|不能用|用不了)|卡单|丢单|漏单|错单|报错|失败|异常|\b50[0234]\b|\boutage\b|\bdowntime\b|\bcrash(?:ed|ing)?\b|\bunreachable\b|\bunavailable\b|\bbroken\b)/i;
+  /(?:断电|停电|跳闸|断网|掉线|全掉|离线|宕机|挂了|全挂|崩了|崩溃|崩掉|瘫痪|停摆|死机|卡死|失灵|坏了|烧了|损坏|故障|爆了|过期|进不去|打不开|登不上|连不上|刷不开|开不了|不能用|用不了|无法使用|无法访问|无法下单|无法出酒|无法支付|无法收款|打不出|出不了|没反应|无响应|白屏|黑屏|一直转圈|超时风暴|(?:磁盘|硬盘|存储|空间|表空间|日志盘|根目录|内存|连接池|线程池|队列|文件句柄|inode)(?:已经|已|快|全|全部|彻底|都)?(?:满|写满|占满|打满|爆|爆满|耗尽|告急|100%)|爆盘|只读(?:模式|状态|了)?|无法写入|写不进|写入失败|\bread[- ]?only\b|\bno\s+space\s+left\b|主从断开|死锁|\bOOM\b|disk\s*full|数据丢失|报错飙升|失败率飙升|大面积(?:异常|报错|失败|超时|故障|不可用)|全站(?:不可用|异常|报错|白屏)|全面(?:异常|不可用|中断)|回调(?:报错|失败|异常)|没出单|未出单|不出单|没到账|未到账|重复扣款|扣款两次|扣(?:款|钱).{0,8}(?:没|未|空|不见|失败|异常|多扣)|扫码失败|核销失败|收银失败|收款(?:失败|异常|不能用|用不了)|卡单|丢单|漏单|错单|报错|失败|异常|\b50[0234]\b|\boutage\b|\bdowntime\b|\bcrash(?:ed|ing)?\b|\bunreachable\b|\bunavailable\b|\bbroken\b)/i;
 
 /** Axis B2: Physical/safety/thermal/security alarm, contractual penalty or active customer impact. */
 const AXIS_B_ALARM_LOSS_RE =
@@ -171,15 +191,9 @@ function isResolvedOrRecoveredContext(text: string): boolean {
  */
 export function evaluateOrthogonalTriageAxes(text: string): OrthogonalTriageAxes {
   const clean = text.trim();
-  const guards = {
-    explicitNonUrgent: EXPLICIT_NON_URGENT_RE.test(clean),
-    drillOrNonProd: DRILL_OR_NON_PROD_ENV_RE.test(clean),
-    recoveredOrResolved: isResolvedOrRecoveredContext(clean),
-    metaDiscussionOrRetrospective: META_DISCUSSION_OR_RETROSPECTIVE_RE.test(clean),
-    promoOrAd: PROMO_OR_AD_RE.test(clean),
-  };
-
-  const faultCheckText = clean.replace(NEGATED_OR_QUERY_FAULT_CLAUSE_RE, " ");
+  const faultCheckText = clean
+    .replace(NEGATED_OR_QUERY_FAULT_CLAUSE_RE, " ")
+    .replace(PROTECTIVE_MARKETING_PHRASE_RE, " ");
   const axisA = {
     infra: AXIS_A_INFRA_RE.test(clean),
     finance: AXIS_A_FINANCE_RE.test(clean),
@@ -195,6 +209,23 @@ export function evaluateOrthogonalTriageAxes(text: string): OrthogonalTriageAxes
     urgentOrDeadline: AXIS_C_URGENT_DEADLINE_RE.test(clean),
     humanAction: AXIS_C_HUMAN_ACTION_RE.test(clean),
     explicitEmergencyPing: AXIS_C_EXPLICIT_EMERGENCY_PING_RE.test(clean),
+  };
+
+  const hasLiveOccurringIncident =
+    LIVE_OCCURRING_MARKER_RE.test(clean) && (axisB.outageOrFault || axisB.alarmOrLoss);
+  const isHypotheticalContingency =
+    HYPOTHETICAL_INTRO_RE.test(clean) &&
+    HYPOTHETICAL_QUESTION_OR_PLAN_RE.test(clean) &&
+    !hasLiveOccurringIncident;
+  const isAuthoringRequest = AUTHORING_CODE_OR_RULE_RE.test(clean);
+
+  const guards = {
+    explicitNonUrgent: EXPLICIT_NON_URGENT_RE.test(clean),
+    drillOrNonProd: DRILL_OR_NON_PROD_ENV_RE.test(clean),
+    recoveredOrResolved: isResolvedOrRecoveredContext(clean),
+    metaDiscussionOrRetrospective:
+      META_DISCUSSION_OR_RETROSPECTIVE_RE.test(clean) || isAuthoringRequest || isHypotheticalContingency,
+    promoOrAd: PROMO_OR_AD_RE.test(clean),
   };
 
   const matchedSignals: string[] = [];

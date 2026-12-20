@@ -1079,6 +1079,15 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
       "甲方老李连发三条微信催报价，说四点前必须给准信",
       "刚才门店微信收款不能用了，排了十几个客人，跟上周一样！",
       "Production database unreachable, customers getting 503 right now",
+      // Chinese resource exhaustion / disk-full / read-only / write-failure lexical class
+      "生产数据库磁盘写满变成只读了，业务完全无法写入",
+      "线上日志盘爆盘100%，订单服务写不进去了",
+      "主库文件系统进入 read-only 模式，写入失败",
+      "根目录空间耗尽报 no space left，容器全挂",
+      "文件句柄耗尽，网关连接池全部打满",
+      // Live emergencies containing protective or hypothetical words MUST still escalate (no false suppression)
+      "现在机房断电了，服务器马上全掉线，万一 UPS 撑不住得立刻切备用线路！",
+      "机房空调坏了机柜温度报警，赶紧迁负载防止宕机",
     ];
     for (const text of unseenUrgentCases) {
       const verdict = classifyTriageEvent({
@@ -1107,6 +1116,23 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
       "帮我核对一下今天线上支付回调有没有报错",
       "刚才把酒馆门禁刷卡模块的代码注释补好了，测试全绿",
       "限时优惠促销活动：今晚精酿买一送一",
+      // 1. Coding / scripting / monitoring-rule / alert-template authoring requests (0% FP)
+      "帮我写一个检测机房断电和服务器宕机的监控脚本",
+      "我现在想写一个监听数据库磁盘写满变只读自动告警的脚本",
+      "请帮我配置一条机房空调高温报警的告警规则模板",
+      "帮我实现一个支付回调报错自动重试补偿的接口和单测用例",
+      "write a monitoring script and alert rule for disk full read-only failures",
+      // 2. Generic ads / promos + protective marketing claims (0% FP)
+      "【广告】企业云服务器首年 99 元，高可用集群不怕宕机、杜绝断网，限时 3 折扫码领券！",
+      "[推广] 智能收银 POS 机免费领，告别卡单漏单，立减 200",
+      "云数据库特惠：低至 19 元/月，防止数据丢失、远离 500 崩溃",
+      "新一代智能酒柜硬件升级，彻底告别断网和卡单，远离温度报警",
+      // 3. Declarative future hypothetical / contingency planning without question marks (0% FP)
+      "万一以后机房断电或者服务器宕机，我们提前做个异地容灾备用方案。",
+      "假如后面门店微信收款不能用，打算提前配个备用收款码兜底。",
+      "要是下次客户在门外刷不开锁，建议提前预留个临时密码应对。",
+      // 4. Health-check query on disk exhaustion (0% FP)
+      "帮我查一下服务器磁盘空间有没有满",
     ];
     for (const text of highConfusionNegatives) {
       const verdict = classifyTriageEvent({
