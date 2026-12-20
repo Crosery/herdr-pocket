@@ -45,8 +45,12 @@ import { WebSocket } from "ws";
 import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  SILENT_USAGE_SAMPLE_LIMIT,
+  SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
+  rankHarnessesByUsage,
   type AcpPromptImageBlock,
+  type OnboardingUsageSample,
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
@@ -797,6 +801,40 @@ export class Host {
     } catch {
       return homedir();
     }
+  }
+  /**
+   * Silently gathers recent local session history + live non-shell agents to rank ready
+   * onboarding engines by familiarity. Bounded by `SILENT_USAGE_SAMPLE_TIMEOUT_MS` so
+   * discovery never blocks when local history indexing is offline.
+   */
+  private async collectSilentEngineUsageSamples(): Promise<OnboardingUsageSample[]> {
+    const samples: OnboardingUsageSample[] = [];
+    for (const agent of this.agents) {
+      if (!agent || agent.isShell || agent.exitedToShell) continue;
+      if (agent.harness?.trim()) {
+        samples.push({ harness: agent.harness, updatedAt: agent.updatedAt });
+      }
+    }
+    if (!this.sources.includes("uniflo")) return samples;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const historyPromise = this.uniflo.list(undefined, SILENT_USAGE_SAMPLE_LIMIT).catch(() => []);
+      const timeoutPromise = new Promise<never[]>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout([]), SILENT_USAGE_SAMPLE_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const recent = await Promise.race([historyPromise, timeoutPromise]);
+      for (const session of recent) {
+        if (session?.harness?.trim()) {
+          samples.push({ harness: session.harness, updatedAt: session.updatedAt });
+        }
+      }
+    } catch {
+      // Best-effort silent signal only.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return samples;
   }
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
@@ -8404,13 +8442,16 @@ export class Host {
     },
     "acp.harnesses": async (p) => {
       const refresh = p?.refresh === true;
-      const harnesses = await this.acpRunner.discoverAcpHarnesses({
-        cwd: this.ensureAssistantHome(),
-        refresh,
-        staleWhileRevalidate: !refresh,
-        fastScan: !refresh,
-      });
-      return { harnesses };
+      const [harnesses, silentSamples] = await Promise.all([
+        this.acpRunner.discoverAcpHarnesses({
+          cwd: this.ensureAssistantHome(),
+          refresh,
+          staleWhileRevalidate: !refresh,
+          fastScan: !refresh,
+        }),
+        this.collectSilentEngineUsageSamples(),
+      ]);
+      return { harnesses: rankHarnessesByUsage(harnesses, silentSamples) };
     },
     "acp.models": async (p) => {
       const harness = typeof p?.harness === "string" ? p.harness.trim() : "";

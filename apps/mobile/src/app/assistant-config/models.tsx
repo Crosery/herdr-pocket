@@ -31,7 +31,7 @@ import {
   type ProviderView,
 } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, PageBackground, SectionHeader } from "../../components/ui";
-import { Row, RowDivider } from "../../components/rows";
+import { Row, RowDivider, Toggle } from "../../components/rows";
 import { ConfigSnackbar, ConfirmDialog, LoadState, Note, Pill, WarningCard } from "../../components/configParts";
 import { PocketButton, PocketSpinner, RowAction } from "../../components/pocket";
 import { AddModelSheet } from "../../components/AddModelSheet";
@@ -647,6 +647,44 @@ export default function ModelsScreen() {
               </View>
             );
           })()}
+          <RowDivider />
+          <Row
+            icon="swap-horizontal-circle-outline"
+            title="自动容灾切换（Auto）"
+            sub={
+              (typeof config.autoFailover === "boolean"
+                ? config.autoFailover
+                : config.acp?.fallbackToModel !== false)
+                ? "主引擎额度不足或离线时自动切换可用备用"
+                : "已关闭，仅使用当前所选引擎"
+            }
+            right={
+              <Toggle
+                label="自动容灾切换"
+                value={
+                  typeof config.autoFailover === "boolean"
+                    ? config.autoFailover
+                    : config.acp?.fallbackToModel !== false
+                }
+                onChange={(nextOn) =>
+                  void (async () => {
+                    setBusy(true);
+                    try {
+                      await changeConfig({
+                        autoFailover: nextOn,
+                        ...(config.acp ? { acp: { ...config.acp, fallbackToModel: nextOn } } : {}),
+                      });
+                      setToast({ text: nextOn ? "已开启自动容灾切换" : "已关闭自动容灾切换" });
+                    } catch (e) {
+                      setToast({ text: (e as Error).message });
+                    } finally {
+                      setBusy(false);
+                    }
+                  })()
+                }
+              />
+            }
+          />
           <RowDivider />
           <Row
             icon="auto-fix"

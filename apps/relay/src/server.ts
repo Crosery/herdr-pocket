@@ -514,6 +514,7 @@ export class Relay {
       llm: this.buildLlm(),
       subLlm: this.buildSubLlm(),
       executionMode: this.eff.executionMode,
+      autoFailover: this.eff.autoFailover,
       acp: this.eff.acp,
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
@@ -530,6 +531,7 @@ export class Relay {
         log: this.log,
         event: (e) => this.events.record(e),
         logs: (q) => this.events.query(q),
+        acpHarnesses: (deviceId) => this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses,
       },
     });
     this.assistant.onNotice((notice) => {
@@ -679,7 +681,9 @@ export class Relay {
   private buildLlm(): Llm | undefined {
     if (this.opts.llm) return this.opts.llm;
     const e = this.eff;
-    const targets = [...e.targets, ...(e.fallbackTargets ?? [])];
+    const targets = e.autoFailover === false
+      ? e.targets.slice(0, 1)
+      : [...e.targets, ...(e.fallbackTargets ?? [])];
     return targets.length
       ? makeLlm({ targets, firstByteMs: e.firstByteMs, log: (m) => this.events.record({ kind: "model", level: /fail|error|refus/i.test(m) ? "warn" : "info", msg: m }) })
       : undefined;
@@ -724,6 +728,7 @@ export class Relay {
       llm: this.buildLlm(),
       subLlm: this.buildSubLlm(),
       executionMode: this.eff.executionMode,
+      autoFailover: this.eff.autoFailover,
       acp: this.eff.acp,
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
@@ -2384,6 +2389,7 @@ export class Relay {
       const hasAvatarId = Object.hasOwn(body, "avatarId");
       const hasLiveAvatarDiyEnabled = Object.hasOwn(body, "liveAvatarDiyEnabled");
       const hasLiveAvatarRig = Object.hasOwn(body, "liveAvatarRig");
+      const hasAutoFailover = Object.hasOwn(body, "autoFailover");
       const normalizedName = hasName ? normalizeSyncedAssistantCustomName(body.name) : undefined;
       if (hasName && normalizedName === undefined) {
         sendError(res, 400, "bad_request", "name 需要是字符串");
@@ -2396,6 +2402,10 @@ export class Relay {
       }
       if (hasLiveAvatarDiyEnabled && typeof body.liveAvatarDiyEnabled !== "boolean") {
         sendError(res, 400, "bad_request", "liveAvatarDiyEnabled 需要是布尔值");
+        return;
+      }
+      if (hasAutoFailover && typeof body.autoFailover !== "boolean") {
+        sendError(res, 400, "bad_request", "autoFailover 需要是布尔值");
         return;
       }
       let normalizedLiveAvatarRig: import("@herdr-pocket/protocol").LiveAvatarRigConfigV1 | null | undefined;
@@ -2418,6 +2428,7 @@ export class Relay {
         onboardingCompleted: true,
         ...(hasName && normalizedName ? { name: normalizedName } : {}),
         ...(body.executionMode === "model" || body.executionMode === "acp" ? { executionMode: body.executionMode } : {}),
+        ...(hasAutoFailover ? { autoFailover: body.autoFailover as boolean } : {}),
         ...(body.acp && typeof body.acp === "object" ? { acp: body.acp as AssistantConfigChange["acp"] } : {}),
         ...(body.subAssistant && typeof body.subAssistant === "object"
           ? { subAssistant: body.subAssistant as AssistantConfigChange["subAssistant"] }

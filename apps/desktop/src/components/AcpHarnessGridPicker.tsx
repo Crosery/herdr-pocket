@@ -298,7 +298,10 @@ export function AssistantReplyEnginePanel({
       model: nextCfg.acp?.model,
       effort: nextCfg.acp?.effort,
       fallbacks: [...(nextCfg.acp?.fallbacks ?? [])],
-      fallbackToModel: nextCfg.acp?.fallbackToModel !== false,
+      fallbackToModel:
+        typeof nextCfg.autoFailover === "boolean"
+          ? nextCfg.autoFailover
+          : nextCfg.acp?.fallbackToModel !== false,
       permissionMode:
         nextCfg.acp?.permissionMode === "ask"
           ? "ask"
@@ -401,6 +404,7 @@ export function AssistantReplyEnginePanel({
         const saved = await saveAssistantConfigWithRevRetry((latest) => ({
           rev: latest.rev,
           executionMode: nextMode,
+          autoFailover: nextAcp.fallbackToModel !== false,
           acp: {
             ...nextAcp,
             model: nextAcp.model?.trim() ?? "",
@@ -701,13 +705,13 @@ export function AssistantReplyEnginePanel({
                   <Cpu size={14.5} />
                 </span>
                 <div className="v3-inset-text">
-                  <span className="v3-inset-title">电脑离线时改用 API 模型</span>
-                  <span className="v3-inset-detail">电脑合盖或断网时自动换用已设的接口模型</span>
+                  <span className="v3-inset-title">自动容灾切换</span>
+                  <span className="v3-inset-detail">主引擎额度不足或离线时自动切换可用备用</span>
                 </div>
                 <div className="v3-inset-end">
                   <PocketSwitch
                     checked={acp.fallbackToModel !== false}
-                    label="电脑离线时改用 API 模型"
+                    label="自动容灾切换"
                     onCheckedChange={(v) => {
                       const nextAcp = { ...acp, fallbackToModel: v };
                       setAcp(nextAcp);
@@ -818,6 +822,26 @@ export function AssistantReplyEnginePanel({
                   </PocketButton>
                 </div>
               ) : null}
+            </div>
+            <div className="v3-inset-row" data-row-icon="">
+              <span className="v3-inset-ic">
+                <Cpu size={14.5} />
+              </span>
+              <div className="v3-inset-text">
+                <span className="v3-inset-title">自动容灾切换</span>
+                <span className="v3-inset-detail">主引擎额度不足或离线时自动切换可用备用</span>
+              </div>
+              <div className="v3-inset-end">
+                <PocketSwitch
+                  checked={acp.fallbackToModel !== false}
+                  label="自动容灾切换"
+                  onCheckedChange={(v) => {
+                    const nextAcp = { ...acp, fallbackToModel: v };
+                    setAcp(nextAcp);
+                    void persistPatch(mode, nextAcp, subCfg);
+                  }}
+                />
+              </div>
             </div>
           </div>
         )}

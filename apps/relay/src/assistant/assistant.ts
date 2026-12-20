@@ -19,6 +19,7 @@ import {
   HERDR_COMMANDS,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
+  buildAutoFailoverCandidates,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
@@ -30,6 +31,7 @@ import {
   noticeIdentity,
   sanitizeAssistantBusyLabel,
   sanitizeDecisionBackendConfig,
+  type AcpHarnessInfoView,
   type ActionChainDiscoveredModel,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
@@ -253,6 +255,8 @@ export interface AssistantHost {
   event?(e: EventInput): void;
   /** Reads the event log, for the `read_logs` tool. */
   logs?(q: EventQuery): LogEntry[];
+  /** Optional cached probed local engines for automatic backup failover selection. */
+  acpHarnesses?(deviceId: string): readonly AcpHarnessInfoView[] | undefined;
 }
 
 export interface AssistantOptions {
@@ -276,6 +280,7 @@ export interface AssistantOptions {
   /** Optional dedicated background sub-assistant ("从助理") model client. */
   subLlm?: Llm;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
@@ -963,6 +968,7 @@ export class Assistant {
   private voices = new Set<VoiceSink>();
   private pendingPluginConfirms = new Map<string, number>();
   private executionMode: AssistantExecutionMode;
+  private autoFailover: boolean;
   private acpConfig?: AssistantAcpConfig;
   private readonly acpStreams = new Map<
     string,
@@ -994,6 +1000,7 @@ export class Assistant {
     this.llm = opts.llm;
     this.subLlm = opts.subLlm;
     this.executionMode = opts.executionMode === "acp" ? "acp" : "model";
+    this.autoFailover = opts.autoFailover !== false;
     this.acpConfig = opts.acp;
     this.subAssistantConfig = opts.subAssistant;
     this.connectors = opts.connectors ?? [];
@@ -1023,6 +1030,7 @@ export class Assistant {
     name: string;
     voice: boolean;
     executionMode?: AssistantExecutionMode;
+    autoFailover?: boolean;
     acp?: AssistantAcpConfig;
     subAssistant?: AssistantSubAssistantConfig;
     connectors?: AssistantConnectorConfig[];
@@ -1030,6 +1038,9 @@ export class Assistant {
     this.llm = m.llm;
     this.subLlm = m.subLlm;
     this.name = m.name;
+    if (typeof m.autoFailover === "boolean") {
+      this.autoFailover = m.autoFailover;
+    }
     if (m.executionMode) {
       if (m.executionMode !== this.executionMode) {
         this.statefulAcpSessions.clear();
@@ -1137,6 +1148,13 @@ export class Assistant {
             this.statefulAcpSessions.add(`${deviceId}:${sk}:${harness}`);
           },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
+      isAutoFailoverEnabled: () => this.autoFailover,
+      resolveAutoFallbacks: (deviceId, primaryHarness) =>
+        buildAutoFailoverCandidates({
+          primaryHarness,
+          harnesses: this.host.acpHarnesses?.(deviceId) ?? [],
+          autoFailover: this.autoFailover,
+        }),
       fallbackLlm: opts?.fallbackLlm !== undefined ? opts.fallbackLlm : this.llm,
       onBusy: opts?.onBusy,
       onAcpSteps: opts?.onAcpSteps,

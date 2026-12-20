@@ -83,6 +83,7 @@ export interface AcpHarnessInfo {
   authRequired?: boolean;
   probeStatus?: AcpProbeStatus;
   probeError?: AcpFailureReason;
+  recommended?: boolean;
 }
 
 export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [

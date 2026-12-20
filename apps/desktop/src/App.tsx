@@ -292,10 +292,23 @@ function PocketAppShell() {
   const [tutorialGraceElapsed, setTutorialGraceElapsed] = useState(false);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
+  const prevMobileLayoutRef = useRef(mobileLayout);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const selectedAgentRef = useRef(selectedAgent);
   selectedAgentRef.current = selectedAgent;
+
+  // Preserve active Assistant view (and open onboarding modal) when resizing across the 860px layout breakpoint.
+  useEffect(() => {
+    const prev = prevMobileLayoutRef.current;
+    prevMobileLayoutRef.current = mobileLayout;
+    if (prev === mobileLayout) return;
+    if (mobileLayout && workbenchMode === "assistant") {
+      setTab("assistant");
+    } else if (!mobileLayout && tabRef.current === "assistant") {
+      setWorkbenchMode("assistant", { sync: false });
+    }
+  }, [mobileLayout, workbenchMode]);
 
   // Give the relay up to 1200ms after boot to send welcome.tutorialStatus so cleared-cache returning users never flash the tutorial.
   useEffect(() => {

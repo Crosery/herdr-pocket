@@ -4,6 +4,7 @@ import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
   formatUserModelDisplayName,
+  type AcpFallbackCandidate,
   type AcpPromptImageBlock,
   type AcpPromptStreamEvent,
   type AssistantAcpConfig,
@@ -641,6 +642,10 @@ export interface AcpBackedLlmDeps {
   markStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
   /** Verified sender-device context injected on round 0 so stateful ACP sessions always know the exact sender device. */
   senderDeviceContext?: string;
+  /** Returns whether automatic failover across backup engines & cloud models is enabled (defaults to true). */
+  isAutoFailoverEnabled?: () => boolean;
+  /** Resolves automatic backup local engines when Auto failover is ON and explicit fallbacks are empty. */
+  resolveAutoFallbacks?: (hostDeviceId: string, primaryHarness: string) => readonly AcpFallbackCandidate[];
   fallbackLlm?: Llm;
   onBusy?: (label: string) => void;
   onAcpSteps?: (steps: string[]) => void;
@@ -661,8 +666,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     }
 
     const cfg = deps.getAcpConfig();
+    const autoFailoverOn = deps.isAutoFailoverEnabled ? deps.isAutoFailoverEnabled() : true;
+    const allowModelFallback = autoFailoverOn && cfg?.fallbackToModel !== false;
     if (!cfg?.harness) {
-      if (deps.fallbackLlm) {
+      if (allowModelFallback && deps.fallbackLlm) {
         fellBackToHttpLlm = true;
         return deps.fallbackLlm(req);
       }
@@ -686,9 +693,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     if (!hostDev) {
       deps.onEvent?.(
         "warn",
-        `ACP host unavailable; ${cfg.fallbackToModel !== false && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
+        `ACP host unavailable; ${allowModelFallback && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
       );
-      if (cfg.fallbackToModel !== false && deps.fallbackLlm) {
+      if (allowModelFallback && deps.fallbackLlm) {
         fellBackToHttpLlm = true;
         const fallbackRes = await deps.fallbackLlm(req);
         emitFallbackNotice(`本地电脑离线（${cfg.harness} 不可用）`, fallbackRes.model);
@@ -787,6 +794,11 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
     let res: RpcResult<"acp.prompt">;
+    const effectiveFallbacks: AcpFallbackCandidate[] = !autoFailoverOn
+      ? []
+      : cfg.fallbacks?.length
+        ? cfg.fallbacks
+        : [...(deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness) ?? [])];
     try {
       const promptPromise = deps.callAcpPrompt(
         hostDev.id,
@@ -799,8 +811,8 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           harness: cfg.harness,
           model: cfg.model ?? "",
           effort: cfg.effort ?? "",
-          ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
-          fallbackToRelayModel: cfg.fallbackToModel !== false,
+          ...(effectiveFallbacks.length ? { fallbacks: effectiveFallbacks } : {}),
+          fallbackToRelayModel: allowModelFallback,
           permissionMode: cfg.permissionMode ?? "auto",
           ...(disableNativeTools ? { disableNativeTools: true } : {}),
           timeoutMs: deps.timeoutMs,
@@ -833,7 +845,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
       }
       if (
-        cfg.fallbackToModel !== false &&
+        allowModelFallback &&
         deps.fallbackLlm &&
         !(rpcErr instanceof Error && /permission_required|auth_required|cancelled/.test(rpcErr.message))
       ) {
@@ -934,7 +946,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       };
     }
 
-    if (res.fallbackToModelMode === true && cfg.fallbackToModel !== false && deps.fallbackLlm) {
+    if (res.fallbackToModelMode === true && allowModelFallback && deps.fallbackLlm) {
       deps.onEvent?.(
         "warn",
         `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
