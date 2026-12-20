@@ -13,18 +13,16 @@ import {
   AppWindow,
   ArrowDown,
   ArrowUpDown,
-  Atom,
   BookOpen,
   Bot,
+  Brain,
   CalendarCheck,
   Camera,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   FileEdit,
   FileText,
-  GitFork,
   Globe,
   Info,
   Keyboard,
@@ -73,7 +71,7 @@ function TraceActionIcon({ kind, size = 13 }: { kind: TraceActionIconKind; size?
     case "shell":
       return <Terminal size={size} />;
     case "thinking":
-      return <Atom size={size} />;
+      return <Brain size={size} />;
     case "read":
       return <FileText size={size} />;
     case "edit":
@@ -543,7 +541,9 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     const durLabel = settledSec >= 1 ? formatCompactDuration(settledSec) : "";
     const barTitle = groupActive
       ? activeAction
-        ? `${activeAction.verb} · ${activeAction.summary}`
+        ? activeAction.summary
+          ? `${activeAction.verb} · ${activeAction.summary}`
+          : activeAction.verb
         : dsHeader.leadText
       : row.headline || dsHeader.leadText;
 
@@ -567,7 +567,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           >
             <span className="ctv-t3-ic" aria-hidden="true">
               {groupActive ? (
-                activeAction ? <TraceActionIcon kind={activeAction.iconKind} size={13} /> : <Atom size={13} />
+                activeAction ? <TraceActionIcon kind={activeAction.iconKind} size={13} /> : <Brain size={13} />
               ) : row.failedCount > 0 ? (
                 <AlertCircle size={13} />
               ) : (
@@ -649,7 +649,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     );
   }
 
-  // Default: DeepSeek Harness 精简流 (1:1 DisclosureRow + TurnProcessNodeView + RunningStatus craft)
+  // Default: compact execution stream (borderless airy rows + 276px scrollable trace viewport + calm footer)
   const fadeCls =
     fadeMask === "both"
       ? " has-fade-both"
@@ -659,22 +659,52 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           ? " has-fade-bottom"
           : "";
   const settledCollapsed = !groupActive && !open;
+  const hasAnyTool = row.tools.length > 0 || classified.some((c) => c.kind === "tool");
+  const isPureThinking = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "thinking");
+  const isSinglePureThinking = isPureThinking && classified.length === 1;
+  const settledSeconds =
+    !groupActive && row.endTs > 0 && row.ts > 0 && row.endTs > row.ts
+      ? Math.round((row.endTs - row.ts) / 1000)
+      : 0;
   const latestActivityIcon: TraceActionIconKind =
     row.activeStep
       ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
       : classified[classified.length - 1]?.iconKind ?? "thinking";
+  const trimmedHeaderSnippet = dsHeader.snippet.trim();
+  const trimmedHeaderLead = dsHeader.leadText.trim();
+  const showOpenHeaderSnippet = Boolean(
+    trimmedHeaderSnippet &&
+      trimmedHeaderSnippet !== trimmedHeaderLead &&
+      trimmedHeaderLead !== `正在${trimmedHeaderSnippet}` &&
+      !(open && classified.length === 1 && trimmedHeaderSnippet === (classified[0]?.summary ?? "").trim()),
+  );
+  const singleSettledEntry = !groupActive && isSinglePureThinking ? entryById.get(classified[0]!.id) : undefined;
+  const renderLiveFooterIcon = () => {
+    switch (dsFooter.phaseKind) {
+      case "thinking":
+        return <Brain size={13} />;
+      case "shell":
+        return <Terminal size={13} />;
+      case "edit":
+        return <FileEdit size={13} />;
+      case "read":
+        return <Search size={13} />;
+      default:
+        return <Wrench size={13} />;
+    }
+  };
 
   return (
     <div
       data-chat-pos={row.pos}
       data-testid="compact-trace-root"
       data-trace-style="deepseek"
-      className={`ctv-root mode-deepseek${groupActive ? " is-live" : " is-settled"}${row.failedCount > 0 ? " is-error" : ""}${open ? " is-open" : ""}`}
+      className={`ctv-root mode-deepseek${groupActive ? " is-live" : " is-settled"}${isPureThinking ? " is-pure-thinking" : ""}${row.failedCount > 0 ? " is-error" : ""}${open ? " is-open" : ""}`}
     >
       <div className={`ctv-ds-head-bar${settledCollapsed ? " is-turn-process" : ""}`}>
         <button
           type="button"
-          className={`ctv-ds-head-btn${settledCollapsed ? " is-settled-trigger" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
+          className={`ctv-ds-head-btn${settledCollapsed ? " is-settled-trigger" : ""}${isPureThinking ? " is-thinking-head" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
           data-testid="compact-trace-deepseek-header"
           aria-expanded={open}
           onClick={() => {
@@ -683,30 +713,54 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           }}
         >
           {settledCollapsed ? (
-            <>
-              <span className="ctv-ds-head-lead">{dsHeader.leadText}</span>
-              <span className="ctv-ds-sep" aria-hidden="true" />
-              <span
-                className={`ctv-ds-settled-meta${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
-                data-testid="compact-trace-deepseek-footer"
-                data-phase={dsFooter.phaseKind}
-              >
-                {dsFooter.text}
-              </span>
-              <ChevronDown size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
-            </>
+            isPureThinking ? (
+              <>
+                <span className="ctv-ds-head-ic is-thinking" aria-hidden="true">
+                  <Brain size={13} />
+                </span>
+                <span className="ctv-ds-head-lead is-thinking">{dsHeader.leadText}</span>
+                {dsHeader.snippet ? (
+                  <span className="ctv-ds-head-snippet" title={dsHeader.snippet}>
+                    {dsHeader.snippet}
+                  </span>
+                ) : null}
+                {settledSeconds >= 1 ? (
+                  <span
+                    className="ctv-ds-settled-meta is-duration"
+                    data-testid="compact-trace-deepseek-footer"
+                    data-phase={dsFooter.phaseKind}
+                  >
+                    {formatCompactDuration(settledSeconds)}
+                  </span>
+                ) : null}
+                <ChevronRight size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} aria-hidden="true">
+                  {dsFooter.phaseKind === "error" ? <AlertCircle size={13} /> : <Wrench size={13} />}
+                </span>
+                <span className="ctv-ds-head-lead">{dsHeader.leadText}</span>
+                <span className="ctv-ds-sep" aria-hidden="true" />
+                <span
+                  className={`ctv-ds-settled-meta${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
+                  data-testid="compact-trace-deepseek-footer"
+                  data-phase={dsFooter.phaseKind}
+                >
+                  {dsFooter.text}
+                </span>
+                <ChevronRight size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
+              </>
+            )
           ) : (
             <>
-              <span className="ctv-ds-head-leading" aria-hidden="true">
-                <span className="ctv-ds-head-act-ic" data-icon-kind={latestActivityIcon}>
-                  <TraceActionIcon kind={latestActivityIcon} size={13} />
-                </span>
-                <span className="ctv-ds-head-chev-swap">
-                  {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                </span>
+              <span className="ctv-ds-head-ic" data-icon-kind={latestActivityIcon} aria-hidden="true">
+                <TraceActionIcon kind={latestActivityIcon} size={13} />
               </span>
-              <span className={`ctv-ds-head-lead${groupActive ? " is-shimmer" : ""}`}>{dsHeader.leadText}</span>
-              {dsHeader.snippet && dsHeader.snippet.trim() !== dsHeader.leadText.trim() ? (
+              <span className={`ctv-ds-head-lead${groupActive ? " is-shimmer" : ""}${isPureThinking ? " is-thinking" : ""}`}>
+                {dsHeader.leadText}
+              </span>
+              {showOpenHeaderSnippet ? (
                 <>
                   <span className="ctv-ds-sep" aria-hidden="true" />
                   <span className="ctv-ds-head-snippet" title={dsHeader.snippet}>
@@ -714,102 +768,113 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                   </span>
                 </>
               ) : null}
+              <ChevronDown size={13} className="ctv-ds-head-chev is-trailing is-open" aria-hidden="true" />
             </>
           )}
         </button>
       </div>
 
       {open ? (
-        <div className="ctv-ds-stage">
-          <div
-            ref={viewportRef}
-            className={`ctv-ds-viewport${fadeCls}${viewportClassName ? ` ${viewportClassName}` : ""}`}
-            style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
-            data-testid="compact-trace-deepseek-viewport"
-            data-autofollow-paused={pausedUp ? "true" : "false"}
-            onScroll={handleViewportScroll}
-          >
-            {classified.map((item, idx) => {
-              const isItemOpen = expandedIds.has(item.id);
-              const rawEntry = entryById.get(item.id);
-              const isLiveThinking =
-                item.kind === "thinking" &&
-                (item.running || (groupActive && !row.activeStep && idx === classified.length - 1));
-              const rowRunning = Boolean(item.running || isLiveThinking);
-              const displayVerb = isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb;
-              const displaySummary =
-                item.summary && item.summary.trim() !== displayVerb.trim() ? item.summary : "";
-              return (
-                <div
-                  key={item.id}
-                  className={`ctv-ds-item${item.kind === "thinking" ? " t3-inline-think-block" : ""}`}
-                  data-testid="compact-trace-row"
-                  data-trace-kind={item.kind}
-                  data-thinking-streaming={isLiveThinking ? "true" : undefined}
-                >
-                  <button
-                    type="button"
-                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${rowRunning ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
-                    aria-expanded={isItemOpen}
-                    onClick={() => toggleEntry(item.id)}
+        singleSettledEntry ? (
+          <div className="ctv-ds-single-thought" data-testid="compact-trace-deepseek-viewport" style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}>
+            <InlineEntryDetail
+              entry={singleSettledEntry}
+              onOpenFile={onOpenFile}
+              renderThinkingBody={renderThinkingBody}
+            />
+          </div>
+        ) : (
+          <div className="ctv-ds-stage">
+            <div
+              ref={viewportRef}
+              className={`ctv-ds-viewport${fadeCls}${viewportClassName ? ` ${viewportClassName}` : ""}`}
+              style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
+              data-testid="compact-trace-deepseek-viewport"
+              data-autofollow-paused={pausedUp ? "true" : "false"}
+              onScroll={handleViewportScroll}
+            >
+              {classified.map((item, idx) => {
+                const isItemOpen = expandedIds.has(item.id);
+                const rawEntry = entryById.get(item.id);
+                const isLiveThinking =
+                  item.kind === "thinking" &&
+                  (item.running || (groupActive && !row.activeStep && idx === classified.length - 1));
+                const rowRunning = Boolean(item.running || isLiveThinking);
+                const displayVerb = isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb;
+                const displaySummary =
+                  item.summary && item.summary.trim() !== displayVerb.trim() ? item.summary : "";
+                return (
+                  <div
+                    key={item.id}
+                    className={`ctv-ds-item${item.kind === "thinking" ? " t3-inline-think-block" : ""}`}
+                    data-testid="compact-trace-row"
+                    data-trace-kind={item.kind}
+                    data-thinking-streaming={isLiveThinking ? "true" : undefined}
                   >
-                    <span className="ctv-ds-leading" aria-hidden="true">
-                      <span className="ctv-ds-ic ctv-ds-ic-idle" data-icon-kind={item.iconKind}>
+                    <button
+                      type="button"
+                      className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${rowRunning ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
+                      aria-expanded={isItemOpen}
+                      onClick={() => toggleEntry(item.id)}
+                    >
+                      <span className="ctv-ds-ic" data-icon-kind={item.iconKind} aria-hidden="true">
                         <TraceActionIcon kind={item.iconKind} size={13} />
                       </span>
-                      <span className="ctv-ds-ic-chev">
-                        {isItemOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <span className={`ctv-ds-verb${rowRunning ? " is-shimmer" : ""}`}>
+                        {displayVerb}
                       </span>
-                    </span>
-                    <span className={`ctv-ds-verb${rowRunning ? " is-shimmer" : ""}`}>
-                      {displayVerb}
-                    </span>
-                    {displaySummary ? (
-                      <>
-                        <span className="ctv-ds-sep" aria-hidden="true" />
-                        <span
-                          className={`ctv-ds-summary${rowRunning ? " is-shimmer" : ""}`}
-                          title={`${displayVerb} · ${displaySummary}`}
-                        >
-                          {displaySummary}
+                      {displaySummary ? (
+                        <>
+                          {item.kind === "thinking" ? null : <span className="ctv-ds-sep" aria-hidden="true" />}
+                          <span
+                            className={`ctv-ds-summary${rowRunning ? " is-shimmer" : ""}`}
+                            title={`${displayVerb} · ${displaySummary}`}
+                          >
+                            {displaySummary}
+                          </span>
+                        </>
+                      ) : null}
+                      {item.isError ? (
+                        <span className="ctv-ds-err-pill" title="该步骤未成功">
+                          异常
                         </span>
-                      </>
+                      ) : null}
+                      {rowRunning ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
+                      <ChevronRight
+                        size={12}
+                        className={`ctv-ds-row-chev${isItemOpen ? " is-open" : ""}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                    {isItemOpen && rawEntry ? (
+                      <InlineEntryDetail
+                        entry={rawEntry}
+                        onOpenFile={onOpenFile}
+                        renderThinkingBody={renderThinkingBody}
+                      />
                     ) : null}
-                    {item.isError ? (
-                      <span className="ctv-ds-err-pill" title="该步骤未成功">
-                        异常
-                      </span>
-                    ) : null}
-                    {rowRunning ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
-                  </button>
-                  {isItemOpen && rawEntry ? (
-                    <InlineEntryDetail
-                      entry={rawEntry}
-                      onOpenFile={onOpenFile}
-                      renderThinkingBody={renderThinkingBody}
-                    />
-                  ) : null}
-                </div>
-              );
-            })}
+                  </div>
+                );
+              })}
+            </div>
+            {pausedUp && groupActive ? (
+              <button
+                type="button"
+                className="ctv-ds-jump-bottom"
+                data-testid="compact-trace-jump-bottom"
+                onClick={jumpToBottom}
+              >
+                <ArrowDown size={11} aria-hidden="true" />
+                <span>最新步骤</span>
+              </button>
+            ) : null}
           </div>
-          {pausedUp && groupActive ? (
-            <button
-              type="button"
-              className="ctv-ds-jump-bottom"
-              data-testid="compact-trace-jump-bottom"
-              onClick={jumpToBottom}
-            >
-              <ArrowDown size={11} aria-hidden="true" />
-              <span>最新步骤</span>
-            </button>
-          ) : null}
-        </div>
+        )
       ) : null}
 
       {renderExtras}
 
-      {!settledCollapsed ? (
+      {!settledCollapsed && !singleSettledEntry ? (
         <div
           className={`ctv-ds-footer${groupActive ? " is-live" : " is-settled-open"}${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
           data-testid="compact-trace-deepseek-footer"
@@ -817,14 +882,14 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
         >
           <span className="ctv-ds-footer-ic" aria-hidden="true">
             {groupActive ? (
-              <GitFork size={13} />
+              renderLiveFooterIcon()
             ) : dsFooter.phaseKind === "error" ? (
               <AlertCircle size={12.5} />
             ) : (
               <CheckCircle2 size={12.5} />
             )}
           </span>
-          <span className={`truncate${groupActive ? " is-shimmer" : ""}`}>{dsFooter.text}</span>
+          <span className={`ctv-ds-footer-text truncate${groupActive ? " is-shimmer" : ""}`}>{dsFooter.text}</span>
         </div>
       ) : null}
     </div>

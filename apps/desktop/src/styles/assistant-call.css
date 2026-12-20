@@ -1851,19 +1851,8 @@ html[data-app-focused="false"] .asst-think-media-video,
   font-weight: 540;
   letter-spacing: 0.01em;
   line-height: 1.4;
-  background: linear-gradient(
-    105deg,
-    color-mix(in srgb, var(--muted) 74%, transparent) 0%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 38%,
-    var(--ink) 50%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 62%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 100%
-  );
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: asst-text-shimmer 1.9s linear infinite;
+  color: var(--muted);
+  animation: asst-text-shimmer 2.1s ease-in-out infinite;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3112,8 +3101,8 @@ html[data-app-focused="false"] .asst-think-media-video,
 }
 
 @keyframes asst-text-shimmer {
-  0% { background-position: 180% 0; }
-  100% { background-position: -140% 0; }
+  0%, 100% { opacity: 0.68; }
+  50% { opacity: 1; }
 }
 
 :root[data-calm] .asst-dot-mascot-img,
@@ -4571,25 +4560,31 @@ html[data-app-focused="false"] .asst-think-pill,
 
 .asst-exec-chain.is-chatui .ctv-ds-head-btn.asst-exec-head {
   width: 100%;
-  padding: 2px 0;
-  gap: 7px;
-  border-radius: 0;
+  padding: 3px 6px;
+  gap: 8px;
+  border-radius: 8px;
 }
 
 .asst-exec-chain.is-chatui .ctv-ds-head-btn.asst-exec-head:hover {
-  background: transparent;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
 }
 
 .asst-exec-chain.is-chatui .ctv-ds-viewport.asst-exec-steps {
   margin: 0;
-  padding: 4px 10px 6px 2px;
+  padding: 2px 6px 4px 0;
   border-left: 0;
   max-height: 276px;
 }
 
 .asst-exec-chain.is-chatui .ctv-ds-row.is-thinking .ctv-ds-verb {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.asst-exec-chain.is-chatui .ctv-ds-row.is-thinking:hover .ctv-ds-verb,
+.asst-exec-chain.is-chatui .ctv-ds-row.is-thinking.is-open .ctv-ds-verb,
+.asst-exec-chain.is-chatui .ctv-ds-row.is-thinking.is-running .ctv-ds-verb {
   color: var(--ink);
-  font-weight: 550;
 }
 
 .asst-exec-chain.is-chatui .ctv-ds-detail.is-thinking {
@@ -4826,24 +4821,13 @@ html[data-app-focused="false"] .asst-think-pill,
   flex: none;
 }
 
-/* Calm monochrome shimmer sweep for active turn titles, tail planning cursor, and live footer */
+/* Calm non-transparent breathing text for active turn titles, tail planning cursor, and live footer */
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-chain.is-chatui.is-live .asst-exec-title,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-step.is-planning .asst-exec-text,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-thinking-trace.is-streaming .asst-thinking-title,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-phase {
-  background: linear-gradient(
-    105deg,
-    color-mix(in srgb, var(--muted) 74%, transparent) 0%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 38%,
-    var(--ink) 50%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 62%,
-    color-mix(in srgb, var(--muted) 74%, transparent) 100%
-  );
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: asst-text-shimmer 2.1s linear infinite;
+  color: var(--ink);
+  animation: asst-text-shimmer 2.1s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4851,20 +4835,19 @@ html[data-app-focused="false"] .asst-think-pill,
   .asst-step-spinner,
   .asst-exec-planning-dot,
   .asst-live-turn-indicator,
+  .asst-think-text,
   .asst-exec-chain.is-chatui.is-live .asst-exec-title,
   .asst-exec-step.is-planning .asst-exec-text,
   .asst-thinking-trace.is-streaming .asst-thinking-title,
   .asst-live-turn-phase {
     animation: none !important;
+    opacity: 1 !important;
   }
 
   .asst-exec-chain.is-chatui.is-live .asst-exec-title,
   .asst-exec-step.is-planning .asst-exec-text,
   .asst-thinking-trace.is-streaming .asst-thinking-title,
   .asst-live-turn-phase {
-    background: none !important;
-    -webkit-background-clip: border-box !important;
-    background-clip: border-box !important;
     color: var(--ink) !important;
   }
 }

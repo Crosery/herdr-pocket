@@ -398,7 +398,7 @@ export function buildDeepSeekHeaderSummary(
     } else if (hasAnyTool) {
       leadText = "已调用工具，正在思考下一步";
     } else {
-      leadText = "正在深度思考与规划";
+      leadText = "思考中…";
     }
   } else {
     if (hasShell && hasOtherTool) {
@@ -408,7 +408,7 @@ export function buildDeepSeekHeaderSummary(
     } else if (hasAnyTool) {
       leadText = row.headline || `已调用 ${row.tools.length} 个工具`;
     } else {
-      leadText = "已完成深度思考";
+      leadText = "思考过程";
     }
   }
 
