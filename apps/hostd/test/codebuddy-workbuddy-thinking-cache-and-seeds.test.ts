@@ -49,7 +49,7 @@ function writeFakeExecutable(dir: string, name: string, jsBody: string): string 
   writeFileSync(jsPath, jsBody, "utf8");
   if (process.platform === "win32") {
     const cmdPath = join(dir, `${name}.cmd`);
-    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+    writeFileSync(cmdPath, `@ECHO off\r\n"${process.execPath}" "%~dp0\\${name}.mjs" %*\r\n`, "utf8");
     return cmdPath;
   }
   const binPath = join(dir, name);
@@ -246,6 +246,7 @@ describe("CodeBuddy & WorkBuddy real 18-model offline seeds and atomic disk capa
     const baseEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: binDir,
+      ...(process.platform === "win32" ? { Path: binDir } : {}),
       HOME: homeDir,
       USERPROFILE: homeDir,
       HERDR_POCKET_HOME: pocketHome,
@@ -309,7 +310,11 @@ describe("CodeBuddy & WorkBuddy real 18-model offline seeds and atomic disk capa
       assert.equal(cbTransient?.models?.length, 18, "transient session/new failure must preserve disk-cached 18 models");
     } finally {
       await runner2.close();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 });
+      } catch {
+        // best-effort temp cleanup on Windows
+      }
     }
   });
 

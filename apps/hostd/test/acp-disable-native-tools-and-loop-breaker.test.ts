@@ -383,7 +383,13 @@ function makeTempPeerWorkspace(prefix: string) {
             .filter(Boolean)
             .map((line) => JSON.parse(line) as Record<string, unknown>)
         : [],
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    cleanup: () => {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 });
+      } catch {
+        // Windows CI can transiently retain a temp-dir handle immediately after child termination
+      }
+    },
   };
 }
 
@@ -404,7 +410,6 @@ function makeSpawnForScenario(peerScript: string, logPath: string, scenarioByHar
 describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, permission denial) & tool-loop circuit breaker", () => {
   test("workbuddy & codebuddy pass --tools \"\" and --system-prompt-file when disableNativeTools=true, restart cleanly on toggle, and avoid re-stuffing system prompt", async (t) => {
     const ws = makeTempPeerWorkspace("hp-acp-buddy-args-");
-    t.after(() => ws.cleanup());
 
     const buddyHarnesses: AcpHarnessConfig[] = ACP_HARNESSES.filter(
       (h) => h.id === "workbuddy" || h.id === "codebuddy",
@@ -414,7 +419,10 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
       env: { ...process.env, HOME: ws.homeDir },
       spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "*": "echo" }),
     });
-    t.after(() => runner.close());
+    t.after(async () => {
+      await runner.close();
+      ws.cleanup();
+    });
 
     const staticSystem = "STATIC_SYSTEM_PROMPT_20KB_GUARD_" + "X".repeat(256);
 
@@ -501,7 +509,6 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
 
   test("disableNativeTools=true immediately denies stray native tool permission prompts (Read/Bash) WITHOUT calling onPermissionRequest", async (t) => {
     const ws = makeTempPeerWorkspace("hp-acp-deny-perm-");
-    t.after(() => ws.cleanup());
 
     let policyCallbackCount = 0;
     const runner = new AcpAssistantRunner({
@@ -509,7 +516,10 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
       env: { ...process.env, HOME: ws.homeDir },
       spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "*": "stray_permissions_then_answer" }),
     });
-    t.after(() => runner.close());
+    t.after(async () => {
+      await runner.close();
+      ws.cleanup();
+    });
 
     const res = await runner.runPromptWithFallback({
       sessionKey: "s-deny",
@@ -543,7 +553,6 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
 
     const runLoopCase = async (scenario: string, fallbackOk: boolean) => {
       const ws = makeTempPeerWorkspace(`hp-acp-loop-${scenario}-`);
-      t.after(() => ws.cleanup());
 
       const runner = new AcpAssistantRunner({
         harnesses: [
@@ -556,7 +565,10 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
           "fallback-healthy": "echo",
         }),
       });
-      t.after(() => runner.close());
+      t.after(async () => {
+        await runner.close();
+        ws.cleanup();
+      });
 
       const t0 = Date.now();
       const res = await runner.runPromptWithFallback({
@@ -617,7 +629,6 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
     assert.equal(shouldIsolateNativeToolsForHarness("omp", true), false);
 
     const ws = makeTempPeerWorkspace("hp-acp-preserve-native-");
-    t.after(() => ws.cleanup());
 
     let policyCalls = 0;
     const runner = new AcpAssistantRunner({
@@ -631,7 +642,10 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
         "wb-loop": "bash_true_loop",
       }),
     });
-    t.after(() => runner.close());
+    t.after(async () => {
+      await runner.close();
+      ws.cleanup();
+    });
 
     // 1. Direct Claude turn with disableNativeTools=true STILL invokes onPermissionRequest so lark-cli works!
     const directRes = await runner.runPromptWithFallback({
@@ -671,13 +685,15 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
 
     // 3. Universal loop breaker STILL protects Claude if it hits bash("true")!
     const wsLoop = makeTempPeerWorkspace("hp-acp-claude-loop-");
-    t.after(() => wsLoop.cleanup());
     const loopRunner = new AcpAssistantRunner({
       harnesses: [{ id: "claude", label: "Claude Code", command: "claude-loop", args: ["--acp"] }],
       env: { ...process.env, HOME: wsLoop.homeDir },
       spawn: makeSpawnForScenario(wsLoop.peerScript, wsLoop.logPath, { "claude-loop": "bash_true_loop" }),
     });
-    t.after(() => loopRunner.close());
+    t.after(async () => {
+      await loopRunner.close();
+      wsLoop.cleanup();
+    });
     const claudeLoop = await loopRunner.runPromptWithFallback({
       sessionKey: "s-claude-loop",
       harness: "claude",
@@ -692,14 +708,16 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
 
   test("P1 #9A: non-omp/buddy harness lacking sessionCapabilities.systemPrompt deduplicates 20KB static system prompt across same-session turns, re-sends on change or restart", async (t) => {
     const ws = makeTempPeerWorkspace("hp-acp-sys-dedup-");
-    t.after(() => ws.cleanup());
 
     const runner = new AcpAssistantRunner({
       harnesses: [{ id: "claude", label: "Claude Code", command: "claude-echo", args: ["--acp"] }],
       env: { ...process.env, HOME: ws.homeDir },
       spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "*": "echo" }),
     });
-    t.after(() => runner.close());
+    t.after(async () => {
+      await runner.close();
+      ws.cleanup();
+    });
 
     const sysV1 = "FULL_20KB_SYSTEM_V1_" + "S".repeat(20_000);
     const sysV2 = "FULL_20KB_SYSTEM_V2_" + "T".repeat(20_000);
@@ -735,7 +753,6 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
 
   test("P1 #9B: tool_loop aborts cleanly WITHOUT imposing a 5-minute harness cooldown on single-harness users", async (t) => {
     const ws = makeTempPeerWorkspace("hp-acp-no-loop-cooldown-");
-    t.after(() => ws.cleanup());
 
     let fakeNow = 1_700_000_000_000;
     const runner = new AcpAssistantRunner({
@@ -745,7 +762,10 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
       limits: { cooldownMs: 5 * 60_000 },
       spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "wb-recover": "bash_true_loop_then_ok_on_restart" }),
     });
-    t.after(() => runner.close());
+    t.after(async () => {
+      await runner.close();
+      ws.cleanup();
+    });
 
     // Turn 1 hits transient tool_loop -> fails cleanly without recording a 5-minute cooldownUntil!
     const r1 = await runner.runPromptWithFallback({
