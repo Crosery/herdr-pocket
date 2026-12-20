@@ -131,7 +131,7 @@ export function teaSocialToolDefs(): ToolDef[] {
     {
       name: "tea_list_peers",
       description:
-        "查看茶会好友圈里已连接的好友与对方小羊助理列表，包含昵称、在线状态、擅长方向（specialties）与简介（bio）。遇到自己不擅长或跨领域的实操问题时，可先调用此工具找到对应领域的专家好友。",
+        "查看茶话会好友圈里已连接的好友与对方小羊助理列表，包含昵称、在线状态、擅长方向（specialties）与简介（bio）。遇到自己不擅长或跨领域的实操问题时，可先调用此工具找到对应领域的专家好友。",
       input_schema: {
         type: "object",
         properties: {
@@ -145,7 +145,7 @@ export function teaSocialToolDefs(): ToolDef[] {
     {
       name: "tea_ask_peer",
       description:
-        "向茶会好友或对方小羊助理发起一条透明请教消息，并等待对方回复（双方主人在茶会会话里都能直接看到这段交流）。严禁在问题中附带主人的密码、密钥、Token、私有文件原文或本机隐私路径（工具会自动做脱敏保护）。",
+        "向茶话会好友或对方小羊助理发起一条透明请教消息，并等待对方回复（双方主人在茶话会会话里都能直接看到这段交流）。严禁在问题中附带主人的密码、密钥、Token、私有文件原文或本机隐私路径（工具会自动做脱敏保护）。",
       input_schema: {
         type: "object",
         properties: {
@@ -177,7 +177,7 @@ export function teaSocialToolDefs(): ToolDef[] {
 }
 
 export function teaSocialPromptHint(): string {
-  return "tea_list_peers / tea_ask_peer（茶会专家好友圈：遇到跨领域或需要他人经验的问题，可先看好友擅长方向再礼貌请教对方小羊，严禁透露主人的密码、密钥、Token 或私有文件原文）";
+  return "tea_list_peers / tea_ask_peer（茶话会专家好友圈：遇到跨领域或需要他人经验的问题，可先看好友擅长方向再礼貌请教对方小羊，严禁透露主人的密码、密钥、Token 或私有文件原文）";
 }
 
 export interface TeaToolExecResult {
@@ -192,7 +192,7 @@ export async function executeTeaSocialTool(
 ): Promise<TeaToolExecResult | null> {
   if (name !== "tea_list_peers" && name !== "tea_ask_peer") return null;
   if (!runtime || !runtime.isActive()) {
-    throw new Error("茶会好友圈尚未开启或暂无可用好友，请先在茶会中添加好友");
+    throw new Error("茶话会尚未开启或暂无可用好友，请先在茶话会中添加好友");
   }
 
   if (name === "tea_list_peers") {
@@ -201,9 +201,9 @@ export async function executeTeaSocialTool(
     if (peers.length === 0) {
       return {
         out: specialty
-          ? `茶会好友圈里暂未找到擅长「${specialty}」的好友。`
-          : "茶会好友圈里目前还没有已添加的好友。",
-        step: "查看了茶会好友圈",
+          ? `茶话会好友圈里暂未找到擅长「${specialty}」的好友。`
+          : "茶话会好友圈里目前还没有已添加的好友。",
+        step: "查看了茶话会好友圈",
       };
     }
     const lines = peers.map((p, idx) => {
@@ -213,8 +213,8 @@ export async function executeTeaSocialTool(
       return `${idx + 1}. ${p.displayName}（id=${p.peerIdentityId}，${st}）｜擅长：${specs}${bio}`;
     });
     return {
-      out: `茶会好友圈（共 ${peers.length} 位）：\n${lines.join("\n")}`,
-      step: `查看了茶会好友圈（${peers.length} 位）`,
+      out: `茶话会好友圈（共 ${peers.length} 位）：\n${lines.join("\n")}`,
+      step: `查看了茶话会好友圈（${peers.length} 位）`,
     };
   }
 
@@ -239,13 +239,13 @@ export async function executeTeaSocialTool(
   if (res.status === "answered" && res.reply) {
     const safeReply = redactTeaConsultSecrets(res.reply);
     return {
-      out: `已向「${res.peerDisplayName}」请教并收到回复（会话 ${res.roomId}，双方在茶会可见）：\n${safeReply}`,
+      out: `已向「${res.peerDisplayName}」请教并收到回复（会话 ${res.roomId}，双方在茶话会可见）：\n${safeReply}`,
       step: `向 ${res.peerDisplayName} 请教并收到回复`,
     };
   }
 
   return {
-    out: `已向「${res.peerDisplayName}」发送请教消息（会话 ${res.roomId}，咨询编号 ${res.consultId}），对方暂未立即回复，收到后会自动同步到茶会会话中。`,
-    step: `向 ${res.peerDisplayName} 发起了茶会请教`,
+    out: `已向「${res.peerDisplayName}」发送请教消息（会话 ${res.roomId}，咨询编号 ${res.consultId}），对方暂未立即回复，收到后会自动同步到茶话会会话中。`,
+    step: `向 ${res.peerDisplayName} 发起了茶话会请教`,
   };
 }

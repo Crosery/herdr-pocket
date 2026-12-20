@@ -262,6 +262,7 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
                 loop
                 muted
                 playsInline
+                disableRemotePlayback
                 preload="auto"
                 aria-hidden="true"
                 onLoadedData={() => setLoadedVideoSrc(motionVideoSrc)}

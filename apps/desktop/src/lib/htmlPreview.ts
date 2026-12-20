@@ -70,6 +70,15 @@ export function resolveInlineHtmlPreviewDecision(opts: {
   };
 }
 
+const LOCAL_FILE_MISSING_RE =
+  /\bENOENT\b|no such file|cannot find the file|system cannot find|not\s+found|没有这个文件|找不到|不存在/i;
+
+/** Returns true when a local preview lookup error definitively indicates the file does not exist on disk. */
+export function isDefiniteLocalFileMissingError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return Boolean(msg && LOCAL_FILE_MISSING_RE.test(msg));
+}
+
 /** Only one transport owns a document. Source and editing use a separate, explicit read. */
 export async function resolveHtmlPreview(opts: {
   local?: () => Promise<HtmlLocation | null>;
@@ -80,14 +89,18 @@ export async function resolveHtmlPreview(opts: {
   onLocalError?: (error: unknown) => void;
   /** When true and `local` misses, falls back to `bundle` (e.g. hostd `smartResolveFile` / `portal.bundleHtml`). */
   fallbackBundleOnLocalMiss?: boolean;
+  /** When true and `local` fails with ENOENT / missing file on the same host, fail fast instead of waiting 15s on `portal.bundleHtml`. */
+  fastFailLocalMissing?: boolean;
 }): Promise<HtmlPreview> {
   const empty = { message: "HTML 文件为空", size: 0 };
   if (opts.local || opts.direct) {
     let target: HtmlLocation | null | undefined;
+    let localErr: unknown = null;
     if (opts.local) {
       try {
         target = await opts.local();
       } catch (err) {
+        localErr = err;
         logger.warn("files", "htmlPreview.local.failed", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -99,6 +112,9 @@ export async function resolveHtmlPreview(opts: {
     }
     if (target) {
       return target.size === 0 ? empty : target;
+    }
+    if (opts.fastFailLocalMissing && localErr && isDefiniteLocalFileMissingError(localErr)) {
+      return { message: "本地 HTML 文件不存在或已被移动，无法预览" };
     }
     if (!opts.fallbackBundleOnLocalMiss || !opts.bundle) {
       return { message: "无法预览本地文件，请用系统默认应用打开" };

@@ -14,10 +14,12 @@ import {
 export const CURSOR_TRAIL_MAX_POINTS = 28;
 /** Duration (ms) a motion ribbon stays at vivid active opacity before settling into calm resting visibility while working. */
 export const CURSOR_TRAIL_HOLD_MS = 2_400;
+/** Ephemeral comet-tail fade duration (ms) in live workspace surfaces so stopped cursors clear cleanly to 0 idle CPU. */
+export const CURSOR_TRAIL_EPHEMERAL_HOLD_MS = 750;
 /** Calm resting opacity floor retained across 3-10s+ LLM thinking gaps while `ownership === "agentWorking"`. */
 export const CURSOR_TRAIL_RESTING_FLOOR = 0.34;
 /** Duration (ms) for expanding canvas click / double-click ripple rings. */
-export const CURSOR_TRAIL_RIPPLE_MS = 680;
+export const CURSOR_TRAIL_RIPPLE_MS = 520;
 /** Backdated timestamp offset (ms) for synthetic drag/click origin hops so segments ease smoothly into the head point. */
 const CURSOR_TRAIL_ORIGIN_OFFSET_MS = 60;
 /** Stagger delay (ms) between the primary and secondary rings of a double-click ripple. */
@@ -54,6 +56,14 @@ export interface AiBrowserCursorTrailLayerProps {
   /** Optional active page URL; changing URL clears stale cross-page trails cleanly even within the same tab label. */
   pageUrl?: string;
   hidden?: boolean;
+  /**
+   * When false, renders a motion-only ephemeral comet tail that fades smoothly to opacity 0
+   * once the cursor stops moving (stopping rAF completely at rest) while the ghost pointer stays visible.
+   * Defaults to `true` for standalone legacy component callers.
+   */
+  persistWhileWorking?: boolean;
+  /** Optional override for the motion comet tail hold/fade duration (ms). */
+  trailHoldMs?: number;
 }
 
 function clamp01(v: number): number {
@@ -76,15 +86,19 @@ export function pushCursorTrailWaypoint(
     op: CursorOpKind;
   },
   nowMs = next.at,
-  opts?: { persistWhileWorking?: boolean },
+  opts?: { persistWhileWorking?: boolean; trailHoldMs?: number },
 ): CursorTrailPoint[] {
   const persistWhileWorking = opts?.persistWhileWorking ?? true;
+  const effectiveHoldMs =
+    typeof opts?.trailHoldMs === "number" && Number.isFinite(opts.trailHoldMs) && opts.trailHoldMs > 0
+      ? opts.trailHoldMs
+      : CURSOR_TRAIL_HOLD_MS;
   const nx = clamp01(next.nx);
   const ny = clamp01(next.ny);
   const at = Number.isFinite(next.at) ? next.at : nowMs;
   const retained = persistWhileWorking
     ? prevPoints
-    : prevPoints.filter((pt) => nowMs - pt.at <= CURSOR_TRAIL_HOLD_MS);
+    : prevPoints.filter((pt) => nowMs - pt.at <= effectiveHoldMs);
   const out = [...retained];
 
   if (
@@ -129,12 +143,14 @@ export function resolveTrailSegmentAlpha(
   ageMs: number,
   progress01: number,
   persistWhileWorking = true,
+  trailHoldMs = CURSOR_TRAIL_HOLD_MS,
 ): number {
-  const safeAge = Math.max(0, Number.isFinite(ageMs) ? ageMs : CURSOR_TRAIL_HOLD_MS);
-  const decayProgress = Math.min(1, safeAge / CURSOR_TRAIL_HOLD_MS);
+  const holdMs = Number.isFinite(trailHoldMs) && trailHoldMs > 0 ? trailHoldMs : CURSOR_TRAIL_HOLD_MS;
+  const safeAge = Math.max(0, Number.isFinite(ageMs) ? ageMs : holdMs);
+  const decayProgress = Math.min(1, safeAge / holdMs);
   const timeFactor = persistWhileWorking
     ? CURSOR_TRAIL_RESTING_FLOOR + (1 - CURSOR_TRAIL_RESTING_FLOOR) * (1 - decayProgress)
-    : Math.max(0, 1 - decayProgress);
+    : Math.pow(Math.max(0, 1 - decayProgress), 1.6);
   const tailFactor = 0.16 + 0.84 * clamp01(progress01);
   return Math.max(0, Math.min(1, timeFactor * tailFactor));
 }
@@ -171,6 +187,7 @@ export function drawCursorTrailFrame(
     accentColor: string;
     surface: AiBrowserCursorSurface;
     persistWhileWorking?: boolean;
+    trailHoldMs?: number;
   },
 ): { needsNextFrame: boolean; drewSegments: number; drewRipples: number } {
   const {
@@ -183,7 +200,9 @@ export function drawCursorTrailFrame(
     accentColor,
     surface,
     persistWhileWorking = true,
+    trailHoldMs = CURSOR_TRAIL_HOLD_MS,
   } = opts;
+  const effectiveHoldMs = Number.isFinite(trailHoldMs) && trailHoldMs > 0 ? trailHoldMs : CURSOR_TRAIL_HOLD_MS;
   ctx.clearRect(0, 0, canvasWidth, canvasHeight);
 
   if (
@@ -210,10 +229,12 @@ export function drawCursorTrailFrame(
 
   const activePoints = persistWhileWorking
     ? points
-    : points.filter((p) => nowMs - p.at <= CURSOR_TRAIL_HOLD_MS);
-  const headPoint = points[points.length - 1] ?? null;
+    : points.filter((p) => nowMs - p.at <= effectiveHoldMs);
+  const headPoint = persistWhileWorking
+    ? (points[points.length - 1] ?? null)
+    : (activePoints[activePoints.length - 1] ?? null);
 
-  // 1. Continuous smooth motion trail ribbon across recent waypoints
+  // 1. Continuous smooth motion comet-tail ribbon across recent waypoints
   if (activePoints.length >= 2) {
     ctx.save();
     ctx.lineCap = "round";
@@ -225,22 +246,22 @@ export function drawCursorTrailFrame(
       const pt = activePoints[i]!;
       const age = Math.max(0, nowMs - pt.at);
       const progress = i / (coords.length - 1);
-      const alpha = resolveTrailSegmentAlpha(age, progress, persistWhileWorking);
+      const alpha = resolveTrailSegmentAlpha(age, progress, persistWhileWorking, effectiveHoldMs);
       if (alpha <= 0.015) continue;
-      if (age < CURSOR_TRAIL_HOLD_MS) needsNextFrame = true;
+      if (age < effectiveHoldMs) needsNextFrame = true;
 
       const midX = (prev.x + curr.x) * 0.5;
       const midY = (prev.y + curr.y) * 0.5;
       const prevMidX = i >= 2 ? (coords[i - 2]!.x + prev.x) * 0.5 : prev.x;
       const prevMidY = i >= 2 ? (coords[i - 2]!.y + prev.y) * 0.5 : prev.y;
 
-      // Soft outer glow stroke
+      // Soft outer glow stroke (tapered comet tail: thin tail -> vivid head)
       ctx.beginPath();
       ctx.moveTo(prevMidX, prevMidY);
       ctx.quadraticCurveTo(prev.x, prev.y, i === coords.length - 1 ? curr.x : midX, i === coords.length - 1 ? curr.y : midY);
       ctx.strokeStyle = accentColor;
       ctx.globalAlpha = alpha * 0.32;
-      ctx.lineWidth = (2.8 + progress * 4.4) * scale;
+      ctx.lineWidth = (2.0 + progress * 4.8) * scale;
       ctx.stroke();
 
       // Vivid inner core ribbon
@@ -249,27 +270,33 @@ export function drawCursorTrailFrame(
       ctx.quadraticCurveTo(prev.x, prev.y, i === coords.length - 1 ? curr.x : midX, i === coords.length - 1 ? curr.y : midY);
       ctx.strokeStyle = accentColor;
       ctx.globalAlpha = Math.min(0.92, alpha * 0.88);
-      ctx.lineWidth = (1.3 + progress * 1.9) * scale;
+      ctx.lineWidth = (1.0 + progress * 2.2) * scale;
       ctx.stroke();
       drewSegments += 1;
     }
     ctx.restore();
   }
 
-  // 2. Subtle live cursor presence halo at the latest head waypoint (persists while AI works)
+  // 2. Subtle live cursor presence halo at the latest head waypoint
+  // In ephemeral mode (`persistWhileWorking === false`), the halo fades cleanly to 0 with the tail so resting frames stay 100% clear.
   if (headPoint) {
-    const head = toCanvasPoint(headPoint);
-    const haloRadius = 11 * scale;
-    ctx.save();
-    const grad = ctx.createRadialGradient(head.x, head.y, 1, head.x, head.y, haloRadius);
-    grad.addColorStop(0, accentColor);
-    grad.addColorStop(1, "rgba(236, 72, 153, 0)");
-    ctx.fillStyle = grad;
-    ctx.globalAlpha = 0.28;
-    ctx.beginPath();
-    ctx.arc(head.x, head.y, haloRadius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    const headAge = Math.max(0, nowMs - headPoint.at);
+    const haloFactor = persistWhileWorking ? 1 : Math.pow(Math.max(0, 1 - headAge / effectiveHoldMs), 1.6);
+    if (haloFactor > 0.02) {
+      if (!persistWhileWorking && headAge < effectiveHoldMs) needsNextFrame = true;
+      const head = toCanvasPoint(headPoint);
+      const haloRadius = 11 * scale;
+      ctx.save();
+      const grad = ctx.createRadialGradient(head.x, head.y, 1, head.x, head.y, haloRadius);
+      grad.addColorStop(0, accentColor);
+      grad.addColorStop(1, "rgba(236, 72, 153, 0)");
+      ctx.fillStyle = grad;
+      ctx.globalAlpha = 0.28 * haloFactor;
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, haloRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   // 3. Expanding click / double-click ripple rings
@@ -319,6 +346,8 @@ export function AiBrowserCursorTrailLayer({
   pageKey,
   pageUrl,
   hidden = false,
+  persistWhileWorking = true,
+  trailHoldMs = CURSOR_TRAIL_HOLD_MS,
 }: AiBrowserCursorTrailLayerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pointsRef = useRef<CursorTrailPoint[]>([]);
@@ -385,7 +414,7 @@ export function AiBrowserCursorTrailLayer({
             op: opKind,
           },
           now,
-          { persistWhileWorking: true },
+          { persistWhileWorking, trailHoldMs },
         );
         if (opKind === "click" || opKind === "dblclick") {
           ripplesRef.current = [
@@ -426,6 +455,10 @@ export function AiBrowserCursorTrailLayer({
 
       const now = Date.now();
       ripplesRef.current = ripplesRef.current.filter((r) => now - r.at <= CURSOR_TRAIL_RIPPLE_MS);
+      if (!persistWhileWorking) {
+        pointsRef.current = pointsRef.current.filter((p) => now - p.at <= trailHoldMs);
+        canvas.dataset.points = String(pointsRef.current.length);
+      }
       const res = drawCursorTrailFrame(ctx, {
         canvasWidth: cssW,
         canvasHeight: cssH,
@@ -435,7 +468,8 @@ export function AiBrowserCursorTrailLayer({
         nowMs: now,
         accentColor: resolvePrimaryCssColor(canvas),
         surface,
-        persistWhileWorking: true,
+        persistWhileWorking,
+        trailHoldMs,
       });
 
       if (res.needsNextFrame && typeof requestAnimationFrame === "function") {
@@ -457,6 +491,7 @@ export function AiBrowserCursorTrailLayer({
     cursor?.x,
     cursor?.y,
     identity,
+    persistWhileWorking,
     stageRect.height,
     stageRect.left,
     stageRect.scaleX,
@@ -464,6 +499,7 @@ export function AiBrowserCursorTrailLayer({
     stageRect.top,
     stageRect.width,
     surface,
+    trailHoldMs,
   ]);
 
   if (!activeWorking) {

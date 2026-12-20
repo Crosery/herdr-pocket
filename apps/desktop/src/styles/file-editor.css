@@ -314,3 +314,291 @@
     display: none;
   }
 }
+
+/* Professional Code Editor (Monaco host, stage, large-file notice, Pocket status bar) */
+
+.pocket-monaco-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--ink);
+  position: relative;
+  overflow: hidden;
+}
+
+.pocket-monaco-large-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn-text) 24%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.pocket-monaco-large-banner > svg {
+  flex: none;
+}
+
+.pocket-monaco-stage-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.pocket-monaco-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  position: relative;
+}
+
+.pocket-monaco-stage .monaco-editor {
+  outline: none;
+}
+
+.pocket-monaco-stage .monaco-editor .find-widget {
+  border-radius: 8px;
+  box-shadow: var(--shadow-sm);
+}
+
+.pocket-monaco-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 20px 24px;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.pocket-monaco-loading-lines {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pocket-monaco-loading-lines > span {
+  display: block;
+  height: 11px;
+  border-radius: 6px;
+  background: var(--surface-3);
+}
+
+.pocket-monaco-loading-text {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.pocket-monaco-error {
+  position: absolute;
+  inset: 16px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--r-xs);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 24%, transparent);
+  background: var(--blush-soft);
+  color: var(--blush-text);
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.pocket-monaco-status {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-top: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  user-select: none;
+}
+
+.pocket-monaco-status-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pocket-monaco-status-right {
+  margin-left: auto;
+}
+
+.pocket-monaco-status-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.pocket-monaco-status-btn:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
+.pocket-monaco-status-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.pocket-monaco-status-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent-text) 24%, transparent);
+}
+
+.pocket-monaco-status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--sky-soft);
+  color: var(--sky-text);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pocket-monaco-status-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  color: var(--faint);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pocket-monaco-lang-select {
+  display: inline-flex;
+  align-items: center;
+}
+
+.pocket-monaco-lang-trigger {
+  min-width: 88px;
+  max-width: 150px;
+  height: 22px !important;
+  min-height: 22px !important;
+  padding: 0 7px !important;
+  font-size: calc(11px * var(--ts, 1)) !important;
+  border-radius: 5px !important;
+}
+
+@container fileviewer (max-width: 560px) {
+  .pocket-monaco-status-cmd {
+    display: none;
+  }
+}
+
+/* In-place Process-Isolated Heavy HTML Preview */
+
+.viewer-isolated-html {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.viewer-isolated-html-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.viewer-isolated-html-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.viewer-isolated-html-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.viewer-isolated-html-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+}
+
+.viewer-isolated-html-note {
+  padding: 12px 16px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+}

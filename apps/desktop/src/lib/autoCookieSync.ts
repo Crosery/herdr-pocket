@@ -47,6 +47,7 @@ export interface AutoCookieBackendRunReq {
   lastFingerprint?: string | null;
   interactive: boolean;
   reloadPanels: boolean;
+  targetUrl?: string;
 }
 
 export interface AutoCookieBackendRunRes {
@@ -123,6 +124,33 @@ export interface AutoCookieSyncTargetRequest {
   interactive?: boolean;
   reloadPanels?: boolean;
   force?: boolean;
+  /** Optional target URL being opened; local/preview URLs (`pocket-local://`, `file://`, `localhost`, `127.0.0.1`, `about:blank`, `blob:`, `data:`) skip Chrome cookie sync with 0 backend calls. */
+  targetUrl?: string;
+}
+
+/** Returns true when `url` is a local preview/loopback/data URL that never needs system browser cookies. */
+export function shouldSkipAutoCookieSyncForUrl(url?: string | null): boolean {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("pocket-local://") ||
+    lower.startsWith("file://") ||
+    lower.startsWith("about:") ||
+    lower.startsWith("blob:") ||
+    lower.startsWith("data:")
+  ) {
+    return true;
+  }
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
+    try {
+      const host = new URL(trimmed).hostname.toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "pocket-local.localhost";
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export interface AutoCookieSyncController {
@@ -391,7 +419,17 @@ export function createAutoCookieSyncController(
       return existing;
     }
 
-    // 4. Session Keychain permission denial anti-spam latch.
+    // 4. Local / preview / loopback URLs never need Chrome cookie import (saves 120-260ms).
+    if (!interactive && !isManual && shouldSkipAutoCookieSyncForUrl(req.targetUrl)) {
+      return finishImmediate({
+        status: "unchanged",
+        target: req.target,
+        targetKey,
+        reason: "本地或预览地址无需同步浏览器 Cookie",
+      });
+    }
+
+    // 4b. Session Keychain permission denial anti-spam latch.
     const bypassDenialLatch = isManual || interactive;
     if (permissionDenied && !bypassDenialLatch) {
       return finishImmediate({
@@ -501,6 +539,7 @@ export function createAutoCookieSyncController(
         lastFingerprint: bypassFingerprintCache ? null : (sameSource ? prevRecord!.fingerprint : null),
         interactive,
         reloadPanels,
+        ...(req.targetUrl ? { targetUrl: req.targetUrl } : {}),
       };
 
       let res: AutoCookieBackendRunRes;

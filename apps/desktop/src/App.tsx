@@ -27,7 +27,7 @@ import {
   closeAssistantOnboardingModal,
   shouldAutoOpenDesktopAssistantOnboarding,
 } from "./lib/assistant";
-import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession } from "./lib/bridge";
+import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
 import { initH5Pwa } from "./lib/pwa";
 import {
   fetchIdentityHint,
@@ -87,6 +87,7 @@ import {
   teaHouseStore,
 } from "./lib/teaHouse";
 import { logger } from "./lib/log";
+import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import {
   popL3Surface,
@@ -257,6 +258,7 @@ function PocketAppShell() {
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
   const teaIncomingAlert = teaHouseStore.use((s) => s.latestIncomingAlert);
+  const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
 
   useEnergyAttributes();
@@ -296,6 +298,33 @@ function PocketAppShell() {
   tabRef.current = tab;
   const selectedAgentRef = useRef(selectedAgent);
   selectedAgentRef.current = selectedAgent;
+
+  // Synchronously align `tab` when crossing the 860px layout breakpoint so `inAssistantView`
+  // never flashes `false` for even a single render frame (preserving active onboarding state).
+  const [prevMobileLayout, setPrevMobileLayout] = useState(mobileLayout);
+  if (prevMobileLayout !== mobileLayout) {
+    setPrevMobileLayout(mobileLayout);
+    if (mobileLayout && workbenchMode === "assistant" && tab !== "assistant") {
+      setTab("assistant");
+    } else if (mobileLayout && workbenchMode !== "assistant" && tab === "assistant") {
+      setTab("agents");
+    }
+  }
+
+  const handleMobileTab = useCallback((nextTab: TabId) => {
+    setTab(nextTab);
+    setWorkbenchMode(nextTab === "assistant" ? "assistant" : "work", { sync: false });
+  }, []);
+
+  // Keep desktop `workbenchMode` aligned with mobile `tab` while narrow so resizing back to
+  // wide desktop (`720 -> 1280`) also preserves Assistant view with zero `false` frames.
+  useEffect(() => {
+    if (!mobileLayout) return;
+    const expectedMode = tab === "assistant" ? "assistant" : "work";
+    if (workbenchMode !== expectedMode) {
+      setWorkbenchMode(expectedMode, { sync: false });
+    }
+  }, [mobileLayout, tab, workbenchMode]);
 
   // Give the relay up to 1200ms after boot to send welcome.tutorialStatus so cleared-cache returning users never flash the tutorial.
   useEffect(() => {
@@ -402,7 +431,7 @@ function PocketAppShell() {
 
   useEffect(() => {
     const platform = detectPlatform();
-    document.documentElement.setAttribute("data-platform", platform);
+    document.documentElement.setAttribute("data-platform", resolveDocumentPlatformAttr(platform));
     document.documentElement.setAttribute("data-client", isH5Web() ? "h5" : isHarmony() ? "harmony" : "desktop");
     // macOS app: the title bar overlays the window and the traffic lights sit in the sidebar (R36 / N4).
     let offTrafficLights: (() => void) | null = null;
@@ -774,6 +803,7 @@ function PocketAppShell() {
       // The desktop shell has its own shortcuts (shell/shortcuts.ts).
       if (!mobileRef.current) return;
       const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
+      if (!imeBusy && shouldDesktopShellYieldKeyToMonaco(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
       if (!imeBusy && mod && !e.altKey && lowerKey === "g" && isAnyPaneFindOpen()) {
@@ -967,7 +997,7 @@ function PocketAppShell() {
   const overlays = (
     <>
       {!mobileLayout && workbenchMode !== "assistant" ? <TeaHouseFriendConfirmModal /> : null}
-      {teaIncomingAlert ? (
+      {teaIncomingAlert && !teaSurfaceActive ? (
         <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
           <button
             type="button"
@@ -989,7 +1019,7 @@ function PocketAppShell() {
             />
             <div className="tea-incoming-toast-body">
               <div className="tea-incoming-toast-top">
-                <span className="tea-incoming-toast-tag">茶会消息</span>
+                <span className="tea-incoming-toast-tag">茶话会消息</span>
                 <span className="tea-incoming-toast-name truncate">{teaIncomingAlert.senderName}</span>
               </div>
               <div className="tea-incoming-toast-msg truncate">{teaIncomingAlert.preview}</div>
@@ -999,7 +1029,7 @@ function PocketAppShell() {
             type="button"
             className="tea-incoming-toast-close"
             data-testid="tea-incoming-alert-close-btn"
-            aria-label="关闭茶会新消息提醒"
+            aria-label="关闭茶话会新消息提醒"
             onClick={dismissTeaIncomingAlert}
           >
             <X size={13} />
@@ -1239,54 +1269,58 @@ function PocketAppShell() {
 
   const fontSize = `${Math.round(14 * textScale)}px`;
 
+  // Keep `overlays` mounted at a stable sibling position outside the `mobileLayout` conditional
+  // so resizing across the 860px breakpoint NEVER unmounts open modals (such as AssistantOnboardingModal).
   // Mobile tab rendering (`tab === "assistant" ? <AssistantView ... /> : null`) is delegated to MobileAppShell.
-  if (mobileLayout) {
-    return (
-      <MobileAppShell
-        tab={tab}
-        onTab={setTab}
-        selectedAgentKey={selectedAgent}
-        onSelectAgent={setSelectedAgent}
-        workbenchAgent={workbenchAgent}
-        onOpenWorkbench={(key) => {
-          setWorkbenchAgent(key);
-          setTab("workbench");
-        }}
-        onPairPhone={handlePairPhone}
-        onConnectRelay={handleConnectRelay}
-        banner={banner}
-        overlays={overlays}
-        fontSize={fontSize}
-      />
-    );
-  }
-
   return (
-    <div className="v3-root" style={{ fontSize }}>
-      <DesktopShell
-        collapsed={rail}
-        canToggleSidebar={tier !== "rail"}
-        onToggleSidebar={handleToggleSidebar}
-        onPairPhone={handlePairPhone}
-        onConnectRelay={handleConnectRelay}
-        onReopenGuide={handleReopenGuide}
-      />
-      {overlays}
-      {!server && !firstGuideClosed && !guide ? (
-        <OnboardingView
-          onDemo={openDemoQuestion}
-          key={autoError ?? "guide"}
-          overlay
-          frame
-          initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
-          initialError={autoError}
-          onClose={() => {
-            setAutoError(null);
-            setFirstGuideClosed(true);
+    <>
+      {mobileLayout ? (
+        <MobileAppShell
+          tab={tab}
+          onTab={handleMobileTab}
+          selectedAgentKey={selectedAgent}
+          onSelectAgent={setSelectedAgent}
+          workbenchAgent={workbenchAgent}
+          onOpenWorkbench={(key) => {
+            setWorkbenchAgent(key);
+            setTab("workbench");
           }}
+          onPairPhone={handlePairPhone}
+          onConnectRelay={handleConnectRelay}
+          banner={banner}
+          overlays={null}
+          fontSize={fontSize}
         />
-      ) : null}
-    </div>
+      ) : (
+        <div className="v3-root" style={{ fontSize }}>
+          <DesktopShell
+            collapsed={rail}
+            canToggleSidebar={tier !== "rail"}
+            onToggleSidebar={handleToggleSidebar}
+            onPairPhone={handlePairPhone}
+            onConnectRelay={handleConnectRelay}
+            onReopenGuide={handleReopenGuide}
+          />
+          {!server && !firstGuideClosed && !guide ? (
+            <OnboardingView
+              onDemo={openDemoQuestion}
+              key={autoError ?? "guide"}
+              overlay
+              frame
+              initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
+              initialError={autoError}
+              onClose={() => {
+                setAutoError(null);
+                setFirstGuideClosed(true);
+              }}
+            />
+          ) : null}
+        </div>
+      )}
+      <div className="v3-overlay-host" style={{ display: "contents", fontSize }}>
+        {overlays}
+      </div>
+    </>
   );
 }
 

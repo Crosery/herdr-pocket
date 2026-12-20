@@ -1,7 +1,7 @@
 {
   "name": "@herdr-pocket/desktop",
   "private": true,
-  "version": "0.3.45-beta.2",
+  "version": "0.3.45",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -30,6 +30,8 @@
     "jsqr": "^1.4.0",
     "lucide-react": "^0.511.0",
     "marked": "^18.4.0",
+    "mermaid": "12.4.1",
+    "monaco-editor": "^0.58.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

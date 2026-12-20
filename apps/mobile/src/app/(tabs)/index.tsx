@@ -35,7 +35,8 @@ import { openAgent } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
 import { CallBar, CallScreen } from "../../components/CallScreen";
-import { AgentLink, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
@@ -639,6 +640,8 @@ export default function AssistantScreen() {
           padRight={padRight}
           onPickSuggestion={(s) => void send(s)}
           onOpenPicker={() => setPickerOpen(true)}
+          onOpenTask={() => setSegment("routines")}
+          onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)}
           onError={setToast}
         />
 
@@ -725,10 +728,10 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 }) {
   const p = usePalette();
   const draft = useAssistantDraft((s) => s.draft);
-  const isTyping = draft.trim().length > 0;
+  const hasDraft = draft.trim().length > 0;
   const mood = useMemo(
     () =>
-      isTyping
+      hasDraft
         ? deriveMobileCompanionMood({
             busy,
             busyLabel,
@@ -741,7 +744,7 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
             lastNoticeText,
           })
         : baseMood,
-    [baseMood, blockedCount, busy, busyLabel, draft, hasError, isTyping, lastConversationRole, lastConversationText, lastNoticeText],
+    [baseMood, blockedCount, busy, busyLabel, draft, hasDraft, hasError, lastConversationRole, lastConversationText, lastNoticeText],
   );
   const moodLabel = MOBILE_COMPANION_MOOD_META[mood]?.label;
 
@@ -762,7 +765,7 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
       <MobileLivingCompanion
         mood={mood}
         busy={busy}
-        isTyping={isTyping}
+        isTyping={false}
         pauseWhenIdle={false}
         size={46}
       />
@@ -787,6 +790,8 @@ const AssistantChatBody = memo(function AssistantChatBody({
   padRight,
   onPickSuggestion,
   onOpenPicker,
+  onOpenTask,
+  onPrefillReply,
   onError,
 }: {
   listRef: React.RefObject<FlatList<AssistantItem> | null>;
@@ -804,6 +809,8 @@ const AssistantChatBody = memo(function AssistantChatBody({
   padRight: number;
   onPickSuggestion: (s: string) => void;
   onOpenPicker: () => void;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
 }) {
   const p = usePalette();
@@ -851,11 +858,13 @@ const AssistantChatBody = memo(function AssistantChatBody({
           busyLabel={isTurnActive ? busyLabel : null}
           freshLive={Boolean(freshLiveIds?.has(item.id))}
           streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
           onError={onError}
         />
       );
     },
-    [busy, busyLabel, freshLiveIds, onError, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
   const latestOwnsLiveProgress = useMemo(() => {
@@ -2280,6 +2289,8 @@ const Bubble = memo(function Bubble({
   busyLabel = null,
   freshLive = false,
   streamKey,
+  onOpenTask,
+  onPrefillReply,
   onError,
 }: {
   item: AssistantItem;
@@ -2287,6 +2298,8 @@ const Bubble = memo(function Bubble({
   busyLabel?: string | null;
   freshLive?: boolean;
   streamKey?: string;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
   onError: (m: string) => void;
 }) {
   const p = usePalette();
@@ -2344,13 +2357,30 @@ const Bubble = memo(function Bubble({
 
   if (item.action) return <ActionCard item={item} onError={onError} />;
 
-  if (item.role === "notice" && item.notice) return <NoticeBubble item={item} />;
+  if (item.role === "notice" && item.notice) {
+    return <NoticeBubble item={item} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />;
+  }
 
   if (item.role === "user") {
+    const originLabel = formatMobileOriginBadge(item.origin);
     return (
       <View
         style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
       >
+        {originLabel ? (
+          <View
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+            }}
+          >
+            <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{originLabel}</Text>
+          </View>
+        ) : null}
         <View
           style={{
             backgroundColor: p.surface2,
@@ -2375,11 +2405,26 @@ const Bubble = memo(function Bubble({
   );
   const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || !hasSteps;
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
+  const assistantOriginLabel = formatMobileOriginBadge(item.origin);
 
   return (
     <View
       style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
+      {assistantOriginLabel ? (
+        <View
+          style={{
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: 6,
+            backgroundColor: p.surface2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+          }}
+        >
+          <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{assistantOriginLabel}</Text>
+        </View>
+      ) : null}
       {hasSteps ? (
         <AssistantExecChain
           steps={item.steps ?? []}
@@ -2417,6 +2462,18 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
+      ) : null}
+      {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+        <MobileInlineExtras
+          anchors={item.anchors}
+          collapsibleDetails={item.collapsibleDetails}
+          actions={item.actions}
+          incidentKey={item.incidentKey}
+          acknowledged={item.acknowledged}
+          onOpenAgent={openAgent}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
+        />
       ) : null}
       {isTurnActive ? (
         hasSteps ? null : (
@@ -2596,11 +2653,22 @@ function Composer({
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const inputFocusedRef = useRef(false);
   const empty = !value.trim();
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
+  const handlePressSend = () => {
+    const keepFocus = inputRef.current?.isFocused?.() || inputFocusedRef.current;
+    void onSend(value);
+    if (keepFocus) {
+      requestAnimationFrame(() => {
+        inputRef.current?.focus?.();
+      });
+    }
+  };
   return (
     <View
       style={{
@@ -2626,9 +2694,17 @@ function Composer({
       }}
     >
       <TextInput
+        ref={inputRef}
         value={value}
         onChangeText={onChangeText}
-        onFocus={bumpKeyboardShowSeq}
+        onFocus={() => {
+          inputFocusedRef.current = true;
+          bumpKeyboardShowSeq();
+        }}
+        onBlur={() => {
+          inputFocusedRef.current = false;
+        }}
+        blurOnSubmit={false}
         placeholder={`和${name}说点什么…`}
         placeholderTextColor={p.faint}
         multiline
@@ -2643,35 +2719,38 @@ function Composer({
         }}
         accessibilityLabel={`发给${name}的消息`}
       />
-      {busy ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          {!empty ? (
-            <SendPill
-              width={metrics.sendWidth}
-              height={metrics.actionHeight}
-              disabled={sending}
-              a11y="发送并切换指令"
-              onPress={() => void onSend(value)}
+      {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+        {busy ? (
+          <>
+            {!empty ? (
+              <SendPill
+                width={metrics.sendWidth}
+                height={metrics.actionHeight}
+                disabled={sending}
+                a11y="发送并切换指令"
+                onPress={handlePressSend}
+              />
+            ) : null}
+            <IconTile
+              icon="stop"
+              tone="danger"
+              size={metrics.actionHeight}
+              onPress={onStop}
+              a11y="停止当前回复"
             />
-          ) : null}
-          <IconTile
-            icon="stop"
-            tone="danger"
-            size={metrics.actionHeight}
-            onPress={onStop}
-            a11y="停止当前回复"
+          </>
+        ) : empty && voice && !inCall ? (
+          <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
+        ) : (
+          <SendPill
+            width={metrics.sendWidth}
+            height={metrics.actionHeight}
+            disabled={empty || sending}
+            onPress={handlePressSend}
           />
-        </View>
-      ) : empty && voice && !inCall ? (
-        <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
-      ) : (
-        <SendPill
-          width={metrics.sendWidth}
-          height={metrics.actionHeight}
-          disabled={empty || sending}
-          onPress={() => void onSend(value)}
-        />
-      )}
+        )}
+      </View>
     </View>
   );
 }

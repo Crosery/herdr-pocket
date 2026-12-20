@@ -1,6 +1,17 @@
 import { nextVisibleAttention } from "./interactionScope";
 import type { Agent, AgentStatus, SpaceInfo } from "@herdr-pocket/protocol";
-import { loadSoundCatalog, notifyWithSelectedSound, playAttentionChime, type AlertSoundCategory } from "./alertSound";
+import {
+  LONG_TASK_ALERT_THRESHOLD_MS,
+  getCachedSoundCatalog,
+  isSubagentLikeAgent,
+  loadSoundCatalog,
+  logNotifySound,
+  notifyWithSelectedSound,
+  resolveSoundIdForCategory,
+  type AlertSoundCategory,
+  type AlertSoundSuppressedReason,
+} from "./alertSound";
+export { isSubagentLikeAgent };
 import { isAgentAlertRecentlyNotified, markAgentAlertNotified } from "./bridge";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
@@ -45,7 +56,7 @@ export const ATTENTION_CATEGORY_META: Record<
 };
 
 const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|授权|允许|审批|权限|确认执行/i;
-const LONG_TASK_MS = 45_000;
+const LONG_TASK_MS = LONG_TASK_ALERT_THRESHOLD_MS;
 const PEEK_DURATION_MS = 5_600;
 const DEMO_HOLD_MS = 12_000;
 const INCIDENT_SIGNATURE_SEP = "\u001f";
@@ -661,6 +672,29 @@ function soundCategoryFor(category: AttentionCategory): AlertSoundCategory {
   return "blocked";
 }
 
+/**
+ * Classifies whether a background attention alert should be silenced before emitting an OS
+ * banner or sound (notifications disabled, subagent completion, short micro-task completion,
+ * or foreground window focus suppression).
+ */
+export function classifyAttentionAlertSuppression(
+  alert: Pick<AttentionSystemAlert, "category" | "elapsedMs">,
+  agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where"> | undefined,
+  settings: Pick<
+    ReturnType<typeof settingsStore.get>,
+    "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused"
+  >,
+  windowFocused: boolean,
+): AlertSoundSuppressedReason | null {
+  if (!settings.notifications) return "notifications_disabled";
+  if (alert.category === "completed" && isSubagentLikeAgent(agent)) return "subagent";
+  if (alert.category === "completed" && settings.alertChimeOnlyLongTasks && alert.elapsedMs < LONG_TASK_MS) {
+    return "short_task";
+  }
+  if (windowFocused && settings.notifySuppressWhenFocused) return "focused";
+  return null;
+}
+
 function syncAttentionFromRuntime(): void {
   const live = liveStore.get();
   const all = allAgents(live.agents);
@@ -704,28 +738,83 @@ function syncAttentionFromRuntime(): void {
     savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
   }
 
-  const allowOsBanner = notifOn && (!prevState.windowFocused || !settings.notifySuppressWhenFocused);
+  const eligibleAlerts: AttentionSystemAlert[] = [];
   for (const alert of result.systemAlerts) {
-    if (alert.category === "completed" && settings.alertChimeOnlyLongTasks && alert.elapsedMs < LONG_TASK_MS) {
-      continue;
-    }
     const soundCat = soundCategoryFor(alert.category);
-    if (isAgentAlertRecentlyNotified(alert.item.agentKey, soundCat)) {
+    const agent = byKey.get(alert.item.agentKey);
+    const suppressed = classifyAttentionAlertSuppression(alert, agent, settings, prevState.windowFocused);
+    if (suppressed !== null) {
+      if (suppressed === "focused") {
+        markAgentAlertNotified(alert.item.agentKey, soundCat);
+      }
+      logNotifySound({
+        source: "attention",
+        category: soundCat,
+        soundId: resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), settings),
+        suppressedReason: suppressed,
+        elapsedMs: alert.elapsedMs,
+        agentKey: alert.item.agentKey,
+      });
       continue;
     }
-    if (allowOsBanner) {
-      markAgentAlertNotified(alert.item.agentKey, soundCat);
-      const tag = ATTENTION_CATEGORY_META[alert.category].label;
-      void notifyWithSelectedSound(`${alert.item.title} · ${tag}`, alert.item.subtitle, {
-        subtitle: alert.item.spaceName,
+    if (isAgentAlertRecentlyNotified(alert.item.agentKey, soundCat)) {
+      logNotifySound({
+        source: "attention",
         category: soundCat,
-        playSound: settings.alertSound,
-        forceForeground: !settings.notifySuppressWhenFocused,
-        dedupKey: alert.item.id,
+        soundId: resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), settings),
+        suppressedReason: "deduped",
+        elapsedMs: alert.elapsedMs,
+        agentKey: alert.item.agentKey,
       });
-    } else if (notifOn && settings.alertSound) {
-      markAgentAlertNotified(alert.item.agentKey, soundCat);
-      playAttentionChime(soundCat, alert.elapsedMs);
+      continue;
+    }
+    eligibleAlerts.push(alert);
+  }
+
+  if (eligibleAlerts.length > 0) {
+    eligibleAlerts.sort(
+      (a, b) =>
+        ATTENTION_CATEGORY_META[a.category].priority - ATTENTION_CATEGORY_META[b.category].priority ||
+        b.item.ts - a.item.ts,
+    );
+    const primary = eligibleAlerts[0]!;
+    const primaryCat = soundCategoryFor(primary.category);
+    const burstContainsError = eligibleAlerts.some((a) => a.category === "error");
+    for (const alert of eligibleAlerts) {
+      markAgentAlertNotified(alert.item.agentKey, soundCategoryFor(alert.category));
+    }
+    const primaryTag = ATTENTION_CATEGORY_META[primary.category].label;
+    const isBurst = eligibleAlerts.length > 1;
+    const title = isBurst
+      ? `${primary.item.title} 等 ${eligibleAlerts.length} 项 · ${primaryTag}`
+      : `${primary.item.title} · ${primaryTag}`;
+    const body = isBurst
+      ? `${primary.item.subtitle}（另有 ${eligibleAlerts.length - 1} 个任务同步提醒）`
+      : primary.item.subtitle;
+    void notifyWithSelectedSound(title, body, {
+      subtitle: primary.item.spaceName,
+      category: primaryCat,
+      playSound: settings.alertSound,
+      forceForeground: !settings.notifySuppressWhenFocused,
+      dedupKey: isBurst ? `${primary.item.id}:burst:${eligibleAlerts.length}` : primary.item.id,
+      source: "attention",
+      windowFocused: prevState.windowFocused,
+      urgent: burstContainsError,
+      elapsedMs: primary.elapsedMs,
+      agentKey: primary.item.agentKey,
+    });
+    for (let i = 1; i < eligibleAlerts.length; i += 1) {
+      const absorbed = eligibleAlerts[i]!;
+      const absorbedCat = soundCategoryFor(absorbed.category);
+      logNotifySound({
+        source: "attention",
+        category: absorbedCat,
+        soundId: resolveSoundIdForCategory(absorbedCat, getCachedSoundCatalog(), settings),
+        suppressedReason: "cooldown",
+        elapsedMs: absorbed.elapsedMs,
+        agentKey: absorbed.item.agentKey,
+        coalescedCount: i,
+      });
     }
   }
 

@@ -44,6 +44,7 @@ import {
   getCommonAcpHarnessEntry,
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
+  normalizeAcpFallbacksOnPrimarySwitch,
   resolveAcpModelThinkingLevels,
   resolveHttpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
@@ -60,6 +61,12 @@ import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
+import {
+  AssistantInlineExtras,
+  AssistantInlineProseNotice,
+  AssistantOriginChip,
+  isInlineProseNotice,
+} from "../components/AssistantInlineProseNotice";
 import {
   assistantAvatarStore,
   deriveCompanionExpression,
@@ -118,6 +125,7 @@ import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfe
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch,
+  ackAssistantIncident,
   assistantActionError,
   assistantConfigStore,
   assistantMemoryStore,
@@ -582,37 +590,65 @@ export function AssistantView({
           : baseCfg.acp?.permissionMode === "full"
             ? "full"
             : "auto";
+      const baseAutoFailover =
+        typeof baseCfg.autoFailover === "boolean"
+          ? baseCfg.autoFailover
+          : baseCfg.acp?.fallbackToModel !== false;
+      const optimisticFallbacks = normalizeAcpFallbacksOnPrimarySwitch({
+        previousHarness: baseCfg.acp?.harness,
+        previousModel: baseCfg.acp?.model,
+        nextHarness: harnessId,
+        nextModel: cleanModel,
+        existingFallbacks: baseCfg.acp?.fallbacks,
+        harnesses: acpHarnesses,
+        autoFailover: baseAutoFailover,
+      });
       const optimisticAcp: AssistantAcpConfig = {
         harness: harnessId,
         ...(cleanModel ? { model: cleanModel } : {}),
         deviceId: baseCfg.acp?.deviceId,
         ...(clampedEffort ? { effort: clampedEffort } : {}),
-        fallbacks: baseCfg.acp?.fallbacks ?? [],
-        fallbackToModel: baseCfg.acp?.fallbackToModel !== false,
+        fallbacks: optimisticFallbacks,
+        fallbackToModel: baseAutoFailover,
         permissionMode: preservedPermMode,
       };
       const seq = ++engineSwitchSeqRef.current;
       setOptimisticPatch({ seq, executionMode: "acp", acp: optimisticAcp });
       try {
-        await saveAssistantConfigWithRevRetry((latest) => ({
-          rev: latest.rev,
-          executionMode: "acp",
-          acp: {
-            harness: harnessId,
-            // Explicit empty string guarantees cross-harness switches clear any stale model ID.
-            model: cleanModel ?? "",
-            deviceId: latest.acp?.deviceId,
-            effort: clampedEffort ?? "",
-            fallbacks: latest.acp?.fallbacks ?? [],
-            fallbackToModel: latest.acp?.fallbackToModel !== false,
-            permissionMode:
-              latest.acp?.permissionMode === "ask"
-                ? "ask"
-                : latest.acp?.permissionMode === "full"
-                  ? "full"
-                  : "auto",
-          },
-        }));
+        await saveAssistantConfigWithRevRetry((latest) => {
+          const latestAutoFailover =
+            typeof latest.autoFailover === "boolean"
+              ? latest.autoFailover
+              : latest.acp?.fallbackToModel !== false;
+          return {
+            rev: latest.rev,
+            executionMode: "acp",
+            autoFailover: latestAutoFailover,
+            acp: {
+              harness: harnessId,
+              // Explicit empty string guarantees cross-harness switches clear any stale model ID.
+              model: cleanModel ?? "",
+              deviceId: latest.acp?.deviceId,
+              effort: clampedEffort ?? "",
+              fallbacks: normalizeAcpFallbacksOnPrimarySwitch({
+                previousHarness: latest.acp?.harness,
+                previousModel: latest.acp?.model,
+                nextHarness: harnessId,
+                nextModel: cleanModel,
+                existingFallbacks: latest.acp?.fallbacks,
+                harnesses: acpHarnesses,
+                autoFailover: latestAutoFailover,
+              }),
+              fallbackToModel: latestAutoFailover,
+              permissionMode:
+                latest.acp?.permissionMode === "ask"
+                  ? "ask"
+                  : latest.acp?.permissionMode === "full"
+                    ? "full"
+                    : "auto",
+            },
+          };
+        });
         if (engineSwitchSeqRef.current === seq) {
           setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
           const effortSuffix = clampedEffort ? ` · ${formatEffortLabel(clampedEffort, true)}` : "";
@@ -1920,7 +1956,16 @@ export function AssistantView({
             </div>
           ) : (
             <>
-              <AssistantMessages items={items} busy={busy} busyLabel={busyLabel} onOpenAgent={onOpenAgent} />
+              <AssistantMessages
+                items={items}
+                busy={busy}
+                busyLabel={busyLabel}
+                onOpenAgent={onOpenAgent}
+                onPrefillPrompt={(prompt) => {
+                  setText(prompt);
+                  window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
+                }}
+              />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
                 const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
                 return (
@@ -2623,11 +2668,13 @@ const AssistantMessages = memo(function AssistantMessages({
   busy = false,
   busyLabel = null,
   onOpenAgent,
+  onPrefillPrompt,
 }: {
   items: readonly AssistantItem[];
   busy?: boolean;
   busyLabel?: string | null;
   onOpenAgent: (key: string) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
   const saveTask = useCallback((title: string, notes?: string) => {
@@ -2654,6 +2701,7 @@ const AssistantMessages = memo(function AssistantMessages({
         onOpenAgent={onOpenAgent}
         onSaveTask={saveTask}
         onError={reportError}
+        onPrefillPrompt={onPrefillPrompt}
       />
     );
   });
@@ -2679,7 +2727,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
       className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`}
       data-streaming={showCaret ? "true" : undefined}
     >
-      <RichMarkdown text={displayedText || "…"} onOpenFile={onOpenFile} />
+      <RichMarkdown text={displayedText || "…"} streaming={showCaret} onOpenFile={onOpenFile} />
       {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
     </div>
   );
@@ -2692,6 +2740,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent,
   onSaveTask,
   onError,
+  onPrefillPrompt,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
@@ -2699,6 +2748,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent: (key: string) => void;
   onSaveTask?: (title: string, notes?: string) => void;
   onError: (error: unknown) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [copiedReply, setCopiedReply] = useState(false);
@@ -2795,6 +2845,18 @@ const AssistantBubble = memo(function AssistantBubble({
 
   if (item.notice) {
     const n = item.notice;
+    if (isInlineProseNotice(n)) {
+      return (
+        <AssistantInlineProseNotice
+          notice={n}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
+        />
+      );
+    }
     const vis = noticeBadgeVisual(n);
     return (
       <div className="bubble-row assistant is-card">
@@ -2833,6 +2895,7 @@ const AssistantBubble = memo(function AssistantBubble({
   const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
+      {item.origin ? <AssistantOriginChip origin={item.origin} /> : null}
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
@@ -2860,6 +2923,20 @@ const AssistantBubble = memo(function AssistantBubble({
             </div>
           )}
         </div>
+      ) : null}
+      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+        <AssistantInlineExtras
+          anchors={item.anchors}
+          collapsibleDetails={item.collapsibleDetails}
+          actions={item.actions}
+          incidentKey={item.incidentKey}
+          acknowledged={item.acknowledged}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
+        />
       ) : null}
       {activeTurn ? (
         hasProgress ? null : (

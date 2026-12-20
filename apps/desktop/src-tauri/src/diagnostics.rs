@@ -139,6 +139,14 @@ pub fn log_startup_profile(app: &AppHandle) {
             "version".into(),
             Value::String(app.package_info().version.to_string()),
         );
+        #[cfg(target_os = "linux")]
+        {
+            m.insert(
+                "linuxWebkitEnv".into(),
+                serde_json::to_value(crate::linux_env::collect_current_linux_webkit_env_snapshot())
+                    .unwrap_or(Value::Null),
+            );
+        }
     }
     logging::info("sys.boot", "desktop hardware & OS profile", profile);
 }
@@ -244,7 +252,8 @@ pub fn report_previous_crash_if_any(_app: &AppHandle) {}
 
 fn system_section(app: &AppHandle) -> Value {
     let pkg = app.package_info();
-    json!({
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut out = json!({
         "app": pkg.version.to_string(),
         "identifier": app.config().identifier,
         "build": if cfg!(debug_assertions) { "debug" } else { "release" },
@@ -254,7 +263,16 @@ fn system_section(app: &AppHandle) -> Value {
         "logLevel": logging::min_level().as_str(),
         "logUpload": logging::upload_enabled(),
         "queuedForRelay": logging::relay_queue_len(),
-    })
+    });
+    #[cfg(target_os = "linux")]
+    if let Value::Object(ref mut m) = out {
+        m.insert(
+            "linuxWebkitEnv".into(),
+            serde_json::to_value(crate::linux_env::collect_current_linux_webkit_env_snapshot())
+                .unwrap_or(Value::Null),
+        );
+    }
+    out
 }
 
 fn session_section(app: &AppHandle) -> Value {

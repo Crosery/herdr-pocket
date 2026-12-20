@@ -83,6 +83,7 @@ export interface AcpHarnessInfo {
   authRequired?: boolean;
   probeStatus?: AcpProbeStatus;
   probeError?: AcpFailureReason;
+  recommended?: boolean;
 }
 
 export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
@@ -214,13 +215,61 @@ const ACP_SHELL_TOOL_NAMES = new Set([
 ]);
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
 const ACP_SLASH_EFFORT_SUFFIX_RE = /^(.+?)\/(none|minimal|low|medium|high|xhigh|max)$/i;
+/**
+ * Default first-token deadline for local ACP harnesses (45s).
+ * Resuming a multi-turn local session (e.g. OMP/Claude/Codex with internal routing or thinking)
+ * routinely takes 15–30s before emitting the first token; 15s prematurely aborts live turns.
+ */
+export const ACP_DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 45_000;
+/** Accumulated UTF-8 prompt/response/image byte budget per auto-resumed ACP session before proactive handoff rotation (512 KiB). */
+export const ACP_SESSION_HANDOFF_MAX_BYTES = 512 * 1024;
+/** Accumulated inline screenshot budget per auto-resumed ACP session before proactive handoff rotation. */
+export const ACP_SESSION_HANDOFF_MAX_IMAGES = 8;
+/** Accumulated turn budget per auto-resumed ACP session before proactive handoff rotation (100 turns). */
+export const ACP_SESSION_HANDOFF_MAX_TURNS = 100;
+/** Tighter byte budget for background wake/sub-assistant ACP sessions (`assistant:woken`, `assistant:sub`, etc.) (128 KiB). */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_BYTES = 128 * 1024;
+/** Tighter screenshot budget for background wake/sub-assistant ACP sessions. */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_IMAGES = 4;
+/** Tighter turn budget for background wake/sub-assistant ACP sessions (16 turns). */
+export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_TURNS = 16;
+
+export function isBackgroundAcpSessionKey(sessionKey: string): boolean {
+  return (
+    sessionKey === "assistant:woken" ||
+    sessionKey === "assistant:sub" ||
+    sessionKey.startsWith("assistant:cal:") ||
+    sessionKey.startsWith("assistant:reminder")
+  );
+}
+
+export function resolveAcpSessionBudget(
+  sessionKey: string,
+  limits: { maxSessionBytes: number; maxSessionImages: number; maxSessionTurns: number } = ACP_DEFAULT_LIMITS,
+): { maxBytes: number; maxImages: number; maxTurns: number } {
+  if (isBackgroundAcpSessionKey(sessionKey)) {
+    return {
+      maxBytes: Math.min(limits.maxSessionBytes, ACP_BACKGROUND_SESSION_HANDOFF_MAX_BYTES),
+      maxImages: Math.min(limits.maxSessionImages, ACP_BACKGROUND_SESSION_HANDOFF_MAX_IMAGES),
+      maxTurns: Math.min(limits.maxSessionTurns, ACP_BACKGROUND_SESSION_HANDOFF_MAX_TURNS),
+    };
+  }
+  return {
+    maxBytes: limits.maxSessionBytes,
+    maxImages: limits.maxSessionImages,
+    maxTurns: limits.maxSessionTurns,
+  };
+}
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
-  rpcTimeoutMs: 10_000, probeTimeoutMs: ACP_PROBE_TIMEOUT_MS, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
+  rpcTimeoutMs: 10_000, probeTimeoutMs: ACP_PROBE_TIMEOUT_MS, firstTokenTimeoutMs: ACP_DEFAULT_FIRST_TOKEN_TIMEOUT_MS, timeoutMs: 120_000, shutdownGraceMs: 250,
   idleMs: 5 * 60_000, cooldownMs: 5 * 60_000, catalogTtlMs: 5 * 60_000, failedProbeTtlMs: 60_000, transientProbeTtlMs: 0,
   maxSessions: 4, maxProbeConcurrency: 6, maxProbeQueue: 64, maxQueue: 128, maxCandidates: 16, maxCacheEntries: 512,
   maxFrameBytes: 4 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024, maxSteps: 256, maxModels: 2048,
+  maxSessionBytes: ACP_SESSION_HANDOFF_MAX_BYTES,
+  maxSessionImages: ACP_SESSION_HANDOFF_MAX_IMAGES,
+  maxSessionTurns: ACP_SESSION_HANDOFF_MAX_TURNS,
 };
 type Limits = typeof ACP_DEFAULT_LIMITS;
 
@@ -388,7 +437,32 @@ export function loadAcpSavedSessions(filePath: string): AcpSavedSession[] {
       const harness = string(item.harness);
       const sessionId = string(item.sessionId);
       if (!sessionKey || !cwd || !isAbsolute(cwd) || !harness || !sessionId) continue;
-      out.push({ sessionKey, cwd, harness, sessionId });
+      const approxBytes =
+        typeof item.approxBytes === "number" && Number.isFinite(item.approxBytes) && item.approxBytes >= 0
+          ? Math.round(item.approxBytes)
+          : undefined;
+      const imageCount =
+        typeof item.imageCount === "number" && Number.isFinite(item.imageCount) && item.imageCount >= 0
+          ? Math.round(item.imageCount)
+          : undefined;
+      const turnCount =
+        typeof item.turnCount === "number" && Number.isFinite(item.turnCount) && item.turnCount >= 0
+          ? Math.round(item.turnCount)
+          : undefined;
+      const updatedAt =
+        typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt > 0
+          ? Math.round(item.updatedAt)
+          : undefined;
+      out.push({
+        sessionKey,
+        cwd,
+        harness,
+        sessionId,
+        ...(approxBytes !== undefined ? { approxBytes } : {}),
+        ...(imageCount !== undefined ? { imageCount } : {}),
+        ...(turnCount !== undefined ? { turnCount } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      });
     }
     return out;
   } catch {
@@ -426,7 +500,20 @@ export interface AcpPermissionRequestEvent {
 }
 
 export interface AcpFallbackCandidate { harness?: AcpHarnessId; model?: string; effort?: string }
-export interface AcpSavedSession { sessionKey: string; cwd: string; harness: AcpHarnessId; sessionId: string }
+export interface AcpSavedSession {
+  sessionKey: string;
+  cwd: string;
+  harness: AcpHarnessId;
+  sessionId: string;
+  /** Accumulated approximate UTF-8 payload bytes observed across turns on this session. */
+  approxBytes?: number;
+  /** Accumulated inline screenshot count observed across turns on this session. */
+  imageCount?: number;
+  /** Accumulated completed turn count on this session. */
+  turnCount?: number;
+  /** Last activity epoch timestamp (ms). */
+  updatedAt?: number;
+}
 export interface AcpRunnerDeps {
   /** An explicit registry replaces the built-ins. customHarnesses extends or overrides it. */
   harnesses?: readonly AcpHarnessConfig[];
@@ -465,6 +552,8 @@ export interface AcpSessionRequest {
   mode?: string;
   /** When true, Relay owns tool execution; disable native harness CLI tools and deny stray native permission prompts. */
   disableNativeTools?: boolean;
+  /** When true, evict any persisted session for `(cwd, sessionKey, harness)` and open a clean `session/new`. */
+  forceNewSession?: boolean;
   configOptions?: Readonly<Record<string, string | boolean>>;
   signal?: AbortSignal;
 }
@@ -479,6 +568,8 @@ export interface AcpPromptRequest extends AcpSessionRequest {
   ) => AcpPermissionDecision | Promise<AcpPermissionDecision>;
   timeoutMs?: number;
   firstTokenTimeoutMs?: number;
+  /** Clear stale cooldown for the requested primary harness/model before running (e.g. after explicit user switch). */
+  clearCooldown?: boolean;
   onDelta?: (text: string) => void;
   onReasoning?: (text: string) => void;
   onToolStep?: (step: AcpToolStep) => void;
@@ -503,6 +594,10 @@ export type AcpPromptResult = {
   sessionId?: string;
   usedHarness?: AcpHarnessId;
   usedModel?: string;
+  /** True when hostd rotated a handoff-requested or over-budget auto-resumed ACP session into a fresh `session/new`. */
+  sessionRotated?: boolean;
+  /** Machine-readable reason for session rotation (`relay_handoff` | `session_budget_exceeded`). */
+  sessionRotationReason?: string;
 } & (
   | { ok: true; sessionId: string; usedHarness: AcpHarnessId; stopReason: string }
   | { ok: false; reason: AcpFailureReason; error: string; fallbackToModelMode: boolean; permission?: AcpToolStep }
@@ -551,8 +646,17 @@ const RETRYABLE = new Set<AcpFailureReason>([
   "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
   "process_exit", "auth_required", "upstream_unavailable", "tool_loop",
 ]);
-/** Per-turn runaway loop aborts close & reset the session cleanly without locking single-harness users out for 5 minutes. */
-const NO_COOLDOWN_RETRYABLE_REASONS: ReadonlySet<AcpFailureReason> = new Set(["tool_loop"]);
+/**
+ * Per-turn transient aborts (runaway tool loops, first-token/turn timeouts) still fall through
+ * to backup candidates within the same turn, but never poison the primary harness with a 5-minute
+ * lockout (which otherwise causes 0ms self-skip on subsequent user turns).
+ * Hard provider limits (`rate_limit`, `quota`, `model_unavailable`) retain full `cooldownMs`.
+ */
+const NO_COOLDOWN_RETRYABLE_REASONS: ReadonlySet<AcpFailureReason> = new Set([
+  "tool_loop",
+  "first_token_timeout",
+  "timeout",
+]);
 /**
  * ACP harnesses known to enter runaway conflicting native-tool loops during Relay-owned JSON tool loops.
  * Only these harnesses isolate native tools; all other harnesses (Claude Code, Codex, OMP, Antigravity,
@@ -2302,6 +2406,9 @@ class AcpSession {
   private configRevision = 0;
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
+  private loadingReplay = false;
+  loadReplayBytes = 0;
+  loadReplayImages = 0;
 
   constructor(
     config: AcpHarnessConfig,
@@ -2417,6 +2524,9 @@ class AcpSession {
     let data: Json;
     if (sessionId !== undefined) {
       if (!string(sessionId) || (!this.canLoad && !this.canResume)) throw new Failure("resume_failed");
+      this.loadingReplay = true;
+      this.loadReplayBytes = 0;
+      this.loadReplayImages = 0;
       try {
         if (this.canLoad) {
           data = await this.wire.call("session/load", params, signal, timeoutMs).catch((error: unknown) => {
@@ -2427,10 +2537,14 @@ class AcpSession {
       } catch (error) {
         if (reasonOf(error) === "rpc_error") throw new Failure("resume_failed");
         throw error;
+      } finally {
+        this.loadingReplay = false;
       }
       if (data.sessionId !== undefined && data.sessionId !== sessionId) throw new Failure("resume_failed");
       this.sessionId = sessionId;
     } else {
+      this.loadReplayBytes = 0;
+      this.loadReplayImages = 0;
       data = await this.wire.call("session/new", params, signal, timeoutMs);
       this.sessionId = string(data.sessionId);
       if (!this.sessionId) throw new Failure("protocol_error");
@@ -2715,6 +2829,24 @@ class AcpSession {
       } else if (!this.sessionId && typeof params.sessionId === "string") {
         this.earlyConfig = { id: params.sessionId, options };
       }
+    }
+    // Track replay volume during session/load so legacy multi-MB transcripts without prior
+    // telemetry are detected immediately and rotated to a fresh session.
+    if (this.loadingReplay && !turn) {
+      try {
+        this.loadReplayBytes += Buffer.byteLength(JSON.stringify(update), "utf8");
+      } catch {
+        // ignore unserializable payloads
+      }
+      const rawContent = update.content;
+      if (Array.isArray(rawContent)) {
+        for (const item of rawContent) {
+          if (object(item).type === "image") this.loadReplayImages += 1;
+        }
+      } else if (object(rawContent).type === "image") {
+        this.loadReplayImages += 1;
+      }
+      return;
     }
     // History replay during load, foreign sessions and post-response updates are not new output.
     if (!turn || !kind) return;
@@ -3416,12 +3548,14 @@ export class AcpAssistantRunner {
     const config = this.adapters.get(harness);
     if (!config) throw new Failure("harness_unavailable");
     const key = savedKey({ cwd, sessionKey, harness });
-    const sessionId = request.sessionId ?? this.sessions.get(key)?.sessionId;
+    const forceNew = request.forceNewSession === true && !request.sessionId;
+    const sessionId = forceNew ? undefined : (request.sessionId ?? this.sessions.get(key)?.sessionId);
     const isolateNativeTools = shouldIsolateNativeToolsForHarness(harness, request.disableNativeTools);
     let session = slot.session;
     if (
       session &&
-      (session.closed ||
+      (forceNew ||
+        session.closed ||
         session.needsSystemChange(request.system) ||
         session.needsNativeToolsChange(isolateNativeTools) ||
         session.needsCliModelChange(request.model, request.effort) ||
@@ -3462,7 +3596,24 @@ export class AcpAssistantRunner {
       await session.initialize(signal);
       await session.open(signal, sessionId, request.system);
       if (session.canLoad || session.canResume) {
-        remember(this.sessions, key, { cwd, harness, sessionKey, sessionId: session.sessionId! }, this.limits.maxCacheEntries);
+        const existing = this.sessions.get(key);
+        const sameSession = existing?.sessionId === session.sessionId!;
+        const observedBytes = Math.max(sameSession ? (existing?.approxBytes ?? 0) : 0, session.loadReplayBytes);
+        const observedImages = Math.max(sameSession ? (existing?.imageCount ?? 0) : 0, session.loadReplayImages);
+        remember(
+          this.sessions,
+          key,
+          {
+            ...(sameSession && existing ? existing : {}),
+            cwd,
+            harness,
+            sessionKey,
+            sessionId: session.sessionId!,
+            ...(observedBytes > 0 ? { approxBytes: observedBytes } : {}),
+            ...(observedImages > 0 ? { imageCount: observedImages } : {}),
+          },
+          this.limits.maxCacheEntries,
+        );
         this.deps.onSessionsChange?.(this.snapshotSessions());
       }
     }
@@ -3486,6 +3637,24 @@ export class AcpAssistantRunner {
     }, request.sessionKey);
   }
 
+  /** Clears cooldown entries globally or for a specific harness/model (e.g. after explicit user switch). */
+  clearCooldown(target?: { harness?: AcpHarnessId; model?: string }): void {
+    if (!target?.harness) {
+      this.cooling.clear();
+      return;
+    }
+    const targetHarness = target.harness;
+    const prefix = `${targetHarness}\0`;
+    if (target.model !== undefined && target.model.trim()) {
+      this.cooling.delete(candidateKey({ harness: targetHarness, model: target.model }));
+      this.cooling.delete(candidateKey({ harness: targetHarness }));
+      return;
+    }
+    for (const key of [...this.cooling.keys()]) {
+      if (key.startsWith(prefix)) this.cooling.delete(key);
+    }
+  }
+
   async runPromptWithFallback(request: AcpPromptRequest): Promise<AcpPromptResult> {
     const attempted: AcpAttempt[] = [];
     let fallbackReason: AcpFailureReason | undefined;
@@ -3501,6 +3670,9 @@ export class AcpAssistantRunner {
     try {
       return await this.schedule(JSON.stringify([cwd, request.sessionKey]), request.signal, async (slot, signal) => {
         const candidates = ordered(request);
+        if (request.clearCooldown === true && candidates[0]) {
+          this.clearCooldown({ harness: candidates[0].harness, model: candidates[0].model });
+        }
         for (const candidate of candidates) {
           if (signal.aborted) return failure("cancelled");
           const key = candidateKey(candidate);
@@ -3530,18 +3702,99 @@ export class AcpAssistantRunner {
             loopBroken: false,
             unsafeToRetry: false,
           };
+          const explicitSessionId = candidate.harness === request.harness ? request.sessionId : undefined;
+          const candidateSavedKey = savedKey({ cwd, sessionKey: request.sessionKey, harness: candidate.harness });
+          const existingSaved = !explicitSessionId ? this.sessions.get(candidateSavedKey) : undefined;
+          const sessionBudget = resolveAcpSessionBudget(request.sessionKey, this.limits);
+          const budgetExceeded =
+            Boolean(existingSaved) &&
+            ((existingSaved!.approxBytes ?? 0) >= sessionBudget.maxBytes ||
+              (existingSaved!.imageCount ?? 0) >= sessionBudget.maxImages ||
+              (existingSaved!.turnCount ?? 0) >= sessionBudget.maxTurns);
+          let shouldRotate = !explicitSessionId && (request.forceNewSession === true || budgetExceeded);
+          let sessionRotationReason = shouldRotate
+            ? (request.forceNewSession === true ? "relay_handoff" : "session_budget_exceeded")
+            : undefined;
+          if (shouldRotate) {
+            if (slot.session) {
+              await slot.session.close();
+              delete slot.session;
+            }
+            if (this.sessions.delete(candidateSavedKey)) {
+              this.deps.onSessionsChange?.(this.snapshotSessions());
+            }
+          }
+          let hadAutoLoadedSession = !explicitSessionId && !shouldRotate && this.sessions.has(candidateSavedKey);
           try {
-            const session = await this.attach(slot, {
-              ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,
+            let session = await this.attach(slot, {
+              ...request,
+              ...candidate,
+              cwd,
+              sessionId: explicitSessionId,
+              forceNewSession: shouldRotate,
             }, signal);
+            // If an auto-resumed legacy session replayed more bytes/images than allowed for this sessionKey,
+            // evict it right away and open a clean session/new before prompting.
+            if (
+              !explicitSessionId &&
+              !shouldRotate &&
+              (session.loadReplayBytes >= sessionBudget.maxBytes ||
+                session.loadReplayImages >= sessionBudget.maxImages)
+            ) {
+              shouldRotate = true;
+              sessionRotationReason = "session_budget_exceeded";
+              hadAutoLoadedSession = false;
+              await session.close();
+              delete slot.session;
+              if (this.sessions.delete(candidateSavedKey)) {
+                this.deps.onSessionsChange?.(this.snapshotSessions());
+              }
+              session = await this.attach(slot, {
+                ...request,
+                ...candidate,
+                cwd,
+                sessionId: undefined,
+                forceNewSession: true,
+              }, signal);
+            }
             notify({ type: "ready" });
             const stopReason = await session.prompt(turn, signal);
+            // Update persisted ACP session volume telemetry so future turns auto-rotate before bloat stalls.
+            if (session.canLoad || session.canResume) {
+              const prev = this.sessions.get(candidateSavedKey);
+              const promptImageBytes = (request.images ?? []).reduce(
+                (acc, img) => acc + Buffer.byteLength(img.data ?? "", "utf8"),
+                0,
+              );
+              const deltaBytes =
+                Buffer.byteLength(request.prompt, "utf8") +
+                Buffer.byteLength(turn.text, "utf8") +
+                promptImageBytes;
+              const sameSession = prev?.sessionId === session.sessionId!;
+              remember(
+                this.sessions,
+                candidateSavedKey,
+                {
+                  cwd,
+                  harness: candidate.harness,
+                  sessionKey: request.sessionKey,
+                  sessionId: session.sessionId!,
+                  approxBytes: (sameSession ? (prev?.approxBytes ?? 0) : 0) + deltaBytes,
+                  imageCount: (sameSession ? (prev?.imageCount ?? 0) : 0) + (request.images?.length ?? 0),
+                  turnCount: (sameSession ? (prev?.turnCount ?? 0) : 0) + 1,
+                  updatedAt: this.now(),
+                },
+                this.limits.maxCacheEntries,
+              );
+              this.deps.onSessionsChange?.(this.snapshotSessions());
+            }
             attempted.push({ ...candidate, status: "ok" });
             notify({ type: "done" });
             return {
               ok: true, text: turn.text, steps: turn.steps, attempted, sessionId: session.sessionId!, stopReason,
               usedHarness: candidate.harness, usedModel: session.model ?? candidate.model,
               fellBack: attempted.length > 1, fallbackReason,
+              ...(shouldRotate ? { sessionRotated: true, sessionRotationReason } : {}),
             };
           } catch (error) {
             const reason = signal.aborted ? "cancelled" : reasonOf(error);
@@ -3552,6 +3805,16 @@ export class AcpAssistantRunner {
             if (!slot.session?.sessionId || !["rate_limit", "quota", "model_unavailable"].includes(reason)) {
               await slot.session?.close();
               delete slot.session;
+            }
+            // Self-heal bloated/stale auto-resumed ACP sessions: when an auto-loaded persisted
+            // session times out (during session/load or prompt), evict it so the next turn starts
+            // fresh instead of permanently stalling on the same bloated transcript.
+            if (
+              hadAutoLoadedSession &&
+              (reason === "first_token_timeout" || reason === "timeout") &&
+              this.sessions.delete(candidateSavedKey)
+            ) {
+              this.deps.onSessionsChange?.(this.snapshotSessions());
             }
             const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
             if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);

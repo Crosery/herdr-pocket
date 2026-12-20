@@ -344,7 +344,11 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
           markVideoSlotReady(idx, slotSrc);
         }
         if (canPlay) {
-          void v.play().catch(() => {});
+          void v.play().catch((err: unknown) => {
+            if ((err as { name?: string } | null)?.name === "NotAllowedError") {
+              setVideoFailed(true);
+            }
+          });
         } else {
           v.pause();
         }
@@ -554,6 +558,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     loop
                     muted
                     playsInline
+                    disableRemotePlayback
                     preload="auto"
                     aria-hidden="true"
                     onLoadedData={() => markVideoSlotReady(slotIdx, slotSrc)}
@@ -639,6 +644,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                             loop
                             muted
                             playsInline
+                            disableRemotePlayback
                             preload="auto"
                             aria-hidden="true"
                             onLoadedData={() => setPreviewVideoReady(true)}

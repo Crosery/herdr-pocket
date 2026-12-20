@@ -76,10 +76,57 @@ export function planCarriedReleaseAssets({
 
   const currentVersion = String(currentTag).replace(/^v/i, "").trim();
   const currentIsPrerelease = currentVersion.includes("-");
+  const existingCurrentRelease = recentReleases.find(
+    (rel) => rel && !rel.draft && String(rel.tag_name ?? "").trim() === currentTag,
+  );
+  const hasCurrentWinSetup =
+    distFiles.some((f) => {
+      const hit = matchAssetChannel(f);
+      return hit?.channel === "windows-x64-setup" && hit.version === currentVersion;
+    }) ||
+    Boolean(
+      existingCurrentRelease &&
+        Array.isArray(existingCurrentRelease.assets) &&
+        existingCurrentRelease.assets.some((a) => {
+          const hit = matchAssetChannel(String(a?.name ?? ""));
+          return hit?.channel === "windows-x64-setup" && hit.version === currentVersion;
+        }),
+    );
   const plan = [];
 
   for (const channel of ALL_RELEASE_CHANNELS) {
     if (presentChannels.has(channel)) continue;
+
+    // On prerelease tags (e.g. vX.Y.Z-beta.N), WiX MSI intentionally does not build semver
+    // prereleases; when NSIS windows-x64-setup is already present for this prerelease, do NOT
+    // pollute the prerelease with a stale stable windows-x64-msi from an older release.
+    if (currentIsPrerelease && channel === "windows-x64-msi" && hasCurrentWinSetup) {
+      continue;
+    }
+
+    // When re-running a single channel (e.g. `channels=ios` for TestFlight) on an existing
+    // release tag, preserve any already-published currentVersion assets from that same tag
+    // FIRST before falling back to prevManifest / older releases.
+    if (existingCurrentRelease && Array.isArray(existingCurrentRelease.assets)) {
+      const sameTagAsset = existingCurrentRelease.assets.find((a) => {
+        const hit = matchAssetChannel(String(a?.name ?? ""));
+        return hit?.channel === channel && hit.version === currentVersion;
+      });
+      if (sameTagAsset?.name) {
+        const digest = typeof sameTagAsset.digest === "string" ? sameTagAsset.digest.trim() : "";
+        const sha256 = digest.startsWith("sha256:") && /^[0-9a-f]{64}$/i.test(digest.slice(7))
+          ? digest.slice(7).toLowerCase()
+          : undefined;
+        plan.push({
+          channel,
+          version: currentVersion,
+          tag: currentTag,
+          fileName: sameTagAsset.name,
+          ...(sha256 ? { sha256 } : {}),
+        });
+        continue;
+      }
+    }
 
     const prevEntry = prevManifest?.channels?.[channel];
     if (prevEntry && prevEntry.fileName) {

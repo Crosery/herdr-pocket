@@ -280,9 +280,16 @@ export function resolveTeaRoomTitle(
 ): string {
   if (room.kind === "dm") {
     const peer = resolveTeaDmCounterpart(room, selfIdentityId);
-    return peer?.displayName?.trim() || room.title || "茶友";
+    return peer?.displayName?.trim() || room.title || "好友";
   }
-  return room.title?.trim() || "茶桌群聊";
+  return room.title?.trim() || "群聊";
+}
+
+const MOBILE_ASSISTANT_CONSULT_RE = /^(?:【[^】]{1,16}(?:请教|回复|协同|同步|摘要)】|\[助理(?:协同|请教|回复)\])/;
+
+/** Identifies transparent assistant-to-assistant collaboration records inside the shared timeline. */
+export function isMobileAssistantConsultMessage(text: string): boolean {
+  return MOBILE_ASSISTANT_CONSULT_RE.test(text.trim());
 }
 
 /** Resolves the deterministic DM room id between self and a peer, or finds an existing DM room. */

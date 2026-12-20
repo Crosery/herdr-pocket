@@ -1,13 +1,28 @@
 import {
+  MINIMAL_ONBOARDING_STEPS,
+  buildAutoFailoverCandidates,
+  buildOnboardingEnginePlan,
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
+  hasForbiddenOnboardingJargon,
   type Agent,
   type AssistantExecutionMode,
   type AssistantOnboardingStepId,
   type Device,
   type ModelRef,
+  type OnboardingEngineChoice,
+  type OnboardingEnginePlan,
   type UserLifecycleState,
 } from "@herdr-pocket/protocol";
+
+export {
+  MINIMAL_ONBOARDING_STEPS,
+  buildAutoFailoverCandidates,
+  buildOnboardingEnginePlan,
+  hasForbiddenOnboardingJargon,
+  type OnboardingEngineChoice,
+  type OnboardingEnginePlan,
+};
 
 export const ONBOARDING_STEP_ORDER: readonly AssistantOnboardingStepId[] = [
   "identity",

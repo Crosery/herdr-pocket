@@ -1065,20 +1065,33 @@ export function useSmoothStreamText(
   const displayedText = effectiveLen >= targetText.length ? targetText : targetText.slice(0, effectiveLen);
   const isAnimating = shouldAnimate && effectiveLen < targetText.length;
 
-  // Effect A: Own cancellation on unmount, finalize (when drain disabled), or tab hide.
+  // Effect A: Own unmount cancellation ONLY so `streaming: true -> false` with `allowDrainAfterStop: true`
+  // NEVER cancels an active draining rAF loop mid-reveal.
   useEffect(() => {
-    if (!streaming && !allowDrain) {
+    return () => {
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      if (stateRef.current && stateRef.current.displayedLen !== targetTextRef.current.length) {
+    };
+  }, []);
+
+  // Effect B: Snap & cancel when animation is disabled (`!shouldAnimate`), or watch tab hide while active.
+  // Cleanup ONLY unregisters `visibilitychange` — NEVER cancels an active draining rAF on state flips.
+  useEffect(() => {
+    if (!shouldAnimate) {
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      const fullLen = targetTextRef.current.length;
+      if (stateRef.current && stateRef.current.displayedLen !== fullLen) {
         stateRef.current = {
-          displayedLen: targetTextRef.current.length,
+          displayedLen: fullLen,
           carry: 0,
           lastFrameMs: null,
         };
-        setDisplayedLen(targetTextRef.current.length);
+        setDisplayedLen(fullLen);
       }
       return;
     }
@@ -1104,14 +1117,10 @@ export function useSmoothStreamText(
       if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
-      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
     };
-  }, [allowDrain, streaming]);
+  }, [shouldAnimate]);
 
-  // Effect B: Lazily start the rAF loop when new text arrives without cancelling an active loop.
+  // Effect C: Lazily start the rAF loop when new text arrives or drain continues, without cancelling an active loop.
   useEffect(() => {
     if (!shouldAnimate || !canRaf) return;
     if (!stateRef.current || stateRef.current.displayedLen >= targetText.length) return;
@@ -1154,7 +1163,7 @@ export function useSmoothStreamText(
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
-  }, [canRaf, shouldAnimate, targetText]);
+  }, [allowDrain, canRaf, shouldAnimate, streaming, targetText]);
 
   return { displayedText, isAnimating };
 }

@@ -199,7 +199,7 @@ export function DropRail({
                   {item.kind === "image" ? (
                     <img src={item.previewUrl} alt={item.name} />
                   ) : (
-                    <video src={`${item.previewUrl}#t=0.1`} muted playsInline preload="metadata" />
+                    <video src={`${item.previewUrl}#t=0.1`} muted playsInline disableRemotePlayback preload="metadata" />
                   )}
                   {placeholderNo ? (
                     <span className="hp-drop-index num" aria-hidden="true">

@@ -105,6 +105,8 @@ export interface VirtualizedCodeViewerProps {
   highlightStartLine?: number;
   /** Optional external 1-based inclusive end line highlight. */
   highlightEndLine?: number;
+  /** Optional double-click handler to seamlessly switch from read-only source into editing at exact line/col. */
+  onDoubleClickLine?: (target: { lineNumber: number; column: number; scrollTop: number }) => void;
 }
 
 /**
@@ -264,6 +266,47 @@ export function isCodeViewerModShortcut(
 }
 
 /**
+ * Computes a 1-based column estimate inside a rendered code row from a double-click mouse event.
+ * Uses native caret hit-testing when available and falls back cleanly to column 1.
+ */
+function resolveDoubleClickColumnInRow(ev: ReactMouseEvent<HTMLDivElement>, lineLen: number): number {
+  const rowEl = ev.currentTarget;
+  const maxCol = Math.max(1, lineLen + 1);
+  if (typeof document === "undefined") return 1;
+  try {
+    let targetNode: Node | null = null;
+    let targetOffset = 0;
+    const doc = document as Document & {
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    };
+    if (typeof doc.caretPositionFromPoint === "function") {
+      const pos = doc.caretPositionFromPoint(ev.clientX, ev.clientY);
+      if (pos && rowEl.contains(pos.offsetNode)) {
+        targetNode = pos.offsetNode;
+        targetOffset = pos.offset;
+      }
+    } else if (typeof doc.caretRangeFromPoint === "function") {
+      const range = doc.caretRangeFromPoint(ev.clientX, ev.clientY);
+      if (range && rowEl.contains(range.startContainer)) {
+        targetNode = range.startContainer;
+        targetOffset = range.startOffset;
+      }
+    }
+    if (targetNode) {
+      const range = document.createRange();
+      range.selectNodeContents(rowEl);
+      range.setEnd(targetNode, targetOffset);
+      const col = range.toString().length + 1;
+      return Math.max(1, Math.min(maxCol, col));
+    }
+  } catch {
+    // ignore caret hit-test errors in headless/synthetic events
+  }
+  return 1;
+}
+
+/**
  * Zero-flicker virtualized text & code viewer.
  *
  * Eliminates macOS WKWebView trackpad scroll white-flashing by:
@@ -283,6 +326,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   tokenizedLines,
   highlightStartLine,
   highlightEndLine,
+  onDoubleClickLine,
 }: VirtualizedCodeViewerProps) {
   const toast = useToast();
   const findRegId = useId();
@@ -1129,7 +1173,21 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                         >
                           {ln}
                         </button>
-                        <div className="cv-wrap-src">
+                        <div
+                          className="cv-wrap-src"
+                          onDoubleClick={
+                            onDoubleClickLine
+                              ? (ev) => {
+                                  const col = resolveDoubleClickColumnInRow(ev, lineText.length);
+                                  onDoubleClickLine({
+                                    lineNumber: ln,
+                                    column: col,
+                                    scrollTop: Math.max(0, scrollerRef.current?.scrollTop ?? 0),
+                                  });
+                                }
+                              : undefined
+                          }
+                        >
                           {renderFoldedCodeRow(lineText, toks, lineMatches, activeMatch)}
                         </div>
                       </div>
@@ -1188,6 +1246,18 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                         data-cv-line={ln}
                         className={`cv-row${isHl ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isPulse ? " is-jump-pulse" : ""}`}
                         style={{ height: lineHeight, lineHeight: `${lineHeight}px` }}
+                        onDoubleClick={
+                          onDoubleClickLine
+                            ? (ev) => {
+                                const col = resolveDoubleClickColumnInRow(ev, lineText.length);
+                                onDoubleClickLine({
+                                  lineNumber: ln,
+                                  column: col,
+                                  scrollTop: Math.max(0, scrollerRef.current?.scrollTop ?? 0),
+                                });
+                              }
+                            : undefined
+                        }
                       >
                         {renderFoldedCodeRow(lineText, toks, lineMatches, activeMatch)}
                       </div>

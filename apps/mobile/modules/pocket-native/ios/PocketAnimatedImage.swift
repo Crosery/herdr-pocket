@@ -21,7 +21,7 @@ private final class DecodedAnimatedImage {
 /// Native iOS animated WebP / GIF / APNG view powered solely by Apple ImageIO + CoreAnimation.
 ///
 /// - Zero third-party CocoaPods (uses built-in iOS 14+ ImageIO WebP decoder + CAKeyframeAnimation).
-/// - Decodes on a serial background queue with a bounded 16 MiB NSCache and monotonic load fencing.
+/// - Decodes on a serial background queue with a bounded 48 MiB NSCache and monotonic load fencing.
 /// - Retains the last displayed frame across URI swaps for zero white/empty flash.
 /// - Auto-pauses cleanly on `paused = true`, window detach, and app backgrounding.
 final class PocketAnimatedImageView: ExpoView {
@@ -30,7 +30,7 @@ final class PocketAnimatedImageView: ExpoView {
   private static let maxFrameCount: Int = 240
   private static let minFrameDelaySeconds: TimeInterval = 0.02
   private static let fallbackFrameDelaySeconds: TimeInterval = 0.1
-  private static let cacheByteLimit: Int = 16 * 1024 * 1024
+  private static let cacheByteLimit: Int = 48 * 1024 * 1024
   private static let cacheEntryLimit: Int = 16
 
   private static let decodeQueue = DispatchQueue(
@@ -98,6 +98,11 @@ final class PocketAnimatedImageView: ExpoView {
     CATransaction.setDisableActions(true)
     imageLayer.frame = bounds
     CATransaction.commit()
+    // Fabric may mount views with zero bounds initially before Yoga commits the final size;
+    // re-evaluate playback once valid bounds arrive so CoreAnimation never strands at frame 0.
+    if bounds.width > 0 && bounds.height > 0 {
+      updatePlayback()
+    }
   }
 
   override func didMoveToWindow() {
@@ -246,21 +251,28 @@ final class PocketAnimatedImageView: ExpoView {
       return
     }
 
+    guard image.frames.count > 1, image.totalDuration > 0 else {
+      imageLayer.removeAnimation(forKey: Self.animationKey)
+      if let first = image.frames.first {
+        lastDisplayedFrame = first
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = first
+        CATransaction.commit()
+      }
+      return
+    }
+
+    if imageLayer.animation(forKey: Self.animationKey) != nil {
+      return
+    }
+
     if let first = image.frames.first {
       lastDisplayedFrame = first
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       imageLayer.contents = first
       CATransaction.commit()
-    }
-
-    guard image.frames.count > 1, image.totalDuration > 0 else {
-      imageLayer.removeAnimation(forKey: Self.animationKey)
-      return
-    }
-
-    if imageLayer.animation(forKey: Self.animationKey) != nil {
-      return
     }
 
     // Core Animation `.discrete` keyframe timing expects `frames.count + 1` keyTimes

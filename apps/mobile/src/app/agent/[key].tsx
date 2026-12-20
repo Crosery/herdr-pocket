@@ -1,6 +1,6 @@
 import { noticeIdentity } from "@herdr-pocket/protocol";
 import { noticeDestination } from "../../lib/noticeDestination";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Pressable, ScrollView, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -725,9 +725,13 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
     [agent, me?.harness, me?.preview, me?.role, me?.title, sub, title],
   );
 
+  const subInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
+  const subInputFocusedRef = useRef(false);
+
   const handleSubSend = useCallback(async () => {
     const clean = draft.trim();
     if (!clean || sending) return;
+    const keepFocus = subInputRef.current?.isFocused?.() || subInputFocusedRef.current;
     setSending(true);
     try {
       const res = await call(agent.deviceId, "subagent.send", {
@@ -746,6 +750,11 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             ? `已加入主协调者队列 → ${res.targetLabel}`
             : `已转交主协调者 → ${res.targetLabel}`,
       );
+      if (keepFocus) {
+        requestAnimationFrame(() => {
+          subInputRef.current?.focus?.();
+        });
+      }
     } catch (err) {
       setToast((err as Error)?.message || "发送给子 Agent 失败");
     } finally {
@@ -954,11 +963,18 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             }}
           >
             <RNTextInput
+              ref={subInputRef}
               value={draft}
               onChangeText={setDraft}
-              onFocus={bumpKeyboardShowSeq}
+              onFocus={() => {
+                subInputFocusedRef.current = true;
+                bumpKeyboardShowSeq();
+              }}
+              onBlur={() => {
+                subInputFocusedRef.current = false;
+              }}
+              blurOnSubmit={false}
               multiline
-              editable={!sending}
               placeholder={target.placeholder}
               placeholderTextColor={p.faint}
               style={{

@@ -101,6 +101,23 @@ if (values.dist && existsSync(values.dist)) {
   }
 }
 
+// On prerelease versions (e.g. 0.3.46-beta.1), WiX MSI is not built; if windows-x64-setup
+// is present for this prerelease and no windows-x64-msi exists in dist, omit stale carried MSI.
+if (
+  releaseVersion.includes("-") &&
+  channels["windows-x64-setup"]?.version === releaseVersion &&
+  channels["windows-x64-msi"] &&
+  channels["windows-x64-msi"].version !== releaseVersion
+) {
+  const msiInDist =
+    values.dist &&
+    existsSync(values.dist) &&
+    readdirSync(values.dist).some((entry) => channelOf(entry)?.channel === "windows-x64-msi");
+  if (!msiInDist) {
+    delete channels["windows-x64-msi"];
+  }
+}
+
 const outPath = values.out || join(values.dist, "RELEASE-MANIFEST.json");
 const manifest = {
   schema: 1,

@@ -175,6 +175,14 @@ export interface PowerState {
   windowFocused: boolean;
 }
 
+export interface LegacyLinuxWebKitEnvWarning {
+  code: string;
+  envVar: string;
+  detectedValue: string;
+  summary: string;
+  recommendation: string;
+}
+
 /** resource_usage in src-tauri/src/resources.rs. */
 export interface ResourceUsage {
   process: { rssBytes: number; footprintBytes?: number; cpuSeconds: number; wakeups?: number; webviewBytes?: number };
@@ -190,6 +198,7 @@ export interface ResourceUsage {
   browserDataBytes: number;
   windowVisible: boolean;
   warnings: string[];
+  linuxEnvWarnings?: LegacyLinuxWebKitEnvWarning[];
 }
 
 /** config_load / config_set in src-tauri/src/config.rs. */
@@ -1187,6 +1196,16 @@ export const native = {
     inTauri() ? invoke<void>("local_term_keys", { terminal, keys }) : Promise.resolve(),
   localTermInterrupt: (terminal: string): Promise<string> =>
     inTauri() ? invoke<string>("local_term_interrupt", { terminal }) : Promise.resolve(""),
+  localTermSanitizeShellTermios: (
+    terminal: string,
+    manualReset = false,
+  ): Promise<Record<string, unknown> | null> =>
+    inTauri()
+      ? invoke<Record<string, unknown>>("local_term_sanitize_shell_termios", {
+          terminal,
+          manualReset,
+        }).catch(() => null)
+      : Promise.resolve(null),
   localHerdrDocGet: async (): Promise<{ value: HerdrDoc | null; version: number } | null> =>
     inTauri() ? invoke<{ value: HerdrDoc | null; version: number }>("local_herdr_doc_get").catch(() => null) : null,
   localHerdrDocSet: async (

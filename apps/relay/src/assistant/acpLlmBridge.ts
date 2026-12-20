@@ -4,6 +4,8 @@ import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
   formatUserModelDisplayName,
+  normalizeAcpFallbacksOnPrimarySwitch,
+  type AcpFallbackCandidate,
   type AcpPromptImageBlock,
   type AcpPromptStreamEvent,
   type AssistantAcpConfig,
@@ -13,6 +15,7 @@ import {
   type RpcResult,
 } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
+import { HANDOFF_MAX_PACKET_CHARS, HANDOFF_MESSAGE_PREFIX } from "./contextHandoff.ts";
 import { clip, oneLine } from "./speech.ts";
 
 export interface ParsedAcpToolCalls {
@@ -221,14 +224,25 @@ const HIGH_LEVERAGE_INTERACTIVE_TOOLS = new Set([
 
 /** Parameter and description summary budgets for ACP Relay Tool Bridge prompts. */
 const TOOL_SCHEMA_SUMMARY_LIMITS = {
-  defaultMaxProps: 20,
+  defaultMaxProps: 10,
   interactiveMaxProps: 64,
-  defaultMaxDescChars: 160,
-  interactiveMaxDescChars: 420,
+  defaultMaxDescChars: 64,
+  interactiveMaxDescChars: 240,
 } as const;
 
 const BROWSER_ACT_CHAINING_HINT =
-  '多步连续操作优先用 op="batch" 传 actions 数组一次执行，可配 screenshotAfter: true / visualDiffAfter: true / snapshotAfter: true 减少往返。';
+  '多步操作优先 op="batch" 传 actions，支持 screenshotAfter/visualDiffAfter/snapshotAfter。';
+
+function compactNonInteractiveDescription(raw: string, maxChars: number): string {
+  const single = oneLine(raw || "");
+  if (!single) return "";
+  if (single.length <= maxChars) return single;
+  const firstClauseEnd = single.search(/[。；;]/);
+  if (firstClauseEnd > 0 && firstClauseEnd <= maxChars) {
+    return single.slice(0, firstClauseEnd);
+  }
+  return clip(single, maxChars);
+}
 
 export function summarizeToolSchema(tool: ToolDef): string {
   const schema = isPlainObject(tool.input_schema) ? tool.input_schema : {};
@@ -242,8 +256,10 @@ export function summarizeToolSchema(tool: ToolDef): string {
   const propSummary = props
     .slice(0, maxProps)
     .map((k) => (reqSet.has(k) ? `${k}*` : k))
-    .join(", ");
-  const baseDesc = clip(oneLine(tool.description || ""), maxDescChars);
+    .join(isInteractive ? "," : ",");
+  const baseDesc = isInteractive
+    ? clip(oneLine(tool.description || ""), maxDescChars)
+    : compactNonInteractiveDescription(tool.description || "", maxDescChars);
   const needsBrowserChainHint =
     tool.name === "browser_act" &&
     (!baseDesc.includes("batch") || !baseDesc.includes("screenshotAfter"));
@@ -253,6 +269,86 @@ export function summarizeToolSchema(tool: ToolDef): string {
       : BROWSER_ACT_CHAINING_HINT
     : baseDesc;
   return `- ${tool.name}(${propSummary}): ${desc}`;
+}
+
+export interface SplitAcpSystemResult {
+  stableSystem: string;
+  volatileContext: string;
+}
+
+const VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
+const VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
+const MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
+
+/**
+ * Separates byte-stable system instructions (persona, rules, frozen core memory, tool protocol)
+ * from per-minute / per-turn volatile context (`# 现况（HH:MM 的快照）` and `当前话题联想到的记忆：`).
+ * Keeping ACP `params.system` byte-identical across turns preserves warm ACP processes and
+ * upstream KV prompt-cache prefix hits while still delivering 100% live state in the turn prompt.
+ */
+export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcpSystemResult {
+  if (!system) return { stableSystem: "", volatileContext: "" };
+  const lines = system.split("\n");
+  const stableLines: string[] = [];
+  const volatileChunks: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (VOLATILE_STATUS_HEADING_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (
+        i < lines.length &&
+        !/^#{1,6}\s+/.test(lines[i]!) &&
+        !/^\[来源渠道/.test(lines[i]!.trim())
+      ) {
+        const sub = lines[i]!;
+        if (/^\[当前消息发送设备[：:]/.test(sub.trim())) {
+          // Verified client-device binding only changes on cross-device switches (not per-minute);
+          // preserve in stableSystem so ACP system + prompt both stay device-accurate without breaking KV cache.
+          stableLines.push(sub);
+        } else {
+          chunk.push(sub);
+        }
+        i += 1;
+      }
+      const trimmedChunk = chunk.join("\n").trim();
+      if (trimmedChunk) volatileChunks.push(trimmedChunk);
+      continue;
+    }
+
+    if (VOLATILE_RECALLED_MEMORY_HEADER_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (i < lines.length) {
+        const nextLine = lines[i]!;
+        if (
+          MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
+          /^#{1,6}\s+/.test(nextLine) ||
+          /^\[来源渠道/.test(nextLine.trim()) ||
+          nextLine.trim() === ""
+        ) {
+          break;
+        }
+        chunk.push(nextLine);
+        i += 1;
+      }
+      const trimmedChunk = chunk.join("\n").trim();
+      if (trimmedChunk) volatileChunks.push(trimmedChunk);
+      continue;
+    }
+
+    stableLines.push(line);
+    i += 1;
+  }
+
+  const stableSystem = stableLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const volatileContext = volatileChunks.join("\n\n").trim();
+  return { stableSystem, volatileContext };
 }
 
 /**
@@ -283,17 +379,15 @@ export function buildAcpSystemWithRelayToolProtocol(
   const toolLines = tools.map(summarizeToolSchema).join("\n");
   const isolateNative = opts?.disableNativeTools !== false;
   const nativeToolGuidance = isolateNative
-    ? "严格禁止调用你自身内置的任何本机 Shell/Bash/终端/文件读写/代码搜索/网页抓取工具（包括严禁执行 `true`、`:`、`grep`、`find`、`cat` 等空操作或磁盘扫描探测命令）；所有工具调用一律直接输出上面的纯文本 JSON 交给中枢执行。"
-    : "凡涉及上述跨设备中枢工具（如远端浏览器、桌面操控、其他电脑 Agent、日历、记忆等），一律直接输出上面的纯文本 JSON 交给中枢执行；执行本机命令或本地技能（如 `lark-cli`、`gh`、`git`）时可正常使用你自身工具，但严禁执行 `true`、`:` 等空操作或反复重复无效命令。";
+    ? "禁止调用自身内置的 Shell/Bash/终端/文件/搜索/网页工具（严禁 true/grep/find 等空操作或扫描）；均以纯文本 JSON 交给中枢执行。"
+    : "跨设备中枢工具用上述纯文本 JSON 调用；本机命令或本地技能（lark-cli/gh/git）可照常使用，严禁 true 等空操作。";
   return [
     baseSystem,
     "",
-    "## 跨设备中枢工具调用协议（Relay Tool Bridge）",
-    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接以纯文本输出如下 JSON（不要夹杂多余解释）：",
-    '{"tool_calls":[{"name":"工具名","input":{"参数名":"参数值"}}]}',
+    "## 中枢工具协议",
+    '需要调用跨设备中枢工具时仅输出纯文本 JSON：{"tool_calls":[{"name":"工具名","input":{"参数":"值"}}]}；闲聊或无需工具时直接中文回复，不暴露 JSON。',
     nativeToolGuidance,
-    "中枢执行完工具后会把真实结果（含远端设备返回的数据）发给你，你再继续下一步或用自然中文回复用户。普通闲聊或无需上述跨设备中枢工具时，直接正常用中文回答即可，不要暴露工具协议名或 JSON。",
-    "可用中枢工具（带 * 为必填参数）：",
+    "可用工具（*必填）：",
     toolLines,
   ].join("\n");
 }
@@ -316,28 +410,72 @@ function renderMessageContentText(content: Msg["content"]): string {
   return parts.join("\n\n");
 }
 
+/** Max character budget for preserved Handoff Packet messages inside cold-start ACP prompts. */
+const ACP_HANDOFF_HISTORY_BUDGET_CHARS = HANDOFF_MAX_PACKET_CHARS + 200;
+
 export function formatAcpRoundPrompt(
   messages: readonly Msg[],
   round: number,
   toolChoice?: "auto" | "none",
-  opts?: { statefulSession?: boolean; senderDeviceContext?: string; disableNativeTools?: boolean },
+  opts?: {
+    statefulSession?: boolean;
+    forceNewSession?: boolean;
+    senderDeviceContext?: string;
+    volatileContext?: string;
+    disableNativeTools?: boolean;
+  },
 ): string {
   if (messages.length === 0) return "";
   const latest = messages[messages.length - 1]!;
   const latestText = renderMessageContentText(latest.content);
+  const latestHasToolResult =
+    Array.isArray(latest.content) && latest.content.some((b) => b.type === "tool_result");
+  const isToolContinuation = round > 0 && (latestHasToolResult || toolChoice === "none");
+  const includeHistoryContext = (!isToolContinuation || opts?.forceNewSession === true) && !opts?.statefulSession;
 
-  if (round === 0) {
-    const senderPrefix = opts?.senderDeviceContext?.trim() ? `${opts.senderDeviceContext.trim()}\n\n` : "";
-    if (messages.length <= 1 || opts?.statefulSession) return `${senderPrefix}${latestText}`;
-    const recentPrior = messages.slice(Math.max(0, messages.length - 7), messages.length - 1);
+  const buildHistoryPrefix = (): string => {
+    if (!includeHistoryContext || messages.length <= 1) return "";
+    const allPrior = messages.slice(0, messages.length - 1);
+    // Explicitly locate the most recent structured Handoff Packet so it is NEVER dropped when
+    // messages.length >= 8 and NEVER truncated from 3,600 chars down to 1,200 chars.
+    let handoffIdx = -1;
+    for (let i = allPrior.length - 1; i >= 0; i -= 1) {
+      const txt = renderMessageContentText(allPrior[i]!.content).trim();
+      if (txt.startsWith(HANDOFF_MESSAGE_PREFIX)) {
+        handoffIdx = i;
+        break;
+      }
+    }
+    const recentWindowStart = Math.max(0, allPrior.length - 6);
     const historyLines: string[] = [];
-    for (const m of recentPrior) {
-      const rendered = clip(renderMessageContentText(m.content).trim(), 1200);
-      if (!rendered) continue;
+    if (handoffIdx >= 0) {
+      const handoffMsg = allPrior[handoffIdx]!;
+      const renderedHandoff = clip(
+        renderMessageContentText(handoffMsg.content).trim(),
+        ACP_HANDOFF_HISTORY_BUDGET_CHARS,
+      );
+      if (renderedHandoff) {
+        historyLines.push(`${handoffMsg.role === "user" ? "用户" : "小羊"}:\n${renderedHandoff}`);
+      }
+    }
+    for (let i = recentWindowStart; i < allPrior.length; i += 1) {
+      if (i === handoffIdx) continue;
+      const m = allPrior[i]!;
+      const raw = renderMessageContentText(m.content).trim();
+      if (!raw) continue;
+      const rendered = clip(raw, raw.startsWith(HANDOFF_MESSAGE_PREFIX) ? ACP_HANDOFF_HISTORY_BUDGET_CHARS : 1200);
       historyLines.push(`${m.role === "user" ? "用户" : "小羊"}:\n${rendered}`);
     }
-    if (!historyLines.length) return `${senderPrefix}${latestText}`;
-    return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n[当前用户消息]\n${senderPrefix}${latestText}`;
+    if (!historyLines.length) return "";
+    return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n`;
+  };
+
+  if (!isToolContinuation) {
+    const volatilePrefix = opts?.volatileContext?.trim() ? `${opts.volatileContext.trim()}\n\n` : "";
+    const senderPrefix = opts?.senderDeviceContext?.trim() ? `${opts.senderDeviceContext.trim()}\n\n` : "";
+    const historyPrefix = buildHistoryPrefix();
+    if (!historyPrefix) return `${volatilePrefix}${senderPrefix}${latestText}`;
+    return `${historyPrefix}${volatilePrefix}[当前用户消息]\n${senderPrefix}${latestText}`;
   }
 
   const isolateNative = opts?.disableNativeTools !== false;
@@ -349,6 +487,10 @@ export function formatAcpRoundPrompt(
       : isolateNative
         ? "\n\n禁止调用内置 Shell/Bash/文件/搜索工具（严禁执行 true/grep 等命令）。如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。"
         : "\n\n如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
+  const historyPrefix = buildHistoryPrefix();
+  if (historyPrefix) {
+    return `${historyPrefix}[当前工具执行结果]\n${latestText}${suffix}`;
+  }
   return `${latestText}${suffix}`;
 }
 
@@ -629,6 +771,37 @@ function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string):
   return res.error || "本地智能体执行未返回内容";
 }
 
+function formatAcpFallbackBusyLabel(reason?: string): string {
+  const clean = (reason ?? "").toLowerCase();
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
+    return "本地智能体响应较慢，正在切换备用模型…";
+  }
+  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
+    return "本地智能体额度受限，正在切换备用模型…";
+  }
+  if (clean === "host_offline") {
+    return "本地电脑离线，正在切换备用模型…";
+  }
+  return "本地智能体暂不可用，正在切换备用模型…";
+}
+
+function formatAcpFallbackNoticeReason(harness: string, reason?: string): string {
+  const clean = (reason ?? "").toLowerCase();
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
+    return `本地智能体 ${harness} 响应超时`;
+  }
+  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
+    return `本地智能体 ${harness} 限流或额度不足`;
+  }
+  if (clean === "model_unavailable") {
+    return `本地智能体 ${harness} 所选模型不可用`;
+  }
+  if (clean === "tool_loop") {
+    return `本地智能体 ${harness} 触发循环保护`;
+  }
+  return `本地智能体 ${harness} 不可用`;
+}
+
 export interface AcpBackedLlmDeps {
   sessionKey: string;
   timeoutMs: number;
@@ -639,8 +812,25 @@ export interface AcpBackedLlmDeps {
   registerStream?: (streamId: string, deviceId: string, onEvent: (event: AcpPromptStreamEvent) => void) => () => void;
   hasStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => boolean;
   markStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
+  clearStatefulSession?: (deviceId: string, sessionKey: string, harness: string) => void;
+  /** Returns true once after explicit user engine/model switch so hostd clears stale cooldown before trying primary. */
+  consumeClearCooldown?: () => boolean;
+  /** Optional notification when hostd rotates a stateful ACP session due to handoff or budget limits. */
+  onSessionRotated?: (info: { harness: string; reason?: string }) => void;
+  /**
+   * When true, defer falling back to cloud HTTP LLM on a stale stateful-session timeout so
+   * `Assistant.run()` can perform one emergency fresh-session ACP handoff retry first.
+   */
+  shouldDeferFallbackOnStaleTimeout?: () => boolean;
   /** Verified sender-device context injected on round 0 so stateful ACP sessions always know the exact sender device. */
   senderDeviceContext?: string;
+  /** Returns whether automatic failover across backup engines & cloud models is enabled (defaults to true). */
+  isAutoFailoverEnabled?: () => boolean;
+  /** Resolves automatic backup local engines when Auto failover is ON and explicit fallbacks are empty. */
+  resolveAutoFallbacks?: (
+    hostDeviceId: string,
+    primaryHarness: string,
+  ) => readonly AcpFallbackCandidate[] | Promise<readonly AcpFallbackCandidate[]>;
   fallbackLlm?: Llm;
   onBusy?: (label: string) => void;
   onAcpSteps?: (steps: string[]) => void;
@@ -653,6 +843,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
   let fellBackToHttpLlm = false;
 
   return async (req: LlmRequest): Promise<LlmResult> => {
+    if (req.forceNewSession === true) {
+      fellBackToHttpLlm = false;
+    }
     if (fellBackToHttpLlm && deps.fallbackLlm) {
       return deps.fallbackLlm(req);
     }
@@ -661,10 +854,13 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     }
 
     const cfg = deps.getAcpConfig();
+    const autoFailoverOn = deps.isAutoFailoverEnabled ? deps.isAutoFailoverEnabled() : true;
+    const allowModelFallback = autoFailoverOn && cfg?.fallbackToModel !== false;
     if (!cfg?.harness) {
-      if (deps.fallbackLlm) {
+      if (allowModelFallback && deps.fallbackLlm) {
+        const res = await deps.fallbackLlm(req);
         fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
+        return res;
       }
       throw new Error("未选择可用的电脑智能体且未设置备用模型");
     }
@@ -682,17 +878,36 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       });
     };
 
+    const runHttpFallback = async (
+      primaryTag: string,
+      busyReason: string,
+      noticeReasonLabel: string,
+    ): Promise<LlmResult> => {
+      deps.onBusy?.(formatAcpFallbackBusyLabel(busyReason));
+      try {
+        const fallbackRes = await deps.fallbackLlm!(req);
+        fellBackToHttpLlm = true;
+        emitFallbackNotice(noticeReasonLabel, fallbackRes.model);
+        return fallbackRes;
+      } catch (fallbackErr) {
+        if (req.signal?.aborted) throw fallbackErr;
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr ?? "");
+        throw new Error(`${primaryTag}；备用模型回退失败：${clip(oneLine(fbMsg), 220)}`);
+      }
+    };
+
     const hostDev = deps.resolveHostDevice();
     if (!hostDev) {
       deps.onEvent?.(
         "warn",
-        `ACP host unavailable; ${cfg.fallbackToModel !== false && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
+        `ACP host unavailable; ${allowModelFallback && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
       );
-      if (cfg.fallbackToModel !== false && deps.fallbackLlm) {
-        fellBackToHttpLlm = true;
-        const fallbackRes = await deps.fallbackLlm(req);
-        emitFallbackNotice(`本地电脑离线（${cfg.harness} 不可用）`, fallbackRes.model);
-        return fallbackRes;
+      if (allowModelFallback && deps.fallbackLlm) {
+        return runHttpFallback(
+          `host_offline (${cfg.harness})`,
+          "host_offline",
+          `本地电脑离线（${cfg.harness} 不可用）`,
+        );
       }
       throw new Error("当前没有在线的电脑可运行本地智能体");
     }
@@ -702,17 +917,26 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
 
     const exposeRelayTools = req.tools.length > 0 && req.toolChoice !== "none";
     const disableNativeTools = shouldDisableAcpNativeTools(cfg.harness, req.tools.length > 0);
+    const { stableSystem, volatileContext } = splitAcpStableSystemAndVolatileContext(req.system);
     const systemWithTools = exposeRelayTools
-      ? buildAcpSystemWithRelayToolProtocol(req.system, req.tools, { disableNativeTools })
-      : req.system;
+      ? buildAcpSystemWithRelayToolProtocol(stableSystem, req.tools, { disableNativeTools })
+      : stableSystem;
+    const forceNewSession = req.forceNewSession === true;
+    if (forceNewSession) {
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+    }
     const statefulSession =
-      currentRound === 0 && Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
+      !forceNewSession &&
+      currentRound === 0 &&
+      Boolean(deps.hasStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness));
     const prompt = formatAcpRoundPrompt(req.messages, currentRound, req.toolChoice, {
       statefulSession,
+      forceNewSession,
       senderDeviceContext: deps.senderDeviceContext,
+      volatileContext: currentRound === 0 || forceNewSession ? volatileContext : undefined,
       disableNativeTools,
     });
-    const promptImages = extractAcpPromptImages(req.messages, currentRound, { statefulSession });
+    const promptImages = extractAcpPromptImages(req.messages, forceNewSession ? 0 : currentRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
 
     const streamId = `acps_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -787,6 +1011,21 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
     let res: RpcResult<"acp.prompt">;
+    const sanitizedExplicitFallbacks: AcpFallbackCandidate[] =
+      autoFailoverOn && cfg.fallbacks?.length
+        ? normalizeAcpFallbacksOnPrimarySwitch({
+            nextHarness: cfg.harness,
+            nextModel: cfg.model,
+            existingFallbacks: cfg.fallbacks,
+            autoFailover: true,
+          })
+        : [];
+    const effectiveFallbacks: AcpFallbackCandidate[] = !autoFailoverOn
+      ? []
+      : sanitizedExplicitFallbacks.length
+        ? sanitizedExplicitFallbacks
+        : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
+    const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
     try {
       const promptPromise = deps.callAcpPrompt(
         hostDev.id,
@@ -799,10 +1038,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           harness: cfg.harness,
           model: cfg.model ?? "",
           effort: cfg.effort ?? "",
-          ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
-          fallbackToRelayModel: cfg.fallbackToModel !== false,
+          ...(effectiveFallbacks.length ? { fallbacks: effectiveFallbacks } : {}),
+          fallbackToRelayModel: allowModelFallback,
           permissionMode: cfg.permissionMode ?? "auto",
           ...(disableNativeTools ? { disableNativeTools: true } : {}),
+          ...(clearCooldown ? { clearCooldown: true } : {}),
+          ...(forceNewSession ? { forceNewSession: true } : {}),
           timeoutMs: deps.timeoutMs,
         },
         deps.timeoutMs + 5_000,
@@ -833,18 +1074,27 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
       }
       if (
-        cfg.fallbackToModel !== false &&
+        allowModelFallback &&
         deps.fallbackLlm &&
         !(rpcErr instanceof Error && /permission_required|auth_required|cancelled/.test(rpcErr.message))
       ) {
+        const rpcMsg = clip(oneLine((rpcErr as Error).message ?? String(rpcErr ?? "")), 160);
+        const isRpcTimeout = /timed?[-_ ]?out|\btimeout\b|超时/i.test(rpcMsg);
+        if (isRpcTimeout) {
+          deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+          if (statefulSession && deps.shouldDeferFallbackOnStaleTimeout?.() === true) {
+            throw rpcErr;
+          }
+        }
         deps.onEvent?.(
           "warn",
-          `ACP prompt failed (${clip((rpcErr as Error).message, 160)}); falling back to relay model mode`,
+          `ACP prompt failed (${rpcMsg}); falling back to relay model mode`,
         );
-        fellBackToHttpLlm = true;
-        const fallbackRes = await deps.fallbackLlm(req);
-        emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
-        return fallbackRes;
+        return runHttpFallback(
+          `acp_rpc_error (${cfg.harness}: ${rpcMsg})`,
+          rpcMsg,
+          formatAcpFallbackNoticeReason(cfg.harness, rpcMsg),
+        );
       }
       throw rpcErr;
     } finally {
@@ -857,6 +1107,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     if (res.ok) {
       const effectiveHarness = res.usedHarness ?? cfg.harness;
       deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
+      if (res.sessionRotated) {
+        deps.onSessionRotated?.({
+          harness: effectiveHarness,
+          reason: res.sessionRotationReason,
+        });
+      }
 
       const acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
       if (res.fellBack && res.usedHarness) {
@@ -934,15 +1190,29 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       };
     }
 
-    if (res.fallbackToModelMode === true && cfg.fallbackToModel !== false && deps.fallbackLlm) {
+    const primaryFailureReason = res.reason ?? res.fallbackReason ?? res.error ?? "unavailable";
+    const isStaleTimeoutFailure =
+      primaryFailureReason === "first_token_timeout" || primaryFailureReason === "timeout";
+    if (isStaleTimeoutFailure || primaryFailureReason === "process_exit") {
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+    }
+
+    // Prefer one clean fresh-session ACP handoff retry before falling back to cloud HTTP LLM
+    // when an auto-resumed stateful session times out on round 0.
+    if (statefulSession && isStaleTimeoutFailure && deps.shouldDeferFallbackOnStaleTimeout?.() === true) {
+      throw new Error(formatAcpFailureMessage(res, cfg.harness));
+    }
+
+    if (res.fallbackToModelMode === true && allowModelFallback && deps.fallbackLlm) {
       deps.onEvent?.(
         "warn",
-        `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
+        `ACP returned fallbackToModelMode (${primaryFailureReason}); falling back to relay model mode`,
       );
-      fellBackToHttpLlm = true;
-      const fallbackRes = await deps.fallbackLlm(req);
-      emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
-      return fallbackRes;
+      return runHttpFallback(
+        `acp:${cfg.harness}:${primaryFailureReason}`,
+        primaryFailureReason,
+        formatAcpFallbackNoticeReason(cfg.harness, primaryFailureReason),
+      );
     }
 
     // Thrown outside the RPC transport try/catch so explicit non-retryable responses

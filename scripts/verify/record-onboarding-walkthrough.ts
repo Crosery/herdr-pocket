@@ -331,6 +331,7 @@ async function main() {
     chromePath,
     [
       "--headless=new",
+      "--mute-audio",
       "--disable-gpu",
       "--no-sandbox",
       "--disable-dev-shm-usage",

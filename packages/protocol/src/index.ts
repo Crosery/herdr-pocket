@@ -26,6 +26,16 @@ import type {
   QuotaFocusTier,
 } from "./accountRegistry.ts";
 export * from "./accountRegistry.ts";
+import type {
+  AssistantCollapsibleDetail,
+  AssistantInlineAction,
+  AssistantInlineAnchor,
+  AssistantOrigin,
+  AssistantReachoutChannel,
+  AssistantTriageTier,
+  NoticePresentation,
+} from "./assistantTriage.ts";
+export * from "./assistantTriage.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -886,22 +896,49 @@ export function extractTerminalQueuedMessages(screen: string, _harness?: string)
 const STALE_WORKING_AFTER_TURN_END_MS = 5_000;
 const STALE_WORKING_STATUS_SLACK_MS = 1_500;
 
+const QUOTA_OR_RATE_LIMIT_NOTE_RE =
+  /\b(?:quota(?:\s+limit|\s+exceeded|\s+exhausted)?|usage\s+limit|hit\s+your\s+(?:[\w-]+\s+)?limit|out\s+of\s+extra\s+usage|weekly\s+limit\s+reached|5-?hour\s+limit|rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached)?|too\s+many\s+requests|insufficient[\s_-]?(?:quota|credits?|balance)|add\s+ai\s+credits|credit\s+balance\s+is\s+too\s+low|resource_exhausted|exhausted\s+your\s+capacity|429)\b|额度已?(?:耗尽|用尽|上限|超限|受限)|配额已?(?:耗尽|用尽|超限)|积分不足|余额不足|触发限流|请求频率(?:过高|超限)/i;
+
+const RATE_LIMIT_SPECIFIC_NOTE_RE =
+  /\b(?:rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached)?|too\s+many\s+requests|429)\b|触发限流|请求频率(?:过高|超限)/i;
+
+/**
+ * Classifies an agent error note/message into `"quota"`, `"rate_limit"`, or generic `"error"`.
+ * Shared across hostd, relay assistant, desktop, and mobile so quota/rate-limit recovery cards
+ * and immediate notifications agree deterministically.
+ */
+export function classifyAgentErrorCategory(note?: string): "quota" | "rate_limit" | "error" {
+  if (typeof note !== "string" || !note.trim()) return "error";
+  if (RATE_LIMIT_SPECIFIC_NOTE_RE.test(note) && !/quota|credits?|额度|配额|余额|积分|usage\s+limit|hit\s+your\s+(?:[\w-]+\s+)?limit/i.test(note)) {
+    return "rate_limit";
+  }
+  if (QUOTA_OR_RATE_LIMIT_NOTE_RE.test(note)) return "quota";
+  return "error";
+}
+
+/** True when an agent's error note indicates quota exhaustion, credits exhaustion, or rate limiting. */
+export function isQuotaOrRateLimitErrorText(note?: string): boolean {
+  return classifyAgentErrorCategory(note) !== "error";
+}
+
 /**
  * True when an agent's reported `"working"` status is demonstrably stale relative to its
- * live conversation transcript: the trailing meaningful event is a completed `turn_end`
- * at least 5 seconds ago, no newer turn activity arrived after it, no outgoing prompt
- * from this client is still awaiting a reply, and `statusSince` predates `turn_end`
- * (meaning the terminal status monitor never left `"working"` when the turn ended —
- * e.g. `hc` stuck on Antigravity background-task footer lines).
+ * live conversation transcript (or explicitly errored): either `errored === true`, or the trailing
+ * meaningful event is a completed `turn_end` at least 5 seconds ago, no newer turn activity
+ * arrived after it, no outgoing prompt from this client is still awaiting a reply, and
+ * `statusSince` predates `turn_end` (meaning the terminal status monitor never left `"working"`
+ * when the turn ended — e.g. `hc` stuck on Antigravity background-task footer lines).
  */
 export function isStaleWorkingAfterTurnEnd(opts: {
   status: AgentStatus | undefined;
+  errored?: boolean;
   statusSince?: number;
   events?: readonly ConvEvent[];
   now?: number;
   hasRecentOutgoing?: boolean;
 }): boolean {
   if (opts.status !== "working") return false;
+  if (opts.errored === true) return true;
   if (opts.hasRecentOutgoing) return false;
   if (!opts.events || opts.events.length === 0) return false;
   if (typeof opts.statusSince !== "number" || !Number.isFinite(opts.statusSince) || opts.statusSince <= 0) {
@@ -2027,6 +2064,10 @@ export interface RpcMethods {
       label?: string;
       reason?: string;
       keep?: string[];
+      /** When true on `op: "finish"`, flushes/records persistent profile state before closing and destroying AI tabs. */
+      saveState?: boolean;
+      /** Explicit post-task lifecycle disposition for `op: "finish"`. */
+      disposition?: BrowserFinishDisposition;
       snapshotId?: string;
       scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
       root?: string;
@@ -2203,6 +2244,12 @@ export interface RpcMethods {
       screenshotBase64?: string;
       verified?: { satisfied: boolean; reason: string; actual?: Record<string, unknown> };
       tabs?: BrowserSpacePageSummary[];
+      /** Active browser spaces overview returned by read-only `op: "spaces"`. */
+      spaces?: BrowserSpaceOverviewEntry[];
+      /** Persistence receipt returned by `op: "finish"` when `saveState: true` or `disposition: "save_and_close"`. */
+      savedState?: BrowserSavedStateReceipt;
+      /** True when `op: "finish"` tore down and destroyed the browser space completely. */
+      spaceDestroyed?: boolean;
       doctor?: Record<string, unknown>;
       cursor?: BrowserCursorOverlay;
       ambiguousCandidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
@@ -2501,6 +2548,10 @@ export interface RpcMethods {
       permissionMode?: AcpPermissionMode;
       /** When true, Relay owns the tool loop (Relay Tool Bridge); disable native harness tools (e.g. Bash/Grep/Read). */
       disableNativeTools?: boolean;
+      /** When true (e.g. immediately after explicit engine/model switch), clear stale cooldown for the primary candidate before attempting. */
+      clearCooldown?: boolean;
+      /** When true (e.g. after structured context handoff compression), evict any auto-resumed session and open a fresh session/new. */
+      forceNewSession?: boolean;
       cwd?: string;
       timeoutMs?: number;
       /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
@@ -2515,6 +2566,10 @@ export interface RpcMethods {
       usedModel?: string;
       fellBack?: boolean;
       fallbackReason?: string;
+      /** True when hostd rotated an oversized or handoff-requested ACP session into a fresh session/new. */
+      sessionRotated?: boolean;
+      /** Machine-readable reason when `sessionRotated` is true (e.g. `relay_handoff` or `session_budget_exceeded`). */
+      sessionRotationReason?: string;
       /** True when all local ACP candidates are unavailable and relay should fall back to Model Mode. */
       fallbackToModelMode?: boolean;
       steps?: string[];
@@ -2652,7 +2707,34 @@ export interface BrowserTimelineEntry {
   consoleErrors: string[];
 }
 
+export type BrowserFinishDisposition = "destroy" | "keep_for_user" | "save_and_close";
+
+export interface BrowserSpaceOverviewEntry {
+  spaceId: string;
+  name: string;
+  domain: string;
+  url: string;
+  title: string;
+  ownership: BrowserSpaceOwnership;
+  profileMode: "persistent" | "ephemeral";
+  profileId: string;
+  authState?: BrowserSpaceAuthState;
+  pageCount: number;
+  idleMs: number;
+  createdAt: number;
+}
+
+export interface BrowserSavedStateReceipt {
+  domain: string;
+  url: string;
+  title: string;
+  profileId: string;
+  cookiesPersisted: boolean;
+  savedAt: number;
+}
+
 export type BrowserActOp =
+  | "spaces"
   | "open"
   | "navigate"
   | "back"
@@ -2931,8 +3013,83 @@ export interface HostPortalCapabilities {
   canInjectInput: boolean;
   hasCdpBrowser: boolean;
   directPort?: number | null;
+  /** macOS Accessibility permission prompt (darwin only). */
   inputPermissionNote?: string;
+  /** Structured explanation when remote OS input injection is unavailable (e.g. missing Linux xdotool/ydotool). */
+  inputUnavailableReason?: string;
+  /** Copyable host install command when an OS input dependency is missing (e.g. `sudo apt install -y xdotool`). */
+  inputInstallCommand?: string;
   notes?: string[];
+}
+
+export type PortalCapabilities = HostPortalCapabilities;
+
+/** Status badge label shown across Mobile & Desktop when the host lacks OS input injection tools. */
+export const PORTAL_VIEW_ONLY_MISSING_INPUT_BADGE = "仅查看（缺少输入组件）";
+
+/** Default install command suggested for Linux X11 hosts missing `xdotool`. */
+export const PORTAL_LINUX_X11_INSTALL_CMD = "sudo apt install -y xdotool";
+
+/** Default install command suggested for Linux Wayland hosts missing `ydotool`. */
+export const PORTAL_LINUX_WAYLAND_INSTALL_CMD = "sudo apt install -y ydotool";
+
+export type PortalInputBannerState =
+  | { kind: "none" }
+  | {
+      kind: "macos_accessibility";
+      message: string;
+      showAuthorizeButton: true;
+      viewOnlyBadge: false;
+    }
+  | {
+      kind: "missing_input_component";
+      message: string;
+      installCommand: string | null;
+      showAuthorizeButton: false;
+      viewOnlyBadge: true;
+      badgeLabel: string;
+    };
+
+/**
+ * Classifies host portal input capabilities for Mobile & Desktop UI banners.
+ * Strictly scopes macOS Accessibility authorization prompts to darwin/macos hosts so Linux hosts
+ * lacking `xdotool`/`ydotool` never display a bogus macOS "授权" button and instead render a
+ * view-only degradation banner with a copyable install command.
+ */
+export function resolvePortalInputBanner(caps?: HostPortalCapabilities | null): PortalInputBannerState {
+  if (!caps) return { kind: "none" };
+  const isMac = caps.platform === "darwin" || caps.sessionType === "macos";
+  if (isMac && caps.inputPermissionNote) {
+    return {
+      kind: "macos_accessibility",
+      message: caps.inputPermissionNote,
+      showAuthorizeButton: true,
+      viewOnlyBadge: false,
+    };
+  }
+  if (caps.canInjectInput === false) {
+    const fallbackNote =
+      caps.notes?.find((n) => /xdotool|ydotool|输入|headless/i.test(n)) ??
+      caps.notes?.[0] ??
+      "当前宿主机缺少远程输入注入组件，当前仅支持查看画面";
+    const message = caps.inputUnavailableReason?.trim() || fallbackNote;
+    const installCommand =
+      caps.inputInstallCommand?.trim() ||
+      (caps.sessionType === "x11"
+        ? PORTAL_LINUX_X11_INSTALL_CMD
+        : caps.sessionType.startsWith("wayland")
+          ? PORTAL_LINUX_WAYLAND_INSTALL_CMD
+          : null);
+    return {
+      kind: "missing_input_component",
+      message,
+      installCommand,
+      showAuthorizeButton: false,
+      viewOnlyBadge: true,
+      badgeLabel: PORTAL_VIEW_ONLY_MISSING_INPUT_BADGE,
+    };
+  }
+  return { kind: "none" };
 }
 
 export interface RemoteWindowInfo {
@@ -3142,6 +3299,25 @@ export type PortalInputAction =
   | { type: "ack"; seq: number };
 
 export const DIRECT_PORTAL_FS_PREFIX = "/v1/portal-fs";
+/** Viewer-authenticated Relay endpoint that mints a short-lived opaque Range streaming URL for one host file. */
+export const RELAY_PORTAL_STREAM_SESSION_PATH = "/v1/portal-fs/stream-session";
+/** Opaque-token HTTP Range file streaming route prefix (`/v1/portal-fs/stream/<token>/<name>`). */
+export const RELAY_PORTAL_STREAM_PREFIX = "/v1/portal-fs/stream";
+
+export interface RelayPortalStreamSessionRequest {
+  deviceId: string;
+  agent?: string;
+  path: string;
+  cwd?: string;
+}
+
+export interface RelayPortalStreamSessionResponse {
+  streamUrl: string;
+  size: number;
+  mime: string;
+  name: string;
+  expiresAt: number;
+}
 
 export type GitFileStatusCode = "M" | "A" | "D" | "R" | "U" | "?";
 
@@ -4047,6 +4223,8 @@ export interface AcpHarnessInfoView {
   probeStatus?: AcpProbeStatus;
   /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`, `"cancelled"`). */
   probeError?: string;
+  /** True on the single silently recommended ready engine inferred from local usage history + availability. */
+  recommended?: boolean;
 }
 
 export interface AcpFallbackCandidate {
@@ -4218,6 +4396,8 @@ export interface AssistantOnboardingApplyRequest {
   /** Optional selected 2.5D dynamic avatar rig persisted alongside onboarding completion. */
   liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
+  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
@@ -4486,6 +4666,8 @@ export interface AssistantConfigView {
   voice: VoiceView;
   /** Assistant runtime mode: direct cloud/local model mode ("model") or local ACP agent harness ("acp"). */
   executionMode?: AssistantExecutionMode;
+  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
+  autoFailover?: boolean;
   /** ACP harness configuration when `executionMode === "acp"`. */
   acp?: AssistantAcpConfig;
   /** Background sub-assistant ("从助理") configuration. */
@@ -4532,6 +4714,7 @@ export interface AssistantConfigChange {
   models?: ModelRef[];
   voice?: VoicePatch;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig> | null;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
@@ -4669,6 +4852,32 @@ export interface Notice {
   agent?: string;
   /** Calendar task id when this notice came from a scheduled calendar task trigger. */
   taskId?: string;
+  /** Wave 2 rendering hint: `inline_prose` renders natural prose + status dot + clickable inline anchors instead of a heavy card. */
+  presentation?: NoticePresentation;
+  /** Autonomous-first 3-tier triage classification (0 = autonomous silent, 1 = routine sync, 2 = urgent human-needed). */
+  triageTier?: AssistantTriageTier;
+  /** True for Tier 2 urgent notifications requiring immediate high-priority phone push + multi-channel reachout. */
+  urgent?: boolean;
+  /** First-class origin metadata (channel, chatType, sender, space, threadId, urgencySignals). */
+  origin?: AssistantOrigin;
+  /** Clickable inline source/task anchors embedded directly inside the natural-prose notice. */
+  anchors?: AssistantInlineAnchor[];
+  /** Optional 1-line collapsible detail rows for multi-task or diagnostic summaries. */
+  collapsibleDetails?: AssistantCollapsibleDetail[];
+  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
+  actions?: AssistantInlineAction[];
+  /** Deterministic deduplication key enforced by the Single Outbound Gateway. */
+  dedupKey?: string;
+  /** Incident identifier for cross-channel Ack-Stop tracking. */
+  incidentKey?: string;
+  /** True once the owner has acknowledged or replied on any channel (Ack-Stop). */
+  acknowledged?: boolean;
+  /** Epoch ms when the incident was acknowledged. */
+  acknowledgedAt?: number;
+  /** Channel or actor label that acknowledged the incident. */
+  acknowledgedBy?: string;
+  /** Channels through which this notice was delivered by the Single Outbound Gateway. */
+  deliveredChannels?: AssistantReachoutChannel[];
   ts: number;
 }
 
@@ -4855,6 +5064,24 @@ export interface AssistantItem {
   via?: "text" | "voice";
   /** Verified sender-device metadata recorded by Relay for user turns (never injected into visible `text`). */
   sourceDevice?: AssistantSourceDevice;
+  /** First-class channel origin metadata for cross-channel bidirectional timeline mirroring. */
+  origin?: AssistantOrigin;
+  /** Autonomous-first triage tier associated with this item when applicable. */
+  triageTier?: AssistantTriageTier;
+  /** Clickable inline source/task anchors embedded inside natural-prose assistant replies. */
+  anchors?: AssistantInlineAnchor[];
+  /** Optional collapsible detail rows for multi-task inline-prose replies. */
+  collapsibleDetails?: AssistantCollapsibleDetail[];
+  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
+  actions?: AssistantInlineAction[];
+  /** Optional incident key linking an ordinary assistant item to Ack-Stop state synchronization. */
+  incidentKey?: string;
+  /** True once the owner has acknowledged this item's incident via Ack-Stop. */
+  acknowledged?: boolean;
+  /** Epoch ms when Ack-Stop was recorded on this item. */
+  acknowledgedAt?: number;
+  /** Human-readable channel/actor label that acknowledged this item. */
+  acknowledgedBy?: string;
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
   /** Live or settled model thinking / reasoning trace for expandable inspection. */
@@ -9087,3 +9314,4 @@ export * from "./liveAvatar.ts";
 export * from "./teaCrypto.ts";
 export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
+export * from "./onboardingRecommend.ts";

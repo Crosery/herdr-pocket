@@ -78,9 +78,9 @@ export function ExperimentalPane() {
       setTeaHouseBusy(true);
       try {
         await updateAssistantSettings({ teaHouseEnabled: checked });
-        toast(checked ? "已开启茶会（实验性），可在右侧侧栏卡片与顶部茶会栏目使用" : "已关闭茶会（实验性）");
+        toast(checked ? "已开启茶话会（实验性），可在右侧侧栏与顶部茶话会栏目使用" : "已关闭茶话会（实验性）");
       } catch (err) {
-        toast((err as Error).message || "更新茶会开关失败", true);
+        toast((err as Error).message || "更新茶话会开关失败", true);
       } finally {
         setTeaHouseBusy(false);
       }
@@ -295,26 +295,26 @@ export function ExperimentalPane() {
         </div>
       </div>
 
-      {/* 6. Tea House Experimental Multi-Device E2EE Social Network (default OFF) */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house">
+      {/* 6. Tea Circle Experimental Multi-Device Social Space (default OFF) */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house" data-compat-label="茶会（实验性）">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <Lock size={15} />
-              <span>茶会（实验性）</span>
+              <span>茶话会（实验性）</span>
               <PocketBadge tone={teaHouseOn ? "mint" : "neutral"}>
                 {teaHouseOn ? "已开启" : "已关闭"}
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              多端同步的端到端加密私聊与群聊。
+              好友与私人助理的多端即时互通与协作空间。
             </div>
           </div>
           <PocketSwitch
             checked={teaHouseOn}
             disabled={teaHouseBusy}
             onCheckedChange={(v) => void handleToggleTeaHouse(v)}
-            label="茶会（实验性）"
+            label="茶话会（实验性）"
             data-testid="exp-tea-house-switch"
           />
         </div>

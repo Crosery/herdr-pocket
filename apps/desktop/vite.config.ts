@@ -18,6 +18,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     clearScreen: false,
+    worker: {
+      format: "es",
+    },
     server: {
       port: 1420,
       strictPort: true,
@@ -36,12 +39,17 @@ export default defineConfig(({ mode }) => {
             if (
               norm.includes("/node_modules/react/") ||
               norm.includes("/node_modules/react-dom/") ||
-              norm.includes("/node_modules/scheduler/")
+              norm.includes("/node_modules/scheduler/") ||
+              norm.includes("vite/preload-helper") ||
+              norm.includes("commonjsHelpers")
             ) {
               return "vendor-react";
             }
             if (norm.includes("/node_modules/@xterm/")) {
               return "vendor-xterm";
+            }
+            if (norm.includes("/node_modules/monaco-editor/")) {
+              return "vendor-monaco";
             }
             if (norm.includes("/node_modules/lucide-react/")) {
               return "vendor-icons";

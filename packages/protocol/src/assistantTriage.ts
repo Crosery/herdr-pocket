@@ -1,0 +1,362 @@
+/**
+ * First-class origin metadata, autonomous-first 3-tier triage contracts,
+ * inline-prose anchor structures, and outbound gateway constants for Herdr Pocket Assistant.
+ *
+ * Versioning follows v1 additive-only rules: all new fields on `Notice` and `AssistantItem`
+ * are optional so older clients ignore them gracefully.
+ */
+
+// ---------------------------------------------------------------------------
+// Documented Named Protocol & Delivery Constants
+// ---------------------------------------------------------------------------
+
+/** Burst coalescing window (ms) merging rapid fragmented messages within one IM conversation. */
+export const CHANNEL_COALESCE_WINDOW_MS = 450;
+
+/** Hard upper bound (ms) on sliding burst coalescing so continuous message streams never starve indefinitely. */
+export const CHANNEL_COALESCE_MAX_WAIT_MS = 1_800;
+
+/** Maximum fragmented messages merged into one coalesced conversation turn. */
+export const CHANNEL_COALESCE_MAX_PARTS = 12;
+
+/** Maximum combined character budget per coalesced inbound channel turn. */
+export const CHANNEL_COALESCE_MAX_CHARS = 4_000;
+
+/** Target SLA (ms) from urgent Tier 2 ingress to multi-channel owner reachout dispatch. */
+export const URGENT_REACHOUT_SLA_MS = 2_000;
+
+/** Sliding window (ms) for outbound gateway rate limiting. */
+export const OUTBOUND_RATE_LIMIT_WINDOW_MS = 60_000;
+
+/** Maximum non-urgent proactive outbound deliveries per sliding window. */
+export const OUTBOUND_MAX_PER_WINDOW_NORMAL = 8;
+
+/** Maximum distinct urgent Tier 2 incident deliveries per sliding window (identical dedupKey still suppressed). */
+export const OUTBOUND_MAX_PER_WINDOW_URGENT = 24;
+
+/** Default delay (ms) before an unacknowledged urgent incident triggers follow-up escalation when scheduled. */
+export const URGENT_ESCALATION_DELAY_MS = 90_000;
+
+/** Bounded LRU capacity for outbound dedup, Ack-Stop, and external message ID ledgers. */
+export const OUTBOUND_LEDGER_MAX_ENTRIES = 1_024;
+
+/** Maximum rows rendered inside a collapsible multi-task detail disclosure. */
+export const INLINE_PROSE_DETAIL_MAX_ITEMS = 8;
+
+/** Maximum sanitized string lengths for origin metadata fields. */
+export const ASSISTANT_ORIGIN_LIMITS = {
+  maxSenderChars: 80,
+  maxSenderIdChars: 128,
+  maxSpaceChars: 80,
+  maxThreadIdChars: 128,
+  maxExternalMessageIdChars: 128,
+  maxConnectorIdChars: 96,
+  maxChannelLabelChars: 48,
+  maxUrgencySignals: 12,
+  maxUrgencySignalChars: 40,
+} as const;
+
+// ---------------------------------------------------------------------------
+// Origin Metadata & Reachout Channel Types
+// ---------------------------------------------------------------------------
+
+export const ASSISTANT_ORIGIN_CHANNELS = [
+  "app",
+  "wechat",
+  "feishu",
+  "qq",
+  "wecom",
+  "dingtalk",
+  "slack",
+  "telegram",
+  "terminal",
+  "agent",
+  "system",
+] as const;
+
+export type AssistantOriginChannel = (typeof ASSISTANT_ORIGIN_CHANNELS)[number];
+
+export const ASSISTANT_ORIGIN_CHAT_TYPES = ["dm", "group", "thread", "system"] as const;
+export type AssistantOriginChatType = (typeof ASSISTANT_ORIGIN_CHAT_TYPES)[number];
+
+export const ASSISTANT_REACHOUT_CHANNELS = [
+  "phone_push",
+  "desktop_notify",
+  "wechat",
+  "feishu",
+  "qq",
+  "wecom",
+  "dingtalk",
+  "agents",
+] as const;
+
+export type AssistantReachoutChannel = (typeof ASSISTANT_REACHOUT_CHANNELS)[number];
+
+/**
+ * Autonomous-first 3-tier triage classification:
+ * - 0: Autonomous closed-loop (routine work, retries, log checks, unchanged polls, unrelated chatter) -> 0 urgent push.
+ * - 1: Routine progress (mild inline natural prose update on timeline) -> no multi-channel blast.
+ * - 2: Urgent human-needed (on-site store fault, customer/colleague urgent ping, prod 500/crash, 2FA/payment/owner decision)
+ *      -> autonomous pre-check + immediate `notify_owner` multi-channel reachout + Ack-Stop.
+ */
+export type AssistantTriageTier = 0 | 1 | 2;
+
+export type AssistantOriginDirection = "inbound" | "outbound_reply" | "outbound_reachout";
+
+/** First-class origin metadata carried across relay, outbound gateway, desktop, and mobile timelines. */
+export interface AssistantOrigin {
+  channel: AssistantOriginChannel;
+  chatType: AssistantOriginChatType;
+  sender?: string;
+  senderId?: string;
+  space?: string;
+  threadId?: string;
+  externalMessageId?: string;
+  connectorId?: string;
+  urgencySignals?: string[];
+  channelLabel?: string;
+  direction?: AssistantOriginDirection;
+  deliveredChannels?: AssistantReachoutChannel[];
+}
+
+// ---------------------------------------------------------------------------
+// Inline-Prose Anchor, Collapsible Detail & Lightweight Action Contracts
+// ---------------------------------------------------------------------------
+
+/**
+ * Semantic light status dot for inline natural-prose timeline items:
+ * - urgent: red dot (紧急需人工)
+ * - waiting: yellow dot (等你确认)
+ * - done: green dot (AI 已自行处理 / 已完成)
+ * - running: blue dot (进行中)
+ * - info: neutral dot (常规同步 / 冷却等待)
+ */
+export type AssistantAnchorStatus = "urgent" | "waiting" | "done" | "running" | "info";
+
+export type AssistantAnchorTargetKind = "agent" | "task" | "channel_thread" | "session" | "file" | "none";
+
+/** Clickable inline source or task anchor embedded seamlessly in natural prose. */
+export interface AssistantInlineAnchor {
+  id: string;
+  label: string;
+  channel?: AssistantOriginChannel;
+  status: AssistantAnchorStatus;
+  targetKind: AssistantAnchorTargetKind;
+  targetId?: string;
+  detail?: string;
+}
+
+/** Single-line collapsible item for multi-task or diagnostic summaries. */
+export interface AssistantCollapsibleDetail {
+  id: string;
+  label: string;
+  status?: AssistantAnchorStatus;
+  summary: string;
+  targetKind?: AssistantAnchorTargetKind;
+  targetId?: string;
+}
+
+export type AssistantInlineActionKind = "ack" | "open_agent" | "open_task" | "confirm_action" | "reply_channel";
+
+/** Lightweight human action button attached ONLY when genuine owner action or ack is required. */
+export interface AssistantInlineAction {
+  id: string;
+  label: string;
+  kind: AssistantInlineActionKind;
+  primary?: boolean;
+  targetId?: string;
+  channel?: AssistantOriginChannel;
+}
+
+export type NoticePresentation = "inline_prose" | "card";
+
+// ---------------------------------------------------------------------------
+// Normalization & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+const ORIGIN_CHANNEL_SET = new Set<string>(ASSISTANT_ORIGIN_CHANNELS);
+const ORIGIN_CHAT_TYPE_SET = new Set<string>(ASSISTANT_ORIGIN_CHAT_TYPES);
+const REACHOUT_CHANNEL_SET = new Set<string>(ASSISTANT_REACHOUT_CHANNELS);
+const ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
+
+function cleanField(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.replace(ORIGIN_CONTROL_RE, " ").replace(/\s+/g, " ").trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxChars);
+}
+
+/** Normalizes raw channel aliases (Chinese display names or wire IDs) into a canonical `AssistantOriginChannel`. */
+export function normalizeOriginChannel(raw: unknown): AssistantOriginChannel {
+  if (typeof raw !== "string") return "app";
+  const lower = raw.trim().toLowerCase();
+  if (ORIGIN_CHANNEL_SET.has(lower)) return lower as AssistantOriginChannel;
+  if (lower.includes("微信") || lower.includes("wechat") || lower.includes("weixin")) return "wechat";
+  if (lower.includes("飞书") || lower.includes("feishu") || lower.includes("lark")) return "feishu";
+  if (lower === "qq" || lower.includes("qq私聊") || lower.includes("qq群") || lower.includes("tencent")) return "qq";
+  if (lower.includes("企微") || lower.includes("企业微信") || lower.includes("wecom") || lower.includes("wxwork")) return "wecom";
+  if (lower.includes("钉钉") || lower.includes("dingtalk")) return "dingtalk";
+  if (lower.includes("slack")) return "slack";
+  if (lower.includes("telegram") || lower === "tg") return "telegram";
+  if (lower.includes("终端") || lower.includes("terminal") || lower.includes("shell") || lower.includes("pty")) return "terminal";
+  if (lower.includes("agent") || lower.includes("智能体")) return "agent";
+  if (lower.includes("system") || lower.includes("系统") || lower.includes("巡检")) return "system";
+  return "app";
+}
+
+/** Normalizes a raw reachout channel token, returning undefined if unrecognized. */
+export function normalizeReachoutChannel(raw: unknown): AssistantReachoutChannel | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (REACHOUT_CHANNEL_SET.has(lower)) return lower as AssistantReachoutChannel;
+  if (lower === "push" || lower === "phone" || lower === "mobile" || lower === "mobile_push" || lower.includes("手机")) {
+    return "phone_push";
+  }
+  if (lower === "desktop" || lower === "system_notify" || lower.includes("桌面")) {
+    return "desktop_notify";
+  }
+  if (lower.includes("微信") || lower.includes("wechat") || lower.includes("weixin")) return "wechat";
+  if (lower.includes("飞书") || lower.includes("feishu") || lower.includes("lark")) return "feishu";
+  if (lower === "qq" || lower.includes("qq")) return "qq";
+  if (lower.includes("企微") || lower.includes("wecom")) return "wecom";
+  if (lower.includes("钉钉") || lower.includes("dingtalk")) return "dingtalk";
+  if (lower === "agent" || lower === "agents" || lower.includes("终端")) return "agents";
+  return undefined;
+}
+
+/** Sanitizes untrusted or partial origin metadata into a safe, bounded `AssistantOrigin`. */
+export function sanitizeAssistantOrigin(raw: unknown): AssistantOrigin | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const channel = normalizeOriginChannel(rec.channel);
+  const rawChatType = typeof rec.chatType === "string" ? rec.chatType.trim().toLowerCase() : "";
+  const chatType: AssistantOriginChatType = ORIGIN_CHAT_TYPE_SET.has(rawChatType)
+    ? (rawChatType as AssistantOriginChatType)
+    : channel === "system"
+      ? "system"
+      : "dm";
+  const sender = cleanField(rec.sender, ASSISTANT_ORIGIN_LIMITS.maxSenderChars);
+  const senderId = cleanField(rec.senderId, ASSISTANT_ORIGIN_LIMITS.maxSenderIdChars);
+  const space = cleanField(rec.space, ASSISTANT_ORIGIN_LIMITS.maxSpaceChars);
+  const threadId = cleanField(rec.threadId, ASSISTANT_ORIGIN_LIMITS.maxThreadIdChars);
+  const externalMessageId = cleanField(rec.externalMessageId, ASSISTANT_ORIGIN_LIMITS.maxExternalMessageIdChars);
+  const connectorId = cleanField(rec.connectorId, ASSISTANT_ORIGIN_LIMITS.maxConnectorIdChars);
+  const channelLabel = cleanField(rec.channelLabel, ASSISTANT_ORIGIN_LIMITS.maxChannelLabelChars);
+  const direction =
+    rec.direction === "inbound" || rec.direction === "outbound_reply" || rec.direction === "outbound_reachout"
+      ? rec.direction
+      : undefined;
+  const urgencySignals = Array.isArray(rec.urgencySignals)
+    ? rec.urgencySignals
+        .map((s) => cleanField(s, ASSISTANT_ORIGIN_LIMITS.maxUrgencySignalChars))
+        .filter((s): s is string => Boolean(s))
+        .slice(0, ASSISTANT_ORIGIN_LIMITS.maxUrgencySignals)
+    : undefined;
+  const deliveredChannels = Array.isArray(rec.deliveredChannels)
+    ? [...new Set(rec.deliveredChannels.map((c) => normalizeReachoutChannel(c)).filter((c): c is AssistantReachoutChannel => Boolean(c)))]
+    : undefined;
+  return {
+    channel,
+    chatType,
+    ...(sender ? { sender } : {}),
+    ...(senderId ? { senderId } : {}),
+    ...(space ? { space } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(externalMessageId ? { externalMessageId } : {}),
+    ...(connectorId ? { connectorId } : {}),
+    ...(urgencySignals && urgencySignals.length > 0 ? { urgencySignals } : {}),
+    ...(channelLabel ? { channelLabel } : {}),
+    ...(direction ? { direction } : {}),
+    ...(deliveredChannels && deliveredChannels.length > 0 ? { deliveredChannels } : {}),
+  };
+}
+
+const CHANNEL_LABELS_ZH: Record<AssistantOriginChannel | AssistantReachoutChannel, string> = {
+  app: "Herdr Pocket",
+  wechat: "微信",
+  feishu: "飞书",
+  qq: "QQ",
+  wecom: "企业微信",
+  dingtalk: "钉钉",
+  slack: "Slack",
+  telegram: "Telegram",
+  terminal: "终端",
+  agent: "Agent",
+  agents: "Agent",
+  system: "系统",
+  phone_push: "手机推送",
+  desktop_notify: "桌面通知",
+};
+
+/** Clean, emoji-free Chinese display label for any origin or reachout channel. */
+export function channelDisplayLabel(channel: AssistantOriginChannel | AssistantReachoutChannel): string {
+  return CHANNEL_LABELS_ZH[channel] ?? String(channel);
+}
+
+/** Maps a notice verdict + urgency + triage tier to the semantic 3-dot status model (red / yellow / green + running / info). */
+export function verdictToAnchorStatus(
+  verdict: string | undefined,
+  opts?: { urgent?: boolean; triageTier?: AssistantTriageTier; kind?: string },
+): AssistantAnchorStatus {
+  if (opts?.urgent || opts?.triageTier === 2) return "urgent";
+  switch (verdict) {
+    case "failed":
+      return "urgent";
+    case "decide":
+      return "waiting";
+    case "ok":
+    case "progress":
+      return "done";
+    case "running":
+      return "running";
+    case "paused":
+    case "stopped":
+      return "info";
+    default:
+      if (opts?.kind === "blocked") return "waiting";
+      if (opts?.kind === "done") return "done";
+      return "info";
+  }
+}
+
+/** Formats concise prompt context describing the verified inbound origin metadata. */
+export function formatOriginContextLine(origin: AssistantOrigin | undefined | null): string {
+  if (!origin) return "";
+  const chLabel = origin.channelLabel || channelDisplayLabel(origin.channel);
+  const chatDesc =
+    origin.chatType === "group"
+      ? "群聊"
+      : origin.chatType === "thread"
+        ? "话题"
+        : origin.chatType === "system"
+          ? "系统事件"
+          : "私聊";
+  const parts = [`渠道=${chLabel}(${origin.channel})`, `场景=${chatDesc}`];
+  if (origin.sender) parts.push(`发件人=${origin.sender}`);
+  if (origin.space) parts.push(`空间=${origin.space}`);
+  if (origin.threadId) parts.push(`会话=${origin.threadId}`);
+  if (origin.urgencySignals?.length) {
+    parts.push(`紧急信号=${origin.urgencySignals.join("、")}`);
+  }
+  return `[消息来源元数据：${parts.join(" | ")}]`;
+}
+
+/**
+ * Formats natural prose + inline anchors into clean plain text suitable for external IM channels
+ * (WeChat / Feishu / QQ) that cannot render native clickable capsules.
+ */
+export function formatExternalImSummary(
+  prose: string,
+  anchors?: readonly AssistantInlineAnchor[],
+): string {
+  let out = prose.trim();
+  if (anchors?.length) {
+    for (const anchor of anchors) {
+      const chLabel = anchor.channel ? channelDisplayLabel(anchor.channel) : "";
+      const ch = chLabel && !anchor.label.includes(chLabel) ? `${chLabel} · ` : "";
+      const replacement = `「${ch}${anchor.label}」`;
+      out = out.split(`[[anchor:${anchor.id}]]`).join(replacement);
+    }
+  }
+  return out.replace(/\[\[anchor:[^\]]+\]\]/g, "").replace(/[ \t]{2,}/g, " ").trim();
+}

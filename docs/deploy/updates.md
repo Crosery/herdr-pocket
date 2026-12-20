@@ -187,6 +187,23 @@ Linux 桌面端点击「立即重启并更新」后，应用会释放独立后�
 
 若 AppImage 下遇到 GTK 主题被默认覆盖为 `Adwaita:light`，可通过 `HERDR_POCKET_GTK_THEME` 或 `APPIMAGE_GTK_THEME` 覆盖。
 
+### Linux WebKit2GTK 内存与渲染环境变量建议
+
+Herdr Pocket 在 Linux 下启动 GTK / WebKit2GTK 之前，若用户未显式覆盖，会默认设置 `MALLOC_MMAP_THRESHOLD_=1048576`（1 MiB）：
+
+- 让 64 KiB–1 MiB 的 WebKit2GTK Cairo 帧与瓦片缓冲在 glibc 热堆中复用，避免 `65536`（64 KiB）引发每秒 13–14 万次 minor page faults 与单核 CPU 满载发热。
+- 同时继续让数 MB 级大块临时缓冲通过 `munmap` 及时归还操作系统，防止长跑后 `[heap]` 膨胀至 ~2 GB。
+- 如需手动控制阈值，显式设置 `MALLOC_MMAP_THRESHOLD_` 会被完整保留；设置 `HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE=1` 可完全跳过默认调整。
+
+若之前为排查旧版本内存或渲染问题在启动脚本中配置过以下遗留激进变量，请尽快移除（应用会在启动日志与「设置 → 资源」诊断中自动提示）：
+
+- `WEBKIT_DISABLE_COMPOSITING_MODE=1`（强制关闭硬件合成加速，导致全量 CPU 软件光栅化与发热）
+- `MALLOC_TRIM_THRESHOLD_` 过低（`<= 131072`）
+- `LD_PRELOAD` 包含 `autotrim` 强制裁剪库
+- `MALLOC_MMAP_THRESHOLD_` 过低（`<= 65536`）
+
+NVIDIA + X11 环境下若遇到 DMABUF 渲染异常或黑屏，请优先使用 `WEBKIT_DISABLE_DMABUF_RENDERER=1`（仅关闭 DMABUF 渲染路径并保留硬件合成加速），不要使用 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
+
 ## CI
 
 `.github/workflows/ci.yml` 在推送到 main 和每个 PR 上运行：安装依赖、类型检查、relay / hostd / update 测试、shellcheck 检查安装脚本、打一次发布包、Android App 类型检查、构建一次中转服务镜像（不推送）。

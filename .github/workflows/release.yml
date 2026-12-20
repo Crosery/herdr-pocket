@@ -768,14 +768,27 @@ jobs:
         with:
           name: prev-manifest
           path: prev-manifest
-      - name: Preserve pre-uploaded notarized macOS DMGs
+      - name: Preserve pre-uploaded release assets for existing tag
         run: |
           retry_gh() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 4 ] && return 1; sleep $((n * 4)); done; }
           if retry_gh gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             mkdir -p dist-pre
-            if retry_gh gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "herdr-pocket-$VERSION-macos-*.dmg" --dir dist-pre 2>/dev/null; then
-              for f in dist-pre/herdr-pocket-$VERSION-macos-*.dmg; do
-                [ -s "$f" ] && cp -f "$f" "dist/$(basename "$f")" && echo "Preserved notarized asset: $(basename "$f")"
+            if retry_gh gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "herdr-pocket-$VERSION*" --dir dist-pre 2>/dev/null; then
+              for f in dist-pre/herdr-pocket-"$VERSION"*; do
+                [ -s "$f" ] || continue
+                base="$(basename "$f")"
+                case "$base" in
+                  herdr-pocket-"$VERSION"-macos-*.dmg)
+                    cp -f "$f" "dist/$base"
+                    echo "Preserved notarized asset: $base"
+                    ;;
+                  *)
+                    if [ ! -s "dist/$base" ]; then
+                      cp -f "$f" "dist/$base"
+                      echo "Preserved existing $TAG asset: $base"
+                    fi
+                    ;;
+                esac
               done
             fi
           fi

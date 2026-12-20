@@ -43,7 +43,7 @@ import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
-import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
 import { PocketButton, PocketHintButton, PocketIconButton, useToast } from "./PocketUI";
 import { PortalRemoteStage, type RemoteControlMode } from "./PortalRemoteStage";
 
@@ -202,6 +202,8 @@ export function PortalTabPane({
               stageRect={stageRect}
               surface="full"
               portalId={active.id}
+              persistWhileWorking={false}
+              trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
             />
             <AiBrowserCursorOverlay
               cursor={active.aiBrowserCursor}
@@ -226,6 +228,8 @@ export function PortalTabPane({
             surface="full"
             spaceId={cuState.sessionId}
             portalId={active.id}
+            persistWhileWorking={false}
+            trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
           />
           <AiBrowserCursorOverlay
             cursor={cuState.cursor}

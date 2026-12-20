@@ -1,8 +1,25 @@
 export const MOBILE_PORTAL_FS_PREFIX = "/v1/portal-fs";
+export const MOBILE_RELAY_MEDIA_STREAM_SESSION_PATH = "/v1/portal-fs/stream-session";
 export const MOBILE_DIRECT_PING_PATH = "/v1/direct-ping";
 export const MOBILE_RELAY_MEDIA_AUTO_LOAD_MAX_BYTES = 16 * 1024 * 1024;
 export const MOBILE_RELAY_MEDIA_MAX_BYTES = 128 * 1024 * 1024;
 export const MOBILE_RELAY_MEDIA_CHUNK_BYTES = 512 * 1024;
+/** Bounded parallel chunk workers for resilient non-LAN fallback downloads. */
+export const MOBILE_RELAY_MEDIA_CONCURRENCY = 4;
+/** Minimum chunk size (64 KiB) after adaptive downgrade under transient 403/timeout pressure. */
+export const MOBILE_RELAY_MEDIA_CHUNK_MIN_BYTES = 64 * 1024;
+/** Maximum chunk size (2 MiB) matching hostd's `CHUNK_MAX_BYTES` limit. */
+export const MOBILE_RELAY_MEDIA_CHUNK_MAX_BYTES = 2 * 1024 * 1024;
+/** Adaptive downgrade ladder when a chunk encounters 403/413/429/timeout. */
+export const MOBILE_RELAY_MEDIA_DOWNGRADE_STEPS = [512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024] as const;
+/** Maximum retry attempts per chunk with exponential backoff. */
+export const MOBILE_RELAY_MEDIA_CHUNK_MAX_RETRIES = 4;
+/** Base exponential backoff delay (ms) between chunk retries. */
+export const MOBILE_RELAY_MEDIA_RETRY_BASE_MS = 120;
+/** Maximum exponential backoff delay (ms) between chunk retries. */
+export const MOBILE_RELAY_MEDIA_RETRY_MAX_MS = 1_500;
+/** Timeout (ms) for `POST /v1/portal-fs/stream-session` handshake with Relay. */
+export const MOBILE_RELAY_STREAM_SESSION_TIMEOUT_MS = 10_000;
 
 export const MOBILE_VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
 export const MOBILE_AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|aac|flac|ogg|oga|opus|wma)$/i;
@@ -57,6 +74,30 @@ export interface MobileRelayMediaProgress {
   loadedBytes: number;
   totalBytes: number;
   chunksLoaded: number;
+}
+
+export interface MobileRelayMediaStreamSession {
+  streamUrl: string;
+  size: number;
+  mime: string;
+  name: string;
+  expiresAt: number;
+}
+
+export type MobileRelayStreamSessionResult =
+  | { status: "ok"; session: MobileRelayMediaStreamSession }
+  | { status: "unsupported" }
+  | { status: "error"; message: string };
+
+export type MobileMediaStreamSource = "direct" | "relay-stream" | "relay-cache";
+
+export interface ResolvedMobileMediaStream {
+  streamUrl: string | null;
+  source: MobileMediaStreamSource;
+  size?: number;
+  mime?: string;
+  expiresAt?: number;
+  fallbackReason?: "legacy_relay" | "relay_stream_error";
 }
 
 const URL_SCHEME_RE = /^(?:https?:\/\/|blob:|data:|pocket-local:\/\/)/i;
@@ -475,9 +516,257 @@ function makeAbortError(): Error {
   return err;
 }
 
+function defaultMediaSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isNonRetryableMediaChunkError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { name?: unknown; code?: unknown; status?: unknown };
+  if (rec.name === "AbortError") return true;
+  const code = typeof rec.code === "string" ? rec.code.toLowerCase() : "";
+  if (code === "not_found" || code === "bad_request" || code === "conflict" || code === "forbidden") return true;
+  const status = typeof rec.status === "number" ? rec.status : NaN;
+  return status === 404 || status === 400 || status === 409;
+}
+
+function shouldDowngradeMediaChunk(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; status?: unknown; message?: unknown };
+  const status = typeof rec.status === "number" ? rec.status : NaN;
+  if (status === 403 || status === 413 || status === 429 || status === 504) return true;
+  const code = typeof rec.code === "string" ? rec.code.toLowerCase() : "";
+  if (code === "timeout" || code === "payload_too_large" || code === "rate_limited") return true;
+  const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : "";
+  return msg.includes("403") || msg.includes("timeout") || msg.includes("超时");
+}
+
+function nextDowngradedChunkBytes(currentBytes: number): number | null {
+  for (const step of MOBILE_RELAY_MEDIA_DOWNGRADE_STEPS) {
+    if (step < currentBytes) return step;
+  }
+  return null;
+}
+
+function mergeCoveredIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
+  if (intervals.length <= 1) return intervals.slice();
+  const sorted = intervals.slice().sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [[sorted[0]![0], sorted[0]![1]]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const [start, end] = sorted[i]!;
+    const last = merged[merged.length - 1]!;
+    if (start <= last[1]) {
+      if (end > last[1]) last[1] = end;
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+function normalizeRelayHttpBase(server: string | null | undefined): string | null {
+  if (!server) return null;
+  const trimmed = server.trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
 /**
- * Pulls a remote media file in chunks via `files.readChunk`, streaming each chunk directly into the
- * native cache directory and committing atomically once EOF is reached.
+ * Requests a short-lived opaque HTTP Range streaming URL from Relay (`POST /v1/portal-fs/stream-session`).
+ * Returns `{ status: "unsupported" }` when talking to an older Relay (`404`/`405`/`501`) so callers
+ * can smoothly fall back to chunked local caching. Never puts the viewer Bearer token in the stream URL.
+ */
+export async function requestMobileRelayMediaStreamSession(options: {
+  server: string | null | undefined;
+  token: string | null | undefined;
+  deviceId: string;
+  agent?: string;
+  path: string;
+  cwd?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+}): Promise<MobileRelayStreamSessionResult> {
+  const {
+    server,
+    token,
+    deviceId,
+    agent,
+    path,
+    cwd,
+    timeoutMs = MOBILE_RELAY_STREAM_SESSION_TIMEOUT_MS,
+    signal,
+    fetchFn = fetch,
+  } = options;
+
+  const base = normalizeRelayHttpBase(server);
+  const cleanToken = token?.trim();
+  if (!base || !cleanToken || !deviceId || !path) {
+    return { status: "unsupported" };
+  }
+  if (signal?.aborted) throw makeAbortError();
+
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onParentAbort = () => ctrl?.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (ctrl && timeoutMs > 0) {
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
+
+  try {
+    const res = await fetchFn(`${base}${MOBILE_RELAY_MEDIA_STREAM_SESSION_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cleanToken}`,
+      },
+      body: JSON.stringify({
+        deviceId,
+        ...(agent ? { agent } : {}),
+        path,
+        ...(cwd ? { cwd } : {}),
+      }),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { status: "unsupported" };
+    }
+
+    const body = (await res.json().catch(() => null)) as {
+      streamUrl?: unknown;
+      size?: unknown;
+      mime?: unknown;
+      name?: unknown;
+      expiresAt?: unknown;
+      error?: { message?: unknown };
+    } | null;
+
+    if (!res.ok) {
+      const msg = typeof body?.error?.message === "string" && body.error.message
+        ? body.error.message
+        : `HTTP ${res.status}`;
+      return { status: "error", message: msg };
+    }
+
+    if (typeof body?.streamUrl !== "string" || !body.streamUrl.trim()) {
+      return { status: "error", message: "中继未返回有效的流式播放地址" };
+    }
+
+    const absStreamUrl = new URL(body.streamUrl, `${base}/`).toString();
+    // Defense-in-depth: stream URL must NEVER contain the caller's Bearer token.
+    if (absStreamUrl.includes(cleanToken)) {
+      return { status: "error", message: "中继流式地址安全校验失败" };
+    }
+
+    return {
+      status: "ok",
+      session: {
+        streamUrl: absStreamUrl,
+        size: typeof body.size === "number" && Number.isFinite(body.size) && body.size >= 0 ? Math.floor(body.size) : 0,
+        mime: typeof body.mime === "string" && body.mime ? body.mime : inferMobileMediaMime(path),
+        name: typeof body.name === "string" && body.name ? body.name : path.split(/[\\/]/).filter(Boolean).pop() || "media",
+        expiresAt: typeof body.expiresAt === "number" && Number.isFinite(body.expiresAt) ? body.expiresAt : 0,
+      },
+    };
+  } catch (err) {
+    if (signal?.aborted) throw makeAbortError();
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "error", message: msg || "无法建立中继流式播放会话" };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Resolves the best streaming transport for mobile audio/video playback:
+ * 1) LAN/VPN direct P2P HTTP Range URL when reachable;
+ * 2) Authenticated Relay Range streaming session (`POST /v1/portal-fs/stream-session`, supporting >128 MB & Seek);
+ * 3) Graceful fallback to concurrent Relay chunk caching (`source: "relay-cache"`) on legacy Relays (404/405/501).
+ */
+export async function resolveMobileMediaStreamSource(options: {
+  endpoint: MobileDirectEndpoint | null | undefined;
+  ticket: MobilePortalMediaTicket | null | undefined;
+  server: string | null | undefined;
+  token: string | null | undefined;
+  deviceId: string;
+  agent?: string;
+  path: string;
+  cwd?: string;
+  prefix?: string;
+  directTimeoutMs?: number;
+  relayTimeoutMs?: number;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+  onMissingEndpoint?: () => void;
+}): Promise<ResolvedMobileMediaStream> {
+  const directUrl = await resolveMobileDirectMediaStreamUrl({
+    endpoint: options.endpoint,
+    ticket: options.ticket,
+    prefix: options.prefix,
+    timeoutMs: options.directTimeoutMs,
+    signal: options.signal,
+    fetchFn: options.fetchFn,
+    onMissingEndpoint: options.onMissingEndpoint,
+  });
+  if (directUrl) {
+    return {
+      streamUrl: directUrl,
+      source: "direct",
+      ...(typeof options.ticket?.size === "number" ? { size: options.ticket.size } : {}),
+      ...(options.ticket?.mime ? { mime: options.ticket.mime } : {}),
+    };
+  }
+  if (options.signal?.aborted) throw makeAbortError();
+
+  const relayRes = await requestMobileRelayMediaStreamSession({
+    server: options.server,
+    token: options.token,
+    deviceId: options.deviceId,
+    agent: options.agent,
+    path: options.path,
+    cwd: options.cwd,
+    timeoutMs: options.relayTimeoutMs,
+    signal: options.signal,
+    fetchFn: options.fetchFn,
+  });
+  if (relayRes.status === "ok") {
+    return {
+      streamUrl: relayRes.session.streamUrl,
+      source: "relay-stream",
+      size: relayRes.session.size,
+      mime: relayRes.session.mime,
+      expiresAt: relayRes.session.expiresAt,
+    };
+  }
+  return {
+    streamUrl: null,
+    source: "relay-cache",
+    fallbackReason: relayRes.status === "unsupported" ? "legacy_relay" : "relay_stream_error",
+  };
+}
+
+/**
+ * Pulls a remote media file via bounded concurrent `files.readChunk` workers with exponential
+ * backoff retry, adaptive chunk-size downgrade, serialized offset-accurate disk writes,
+ * immediate AbortSignal cancellation, and zero-hole integrity verification before atomic commit.
  */
 export async function fetchMobileMediaViaRelayChunks(options: {
   readChunk: (params: { offset: number; length: number }) => Promise<MobileRelayReadChunkResult>;
@@ -486,9 +775,13 @@ export async function fetchMobileMediaViaRelayChunks(options: {
   chunkBytes?: number;
   maxBytes?: number;
   expectedSize?: number;
+  concurrency?: number;
+  maxRetriesPerChunk?: number;
+  baseRetryDelayMs?: number;
   signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onProgress?: (progress: MobileRelayMediaProgress) => void;
-}): Promise<{ cachedName: string; size: number; mime: string; mtime: number }> {
+}): Promise<{ cachedName: string; size: number; mime: string; mtime: number; peakInFlight: number; retries: number }> {
   const {
     readChunk,
     writeChunk,
@@ -496,7 +789,11 @@ export async function fetchMobileMediaViaRelayChunks(options: {
     chunkBytes = MOBILE_RELAY_MEDIA_CHUNK_BYTES,
     maxBytes = MOBILE_RELAY_MEDIA_MAX_BYTES,
     expectedSize,
+    concurrency = MOBILE_RELAY_MEDIA_CONCURRENCY,
+    maxRetriesPerChunk = MOBILE_RELAY_MEDIA_CHUNK_MAX_RETRIES,
+    baseRetryDelayMs = MOBILE_RELAY_MEDIA_RETRY_BASE_MS,
     signal,
+    sleep = defaultMediaSleep,
     onProgress,
   } = options;
 
@@ -505,60 +802,201 @@ export async function fetchMobileMediaViaRelayChunks(options: {
     throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
   }
 
-  const reqLen = Math.min(2 * 1024 * 1024, Math.max(64 * 1024, Math.floor(chunkBytes)));
-  let offset = 0;
-  let totalBytes = Math.max(0, Math.floor(expectedSize ?? 0));
-  let chunksLoaded = 0;
-  let eof = false;
-  let mime = "application/octet-stream";
-  let mtime = 0;
+  const reqLen = Math.min(
+    MOBILE_RELAY_MEDIA_CHUNK_MAX_BYTES,
+    Math.max(MOBILE_RELAY_MEDIA_CHUNK_MIN_BYTES, Math.floor(chunkBytes)),
+  );
+  const workerCount = Math.max(1, Math.min(MOBILE_RELAY_MEDIA_CONCURRENCY * 2, Math.floor(concurrency)));
 
-  while (!eof) {
-    if (signal?.aborted) throw makeAbortError();
-    if (offset >= maxBytes) {
-      throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
-    }
+  const internalCtrl = new AbortController();
+  const onParentAbort = () => internalCtrl.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  const combinedSignal = internalCtrl.signal;
 
-    const chunk = await readChunk({ offset, length: reqLen });
-    if (signal?.aborted) throw makeAbortError();
-
-    if (chunk.size > maxBytes) {
-      throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
-    }
-    if (chunk.mime) mime = chunk.mime;
-    mtime = chunk.mtime;
-    totalBytes = Math.max(totalBytes, chunk.size ?? 0);
-
-    if (!chunk.eof && (chunk.bytes <= 0 || !chunk.base64)) {
-      throw new Error("中继分片读取提前中断，请重试");
-    }
-
-    await writeChunk(chunk.offset, chunk.base64 ?? "", chunksLoaded === 0);
-    if (signal?.aborted) throw makeAbortError();
-
-    const nextOffset = chunk.offset + chunk.bytes;
-    if (!chunk.eof && nextOffset <= offset) {
-      throw new Error("中继分片偏移未前进，已中止下载");
-    }
-
-    chunksLoaded += 1;
-    offset = nextOffset;
-    totalBytes = Math.max(totalBytes, offset);
-    eof = chunk.eof;
-
-    onProgress?.({
-      loadedBytes: offset,
-      totalBytes,
-      chunksLoaded,
+  let writeChain = Promise.resolve();
+  let hasTruncated = false;
+  const enqueueWrite = (offset: number, base64: string): Promise<void> => {
+    const run = writeChain.then(async () => {
+      if (combinedSignal.aborted) throw makeAbortError();
+      const truncate = !hasTruncated;
+      hasTruncated = true;
+      await writeChunk(offset, base64, truncate);
     });
-  }
-
-  const finalSize = totalBytes > 0 ? totalBytes : offset;
-  const cachedName = await commitFile(finalSize);
-  return {
-    cachedName,
-    size: finalSize,
-    mime,
-    mtime,
+    writeChain = run.catch(() => {});
+    return run;
   };
+
+  let observedSize: number | null =
+    expectedSize !== undefined && Number.isFinite(expectedSize) && expectedSize >= 0
+      ? Math.floor(expectedSize)
+      : null;
+  let observedMtime: number | null = null;
+  let mime = "application/octet-stream";
+  let loadedBytes = 0;
+  let chunksLoaded = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let retries = 0;
+  const coveredIntervals: Array<[number, number]> = [];
+  const queue: Array<{ offset: number; length: number }> = [];
+
+  const readChunkWithRetry = async (
+    taskOffset: number,
+    taskLength: number,
+  ): Promise<{ chunk: MobileRelayReadChunkResult; requestedLength: number }> => {
+    let curLen = taskLength;
+    let attempt = 0;
+    while (true) {
+      if (combinedSignal.aborted) throw makeAbortError();
+      inFlight += 1;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      try {
+        const chunk = await readChunk({ offset: taskOffset, length: curLen });
+        return { chunk, requestedLength: curLen };
+      } catch (err) {
+        if (combinedSignal.aborted) throw makeAbortError();
+        if (isNonRetryableMediaChunkError(err) || attempt >= maxRetriesPerChunk) {
+          throw err;
+        }
+        retries += 1;
+        attempt += 1;
+        if (shouldDowngradeMediaChunk(err)) {
+          const smaller = nextDowngradedChunkBytes(curLen);
+          if (smaller !== null) curLen = smaller;
+        }
+        const delayMs = Math.min(
+          MOBILE_RELAY_MEDIA_RETRY_MAX_MS,
+          Math.max(0, Math.round(baseRetryDelayMs * Math.pow(2, attempt - 1))),
+        );
+        await sleep(delayMs, combinedSignal);
+      } finally {
+        inFlight -= 1;
+      }
+    }
+  };
+
+  try {
+    // If size is unknown or zero, probe offset 0 first to discover authoritative total size.
+    if (observedSize === null || observedSize === 0) {
+      const { chunk } = await readChunkWithRetry(0, reqLen);
+      if (combinedSignal.aborted) throw makeAbortError();
+      if (chunk.size > maxBytes) {
+        throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+      }
+      observedSize = Math.max(0, Math.floor(chunk.size ?? 0));
+      observedMtime = chunk.mtime;
+      if (chunk.mime) mime = chunk.mime;
+
+      if (observedSize === 0) {
+        await enqueueWrite(0, "");
+        onProgress?.({ loadedBytes: 0, totalBytes: 0, chunksLoaded: 1 });
+        const cachedName = await commitFile(0);
+        return { cachedName, size: 0, mime, mtime: observedMtime ?? 0, peakInFlight, retries };
+      }
+
+      if (!chunk.eof && (chunk.bytes <= 0 || !chunk.base64)) {
+        throw new Error("中继分片读取提前中断，请重试");
+      }
+      await enqueueWrite(chunk.offset, chunk.base64 ?? "");
+      coveredIntervals.push([chunk.offset, chunk.offset + chunk.bytes]);
+      loadedBytes += chunk.bytes;
+      chunksLoaded += 1;
+      onProgress?.({ loadedBytes, totalBytes: observedSize, chunksLoaded });
+
+      for (let off = chunk.offset + chunk.bytes; off < observedSize; off += reqLen) {
+        queue.push({ offset: off, length: Math.min(reqLen, observedSize - off) });
+      }
+    } else {
+      for (let off = 0; off < observedSize; off += reqLen) {
+        queue.push({ offset: off, length: Math.min(reqLen, observedSize - off) });
+      }
+    }
+
+    let firstError: unknown = null;
+
+    const worker = async () => {
+      while (queue.length > 0) {
+        if (combinedSignal.aborted || firstError) return;
+        const task = queue.shift();
+        if (!task) return;
+        try {
+          const { chunk } = await readChunkWithRetry(task.offset, task.length);
+          if (combinedSignal.aborted || firstError) return;
+
+          if (chunk.size > maxBytes) {
+            throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+          }
+          if (observedSize !== null && chunk.size !== observedSize) {
+            throw Object.assign(new Error("下载期间文件大小已变更，请重试"), { code: "conflict" });
+          }
+          if (observedMtime === null) {
+            observedMtime = chunk.mtime;
+          } else if (chunk.mtime && observedMtime && chunk.mtime !== observedMtime) {
+            throw Object.assign(new Error("下载期间文件已修改，请重试"), { code: "conflict" });
+          }
+          if (chunk.mime) mime = chunk.mime;
+
+          if (chunk.offset !== task.offset) {
+            throw new Error("中继分片偏移不一致，已中止下载");
+          }
+          if (!chunk.eof && (chunk.bytes <= 0 || !chunk.base64)) {
+            throw new Error("中继分片读取提前中断，请重试");
+          }
+
+          await enqueueWrite(chunk.offset, chunk.base64 ?? "");
+          if (combinedSignal.aborted || firstError) return;
+
+          coveredIntervals.push([chunk.offset, chunk.offset + chunk.bytes]);
+          loadedBytes += chunk.bytes;
+          chunksLoaded += 1;
+
+          // If chunk size downgraded or host returned a shorter slice, enqueue the uncovered tail.
+          const coveredEnd = task.offset + chunk.bytes;
+          const taskEnd = task.offset + task.length;
+          if (coveredEnd < taskEnd && !chunk.eof) {
+            queue.unshift({ offset: coveredEnd, length: taskEnd - coveredEnd });
+          }
+
+          onProgress?.({
+            loadedBytes: Math.min(loadedBytes, observedSize ?? loadedBytes),
+            totalBytes: observedSize ?? loadedBytes,
+            chunksLoaded,
+          });
+        } catch (err) {
+          if (!firstError) {
+            firstError = err;
+            internalCtrl.abort();
+          }
+          return;
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(workerCount, Math.max(1, queue.length)) }, () => worker());
+    await Promise.all(workers);
+    await writeChain;
+
+    if (firstError) throw firstError;
+    if (signal?.aborted) throw makeAbortError();
+
+    const finalSize = observedSize ?? loadedBytes;
+    if (finalSize > 0) {
+      const merged = mergeCoveredIntervals(coveredIntervals);
+      if (merged.length !== 1 || merged[0]![0] !== 0 || merged[0]![1] !== finalSize) {
+        throw new Error("中继分片完整性校验失败：存在缺失字节区间");
+      }
+    }
+
+    const cachedName = await commitFile(finalSize);
+    return {
+      cachedName,
+      size: finalSize,
+      mime,
+      mtime: observedMtime ?? 0,
+      peakInFlight,
+      retries,
+    };
+  } finally {
+    signal?.removeEventListener("abort", onParentAbort);
+  }
 }

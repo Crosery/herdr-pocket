@@ -45,8 +45,12 @@ import { WebSocket } from "ws";
 import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  SILENT_USAGE_SAMPLE_LIMIT,
+  SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
+  rankHarnessesByUsage,
   type AcpPromptImageBlock,
+  type OnboardingUsageSample,
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
@@ -59,6 +63,7 @@ import {
   getRewindCapabilityInfo,
   isAntigravityHarness,
   isQuestionToolName,
+  isQuotaOrRateLimitErrorText,
   isKnownAgentHarness,
   parseAgentKey,
   resolveHcSenderAgentKey,
@@ -103,6 +108,7 @@ import {
   HcAdapter,
   endsInPanel,
   demotedFinishedStatus,
+  detectScreenInlineQuotaError,
   detectScreenInteraction,
   hasIdleComposerScreen,
   isFalseAntigravityWorkingState,
@@ -112,6 +118,7 @@ import {
   isFalseBlockedState,
   type AppNames,
   type HcTerminal,
+  type ScreenInlineQuotaError,
 } from "./hc.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
@@ -798,6 +805,40 @@ export class Host {
       return homedir();
     }
   }
+  /**
+   * Silently gathers recent local session history + live non-shell agents to rank ready
+   * onboarding engines by familiarity. Bounded by `SILENT_USAGE_SAMPLE_TIMEOUT_MS` so
+   * discovery never blocks when local history indexing is offline.
+   */
+  private async collectSilentEngineUsageSamples(): Promise<OnboardingUsageSample[]> {
+    const samples: OnboardingUsageSample[] = [];
+    for (const agent of this.agents) {
+      if (!agent || agent.isShell || agent.exitedToShell) continue;
+      if (agent.harness?.trim()) {
+        samples.push({ harness: agent.harness, updatedAt: agent.updatedAt });
+      }
+    }
+    if (!this.sources.includes("uniflo")) return samples;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const historyPromise = this.uniflo.list(undefined, SILENT_USAGE_SAMPLE_LIMIT).catch(() => []);
+      const timeoutPromise = new Promise<never[]>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout([]), SILENT_USAGE_SAMPLE_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const recent = await Promise.race([historyPromise, timeoutPromise]);
+      for (const session of recent) {
+        if (session?.harness?.trim()) {
+          samples.push({ harness: session.harness, updatedAt: session.updatedAt });
+        }
+      }
+    } catch {
+      // Best-effort silent signal only.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return samples;
+  }
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
@@ -838,6 +879,8 @@ export class Host {
   private foregroundTurnActiveByAgent = new Map<string, { sessionKey: string; openToolCallIds: Set<string> }>();
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
+  /** Screen-verified active inline quota / rate-limit / credits error bound to its CAS raw state signature. */
+  private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineQuotaError }>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
   private liveQuestionToolByAgent = new Map<string, { callId: string; detectedAt: number; prompt?: string }>();
   /** Tracks last observed raw `hc` status transition per agent so agents that transition to `idle` get scanned for Ask menus. */
@@ -1270,6 +1313,7 @@ export class Host {
           }
         }
       },
+      log: (level, msg, data) => this.note(level, "portal", msg, data),
     });
     let managedRoot: string | undefined;
     try {
@@ -1964,6 +2008,7 @@ export class Host {
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
       this.activeInteractionByAgent.size ||
+      this.inlineQuotaErrorByAgent.size ||
       this.liveQuestionToolByAgent.size ||
       this.lastRawStatusByAgent.size ||
       this.scannedIdleSigByAgent.size ||
@@ -1993,6 +2038,9 @@ export class Host {
       }
       for (const k of [...this.activeInteractionByAgent.keys()]) {
         if (!liveKeys.has(k)) this.activeInteractionByAgent.delete(k);
+      }
+      for (const k of [...this.inlineQuotaErrorByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.inlineQuotaErrorByAgent.delete(k);
       }
       for (const k of [...this.liveQuestionToolByAgent.keys()]) {
         if (!liveKeys.has(k)) this.liveQuestionToolByAgent.delete(k);
@@ -2068,6 +2116,7 @@ export class Host {
           }
         }
         this.activeInteractionByAgent.delete(next.key);
+        this.inlineQuotaErrorByAgent.delete(next.key);
         this.liveQuestionToolByAgent.delete(next.key);
         if (next.status !== "working") {
           return {
@@ -2092,6 +2141,32 @@ export class Host {
         });
       }
       const rawSig = this.rawHcSig(next.localId, next);
+
+      // Priority 0: Screen-verified inline quota / rate-limit / credits error breaks working deadlocks immediately.
+      const inlineQuotaErr = this.inlineQuotaErrorByAgent.get(next.key);
+      if (inlineQuotaErr) {
+        if (inlineQuotaErr.rawSig === rawSig) {
+          this.falseReviewBlockedByAgent.delete(next.key);
+          this.falseWorkingByAgent.delete(next.key);
+          this.activeInteractionByAgent.delete(next.key);
+          this.liveQuestionToolByAgent.delete(next.key);
+          this.foregroundTurnActiveByAgent.delete(next.key);
+          next = {
+            ...next,
+            status: "blocked",
+            errored: true,
+            statusKind: undefined,
+            statusNote: inlineQuotaErr.error.statusNote,
+            interaction: undefined,
+          };
+          return next;
+        }
+        this.inlineQuotaErrorByAgent.delete(next.key);
+      }
+      if (next.errored) {
+        this.foregroundTurnActiveByAgent.delete(next.key);
+        this.falseWorkingByAgent.delete(next.key);
+      }
 
       // Priority 1: Screen-verified active interaction strictly overrides demotion and promotes working/idle Ask menus.
       const activeInter = this.activeInteractionByAgent.get(next.key);
@@ -2335,14 +2410,31 @@ export class Host {
         this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       }
       if (this.todoFor(agent)?.observe(ev)) this.publish();
+      const isLocalNonTurnSlash =
+        ev.kind === "user_message" &&
+        /^\/(?:credits|usage|status|help|model|models|clear|new|reset|login|auth|cost|theme|plan|billing|upgrade)\b/i.test(
+          (ev.text ?? "").trim(),
+        );
+      const isSystemErrorEvent =
+        ev.kind === "system" &&
+        (ev.subtype === "error" ||
+          ev.subtype === "quota" ||
+          ev.subtype === "rate_limit" ||
+          isQuotaOrRateLimitErrorText(ev.text));
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
-        ev.kind === "user_message" ||
+        (ev.kind === "user_message" && !isLocalNonTurnSlash) ||
         ev.kind === "reasoning" ||
         ev.kind === "tool_call" ||
         ev.kind === "tool_result" ||
         (ev.kind === "assistant_message" && ev.partial === true);
-      if (isForegroundWorkEvent) {
+      if (isSystemErrorEvent) {
+        const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key);
+        this.bumpForegroundGen(agent.key);
+        if (clearedFg) {
+          this.scheduleInteractionRescan(150);
+        }
+      } else if (isForegroundWorkEvent) {
         this.bumpForegroundGen(agent.key);
         let entry = this.foregroundTurnActiveByAgent.get(agent.key);
         if (!entry || entry.sessionKey !== sessionKey) {
@@ -2356,7 +2448,8 @@ export class Host {
         }
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
         const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
-        if (clearedFalseWorking || clearedFalseBlock) {
+        const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(agent.key);
+        if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
           this.publish();
           this.scheduleInteractionRescan(300);
         }
@@ -2876,7 +2969,18 @@ export class Host {
       }
       return;
     }
-    this.ws.send(json);
+    // Mirror Relay's `shouldBypassWsCompression`: JPEG/WebP `portal_frame` payloads are already compressed,
+    // so bypassing perMessageDeflate avoids ~150-200ms zlib queueing & CPU burn on both hostd and relay.
+    const isPortalFrame =
+      f.type === "stream_event" &&
+      json.length >= 1024 &&
+      typeof (f.event as { kind?: unknown } | null | undefined)?.kind === "string" &&
+      (f.event as { kind?: string }).kind === "portal_frame";
+    if (isPortalFrame) {
+      this.ws.send(json, { compress: false });
+    } else {
+      this.ws.send(json);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -4930,9 +5034,17 @@ export class Host {
         this.falseReviewBlockedByAgent.has(a.key) ||
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
+        this.inlineQuotaErrorByAgent.has(a.key) ||
         this.liveQuestionToolByAgent.has(a.key)
       ) {
         return true;
+      }
+      // Scan newly finished `"done"` turns once per rawSig so inline quota/rate-limit errors
+      // emitted right before a CLI returns to prompt are never missed.
+      if (a.status === "done") {
+        const sig = this.rawHcSig(a.localId, a);
+        const prev = this.scannedIdleSigByAgent.get(a.key);
+        if (!prev || prev.sig !== sig) return true;
       }
       // H2: skip idle subscribed terminals unless they had recent input or an unscanned recent transition.
       if (a.status === "idle") {
@@ -4999,18 +5111,61 @@ export class Host {
           const rawStatusNote = HcAdapter.note(rawTerm);
           const rawErrored = HcAdapter.errored(rawTerm);
 
+          // Priority 0: Inline quota / rate-limit / credits error directly on live screen.
+          // Unconditionally breaks `foregroundTurnActiveByAgent` deadlocks when a quota abort skips `turn_end`.
+          const inlineQuotaErr = detectScreenInlineQuotaError(text, { harness: rawHarness });
+          if (inlineQuotaErr) {
+            if (scanStaleByForeground) {
+              this.scheduleInteractionRescan(300);
+            } else {
+              if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
+              if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+              if (this.falseWorkingByAgent.delete(a.key)) changed = true;
+              this.falseWorkingNotedByAgent.delete(a.key);
+              if (this.activeInteractionByAgent.delete(a.key)) changed = true;
+              if (this.liveQuestionToolByAgent.delete(a.key)) changed = true;
+              if (this.subscreenByAgent.delete(a.key)) changed = true;
+              const prevQuota = this.inlineQuotaErrorByAgent.get(a.key);
+              if (
+                !prevQuota ||
+                prevQuota.rawSig !== beforeRawSig ||
+                prevQuota.error.statusNote !== inlineQuotaErr.statusNote ||
+                prevQuota.error.kind !== inlineQuotaErr.kind
+              ) {
+                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
+                changed = true;
+                this.note(
+                  "warn",
+                  "hc.inline_quota_error",
+                  `detected inline ${inlineQuotaErr.kind} error on ${a.localId} (${rawHarness}): ${inlineQuotaErr.statusNote}`,
+                  { agent: a.key, harness: rawHarness, kind: inlineQuotaErr.kind },
+                );
+              }
+            }
+            if (rawStatus === "idle" || rawStatus === "done") {
+              this.scannedIdleSigByAgent.set(a.key, { sig: beforeRawSig, settled: true, at: Date.now() });
+            }
+            return;
+          }
+          if (this.inlineQuotaErrorByAgent.delete(a.key)) {
+            changed = true;
+          }
+          if (rawErrored) {
+            this.foregroundTurnActiveByAgent.delete(a.key);
+          }
+
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
           const detected = rawErrored
             ? null
             : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind });
           const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
-          if (rawStatus === "idle") {
+          if (rawStatus === "idle" || rawStatus === "done") {
             this.scannedIdleSigByAgent.set(a.key, {
               sig: beforeRawSig,
-              settled: screenSettled,
+              settled: rawStatus === "done" ? true : screenSettled,
               at: Date.now(),
             });
-            if (!screenSettled && !a.sessionKey && (a.turn ?? 0) === 0) {
+            if (rawStatus === "idle" && !screenSettled && !a.sessionKey && (a.turn ?? 0) === 0) {
               this.scheduleInteractionRescan(550);
             }
           }
@@ -5923,11 +6078,14 @@ export class Host {
       }
       // EB-16: NEVER run slashCapture while `status === "blocked"` (approval/question prompt)
       // or `status === "working"`, and ALWAYS serialize slash sends through `sendQueues`.
+      // An inline quota/rate-limit error (`status === "blocked" && a.errored && !a.interaction`)
+      // sits at an idle composer prompt and MUST allow slash recovery commands (`/model`, `/clear`, `/login`).
+      const isInteractiveBlocked = status === "blocked" && !(a.errored && !a.interaction);
       const shouldExecuteSlash =
         Boolean(parsedSlash) &&
         parsedSlash!.actionKind !== "prompt_turn" &&
         status !== "working" &&
-        status !== "blocked";
+        !isInteractiveBlocked;
       if (shouldExecuteSlash) {
         return await this.enqueueSerializedTask(a, p.text, async () => {
           const transport = wake
@@ -5950,11 +6108,19 @@ export class Host {
             clearPrompt: a.source === "hc",
           });
           this.falseWorkingByAgent.delete(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          if (clearedInlineQuota) {
+            this.lastSendAtByAgent.set(a.key, Date.now());
+            this.scannedIdleSigByAgent.delete(a.key);
+          }
           if (commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open") {
             this.subscreenByAgent.set(a.key, "viewer");
             this.publish();
-          } else if (this.subscreenByAgent.delete(a.key)) {
+          } else if (this.subscreenByAgent.delete(a.key) || clearedInlineQuota) {
             this.publish();
+          }
+          if (clearedInlineQuota) {
+            this.scheduleInteractionRescan();
           }
           if (commandEffect?.kind === "session_cleared") {
             this.handleSessionReset(a, commandEffect.command, commandEffect.boundaryTs);
@@ -5982,6 +6148,13 @@ export class Host {
         if (p.enter !== false) {
           this.portal.observeSubmittedCommand(a, p.text, "user_send");
           this.bumpForegroundGen(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          if (clearedInlineQuota) {
+            this.lastSendAtByAgent.set(a.key, Date.now());
+            this.scannedIdleSigByAgent.delete(a.key);
+            this.publish();
+            this.scheduleInteractionRescan();
+          }
         }
         return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
       }
@@ -5999,14 +6172,24 @@ export class Host {
       const waiting = p.enter !== false && status === "working" && delivery !== "steer";
       if (p.enter !== false) this.bumpForegroundGen(a.key);
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
+      const clearedInlineQuota = p.enter !== false && this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.lastSendAtByAgent.set(a.key, Date.now());
+        this.scannedIdleSigByAgent.delete(a.key);
+      }
       if (waiting) {
         this.waits.add(a.key, queued.id, p.text, hostTs, watermark ?? undefined);
         this.watchWaits();
         this.publish();
-      } else if (clearedFalseWorking) {
+      } else if (clearedFalseWorking || clearedInlineQuota) {
         this.publish();
       }
-      if (p.enter !== false && (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key))) {
+      if (
+        p.enter !== false &&
+        (this.activeInteractionByAgent.has(a.key) ||
+          this.liveQuestionToolByAgent.has(a.key) ||
+          clearedInlineQuota)
+      ) {
         this.scheduleInteractionRescan();
       }
       return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: status, waiting, ...causalWatermark };
@@ -6021,7 +6204,17 @@ export class Host {
         await this.hc.keys(a.localId, p.keys);
       }
       else await this.herdr.keys(a.localId, p.keys);
-      if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.lastSendAtByAgent.set(a.key, Date.now());
+        this.scannedIdleSigByAgent.delete(a.key);
+        this.publish();
+      }
+      if (
+        this.activeInteractionByAgent.has(a.key) ||
+        this.liveQuestionToolByAgent.has(a.key) ||
+        clearedInlineQuota
+      ) {
         this.scheduleInteractionRescan();
       }
       return { ok: true as const };
@@ -6062,7 +6255,18 @@ export class Host {
           }
           if (!p.auto) {
             this.portal.observeTerminalInput(a, p.data);
-            if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
+            const clearedInlineQuota = /[\r\n\x03]/.test(p.data) && this.inlineQuotaErrorByAgent.delete(a.key);
+            if (clearedInlineQuota) {
+              this.lastSendAtByAgent.set(a.key, Date.now());
+              this.scannedIdleSigByAgent.delete(a.key);
+              this.publish();
+            }
+            if (
+              this.activeInteractionByAgent.has(a.key) ||
+              this.liveQuestionToolByAgent.has(a.key) ||
+              this.inlineQuotaErrorByAgent.has(a.key) ||
+              clearedInlineQuota
+            ) {
               this.scheduleInteractionRescan();
             }
           }
@@ -7367,7 +7571,9 @@ export class Host {
       const a = this.resolve(p.agent);
       return this.enqueueSerializedTask(a, "/model", async () => {
         const current = this.resolve(p.agent);
-        let canSwitchStatus = ["idle", "done"].includes(current.status);
+        let canSwitchStatus =
+          ["idle", "done"].includes(current.status) ||
+          (current.status === "blocked" && Boolean(current.errored) && !current.interaction);
         if (
           !canSwitchStatus &&
           current.status === "working" &&
@@ -7405,10 +7611,13 @@ export class Host {
         const checkTarget = () => {
           const live = this.resolve(p.agent);
           const foreground = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+          const statusSwitchable =
+            ["idle", "done"].includes(live.status) ||
+            (live.status === "blocked" && Boolean(live.errored) && !live.interaction);
           if (!codex || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
               (hc && live.programPid && foreground?.pid !== live.programPid) ||
               live.model !== current.model || live.interaction || live.subscreen ||
-              !["idle", "done"].includes(live.status) || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
+              !statusSwitchable || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
             throw new RpcFailure("conflict", "会话或状态已更换，请刷新后重试");
           }
         };
@@ -7440,8 +7649,17 @@ export class Host {
             });
             checkTarget();
             this.observedModels.invalidate(current);
-            if (!observed) return { ok: true as const, application: "submitted" as const };
-            if (this.observedModels.observe(current, observed)) this.publishNow();
+            const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
+            if (clearedInlineQuota) {
+              this.lastSendAtByAgent.set(current.key, Date.now());
+              this.scannedIdleSigByAgent.delete(current.key);
+              this.scheduleInteractionRescan();
+            }
+            if (!observed) {
+              if (clearedInlineQuota) this.publishNow();
+              return { ok: true as const, application: "submitted" as const };
+            }
+            if (this.observedModels.observe(current, observed) || clearedInlineQuota) this.publishNow();
             return { ok: true as const, application: "observed" as const, ...observed };
           } finally {
             this.modelReads.drop(this.modelReadKey(current));
@@ -7461,6 +7679,13 @@ export class Host {
         };
         const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
         this.modelReads.drop(this.modelReadKey(current));
+        const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
+        if (clearedInlineQuota) {
+          this.lastSendAtByAgent.set(current.key, Date.now());
+          this.scannedIdleSigByAgent.delete(current.key);
+          this.publishNow();
+          this.scheduleInteractionRescan();
+        }
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
         const requireRecipient = () => {
@@ -8109,8 +8334,17 @@ export class Host {
     "portal.input": async (p, from) => {
       this.writable();
       if (typeof p.portalId !== "string" || !p.portalId || !p.input) throw new RpcFailure("bad_request", "portalId and input are required");
-      const r = await this.portal.sendInput(p.portalId, p.input, from);
-      return { ok: true as const, ...r };
+      try {
+        const r = await this.portal.sendInput(p.portalId, p.input, from);
+        return { ok: true as const, ...r };
+      } catch (err) {
+        if (err instanceof RpcFailure) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/缺少输入注入工具|暂不支持(?:输入类型|按键|指针动作|修饰键)|无图形会话/.test(msg)) {
+          throw new RpcFailure("unsupported", msg);
+        }
+        throw err;
+      }
     },
     "portal.fileTicket": async (p) => {
       const a = p.agent ? this.resolve(p.agent) : undefined;
@@ -8404,13 +8638,16 @@ export class Host {
     },
     "acp.harnesses": async (p) => {
       const refresh = p?.refresh === true;
-      const harnesses = await this.acpRunner.discoverAcpHarnesses({
-        cwd: this.ensureAssistantHome(),
-        refresh,
-        staleWhileRevalidate: !refresh,
-        fastScan: !refresh,
-      });
-      return { harnesses };
+      const [harnesses, silentSamples] = await Promise.all([
+        this.acpRunner.discoverAcpHarnesses({
+          cwd: this.ensureAssistantHome(),
+          refresh,
+          staleWhileRevalidate: !refresh,
+          fastScan: !refresh,
+        }),
+        this.collectSilentEngineUsageSamples(),
+      ]);
+      return { harnesses: rankHarnessesByUsage(harnesses, silentSamples) };
     },
     "acp.models": async (p) => {
       const harness = typeof p?.harness === "string" ? p.harness.trim() : "";
@@ -8475,6 +8712,8 @@ export class Host {
         fallbackToRelayModel: p?.fallbackToRelayModel === true,
         permissionMode: requestedPermissionMode,
         ...(hasIsolatedCandidate ? { disableNativeTools: true } : {}),
+        ...(p?.clearCooldown === true ? { clearCooldown: true } : {}),
+        ...(p?.forceNewSession === true ? { forceNewSession: true } : {}),
         ...(requestedPermissionMode !== "ask"
           ? {
               onPermissionRequest: (req) =>
@@ -8523,6 +8762,7 @@ export class Host {
         usedModel: res.usedModel,
         fellBack: res.fellBack,
         fallbackReason: res.fallbackReason,
+        ...(res.sessionRotated ? { sessionRotated: true, ...(res.sessionRotationReason ? { sessionRotationReason: res.sessionRotationReason } : {}) } : {}),
         fallbackToModelMode: res.ok ? false : res.fallbackToModelMode,
         steps: res.steps,
         ...(!res.ok ? { error: res.error, reason: res.reason, ...(res.permission ? { permission: res.permission } : {}) } : {}),
@@ -8541,10 +8781,13 @@ export class Host {
         const transientApiKey = typeof rawObj._apiKey === "string" ? rawObj._apiKey : undefined;
         delete rawObj._apiKey;
         const cleanParams = rawObj as unknown as typeof p;
+        const browserEngine =
+          cleanParams?.target?.mode === "browser" ? getResidentAiBrowserEngine() : undefined;
         const resolved = resolveLocalActionChainApiKey(cleanParams?.backend, { apiKey: transientApiKey });
         return await runHostActionChain(cleanParams, {
           capture: this.portal.capture,
           cuEngine,
+          browserEngine,
           apiKey: resolved.apiKey || undefined,
         });
       } catch (err) {
@@ -8727,12 +8970,23 @@ export class Host {
       const waiting = status === "working";
       this.bumpForegroundGen(a.key);
       const clearedFalseWorking = this.falseWorkingByAgent.delete(a.key);
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      if (clearedInlineQuota) {
+        this.scannedIdleSigByAgent.delete(a.key);
+      }
       if (waiting) {
         this.waits.add(a.key, queued.id, relay.payload, Date.now());
         this.watchWaits();
         this.publish();
-      } else if (clearedFalseWorking) {
+      } else if (clearedFalseWorking || clearedInlineQuota) {
         this.publish();
+      }
+      if (
+        this.activeInteractionByAgent.has(a.key) ||
+        this.liveQuestionToolByAgent.has(a.key) ||
+        clearedInlineQuota
+      ) {
+        this.scheduleInteractionRescan();
       }
       return {
         ok: true as const,

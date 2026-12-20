@@ -37,20 +37,40 @@ html[data-theme="dark"] .tour-scrim-pane {
     0 0 0 4px color-mix(in srgb, var(--primary) 26%, transparent),
     0 8px 26px rgba(226, 85, 141, 0.28);
   pointer-events: none !important;
+  contain: layout style;
+}
+
+.tour-spotlight-ring::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  border: 2px solid color-mix(in srgb, var(--primary) 42%, transparent);
+  pointer-events: none;
   animation: tourRingPulse 1.8s ease-in-out infinite;
 }
 
 @keyframes tourRingPulse {
   0%,
   100% {
-    box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent),
-      0 8px 24px rgba(226, 85, 141, 0.24);
+    opacity: 0.45;
+    transform: scale(1);
   }
   50% {
-    box-shadow:
-      0 0 0 8px color-mix(in srgb, var(--primary) 34%, transparent),
-      0 10px 30px rgba(226, 85, 141, 0.36);
+    opacity: 0.95;
+    transform: scale(1.03);
+  }
+}
+
+html[data-platform="linux-webkit"] .tour-spotlight-ring::after,
+:root[data-window-inactive="true"] .tour-spotlight-ring::after,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle], [data-window-hidden="1"], [data-window-idle="1"]) .tour-spotlight-ring::after {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tour-spotlight-ring::after {
+    animation: none !important;
   }
 }
 

@@ -299,10 +299,11 @@ export const AssistantHeader = memo(function AssistantHeader({
           <PocketButton
             variant="ghost"
             data-testid="assistant-teahouse-btn"
+            data-compat-label="茶会"
             aria-pressed={active === "teahouse"}
             onClick={() => onSelectTeaHouse?.()}
           >
-            <span>茶会</span>
+            <span>茶话会</span>
             {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
           </PocketButton>
         ) : null}
@@ -611,6 +612,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const deviceId = settingsStore.use(s => s.deviceId);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
+  const teaSideTab = teaHouseStore.use((s) => s.sideTab);
+  const teaSideSubView = teaHouseStore.use((s) => s.sideSubView);
+  const teaSideExpanded = teaHouseStore.use((s) => s.sideExpanded);
   const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
@@ -626,6 +630,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const inlineBrowser = shellStore.use((s) => s.assistantInlineBrowser);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
   const [browserExclusive, setBrowserExclusive] = useState(false);
+  const [bodyWidth, setBodyWidth] = useState(Infinity);
   const body = useRef<HTMLDivElement>(null);
   const effectivePipVisible = pipVisible && !inlineBrowser;
   const { drawer, showCard } = assistantWorkspaceLayout(
@@ -840,7 +845,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   if (drawer) lastDrawerRef.current = drawer;
   const drawerPresence = useMotionPresence(Boolean(drawer), 210);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
-  const exclusive = renderedBrowser ? browserExclusive : renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const teaSideActive = teaHouseEnabled && teaSideTab === "teahouse";
+  const teaSideWide = teaSideActive && teaSideExpanded && teaSideSubView === "chats";
+  const teaCardExclusive = teaSideActive && bodyWidth < (teaSideWide ? 1100 : 860);
+  const exclusive = renderedBrowser
+    ? browserExclusive
+    : renderedDrawer
+      ? fit.drawerExclusive
+      : showCard && (fit.profileExclusive || teaCardExclusive);
   const pushCurrentFrame = useCallback(() => {
     if (activeSpace === "chat" && !profileOpen) return;
     setNavStack((prev) => {
@@ -1042,9 +1054,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const node = body.current;
     if (!node) return;
     const resize = () => {
-      const next = assistantStageFit(node.clientWidth);
+      const w = node.clientWidth;
+      setBodyWidth((prev) => (prev === w ? prev : w));
+      const next = assistantStageFit(w);
       setFit(prev => prev.profileExclusive === next.profileExclusive && prev.drawerExclusive === next.drawerExclusive ? prev : next);
-      const nextBrowserExcl = node.clientWidth < 984;
+      const nextBrowserExcl = w < 984;
       setBrowserExclusive((prev) => (prev === nextBrowserExcl ? prev : nextBrowserExcl));
       if (next.profileExclusive) setProfileOpen(false);
     };
@@ -1061,7 +1075,20 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   }, []);
 
   const showTeaFullStage = teaHouseEnabled && teaStageOpen;
-  const railMode = showTeaFullStage || exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? "card" : "none";
+  const railMode =
+    showTeaFullStage || exclusive
+      ? "none"
+      : inlineBrowser
+        ? "browser"
+        : drawer
+          ? "drawer"
+          : showCard
+            ? teaSideWide
+              ? "tea-side-wide"
+              : teaSideActive
+                ? "tea-side"
+                : "card"
+            : "none";
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser

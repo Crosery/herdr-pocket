@@ -54,6 +54,7 @@ import {
   openPortalSurface,
   portalStore,
   refreshHostPortals,
+  resolveDesktopPortalInputBanner,
   resolvePortalLocalControlPolicy,
   resolvePortalTransport,
   sendPortalInput,
@@ -69,7 +70,7 @@ import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
-import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "./PocketUI";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { PortalRemoteStage, type RemoteControlMode, type StageStreamMetrics } from "./PortalRemoteStage";
@@ -297,8 +298,13 @@ export function PortalViewerModal({
       (permNoteMatch.test(item?.streamError ?? "") ||
         ((!item || (item.kind === "window" && !frame)) && caps?.notes?.some((n) => permNoteMatch.test(n)))),
   );
-  const inputPermNote = caps?.inputPermissionNote;
-  const needsMacAccessPerm = Boolean(isMacDesktop && !isRemoteHost && inputPermNote);
+  const inputBanner = useMemo(
+    () => resolveDesktopPortalInputBanner(caps, item?.kind ?? null),
+    [caps, item?.kind],
+  );
+  const inputPermNote = inputBanner.kind === "macos_accessibility" ? inputBanner.message : undefined;
+  const inputMissingComponent = inputBanner.kind === "missing_input_component";
+  const needsMacAccessPerm = Boolean(isMacDesktop && !isRemoteHost && inputBanner.kind === "macos_accessibility");
 
   const [browserUrlInput, setBrowserUrlInput] = useState("http://127.0.0.1:3000");
   const [navUrlInput, setNavUrlInput] = useState("");
@@ -325,7 +331,7 @@ export function PortalViewerModal({
 
   const cu = item?.computerUse;
   const readOnlySpace = Boolean(item?.egoSpace && (!item.canInteract || item.egoSpace.pagePreview));
-  const cuInteractive = !readOnlySpace && (!cu || cu.ownership === "user");
+  const cuInteractive = !readOnlySpace && !inputMissingComponent && (!cu || cu.ownership === "user");
   const effectiveControlMode: RemoteControlMode = cuInteractive ? controlMode : "view";
   const cuCursorOwnership: BrowserSpaceOwnership | undefined = cu
     ? cu.ownership === "stoppedByPerson"
@@ -389,6 +395,8 @@ export function PortalViewerModal({
               stageRect={stageRect}
               surface="full"
               portalId={item.id}
+              persistWhileWorking={false}
+              trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
             />
             <AiBrowserCursorOverlay
               cursor={item.aiBrowserCursor}
@@ -413,6 +421,8 @@ export function PortalViewerModal({
             surface="full"
             spaceId={cuState.sessionId}
             portalId={item.id}
+            persistWhileWorking={false}
+            trailHoldMs={CURSOR_TRAIL_EPHEMERAL_HOLD_MS}
           />
           <AiBrowserCursorOverlay
             cursor={cuState.cursor}
@@ -901,16 +911,38 @@ export function PortalViewerModal({
                   ) : null}
                 </div>
               ) : null}
-              {!readOnlySpace && inputPermNote ? (
+              {!readOnlySpace && inputBanner.kind === "macos_accessibility" ? (
                 <div className="inline-alert" style={{ marginBottom: 8, alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <ShieldAlert size={14} />
-                    <span>{inputPermNote}</span>
+                    <span>{inputBanner.message}</span>
                   </span>
                   <PocketButton size="sm" variant="primary" onClick={handleRequestAccessibility}>
                     <ExternalLink size={12} />
                     <span>{needsMacAccessPerm ? "去授权辅助功能" : "触发远端辅助功能授权"}</span>
                   </PocketButton>
+                </div>
+              ) : !readOnlySpace && inputBanner.kind === "missing_input_component" ? (
+                <div className="inline-alert" style={{ marginBottom: 8, alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <AlertTriangle size={14} />
+                    <span>
+                      <strong>{inputBanner.badgeLabel}</strong>：{inputBanner.message}
+                    </span>
+                  </span>
+                  {inputBanner.installCommand ? (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        void copyToClipboard(inputBanner.installCommand!);
+                        toast(`已复制安装命令：${inputBanner.installCommand}`);
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>复制安装命令</span>
+                    </PocketButton>
+                  ) : null}
                 </div>
               ) : null}
               {windows.length === 0 ? (
@@ -1034,6 +1066,11 @@ export function PortalViewerModal({
                   ) : (
                     <span className="portal-cap-pill truncate">{displayTitle}</span>
                   )}
+                  {inputBanner.kind === "missing_input_component" ? (
+                    <span className="portal-cap-pill" title={inputBanner.message}>
+                      {inputBanner.badgeLabel}
+                    </span>
+                  ) : null}
                 </div>
               )}
 
@@ -1181,16 +1218,38 @@ export function PortalViewerModal({
               </div>
             ) : null}
 
-            {!readOnlySpace && inputPermNote ? (
+            {!readOnlySpace && inputBanner.kind === "macos_accessibility" ? (
               <div className="inline-alert" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <ShieldAlert size={14} />
-                  <span>{inputPermNote}</span>
+                  <span>{inputBanner.message}</span>
                 </span>
                 <PocketButton size="sm" variant="primary" onClick={handleRequestAccessibility}>
                   <ExternalLink size={12} />
                   <span>{needsMacAccessPerm ? "去授权辅助功能" : "触发远端辅助功能授权"}</span>
                 </PocketButton>
+              </div>
+            ) : !readOnlySpace && inputBanner.kind === "missing_input_component" ? (
+              <div className="inline-alert" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <AlertTriangle size={14} />
+                  <span>
+                    <strong>{inputBanner.badgeLabel}</strong>：{inputBanner.message}
+                  </span>
+                </span>
+                {inputBanner.installCommand ? (
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    onClick={() => {
+                      void copyToClipboard(inputBanner.installCommand!);
+                      toast(`已复制安装命令：${inputBanner.installCommand}`);
+                    }}
+                  >
+                    <Copy size={12} />
+                    <span>复制安装命令</span>
+                  </PocketButton>
+                ) : null}
               </div>
             ) : null}
 
@@ -1200,25 +1259,27 @@ export function PortalViewerModal({
                   <div className="portal-mode-seg" role="group" aria-label="操控模式">
                     <button
                       type="button"
-                      className={`portal-mode-btn${controlMode === "pointer" ? " active" : ""}`}
+                      className={`portal-mode-btn${effectiveControlMode === "pointer" ? " active" : ""}`}
+                      disabled={inputMissingComponent}
                       onClick={() => setControlMode("pointer")}
-                      title="指针直控：移动同步、点击与拖拽直达目标"
+                      title={inputMissingComponent ? "宿主机缺少输入组件，仅支持只读观看" : "指针直控：移动同步、点击与拖拽直达目标"}
                     >
                       <MousePointer size={12} />
                       <span>指针</span>
                     </button>
                     <button
                       type="button"
-                      className={`portal-mode-btn${controlMode === "trackpad" ? " active" : ""}`}
+                      className={`portal-mode-btn${effectiveControlMode === "trackpad" ? " active" : ""}`}
+                      disabled={inputMissingComponent}
                       onClick={() => setControlMode("trackpad")}
-                      title="触控板模式：单指划动光标、双击拖拽、双指缩放"
+                      title={inputMissingComponent ? "宿主机缺少输入组件，仅支持只读观看" : "触控板模式：单指划动光标、双击拖拽、双指缩放"}
                     >
                       <Hand size={12} />
                       <span>触控板</span>
                     </button>
                     <button
                       type="button"
-                      className={`portal-mode-btn${controlMode === "view" ? " active" : ""}`}
+                      className={`portal-mode-btn${effectiveControlMode === "view" ? " active" : ""}`}
                       onClick={() => setControlMode("view")}
                       title="仅观看：锁定远端输入，避免误触"
                     >

@@ -730,11 +730,54 @@
   max-width: var(--pip-head-inset);
 }
 
+@keyframes aibPipContentReveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+.aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+.aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot {
+  animation: aibPipContentReveal 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Skip one-shot fade-in under every animation pause state so expanding PiP never freezes invisible at opacity: 0. */
+html[data-app-focused="false"] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+:root[data-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+:root[data-calm] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+:root[data-blurred] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+:root[data-user-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+html[data-app-focused="false"] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+:root[data-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+:root[data-calm] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+:root[data-blurred] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+:root[data-user-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+html[data-app-focused="false"] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot,
+:root[data-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot,
+:root[data-calm] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot,
+:root[data-blurred] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot,
+:root[data-user-idle] .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot {
+  animation: none !important;
+}
+
+.aib-pip[data-gesturing] .aib-pip-subrow,
+.aib-pip[data-gesturing] .aib-pip-stage,
+.aib-pip[data-gesturing] .aib-pip-foot {
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .aib-pip.is-working::before,
   .aib-pip.is-handoff .aib-pip-stage::after,
   .aib-pip-status-dot,
-  .btab-strip-ai-dot {
+  .btab-strip-ai-dot,
+  .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-subrow,
+  .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-stage,
+  .aib-pip:not(.is-collapsed):not([data-gesturing]) .aib-pip-foot {
     animation: none;
   }
 }
@@ -767,4 +810,9 @@ html[data-app-focused="false"] .aib-pip.is-working::before,
 :root[data-blurred] .aib-pip.is-working::before,
 :root[data-user-idle] .aib-pip.is-working::before {
   will-change: auto !important;
+}
+
+/* Never intercept clicks underneath a tucking-out PiP during its 190ms exit transition. */
+[data-pip-animating="tuck-exit"] {
+  pointer-events: none !important;
 }

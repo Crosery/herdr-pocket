@@ -15,6 +15,7 @@ import Animated, { FadeIn, FadeOut, useAnimatedStyle, useFrameCallback, useShare
 import { callLevel, type CallPhase } from "../lib/voice";
 import { usePalette } from "../theme/theme";
 import { Sparkle } from "./Mascot";
+import { PocketAnimatedSticker } from "./PocketAnimatedSticker";
 
 const TAU = Math.PI * 2;
 const PORTRAIT = require("../../assets/mascot/default.png");
@@ -59,7 +60,7 @@ export const CallFace = memo(function CallFace({ phase, size }: { phase: CallPha
     <View style={{ width: size, height: size }}>
       <Image source={PORTRAIT} resizeMode="cover" style={{ position: "absolute", width: size, height: size }} />
       <Animated.View key={face} entering={FadeIn.duration(280)} exiting={FadeOut.duration(280)} style={{ position: "absolute", width: size, height: size }}>
-        <Image source={FACES[face]} resizeMode="cover" style={{ width: size, height: size }} />
+        <PocketAnimatedSticker source={FACES[face]} resizeMode="cover" style={{ width: size, height: size }} />
       </Animated.View>
     </View>
   );

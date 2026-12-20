@@ -1,8 +1,12 @@
 import {
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   COMMON_ACP_HARNESS_CATALOG,
+  MINIMAL_ONBOARDING_STEPS,
+  buildAutoFailoverCandidates,
+  buildOnboardingEnginePlan,
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
+  hasForbiddenOnboardingJargon,
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -12,8 +16,19 @@ import {
   type AssistantOnboardingStepId,
   type Device,
   type ModelRef,
+  type OnboardingEngineChoice,
+  type OnboardingEnginePlan,
   type UserLifecycleState,
 } from "@herdr-pocket/protocol";
+
+export {
+  MINIMAL_ONBOARDING_STEPS,
+  buildAutoFailoverCandidates,
+  buildOnboardingEnginePlan,
+  hasForbiddenOnboardingJargon,
+  type OnboardingEngineChoice,
+  type OnboardingEnginePlan,
+};
 
 export const MOBILE_ONBOARDING_STEPS: readonly AssistantOnboardingStepId[] = [
   "identity",

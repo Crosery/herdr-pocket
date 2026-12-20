@@ -24,6 +24,7 @@ import {
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantOriginChannel,
   type AssistantOnboardingPatch,
   type AssistantSourceDeviceHint,
   type AssistantSubAssistantConfig,
@@ -1242,6 +1243,97 @@ export async function decideAssistantAction(id: string, decision: "confirm" | "c
   upsertAssistantItem(r.item);
 }
 
+export interface AckIncidentResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Acknowledges an urgent incident (Ack-Stop): optimistically updates matching notice AND ordinary
+ * assistant items, persists via Relay `POST /v1/assistant/incidents/ack`, and atomically rolls back
+ * to the exact pre-ack snapshot if the request fails (HTTP 4xx/5xx or network error) so the user
+ * can always retry without false "已停止" confirmation copy.
+ */
+export async function ackAssistantIncident(
+  incidentKey: string,
+  channel: AssistantOriginChannel = "app",
+): Promise<AckIncidentResult> {
+  const cleanKey = incidentKey.trim();
+  if (!cleanKey) return { ok: false, error: "缺少事件标识" };
+  const nowTs = Date.now();
+  const matchesKey = (it: AssistantItem): boolean =>
+    Boolean(
+      (it.notice &&
+        (it.notice.incidentKey === cleanKey || it.notice.dedupKey === cleanKey || it.notice.id === cleanKey)) ||
+        it.incidentKey === cleanKey,
+    );
+
+  // Snapshot prior matching items so failed HTTP calls roll back atomically without losing concurrent updates.
+  const priorById = new Map<string, AssistantItem>();
+  for (const it of assistantStore.get().items) {
+    if (matchesKey(it)) {
+      priorById.set(it.id, {
+        ...it,
+        ...(it.notice ? { notice: { ...it.notice } } : {}),
+      });
+    }
+  }
+
+  assistantStore.set((prev) => ({
+    ...prev,
+    items: prev.items.map((it) => {
+      if (!matchesKey(it)) return it;
+      return {
+        ...it,
+        acknowledged: true,
+        acknowledgedAt: nowTs,
+        acknowledgedBy: "Herdr Pocket",
+        ...(it.notice
+          ? {
+              notice: {
+                ...it.notice,
+                acknowledged: true,
+                acknowledgedAt: nowTs,
+                acknowledgedBy: "Herdr Pocket",
+              },
+            }
+          : {}),
+      };
+    }),
+  }));
+
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) return { ok: true };
+  try {
+    await assistantApi("/v1/assistant/incidents/ack", {
+      method: "POST",
+      body: { incidentKey: cleanKey, channel },
+    });
+    return { ok: true };
+  } catch (err) {
+    // Atomic rollback to pre-ack snapshot on HTTP 500 / network error
+    assistantStore.set((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        const snap = priorById.get(it.id);
+        if (!snap) return it;
+        return {
+          ...it,
+          acknowledged: snap.acknowledged,
+          acknowledgedAt: snap.acknowledgedAt,
+          acknowledgedBy: snap.acknowledgedBy,
+          ...(snap.notice ? { notice: { ...snap.notice } } : {}),
+        };
+      }),
+    }));
+    const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
+    return {
+      ok: false,
+      error: rawMsg && !rawMsg.includes("/v1/") ? rawMsg : "确认失败，请点击重试",
+    };
+  }
+}
+
 export async function clearAssistantThread(): Promise<void> {
   const server = settingsStore.get().server;
   const clearEpoch = threadResetEpoch;
@@ -1523,9 +1615,39 @@ export async function fetchAcpHarnesses(
       deviceId: deviceId ?? "mock-mac",
       deviceName: "MacBook Pro",
       harnesses: [
-        { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
+        {
+          id: "claude",
+          label: "Claude Code",
+          command: "claude",
+          args: [],
+          available: true,
+          recommended: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          command: "codex",
+          args: ["exec"],
+          available: true,
+          version: "builtin-cli-acp-1",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+          models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+        },
+        {
+          id: "omp",
+          label: "OMP",
+          command: "omp",
+          args: ["acp"],
+          available: true,
+          version: "19.7.0",
+          supportsModelSelect: true,
+          supportsSessionResume: true,
+        },
         { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
         { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
         { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"], available: true, version: "1.9.0", supportsModelSelect: true, supportsSessionResume: true },
@@ -2012,6 +2134,7 @@ type OnboardingInput = {
   liveAvatarDiyEnabled?: boolean;
   liveAvatarRig?: LiveAvatarRigConfigV1 | null;
   executionMode?: AssistantExecutionMode;
+  autoFailover?: boolean;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];

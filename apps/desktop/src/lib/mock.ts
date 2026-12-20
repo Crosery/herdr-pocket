@@ -638,6 +638,7 @@ function demoAssistantConfig(rev: number): AssistantConfigView {
       { provider: "custom", model: "gpt-6.1-sol" },
     ],
     voice: { provider: "openai-realtime", url: "wss://api.example.com/v1/realtime", model: "gpt-realtime", voice: "marin", speed: 1.0, key: { set: true, hint: "demo", from: "server" } },
+    autoFailover: true,
     edited: false,
     warnings: [],
   };
@@ -4663,8 +4664,18 @@ export const mockApi = {
     }
     if (patch.models) demoConfig.models = patch.models;
     if (patch.executionMode) demoConfig.executionMode = patch.executionMode;
+    if (typeof patch.autoFailover === "boolean") {
+      demoConfig.autoFailover = patch.autoFailover;
+    }
     if (patch.acp !== undefined) {
       demoConfig.acp = patch.acp === null ? undefined : { ...(demoConfig.acp ?? { harness: "omp" }), ...patch.acp };
+      if (demoConfig.acp && typeof patch.acp?.fallbackToModel === "boolean" && patch.autoFailover === undefined) {
+        demoConfig.autoFailover = patch.acp.fallbackToModel;
+      } else if (demoConfig.acp && typeof patch.autoFailover === "boolean" && patch.acp?.fallbackToModel === undefined) {
+        demoConfig.acp = { ...demoConfig.acp, fallbackToModel: patch.autoFailover };
+      }
+    } else if (typeof patch.autoFailover === "boolean" && demoConfig.acp) {
+      demoConfig.acp = { ...demoConfig.acp, fallbackToModel: patch.autoFailover };
     }
     if (patch.subAssistant !== undefined) {
       demoConfig.subAssistant = {
