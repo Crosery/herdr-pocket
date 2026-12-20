@@ -2956,6 +2956,7 @@ export async function startRealGameArenaServer(): Promise<RealGameArenaServer> {
     authGateUrl: `${baseUrl}/auth-gate`,
     close: () =>
       new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
         server.close(() => resolve());
       }),
   };

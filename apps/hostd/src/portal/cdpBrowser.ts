@@ -4404,11 +4404,23 @@ export class CdpBrowserPool {
     this.cefTabByPortal.clear();
     const proc = this.browserProc;
     this.browserProc = null;
-    if (killProc && proc) {
+    if (proc) {
       try {
-        proc.kill("SIGTERM");
+        proc.stderr?.removeAllListeners("data");
+        proc.stderr?.removeAllListeners();
+        proc.stderr?.destroy();
+        proc.stdout?.removeAllListeners();
+        proc.stdout?.destroy();
+        proc.unref?.();
       } catch {
         // ignore
+      }
+      if (killProc) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -4522,11 +4534,26 @@ export class CdpBrowserPool {
         wsEndpoint = await new Promise<string>((resolve, reject) => {
           let settled = false;
           let buf = "";
+          const detachProcPipes = () => {
+            try {
+              const cp = proc as ChildProcess;
+              cp.stderr?.removeAllListeners("data");
+              cp.stderr?.removeAllListeners();
+              cp.stderr?.destroy();
+              cp.stdout?.removeAllListeners();
+              cp.stdout?.destroy();
+              cp.unref?.();
+            } catch {
+              // ignore
+            }
+          };
           const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
+            detachProcPipes();
             reject(new Error("启动内置远端浏览器超时"));
           }, 18_000);
+          timer.unref?.();
 
           proc.once("exit", (code) => {
             if (this.browserProc === proc) {
@@ -4535,6 +4562,7 @@ export class CdpBrowserPool {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            detachProcPipes();
             reject(new Error(`远端浏览器提前退出 (${code ?? "null"})`));
           });
 
@@ -4545,6 +4573,7 @@ export class CdpBrowserPool {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            detachProcPipes();
             reject(err);
           });
 
@@ -4554,6 +4583,7 @@ export class CdpBrowserPool {
             if (m?.[1] && !settled) {
               settled = true;
               clearTimeout(timer);
+              detachProcPipes();
               resolve(m[1]);
             }
           });

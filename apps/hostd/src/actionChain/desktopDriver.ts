@@ -1081,17 +1081,23 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
     let focusedRole = this.lastFocusedRole;
     let secureEventInputEnabled = this.lastSecureEventInputEnabled;
 
+    let hasAuthoritativeCaptureFocus = false;
     if (this.capture) {
       const windows = await this.capture.listWindows().catch(() => []);
       // `listWindows()` returns windows in front-to-back Z-order: first non-screen window is the real foreground window.
       const frontmost = windows.find((w) => !w.isScreen);
       if (frontmost) {
+        hasAuthoritativeCaptureFocus = true;
         frontmostPid = frontmost.pid ?? frontmostPid;
         frontmostApp = frontmost.appName || frontmostApp;
         focusedWindowId = frontmost.id || focusedWindowId;
         focusedWindowTitle = frontmost.title ?? focusedWindowTitle;
       }
-    } else if (!this.focusProbe && !this.aborted) {
+    }
+
+    // Always probe live OpenCU state for AXSecureTextField / secureInput even when `capture` is also provided
+    // (production `host.ts -> runHostActionChain` passes both), while preserving `capture.listWindows()` Z-order authority.
+    if (!this.focusProbe && !this.aborted) {
       const res = await this.cuEngine
         .act({
           tool: "get_app_state",
@@ -1109,19 +1115,21 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
       if (res?.meta) {
         focusedRole = undefined;
         focusedElementSig = undefined;
-        const appMeta = res.meta["opencu/app"] as Record<string, unknown> | undefined;
-        const winMeta = res.meta["opencu/window"] as Record<string, unknown> | undefined;
-        if (typeof appMeta?.pid === "number" && Number.isFinite(appMeta.pid)) {
-          frontmostPid = appMeta.pid;
-        }
-        if (typeof appMeta?.name === "string" && appMeta.name.trim()) {
-          frontmostApp = appMeta.name.trim();
-        }
-        if (winMeta?.id !== undefined && winMeta.id !== null) {
-          focusedWindowId = String(winMeta.id);
-        }
-        if (typeof winMeta?.title === "string") {
-          focusedWindowTitle = winMeta.title;
+        if (!hasAuthoritativeCaptureFocus) {
+          const appMeta = res.meta["opencu/app"] as Record<string, unknown> | undefined;
+          const winMeta = res.meta["opencu/window"] as Record<string, unknown> | undefined;
+          if (typeof appMeta?.pid === "number" && Number.isFinite(appMeta.pid)) {
+            frontmostPid = appMeta.pid;
+          }
+          if (typeof appMeta?.name === "string" && appMeta.name.trim()) {
+            frontmostApp = appMeta.name.trim();
+          }
+          if (winMeta?.id !== undefined && winMeta.id !== null) {
+            focusedWindowId = String(winMeta.id);
+          }
+          if (typeof winMeta?.title === "string") {
+            focusedWindowTitle = winMeta.title;
+          }
         }
         if (typeof res.meta["opencu/focusedRole"] === "string") {
           focusedRole = res.meta["opencu/focusedRole"];

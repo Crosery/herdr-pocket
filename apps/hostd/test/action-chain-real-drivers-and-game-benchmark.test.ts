@@ -133,6 +133,7 @@ function createFakeOpenCuMcpServer(opts?: {
   let mutationCount = 0;
   let activateSucceeds = true;
   let onActivateApp: ((app: string) => void) | undefined;
+  let secureFieldFocused = false;
 
   const engine = new ComputerUseEngine({
     runtimeDeps: { platform: "darwin", homeDir: tmpdir(), env: {} },
@@ -238,6 +239,13 @@ function createFakeOpenCuMcpServer(opts?: {
                   ...(opts?.contentRectPx ? { contentRectPx: opts.contentRectPx } : {}),
                 },
                 ...(opts?.elementsCoordSpace ? { "opencu/elementsCoordSpace": opts.elementsCoordSpace } : {}),
+                ...(secureFieldFocused
+                  ? {
+                      "opencu/focusedRole": "AXSecureTextField",
+                      "opencu/focusedElementSig": "AXSecureTextField:pw_input",
+                      "opencu/secureInput": true,
+                    }
+                  : {}),
                 "opencu/elements": elements,
               },
             });
@@ -269,6 +277,9 @@ function createFakeOpenCuMcpServer(opts?: {
     },
     setOnActivateApp(fn: ((app: string) => void) | undefined) {
       onActivateApp = fn;
+    },
+    setSecureFieldFocused(v: boolean) {
+      secureFieldFocused = v;
     },
   };
 }
@@ -527,6 +538,66 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
     assert.deepEqual(guardedDriver.restoredCursorPosition, { x: -1600, y: 198 });
     await guardedDriver.close();
 
+    // P1-NEW-1: Production `host.ts -> runHostActionChain` passes BOTH `capture` AND `cuEngine` together.
+    // Verify `OpenCuActionDriver.getFocusState()` STILL probes OpenCU `AXSecureTextField` / `secureInput`
+    // while keeping `capture.listWindows()` authoritative for frontmost window Z-order (D04 Focus Drift)!
+    let captureFrontmost: { id: string; pid: number; appName: string; title: string; isScreen?: boolean } = {
+      id: "9102",
+      pid: 7742,
+      appName: "DeckApp",
+      title: "Workbench",
+      isScreen: false,
+    };
+    const fakeCapture = {
+      listWindows: async () => [captureFrontmost],
+    } as unknown as Parameters<typeof runHostActionChain>[1]["capture"];
+    const coPassedDriver = new OpenCuActionDriver({
+      cuEngine: engine,
+      capture: fakeCapture,
+      appName: "DeckApp",
+    });
+    await coPassedDriver.observe();
+
+    // Switch focused element inside DeckApp to AXSecureTextField while DeckApp stays frontmost in `capture`
+    harness.setSecureFieldFocused(true);
+    const callsBeforeCoSecure = calls.length;
+    const coSecureBlocked = await coPassedDriver.executeBatch(
+      [{ kind: "opencu_type", text: "co-passed-secret-must-block" }],
+      { requireFocusMatch: true, expectedFocus: { pid: 7742, appName: "DeckApp", windowId: "9102" } },
+    );
+    assert.equal(coSecureBlocked.ok, false);
+    assert.equal(
+      coSecureBlocked.secureInputBlocked,
+      true,
+      "P1-NEW-1: capture+cuEngine co-passed MUST still hard-block AXSecureTextField",
+    );
+    assert.equal(
+      calls.slice(callsBeforeCoSecure).some((c) => c.name === "type_text" || c.name === "paste"),
+      false,
+      "P1-NEW-1: 0 chars may leak when password field is focused with capture+cuEngine",
+    );
+
+    // Clear password focus, then verify `capture.listWindows()` Z-order still catches foreign foreground app (D04)!
+    harness.setSecureFieldFocused(false);
+    captureFrontmost = { id: "9999", pid: 9999, appName: "OtherApp", title: "Other", isScreen: false };
+    harness.setActivateSucceeds(false);
+    const coDriftBlocked = await coPassedDriver.executeBatch(
+      [{ kind: "opencu_type", text: "drift-must-block" }],
+      { requireFocusMatch: true, expectedFocus: { pid: 7742, appName: "DeckApp", windowId: "9102" } },
+    );
+    assert.equal(coDriftBlocked.ok, false);
+    assert.equal(coDriftBlocked.focusBlocked, true, "capture Z-order must remain authoritative for D04 focus drift");
+
+    // Restore frontmost to DeckApp -> normal typing succeeds again
+    harness.setActivateSucceeds(true);
+    captureFrontmost = { id: "9102", pid: 7742, appName: "DeckApp", title: "Workbench", isScreen: false };
+    const coNormalOk = await coPassedDriver.executeBatch(
+      [{ kind: "opencu_type", text: "NORMAL_TEXT_OK" }],
+      { requireFocusMatch: true, expectedFocus: { pid: 7742, appName: "DeckApp", windowId: "9102" } },
+    );
+    assert.equal(coNormalOk.ok, true);
+    await coPassedDriver.close();
+
     // P0-1 (D07 Destructive Gate via runHostActionChain desktop route -> 0 OpenCU clicks)
     const callsBeforeD07 = calls.length;
     const d07Res = await runHostActionChain(
@@ -604,6 +675,11 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
     // Local mock LLM server supporting anti-wash scenarios + proxy inspection
     let responseMode: "valid_alt" | "empty" | "malformed" | "out_of_bounds" | "http_503" = "valid_alt";
     const llmServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
@@ -623,12 +699,23 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
       });
     });
     await new Promise<void>((resolve) => llmServer.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise<void>((resolve) => llmServer.close(() => resolve())));
+    t.after(
+      () =>
+        new Promise<void>((resolve) => {
+          llmServer.closeAllConnections?.();
+          llmServer.close(() => resolve());
+        }),
+    );
     const llmPort = (llmServer.address() as AddressInfo).port;
 
     // Local HTTP forward proxy to verify P1-5 proxy routing
     let proxyHitCount = 0;
     const proxyServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+      }
       proxyHitCount += 1;
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
@@ -644,7 +731,13 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
       });
     });
     await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise<void>((resolve) => proxyServer.close(() => resolve())));
+    t.after(
+      () =>
+        new Promise<void>((resolve) => {
+          proxyServer.closeAllConnections?.();
+          proxyServer.close(() => resolve());
+        }),
+    );
     const proxyPort = (proxyServer.address() as AddressInfo).port;
 
     const baseline: ShortHorizonPlanner<{ label: string }> = {
@@ -983,10 +1076,21 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
     let tacticalPlannerHits = 0;
     let seenPlannerImage = false;
     const realHttpBackendServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        const rawBody = Buffer.concat(chunks).toString("utf8").trim();
+        if (!rawBody) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
+        const body = JSON.parse(rawBody) as {
           messages?: Array<{ role?: string; content?: unknown }>;
         };
         const sysMsg = String(body.messages?.[0]?.content ?? "");
@@ -1057,7 +1161,13 @@ describe("Wave 2: Real Action-Chain Dual Drivers & Zero-Backdoor Playable HTML5 
       });
     });
     await new Promise<void>((resolve) => realHttpBackendServer.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise<void>((resolve) => realHttpBackendServer.close(() => resolve())));
+    t.after(
+      () =>
+        new Promise<void>((resolve) => {
+          realHttpBackendServer.closeAllConnections?.();
+          realHttpBackendServer.close(() => resolve());
+        }),
+    );
     const httpPort = (realHttpBackendServer.address() as AddressInfo).port;
 
     await mjSession.evalJson("window.__mahjongStart(101)");
