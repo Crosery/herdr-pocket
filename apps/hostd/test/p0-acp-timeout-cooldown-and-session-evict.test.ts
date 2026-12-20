@@ -390,4 +390,63 @@ describe("Track 10 P0-1 & P0-4: ACP first-token deadline, zero timeout self-lock
     assert.equal(r3.sessionRotated, undefined);
     assert.equal(r3.sessionId, "pinned-user-session");
   });
+
+  test("P0-B2: cold-start / idle-reconnect attach() preserves historical approxBytes/imageCount/turnCount so cumulative budget triggers session_budget_exceeded", async (t) => {
+    const cwd = resolve(tmpdir());
+    const { runner } = createRunnerFixture(t, {
+      sessions: [
+        {
+          cwd,
+          harness: "omp",
+          sessionKey: "assistant:reconnect",
+          sessionId: "warm-session-400k",
+          approxBytes: 400_000,
+          imageCount: 7,
+          turnCount: 90,
+          updatedAt: 123_456,
+        },
+      ],
+      limits: {
+        maxSessionBytes: 512 * 1024,
+        maxSessionImages: 8,
+        maxSessionTurns: 100,
+      },
+    });
+
+    // Turn 1 (cold attach loading warm-session-400k): MUST preserve 400_000 / 7 / 90 and accumulate +1 image -> 8!
+    const t1 = await runner.runPromptWithFallback({
+      harness: "omp",
+      model: "healthy-model",
+      sessionKey: "assistant:reconnect",
+      prompt: "hello",
+      images: [{ mimeType: "image/png", data: "AAAA" }],
+      cwd,
+      firstTokenTimeoutMs: 500,
+      timeoutMs: 1500,
+    });
+    assert.equal(t1.ok, true);
+    assert.equal(t1.sessionId, "warm-session-400k");
+    assert.equal(t1.sessionRotated, undefined);
+
+    const afterT1 = runner.snapshotSessions().find((s) => s.sessionKey === "assistant:reconnect");
+    assert.ok(afterT1, "expected persisted session after cold reconnect");
+    assert.ok((afterT1.approxBytes ?? 0) > 400_000, `approxBytes must accumulate from 400_000, got ${afterT1.approxBytes}`);
+    assert.equal(afterT1.imageCount, 8, `imageCount must accumulate 7 + 1 = 8, got ${afterT1.imageCount}`);
+    assert.equal(afterT1.turnCount, 91, `turnCount must accumulate 90 + 1 = 91, got ${afterT1.turnCount}`);
+
+    // Turn 2: now imageCount === 8 >= maxSessionImages(8) -> MUST proactively rotate with session_budget_exceeded!
+    const t2 = await runner.runPromptWithFallback({
+      harness: "omp",
+      model: "healthy-model",
+      sessionKey: "assistant:reconnect",
+      prompt: "next",
+      cwd,
+      firstTokenTimeoutMs: 500,
+      timeoutMs: 1500,
+    });
+    assert.equal(t2.ok, true);
+    assert.equal(t2.sessionRotated, true);
+    assert.equal(t2.sessionRotationReason, "session_budget_exceeded");
+    assert.notEqual(t2.sessionId, "warm-session-400k");
+  });
 });

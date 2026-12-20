@@ -594,6 +594,9 @@ export function formatUserFacingAssistantError(
     return `当前电脑未检测到可用的${harnessName || "本地智能体"}程序，请先确认已安装，或切换其他智能体/模型。`;
   }
   // Combined ACP primary failure + backup HTTP model failure (preserve both causes safely without leaking URLs/keys).
+  const isQuotaFailure = /\b429\b|rate[ _-]?limit|quota|insufficient_quota|too many requests|credit balance|额度|限流/i.test(
+    clean,
+  );
   if (/备用模型回退失败/.test(clean) && isNetworkFailure) {
     if (/host_offline/i.test(clean)) {
       return "本地电脑当前离线，且备用 API 模型网络连接失败，请保持电脑在线或在「助理设置 → 模型」核对备用接口地址后重试。";
@@ -603,13 +606,22 @@ export function formatUserFacingAssistantError(
     }
     return `当前电脑智能体${harnessName}暂不可用，且备用 API 模型网络连接失败，请稍后重试或在「助理设置 → 模型」核对备用接口地址。`;
   }
+  if (/备用模型回退失败/.test(clean) && isQuotaFailure) {
+    if (/host_offline/i.test(clean)) {
+      return "本地电脑当前离线，且备用 API 模型触发限流或额度已用完，请保持电脑在线或切换其他备用模型后重试。";
+    }
+    if (isTimeoutFailure) {
+      return `当前电脑智能体${harnessName}响应超时，切换备用 API 模型时触发限流或额度已用完，请稍后重试或切换其他智能体/模型。`;
+    }
+    return `当前电脑智能体${harnessName}暂不可用，且备用 API 模型触发限流或额度已用完，请稍后重试或切换其他智能体/模型。`;
+  }
   if (/当前没有在线的电脑|host.*offline|device.*offline|not connected/i.test(clean)) {
     return "当前没有在线的电脑可运行本地智能体，请保持电脑在线，或开启「电脑离线时改用 API 模型」后重试。";
   }
   if (/未选择可用的电脑智能体|未配置可用的文字模型/.test(clean)) {
     return "尚未选择电脑智能体或文字模型，可在左下角切换，或前往「助理设置」添加模型。";
   }
-  if (/\b429\b|rate[ _-]?limit|quota|insufficient_quota|too many requests|credit balance|额度|限流/i.test(clean)) {
+  if (isQuotaFailure) {
     return isAcp
       ? `当前电脑智能体${harnessName}触发限流或额度已用完，请稍后重试或切换其他智能体/模型。`
       : "当前模型触发限流或额度已用完，请稍后重试或切换其他模型。";
@@ -1360,6 +1372,7 @@ export class Assistant {
       onAcpSteps?: (steps: string[]) => void;
       onAcpToolStep?: (step: AssistantTraceStep) => void;
       onSessionRotated?: (info: { harness: string; reason?: string }) => void;
+      shouldDeferFallbackOnStaleTimeout?: () => boolean;
     },
   ): Llm | undefined {
     const explicitConfig = opts?.acpConfigOverride;
@@ -1428,6 +1441,7 @@ export class Assistant {
       onAcpSteps: opts?.onAcpSteps,
       onAcpToolStep: opts?.onAcpToolStep,
       onSessionRotated: opts?.onSessionRotated,
+      shouldDeferFallbackOnStaleTimeout: opts?.shouldDeferFallbackOnStaleTimeout,
       onEvent: (level, msg) => {
         this.event({ kind: "assistant.acp", level, msg });
       },
@@ -4096,6 +4110,7 @@ export class Assistant {
               if (!steps.includes(title)) steps.push(title);
               emitLiveDraft(true);
             },
+            shouldDeferFallbackOnStaleTimeout: () => !emergencyHandoffUsed && currentRound === 0,
           })
         : this.llm;
     if (!activeLlm) {

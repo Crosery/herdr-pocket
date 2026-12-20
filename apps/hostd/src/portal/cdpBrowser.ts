@@ -3080,7 +3080,7 @@ export class CdpSession {
       return false;
     }
     try {
-      const state = await this.evalJson<{ focused: boolean; editable: boolean }>(
+      const state = await this.evalJson<{ focused: boolean; editable: boolean } | boolean>(
         `(function(){
           var isEditable = ${SHADOW_PIERCING_IS_EDITABLE_FOCUS_JS};
           try {
@@ -3137,6 +3137,10 @@ export class CdpSession {
         })()`,
         INTERACTIVE_FOCUS_TIMEOUT_MS,
       );
+      if (typeof state === "boolean") {
+        this.lastFocusEditable = state;
+        return state;
+      }
       this.lastFocusEditable = Boolean(state?.editable);
       return Boolean(state?.focused);
     } catch {

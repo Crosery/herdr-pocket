@@ -3535,7 +3535,20 @@ export class AcpAssistantRunner {
       await session.initialize(signal);
       await session.open(signal, sessionId, request.system);
       if (session.canLoad || session.canResume) {
-        remember(this.sessions, key, { cwd, harness, sessionKey, sessionId: session.sessionId! }, this.limits.maxCacheEntries);
+        const existing = this.sessions.get(key);
+        const sameSession = existing?.sessionId === session.sessionId!;
+        remember(
+          this.sessions,
+          key,
+          {
+            ...(sameSession && existing ? existing : {}),
+            cwd,
+            harness,
+            sessionKey,
+            sessionId: session.sessionId!,
+          },
+          this.limits.maxCacheEntries,
+        );
         this.deps.onSessionsChange?.(this.snapshotSessions());
       }
     }

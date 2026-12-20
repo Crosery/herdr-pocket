@@ -81,8 +81,9 @@ describe("Track 10 P0-2: makeLlm transport-layer circuit breaker by normalized b
     assert.equal(TRANSPORT_COOLDOWN_MS, 60_000);
     assert.equal(
       normalizeTransportBaseUrl("https://GW.Example.COM/v1/"),
-      normalizeTransportBaseUrl("https://gw.example.com/v1"),
+      normalizeTransportBaseUrl("https://gw.example.com/"),
     );
+    assert.equal(normalizeTransportBaseUrl("https://GW.Example.COM:8443/v1/"), "https://gw.example.com:8443");
     assert.equal(isTransportFailureError(new TypeError("fetch failed"), false), true);
     assert.equal(
       isTransportFailureError(Object.assign(new Error("request error"), { cause: { code: "ECONNREFUSED" } }), false),
@@ -312,6 +313,13 @@ describe("Track 10 P0-3: acpLlmBridge immediate busy handoff, dual-cause diagnos
       harness: "omp",
     });
     assert.match(timeoutAcp, /当前电脑智能体 omp 响应超时/);
+
+    const acpTimeoutPlusBackup429 = formatUserFacingAssistantError(
+      new Error("acp:omp:first_token_timeout；备用模型回退失败：openai/gpt-5: HTTP 429 rate limit exceeded"),
+      { executionMode: "acp", harness: "omp" },
+    );
+    assert.match(acpTimeoutPlusBackup429, /当前电脑智能体 omp 响应超时，切换备用 API 模型时触发限流或额度已用完/);
+    assert.equal(acpTimeoutPlusBackup429.includes("当前电脑智能体 omp 触发限流"), false);
   });
 
   test("Assistant.useModels marks clearCooldown on explicit ACP engine/model switch and forwards it once on next acp.prompt", async (t) => {

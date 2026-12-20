@@ -200,14 +200,13 @@ const TRANSPORT_FAILURE_RE =
   /\bfetch failed\b|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_[A-Z_]+|socket hang up|getaddrinfo|network\s*(?:error|unreachable)/i;
 const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
 
-/** Normalizes an endpoint root URL (`origin + trimmed pathname`) for transport circuit-breaker scoping. */
+/** Normalizes an endpoint root URL to its canonical origin (`scheme://host[:port]`) for transport circuit-breaker scoping so dead proxy paths (`/v1` vs `/`) share one breaker. */
 export function normalizeTransportBaseUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim();
   if (!trimmed) return "";
   try {
     const u = new URL(trimmed);
-    const normPath = u.pathname.replace(/\/+$/, "") || "/";
-    return `${u.origin.toLowerCase()}${normPath}`;
+    return u.origin.toLowerCase();
   } catch {
     return trimmed.replace(/\/+$/, "").toLowerCase();
   }
@@ -808,8 +807,8 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
     return r;
   } catch (e) {
     if (e instanceof LlmError) throw e;
-    if (ac.signal.aborted && !req.signal?.aborted) throw new LlmError(`${label}: no answer in time`);
-    throw new LlmError(`${label}: ${scrub((e as Error).message, t.apiKey)}`);
+    if (ac.signal.aborted && !req.signal?.aborted) throw new LlmError(`${label}: no answer in time`, { cause: e });
+    throw new LlmError(`${label}: ${scrub((e as Error).message, t.apiKey)}`, { cause: e });
   } finally {
     clearTimeout(firstTimer);
     clearTimeout(totalTimer);

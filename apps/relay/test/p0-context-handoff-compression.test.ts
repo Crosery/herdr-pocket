@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import type { Device } from "@herdr-pocket/protocol";
 import { Store } from "../src/store.ts";
 import { Assistant, formatUserFacingAssistantError } from "../src/assistant/assistant.ts";
+import { formatAcpRoundPrompt } from "../src/assistant/acpLlmBridge.ts";
 import {
   CONTEXT_HANDOFF_THRESHOLD_RATIO,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -13,6 +14,7 @@ import {
   buildStructuredHandoffPacket,
   estimateMessagesContextUsage,
   isContextOverflowError,
+  scrubHandoffText,
 } from "../src/assistant/contextHandoff.ts";
 import type { LlmRequest, LlmResult, Msg } from "../src/assistant/llm.ts";
 
@@ -399,5 +401,185 @@ describe("Track 10B: Percentage-based structured context handoff compression & e
       lastReply?.traceSteps?.some((s) => s.title.includes("旧会话加载超时，已自动交接上下文至新会话重试")),
       `expected stale ACP timeout trace step, got: ${JSON.stringify(lastReply?.traceSteps)}`,
     );
+  });
+
+  test("P1-A1: default fallbackToModel=true prioritizes fresh-session ACP handoff retry before cloud fallback and never double-hits dead cloud", async (t) => {
+    const hostDev = makeHostDevice();
+
+    // Case A: stale ACP first_token_timeout -> retries fresh ACP with forceNewSession=true -> succeeds with 0 cloud fallback calls
+    {
+      const { store } = makeTempStore(t);
+      let now = Date.UTC(2026, 11, 20, 13, 0, 0);
+      const acpCalls: Array<{ forceNewSession?: boolean; prompt: string }> = [];
+      let cloudCalls = 0;
+      const assistant = new Assistant({
+        store,
+        host: {
+          agents: () => [],
+          devices: () => [hostDev],
+          call: (async (_devId: string, method: string, params: Record<string, unknown>) => {
+            if (method === "acp.prompt") {
+              acpCalls.push({
+                forceNewSession: params.forceNewSession as boolean | undefined,
+                prompt: String(params.prompt ?? ""),
+              });
+              if (acpCalls.length === 1) {
+                return { ok: true, text: "首轮建立会话成功", usedHarness: "omp", usedModel: "gemini-4-hydrogen", steps: [] };
+              }
+              if (acpCalls.length === 2) {
+                return {
+                  ok: false,
+                  text: "",
+                  reason: "first_token_timeout",
+                  error: "first_token_timeout",
+                  fallbackToModelMode: true,
+                  steps: [],
+                };
+              }
+              return { ok: true, text: "新会话 ACP 重试秒回", usedHarness: "omp", usedModel: "gemini-4-hydrogen", steps: [] };
+            }
+            return {};
+          }) as never,
+          toViewers: () => {},
+          log: () => {},
+        },
+        llm: async () => {
+          cloudCalls += 1;
+          throw new TypeError("fetch failed");
+        },
+        executionMode: "acp",
+        acp: { harness: "omp", deviceId: hostDev.id, model: "gemini-4-hydrogen", fallbackToModel: true },
+        now: () => (now += 1_000),
+      });
+      t.after(() => assistant.close());
+
+      assistant.say("记住目标 A", { id: "v1", name: "Desktop" });
+      await waitForChain(assistant);
+      assistant.say("你好啊", { id: "v1", name: "Desktop" });
+      await waitForChain(assistant);
+
+      assert.equal(acpCalls.length, 3);
+      assert.equal(acpCalls[2]!.forceNewSession, true);
+      assert.ok(acpCalls[2]!.prompt.includes(HANDOFF_MESSAGE_PREFIX));
+      assert.equal(cloudCalls, 0, "fresh ACP handoff retry succeeded so dead cloud must NOT be touched");
+      const last = assistant.state().items.at(-1);
+      assert.equal(last?.error, undefined);
+      assert.ok(last?.text.includes("新会话 ACP 重试秒回"));
+    }
+
+    // Case B: stale ACP times out -> fresh ACP retry ALSO times out -> dead cloud called STRICTLY ONCE (never 2x) with dual-cause diagnostic
+    {
+      const { store } = makeTempStore(t);
+      let now = Date.UTC(2026, 11, 20, 13, 10, 0);
+      const acpCalls: Array<{ forceNewSession?: boolean }> = [];
+      let cloudCalls = 0;
+      const assistant = new Assistant({
+        store,
+        host: {
+          agents: () => [],
+          devices: () => [hostDev],
+          call: (async (_devId: string, method: string, params: Record<string, unknown>) => {
+            if (method === "acp.prompt") {
+              acpCalls.push({ forceNewSession: params.forceNewSession as boolean | undefined });
+              if (acpCalls.length === 1) {
+                return { ok: true, text: "首轮成功", usedHarness: "omp", usedModel: "gemini-4-hydrogen", steps: [] };
+              }
+              return {
+                ok: false,
+                text: "",
+                reason: "first_token_timeout",
+                error: "first_token_timeout",
+                fallbackToModelMode: true,
+                steps: [],
+              };
+            }
+            return {};
+          }) as never,
+          toViewers: () => {},
+          log: () => {},
+        },
+        llm: async () => {
+          cloudCalls += 1;
+          throw new TypeError("fetch failed");
+        },
+        executionMode: "acp",
+        acp: { harness: "omp", deviceId: hostDev.id, model: "gemini-4-hydrogen", fallbackToModel: true },
+        now: () => (now += 1_000),
+      });
+      t.after(() => assistant.close());
+
+      assistant.say("第一轮", { id: "v1", name: "Desktop" });
+      await waitForChain(assistant);
+      assistant.say("第二轮", { id: "v1", name: "Desktop" });
+      await waitForChain(assistant);
+
+      assert.equal(acpCalls.length, 3, "must attempt stale ACP then 1 fresh forceNewSession ACP retry");
+      assert.equal(acpCalls[2]!.forceNewSession, true);
+      assert.equal(cloudCalls, 1, "dead backup cloud must be hit strictly ONCE, never twice");
+      const errBubble = assistant.state().items.at(-1);
+      assert.equal(errBubble?.error, true);
+      assert.match(errBubble?.text ?? "", /响应超时.*备用 API 模型时网络连接失败/);
+    }
+  });
+
+  test("P1-A2: formatAcpRoundPrompt preserves full 3,600-char Handoff Packet past >=8 messages and keeps toolChoice on mid-turn forceNewSession", () => {
+    const tailMarker = "TAIL_DECISION_PRESERVED_3200";
+    const bigHandoff = `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 82%]\n## 当前目标与待办\n- ${"约束正文内容".repeat(420)}\n- ${tailMarker}`;
+    assert.ok(bigHandoff.length > 2_400 && bigHandoff.length < 3_600);
+
+    const msgs: Msg[] = [
+      { role: "user", content: bigHandoff },
+      { role: "assistant", content: "已承接交接摘要。" },
+    ];
+    for (let i = 0; i < 4; i += 1) {
+      msgs.push({ role: "user", content: `后续对话 ${i}` });
+      msgs.push({ role: "assistant", content: `回复 ${i}` });
+    }
+    msgs.push({ role: "user", content: "当前最新问题" });
+
+    const round0Prompt = formatAcpRoundPrompt(msgs, 0, "auto", { statefulSession: false, forceNewSession: true });
+    assert.ok(round0Prompt.includes(HANDOFF_MESSAGE_PREFIX), "Handoff Packet must NOT be dropped when messages.length >= 8");
+    assert.ok(round0Prompt.includes(tailMarker), "3,200-char Handoff Packet must NOT be truncated at 1,200 chars");
+    assert.ok(round0Prompt.includes("[当前用户消息]"));
+
+    const midTurnMsgs: Msg[] = [
+      ...msgs.slice(0, -1),
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "list_agents", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "2 agents online" }] },
+    ];
+    const midPrompt = formatAcpRoundPrompt(midTurnMsgs, 2, "none", {
+      statefulSession: false,
+      forceNewSession: true,
+      disableNativeTools: false,
+    });
+    assert.ok(midPrompt.includes(HANDOFF_MESSAGE_PREFIX), "mid-turn forceNewSession must carry Handoff Packet");
+    assert.ok(midPrompt.includes(tailMarker), "mid-turn forceNewSession must keep full Handoff Packet");
+    assert.ok(midPrompt.includes("不要再输出 tool_calls JSON"), "mid-turn forceNewSession must preserve toolChoice='none' suffix");
+  });
+
+  test("P1-A3: scrubHandoffText and Handoff Packet redact embedded URL passwords and truncated PEM private keys", () => {
+    const rawUrl = "已连接 https://alice:SuperSecretPass99@db.internal:5432/v1/api 与 postgres://admin:dbPass88@10.0.0.1/db";
+    const pemHeader = ["-----BEGIN", "RSA PRIVATE", "KEY-----"].join(" ");
+    const truncatedPem = `${pemHeader}\nMIIEowIBAAKCAQEA1234567890SECRETKEYBODYWITHOUTEND`;
+    const scrubbedUrl = scrubHandoffText(rawUrl);
+    assert.ok(!scrubbedUrl.includes("SuperSecretPass99"), `URL password leaked: ${scrubbedUrl}`);
+    assert.ok(!scrubbedUrl.includes("dbPass88"), `postgres URL password leaked: ${scrubbedUrl}`);
+    assert.ok(scrubbedUrl.includes("https://***:***@db.internal:5432/v1/api"));
+
+    const scrubbedPem = scrubHandoffText(truncatedPem);
+    assert.ok(!scrubbedPem.includes("MIIEowIBAAKCAQEA"), `truncated PEM leaked: ${scrubbedPem}`);
+    assert.ok(scrubbedPem.includes("[PRIVATE_KEY_REDACTED]"));
+
+    const packet = buildStructuredHandoffPacket(
+      [
+        { role: "user", content: `请检查 ${rawUrl} 并保留配置` },
+        { role: "assistant", content: `发现密钥片段：\n${truncatedPem}` },
+        { role: "user", content: "现在继续" },
+      ],
+      { usagePct: 80 },
+    );
+    assert.ok(!packet.summary.includes("SuperSecretPass99"));
+    assert.ok(!packet.summary.includes("dbPass88"));
+    assert.ok(!packet.summary.includes("MIIEowIBAAKCAQEA"));
   });
 });

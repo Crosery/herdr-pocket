@@ -101,14 +101,17 @@ const CONSTRAINT_LINE_RE =
 const PATH_OR_FACT_RE =
   /(?:\/[\w.-]+\/[\w./-]+|https?:\/\/\S+|\b[0-9a-f]{7,40}\b|\b(?:PASS|FAIL|VERDICT|v\d+\.\d+\.\d+(?:-[\w.]+)?|PR #\d+|#\d+)\b|(?:设备|主机|分支|提交|仓库|端口|文件|接口|测试|已确认|已核实|已修复|已完成))/i;
 
-const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const URL_EMBEDDED_CREDENTIALS_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/@:]+:[^\s/@]+)@/g;
 const DATA_URL_IMAGE_RE = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{32,}/g;
 
-/** Scrubs credentials, private keys, and raw base64 data URIs before writing any Handoff Packet. */
+/** Scrubs credentials, embedded URL passwords, complete/truncated PEM private keys, and raw base64 data URIs before writing any Handoff Packet. */
 export function scrubHandoffText(raw: string): string {
   if (!raw) return "";
   return redact(raw)
     .replace(PRIVATE_KEY_BLOCK_RE, "[PRIVATE_KEY_REDACTED]")
+    .replace(URL_EMBEDDED_CREDENTIALS_RE, "$1***:***@")
     .replace(DATA_URL_IMAGE_RE, "[历史图片已省略]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "AIza***")
     .replace(/\bgh[pousr]_[0-9A-Za-z]{16,}\b/g, "gh_***")
