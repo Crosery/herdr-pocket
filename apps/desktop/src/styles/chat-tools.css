@@ -3356,13 +3356,14 @@ html[data-app-focused="false"] .effort-cosmic-star,
 }
 
 .t3-blocked-btn.primary {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent, #ffffff);
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
 }
 
 .t3-blocked-btn.primary:hover {
-  filter: brightness(0.95);
+  border-color: var(--primary-hover);
+  background: var(--primary-hover);
 }
 
 .t3-blocked-btn.subtle {

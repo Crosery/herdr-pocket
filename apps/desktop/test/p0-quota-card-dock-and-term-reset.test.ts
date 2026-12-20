@@ -250,4 +250,15 @@ describe("P0 Bug B3: Frontend terminal mode cleanup on TUI -> Shell return & con
     assert.ok(src.includes('data-testid="term-ctx-reset-btn"'), "context menu must include 重置终端 button");
     assert.ok(src.includes("重置终端"), "context menu must display 重置终端");
   });
+
+  test("ChatAgentErrorCard primary retry button uses defined --primary/--on-primary tokens (never undefined --accent)", () => {
+    const css = readFileSync(path.resolve(DESKTOP_ROOT, "src/styles/chat-tools.css"), "utf8");
+    const tokens = readFileSync(path.resolve(DESKTOP_ROOT, "src/styles/tokens.css"), "utf8");
+    const match = /\.t3-blocked-btn\.primary\s*\{([\s\S]*?)\}/.exec(css);
+    assert.ok(match, ".t3-blocked-btn.primary rule must exist in chat-tools.css");
+    assert.ok(match[1].includes("var(--primary)"), "primary retry button must use defined --primary fill");
+    assert.ok(match[1].includes("var(--on-primary)"), "primary retry button must use defined --on-primary foreground");
+    assert.equal(match[1].includes("var(--accent)"), false, "primary retry button must not rely on undefined --accent");
+    assert.ok(tokens.includes("--primary:") && tokens.includes("--on-primary:"), "tokens.css must define --primary and --on-primary");
+  });
 });
