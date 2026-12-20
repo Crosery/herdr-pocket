@@ -565,6 +565,8 @@ fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi:
         push_unique(PathBuf::from("/usr/local/bin"));
         push_unique(PathBuf::from("/usr/bin"));
         push_unique(PathBuf::from("/bin"));
+        push_unique(PathBuf::from("/usr/sbin"));
+        push_unique(PathBuf::from("/sbin"));
     }
     std::env::join_paths(path_entries).ok()
 }

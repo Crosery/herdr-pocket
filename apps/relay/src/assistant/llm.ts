@@ -137,7 +137,11 @@ const GEMINI_THINKING_LEVELS: Readonly<Record<string, string>> = {
 
 const OPENAI_NATIVE_MODEL_LEAF_RE = /^(?:gpt-|o[134](?:$|-)|(?:.*-)?codex)/i;
 const OPENAI_XHIGH_CAPABLE_LEAF_RE = /^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex)(?:$|[-_.@])/i;
-const ANTHROPIC_XHIGH_CAPABLE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i;
+/** Claude 4.7+ / 5.x native models use adaptive thinking (`thinking: { type: "adaptive" }` + `output_config.effort`, no `budget_tokens`). */
+const ANTHROPIC_ADAPTIVE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i;
+/** Claude 4.5 / 4.6 native models accept `output_config.effort` alongside `thinking.budget_tokens`. */
+const ANTHROPIC_OUTPUT_CONFIG_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.][56](?:$|[-_@[])/i;
+const ANTHROPIC_XHIGH_CAPABLE_LEAF_RE = ANTHROPIC_ADAPTIVE_LEAF_RE;
 const GEMINI_LEVEL_API_LEAF_RE = /^gemini-(?:[3-9]|helium)/i;
 
 function modelLeafLower(model: string): string {
@@ -254,8 +258,11 @@ export function makeLlm(cfg: LlmConfig): Llm {
 export async function testModel(t: LlmTarget, signal?: AbortSignal): Promise<{ ok: boolean; firstMs?: number; totalMs?: number; reply?: string; error?: string }> {
   const t0 = Date.now();
   let first = 0;
+  // Connectivity probes use a tiny 256-token budget; omit reasoningEffort so high/xhigh thinking
+  // does not exhaust the probe token cap and produce false "empty answer (hit max_tokens)" errors.
+  const probeTarget: LlmTarget = { ...t, reasoningEffort: undefined, effort: undefined };
   try {
-    const r = await once(t, { targets: [t], firstByteMs: 20_000, totalMs: 30_000 }, {
+    const r = await once(probeTarget, { targets: [probeTarget], firstByteMs: 20_000, totalMs: 30_000 }, {
       system: "你在接受连通测试。只回一个字。",
       messages: [{ role: "user", content: "回一个字：好" }],
       tools: [],
@@ -583,7 +590,7 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify({ ...anthropicBody(t, req), ...t.extraBody }),
+        body: JSON.stringify(mergeAnthropicBody(anthropicBody(t, req), t.extraBody)),
       });
     } else if (t.protocol === "gemini") {
       const baseGemini = geminiBody(t, req);
@@ -794,12 +801,29 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
               ? "xhigh"
               : "max"
             : effort;
-    // Anthropic Messages API requires max_tokens > thinking.budget_tokens.
-    maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
-    thinkingFields = {
-      output_config: { effort: outputEffort },
-      thinking: { type: "enabled", budget_tokens: budgetTokens },
-    };
+
+    if (ANTHROPIC_ADAPTIVE_LEAF_RE.test(leaf)) {
+      // Claude 4.7+ / 5.x native models use adaptive thinking + output_config.effort (reject budget_tokens).
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        output_config: { effort: outputEffort },
+        thinking: { type: "adaptive" },
+      };
+    } else if (ANTHROPIC_OUTPUT_CONFIG_LEAF_RE.test(leaf)) {
+      // Claude 4.5 / 4.6 native models accept both output_config.effort and thinking.budget_tokens.
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        output_config: { effort: outputEffort },
+        thinking: { type: "enabled", budget_tokens: budgetTokens },
+      };
+    } else {
+      // Claude 3.7 / 4.0 / 4.1 and third-party Anthropic-compatible proxies (DeepSeek/GLM/MiniMax/Kimi)
+      // reject unknown `output_config` with HTTP 400; send standard `thinking.budget_tokens` only.
+      maxTokens = Math.max(requestedMaxTokens, budgetTokens + requestedMaxTokens);
+      thinkingFields = {
+        thinking: { type: "enabled", budget_tokens: budgetTokens },
+      };
+    }
   }
 
   return {
@@ -816,6 +840,40 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
         }
       : {}),
   };
+}
+
+/**
+ * Merges `extraBody` into an Anthropic Messages payload while preserving API invariants:
+ * - If `extraBody` disables thinking (`thinking.type === "disabled"`), strip synthesized `output_config`.
+ * - If `thinking.budget_tokens` is active, guarantee `max_tokens > budget_tokens` even when `extraBody`
+ *   overrides `max_tokens` to a smaller number (preventing HTTP 400 `max_tokens < budget_tokens`).
+ */
+function mergeAnthropicBody(
+  baseBody: Record<string, unknown>,
+  extraBody?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!extraBody) return baseBody;
+  const merged: Record<string, unknown> = { ...baseBody, ...extraBody };
+  const thinking =
+    merged.thinking && typeof merged.thinking === "object" && !Array.isArray(merged.thinking)
+      ? (merged.thinking as Record<string, unknown>)
+      : undefined;
+  if (thinking?.type === "disabled" && !("output_config" in extraBody)) {
+    delete merged.output_config;
+  }
+  const budget = typeof thinking?.budget_tokens === "number" ? thinking.budget_tokens : 0;
+  const maxTokens = typeof merged.max_tokens === "number" ? merged.max_tokens : 0;
+  if (budget > 0 && maxTokens <= budget) {
+    if (typeof extraBody.max_tokens === "number" && extraBody.max_tokens > 1024) {
+      merged.thinking = {
+        ...thinking,
+        budget_tokens: Math.max(1024, extraBody.max_tokens - 1024),
+      };
+    } else {
+      merged.max_tokens = budget + DEFAULT_MAX_ANSWER_TOKENS;
+    }
+  }
+  return merged;
 }
 
 /**

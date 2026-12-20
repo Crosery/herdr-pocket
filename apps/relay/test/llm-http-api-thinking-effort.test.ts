@@ -9,7 +9,7 @@ import {
   resolveHttpModelThinkingLevels,
 } from "@herdr-pocket/protocol";
 import { ConfigStore, Sealer } from "../src/assistant/configstore.ts";
-import { makeLlm, resolveWireReasoningEffort, type LlmTarget } from "../src/assistant/llm.ts";
+import { makeLlm, resolveWireReasoningEffort, testModel, type LlmTarget } from "../src/assistant/llm.ts";
 import { Store } from "../src/store.ts";
 import { assertProperty, makeGen } from "../../../tests/_pbt.ts";
 
@@ -223,8 +223,8 @@ describe("Cloud HTTP API thinking effort: capability resolver, 5-protocol wire p
     });
     assert.equal("reasoning" in respUnset, false, "unset effort must omit reasoning in responses API");
 
-    // 3. anthropic -> output_config.effort + thinking.budget_tokens (with max_tokens > budget_tokens!)
-    const anHigh = await runOne({
+    // 3a. anthropic Claude 4.7+/5.x native -> adaptive thinking + output_config.effort (NO budget_tokens!)
+    const anAdaptive = await runOne({
       provider: "anthropic",
       protocol: "anthropic",
       baseUrl: `${base}/anthropic`,
@@ -232,14 +232,81 @@ describe("Cloud HTTP API thinking effort: capability resolver, 5-protocol wire p
       model: "claude-opus-5-5",
       reasoningEffort: "high",
     });
-    assert.deepEqual(anHigh.output_config, { effort: "high" });
-    assert.equal((anHigh.thinking as Record<string, unknown>)?.type, "enabled");
-    const anBudget = Number((anHigh.thinking as Record<string, unknown>)?.budget_tokens);
+    assert.deepEqual(anAdaptive.output_config, { effort: "high" });
+    assert.deepEqual(anAdaptive.thinking, { type: "adaptive" });
+
+    // 3b. anthropic Claude 4.5/4.6 native -> output_config.effort + thinking.budget_tokens (max_tokens > budget_tokens)
+    const an46 = await runOne({
+      provider: "anthropic",
+      protocol: "anthropic",
+      baseUrl: `${base}/anthropic`,
+      apiKey: "k",
+      model: "claude-sonnet-4-6",
+      reasoningEffort: "high",
+    });
+    assert.deepEqual(an46.output_config, { effort: "high" });
+    assert.equal((an46.thinking as Record<string, unknown>)?.type, "enabled");
+    const anBudget = Number((an46.thinking as Record<string, unknown>)?.budget_tokens);
     assert.ok(anBudget >= 1024, "Anthropic thinking budget_tokens must be >= 1024");
     assert.ok(
-      Number(anHigh.max_tokens) > anBudget,
-      `Anthropic max_tokens (${String(anHigh.max_tokens)}) must exceed budget_tokens (${anBudget})`,
+      Number(an46.max_tokens) > anBudget,
+      `Anthropic max_tokens (${String(an46.max_tokens)}) must exceed budget_tokens (${anBudget})`,
     );
+
+    // 3c. Claude 3.7/4.0 and third-party Anthropic-compatible proxies (DeepSeek/GLM/MiniMax) MUST omit output_config
+    for (const compatModel of ["claude-3-7-sonnet", "deepseek-v4-pro", "glm-5.4", "minimax-m4"]) {
+      const anCompat = await runOne({
+        provider: "compat-anthropic",
+        protocol: "anthropic",
+        baseUrl: `${base}/anthropic`,
+        apiKey: "k",
+        model: compatModel,
+        reasoningEffort: "high",
+      });
+      assert.equal("output_config" in anCompat, false, `${compatModel} must not leak unknown output_config`);
+      assert.equal((anCompat.thinking as Record<string, unknown>)?.type, "enabled");
+      assert.ok(Number(anCompat.max_tokens) > Number((anCompat.thinking as Record<string, unknown>)?.budget_tokens));
+    }
+
+    // 3d. extraBody { thinking: { type: "disabled" } } strips synthesized output_config;
+    //     extraBody { max_tokens: 4096 } clamps budget_tokens so max_tokens > budget_tokens always holds
+    const anExtraDisabled = await runOne({
+      provider: "anthropic",
+      protocol: "anthropic",
+      baseUrl: `${base}/anthropic`,
+      apiKey: "k",
+      model: "claude-sonnet-4-6",
+      reasoningEffort: "high",
+      extraBody: { thinking: { type: "disabled" } },
+    });
+    assert.deepEqual(anExtraDisabled.thinking, { type: "disabled" });
+    assert.equal("output_config" in anExtraDisabled, false, "extraBody thinking=disabled must strip output_config");
+
+    const anExtraCap = await runOne({
+      provider: "anthropic",
+      protocol: "anthropic",
+      baseUrl: `${base}/anthropic`,
+      apiKey: "k",
+      model: "claude-sonnet-4-6",
+      reasoningEffort: "high",
+      extraBody: { max_tokens: 4096 },
+    });
+    assert.equal(anExtraCap.max_tokens, 4096);
+    const cappedBudget = Number((anExtraCap.thinking as Record<string, unknown>)?.budget_tokens);
+    assert.ok(cappedBudget >= 1024 && cappedBudget < 4096, `budget_tokens (${cappedBudget}) must stay < extraBody.max_tokens (4096)`);
+
+    // 3e. testModel connectivity probe omits reasoningEffort so 256-token probe never fails on high/xhigh
+    const beforeProbe = capturedRequests.length;
+    const probeRes = await testModel({
+      provider: "openai",
+      protocol: "openai",
+      baseUrl: `${base}/openai/v1`,
+      apiKey: "k",
+      model: "gpt-6.1-terra",
+      reasoningEffort: "xhigh",
+    });
+    assert.equal(probeRes.ok, true);
+    assert.equal("reasoning_effort" in capturedRequests[beforeProbe]!.body, false, "testModel must omit reasoning_effort");
 
     const anOff = await runOne({
       provider: "anthropic",

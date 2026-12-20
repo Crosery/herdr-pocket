@@ -427,7 +427,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
               variant={hostdUpdatable || hostdDeferred ? "primary" : "soft"}
               loading={isJobRunning && job?.current === "hostd"}
               disabled={busy || hostdRestartLocked || !online}
-              onPress={() => void runUpdate(["hostd"], false, true)}
+              onPress={() => void runUpdate(["hostd"], false, true, !canBatch || isMobileLegacyBusyError(updateError))}
             >
               {hostdDeferred ? "立即强制更新" : hostdUpdatable ? "升级" : "检查/重装"}
             </PocketButton>

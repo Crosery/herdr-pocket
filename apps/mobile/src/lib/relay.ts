@@ -626,6 +626,7 @@ class SocketLink implements Link {
       // Streams on a direct link stay there.
       for (const s of [...this.streams.values()]) {
         if (s.via) continue;
+        if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) continue;
         this.streams.delete(s.id);
         s.id = this.streamId();
         this.streams.set(s.id, s);

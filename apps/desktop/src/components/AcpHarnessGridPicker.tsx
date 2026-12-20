@@ -554,13 +554,17 @@ export function AssistantReplyEnginePanel({
                 setMode("model");
                 setSavingEngine(true);
                 void saveAssistantConfigWithRevRetry((latest) => {
-                  const reordered = ref
-                    ? [ref, ...latest.models.filter((m) => !(m.provider === ref.provider && m.model === ref.model))]
+                  const latestMatch = ref
+                    ? latest.models.find((m) => m.provider === ref.provider && m.model === ref.model)
+                    : undefined;
+                  const resolvedRef = ref ? { ...ref, ...(latestMatch?.effort !== undefined ? { effort: latestMatch.effort } : {}) } : undefined;
+                  const reordered = resolvedRef
+                    ? [resolvedRef, ...latest.models.filter((m) => !(m.provider === resolvedRef.provider && m.model === resolvedRef.model))]
                     : latest.models;
                   return {
                     rev: latest.rev,
                     executionMode: "model",
-                    ...(ref ? { models: reordered } : {}),
+                    ...(resolvedRef ? { models: reordered } : {}),
                   };
                 })
                   .then(
