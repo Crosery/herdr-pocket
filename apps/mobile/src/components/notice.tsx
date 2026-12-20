@@ -1,13 +1,31 @@
 /**
  * Something the assistant tells the person without being asked: an agent
- * finished, needs them, or a reminder is due. In the chat it reads as the
- * assistant talking — its sentence first — not as a system card.
+ * finished, needs them, or a reminder is due. Wave 2 notices render as natural
+ * prose + semantic status dot + tappable inline anchors + optional collapsible
+ * detail + human-only lightweight actions; legacy notices keep card parity.
  */
-import { memo, useMemo } from "react";
-import { Pressable, View } from "react-native";
+import { memo, useCallback, useMemo, useState } from "react";
+import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
+import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { router } from "expo-router";
-import type { AssistantItem, Notice } from "@herdr-pocket/protocol";
+import {
+  channelDisplayLabel,
+  type AssistantCollapsibleDetail,
+  type AssistantInlineAction,
+  type AssistantInlineAnchor,
+  type AssistantItem,
+  type Notice,
+} from "@herdr-pocket/protocol";
+import { ackIncident } from "../lib/assistant";
+import {
+  formatMobileDeliveredChannels,
+  isMobileInlineProseNotice,
+  parseMobileInlineMarkdownRuns,
+  resolveMobileDotColorKey,
+  resolveMobileNoticeAnchorStatus,
+  splitMobileProseWithAnchors,
+} from "../lib/assistantInlineProse";
 import { findAgent, useSettings } from "../lib/store";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { usePalette } from "../theme/theme";
@@ -66,7 +84,696 @@ function clock(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export const NoticeBubble = memo(function NoticeBubble({ item }: { item: AssistantItem }) {
+export const InlineAnchorStrip = memo(function InlineAnchorStrip({
+  anchors,
+  onSelectAnchor,
+}: {
+  anchors: readonly AssistantInlineAnchor[];
+  onSelectAnchor: (anchor: AssistantInlineAnchor) => void;
+}) {
+  const p = usePalette();
+  if (!anchors.length) return null;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      {anchors.map((a) => {
+        const dotColor = p[resolveMobileDotColorKey(a.status)];
+        const chPrefix =
+          a.channel &&
+          a.channel !== "app" &&
+          a.channel !== "system" &&
+          !a.label.includes(channelDisplayLabel(a.channel))
+            ? channelDisplayLabel(a.channel)
+            : null;
+        return (
+          <Pressable
+            key={a.id}
+            accessibilityRole="button"
+            accessibilityLabel={`${chPrefix ? `${chPrefix} ` : ""}${a.label}`}
+            onPress={() => onSelectAnchor(a)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 8,
+              backgroundColor: pressed ? p.surface3 : p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: a.status === "urgent" ? p.errorBorder : p.divider,
+              maxWidth: "100%",
+            })}
+          >
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor }} />
+            {chPrefix ? (
+              <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{chPrefix}</Text>
+            ) : null}
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {a.label}
+            </Text>
+            <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.faint} />
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+});
+
+function isMobileActionExecutable(
+  act: AssistantInlineAction,
+  opts: { hasAck: boolean; hasTaskHandler: boolean; hasPrefill: boolean },
+): boolean {
+  switch (act.kind) {
+    case "ack":
+      return opts.hasAck;
+    case "open_agent":
+      return Boolean(act.targetId);
+    case "open_task":
+      return opts.hasTaskHandler;
+    case "confirm_action":
+    case "reply_channel":
+      return opts.hasPrefill;
+    default:
+      return false;
+  }
+}
+
+export const MobileInlineExtras = memo(function MobileInlineExtras({
+  anchors,
+  collapsibleDetails,
+  actions,
+  incidentKey,
+  acknowledged,
+  onOpenAgent,
+  onOpenTask,
+  onPrefillReply,
+}: {
+  anchors?: readonly AssistantInlineAnchor[];
+  collapsibleDetails?: readonly AssistantCollapsibleDetail[];
+  actions?: readonly AssistantInlineAction[];
+  incidentKey?: string;
+  acknowledged?: boolean;
+  onOpenAgent?: (key: string) => void;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
+}) {
+  const p = usePalette();
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
+  const [acking, setAcking] = useState(false);
+  const [ackError, setAckError] = useState<string | null>(null);
+
+  const openTargetAgent = useCallback(
+    (key: string) => {
+      if (onOpenAgent) onOpenAgent(key);
+      else router.push({ pathname: "/agent/[key]", params: { key } });
+    },
+    [onOpenAgent],
+  );
+
+  const activateAnchor = useCallback(
+    (anchor: AssistantInlineAnchor) => {
+      if (anchor.targetKind === "agent" && anchor.targetId) {
+        openTargetAgent(anchor.targetId);
+        return;
+      }
+      if (anchor.targetKind === "task" && onOpenTask) {
+        onOpenTask(anchor.targetId);
+        return;
+      }
+      setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
+    },
+    [onOpenTask, openTargetAgent],
+  );
+
+  const visibleActions = useMemo<AssistantInlineAction[]>(() => {
+    const raw = actions ?? [];
+    const base = acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
+    return base.filter((a) =>
+      isMobileActionExecutable(a, {
+        hasAck: Boolean(a.targetId || incidentKey),
+        hasTaskHandler: Boolean(onOpenTask),
+        hasPrefill: Boolean(onPrefillReply),
+      }),
+    );
+  }, [acknowledged, actions, incidentKey, onOpenTask, onPrefillReply]);
+
+  const handleAction = useCallback(
+    async (act: AssistantInlineAction) => {
+      if (act.kind === "ack") {
+        const key = act.targetId || incidentKey;
+        if (!key || acking) return;
+        setAcking(true);
+        setAckError(null);
+        try {
+          const res = await ackIncident(key, "app");
+          if (!res.ok) setAckError(res.error || "确认失败，请点击重试");
+        } catch {
+          setAckError("确认失败，请点击重试");
+        } finally {
+          setAcking(false);
+        }
+        return;
+      }
+      if (act.kind === "open_agent" && act.targetId) {
+        openTargetAgent(act.targetId);
+        return;
+      }
+      if (act.kind === "open_task" && onOpenTask) {
+        onOpenTask(act.targetId);
+        return;
+      }
+      if (act.kind === "confirm_action" && onPrefillReply) {
+        onPrefillReply(`确认执行：${act.label}`);
+        return;
+      }
+      if (act.kind === "reply_channel" && onPrefillReply) {
+        const ch = act.channel ? channelDisplayLabel(act.channel) : "原渠道";
+        onPrefillReply(`帮我回复${ch}：`);
+      }
+    },
+    [acking, incidentKey, onOpenTask, onPrefillReply, openTargetAgent],
+  );
+
+  const hasAnchors = Boolean(anchors && anchors.length > 0);
+  const hasDetails = Boolean(collapsibleDetails && collapsibleDetails.length > 0);
+  if (!hasAnchors && !hasDetails && visibleActions.length === 0 && !peekAnchor && !acknowledged && !ackError) {
+    return null;
+  }
+
+  return (
+    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingTop: 2 }}>
+      {hasAnchors ? <InlineAnchorStrip anchors={anchors!} onSelectAnchor={activateAnchor} /> : null}
+
+      {peekAnchor ? (
+        <View
+          style={{
+            alignSelf: "stretch",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderLeftWidth: 2,
+            borderLeftColor: p.primary,
+            backgroundColor: p.surface2,
+            borderRadius: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {peekAnchor.label}
+            </Text>
+            <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
+              {peekAnchor.detail || (peekAnchor.targetId ? `原会话：${peekAnchor.targetId}` : "已定位原渠道上下文")}
+            </Text>
+          </View>
+          <Pressable accessibilityRole="button" accessibilityLabel="关闭来源预览" onPress={() => setPeekAnchor(null)} hitSlop={8}>
+            <MaterialCommunityIcons name="close" size={14} color={p.faint} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      {hasDetails ? (
+        <View style={{ alignSelf: "stretch", gap: 5 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: detailsOpen }}
+            onPress={() => setDetailsOpen((v) => !v)}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <MaterialCommunityIcons name={detailsOpen ? "chevron-down" : "chevron-right"} size={14} color={p.muted} />
+            <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {detailsOpen ? "收起明细" : `展开明细（${collapsibleDetails!.length} 项）`}
+            </Text>
+          </Pressable>
+          {detailsOpen ? (
+            <View
+              style={{
+                marginLeft: 4,
+                paddingLeft: 10,
+                paddingVertical: 4,
+                borderLeftWidth: 1.5,
+                borderLeftColor: p.divider,
+                gap: 5,
+              }}
+            >
+              {collapsibleDetails!.map((row) => {
+                const canJump =
+                  (row.targetKind === "agent" && Boolean(row.targetId)) ||
+                  (row.targetKind === "task" && Boolean(onOpenTask));
+                const rowContent = (
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: p[resolveMobileDotColorKey(row.status ?? "info")],
+                        marginTop: 6,
+                      }}
+                    />
+                    <Text style={{ flex: 1, color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
+                      <Text style={{ color: p.ink, fontFamily: fonts.bodySemi }}>{row.label} </Text>
+                      {row.summary}
+                    </Text>
+                    {canJump ? (
+                      <MaterialCommunityIcons name="arrow-top-right" size={13} color={p.faint} style={{ marginTop: 3 }} />
+                    ) : null}
+                  </View>
+                );
+                return canJump ? (
+                  <Pressable
+                    key={row.id}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (row.targetKind === "agent" && row.targetId) openTargetAgent(row.targetId);
+                      else if (row.targetKind === "task" && onOpenTask) onOpenTask(row.targetId);
+                    }}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
+                  >
+                    {rowContent}
+                  </Pressable>
+                ) : (
+                  <View key={row.id}>{rowContent}</View>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {visibleActions.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 2 }}>
+          {visibleActions.map((act) => (
+            <Pressable
+              key={act.id}
+              accessibilityRole="button"
+              disabled={act.kind === "ack" && acking}
+              onPress={() => void handleAction(act)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 11,
+                paddingVertical: 6,
+                borderRadius: 9,
+                backgroundColor: act.primary ? (pressed ? p.primaryPressed : p.primary) : pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: act.primary ? p.primary : p.divider,
+              })}
+            >
+              {act.kind === "ack" ? (
+                <MaterialCommunityIcons name="check" size={13} color={act.primary ? p.onPrimary : p.ink} />
+              ) : null}
+              <Text style={{ color: act.primary ? p.onPrimary : p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+                {act.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
+      {ackError ? (
+        <Text style={{ color: p.error, fontSize: 12, fontFamily: fonts.bodySemi }}>{ackError}</Text>
+      ) : null}
+
+      {acknowledged ? (
+        <Text style={{ color: p.mint, fontSize: 11, fontFamily: fonts.bodySemi }}>已收到，后续提醒已停止</Text>
+      ) : null}
+    </View>
+  );
+});
+
+const InlineProseNoticeView = memo(function InlineProseNoticeView({
+  item,
+  notice,
+  onOpenTask,
+  onPrefillReply,
+}: {
+  item: AssistantItem;
+  notice: Notice;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
+}) {
+  const p = usePalette();
+  const scale = useSettings((s) => s.textScale);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
+  const [acking, setAcking] = useState(false);
+  const [ackError, setAckError] = useState<string | null>(null);
+
+  const leadStatus = useMemo(() => resolveMobileNoticeAnchorStatus(notice), [notice]);
+  const leadDotColor = p[resolveMobileDotColorKey(leadStatus)];
+
+  const anchors = useMemo<AssistantInlineAnchor[]>(() => {
+    if (notice.anchors?.length) return notice.anchors;
+    const out: AssistantInlineAnchor[] = [];
+    if (notice.origin && notice.origin.channel !== "app" && notice.origin.channel !== "system") {
+      out.push({
+        id: "origin",
+        channel: notice.origin.channel,
+        label: notice.origin.sender
+          ? `${channelDisplayLabel(notice.origin.channel)} · ${notice.origin.sender}`
+          : channelDisplayLabel(notice.origin.channel),
+        status: leadStatus,
+        targetKind: notice.origin.threadId ? "channel_thread" : "none",
+        targetId: notice.origin.threadId,
+      });
+    }
+    if (notice.agent) {
+      out.push({
+        id: "agent",
+        channel: "terminal",
+        label: notice.title.split("·")[0]?.trim() || notice.agent,
+        status: leadStatus,
+        targetKind: "agent",
+        targetId: notice.agent,
+      });
+    } else if (notice.taskId) {
+      out.push({
+        id: "task",
+        label: notice.title.split("·")[0]?.trim() || notice.title,
+        status: leadStatus,
+        targetKind: "task",
+        targetId: notice.taskId,
+      });
+    }
+    return out;
+  }, [leadStatus, notice.agent, notice.anchors, notice.origin, notice.taskId, notice.title]);
+
+  const proseRuns = useMemo(() => {
+    const raw = notice.body || notice.title;
+    const { segments } = splitMobileProseWithAnchors(raw, anchors);
+    const merged = segments
+      .map((s) => (s.kind === "anchor" && s.anchor ? `「${s.anchor.label}」` : s.text ?? ""))
+      .join("")
+      .trim();
+    return parseMobileInlineMarkdownRuns(merged);
+  }, [anchors, notice.body, notice.title]);
+
+  const detailRows = useMemo<AssistantCollapsibleDetail[]>(() => {
+    if (notice.collapsibleDetails?.length) return notice.collapsibleDetails;
+    if (!notice.details?.trim()) return [];
+    return notice.details
+      .split("\n")
+      .map((line) => line.replace(/^[-*•]\s+/, "").trim())
+      .filter(Boolean)
+      .map((line, idx) => ({
+        id: `d_${idx}`,
+        label: `要点 ${idx + 1}`,
+        status: leadStatus,
+        summary: line,
+      }));
+  }, [leadStatus, notice.collapsibleDetails, notice.details]);
+
+  const visibleActions = useMemo<AssistantInlineAction[]>(() => {
+    const raw = notice.actions ?? [];
+    const base = notice.acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
+    return base.filter((a) =>
+      isMobileActionExecutable(a, {
+        hasAck: Boolean(a.targetId || notice.incidentKey || notice.dedupKey || notice.id),
+        hasTaskHandler: Boolean(onOpenTask),
+        hasPrefill: Boolean(onPrefillReply),
+      }),
+    );
+  }, [notice.acknowledged, notice.actions, notice.dedupKey, notice.id, notice.incidentKey, onOpenTask, onPrefillReply]);
+
+  const activateAnchor = useCallback(
+    (anchor: AssistantInlineAnchor) => {
+      if (anchor.targetKind === "agent" && anchor.targetId) {
+        router.push({ pathname: "/agent/[key]", params: { key: anchor.targetId } });
+        return;
+      }
+      if (anchor.targetKind === "task" && onOpenTask) {
+        onOpenTask(anchor.targetId);
+        return;
+      }
+      setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
+    },
+    [onOpenTask],
+  );
+
+  const handleAction = useCallback(
+    async (act: AssistantInlineAction) => {
+      if (act.kind === "ack") {
+        const key = act.targetId || notice.incidentKey || notice.dedupKey || notice.id;
+        if (!key || acking) return;
+        setAcking(true);
+        setAckError(null);
+        try {
+          const res = await ackIncident(key, "app");
+          if (!res.ok) setAckError(res.error || "确认失败，请点击重试");
+        } catch {
+          setAckError("确认失败，请点击重试");
+        } finally {
+          setAcking(false);
+        }
+        return;
+      }
+      if (act.kind === "open_agent" && act.targetId) {
+        router.push({ pathname: "/agent/[key]", params: { key: act.targetId } });
+        return;
+      }
+      if (act.kind === "open_task" && onOpenTask) {
+        onOpenTask(act.targetId);
+        return;
+      }
+      if (act.kind === "confirm_action" && onPrefillReply) {
+        onPrefillReply(`确认执行：${act.label}`);
+        return;
+      }
+      if (act.kind === "reply_channel" && onPrefillReply) {
+        const ch = act.channel ? channelDisplayLabel(act.channel) : "原渠道";
+        onPrefillReply(`帮我回复${ch}：`);
+      }
+    },
+    [acking, notice.dedupKey, notice.id, notice.incidentKey, onOpenTask, onPrefillReply],
+  );
+
+  const deliveredLabel = useMemo(
+    () => formatMobileDeliveredChannels(notice.deliveredChannels ?? notice.origin?.deliveredChannels),
+    [notice.deliveredChannels, notice.origin?.deliveredChannels],
+  );
+
+  return (
+    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingHorizontal: 2, paddingVertical: 2, opacity: notice.acknowledged ? 0.86 : 1 }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        <View
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 4,
+            backgroundColor: leadDotColor,
+            opacity: notice.acknowledged ? 0.45 : 1,
+            marginTop: 8,
+          }}
+        />
+        <Text style={{ flex: 1, color: p.ink, fontSize: 15 * scale, lineHeight: 22.5 * scale, fontFamily: fonts.body }}>
+          {proseRuns.map((run, idx) => {
+            if (run.kind === "bold") {
+              return (
+                <Text key={idx} style={{ fontFamily: fonts.bodyBold, color: p.ink }}>
+                  {run.text}
+                </Text>
+              );
+            }
+            if (run.kind === "code") {
+              return (
+                <Text key={idx} style={{ fontFamily: fonts.mono, backgroundColor: p.surface2, color: p.ink }}>
+                  {` ${run.text} `}
+                </Text>
+              );
+            }
+            if (run.kind === "italic") {
+              return (
+                <Text key={idx} style={{ fontStyle: "italic" }}>
+                  {run.text}
+                </Text>
+              );
+            }
+            return <Text key={idx}>{run.text}</Text>;
+          })}
+        </Text>
+      </View>
+
+      {anchors.length > 0 ? <InlineAnchorStrip anchors={anchors} onSelectAnchor={activateAnchor} /> : null}
+
+      {peekAnchor ? (
+        <View
+          style={{
+            alignSelf: "stretch",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderLeftWidth: 2,
+            borderLeftColor: p.primary,
+            backgroundColor: p.surface2,
+            borderRadius: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {peekAnchor.label}
+            </Text>
+            <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
+              {peekAnchor.detail || (peekAnchor.targetId ? `原会话：${peekAnchor.targetId}` : "已定位原渠道上下文")}
+            </Text>
+          </View>
+          <Pressable accessibilityRole="button" accessibilityLabel="关闭来源预览" onPress={() => setPeekAnchor(null)} hitSlop={8}>
+            <MaterialCommunityIcons name="close" size={14} color={p.faint} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      {detailRows.length > 0 ? (
+        <View style={{ alignSelf: "stretch", gap: 5 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: detailsOpen }}
+            onPress={() => setDetailsOpen((v) => !v)}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <MaterialCommunityIcons name={detailsOpen ? "chevron-down" : "chevron-right"} size={14} color={p.muted} />
+            <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {detailsOpen ? "收起明细" : `展开明细（${detailRows.length} 项）`}
+            </Text>
+          </Pressable>
+          {detailsOpen ? (
+            <View
+              style={{
+                marginLeft: 4,
+                paddingLeft: 10,
+                paddingVertical: 4,
+                borderLeftWidth: 1.5,
+                borderLeftColor: p.divider,
+                gap: 5,
+              }}
+            >
+              {detailRows.map((row) => {
+                const canJump =
+                  (row.targetKind === "agent" && Boolean(row.targetId)) ||
+                  (row.targetKind === "task" && Boolean(onOpenTask));
+                const rowBody = (
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: p[resolveMobileDotColorKey(row.status ?? leadStatus)],
+                        marginTop: 6,
+                      }}
+                    />
+                    <Text style={{ flex: 1, color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
+                      <Text style={{ color: p.ink, fontFamily: fonts.bodySemi }}>{row.label} </Text>
+                      {row.summary}
+                    </Text>
+                    {canJump ? (
+                      <MaterialCommunityIcons name="arrow-top-right" size={13} color={p.faint} style={{ marginTop: 3 }} />
+                    ) : null}
+                  </View>
+                );
+                return canJump ? (
+                  <Pressable
+                    key={row.id}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (row.targetKind === "agent" && row.targetId) {
+                        router.push({ pathname: "/agent/[key]", params: { key: row.targetId } });
+                      } else if (row.targetKind === "task" && onOpenTask) {
+                        onOpenTask(row.targetId);
+                      }
+                    }}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
+                  >
+                    {rowBody}
+                  </Pressable>
+                ) : (
+                  <View key={row.id}>{rowBody}</View>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {visibleActions.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 2 }}>
+          {visibleActions.map((act) => (
+            <Pressable
+              key={act.id}
+              accessibilityRole="button"
+              disabled={act.kind === "ack" && acking}
+              onPress={() => void handleAction(act)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 11,
+                paddingVertical: 6,
+                borderRadius: 9,
+                backgroundColor: act.primary ? (pressed ? p.primaryPressed : p.primary) : pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: act.primary ? p.primary : p.divider,
+              })}
+            >
+              {act.kind === "ack" ? (
+                <MaterialCommunityIcons name="check" size={13} color={act.primary ? p.onPrimary : p.ink} />
+              ) : null}
+              <Text
+                style={{
+                  color: act.primary ? p.onPrimary : p.ink,
+                  fontSize: 12.5,
+                  fontFamily: fonts.bodySemi,
+                }}
+              >
+                {act.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
+      {ackError ? (
+        <Text style={{ color: p.error, fontSize: 12, fontFamily: fonts.bodySemi }}>{ackError}</Text>
+      ) : null}
+
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
+        {deliveredLabel ? <Text style={{ color: p.faint, fontSize: 11 }}>{deliveredLabel}</Text> : null}
+        {notice.acknowledged ? (
+          <Text style={{ color: p.mint, fontSize: 11, fontFamily: fonts.bodySemi }}>已收到，后续提醒已停止</Text>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+export const NoticeBubble = memo(function NoticeBubble({
+  item,
+  onOpenTask,
+  onPrefillReply,
+}: {
+  item: AssistantItem;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
+}) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = useMemo(() => {
@@ -74,14 +781,16 @@ export const NoticeBubble = memo(function NoticeBubble({ item }: { item: Assista
     return { ...md, body: { ...md.body, color: p.muted }, paragraph: { marginTop: 0, marginBottom: 4 } };
   }, [p, scale]);
   const n = item.notice!;
+
+  if (isMobileInlineProseNotice(n)) {
+    return <InlineProseNoticeView item={item} notice={n} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />;
+  }
+
   const look = noticeLook(n, p);
   const agent = n.agent ? findAgent(n.agent) : undefined;
-  // Shown in full: details are at most 300 characters, and folding them read as broken.
   const details = n.details?.trim();
 
   return (
-    // A set width, not maxWidth: sized to its content, the card measured wrapped list
-    // lines as one line each and the text ran out under it.
     <View style={{ alignSelf: "flex-start", width: "92%", gap: 4 }}>
       <View style={{ backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm, gap: 7 }}>
         <View style={{ alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: look.bg, borderRadius: radius.pill, paddingLeft: 7, paddingRight: 10, paddingVertical: 3 }}>

@@ -16,15 +16,20 @@ import {
   ACP_ZERO_STATE_CACHE_TTL_MS,
   ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
   ASSISTANT_MEMORY_LIMITS,
+  CHANNEL_COALESCE_WINDOW_MS,
   HERDR_COMMANDS,
+  INLINE_PROSE_DETAIL_MAX_ITEMS,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   buildAutoFailoverCandidates,
+  channelDisplayLabel,
   formatUserModelDisplayName,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
+  normalizeOriginChannel,
+  normalizeReachoutChannel,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
@@ -32,8 +37,18 @@ import {
   normalizeTeaHouseEnabled,
   noticeIdentity,
   sanitizeAssistantBusyLabel,
+  sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
+  verdictToAnchorStatus,
   type AcpHarnessInfoView,
+  type AssistantCollapsibleDetail,
+  type AssistantInlineAction,
+  type AssistantInlineAnchor,
+  type AssistantOrigin,
+  type AssistantOriginChannel,
+  type AssistantOriginChatType,
+  type AssistantReachoutChannel,
+  type AssistantTriageTier,
   type ActionChainDiscoveredModel,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
@@ -149,6 +164,52 @@ import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemet
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
 import { createAcpBackedLlm } from "./acpLlmBridge.ts";
 import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
+import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
+import {
+  ACK_INCIDENT_TOOL_NAME,
+  CHANNEL_REPLY_TOOL_MAP,
+  NOTIFY_OWNER_TOOL_NAME,
+  SEARCH_TOOLS_TOOL_NAME,
+  resolveLazyChannelToolDefs,
+  searchLazyChannelTools,
+} from "./channelTools.ts";
+import {
+  SingleOutboundGateway,
+  isStructuralGroupThreadId,
+  redactOutboundSecrets,
+  type OutboundAuditEntry,
+  type OutboundChannelAdapter,
+  type OutboundChannelAdapterMap,
+  type OutboundDispatchResult,
+  type OutboundGatewayLedgerSnapshot,
+} from "./outboundGateway.ts";
+import {
+  buildTriagePromptDirective,
+  classifyTriageEvent,
+  extractUrgencySignals,
+  type TriageAssessment,
+} from "./triagePolicy.ts";
+
+const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
+
+function inferReplyChatType(
+  toolName: string,
+  input: Record<string, unknown>,
+  threadId: string | undefined,
+  origin: AssistantOrigin | undefined,
+  targetChannel: "wechat" | "feishu" | "qq",
+): "dm" | "group" {
+  // Security-first priority: structural group indicators ALWAYS take precedence over
+  // caller-supplied chatType="dm" or isGroup=false (callers may never downgrade a group ID).
+  if (toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group) return "group";
+  if (isStructuralGroupThreadId(threadId)) return "group";
+  if (input.chatType === "group" || input.isGroup === true) return "group";
+  if (origin && origin.channel === targetChannel && origin.chatType === "group") {
+    return "group";
+  }
+  if (input.chatType === "dm" || input.isGroup === false) return "dm";
+  return "dm";
+}
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -314,6 +375,12 @@ export interface AssistantOptions {
   wakesPerDay?: number;
   /** History before this is not given to the model; tests set 0. */
   promptEpoch?: number;
+  /** Optional outbound reachout adapters (phone_push, desktop_notify, feishu, wechat, qq, agents). */
+  outboundAdapters?: OutboundChannelAdapterMap;
+  /** Burst coalescing window (ms) for `ingestChannelMessage`; defaults to CHANNEL_COALESCE_WINDOW_MS (450ms). */
+  coalesceWindowMs?: number;
+  /** Optional quiet-hours range for non-urgent outbound reachouts (Tier 2 urgent breaks through safely). */
+  quietHours?: { startHour: number; endHour: number };
   now?: () => number;
 }
 
@@ -367,6 +434,12 @@ interface Turn {
   browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
   /** Optional per-turn abort signal for immediate mid-turn stop / steer cancellation. */
   signal?: AbortSignal;
+  /** First-class origin metadata for channel-originated turns. */
+  origin?: AssistantOrigin;
+  /** Autonomous-first 3-tier triage assessment for this turn. */
+  triage?: TriageAssessment;
+  /** Lazily unlocked Stage-2 channel tools discovered via `search_tools` during this turn. */
+  unlockedChannelTools?: Set<string>;
 }
 
 /** Per-turn memory prompt injection snapshot kept local to `run()` to avoid concurrent foreground/background races. */
@@ -992,6 +1065,8 @@ export class Assistant {
     { snapshot: BackgroundGoalSnapshot; abort: AbortController; steering: string[] }
   >();
   private readonly recentGoals: BackgroundGoalSnapshot[] = [];
+  private readonly outboundGateway: SingleOutboundGateway;
+  private readonly channelCoalescer: ChannelIngressCoalescer<string>;
   private closed = false;
   name: string;
 
@@ -1012,6 +1087,126 @@ export class Assistant {
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
     this.reminders = this.store.listReminders<Reminder>();
+    this.channelCoalescer = new ChannelIngressCoalescer<string>({
+      windowMs: opts.coalesceWindowMs ?? CHANNEL_COALESCE_WINDOW_MS,
+      now: () => this.now(),
+    });
+    const persistedLedger = this.store.getSetting(SETTING_OUTBOUND_GATEWAY_LEDGER) as
+      | OutboundGatewayLedgerSnapshot
+      | undefined;
+    const deliveredSinkNoticeIds = new Set<string>();
+    const rememberSinkDispatched = (noticeId: string) => {
+      deliveredSinkNoticeIds.add(noticeId);
+      while (deliveredSinkNoticeIds.size > 256) {
+        const oldest = deliveredSinkNoticeIds.values().next().value;
+        if (oldest) deliveredSinkNoticeIds.delete(oldest);
+        else break;
+      }
+    };
+    this.outboundGateway = new SingleOutboundGateway({
+      now: () => this.now(),
+      quietHours: opts.quietHours,
+      initialLedger: persistedLedger ?? null,
+      onPersistLedger: (snapshot) => {
+        this.store.putSetting(SETTING_OUTBOUND_GATEWAY_LEDGER, snapshot);
+      },
+      getBoundChannels: () => this.boundReachoutChannels(),
+      adapters: {
+        phone_push: async (payload) => {
+          if (payload.notice) {
+            if (!deliveredSinkNoticeIds.has(payload.notice.id)) {
+              rememberSinkDispatched(payload.notice.id);
+              for (const s of this.sinks) s(payload.notice);
+              for (const v of this.voices) v.notice(payload.notice);
+            }
+          }
+          return { ok: true };
+        },
+        desktop_notify: async (payload) => {
+          if (payload.notice) {
+            if (!deliveredSinkNoticeIds.has(payload.notice.id)) {
+              rememberSinkDispatched(payload.notice.id);
+              for (const s of this.sinks) s(payload.notice);
+            }
+            this.event({
+              kind: "assistant.desktop_notify",
+              msg: `desktop notify: ${payload.title}`,
+              data: {
+                incidentKey: payload.incidentKey,
+                noticeId: payload.notice.id,
+                urgency: payload.urgency,
+                sinks: this.sinks.size,
+              },
+            });
+          }
+          return { ok: true };
+        },
+        ...(opts.outboundAdapters ?? {}),
+      },
+      onEmitTimelineNotice: (notice) => {
+        this.store.putNotice(notice.id, notice.ts, notice);
+        this.put({
+          id: `item-${notice.id}`,
+          ts: notice.ts,
+          role: "notice",
+          text: [notice.body, notice.details].filter(Boolean).join("\n"),
+          notice,
+          ...(notice.origin ? { origin: notice.origin } : {}),
+          ...(notice.triageTier !== undefined ? { triageTier: notice.triageTier } : {}),
+          ...(notice.anchors?.length ? { anchors: notice.anchors } : {}),
+          ...(notice.collapsibleDetails?.length ? { collapsibleDetails: notice.collapsibleDetails } : {}),
+          ...(notice.actions?.length ? { actions: notice.actions } : {}),
+          ...(notice.incidentKey ? { incidentKey: notice.incidentKey } : {}),
+        });
+        this.event({
+          kind: "notice",
+          msg: `outbound(${notice.urgent ? "urgent" : "normal"}): ${notice.title} — ${clip(notice.body, 120)}`,
+          data: {
+            incidentKey: notice.incidentKey,
+            triageTier: notice.triageTier,
+            channels: notice.deliveredChannels?.join(",") || undefined,
+          },
+        });
+        this.boardChanged();
+      },
+      onMirrorTimelineItem: (mirrored) => {
+        this.put(mirrored);
+      },
+      onUpdateNoticeAck: (incidentKey, ack) => {
+        for (const it of this.items) {
+          const matchesNotice = Boolean(
+            it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey),
+          );
+          const matchesOrdinaryItem = !it.notice && it.incidentKey === incidentKey;
+          if (matchesNotice && it.notice) {
+            const updatedNotice: Notice = {
+              ...it.notice,
+              acknowledged: true,
+              acknowledgedAt: ack.acknowledgedAt,
+              acknowledgedBy: ack.acknowledgedBy,
+            };
+            this.store.putNotice(updatedNotice.id, updatedNotice.ts, updatedNotice);
+            this.put({
+              ...it,
+              notice: updatedNotice,
+              acknowledged: true,
+              acknowledgedAt: ack.acknowledgedAt,
+              acknowledgedBy: ack.acknowledgedBy,
+            });
+          } else if (matchesOrdinaryItem) {
+            this.put({
+              ...it,
+              acknowledged: true,
+              acknowledgedAt: ack.acknowledgedAt,
+              acknowledgedBy: ack.acknowledgedBy,
+            });
+          }
+        }
+      },
+      onLog: (level, msg, data) => {
+        this.event({ kind: "assistant.outbound", level, msg, ...(data ? { data } : {}) });
+      },
+    });
     this.loadWakeFingerprints();
     this.loadNoticeDedupState();
     // An action left pending across a restart is no longer what the person saw.
@@ -1434,10 +1629,44 @@ export class Assistant {
       entry.abort.abort();
     }
     this.activeGoals.clear();
+    this.channelCoalescer.close();
+    this.outboundGateway.close();
     this.telemetryTree.flushAll("assistant_close");
     clearInterval(this.reminderTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
+  }
+
+  /** Registers an outbound delivery adapter on the Single Outbound Gateway (e.g., Feishu, WeChat, QQ). */
+  registerOutboundAdapter(channel: AssistantReachoutChannel, adapter: OutboundChannelAdapter): void {
+    this.outboundGateway.registerAdapter(channel, adapter);
+  }
+
+  /** Marks an incident acknowledged (Ack-Stop) from any client or channel, halting follow-up escalations. */
+  acknowledgeIncident(
+    incidentKey: string,
+    meta: { channel?: AssistantOriginChannel; actor?: string } = {},
+  ): { acknowledged: boolean; stoppedTimers: number; incidentKey: string } {
+    return this.outboundGateway.acknowledge(incidentKey, {
+      channel: meta.channel ?? "app",
+      actor: meta.actor,
+    });
+  }
+
+  /** Returns the audited outbound gateway dispatch log (for telemetry and verification). */
+  getOutboundAuditLog(): readonly OutboundAuditEntry[] {
+    return this.outboundGateway.getAuditLog();
+  }
+
+  /** Returns currently bound reachout channels derived from enabled social connectors. */
+  boundReachoutChannels(): AssistantReachoutChannel[] {
+    const out = new Set<AssistantReachoutChannel>(["phone_push", "desktop_notify"]);
+    for (const c of this.connectors) {
+      if (!c.enabled) continue;
+      const ch = normalizeReachoutChannel(c.kind);
+      if (ch) out.add(ch);
+    }
+    return [...out];
   }
 
   private now(): number {
@@ -2521,12 +2750,23 @@ export class Assistant {
       this.stopActiveTurn("user_steered");
     }
     this.queuedTurnCancelled = false;
+    this.outboundGateway.acknowledgeFromOwnerActivity({
+      channel: "app",
+      actor: from?.name,
+      text,
+    });
     const item = this.put({
       id: newId("u"),
       ts: this.now(),
       role: "user",
       text: text.slice(0, 4000),
       via: "text",
+      origin: {
+        channel: "app",
+        chatType: "dm",
+        ...(from?.name ? { sender: from.name } : {}),
+        direction: "inbound",
+      },
       ...(sourceDevice ? { sourceDevice } : {}),
     });
     if (from) this.askers.push(from.name);
@@ -2535,15 +2775,136 @@ export class Assistant {
   }
 
   /**
-   * Bidirectional IM channel turn (e.g. Feishu / Lark): appends the user message to the shared
-   * thread so desktop & mobile stay in sync, serializes on `this.chain`, and resolves with the
-   * final displayable reply text to send back to the originating IM chat.
+   * High-concurrency channel ingress pipeline with 450ms same-conversation burst coalescing,
+   * per-conversation serial lock, first-class origin metadata, autonomous-first 3-tier triage,
+   * and cross-channel Ack-Stop.
+   */
+  async ingestChannelMessage(req: {
+    text: string;
+    origin: AssistantOrigin;
+    senderRole?: "owner" | "external" | "system";
+    isMentioned?: boolean;
+    coalesceWindowMs?: number;
+    flushImmediately?: boolean;
+  }): Promise<{
+    handled: boolean;
+    suppressed: boolean;
+    coalescedParts: number;
+    triage: TriageAssessment;
+    reply: string;
+    ackedIncidents: string[];
+  }> {
+    const cleanOrigin = sanitizeAssistantOrigin(req.origin) ?? {
+      channel: normalizeOriginChannel(req.origin.channel),
+      chatType: req.origin.chatType ?? "dm",
+    };
+    const urgencySignals = extractUrgencySignals(req.text, cleanOrigin);
+    const enrichedOrigin: AssistantOrigin = {
+      ...cleanOrigin,
+      direction: "inbound",
+      ...(urgencySignals.length > 0 ? { urgencySignals } : {}),
+    };
+
+    const ackedIncidents =
+      req.senderRole === "owner"
+        ? this.outboundGateway.acknowledgeFromOwnerActivity({
+            channel: enrichedOrigin.channel,
+            actor: enrichedOrigin.sender,
+            threadId: enrichedOrigin.threadId,
+            text: req.text,
+          })
+        : [];
+
+    const initialTriage = classifyTriageEvent({
+      text: req.text,
+      origin: enrichedOrigin,
+      isMentioned: req.isMentioned,
+      boundChannels: this.outboundGateway.availableChannels(),
+    });
+
+    // Tier 0 quiet group chatter (not mentioned, no urgency signals) -> silent autonomous drop, 0 disturbance.
+    if (initialTriage.tier === 0 && initialTriage.suppressQuietly && enrichedOrigin.chatType === "group" && !req.isMentioned) {
+      return {
+        handled: false,
+        suppressed: true,
+        coalescedParts: 1,
+        triage: initialTriage,
+        reply: "",
+        ackedIncidents,
+      };
+    }
+
+    const batch = await this.channelCoalescer.enqueue(
+      {
+        text: req.text,
+        origin: enrichedOrigin,
+        coalesceWindowMs: req.coalesceWindowMs,
+        flushImmediately: req.flushImmediately ?? initialTriage.tier === 2,
+        handlerKey: "ingest_channel_message",
+      },
+      async (merged) => {
+        const mergedTriage = classifyTriageEvent({
+          text: merged.text,
+          origin: merged.origin,
+          isMentioned: req.isMentioned,
+          boundChannels: this.outboundGateway.availableChannels(),
+        });
+        if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
+          return "";
+        }
+        return this.askFromChannel({
+          channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
+          senderLabel: merged.origin.sender || merged.origin.senderId,
+          text: merged.text,
+          connectorId: merged.origin.connectorId,
+          origin: merged.origin,
+          triage: mergedTriage,
+          senderRole: req.senderRole,
+        });
+      },
+    );
+
+    if (!batch) {
+      return {
+        handled: false,
+        suppressed: true,
+        coalescedParts: 0,
+        triage: initialTriage,
+        reply: "",
+        ackedIncidents,
+      };
+    }
+
+    const finalTriage = classifyTriageEvent({
+      text: batch.text,
+      origin: batch.origin,
+      isMentioned: req.isMentioned,
+      boundChannels: this.outboundGateway.availableChannels(),
+    });
+
+    return {
+      handled: Boolean(batch.result),
+      suppressed: !batch.result,
+      coalescedParts: batch.parts,
+      triage: finalTriage,
+      reply: batch.result ?? "",
+      ackedIncidents,
+    };
+  }
+
+  /**
+   * Bidirectional IM channel turn (e.g. Feishu / Lark / WeChat / QQ): appends the user message to
+   * the shared thread with first-class origin metadata so desktop & mobile stay in sync, serializes
+   * on `this.chain`, and resolves with the final displayable reply text to send back to the originating IM chat.
    */
   async askFromChannel(req: {
     channel: string;
     senderLabel?: string;
     text: string;
     connectorId?: string;
+    origin?: Partial<AssistantOrigin>;
+    triage?: TriageAssessment;
+    senderRole?: "owner" | "external" | "system";
   }): Promise<string> {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
@@ -2553,12 +2914,46 @@ export class Assistant {
       this.stopActiveTurn("user_steered");
     }
     const label = req.channel.trim() || "社交账号";
+    const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
+    const extractedSignals = extractUrgencySignals(clean, req.origin ? { channel: resolvedChannel, chatType: req.origin.chatType ?? "dm", ...req.origin } : undefined);
+    const turnOrigin: AssistantOrigin = sanitizeAssistantOrigin({
+      ...req.origin,
+      channel: resolvedChannel,
+      chatType: req.origin?.chatType ?? "dm",
+      sender: req.origin?.sender ?? req.senderLabel,
+      connectorId: req.origin?.connectorId ?? req.connectorId,
+      channelLabel: req.origin?.channelLabel ?? label,
+      direction: "inbound",
+      ...(extractedSignals.length > 0 ? { urgencySignals: extractedSignals } : {}),
+    }) ?? {
+      channel: resolvedChannel,
+      chatType: "dm",
+      channelLabel: label,
+      direction: "inbound",
+    };
+    const turnTriage =
+      req.triage ??
+      classifyTriageEvent({
+        text: clean,
+        origin: turnOrigin,
+        boundChannels: this.outboundGateway.availableChannels(),
+      });
+    if (req.senderRole === "owner") {
+      this.outboundGateway.acknowledgeFromOwnerActivity({
+        channel: turnOrigin.channel,
+        actor: turnOrigin.sender,
+        threadId: turnOrigin.threadId,
+        text: clean,
+      });
+    }
     this.put({
       id: newId("u"),
       ts: this.now(),
       role: "user",
       text: `[${label}] ${clean}`,
       via: "text",
+      origin: turnOrigin,
+      triageTier: turnTriage.tier,
     });
     const runTurn = async (): Promise<string> => {
       if (this.closed) return "";
@@ -2570,7 +2965,7 @@ export class Assistant {
         if (this.clearSeq !== turnClearSeq) return "";
         if (!zeroStateAcp) {
           const errReply = "我还没接上模型或本地助手，现在回不了话。请先在桌面端或手机端的助理设置里配好模型。";
-          this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text" });
+          this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text", origin: { ...turnOrigin, direction: "outbound_reply" } });
           return errReply;
         }
       }
@@ -2584,6 +2979,13 @@ export class Assistant {
       this.setBusy(true, `${label}消息`);
       const t0 = Date.now();
       const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
+      const replyOrigin: AssistantOrigin = {
+        ...turnOrigin,
+        direction: "outbound_reply",
+        ...(turnOrigin.channel === "wechat" || turnOrigin.channel === "feishu" || turnOrigin.channel === "qq"
+          ? { deliveredChannels: [turnOrigin.channel] }
+          : {}),
+      };
       try {
         const bgReply = this.tryHandleBackgroundGoalRouting(clean, who, draftId);
         if (bgReply !== null) {
@@ -2593,6 +2995,8 @@ export class Assistant {
           occasion: "text",
           reportBusy: true,
           signal: controller.signal,
+          origin: turnOrigin,
+          triage: turnTriage,
           sourceContext: {
             kind: "chat",
             excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
@@ -2611,6 +3015,8 @@ export class Assistant {
               ...(meta?.traceSteps?.length ? { traceSteps: meta.traceSteps } : {}),
               ...(meta?.streaming !== undefined ? { streaming: meta.streaming } : {}),
               via: "text",
+              origin: replyOrigin,
+              triageTier: turnTriage.tier,
             });
           },
         });
@@ -2631,6 +3037,8 @@ export class Assistant {
           ...(run.traceSteps.length ? { traceSteps: run.traceSteps } : {}),
           streaming: false,
           via: "text",
+          origin: replyOrigin,
+          triageTier: turnTriage.tier,
         });
         this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
         this.event({
@@ -3260,6 +3668,10 @@ export class Assistant {
       browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
       /** Optional explicit ACP session key override (isolates background wakes/reminders from `assistant:main`). */
       acpSessionKey?: string;
+      /** First-class origin metadata for channel-originated turns. */
+      origin?: AssistantOrigin;
+      /** Autonomous-first 3-tier triage assessment for this turn. */
+      triage?: TriageAssessment;
     },
   ): Promise<{
     text: string;
@@ -3397,6 +3809,9 @@ export class Assistant {
       isBackgroundTask,
       requiresIsolatedBrowserOpen,
       browserSpaces: opts.browserSpaces ?? new Map(),
+      unlockedChannelTools: new Set<string>(),
+      ...(opts.origin ? { origin: opts.origin } : {}),
+      ...(opts.triage ? { triage: opts.triage } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(goalId ? { goalId } : {}),
       ...(liveSourceDevice ? { sourceDevice: liveSourceDevice } : {}),
@@ -3404,20 +3819,45 @@ export class Assistant {
     const goalPromptBlock = goalLedger
       ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作；看截图估算画面位置点击/拖拽时务必附带 coordSpace="norm1000"（0..1000 比例坐标）避免点出视口外；游戏移动/蓄力可用 press(keys/holdMs) 与 drag(button/steps/durationMs)；遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
       : "";
+    const boundChannelsForTurn = this.outboundGateway.availableChannels();
+    const triagePromptBlock =
+      opts.occasion === "text" && (opts.origin || opts.triage || boundChannelsForTurn.length > 2)
+        ? buildTriagePromptDirective({
+            origin: opts.origin,
+            assessment: opts.triage,
+            boundSocialChannels: boundChannelsForTurn.filter(
+              (c) => c !== "phone_push" && c !== "desktop_notify" && c !== "agents",
+            ),
+          })
+        : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const { block: memoryPromptBlock, memoryContext } = this.buildUserMemoryPrompt(currentUserQuery, recordRecall, opts.occasion);
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
       senderDevicePromptBlock +
+      triagePromptBlock +
       memoryPromptBlock +
       pluginPromptHints(plugins, { actionChainEnabled }) +
       goalPromptBlock;
-    const allTools = [
-      ...filterBuiltinToolsByPlugins(TOOLS, plugins),
-      ...pluginToolDefs(plugins, webhooks, { actionChainEnabled }),
-    ];
-    const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
+    const resolveCurrentTools = (): ToolDef[] => {
+      const lazyChannelTools =
+        opts.occasion === "woken"
+          ? []
+          : resolveLazyChannelToolDefs({
+              origin: turn.origin,
+              boundChannels: boundChannelsForTurn,
+              unlockedToolNames: turn.unlockedChannelTools,
+              hasActiveIncidents: this.outboundGateway.activeIncidentKeys().length > 0,
+            });
+      const combined = [
+        ...filterBuiltinToolsByPlugins(TOOLS, plugins),
+        ...pluginToolDefs(plugins, webhooks, { actionChainEnabled }),
+        ...lazyChannelTools,
+      ];
+      return opts.allow ? combined.filter((t) => opts.allow!.has(t.name)) : combined;
+    };
+    const tools = resolveCurrentTools();
     let rounds = resolveTurnRoundBudget({
       occasion: opts.occasion,
       explicitMaxRounds: opts.maxRounds,
@@ -3576,7 +4016,7 @@ export class Assistant {
           activeLlm({
             system,
             messages: compacted,
-            tools,
+            tools: resolveCurrentTools(),
             toolChoice: override?.toolChoice,
             maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
             signal: opts.signal,
@@ -4347,6 +4787,13 @@ export class Assistant {
       quotas: "查看账号额度",
       alerts: "排查异常状态",
       usage: "查看用量统计",
+      [NOTIFY_OWNER_TOOL_NAME]: "触达主人提醒",
+      [SEARCH_TOOLS_TOOL_NAME]: "按需检索渠道能力",
+      [ACK_INCIDENT_TOOL_NAME]: "确认事件并止推",
+      [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息",
+      [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
+      [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊",
+      [CHANNEL_REPLY_TOOL_MAP.qq]: "回复 QQ 消息",
     };
     return map[name] ?? `执行 ${name}`;
   }
@@ -5438,6 +5885,174 @@ export class Assistant {
         return {
           out: `已停止 ${stopped.length} 个后台任务：${stopped.map((g) => `${g.id}（已跑 ${g.round} 轮）`).join("、")}`,
           step: "停止后台任务",
+        };
+      }
+      case NOTIFY_OWNER_TOOL_NAME: {
+        const urgency: "normal" | "urgent" = input.urgency === "urgent" ? "urgent" : "normal";
+        const dedupKey = typeof input.dedupKey === "string" ? input.dedupKey.trim() : "";
+        const title = typeof input.title === "string" ? input.title.trim() : "";
+        const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+        if (!dedupKey || !title || !summary) {
+          throw new Error("notify_owner 需要提供 urgency、dedupKey、title 与 summary");
+        }
+        const channels = Array.isArray(input.channels)
+          ? input.channels
+              .map((c) => normalizeReachoutChannel(c))
+              .filter((c): c is AssistantReachoutChannel => Boolean(c))
+          : undefined;
+        const sourceChannel =
+          typeof input.sourceChannel === "string" && input.sourceChannel.trim()
+            ? normalizeOriginChannel(input.sourceChannel)
+            : turn.origin?.channel;
+        const actionHint = typeof input.actionHint === "string" && input.actionHint.trim() ? input.actionHint.trim() : undefined;
+        const sender =
+          typeof input.sender === "string" && input.sender.trim()
+            ? input.sender.trim()
+            : turn.origin?.sender;
+        const threadId =
+          typeof input.threadId === "string" && input.threadId.trim()
+            ? input.threadId.trim()
+            : turn.origin?.threadId;
+        const rawAgent = typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : undefined;
+        let resolvedAgentKey: string | undefined = rawAgent;
+        if (rawAgent) {
+          try {
+            resolvedAgentKey = this.resolveAgent(rawAgent).key;
+          } catch {
+            resolvedAgentKey = rawAgent;
+          }
+        }
+        const taskId = typeof input.taskId === "string" && input.taskId.trim() ? input.taskId.trim() : undefined;
+        const collapsibleDetails: AssistantCollapsibleDetail[] | undefined = Array.isArray(input.collapsibleDetails)
+          ? input.collapsibleDetails
+              .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object"))
+              .slice(0, INLINE_PROSE_DETAIL_MAX_ITEMS)
+              .map((d, idx): AssistantCollapsibleDetail => {
+                const st =
+                  d.status === "urgent" ||
+                  d.status === "waiting" ||
+                  d.status === "done" ||
+                  d.status === "running" ||
+                  d.status === "info"
+                    ? d.status
+                    : undefined;
+                return {
+                  id: `d_${idx + 1}`,
+                  label: typeof d.label === "string" ? d.label.trim() : `事项 ${idx + 1}`,
+                  summary: typeof d.summary === "string" ? d.summary.trim() : "",
+                  ...(st ? { status: st } : {}),
+                };
+              })
+              .filter((d) => Boolean(d.summary))
+          : undefined;
+
+        const res: OutboundDispatchResult = await this.outboundGateway.notifyOwner({
+          urgency,
+          channels,
+          sourceChannel,
+          dedupKey,
+          title,
+          summary,
+          actionHint,
+          sender,
+          threadId,
+          space: turn.origin?.space,
+          agent: resolvedAgentKey,
+          taskId,
+          escalateBackup: input.escalateBackup !== false,
+          ...(collapsibleDetails?.length ? { collapsibleDetails } : {}),
+        });
+        if (res.status === "sent") {
+          const chLabels = res.deliveredChannels.map((c) => channelDisplayLabel(c)).join("、") || "时间线";
+          return {
+            out: `已通过唯一出站总闸触达主人（级别=${urgency === "urgent" ? "Tier 2 紧急" : "Tier 1 常规"}，通道=${chLabels}，incidentKey=${res.incidentKey}）。任意端已读或回复后会自动停止后续升级提醒。`,
+            step: urgency === "urgent" ? `紧急触达（${chLabels}）` : `同步提醒（${chLabels}）`,
+          };
+        }
+        return {
+          out: `出站总闸已拦截本次通知（status=${res.status}，原因=${res.reason ?? "规则抑制"}，incidentKey=${res.incidentKey}）。`,
+          step: "总闸已抑制重复提醒",
+        };
+      }
+      case SEARCH_TOOLS_TOOL_NAME: {
+        const query = typeof input.query === "string" ? input.query.trim() : "";
+        const found = searchLazyChannelTools(query);
+        if (!turn.unlockedChannelTools) turn.unlockedChannelTools = new Set<string>();
+        for (const def of found) {
+          turn.unlockedChannelTools.add(def.name);
+        }
+        if (found.length === 0) {
+          return { out: `未找到与「${query}」匹配的渠道工具。`, step: "检索渠道能力" };
+        }
+        const summaryLines = found.map((d) => `- ${d.name}：${d.description}`);
+        return {
+          out: `已为本轮按需挂载 ${found.length} 个渠道工具（下一轮可直接调用）：\n${summaryLines.join("\n")}`,
+          step: `挂载 ${found.length} 个渠道能力`,
+        };
+      }
+      case ACK_INCIDENT_TOOL_NAME: {
+        const incidentKey = typeof input.incidentKey === "string" ? input.incidentKey.trim() : "";
+        if (!incidentKey) throw new Error("ack_incident 需要提供 incidentKey");
+        const ch =
+          typeof input.channel === "string" && input.channel.trim()
+            ? normalizeOriginChannel(input.channel)
+            : turn.origin?.channel ?? "app";
+        const res = this.outboundGateway.acknowledge(incidentKey, {
+          channel: ch,
+          actor: turn.origin?.sender,
+        });
+        return {
+          out: `已记录 Ack-Stop（incidentKey=${res.incidentKey}，渠道=${channelDisplayLabel(ch)}，取消后续升级定时器=${res.stoppedTimers}）。`,
+          step: "已停止后续提醒",
+        };
+      }
+      case CHANNEL_REPLY_TOOL_MAP.wechat:
+      case CHANNEL_REPLY_TOOL_MAP.feishu_dm:
+      case CHANNEL_REPLY_TOOL_MAP.feishu_group:
+      case CHANNEL_REPLY_TOOL_MAP.qq: {
+        const text = typeof input.text === "string" ? input.text.trim() : "";
+        if (!text) throw new Error(`${name} 需要提供 text`);
+        const targetChannel: "wechat" | "feishu" | "qq" =
+          name === CHANNEL_REPLY_TOOL_MAP.wechat
+            ? "wechat"
+            : name === CHANNEL_REPLY_TOOL_MAP.qq
+              ? "qq"
+              : "feishu";
+        const threadId =
+          (typeof input.chatId === "string" && input.chatId.trim()) ||
+          (typeof input.openId === "string" && input.openId.trim()) ||
+          (typeof input.threadId === "string" && input.threadId.trim()) ||
+          turn.origin?.threadId ||
+          undefined;
+        const chatType = inferReplyChatType(name, input, threadId, turn.origin, targetChannel);
+        const replyToMessageId =
+          typeof input.replyTo === "string" && input.replyTo.trim()
+            ? input.replyTo.trim()
+            : turn.origin?.externalMessageId;
+        const res = await this.outboundGateway.sendChannelReply({
+          targetChannel,
+          chatType,
+          threadId,
+          replyToMessageId,
+          text,
+          originChannel: turn.origin?.channel,
+          confirmed: input.confirmed === true,
+        });
+        if (res.status === "needs_confirm") {
+          return {
+            out: `未发送：${res.reason}。请先用一句自然话向主人确认，收到同意后再带 confirmed=true 调用。`,
+            step: "等待跨群发送确认",
+          };
+        }
+        if (res.status !== "sent") {
+          return {
+            out: `${channelDisplayLabel(targetChannel)}回复未发出：${res.reason ?? "对应渠道适配器未就绪"}。`,
+            step: `${channelDisplayLabel(targetChannel)}发送失败`,
+          };
+        }
+        return {
+          out: `已通过唯一出站总闸发送至${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}并同步镜像至时间线。`,
+          step: `已回复${channelDisplayLabel(targetChannel)}`,
         };
       }
       default: {
@@ -7195,33 +7810,188 @@ export class Assistant {
         msg: `suppressed duplicate notice in emit() backstop (${scopeKey})`,
         data: { scopeKey, agent: n.agent, taskId: n.taskId, noticeId: prior.noticeId },
       });
-      return { ...n, id: prior.noticeId, ts: this.now() };
+      return {
+        ...n,
+        title: redactOutboundSecrets(n.title),
+        body: redactOutboundSecrets(n.body),
+        ...(n.details !== undefined ? { details: redactOutboundSecrets(n.details) } : {}),
+        id: prior.noticeId,
+        ts: this.now(),
+      };
     }
-    const notice: Notice = { ...n, id: newId("n"), ts: this.now() };
-    this.recordNoticeDedupEntry(scopeKey, {
-      textHash: normalizedTextHash,
-      stateFingerprint: derivedStateFingerprint,
-      noticeId: notice.id,
+    const assessment =
+      n.triageTier !== undefined
+        ? null
+        : classifyTriageEvent({
+            text: [n.title, n.body, n.details].filter(Boolean).join("\n"),
+            origin: n.origin,
+            verdict: n.verdict,
+            explicitUrgent: n.urgent,
+            boundChannels: this.outboundGateway.availableChannels(),
+          });
+    const resolvedTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const resolvedUrgent = n.urgent ?? resolvedTier === 2;
+    const anchorStatus = verdictToAnchorStatus(n.verdict, {
+      urgent: resolvedUrgent,
+      triageTier: resolvedTier,
+      kind: n.kind,
     });
-    this.store.putNotice(notice.id, notice.ts, notice);
-    this.put({ id: `item-${notice.id}`, ts: notice.ts, role: "notice", text: [notice.body, notice.details].filter(Boolean).join("\n"), notice });
-    for (const s of this.sinks) s(notice);
-    for (const v of this.voices) v.notice(notice);
-    this.event({ kind: "notice", msg: `${notice.kind}${notice.verdict ? `/${notice.verdict}` : ""}: ${notice.title} — ${clip(notice.body, 120)}`, data: { agent: notice.agent, phones: this.sinks.size, calls: this.voices.size } });
+    const derivedAnchors: AssistantInlineAnchor[] = n.anchors?.length
+      ? [...n.anchors]
+      : [
+          ...(n.origin && n.origin.channel !== "system" && n.origin.channel !== "app"
+            ? [
+                {
+                  id: "origin",
+                  channel: n.origin.channel,
+                  label: n.origin.sender
+                    ? `${channelDisplayLabel(n.origin.channel)} · ${n.origin.sender}`
+                    : channelDisplayLabel(n.origin.channel),
+                  status: anchorStatus,
+                  targetKind: (n.origin.threadId ? "channel_thread" : "none") as AssistantInlineAnchor["targetKind"],
+                  ...(n.origin.threadId ? { targetId: n.origin.threadId } : {}),
+                },
+              ]
+            : []),
+          ...(n.agent
+            ? [
+                {
+                  id: "agent",
+                  channel: "terminal" as AssistantOriginChannel,
+                  label: this.handleByKey(n.agent),
+                  status: anchorStatus,
+                  targetKind: "agent" as const,
+                  targetId: n.agent,
+                  detail: n.title,
+                },
+              ]
+            : n.taskId
+              ? [
+                  {
+                    id: "task",
+                    label: n.title.split("·")[0]?.trim() || n.title,
+                    status: anchorStatus,
+                    targetKind: "task" as const,
+                    targetId: n.taskId,
+                    detail: n.title,
+                  },
+                ]
+              : []),
+        ];
+    const derivedDetails: AssistantCollapsibleDetail[] = n.collapsibleDetails?.length
+      ? [...n.collapsibleDetails]
+      : (n.details ?? "")
+          .split("\n")
+          .map((line) => line.replace(/^[-*•]\s+/, "").trim())
+          .filter(Boolean)
+          .slice(0, INLINE_PROSE_DETAIL_MAX_ITEMS)
+          .map((line, idx) => ({
+            id: `det_${idx + 1}`,
+            label: `细节 ${idx + 1}`,
+            status: anchorStatus,
+            summary: line,
+          }));
+    const incidentKey = n.incidentKey ?? scopeKey;
+    const derivedActions: AssistantInlineAction[] = n.actions?.length
+      ? [...n.actions]
+      : resolvedUrgent || n.verdict === "decide" || n.verdict === "failed"
+        ? [
+            {
+              id: `ack:${incidentKey}`,
+              label: "知道了",
+              kind: "ack",
+              primary: resolvedUrgent,
+              targetId: incidentKey,
+            },
+            ...(n.agent
+              ? [{ id: `open:${n.agent}`, label: "去处理", kind: "open_agent" as const, targetId: n.agent }]
+              : n.taskId
+                ? [{ id: `task:${n.taskId}`, label: "看任务", kind: "open_task" as const, targetId: n.taskId }]
+                : []),
+          ]
+        : [];
+    const notice: Notice = {
+      ...n,
+      id: newId("n"),
+      ts: this.now(),
+      presentation: n.presentation ?? "inline_prose",
+      triageTier: resolvedTier,
+      ...(resolvedUrgent ? { urgent: true } : {}),
+      ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
+      ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
+      ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
+      dedupKey: n.dedupKey ?? scopeKey,
+      incidentKey,
+    };
+    const prepared = this.outboundGateway.prepareProactiveNotice(notice, {
+      stateFingerprint: `${normalizedTextHash}:${derivedStateFingerprint}`,
+      bypassAckGate: dedupOpts?.bypassBackstop === true,
+      explicitIncidentKey: Boolean(n.incidentKey),
+    });
+    if (prepared.suppressed) {
+      this.event({
+        kind: "wake",
+        msg: `proactive notice suppressed by SingleOutboundGateway (${prepared.result.status}: ${scopeKey})`,
+        data: { scopeKey, incidentKey, reason: prepared.result.reason },
+      });
+      return prepared.sanitizedNotice;
+    }
+    const { externalDelivered, failed } =
+      prepared.externalTargets.length > 0
+        ? await this.outboundGateway.dispatchPreparedExternalTargets(prepared)
+        : { externalDelivered: [], failed: [] };
+    let committedNotice: Notice = notice;
+    const gatewayRes = this.outboundGateway.commitPreparedProactiveNotice(prepared, {
+      externalDelivered,
+      failed,
+      onBeforeLocalDeliver: (deliveredNotice) => {
+        committedNotice = deliveredNotice;
+        this.recordNoticeDedupEntry(scopeKey, {
+          textHash: normalizedTextHash,
+          stateFingerprint: derivedStateFingerprint,
+          noticeId: deliveredNotice.id,
+        });
+        this.store.putNotice(deliveredNotice.id, deliveredNotice.ts, deliveredNotice);
+        this.put({
+          id: `item-${deliveredNotice.id}`,
+          ts: deliveredNotice.ts,
+          role: "notice",
+          text: [deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
+          notice: deliveredNotice,
+          ...(deliveredNotice.origin ? { origin: deliveredNotice.origin } : {}),
+          triageTier: resolvedTier,
+          ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
+          ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
+          ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
+          ...(deliveredNotice.incidentKey ? { incidentKey: deliveredNotice.incidentKey } : {}),
+        });
+      },
+    });
+    const deliveredNotice: Notice = gatewayRes.notice ?? committedNotice;
+    this.event({
+      kind: "notice",
+      msg: `${deliveredNotice.kind}${deliveredNotice.verdict ? `/${deliveredNotice.verdict}` : ""}: ${deliveredNotice.title} — ${clip(deliveredNotice.body, 120)}`,
+      data: {
+        agent: deliveredNotice.agent,
+        phones: this.sinks.size,
+        calls: this.voices.size,
+        channels: deliveredNotice.deliveredChannels?.join(",") || undefined,
+      },
+    });
     this.boardChanged();
-    if (!notice.targetIdentity?.startsWith("side-wake:")) {
+    if (!deliveredNotice.targetIdentity?.startsWith("side-wake:")) {
       this.sideHook?.({
         sourceKind: "agent_notice",
         speaker: "system",
-        userText: [notice.title, notice.body, notice.details].filter(Boolean).join("\n"),
-        dedupKey: `notice:${notice.id}`,
+        userText: [deliveredNotice.title, deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
+        dedupKey: `notice:${deliveredNotice.id}`,
         urgent: false,
         alreadySurfaced: true,
-        sourceAgentKey: notice.agent,
-        sourceTaskId: notice.taskId,
+        sourceAgentKey: deliveredNotice.agent,
+        sourceTaskId: deliveredNotice.taskId,
       });
     }
-    return notice;
+    return deliveredNotice;
   }
 
   private tickReminders(): void {

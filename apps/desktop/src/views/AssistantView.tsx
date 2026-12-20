@@ -62,6 +62,12 @@ import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, f
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import {
+  AssistantInlineExtras,
+  AssistantInlineProseNotice,
+  AssistantOriginChip,
+  isInlineProseNotice,
+} from "../components/AssistantInlineProseNotice";
+import {
   assistantAvatarStore,
   deriveCompanionExpression,
   deriveCompanionMood,
@@ -119,6 +125,7 @@ import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfe
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch,
+  ackAssistantIncident,
   assistantActionError,
   assistantConfigStore,
   assistantMemoryStore,
@@ -1949,7 +1956,16 @@ export function AssistantView({
             </div>
           ) : (
             <>
-              <AssistantMessages items={items} busy={busy} busyLabel={busyLabel} onOpenAgent={onOpenAgent} />
+              <AssistantMessages
+                items={items}
+                busy={busy}
+                busyLabel={busyLabel}
+                onOpenAgent={onOpenAgent}
+                onPrefillPrompt={(prompt) => {
+                  setText(prompt);
+                  window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
+                }}
+              />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
                 const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
                 return (
@@ -2652,11 +2668,13 @@ const AssistantMessages = memo(function AssistantMessages({
   busy = false,
   busyLabel = null,
   onOpenAgent,
+  onPrefillPrompt,
 }: {
   items: readonly AssistantItem[];
   busy?: boolean;
   busyLabel?: string | null;
   onOpenAgent: (key: string) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
   const saveTask = useCallback((title: string, notes?: string) => {
@@ -2683,6 +2701,7 @@ const AssistantMessages = memo(function AssistantMessages({
         onOpenAgent={onOpenAgent}
         onSaveTask={saveTask}
         onError={reportError}
+        onPrefillPrompt={onPrefillPrompt}
       />
     );
   });
@@ -2721,6 +2740,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent,
   onSaveTask,
   onError,
+  onPrefillPrompt,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
@@ -2728,6 +2748,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent: (key: string) => void;
   onSaveTask?: (title: string, notes?: string) => void;
   onError: (error: unknown) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [copiedReply, setCopiedReply] = useState(false);
@@ -2824,6 +2845,18 @@ const AssistantBubble = memo(function AssistantBubble({
 
   if (item.notice) {
     const n = item.notice;
+    if (isInlineProseNotice(n)) {
+      return (
+        <AssistantInlineProseNotice
+          notice={n}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
+        />
+      );
+    }
     const vis = noticeBadgeVisual(n);
     return (
       <div className="bubble-row assistant is-card">
@@ -2862,6 +2895,7 @@ const AssistantBubble = memo(function AssistantBubble({
   const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
+      {item.origin ? <AssistantOriginChip origin={item.origin} /> : null}
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
@@ -2889,6 +2923,20 @@ const AssistantBubble = memo(function AssistantBubble({
             </div>
           )}
         </div>
+      ) : null}
+      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+        <AssistantInlineExtras
+          anchors={item.anchors}
+          collapsibleDetails={item.collapsibleDetails}
+          actions={item.actions}
+          incidentKey={item.incidentKey}
+          acknowledged={item.acknowledged}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={handleOpenFile}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
+        />
       ) : null}
       {activeTurn ? (
         hasProgress ? null : (

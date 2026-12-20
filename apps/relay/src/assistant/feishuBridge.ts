@@ -18,6 +18,7 @@ import type {
   AssistantConnectorConfig,
   AssistantConnectorLiveState,
   AssistantConnectorTestResult,
+  AssistantOrigin,
 } from "@herdr-pocket/protocol";
 import type { FeishuConnectorSecret } from "./configstore.ts";
 
@@ -971,9 +972,13 @@ export interface FeishuBridgeInboundRequest {
   region: FeishuRegion;
   channelLabel: string;
   senderOpenId: string;
+  /** Strictly true ONLY when senderOpenId matches the connector's paired ownerOpenId. */
+  isOwner?: boolean;
   chatId: string;
+  messageId?: string;
   isGroup: boolean;
   text: string;
+  origin?: AssistantOrigin;
 }
 
 export interface FeishuBridgeDeps {
@@ -1216,6 +1221,71 @@ export class FeishuBridgeManager {
       }
     }
     return sent;
+  }
+
+  /** Sends an outbound message via an active Feishu runtime (used by SingleOutboundGateway). */
+  async sendOutbound(opts: {
+    text: string;
+    threadId?: string;
+    replyToMessageId?: string;
+    chatType?: "dm" | "group" | "thread" | "system";
+    connectorId?: string;
+  }): Promise<{ ok: boolean; externalMessageId?: string; sentChunks: number; totalChunks: number; error?: string }> {
+    const clean = opts.text.trim();
+    if (!clean) return { ok: false, sentChunks: 0, totalChunks: 0, error: "empty_text" };
+    const candidates = opts.connectorId
+      ? [this.runtimes.get(opts.connectorId)].filter((rt): rt is ManagedFeishuRuntime => Boolean(rt))
+      : [...this.runtimes.values()].filter((rt) => rt.wsState !== "failed");
+    const rt = candidates[0];
+    if (!rt) return { ok: false, sentChunks: 0, totalChunks: 0, error: "feishu_not_connected" };
+    const chunks = splitFeishuReplyChunks(clean);
+    let firstId = "";
+    let sentChunks = 0;
+    try {
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i]!;
+        let id = "";
+        if (i === 0 && opts.replyToMessageId) {
+          id = await rt.api.replyTextMessage(opts.replyToMessageId, chunk);
+        } else if (opts.threadId && (opts.chatType === "group" || opts.threadId.startsWith("oc_"))) {
+          id = await rt.api.sendTextMessage("chat_id", opts.threadId, chunk);
+        } else if (opts.threadId && opts.threadId.startsWith("ou_")) {
+          id = await rt.api.sendTextMessage("open_id", opts.threadId, chunk);
+        } else if (rt.secret.ownerOpenId) {
+          id = await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, chunk);
+        } else {
+          return {
+            ok: false,
+            sentChunks,
+            totalChunks: chunks.length,
+            ...(firstId ? { externalMessageId: firstId } : {}),
+            error: "feishu_owner_not_paired",
+          };
+        }
+        if (i === 0) firstId = id;
+        sentChunks += 1;
+      }
+      rt.lastOutboundAt = this.now();
+      this.deps.onStateChanged?.();
+      return {
+        ok: true,
+        sentChunks,
+        totalChunks: chunks.length,
+        ...(firstId ? { externalMessageId: firstId } : {}),
+      };
+    } catch (err) {
+      if (sentChunks > 0) {
+        rt.lastOutboundAt = this.now();
+        this.deps.onStateChanged?.();
+      }
+      return {
+        ok: false,
+        sentChunks,
+        totalChunks: chunks.length,
+        ...(firstId ? { externalMessageId: firstId } : {}),
+        error: (err as Error).message || "feishu_send_failed",
+      };
+    }
   }
 
   private startRuntime(connectorId: string, secret: FeishuConnectorSecret, sendWelcome: boolean): void {
@@ -1478,14 +1548,28 @@ export class FeishuBridgeManager {
         let reactionId = "";
         try {
           reactionId = await rt.api.addReaction(turn.messageId, FEISHU_THINKING_EMOJI);
+          const channelLabel = rt.secret.region === "lark" ? "Lark" : "飞书";
           const replyText = await this.deps.askAssistant({
             connectorId: rt.connectorId,
             region: rt.secret.region,
-            channelLabel: rt.secret.region === "lark" ? "Lark" : "飞书",
+            channelLabel,
             senderOpenId: turn.senderOpenId,
+            isOwner: Boolean(rt.secret.ownerOpenId && turn.senderOpenId === rt.secret.ownerOpenId),
             chatId: turn.chatId,
+            messageId: turn.messageId,
             isGroup: turn.isGroup,
             text: turn.text,
+            origin: {
+              channel: "feishu",
+              chatType: turn.isGroup ? "group" : "dm",
+              sender: turn.senderOpenId.slice(-8),
+              senderId: turn.senderOpenId,
+              threadId: turn.chatId,
+              externalMessageId: turn.messageId,
+              connectorId: rt.connectorId,
+              channelLabel,
+              direction: "inbound",
+            },
           });
           const chunks = splitFeishuReplyChunks(replyText || "收到，但这次没生成可显示的回复。");
           for (let i = 0; i < chunks.length; i += 1) {
