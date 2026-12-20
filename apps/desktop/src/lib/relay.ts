@@ -51,7 +51,7 @@ import {
   resetUiStateSyncSession,
   setUiStateSyncTransport,
 } from "./uiStateSync";
-import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
+import { findAgent, liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
 import {
   appVersion,
   clearSession,
@@ -66,7 +66,15 @@ import {
   type NativeRelayHttpRequest,
   type NativeRelayHttpResponse,
 } from "./bridge";
-import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound";
+import {
+  LONG_TASK_ALERT_THRESHOLD_MS,
+  getCachedSoundCatalog,
+  isSubagentLikeAgent,
+  logNotifySound,
+  notifyWithSelectedSound,
+  relayNoticeSoundCategory,
+  resolveSoundIdForCategory,
+} from "./alertSound";
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
@@ -116,6 +124,134 @@ function savePersistedSeenNotices(ids: ReadonlySet<string>, lastTs: number): voi
   } catch {
     // Ignore storage errors cleanly.
   }
+}
+
+export interface RelayNoticePayload {
+  id: string;
+  ts?: number;
+  kind?: string;
+  title: string;
+  body: string;
+  verdict?: string;
+  agent?: string;
+  urgent?: boolean;
+  elapsedMs?: number;
+}
+
+/**
+ * Routes a relay `/v1/notify` notice through the unified single sound gate and focus
+ * suppression rules so relay notices share cooldown with local attention alerts, respect
+ * `alertChimeOnlyLongTasks` for routine completions, and allow urgent notices to preempt
+ * lower-priority cooldown windows once.
+ */
+export async function dispatchRelayNoticeNotification(
+  notice: RelayNoticePayload,
+  opts?: { windowFocused?: boolean; now?: number },
+): Promise<boolean> {
+  const curSettings = settingsStore.get();
+  const soundCat = relayNoticeSoundCategory(notice);
+  const isUrgent = Boolean(notice.urgent);
+  const elapsedMs =
+    typeof notice.elapsedMs === "number" && Number.isFinite(notice.elapsedMs)
+      ? Math.max(0, notice.elapsedMs)
+      : undefined;
+  const soundId = resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), curSettings);
+
+  if (!curSettings.notifications) {
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "notifications_disabled",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  const targetAgent = notice.agent ? findAgent(notice.agent) : undefined;
+  if (
+    soundCat === "done" &&
+    !isUrgent &&
+    isSubagentLikeAgent(targetAgent ?? (notice.agent ? { key: notice.agent } : undefined))
+  ) {
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "subagent",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  if (
+    soundCat === "done" &&
+    !isUrgent &&
+    curSettings.alertChimeOnlyLongTasks &&
+    elapsedMs !== undefined &&
+    elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS
+  ) {
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "short_task",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  const alreadyHandledLocally =
+    Boolean(notice.agent) && isAgentAlertRecentlyNotified(notice.agent!, soundCat);
+  if (alreadyHandledLocally) {
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "deduped",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  const winActive =
+    typeof opts?.windowFocused === "boolean"
+      ? opts.windowFocused
+      : typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        document.hasFocus();
+
+  if (winActive && curSettings.notifySuppressWhenFocused) {
+    if (notice.agent) markAgentAlertNotified(notice.agent, soundCat);
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "focused",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  if (notice.agent) markAgentAlertNotified(notice.agent, soundCat);
+  await notifyWithSelectedSound(notice.title, notice.body, {
+    category: soundCat,
+    playSound: curSettings.alertSound,
+    forceForeground: !curSettings.notifySuppressWhenFocused,
+    dedupKey: `relay:${notice.id}`,
+    source: "relay",
+    windowFocused: winActive,
+    urgent: isUrgent,
+    elapsedMs,
+    agentKey: notice.agent,
+    now: opts?.now,
+  });
+  return true;
 }
 
 function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"]): boolean {
@@ -1186,7 +1322,7 @@ class SocketClient {
       try {
         const msg = JSON.parse(ev.data) as {
           type?: string;
-          notice?: { id: string; ts?: number; kind?: string; title: string; body: string; verdict?: string; agent?: string };
+          notice?: RelayNoticePayload;
         } | null;
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
@@ -1198,25 +1334,7 @@ class SocketClient {
           const noticeTs = typeof msg.notice.ts === "number" && Number.isFinite(msg.notice.ts) ? msg.notice.ts : Date.now();
           this.lastSeenNoticeTs = Math.max(this.lastSeenNoticeTs, noticeTs, Date.now());
           savePersistedSeenNotices(this.seenNoticeIds, this.lastSeenNoticeTs);
-          const curSettings = settingsStore.get();
-          if (curSettings.notifications) {
-            const winActive =
-              typeof document !== "undefined" &&
-              document.visibilityState === "visible" &&
-              document.hasFocus();
-            const soundCat = relayNoticeSoundCategory(msg.notice);
-            const alreadyHandledLocally =
-              Boolean(msg.notice.agent) && isAgentAlertRecentlyNotified(msg.notice.agent!, soundCat);
-            if (!alreadyHandledLocally && (!winActive || !curSettings.notifySuppressWhenFocused)) {
-              if (msg.notice.agent) markAgentAlertNotified(msg.notice.agent, soundCat);
-              void notifyWithSelectedSound(msg.notice.title, msg.notice.body, {
-                category: soundCat,
-                playSound: curSettings.alertSound,
-                forceForeground: !curSettings.notifySuppressWhenFocused,
-                dedupKey: `relay:${msg.notice.id}`,
-              });
-            }
-          }
+          void dispatchRelayNoticeNotification(msg.notice);
         }
       } catch {
         // ignore

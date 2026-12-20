@@ -169,6 +169,7 @@ export function OnboardingAnimatedCompanion({
           loop
           muted
           playsInline
+          disableRemotePlayback
           preload="auto"
           aria-hidden="true"
           onLoadedData={() => setVideoReady(true)}
