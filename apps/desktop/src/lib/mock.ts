@@ -830,6 +830,7 @@ function demoSpacesForHost(hostId: string) {
   }));
 }
 
+const demoAutoInstallByHost = new Map<string, boolean>();
 const demoToolUpdates = createDemoToolUpdates({
   "dev-mac": {
     app: "0.9.4",
@@ -1828,6 +1829,9 @@ export const mockApi = {
     if (method === "host.info") {
       const d = DEMO_DEVICES.find((x) => x.id === to);
       const tools = demoToolUpdates.inventory(to);
+      if (demoAutoInstallByHost.has(to) && tools.guard) {
+        tools.guard = { ...tools.guard, autoInstall: demoAutoInstallByHost.get(to)! };
+      }
       return {
         name: d?.name ?? "demo",
         platform: d?.platform ?? "darwin",
@@ -3266,7 +3270,26 @@ export const mockApi = {
       return { ok: true };
     }
     if (method === "tools.check") {
-      return demoToolUpdates.check(to, DEMO_DEVICES.find((d) => d.id === to)?.version ?? "0.2.25");
+      const checked = demoToolUpdates.check(to, DEMO_DEVICES.find((d) => d.id === to)?.version ?? "0.2.25");
+      if (demoAutoInstallByHost.has(to) && checked.tools.guard) {
+        checked.tools.guard = { ...checked.tools.guard, autoInstall: demoAutoInstallByHost.get(to)! };
+      }
+      return checked;
+    }
+    if (method === "tools.setAutoUpdate") {
+      const autoInstall = Boolean(params?.autoInstall);
+      demoAutoInstallByHost.set(to, autoInstall);
+      const tools = demoToolUpdates.inventory(to);
+      if (tools.guard) {
+        tools.guard = { ...tools.guard, autoInstall };
+      }
+      return {
+        ok: true as const,
+        autoInstall,
+        autoCheck: true,
+        triggered: false,
+        tools,
+      };
     }
     if (method === "tools.update") {
       const index = DEMO_DEVICES.findIndex((d) => d.id === to);

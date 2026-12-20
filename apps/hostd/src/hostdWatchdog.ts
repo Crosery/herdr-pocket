@@ -8,7 +8,7 @@ import { basename, join, posix, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { HostdUpdateReceipt } from "@herdr-pocket/protocol";
+import { formatHostBusyReasons, type HostdUpdateReceipt } from "@herdr-pocket/protocol";
 import {
   APP_ROOT,
   SERVICES,
@@ -46,6 +46,7 @@ export interface RuntimeHealth {
   deviceId: string;
   relayReady: boolean;
   busy: boolean;
+  busyReasons?: string[];
 }
 type Status = HostdUpdateReceipt["status"];
 interface Ticket extends ReleaseActivation {
@@ -55,8 +56,15 @@ interface Ticket extends ReleaseActivation {
   watcherPid?: number;
   /** A busy candidate can outlive the first watcher after the original link is restored. */
   rollbackPid?: number;
+  /** Explicit user-initiated manual/force upgrade skips busy deferral while keeping all health/rollback gates. */
+  allowBusy?: boolean;
+  /** Timestamp (epoch ms) when a terminal status was recorded; used to bound transient `failed` cooldowns. */
+  settledAt?: number;
   status: Status;
 }
+
+/** Cooldown before an automatic check retries a transient `failed` ticket (rolled_back is NEVER auto-retried). */
+export const FAILED_WATCHDOG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 function entrypoints(cli: string): string[] {
   const bin = posix.join(posix.dirname(posix.dirname(cli)), "bin");
@@ -183,7 +191,7 @@ const probe = (): Promise<RuntimeHealth> => control(CONTROL_SOCKET, { op: "upgra
 export class HostBusyError extends Error {}
 
 /** Confirm both the physical release and the OS manager's live child before any changes. */
-export async function preflightHost(root: string): Promise<RuntimeHealth> {
+export async function preflightHost(root: string, opts?: { allowBusy?: boolean }): Promise<RuntimeHealth> {
   const current = linkTarget(root, "current");
   if (
     !current ||
@@ -203,7 +211,11 @@ export async function preflightHost(root: string): Promise<RuntimeHealth> {
   ) {
     throw new Error("hostd 本机 RPC 或中继连接尚未就绪，暂缓升级");
   }
-  if (state.busy) throw new HostBusyError("当前有活跃任务或操控会话，已暂缓升级，请空闲后重试");
+  if (state.busy && !opts?.allowBusy) {
+    const label = formatHostBusyReasons(state.busyReasons);
+    const detail = label ? `（${label}）` : "";
+    throw new HostBusyError(`当前有活跃任务或操控会话${detail}，已暂缓升级，请空闲后重试`);
+  }
   return state;
 }
 
@@ -225,6 +237,8 @@ export function readWatchdog(root: string): Ticket | undefined {
       (t.watcherPid !== undefined && (!Number.isSafeInteger(t.watcherPid) || t.watcherPid <= 0)) ||
       (t.rollbackPid !== undefined &&
         (!Number.isSafeInteger(t.rollbackPid) || t.rollbackPid <= 0 || t.rollbackPid === t.oldPid)) ||
+      (t.allowBusy !== undefined && typeof t.allowBusy !== "boolean") ||
+      (t.settledAt !== undefined && (!Number.isSafeInteger(t.settledAt) || t.settledAt < 0)) ||
       t.current === t.next ||
       ![t.current, t.next].every(
         (path) => path === `releases/${basename(path)}` && isValidReleaseVersion(basename(path)),
@@ -248,14 +262,46 @@ export function readHostdHandoff(root: string, deviceId: string, release: string
 }
 
 /** A rollback can receive the same welcome before the supervisor confirms recovery. */
-export function blocksAutomaticUpgrade(root: string, target: string): boolean {
+export function blocksAutomaticUpgrade(root: string, target: string, now = Date.now()): boolean {
   const previous = readWatchdog(root);
   if (!previous) return false;
   const current = linkTarget(root, "current");
   if (current !== previous.current && current !== previous.next) return false;
   if (previous.rollbackPid && previous.status === "deferred") return true;
   if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return true;
-  return previous.to === target && previous.status !== "deferred" && previous.status !== "superseded";
+  if (previous.to !== target || previous.status === "deferred" || previous.status === "superseded") return false;
+  // Transient `failed` tickets cool down after FAILED_WATCHDOG_COOLDOWN_MS when timestamped;
+  // `rolled_back` tickets remain permanently blocked for automatic mode (manual `force: true` can still override).
+  if (
+    previous.status === "failed" &&
+    typeof previous.settledAt === "number" &&
+    now - previous.settledAt >= FAILED_WATCHDOG_COOLDOWN_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Clears ONLY a stale transient `failed` watchdog block when a human explicitly re-enables
+ * auto-update, so a network/restart hiccup never permanently bricks auto-updates.
+ * NEVER touches `rolled_back` (a bad release that failed health checks must stay blocked in automatic mode),
+ * an active `armed` watcher, or a pending rollback (`rollbackPid`).
+ */
+export function supersedeTransientFailedWatchdogBlock(root: string): boolean {
+  try {
+    return withUpdateLock(root, () => {
+      const previous = readWatchdog(root);
+      if (!previous) return false;
+      if (previous.rollbackPid) return false;
+      if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return false;
+      if (previous.status !== "failed") return false;
+      writeTicket(root, { ...previous, status: "superseded" });
+      return true;
+    });
+  } catch {
+    return false;
+  }
 }
 
 function publishReady(root: string, id: string): void {
@@ -330,9 +376,15 @@ export async function armWatchdog(
   root: string,
   plan: ReleaseActivation,
   state: RuntimeHealth,
-  hooks?: { id?: string; launch?: (id: string, ready: () => void) => Promise<void> },
+  hooks?: { id?: string; allowBusy?: boolean; launch?: (id: string, ready: () => void) => Promise<void> },
 ): Promise<Ticket> {
-  if (plan.current !== state.release || plan.from !== state.version || !state.ok || state.busy || !state.relayReady) {
+  if (
+    plan.current !== state.release ||
+    plan.from !== state.version ||
+    !state.ok ||
+    (state.busy && !hooks?.allowBusy) ||
+    !state.relayReady
+  ) {
     throw new Error("hostd 状态已变化，取消切换");
   }
   const prior = readWatchdog(root);
@@ -340,7 +392,14 @@ export async function armWatchdog(
     throw new Error("hostd 上一次升级仍在验证");
   const id = hooks?.id ?? randomUUID();
   if (!/^[a-f0-9-]{36}$/.test(id) || prior?.id === id) throw new Error("hostd 升级回执编号无效或已使用");
-  const ticket: Ticket = { ...plan, id, oldPid: state.pid, deviceId: state.deviceId, status: "armed" };
+  const ticket: Ticket = {
+    ...plan,
+    id,
+    oldPid: state.pid,
+    deviceId: state.deviceId,
+    ...(hooks?.allowBusy ? { allowBusy: true } : {}),
+    status: "armed",
+  };
   const ready = readyPath(root, ticket.id);
   writeTicket(root, ticket);
   try {
@@ -420,7 +479,8 @@ function finishTicket(root: string, ticket: Ticket, status: Status, rollbackPid?
     return withUpdateLock(root, () => {
       const live = readWatchdog(root);
       if (live?.id !== ticket.id || live.status !== "armed" || live.watcherPid !== ticket.watcherPid) return "superseded";
-      writeTicket(root, { ...live, status, rollbackPid });
+      const settledAt = status === "failed" || status === "rolled_back" || status === "healthy" ? Date.now() : undefined;
+      writeTicket(root, { ...live, status, rollbackPid, ...(settledAt ? { settledAt } : {}) });
       return status;
     });
   } catch {
@@ -551,13 +611,14 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
 
   await deps.sleep(RPC_FLUSH_MS);
   if (!unchanged(false)) return "superseded";
+  const ignoreBusy = ticket.allowBusy === true;
   let before = await read();
   let restarted = false;
   let restartRejected = false;
-  if (before && oldInstance(before) && before.relayReady && !before.busy && (await deps.owned(before.pid))) {
+  if (before && oldInstance(before) && before.relayReady && (ignoreBusy || !before.busy) && (await deps.owned(before.pid))) {
     // A new task may have arrived while the service manager answered the ownership probe.
     before = await read();
-    if (before && oldInstance(before) && before.relayReady && !before.busy && unchanged(false)) {
+    if (before && oldInstance(before) && before.relayReady && (ignoreBusy || !before.busy) && unchanged(false)) {
       restarted = true;
       try {
         await deps.restart(false);
@@ -603,7 +664,7 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
   if (!unchanged(true)) return "superseded";
   if (observed && !sameProcess) return finish("failed");
   if (last?.busy && candidate(last)) return finishTicket(root, ticket, "deferred", last.pid);
-  if (last?.busy || (!restarted && last && oldInstance(last))) return finish("deferred");
+  if ((!ignoreBusy && last?.busy) || (!restarted && last && oldInstance(last))) return finish("deferred");
   try {
     await deps.restart(!last);
   } catch {
@@ -644,7 +705,7 @@ export async function watchHostUpdate(id: string): Promise<void> {
     const before = await probe();
     if (
       !before?.ok ||
-      before.busy ||
+      (before.busy && !ticket.allowBusy) ||
       !before.relayReady ||
       before.deviceId !== ticket.deviceId ||
       before.pid !== ticket.oldPid ||

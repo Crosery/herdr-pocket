@@ -1,5 +1,6 @@
 import {
   compareVersions,
+  formatHostBusyReasons,
   runToolUpdate,
   type HostToolId,
   type HostTools,
@@ -56,9 +57,34 @@ export function pendingToolMessage(tools: HostTools | null | undefined, id: Host
   if (!tools || !guard) return null;
   if (id === "hostd" && guard.hostd?.rollbackPending) return "等待空闲后回滚";
   if (id === "hostd" && guard.hostd?.status === "armed") return "正在核验后台重启";
-  if (guard.deferred?.includes(id)) return "等待空闲后更新";
+  if (guard.deferred?.includes(id)) {
+    const label = formatHostBusyReasons(guard.busyReasons);
+    const reasons = label ? `（${label}）` : "";
+    return `等待空闲后更新${reasons}`;
+  }
   const staged = stagedVersion(tools, id);
   return staged ? `v${staged} 已暂存，下次启动生效` : null;
+}
+
+/** True when hostd is actively verifying a restart or waiting for a pending rollback (cannot be overridden). */
+export function isHostdRestartLocked(tools: HostTools | null | undefined): boolean {
+  const hostd = tools?.guard?.hostd;
+  return hostd?.status === "armed" || Boolean(hostd?.rollbackPending);
+}
+
+/** True when a host tool is deferred by idle policy (can still be force-updated manually by user). */
+export function isToolDeferred(tools: HostTools | null | undefined, id: HostToolId): boolean {
+  return Boolean(tools?.guard?.deferred?.includes(id));
+}
+
+/** Translates legacy 0.3.32 false-busy rejection into actionable recovery guidance. */
+export function formatMobileHostdError(raw: string, hostVersion?: string): string {
+  const clean = raw.trim();
+  if (/当前有活跃任务或操控会话/.test(clean)) {
+    const ver = hostVersion ? bareVersion(hostVersion) : "";
+    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+  }
+  return clean || "更新失败";
 }
 
 /** Returns a newer release that has not already been staged or scheduled. */
@@ -118,10 +144,11 @@ export function computeHostToolUpdates({
   };
 }
 
-type ToolMethod = "tools.check" | "host.info" | "tools.update" | "tools.updateStatus";
+type ToolMethod = "tools.check" | "host.info" | "tools.update" | "tools.updateStatus" | "tools.setAutoUpdate";
 type ToolCall = (id: string, method: ToolMethod, params: RpcParams<ToolMethod>, timeoutMs: number) => Promise<unknown>;
 type UpdateOptions = Pick<ToolUpdateClientOptions, "tools" | "targets" | "fromVersion" | "onProgress" | "sleep"> & {
   batch: boolean;
+  force?: boolean;
 };
 
 // Preserve the sheet's inventory read budgets. Only an explicit refresh asks the host to probe upstream.
@@ -162,7 +189,7 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     }
   }
 
-  async function update({ batch, ...options }: UpdateOptions) {
+  async function update({ batch, force, ...options }: UpdateOptions) {
     if (signal.aborted || updating) return;
     updating = true;
     revision++;
@@ -173,6 +200,7 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
         rpc: rpc as ToolUpdateRpc,
         signal,
         ...(batch ? { mode: "fleet" } : {}),
+        ...(force && !batch ? { force: true } : {}),
       });
       if (!signal.aborted) return result;
     } finally {
@@ -180,11 +208,18 @@ export function createHostToolSession(hostId: string, link: AbortSignal, rpc: To
     }
   }
 
+  async function setAutoUpdate(autoInstall: boolean): Promise<RpcResult<"tools.setAutoUpdate"> | undefined> {
+    if (signal.aborted) return;
+    const res = await rpc(hostId, "tools.setAutoUpdate", { autoInstall }, 10_000) as RpcResult<"tools.setAutoUpdate">;
+    return signal.aborted ? undefined : res;
+  }
+
   return {
     hostId,
     close,
     load,
     update,
+    setAutoUpdate,
     get updating() { return updating; },
     get closed() { return signal.aborted; },
   };

@@ -4,6 +4,7 @@ import {
   ArrowUpCircle,
   Check,
   Clock,
+  Copy,
   PackageCheck,
   PauseCircle,
   RefreshCw,
@@ -11,23 +12,30 @@ import {
 } from "lucide-react";
 import {
   compareVersions,
+  formatHostBusyReasons,
   supportsGuardedUpdates,
   type Device,
   type HostToolId,
   type HostTools,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
-import { PocketButton, useToast } from "../../components/PocketUI";
+import { PocketButton, PocketSwitch, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
+import { localHostIdStore } from "../../lib/fonts";
 import { checkForUpdate, startUpdateDownload, updateStore } from "../../lib/updates";
 import {
+  clearLocalHostCoUpgradeEntry,
+  closeIdleBrowserSpacesForLegacyUpgrade,
   dispatchFleetUpdates,
   dispatchHostToolUpdate,
+  executeSuiteHostUpdate,
   fleetUpdateStore,
   hostUpgradeStore,
   isHostUpgradeActive,
+  maybeAutoUpgradeLocalHost,
   nextHostInventorySeq,
+  toggleHostAutoUpdate,
   type FleetUpdateEntry,
   type FleetUpdateResult,
   type NonHostdToolId,
@@ -48,6 +56,7 @@ import {
   hostUpgradeRefreshKey,
   isFleetResultSupersededByInventory,
   isHostUpgradeTerminalSupersededByInventory,
+  isLegacyBusyHostdFailure,
   newerVersionOf,
   recordFleetPlan,
   resolveDisplayedHostVersion,
@@ -207,8 +216,9 @@ function useHostTools(hosts: Device[]): {
   return { byHost, refreshHost: fetchOne };
 }
 
-function HostToolCard({
+export function HostToolCard({
   host,
+  isLocalHost,
   entry,
   deviceVersionSeq,
   fleetRunning,
@@ -216,6 +226,7 @@ function HostToolCard({
   onRefresh,
 }: {
   host: Device;
+  isLocalHost?: boolean;
   entry: HostInventoryAnswer | undefined;
   deviceVersionSeq: number | undefined;
   fleetRunning: boolean;
@@ -224,6 +235,9 @@ function HostToolCard({
 }) {
   const toast = useToast();
   const [checking, setChecking] = useState(false);
+  const [togglingAuto, setTogglingAuto] = useState(false);
+  const [recoveringLegacyBusy, setRecoveringLegacyBusy] = useState(false);
+  const [optimisticAutoInstall, setOptimisticAutoInstall] = useState<boolean | null>(null);
   const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
   const hostUpgrade = hostUpgradeStore.use((s) => s.byHost[host.id]);
   hostUpgradeStore.use((s) => s.tick);
@@ -272,7 +286,12 @@ function HostToolCard({
     stopPolling();
     jobSettledSeqRef.current = 0;
     try {
-      const snap = await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
+      const snap = await rpcCall(
+        host.id,
+        "tools.update",
+        { targets: nonHostdTargets, waitMs: 12_000, force: true },
+        20_000,
+      );
       setJob(snap);
       if (!snap.running) {
         finishJob(snap);
@@ -318,7 +337,7 @@ function HostToolCard({
     }
   };
 
-  /** Explicit single-component manual update: preserves manual semantics (omits mode). */
+  /** Explicit single-component manual update: preserves manual semantics (omits mode) and forces past busy deferral. */
   const runSingleTarget = async (id: HostToolId) => {
     if (job?.running || fleetRunning || (id === "hostd" && hostUpgradeActive)) return;
     await dispatchHostToolUpdate({
@@ -327,6 +346,7 @@ function HostToolCard({
       targets: [id],
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
+      force: true,
       onToast: toast,
       runNonHostd: runNonHostdTargets,
     });
@@ -342,6 +362,7 @@ function HostToolCard({
       targets,
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
+      force: true,
       onToast: toast,
       runNonHostd: runNonHostdTargets,
     });
@@ -418,7 +439,75 @@ function HostToolCard({
   const installed = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
   const outdatedIds = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
   const guardView = describeHostGuard(tools);
+  const effectiveAutoInstall = optimisticAutoInstall ?? guardView.autoInstall;
   const fleetBadge = effectiveFleetResult ? describeFleetResult(effectiveFleetResult) : null;
+  const showLegacyBusyHint = isLegacyBusyHostdFailure(effectiveHostUpgrade);
+
+  useEffect(() => {
+    if (optimisticAutoInstall !== null && guardView.autoInstall === optimisticAutoInstall) {
+      setOptimisticAutoInstall(null);
+    }
+  }, [guardView.autoInstall, optimisticAutoInstall]);
+
+  const handleToggleAutoUpdate = async (next: boolean) => {
+    if (togglingAuto || !guardView.supported || !guardView.managedInstall) return;
+    setTogglingAuto(true);
+    setOptimisticAutoInstall(next);
+    try {
+      const outcome = await toggleHostAutoUpdate({
+        hostId: host.id,
+        hostName: host.name,
+        hostVersion: hostVer || host.version,
+        next,
+      });
+      if (outcome.ok && typeof outcome.autoInstall === "boolean") {
+        setOptimisticAutoInstall(outcome.autoInstall);
+        void onRefresh(false);
+      } else {
+        setOptimisticAutoInstall(null);
+        if (outcome.managedInstall === false) void onRefresh(false);
+      }
+      toast(outcome.toastText, outcome.isError);
+    } finally {
+      setTogglingAuto(false);
+    }
+  };
+
+  const handleCloseSpacesAndRetryLegacy = async () => {
+    if (recoveringLegacyBusy || hostUpgradeActive || fleetRunning) return;
+    setRecoveringLegacyBusy(true);
+    try {
+      const res = await closeIdleBrowserSpacesForLegacyUpgrade(host.id);
+      if (res.error) {
+        toast(`${host.name} 清理空闲浏览器空间失败：${res.error}`, true);
+        return;
+      }
+      if (res.failedCount > 0 && res.closedCount === 0) {
+        toast(`${host.name} 未能关闭浏览器空间，请在该电脑关闭空间或运行 hrp update`, true);
+        return;
+      }
+      toast(
+        res.closedCount > 0
+          ? `${host.name} 已关闭 ${res.closedCount} 个空闲浏览器空间${res.skippedActiveCount > 0 ? `（保留 ${res.skippedActiveCount} 个运行中空间）` : ""}，正在重新触发升级…`
+          : res.skippedActiveCount > 0
+            ? `${host.name} 仍有 ${res.skippedActiveCount} 个运行中的浏览器空间，请等待完成后重试`
+            : `${host.name} 未发现空闲浏览器空间，正在重试升级…`,
+      );
+      if (res.skippedActiveCount > 0 && res.closedCount === 0) return;
+      await runSingleTarget("hostd");
+    } finally {
+      setRecoveringLegacyBusy(false);
+    }
+  };
+
+  const handleCopyManualUpgradeCmd = async () => {
+    try {
+      await navigator.clipboard?.writeText("hrp update");
+      toast(`已复制 hrp update，可在「${host.name}」终端粘贴运行`);
+    } catch {
+      toast(`请在「${host.name}」终端运行：hrp update`);
+    }
+  };
 
   const renderStatus = (id: HostToolId, newer: string | null, known: string | undefined) => {
     const jobItem =
@@ -503,21 +592,44 @@ function HostToolCard({
       <div className="tool-host-head">
         <div className="tool-host-title-wrap">
           <span className="tool-host-name">{host.name}</span>
+          {isLocalHost ? (
+            <span className="tool-local-chip" data-testid={`host-local-badge-${host.id}`}>
+              本机
+            </span>
+          ) : null}
           {platLabel ? <span className="tool-platform-chip">{platLabel}</span> : null}
           {data ? (
             guardView.supported ? (
-              <span
-                className={`tool-guard-chip ${guardView.autoInstall ? "is-auto" : "is-manual"}`}
-                data-testid={`host-guard-auto-${host.id}`}
-                title={
-                  guardView.autoInstall
-                    ? "该电脑已开启本机空闲自动更新，仅对这台电脑生效"
-                    : "该电脑未开启本机空闲自动更新，仅接受手动或批量触发"
-                }
-              >
-                <ShieldCheck size={11.5} />
-                <span>{guardView.autoInstall ? "本机自动更新：已开启" : "本机自动更新：未开启"}</span>
-              </span>
+              !guardView.managedInstall ? (
+                <span
+                  className="tool-guard-chip is-legacy"
+                  data-testid={`host-guard-unmanaged-${host.id}`}
+                  title="当前主机以源码/非托管目录运行，不支持后台自动更新，请在该电脑手动更新"
+                >
+                  <AlertTriangle size={11.5} />
+                  <span>源码目录（不支持自动更新）</span>
+                </span>
+              ) : (
+                <div
+                  className={`tool-guard-chip is-interactive ${effectiveAutoInstall ? "is-auto" : "is-manual"}`}
+                  data-testid={`host-guard-auto-${host.id}`}
+                  title={
+                    effectiveAutoInstall
+                      ? "该电脑已开启本机空闲自动更新，点击开关可关闭"
+                      : "点击开关即可开启该电脑的空闲自动更新"
+                  }
+                >
+                  <ShieldCheck size={11.5} />
+                  <span>{effectiveAutoInstall ? "本机自动更新：已开启" : "本机自动更新：未开启"}</span>
+                  <PocketSwitch
+                    checked={effectiveAutoInstall}
+                    disabled={togglingAuto || fleetRunning}
+                    label={`切换 ${host.name} 自动更新`}
+                    data-testid={`host-auto-update-toggle-${host.id}`}
+                    onCheckedChange={(next) => void handleToggleAutoUpdate(next)}
+                  />
+                </div>
+              )
             ) : (
               <span
                 className="tool-guard-chip is-legacy"
@@ -581,6 +693,34 @@ function HostToolCard({
         </div>
       ) : null}
 
+      {showLegacyBusyHint && effectiveHostUpgrade ? (
+        <div className="tool-guard-strip is-legacy" data-testid={`host-legacy-busy-hint-${host.id}`}>
+          <AlertTriangle size={12.5} />
+          <span>{effectiveHostUpgrade.message}</span>
+          <div className="row wrap" style={{ gap: 6, marginLeft: "auto" }}>
+            <PocketButton
+              size="sm"
+              variant="primary"
+              disabled={recoveringLegacyBusy || hostUpgradeActive || fleetRunning}
+              data-testid={`host-legacy-close-retry-${host.id}`}
+              onClick={() => void handleCloseSpacesAndRetryLegacy()}
+            >
+              <RefreshCw size={11.5} className={recoveringLegacyBusy ? "pk-spin" : undefined} />
+              <span>{recoveringLegacyBusy ? "正在清理并重试…" : "关闭空闲空间并重试"}</span>
+            </PocketButton>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              data-testid={`host-copy-upgrade-cmd-${host.id}`}
+              onClick={() => void handleCopyManualUpgradeCmd()}
+            >
+              <Copy size={11.5} />
+              <span>复制 hrp update</span>
+            </PocketButton>
+          </div>
+        </div>
+      ) : null}
+
       {data && !guardView.supported ? (
         <div className="tool-guard-strip is-legacy" data-testid={`host-legacy-hint-${host.id}`}>
           <AlertTriangle size={12.5} />
@@ -621,6 +761,9 @@ function HostToolCard({
                 <span>
                   繁忙已推迟（待空闲重试）：
                   {guardView.deferredEntries.map((d) => d.label).join("、")}
+                  {guardView.busyReasons.length > 0
+                    ? `（当前占用：${formatHostBusyReasons(guardView.busyReasons)}）`
+                    : ""}
                 </span>
               </span>
               {effectiveFleetResult?.status !== "deferred" ? (
@@ -687,6 +830,7 @@ export function ToolVersionsSection() {
   const toast = useToast();
   const [suiteUpdating, setSuiteUpdating] = useState(false);
   const devices = liveStore.use((s) => s.devices);
+  const localHostId = localHostIdStore.use((s) => s);
   const updateCfg = useClientConfig().update;
   const autoCheck = updateCfg.autoCheck;
   const fleetRunning = fleetUpdateStore.use((s) => s.running);
@@ -805,11 +949,16 @@ export function ToolVersionsSection() {
       const latestAppVer = desktopInfo?.latest || appVersion();
 
       let updatedHosts = 0;
-      let updatedComponents = 0;
+      let completedComponents = 0;
+      let inProgressComponents = 0;
+      let deferredHosts = 0;
       const errors: string[] = [];
 
       for (const { host, inv } of hostChecks) {
-        if (!inv) continue;
+        if (!inv) {
+          errors.push(`${host.name}: 无法读取组件状态`);
+          continue;
+        }
         const tools = inv.tools;
         const hostTargetVer =
           tools.latest?.hostd && compareVersions(tools.latest.hostd, latestAppVer) > 0
@@ -818,23 +967,26 @@ export function ToolVersionsSection() {
         const hostVer = bareVersionLabel(inv.hostVersion) || bareVersionLabel(host.version);
         const targets = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
         if (targets.length === 0) continue;
-        updatedHosts += 1;
-        updatedComponents += targets.length;
-        try {
-          await dispatchHostToolUpdate({
-            hostId: host.id,
-            hostName: host.name,
-            targets,
-            fromVersion: hostVer || host.version,
-            targetVersion: hostTargetVer,
-            onToast: () => {},
-            runNonHostd: async (nonHostdTargets) => {
-              await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 20_000 }, 30_000);
-            },
-          });
-          void refreshHost(host.id, false);
-        } catch (err) {
-          errors.push(`${host.name}: ${(err as Error).message || "更新失败"}`);
+        const outcome = await executeSuiteHostUpdate({
+          hostId: host.id,
+          hostName: host.name,
+          targets,
+          fromVersion: hostVer || host.version,
+          targetVersion: hostTargetVer,
+          onToast: toast,
+        });
+        void refreshHost(host.id, false);
+        if (outcome.ok) {
+          if (outcome.updatedCount > 0) {
+            updatedHosts += 1;
+            completedComponents += outcome.completedCount;
+            inProgressComponents += outcome.inProgressCount;
+          }
+          if (outcome.deferred) deferredHosts += 1;
+        } else {
+          for (const errMsg of outcome.errors) {
+            errors.push(`${host.name}: ${errMsg}`);
+          }
         }
       }
 
@@ -842,18 +994,25 @@ export function ToolVersionsSection() {
       let startedDesktop = false;
       if (desktopInfo?.hasUpdate && desktopState.installPhase === "idle") {
         startedDesktop = true;
+        inProgressComponents += 1;
         void startUpdateDownload();
       }
 
+      const totalComponents = completedComponents + inProgressComponents;
       if (errors.length > 0) {
-        toast(`全家桶同步部分失败：${errors.slice(0, 2).join("；")}`, true);
-      } else if (updatedHosts === 0 && !startedDesktop) {
+        toast(`全家桶更新失败：${errors.slice(0, 2).join("；")}`, true);
+      } else if (updatedHosts === 0 && deferredHosts === 0 && !startedDesktop) {
         toast("全家桶所有端与组件均已是最新版本");
       } else {
         const parts: string[] = [];
         if (startedDesktop && desktopInfo?.latest) parts.push(`桌面端 v${desktopInfo.latest}`);
-        if (updatedHosts > 0) parts.push(`${updatedHosts} 台电脑共 ${updatedComponents} 项组件`);
-        toast(`已启动全家桶同步更新：${parts.join(" + ")}`);
+        if (updatedHosts > 0) parts.push(`${updatedHosts} 台电脑共 ${totalComponents - (startedDesktop ? 1 : 0)} 项组件`);
+        if (deferredHosts > 0) parts.push(`${deferredHosts} 台繁忙推迟`);
+        toast(
+          inProgressComponents > 0
+            ? `已启动全家桶同步更新：${parts.join(" + ")}`
+            : `全家桶同步更新完成：${parts.join(" + ")}`,
+        );
       }
     } finally {
       setSuiteUpdating(false);
@@ -940,6 +1099,7 @@ export function ToolVersionsSection() {
           <HostToolCard
             key={h.id}
             host={h}
+            isLocalHost={Boolean(localHostId && h.id === localHostId)}
             entry={byHost[h.id]}
             deviceVersionSeq={deviceVersionSeqByHost[h.id]}
             fleetRunning={fleetRunning}
@@ -956,6 +1116,20 @@ export function ToolVersionsSection() {
       <ConfigSwitch
         k="update.autoInstall"
         disabled={!autoCheck}
+        onChanged={(enabled) => {
+          const targetLocal = localHostId?.trim();
+          if (targetLocal) {
+            if (enabled) clearLocalHostCoUpgradeEntry(targetLocal);
+            void rpcCall(targetLocal, "tools.setAutoUpdate", { autoInstall: enabled }, 8_000)
+              .catch(() => undefined)
+              .finally(() => {
+                void refreshHost(targetLocal, false);
+                if (enabled) maybeAutoUpgradeLocalHost();
+              });
+          } else if (enabled) {
+            maybeAutoUpgradeLocalHost();
+          }
+        }}
         about={
           autoCheck
             ? "仅对当前这台电脑生效：空闲时自动安装已校验更新，不打断运行中的会话；不会联动其他电脑"

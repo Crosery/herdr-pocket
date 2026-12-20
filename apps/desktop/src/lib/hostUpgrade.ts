@@ -60,6 +60,15 @@ export function bareVersion(raw: string | undefined): string {
   return raw.match(/\d+(?:\.\d+)+(?:-[\w.]+)?/)?.[0] ?? raw.trim().replace(/^v/i, "");
 }
 
+export function formatHostdUpgradeError(raw: string, fromVersion?: string): string {
+  const clean = raw.trim();
+  if (/当前有活跃任务或操控会话/.test(clean)) {
+    const ver = bareVersion(fromVersion);
+    return `旧版后台${ver ? `（v${ver}）` : ""}将打开的浏览器空间或预览会话误判为繁忙，请关闭该电脑浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+  }
+  return clean || "升级失败";
+}
+
 export function isHostUpgradeActive(entry: HostUpgradeEntry | undefined | null): boolean {
   if (!entry) return false;
   return entry.phase === "starting" || entry.phase === "running" || entry.phase === "restarting";
@@ -235,7 +244,7 @@ function applySnapshot(hostId: string, snap: ToolUpdateJobSnapshot): void {
   if (item) {
     stopPoll(hostId);
     if (!item.ok || item.status === "failed") {
-      const msg = item.message || "升级失败";
+      const msg = formatHostdUpgradeError(item.message || "升级失败", cur.fromVersion);
       patchEntry(hostId, {
         ...cur,
         phase: "failed",
@@ -296,6 +305,7 @@ export function dismissHostUpgrade(hostId: string): void {
   if (timer !== undefined) clearTimeout(timer);
   doneClearTimers.delete(hostId);
   toastCallbacks.delete(hostId);
+  clearLocalHostCoUpgradeEntry(hostId);
   patchEntry(hostId, null);
 }
 
@@ -311,6 +321,7 @@ export async function startHostdUpgrade(
     fromVersion?: string;
     targetVersion?: string;
     mode?: "automatic";
+    force?: boolean;
     tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
   } = {},
@@ -346,7 +357,12 @@ export async function startHostdUpgrade(
   try {
     // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
     // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
-    const snap = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 3_000 }, 20_000);
+    const snap = await rpcCall(
+      hostId,
+      "tools.update",
+      { targets: ["hostd"], waitMs: 3_000, ...(opts.force ? { force: true } : {}) },
+      20_000,
+    );
     if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
     if (snap.handoffId || snap.completed.some((item) => item.id === "hostd" && item.handoffId)) {
       await trackUpdate({ hostId, hostName, targets: ["hostd"], fromVersion, targetVersion }, {}, signal, undefined, snap);
@@ -554,18 +570,20 @@ async function trackUpdate(
   if (!controller.signal.aborted && trackHost && current?.guarded) {
     const phase = outcome.status === "completed" ? "done" : outcome.status === "deferred" ? "deferred" : "failed";
     const updatedAt = Date.now();
+    const displayMessage =
+      phase === "failed" ? formatHostdUpgradeError(outcome.message, fromVersion || current.fromVersion) : outcome.message;
     patchEntry(hostId, {
       ...current,
       phase,
       updatedAt,
       settledSeq,
-      message: outcome.message,
+      message: displayMessage,
       handoffId: outcome.receipt?.id ?? outcome.snapshot?.handoffId,
       jobId: outcome.snapshot?.jobId,
       targetVersion: outcome.receipt?.toVersion ?? current.targetVersion,
     });
     if (phase === "done") scheduleDoneClear(hostId, updatedAt);
-    if (mode !== "fleet") emitToast(hostId, `${hostName}：${outcome.message}`, phase === "failed");
+    if (mode !== "fleet") emitToast(hostId, `${hostName}：${displayMessage}`, phase === "failed");
   }
   return { hostId, ...outcome, settledSeq };
 }
@@ -665,6 +683,8 @@ export interface DispatchHostToolUpdateOptions {
   targets: HostToolId[];
   fromVersion?: string;
   targetVersion?: string;
+  /** Explicit user-initiated manual/force update bypasses busy deferral on supporting daemons. */
+  force?: boolean;
   onToast?: (text: string, isError?: boolean) => void;
   runNonHostd?: (targets: NonHostdToolId[]) => Promise<void>;
   runHostd?: (
@@ -673,6 +693,7 @@ export interface DispatchHostToolUpdateOptions {
     opts: {
       fromVersion?: string;
       targetVersion?: string;
+      force?: boolean;
       onToast?: (text: string, isError?: boolean) => void;
     },
   ) => Promise<void>;
@@ -709,6 +730,7 @@ export async function dispatchHostToolUpdate(
     await runHostd(opts.hostId, opts.hostName, {
       fromVersion: opts.fromVersion,
       targetVersion: opts.targetVersion,
+      ...(opts.force ? { force: true } : {}),
       onToast: opts.onToast,
     });
   }
@@ -722,10 +744,273 @@ export async function dispatchHostToolUpdate(
 // A pending capability read belongs to one link only. A late reply must neither start an
 // install on the next link nor remove its reservation for the same host/version.
 const coUpgrades = new Map<string, symbol>();
+const coUpgradeRetryAfter = new Map<string, number>();
+/** Cooldown after a transient co-upgrade failure before automatic retry is allowed (prevents spam while never bricking). */
+export const CO_UPGRADE_FAILED_COOLDOWN_MS = 10 * 60 * 1000;
+
+/** Clears any cached co-upgrade dedup entry for `hostId` (e.g. after dismissal or explicit auto-update toggle). */
+export function clearLocalHostCoUpgradeEntry(hostId: string): void {
+  const prefix = `${hostId}@`;
+  for (const key of [...coUpgrades.keys()]) {
+    if (key.startsWith(prefix)) coUpgrades.delete(key);
+  }
+  for (const key of [...coUpgradeRetryAfter.keys()]) {
+    if (key.startsWith(prefix)) coUpgradeRetryAfter.delete(key);
+  }
+}
+
+export interface ToggleHostAutoUpdateResult {
+  ok: boolean;
+  autoInstall?: boolean;
+  managedInstall?: boolean;
+  triggered?: boolean;
+  toastText: string;
+  isError: boolean;
+}
+
+/**
+ * Toggles per-host automatic installation via `tools.setAutoUpdate`, clears stale local co-upgrade
+ * dedup entries when enabling, and returns a clear user-facing toast (including friendly guidance
+ * when targeting an older daemon like 0.3.32 or an unmanaged source checkout).
+ */
+export async function toggleHostAutoUpdate(opts: {
+  hostId: string;
+  hostName: string;
+  hostVersion?: string;
+  next: boolean;
+  rpc?: typeof rpcCall;
+  triggerLocalCoUpgrade?: () => boolean;
+}): Promise<ToggleHostAutoUpdateResult> {
+  const call = opts.rpc ?? rpcCall;
+  try {
+    const res = await call(opts.hostId, "tools.setAutoUpdate", { autoInstall: opts.next }, 10_000);
+    if ((opts.next && res.managedInstall === false) || res.ok === false) {
+      return {
+        ok: false,
+        autoInstall: false,
+        managedInstall: res.managedInstall,
+        triggered: false,
+        toastText:
+          res.message ||
+          `${opts.hostName} 以源码/非托管目录运行，无法自动更新后台服务，请在该电脑手动更新`,
+        isError: true,
+      };
+    }
+    if (res.autoInstall) {
+      clearLocalHostCoUpgradeEntry(opts.hostId);
+      (opts.triggerLocalCoUpgrade ?? maybeAutoUpgradeLocalHost)();
+      return {
+        ok: true,
+        autoInstall: true,
+        managedInstall: res.managedInstall,
+        triggered: Boolean(res.triggered),
+        toastText: res.triggered
+          ? `${opts.hostName} 已开启自动更新，正在后台空闲升级`
+          : `${opts.hostName} 已开启自动更新（空闲时自动安装新版本）`,
+        isError: false,
+      };
+    }
+    return {
+      ok: true,
+      autoInstall: false,
+      managedInstall: res.managedInstall,
+      triggered: false,
+      toastText: `${opts.hostName} 已关闭自动更新`,
+      isError: false,
+    };
+  } catch (err) {
+    const raw = (err as Error)?.message || "切换自动更新失败";
+    if (/unknown method|unsupported/i.test(raw)) {
+      const ver = bareVersion(opts.hostVersion);
+      return {
+        ok: false,
+        toastText: `${opts.hostName} 后台版本（${ver ? `v${ver}` : "旧版"}）暂不支持远程切换自动更新，请先升级该电脑后台至最新版`,
+        isError: true,
+      };
+    }
+    return {
+      ok: false,
+      toastText: `${opts.hostName} 切换自动更新失败：${raw}`,
+      isError: true,
+    };
+  }
+}
+
+export interface SuiteHostPlan {
+  hostId: string;
+  hostName: string;
+  targets: HostToolId[];
+  fromVersion?: string;
+  targetVersion?: string;
+  onToast?: (text: string, isError?: boolean) => void;
+}
+
+export interface SuiteHostOutcome {
+  hostId: string;
+  hostName: string;
+  ok: boolean;
+  deferred?: boolean;
+  errors: string[];
+  completedCount: number;
+  inProgressCount: number;
+  /** Total non-failed items handled (completedCount + inProgressCount). */
+  updatedCount: number;
+}
+
+/**
+ * Executes a full-suite update for a single host with truthful result tracking:
+ * - Non-hostd components: calls `tools.update` with `force: true`, polls `tools.updateStatus`
+ *   until completion (or bounded timeout), and inspects every `completed` item for failures.
+ * - `hostd`: invokes `startHostdUpgrade` with `force: true` (preserving `onToast` so async restart
+ *   failures always surface to the user), reads the real `hostUpgradeStore` phase, and strictly
+ *   distinguishes `completedCount` (`done`) from `inProgressCount` (`starting`/`running`/`restarting`).
+ */
+export async function executeSuiteHostUpdate(
+  plan: SuiteHostPlan,
+  deps: {
+    rpc?: typeof rpcCall;
+    runHostd?: typeof startHostdUpgrade;
+    pollIntervalMs?: number;
+    maxPollAttempts?: number;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<SuiteHostOutcome> {
+  const call = deps.rpc ?? rpcCall;
+  const runHostd = deps.runHostd ?? startHostdUpgrade;
+  const pollIntervalMs = deps.pollIntervalMs ?? 1_500;
+  const maxPollAttempts = deps.maxPollAttempts ?? 60;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+
+  const nonHostdTargets = plan.targets.filter((id): id is NonHostdToolId => id !== "hostd");
+  const includesHostd = plan.targets.includes("hostd");
+  const errors: string[] = [];
+  let deferred = false;
+  let completedCount = 0;
+  let inProgressCount = 0;
+
+  if (nonHostdTargets.length > 0) {
+    try {
+      let snap = await call(
+        plan.hostId,
+        "tools.update",
+        { targets: nonHostdTargets, waitMs: 15_000, force: true },
+        30_000,
+      );
+      let attempts = 0;
+      while (snap.running && attempts < maxPollAttempts) {
+        attempts += 1;
+        await sleep(pollIntervalMs);
+        const next = await call(plan.hostId, "tools.updateStatus", { jobId: snap.jobId }, 8_000);
+        if (!next) {
+          errors.push("组件更新任务状态丢失");
+          break;
+        }
+        snap = next;
+      }
+      if (snap.running) {
+        errors.push("组件更新超时未完成");
+      } else {
+        for (const item of snap.completed) {
+          if (item.status === "failed" || (!item.ok && item.status !== "deferred")) {
+            errors.push(`${item.id}: ${item.message || "更新失败"}`);
+          } else if (item.status === "deferred") {
+            deferred = true;
+          } else {
+            completedCount += 1;
+          }
+        }
+        const missing = nonHostdTargets.filter((id) => !snap.completed.some((c) => c.id === id));
+        if (missing.length > 0) {
+          errors.push(`未返回组件更新结果（${missing.join("、")}）`);
+        }
+      }
+    } catch (err) {
+      errors.push((err as Error)?.message || "组件更新失败");
+    }
+  }
+
+  if (includesHostd) {
+    try {
+      await runHostd(plan.hostId, plan.hostName, {
+        fromVersion: plan.fromVersion,
+        targetVersion: plan.targetVersion,
+        force: true,
+        onToast: plan.onToast,
+      });
+      const state = hostUpgradeStore.get().byHost[plan.hostId];
+      if (state?.phase === "failed") {
+        errors.push(state.message || "后台更新失败");
+      } else if (state?.phase === "deferred") {
+        deferred = true;
+      } else if (state?.phase === "done") {
+        completedCount += 1;
+      } else if (state && isHostUpgradeActive(state)) {
+        inProgressCount += 1;
+      } else {
+        inProgressCount += 1;
+      }
+    } catch (err) {
+      errors.push((err as Error)?.message || "后台更新失败");
+    }
+  }
+
+  return {
+    hostId: plan.hostId,
+    hostName: plan.hostName,
+    ok: errors.length === 0,
+    ...(deferred ? { deferred } : {}),
+    errors,
+    completedCount,
+    inProgressCount,
+    updatedCount: completedCount + inProgressCount,
+  };
+}
+
+/**
+ * Legacy 0.3.32 busy-false-positive recovery helper: finishes idle resident AI browser spaces
+ * via the real `browser.act({ op: "finish", spaceId, actor: "user" })` RPC while skipping spaces
+ * where an agent is actively working (`ownership === "agentWorking"`).
+ */
+export async function closeIdleBrowserSpacesForLegacyUpgrade(
+  hostId: string,
+  rpc: typeof rpcCall = rpcCall,
+): Promise<{ closedCount: number; skippedActiveCount: number; failedCount: number; error?: string }> {
+  try {
+    const status = await rpc(hostId, "browser.status", {}, 8_000);
+    const spaces = Array.isArray(status?.spaces) ? status.spaces : [];
+    let closedCount = 0;
+    let skippedActiveCount = 0;
+    let failedCount = 0;
+    for (const sp of spaces) {
+      if (!sp?.id) continue;
+      if (sp.ownership === "agentWorking") {
+        skippedActiveCount += 1;
+        continue;
+      }
+      const res = await rpc(
+        hostId,
+        "browser.act",
+        { op: "finish", spaceId: sp.id, actor: "user" },
+        10_000,
+      ).catch(() => null);
+      if (res?.ok === true) closedCount += 1;
+      else failedCount += 1;
+    }
+    return { closedCount, skippedActiveCount, failedCount };
+  } catch (err) {
+    return {
+      closedCount: 0,
+      skippedActiveCount: 0,
+      failedCount: 0,
+      error: (err as Error)?.message || "读取浏览器空间失败",
+    };
+  }
+}
 
 /** Clears the Desktop <-> co-located hostd co-upgrade deduplication set (called on link teardown / tests). */
 export function resetLocalHostCoUpgradeDedup(): void {
   coUpgrades.clear();
+  coUpgradeRetryAfter.clear();
   link.abort();
   link = new AbortController();
   currentFleet = undefined;
@@ -738,6 +1023,7 @@ export interface LocalHostCoUpgradeOptions {
   appVersion?: string;
   devices?: Record<string, Device>;
   triggerUpgrade?: typeof startHostdUpgrade;
+  now?: () => number;
 }
 
 function localUpgradeCandidate(opts: LocalHostCoUpgradeOptions) {
@@ -759,8 +1045,15 @@ function localUpgradeCandidate(opts: LocalHostCoUpgradeOptions) {
 export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}): boolean {
   const candidate = localUpgradeCandidate(opts);
   if (!candidate) return false;
+  const nowFn = opts.now ?? Date.now;
   const { hostId, targetVer, hostVer } = candidate;
   const key = `${hostId}@${targetVer}`;
+  const retryAt = coUpgradeRetryAfter.get(key);
+  if (retryAt !== undefined) {
+    if (nowFn() < retryAt) return false;
+    coUpgradeRetryAfter.delete(key);
+    coUpgrades.delete(key);
+  }
   if (coUpgrades.has(key)) return false;
   const probe = Symbol();
   coUpgrades.set(key, probe);
@@ -780,8 +1073,19 @@ export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}):
       mode: "automatic",
       tools: info.tools,
     });
+    // If the host deferred because it was busy, release the dedup latch so the next idle event can retry.
+    // If it failed transiently, hold a bounded cooldown (preventing retry storms while never permanently bricking).
+    const settled = hostUpgradeStore.get().byHost[hostId];
+    if (coUpgrades.get(key) === probe) {
+      if (settled?.phase === "deferred") {
+        coUpgrades.delete(key);
+      } else if (settled?.phase === "failed") {
+        coUpgradeRetryAfter.set(key, nowFn() + CO_UPGRADE_FAILED_COOLDOWN_MS);
+      }
+    }
   }).catch((err) => {
     logger.warn("update", `local hostd co-upgrade skipped: ${(err as Error).message}`);
+    if (coUpgrades.get(key) === probe) coUpgrades.delete(key);
   }).finally(() => {
     if (!dispatched && coUpgrades.get(key) === probe) coUpgrades.delete(key);
   });
