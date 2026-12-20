@@ -251,6 +251,7 @@ import {
   terminalPaletteSig,
   type TerminalThemeSpec,
 } from "../lib/terminalTheme";
+import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { themeStore } from "../lib/themes";
 import { openSettingsFrame, openWebTab } from "../shell/shellStore";
 import { IS_MAC, matchShortcut } from "../shell/shortcuts";
@@ -1112,6 +1113,7 @@ export function TerminalSurface({
       const preserveViewport = Boolean(opts?.preserveViewport);
       const term = termRef.current;
       if (!preserveViewport) {
+        autoChatSwitchController.notifyTerminalUserInput(agent.key);
         lastInputAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
         lastInputLenRef.current = data.length;
         cancelWheelAnimRef.current?.();

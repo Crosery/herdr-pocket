@@ -82,16 +82,28 @@ export const topBannerVisibilityStore = createStore<{ active: boolean; assistant
   assistantMode: false,
 });
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastOptions {
+  tone?: "info" | "error" | "hangup" | "warning";
+  duration?: number;
+  action?: ToastAction;
+}
+
 interface ToastEntry {
   id: number;
   message: string;
   tone: "info" | "error" | "hangup" | "warning";
 }
 
-const ToastCtx = createContext<(msg: string, opts?: { tone?: "info" | "error" | "hangup" | "warning"; duration?: number } | boolean) => void>(() => {});
+const ToastCtx = createContext<(msg: string, opts?: ToastOptions | boolean) => void>(() => {});
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<ToastEntry[]>([]);
+  const [activeAction, setActiveAction] = useState<{ toastId: number; action: ToastAction } | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topBanner = topBannerVisibilityStore.use((s) => s);
 
@@ -105,9 +117,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (message: string, opts?: { tone?: "info" | "error" | "hangup" | "warning"; duration?: number } | boolean) => {
+    (message: string, opts?: ToastOptions | boolean) => {
       const tone: ToastEntry["tone"] =
         typeof opts === "boolean" ? (opts ? "error" : "info") : (opts?.tone ?? "info");
+      const action = typeof opts === "object" ? opts?.action : undefined;
       const ms = typeof opts === "object" && opts?.duration ? opts.duration : tone === "hangup" ? 1100 : tone === "error" ? 2800 : 2100;
       const id = Date.now() + Math.random();
       if (timerRef.current !== null) {
@@ -115,9 +128,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       }
       // Strictly cap generic toasts to 1 at a time (never stack multiple cards).
       setList([{ id, message, tone }]);
+      setActiveAction(action ? { toastId: id, action } : null);
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         setList((prev) => prev.filter((t) => t.id !== id));
+        setActiveAction((prev) => (prev?.toastId === id ? null : prev));
       }, ms);
     },
     [],
@@ -130,18 +145,43 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <ToastCtx.Provider value={push}>
         {children}
         <div className={viewportCls} aria-live="polite">
-          {list.map((t) => (
-            <div
-              key={t.id}
-              className={`toast-item${t.tone === "error" ? " error" : ""}`}
-              onClick={() => setList((prev) => prev.filter((x) => x.id !== t.id))}
-            >
-              <span className={`toast-badge ${t.tone}`}>
-                {t.tone === "error" || t.tone === "warning" ? <AlertCircle size={14} /> : t.tone === "hangup" ? <PhoneOff size={14} /> : <CheckCircle2 size={14} />}
-              </span>
-              <span>{t.message}</span>
-            </div>
-          ))}
+          {list.map((t) => {
+            const toastAction = activeAction && activeAction.toastId === t.id ? activeAction.action : null;
+            return (
+              <div
+                key={t.id}
+                className={`toast-item${t.tone === "error" ? " error" : ""}`}
+                onClick={() => {
+                  setList((prev) => prev.filter((x) => x.id !== t.id));
+                  setActiveAction((prev) => (prev?.toastId === t.id ? null : prev));
+                }}
+              >
+                <span className={`toast-badge ${t.tone}`}>
+                  {t.tone === "error" || t.tone === "warning" ? <AlertCircle size={14} /> : t.tone === "hangup" ? <PhoneOff size={14} /> : <CheckCircle2 size={14} />}
+                </span>
+                <span>{t.message}</span>
+                {toastAction ? (
+                  <button
+                    type="button"
+                    className="toast-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const fn = toastAction.onClick;
+                      if (timerRef.current !== null) {
+                        clearTimeout(timerRef.current);
+                        timerRef.current = null;
+                      }
+                      setList((prev) => prev.filter((x) => x.id !== t.id));
+                      setActiveAction((prev) => (prev?.toastId === t.id ? null : prev));
+                      fn();
+                    }}
+                  >
+                    {toastAction.label}
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </ToastCtx.Provider>
     </Tooltip.Provider>

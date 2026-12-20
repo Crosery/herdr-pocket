@@ -536,7 +536,7 @@ export function TerminalSettingsSection() {
       <ConfigSwitch k="terminal.cursorBlink" />
       <ConfigSwitch
         k="terminal.autoSwitchToChat"
-        about="在普通终端内启动 claude / codex / omp / gemini 等 Agent 时自动切到对话模式（默认关闭）"
+        about="仅在前台普通终端新启动 Agent 且对话就绪后单次自动切入对话视图；不会覆盖手动切回终端，也不会跨设备广播（默认关闭）"
       />
     </>
   );

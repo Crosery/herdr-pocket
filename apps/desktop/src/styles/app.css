@@ -2360,6 +2360,31 @@ html[data-app-focused="false"] .pk-dialog,
   cursor: pointer;
 }
 
+.toast-action-btn {
+  margin-left: 4px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--accent-text) 28%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.toast-action-btn:hover {
+  background: color-mix(in srgb, var(--accent-text) 14%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent-text) 48%, transparent);
+}
+
+.toast-action-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
 .toast-item.error {
   border-color: color-mix(in srgb, var(--blush-text) 35%, transparent);
 }

@@ -70,6 +70,7 @@ import { evictBrowserHubSpace, findStaleActiveHubHosts } from "../lib/browserHub
 import { portalStore, subscribeHostPortals, subscribePortalClosed } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
+import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { logAction } from "../lib/log";
 import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
@@ -137,6 +138,7 @@ import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import {
   clearPendingRemoteFocus,
+  consumeRemoteChangedAgentModeKeys,
   resolveSyncedAgentPaneMode,
   syncedUiStateStore,
 } from "../lib/uiStateSync";
@@ -269,9 +271,19 @@ function toggleFocusedAgentMode() {
   const content = focusedLeafOfTab(ref.tab).content;
   if (content.kind !== "agent") return;
   const targetAgent = getAgentByKeyIndex(liveStore.get().agents).get(content.agentKey);
-  const cur = content.mode ?? "term";
+  const canChat = targetAgent ? canUseChatUi(targetAgent) : true;
+  const cur = resolveSyncedAgentPaneMode(content.agentKey, canChat, content.mode, "term");
   const next = cur === "chat" ? "term" : "chat";
-  if (next === "chat" && !canUseChatUi(targetAgent)) return;
+  if (next === "chat" && !canChat) return;
+  if (next === "term") {
+    autoChatSwitchController.recordManualTermLock(
+      content.agentKey,
+      targetAgent?.programPid ?? null,
+      targetAgent?.sessionKey ?? null,
+    );
+  } else {
+    autoChatSwitchController.disarm(content.agentKey, "manual_chat_mode");
+  }
   logAction("ui", "ui.mode", { mode: next, via: "shortcut" });
   setPaneAgentMode(ref.tab.id, ref.paneId, next);
 }
@@ -604,7 +616,9 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
 
   useEffect(() => {
     if (remoteHydrationSeq === 0) return;
-    applySyncedAgentViewModes(syncedUiStateStore.get().state);
+    const changedKeys = consumeRemoteChangedAgentModeKeys();
+    if (changedKeys.length === 0) return;
+    applySyncedAgentViewModes(syncedUiStateStore.get().state, undefined, { onlyKeys: changedKeys });
   }, [remoteHydrationSeq]);
 
   // The first time agents arrive with nothing open, open the most urgent one, so the work
