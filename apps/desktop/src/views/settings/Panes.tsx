@@ -518,6 +518,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
           playSound: alertSound,
           forceForeground: true,
           skipDedup: true,
+          source: "test",
         },
       );
       await refreshPermissionStatus();

@@ -18,7 +18,106 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::AppHandle;
+
+/// `UNNotificationPresentationOptionSound` (`1 << 1`)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const UN_PRESENTATION_OPTION_SOUND: usize = 1 << 1;
+/// `UNNotificationPresentationOptionList` (`1 << 3`)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const UN_PRESENTATION_OPTION_LIST: usize = 1 << 3;
+/// `UNNotificationPresentationOptionBanner` (`1 << 4`)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const UN_PRESENTATION_OPTION_BANNER: usize = 1 << 4;
+
+/// Extra grace margin after `NSSound::duration()` before releasing the handle so macOS
+/// audio output completes cleanly without clipping the tail.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SOUND_RELEASE_GRACE_MS: u64 = 250;
+/// Minimum scheduled release delay when an OS audio file reports zero or non-finite duration.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SOUND_RELEASE_MIN_MS: u64 = 500;
+/// Upper bound on scheduled release delay so malformed metadata can never pin an audio fd indefinitely.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SOUND_RELEASE_MAX_MS: u64 = 15_000;
+
+/// True iff `SendNativeNotificationReq.os_sound` explicitly requests the native OS default sound.
+pub(crate) fn request_wants_os_sound(os_sound: Option<&str>) -> bool {
+    matches!(os_sound.map(str::trim), Some("default"))
+}
+
+/// Computes `UNNotificationPresentationOptions` for foreground macOS banners.
+/// Never attaches `UNNotificationPresentationOptionSound` unless the request actually
+/// attached an OS sound (`os_sound == "default"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const fn macos_presentation_options(has_os_sound: bool) -> usize {
+    let base = UN_PRESENTATION_OPTION_LIST | UN_PRESENTATION_OPTION_BANNER;
+    if has_os_sound {
+        base | UN_PRESENTATION_OPTION_SOUND
+    } else {
+        base
+    }
+}
+
+/// Computes how long to retain an active OS sound handle after playback starts before dropping it
+/// to release its `/System/Library/Sounds/*.aiff` file descriptor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn compute_sound_release_delay(duration_secs: f64) -> Duration {
+    let ms = if duration_secs.is_finite() && duration_secs > 0.0 {
+        let raw_ms = (duration_secs * 1000.0).ceil() as u64;
+        raw_ms.saturating_add(SOUND_RELEASE_GRACE_MS)
+    } else {
+        SOUND_RELEASE_MIN_MS
+    };
+    Duration::from_millis(ms.clamp(SOUND_RELEASE_MIN_MS, SOUND_RELEASE_MAX_MS))
+}
+
+/// Monotonic-generation holder for the currently playing native sound handle so scheduled
+/// post-playback cleanup frees its file descriptor without dropping a newer replacement sound.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct ActiveSoundSlot<T> {
+    generation: u64,
+    current: Option<T>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl<T> ActiveSoundSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            current: None,
+        }
+    }
+
+    pub fn replace(&mut self, next: T) -> (u64, Option<T>) {
+        self.generation = self.generation.wrapping_add(1);
+        let prev = self.current.replace(next);
+        (self.generation, prev)
+    }
+
+    pub fn peek_if_gen(&self, expected_gen: u64) -> Option<&T> {
+        if self.generation == expected_gen {
+            self.current.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn release_if_gen(&mut self, expected_gen: u64) -> Option<T> {
+        if self.generation == expected_gen {
+            self.current.take()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.current.is_none()
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
@@ -368,6 +467,8 @@ pub fn build_sound_catalog() -> SoundCatalog {
         }
         let default_blocked = pick_default_id(&items, &["Glass", "Ping"], "chime:bright");
         let default_done = pick_default_id(&items, &["Pop", "Hero", "Tink"], "chime:soft");
+        // Legacy catalog contract retained for `build_sound_catalog` unit assertions; desktop
+        // runtime IPC (`build_runtime_sound_catalog`) overrides macOS error alerts to a gentle chime.
         let default_error = pick_default_id(&items, &["Basso", "Sosumi", "Funk"], "chime:alert");
         SoundCatalog {
             platform: "macos",
@@ -519,7 +620,8 @@ mod mac {
     static NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
 
     thread_local! {
-        static ACTIVE_SOUND: RefCell<Option<Retained<NSSound>>> = const { RefCell::new(None) };
+        static ACTIVE_SOUND: RefCell<ActiveSoundSlot<Retained<NSSound>>> =
+            const { RefCell::new(ActiveSoundSlot::new()) };
     }
 
     define_class!(
@@ -534,12 +636,26 @@ mod mac {
             fn will_present(
                 &self,
                 _center: &AnyObject,
-                _notification: &AnyObject,
+                notification: &AnyObject,
                 completion_handler: &block2::DynBlock<dyn Fn(usize)>,
             ) {
-                // UNNotificationPresentationOptionSound (1<<1) | List (1<<3) | Banner (1<<4).
-                const BANNER_LIST_SOUND: usize = (1 << 1) | (1 << 3) | (1 << 4);
-                completion_handler.call((BANNER_LIST_SOUND,));
+                // Only include `UNNotificationPresentationOptionSound` when the notification
+                // content actually carries an OS sound (`os_sound == "default"`).
+                let has_os_sound = unsafe {
+                    let request: *mut AnyObject = msg_send![notification, request];
+                    if request.is_null() {
+                        false
+                    } else {
+                        let content: *mut AnyObject = msg_send![request, content];
+                        if content.is_null() {
+                            false
+                        } else {
+                            let sound: *mut AnyObject = msg_send![content, sound];
+                            !sound.is_null()
+                        }
+                    }
+                };
+                completion_handler.call((macos_presentation_options(has_os_sound),));
             }
 
             #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -695,6 +811,7 @@ mod mac {
             .ok_or_else(|| format!("未找到系统提示音：{stem}"))?;
         let path_str = path.to_string_lossy().into_owned();
         let path_for_main = path_str.clone();
+        let app_for_main = app.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_for_main = Arc::clone(&cancelled);
         let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
@@ -708,22 +825,66 @@ mod mac {
                 &ns_path,
                 true,
             );
-            let ok = if let Some(snd) = sound {
+            let started_info = if let Some(snd) = sound {
+                let duration_secs = snd.duration();
                 snd.setVolume(volume);
                 let started = snd.play();
-                ACTIVE_SOUND.with(|slot| {
-                    if let Some(prev) = slot.borrow_mut().take() {
-                        prev.stop();
-                    }
-                    if started {
-                        *slot.borrow_mut() = Some(snd);
+                if started {
+                    ACTIVE_SOUND.with(|slot| {
+                        let (sound_gen, prev) = slot.borrow_mut().replace(snd);
+                        if let Some(prev_snd) = prev {
+                            prev_snd.stop();
+                        }
+                        Some((sound_gen, duration_secs))
+                    })
+                } else {
+                    drop(snd);
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = tx.send(started_info.is_some());
+            if let Some((sound_gen, duration_secs)) = started_info {
+                let release_delay = compute_sound_release_delay(duration_secs);
+                let app_for_release = app_for_main.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(release_delay).await;
+                    let (check_tx, check_rx) = tokio::sync::oneshot::channel::<bool>();
+                    let run_res = app_for_release.run_on_main_thread(move || {
+                        let still_playing = ACTIVE_SOUND.with(|slot| {
+                            slot.borrow()
+                                .peek_if_gen(sound_gen)
+                                .is_some_and(|snd| snd.isPlaying())
+                        });
+                        if !still_playing {
+                            ACTIVE_SOUND.with(|slot| {
+                                let _ = slot.borrow_mut().release_if_gen(sound_gen);
+                            });
+                        }
+                        let _ = check_tx.send(still_playing);
+                    });
+                    if run_res.is_ok()
+                        && matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(SOUND_RELEASE_GRACE_MS),
+                                check_rx,
+                            )
+                            .await,
+                            Ok(Ok(true))
+                        )
+                    {
+                        tokio::time::sleep(Duration::from_millis(SOUND_RELEASE_GRACE_MS)).await;
+                        let _ = app_for_release.run_on_main_thread(move || {
+                            ACTIVE_SOUND.with(|slot| {
+                                if let Some(snd) = slot.borrow_mut().release_if_gen(sound_gen) {
+                                    snd.stop();
+                                }
+                            });
+                        });
                     }
                 });
-                started
-            } else {
-                false
-            };
-            let _ = tx.send(ok);
+            }
         });
         if run_err.is_ok() && rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false) {
             return Ok(true);
@@ -748,7 +909,7 @@ mod mac {
     ) -> SendNativeNotificationResult {
         use tauri_plugin_notification::NotificationExt;
 
-        let os_default_sound = req.os_sound.as_deref() == Some("default");
+        let os_default_sound = request_wants_os_sound(req.os_sound.as_deref());
         let Some(center) = current_center() else {
             // Unpackaged dev binary: deliver via tauri-plugin-notification without touching UNCenter.
             let mut b = app.notification().builder().title(&req.title).body(&req.body);
@@ -1157,11 +1318,25 @@ pub fn play_native_sound_id(app: &AppHandle, sound_id: &str, volume: f32) -> Res
     }
 }
 
+/// Builds the runtime sound catalog returned to the desktop frontend, replacing macOS's
+/// harsh `system:Basso` input-error buzz with a gentle system tone (`Purr` / `Submarine` / `Tink`).
+pub(crate) fn build_runtime_sound_catalog() -> SoundCatalog {
+    let mut catalog = build_sound_catalog();
+    if catalog.platform == "macos" && catalog.default_error == "system:Basso" {
+        catalog.default_error = pick_default_id(
+            &catalog.system_sounds,
+            &["Purr", "Submarine", "Tink", "Sosumi"],
+            "chime:beep",
+        );
+    }
+    catalog
+}
+
 #[tauri::command]
 pub async fn notification_sound_catalog() -> SoundCatalog {
-    tauri::async_runtime::spawn_blocking(build_sound_catalog)
+    tauri::async_runtime::spawn_blocking(build_runtime_sound_catalog)
         .await
-        .unwrap_or_else(|_| build_sound_catalog())
+        .unwrap_or_else(|_| build_runtime_sound_catalog())
 }
 
 #[tauri::command]
@@ -1387,5 +1562,128 @@ mod tests {
         assert_eq!(clamp_volume(Some(-1.0)), 0.05);
         assert_eq!(clamp_volume(Some(2.5)), 1.0);
         assert_eq!(clamp_volume(Some(0.4)), 0.4);
+    }
+}
+
+#[cfg(test)]
+mod sound_spam_p0_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn os_sound_none_never_requests_os_sound_or_attaches_presentation_sound_flag() {
+        assert!(!request_wants_os_sound(None));
+        assert!(!request_wants_os_sound(Some("")));
+        assert!(!request_wants_os_sound(Some("none")));
+        assert!(!request_wants_os_sound(Some("silent")));
+        assert!(request_wants_os_sound(Some("default")));
+        assert!(request_wants_os_sound(Some(" default ")));
+
+        let silent_opts = macos_presentation_options(false);
+        assert_eq!(
+            silent_opts & UN_PRESENTATION_OPTION_SOUND,
+            0,
+            "silent/os_sound==none notifications must not attach UNNotificationPresentationOptionSound"
+        );
+        assert_ne!(silent_opts & UN_PRESENTATION_OPTION_BANNER, 0);
+        assert_ne!(silent_opts & UN_PRESENTATION_OPTION_LIST, 0);
+
+        let sound_opts = macos_presentation_options(true);
+        assert_ne!(sound_opts & UN_PRESENTATION_OPTION_SOUND, 0);
+        assert_ne!(sound_opts & UN_PRESENTATION_OPTION_BANNER, 0);
+        assert_ne!(sound_opts & UN_PRESENTATION_OPTION_LIST, 0);
+    }
+
+    #[test]
+    fn active_sound_slot_releases_handles_after_playback_and_never_drops_newer_sound() {
+        struct TrackedHandle {
+            id: u32,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedHandle {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut slot = ActiveSoundSlot::new();
+        assert!(slot.is_empty());
+
+        let (gen1, prev1) = slot.replace(TrackedHandle {
+            id: 1,
+            dropped: Arc::clone(&drops),
+        });
+        assert!(prev1.is_none());
+        assert_eq!(slot.peek_if_gen(gen1).map(|h| h.id), Some(1));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Replacing before gen1's cleanup runs immediately yields gen1 so caller can stop & drop it.
+        let (gen2, prev2) = slot.replace(TrackedHandle {
+            id: 2,
+            dropped: Arc::clone(&drops),
+        });
+        assert_eq!(prev2.as_ref().map(|h| h.id), Some(1));
+        drop(prev2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Stale cleanup for gen1 must NOT release or drop gen2.
+        assert!(slot.peek_if_gen(gen1).is_none());
+        assert!(slot.release_if_gen(gen1).is_none());
+        assert_eq!(slot.peek_if_gen(gen2).map(|h| h.id), Some(2));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Matching cleanup for gen2 releases and drops the handle so no fd leaks.
+        let released = slot.release_if_gen(gen2);
+        assert_eq!(released.as_ref().map(|h| h.id), Some(2));
+        drop(released);
+        assert!(slot.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn compute_sound_release_delay_adds_grace_and_clamps_invalid_durations() {
+        assert_eq!(
+            compute_sound_release_delay(0.6),
+            Duration::from_millis(600 + SOUND_RELEASE_GRACE_MS)
+        );
+        assert_eq!(
+            compute_sound_release_delay(0.0),
+            Duration::from_millis(SOUND_RELEASE_MIN_MS)
+        );
+        assert_eq!(
+            compute_sound_release_delay(-1.0),
+            Duration::from_millis(SOUND_RELEASE_MIN_MS)
+        );
+        assert_eq!(
+            compute_sound_release_delay(f64::NAN),
+            Duration::from_millis(SOUND_RELEASE_MIN_MS)
+        );
+        assert_eq!(
+            compute_sound_release_delay(120.0),
+            Duration::from_millis(SOUND_RELEASE_MAX_MS)
+        );
+    }
+
+    #[test]
+    fn runtime_sound_catalog_uses_gentle_macos_error_default_instead_of_basso() {
+        let cat = build_runtime_sound_catalog();
+        #[cfg(target_os = "macos")]
+        {
+            assert_ne!(
+                cat.default_error, "system:Basso",
+                "runtime catalog must replace harsh macOS system:Basso error default with a gentle sound"
+            );
+            assert!(
+                cat.system_sounds.iter().any(|s| s.id == cat.default_error),
+                "runtime default_error {} must exist in macOS system_sounds",
+                cat.default_error
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!cat.default_error.is_empty());
+        }
     }
 }

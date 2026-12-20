@@ -401,7 +401,7 @@ export const settingsStore = createStore<AppSettings>({
       ? saved.showModifierHoldHints
       : true,
   alertSound: typeof saved.alertSound === "boolean" ? saved.alertSound : true,
-  alertChimeOnlyLongTasks: typeof saved.alertChimeOnlyLongTasks === "boolean" ? saved.alertChimeOnlyLongTasks : false,
+  alertChimeOnlyLongTasks: typeof saved.alertChimeOnlyLongTasks === "boolean" ? saved.alertChimeOnlyLongTasks : true,
   notifySuppressWhenFocused: typeof saved.notifySuppressWhenFocused === "boolean" ? saved.notifySuppressWhenFocused : true,
   alertSoundBlocked: typeof saved.alertSoundBlocked === "string" && saved.alertSoundBlocked.trim() ? saved.alertSoundBlocked : "auto",
   alertSoundDone: typeof saved.alertSoundDone === "string" && saved.alertSoundDone.trim() ? saved.alertSoundDone : "auto",

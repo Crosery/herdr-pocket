@@ -554,6 +554,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     loop
                     muted
                     playsInline
+                    disableRemotePlayback
                     preload="auto"
                     aria-hidden="true"
                     onLoadedData={() => markVideoSlotReady(slotIdx, slotSrc)}
@@ -639,6 +640,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                             loop
                             muted
                             playsInline
+                            disableRemotePlayback
                             preload="auto"
                             aria-hidden="true"
                             onLoadedData={() => setPreviewVideoReady(true)}
