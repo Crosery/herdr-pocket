@@ -9,6 +9,11 @@ import {
   trimMarkdownParseCache,
 } from "./markdown";
 import {
+  MERMAID_CACHE_HARD_PRESSURE_MAX,
+  MERMAID_CACHE_SOFT_PRESSURE_MAX,
+  trimMermaidSvgCache,
+} from "./mermaidRenderer";
+import {
   DESKTOP_THUMB_SOFT_PRESSURE_MAX,
   clearDesktopMediaCache,
   trimDesktopMediaCache,
@@ -35,6 +40,7 @@ export function applyMemoryPressureCacheTrim(level: MemoryPressureLevel): {
 } {
   if (level === "hard") {
     const evictedMarkdownEntries = trimMarkdownParseCache(MARKDOWN_CACHE_HARD_PRESSURE_MAX);
+    trimMermaidSvgCache(MERMAID_CACHE_HARD_PRESSURE_MAX);
     const evictedMediaEntries = trimDesktopMediaCache(0);
     clearDesktopMediaCache();
     inlineVideoSlotPool.evictAll();
@@ -43,6 +49,7 @@ export function applyMemoryPressureCacheTrim(level: MemoryPressureLevel): {
     return { evictedMarkdownEntries, evictedMediaEntries, evictedBrowserPreviews };
   }
   const evictedMarkdownEntries = trimMarkdownParseCache(MARKDOWN_CACHE_SOFT_PRESSURE_MAX);
+  trimMermaidSvgCache(MERMAID_CACHE_SOFT_PRESSURE_MAX);
   const evictedMediaEntries = trimDesktopMediaCache(DESKTOP_THUMB_SOFT_PRESSURE_MAX);
   return { evictedMarkdownEntries, evictedMediaEntries, evictedBrowserPreviews: 0 };
 }

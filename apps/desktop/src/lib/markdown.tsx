@@ -12,6 +12,9 @@ import { AlertCircle, Check, Copy, FileText, Info, Sparkles } from "lucide-react
 import { Marked } from "marked";
 import { parseTerminalChoices, type TerminalChoiceOption } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "./bridge";
+import { useActiveColorScheme } from "./colorScheme";
+import { MermaidDiagramBlock } from "../components/MermaidDiagramBlock";
+import { isMarkdownFenceClosed, isMermaidFenceLanguage } from "./mermaidRenderer";
 import {
   isSafeImageUrl,
   isSafeLinkUrl,
@@ -43,9 +46,11 @@ export interface RichMarkdownProps {
   basePath?: string;
   /** Visual mode: `"chat"` (default) vs `"document"` (GitHub README file preview). */
   variant?: "chat" | "document";
+  /** True while the enclosing message is actively streaming tokens. */
+  streaming?: boolean;
 }
 
-function CodeFence({ lang, code }: { lang: string; code: string }) {
+function StandardCodeFence({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="md-pre-wrap">
@@ -73,40 +78,21 @@ function CodeFence({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-/** Tracks active desktop light/dark theme (including `[data-theme]` overrides) for `<picture>` sources. */
-function useActiveColorScheme(): "light" | "dark" {
-  const readScheme = (): "light" | "dark" => {
-    if (typeof document !== "undefined") {
-      const attr = document.documentElement.getAttribute("data-theme");
-      if (attr === "dark" || attr === "light") return attr;
-    }
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    }
-    return "light";
-  };
-
-  const [scheme, setScheme] = useState<"light" | "dark">(readScheme);
-
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const sync = () => setScheme(readScheme());
-    sync();
-    const obs = typeof MutationObserver !== "undefined"
-      ? new MutationObserver(sync)
-      : null;
-    obs?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    const mq = typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-color-scheme: dark)")
-      : null;
-    mq?.addEventListener?.("change", sync);
-    return () => {
-      obs?.disconnect();
-      mq?.removeEventListener?.("change", sync);
-    };
-  }, []);
-
-  return scheme;
+function CodeFence({
+  lang,
+  code,
+  closed = true,
+  streaming = false,
+}: {
+  lang: string;
+  code: string;
+  closed?: boolean;
+  streaming?: boolean;
+}) {
+  if (isMermaidFenceLanguage(lang)) {
+    return <MermaidDiagramBlock code={code} streaming={Boolean(streaming || !closed)} />;
+  }
+  return <StandardCodeFence lang={lang} code={code} />;
 }
 
 function isRelativeAssetSrc(rawSrc: string): boolean {
@@ -1140,11 +1126,12 @@ function hasTaskCheckboxChild(liNode: HtmlElementNode): boolean {
 }
 
 interface RenderContext {
-  fences: Array<{ lang: string; code: string }>;
+  fences: Array<{ lang: string; code: string; closed: boolean }>;
   onOpenFile?: (target: string) => void;
   resolveAssetUrl?: (rawSrc: string) => string | null;
   loadRelativeAsset?: (rawSrc: string) => Promise<string | null>;
   basePath?: string;
+  streaming: boolean;
   insideAnchor: boolean;
   insideInlineContainer: boolean;
   usedIds: Set<string>;
@@ -1194,7 +1181,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
     const idx = Number(attrs["data-hp-fence"]);
     const fence = ctx.fences[idx];
     if (!fence) return null;
-    return <CodeFence key={key} lang={fence.lang} code={fence.code} />;
+    return <CodeFence key={key} lang={fence.lang} code={fence.code} closed={fence.closed} streaming={ctx.streaming} />;
   }
   if (attrs["data-hp-trunc"] !== undefined) {
     return (
@@ -1232,7 +1219,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
     const codeChild = children.find((c): c is HtmlElementNode => c.type === "element" && c.tag === "code");
     const lang = codeChild?.attrs["data-lang"] ?? attrs["data-lang"] ?? "";
     const rawCode = extractPlainText(codeChild ? codeChild.children : children).replace(/\n$/, "");
-    return <CodeFence key={key} lang={lang} code={rawCode} />;
+    return <CodeFence key={key} lang={lang} code={rawCode} closed={true} streaming={ctx.streaming} />;
   }
 
   // 3. Inline code (preserve clickable file chips!)
@@ -1588,7 +1575,7 @@ const ATTRIBUTE_BYTES = 32;
 
 interface ParsedRichMarkdownEntry {
   ast: HtmlAstNode[];
-  fences: Array<{ lang: string; code: string }>;
+  fences: Array<{ lang: string; code: string; closed: boolean }>;
   footnotes: Array<{ num: number; id: string; ast: HtmlAstNode[] }>;
 }
 
@@ -1620,16 +1607,20 @@ let markdownParseCacheMisses = 0;
 let largeMarkdownDocMemo: { key: string; entry: ParsedRichMarkdownEntry } | null = null;
 
 let activeMarkdownNonce = "";
-let activeMarkdownFences: Array<{ lang: string; code: string }> = [];
+let activeMarkdownFences: Array<{ lang: string; code: string; closed: boolean }> = [];
 
 function createSharedRichMarked(breaks: boolean): Marked {
   return new Marked({
     gfm: true,
     breaks,
     renderer: {
-      code({ text: codeText, lang }) {
+      code({ text: codeText, lang, raw }) {
         const idx = activeMarkdownFences.length;
-        activeMarkdownFences.push({ lang: (lang ?? "").trim().split(/\s+/)[0] ?? "", code: codeText });
+        activeMarkdownFences.push({
+          lang: (lang ?? "").trim().split(/\s+/)[0] ?? "",
+          code: codeText,
+          closed: isMarkdownFenceClosed(raw),
+        });
         return `<div data-hp-nonce="${activeMarkdownNonce}" data-hp-fence="${idx}"></div>\n`;
       },
     },
@@ -1659,7 +1650,7 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
 
   const nonce = createInternalNonce(text);
   const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce);
-  const fences: Array<{ lang: string; code: string }> = [];
+  const fences: Array<{ lang: string; code: string; closed: boolean }> = [];
   const parser = variant === "document" ? sharedDocumentMarked : sharedChatMarked;
 
   const prevNonce = activeMarkdownNonce;
@@ -1753,6 +1744,7 @@ export const RichMarkdown = memo(function RichMarkdown({
   loadRelativeAsset,
   basePath,
   variant = "chat",
+  streaming = false,
 }: RichMarkdownProps) {
   const rendered = useMemo(() => {
     if (!text) return null;
@@ -1764,6 +1756,7 @@ export const RichMarkdown = memo(function RichMarkdown({
       resolveAssetUrl,
       loadRelativeAsset,
       basePath,
+      streaming,
       insideAnchor: false,
       insideInlineContainer: false,
       usedIds: new Set<string>(),
@@ -1791,7 +1784,7 @@ export const RichMarkdown = memo(function RichMarkdown({
         </section>
       </>
     );
-  }, [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl, text, variant]);
+  }, [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl, streaming, text, variant]);
 
   return <div className={variant === "document" ? "md-root md-doc" : "md-root"}>{rendered}</div>;
 });
