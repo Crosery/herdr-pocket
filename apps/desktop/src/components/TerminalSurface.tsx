@@ -251,6 +251,11 @@ import {
   terminalPaletteSig,
   type TerminalThemeSpec,
 } from "../lib/terminalTheme";
+import {
+  applyTerminalModeResetToXterm,
+  detectAgentTuiReturnToShell,
+  type TerminalReturnSnapshot,
+} from "../lib/terminalModeReset";
 import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { themeStore } from "../lib/themes";
 import { openSettingsFrame, openWebTab } from "../shell/shellStore";
@@ -792,6 +797,38 @@ export function TerminalSurface({
   focusedRef.current = focused;
   const isShellRef = useRef(Boolean(agent.isShell));
   isShellRef.current = Boolean(agent.isShell);
+  const prevReturnSnapRef = useRef<TerminalReturnSnapshot | null>(null);
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+
+  useEffect(() => {
+    const nextSnap: TerminalReturnSnapshot = {
+      agentKey: agent.key,
+      harness: agent.harness,
+      isShell: Boolean(agent.isShell),
+      exitedToShell,
+      programPid: agent.programPid,
+    };
+    const returned = detectAgentTuiReturnToShell(prevReturnSnapRef.current, nextSnap);
+    prevReturnSnapRef.current = nextSnap;
+    if (!returned) return;
+    const term = termRef.current;
+    if (term) {
+      applyTerminalModeResetToXterm(
+        term,
+        kittyKeysRef.current,
+        (enabled) => {
+          bracketedPasteRef.current = enabled;
+        },
+        { softReset: false },
+      );
+    } else {
+      kittyKeysRef.current.reset();
+      bracketedPasteRef.current = false;
+    }
+    if (isTauri() && agent.source === "hc" && agent.deviceId === localHostIdStore.get()) {
+      void native.localTermSanitizeShellTermios(agent.localId);
+    }
+  }, [agent.deviceId, agent.harness, agent.isShell, agent.key, agent.localId, agent.programPid, agent.source, exitedToShell]);
   const wasAtBottomRef = useRef(true);
   const savedOffsetFromBottomRef = useRef(0);
   const userScrollUpUntilRef = useRef(0);
@@ -5814,6 +5851,35 @@ export function TerminalSurface({
             }}
           >
             清屏
+          </button>
+          <button
+            type="button"
+            className="menu-item"
+            data-testid="term-ctx-reset-btn"
+            onClick={() => {
+              clearOverlaysRef.current?.();
+              const t = termRef.current;
+              if (t) {
+                applyTerminalModeResetToXterm(
+                  t,
+                  kittyKeysRef.current,
+                  (enabled) => {
+                    bracketedPasteRef.current = enabled;
+                  },
+                  { softReset: true },
+                );
+              } else {
+                kittyKeysRef.current.reset();
+                bracketedPasteRef.current = false;
+              }
+              if (isTauri() && agent.source === "hc" && agent.deviceId === localHostIdStore.get()) {
+                void native.localTermSanitizeShellTermios(agent.localId, true);
+              }
+              setCtxMenu(null);
+              termRef.current?.focus();
+            }}
+          >
+            重置终端
           </button>
           <div className="menu-sep" />
           <button

@@ -35,6 +35,7 @@ import {
   buildHarnessSwitchCommands,
   buildRewindReplayPrompt,
   clampThinkingLevel,
+  classifyAgentErrorCategory,
   computeTurnTelemetry,
   fmtLatencyClean,
   fmtPctClean,
@@ -1012,6 +1013,7 @@ const WaitingCard = memo(function WaitingCard({
   busy,
   compact,
   onOpenTerminal,
+  onOpenQuotas,
   marginLeft = space.lg,
   marginRight = space.lg,
   maxHeight,
@@ -1025,6 +1027,7 @@ const WaitingCard = memo(function WaitingCard({
   busy: boolean;
   compact: boolean;
   onOpenTerminal?: () => void;
+  onOpenQuotas?: () => void;
   marginLeft?: number;
   marginRight?: number;
   maxHeight?: number;
@@ -1107,10 +1110,18 @@ const WaitingCard = memo(function WaitingCard({
   }, [writeInEntry]);
 
   if (agent.errored) {
-    // Stopped on an error, not on a question: y / n mean nothing to it.
+    // Stopped on an error (or quota/rate-limit exhaustion), not on a y/n question.
+    const errCategory = classifyAgentErrorCategory(agent.statusNote);
+    const errTitle =
+      errCategory === "quota"
+        ? "额度已耗尽"
+        : errCategory === "rate_limit"
+          ? "触发限流，已暂停运行"
+          : "它出错停下了";
     return (
       <View
         accessibilityLiveRegion="polite"
+        testID="mobile-agent-error-card"
         style={{
           marginLeft,
           marginRight,
@@ -1125,7 +1136,7 @@ const WaitingCard = memo(function WaitingCard({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
           <MaterialCommunityIcons name="alert-circle-outline" size={18} color={c.fg} />
-          <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16, color: c.fg }}>它出错停下了</Text>
+          <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16, color: c.fg }}>{errTitle}</Text>
         </View>
         {agent.statusNote ? (
           <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={{ flexShrink: 1 }}>
@@ -1139,10 +1150,10 @@ const WaitingCard = memo(function WaitingCard({
             disabled={busy}
             onPress={onRetry}
             accessibilityRole="button"
-            accessibilityLabel="让它继续：发送“继续”"
+            accessibilityLabel="重试：发送“继续”"
             style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.accentText : p.primary, opacity: busy ? 0.5 : 1 })}
           >
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.onPrimary }}>让它继续</Text>
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.onPrimary }}>重试</Text>
           </Pressable>
           {!compact && onOpenTerminal ? (
             <Pressable
@@ -1150,7 +1161,16 @@ const WaitingCard = memo(function WaitingCard({
               accessibilityRole="button"
               style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}
             >
-              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>看终端</Text>
+              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>切终端</Text>
+            </Pressable>
+          ) : null}
+          {onOpenQuotas ? (
+            <Pressable
+              onPress={onOpenQuotas}
+              accessibilityRole="button"
+              style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}
+            >
+              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>看额度</Text>
             </Pressable>
           ) : null}
         </View>
@@ -3221,7 +3241,8 @@ export function Composer({
   );
   const showWaitingCard =
     online &&
-    (agent.status === "blocked" ||
+    (Boolean(agent.errored) ||
+      agent.status === "blocked" ||
       agent.interaction?.kind === "question" ||
       agent.interaction?.kind === "permission" ||
       agent.interaction?.kind === "auth" ||
@@ -3996,6 +4017,7 @@ export function Composer({
           onRetry={retry}
           compact={mode === "terminal"}
           onOpenTerminal={onOpenTerminal}
+          onOpenQuotas={openUsageCard}
           marginLeft={padLeft}
           marginRight={padRight}
         />

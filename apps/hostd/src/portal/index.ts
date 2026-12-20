@@ -20,6 +20,7 @@ import type {
 import { stateDir } from "@herdr-pocket/update";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
+import { buildZshTtyctlEnv } from "../ptyTermios.ts";
 import { CdpBrowserPool, type CdpSession } from "./cdpBrowser.ts";
 import {
   defaultQueryEgoTaskSpaces,
@@ -988,6 +989,10 @@ export class PortalManager {
       HERDR_POCKET_STATE: dir,
       PATH: curPath.startsWith(this.shimsInfo.shimsDir) ? curPath : `${this.shimsInfo.shimsDir}${sep}${curPath}`,
     };
+    const zshEnv = buildZshTtyctlEnv();
+    if (zshEnv) {
+      Object.assign(out, zshEnv);
+    }
     if (terminalId) out.HERDR_POCKET_TERMINAL = terminalId;
     return out;
   }

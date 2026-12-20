@@ -19,6 +19,7 @@ import {
   HERDR_COMMANDS,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
+  isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
@@ -916,6 +917,7 @@ export class Assistant {
   private queued = false;
   /** Last known status per agent key, to see transitions. */
   private seen = new Map<string, AgentStatus>();
+  private seenErrored = new Map<string, boolean>();
   private seenDevices = new Set<string>();
   private lastNotice = new Map<string, number>();
   /** When each agent's current turn started (it went to working). */
@@ -5657,20 +5659,25 @@ export class Assistant {
     for (const a of agents) {
       if (a.isShell) continue;
       const prev = this.seen.get(a.key);
+      const prevErrored = this.seenErrored.get(a.key) ?? false;
+      const nowErrored = Boolean(a.errored);
       this.seen.set(a.key, a.status);
-      if (prev !== a.status) {
+      this.seenErrored.set(a.key, nowErrored);
+      const becameErrored = nowErrored && !prevErrored;
+      if (prev !== a.status || becameErrored) {
         // The sentence about why it stopped is only true while it stays stopped that way.
         if (a.status === "working" || prev === "blocked") this.reasons.delete(a.key);
         if (a.status === "working") this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
       }
-      if (prev === a.status || a.restoredQuiet) continue;
+      if ((prev === a.status && !becameErrored) || a.restoredQuiet) continue;
       if (first || prev === undefined) {
         this.watchFirstResult(a);
         continue;
       }
+      const isUrgentError = nowErrored || isQuotaOrRateLimitErrorText(a.statusNote);
       if (a.status === "blocked") {
-        this.later(this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS, () => this.onBlocked(a.key));
-      } else if (prev === "working" && (a.status === "done" || a.status === "idle")) {
+        this.later(isUrgentError ? 0 : (this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS), () => this.onBlocked(a.key));
+      } else if ((prev === "working" || becameErrored) && (a.status === "done" || a.status === "idle")) {
         this.scheduleStopped(a, t);
       }
     }
@@ -5699,11 +5706,13 @@ export class Assistant {
     // Deduplicate queued stops for the same agent so rapid working<->done flickers never pile up duplicate wakes.
     this.stops = this.stops.filter((s) => s.key !== a.key);
     this.stops.push(stop);
-    this.later(this.opts.doneDelayMs ?? 10_000, () => this.onStopped(stop));
+    const isUrgentError = Boolean(a.errored) || isQuotaOrRateLimitErrorText(a.statusNote);
+    this.later(isUrgentError ? 0 : (this.opts.doneDelayMs ?? 10_000), () => this.onStopped(stop));
   }
 
   /** The thresholds of 4.6 that are known the moment a turn ends. */
   private worthLooking(a: Agent, t: number, ranMs: number): boolean {
+    if (a.errored || isQuotaOrRateLimitErrorText(a.statusNote)) return true;
     if (this.watchers(a.key, "finished").length) return true;
     if (this.openCalendarTasksForAgent(a).length > 0) return true;
     // It ended already seen on the desktop: the person may still have walked away from a long turn.
@@ -6046,11 +6055,15 @@ export class Assistant {
     }
 
     // Approved at the desk while the assistant was looking: nothing left to tell.
-    if (!watching.length && this.agentByKey(key)?.status !== "blocked") return;
+    const latestAgent = this.agentByKey(key);
+    if (!watching.length && latestAgent?.status !== "blocked") return;
+    const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
     // If the model verified the live screen and found it is not actually blocked (false alarm:
-    // idle/done/background-running), suppress the noisy "等你" push unless a reminder is watching.
+    // idle/done/background-running), suppress the noisy "等你" push unless a reminder is watching
+    // or the agent is explicitly errored / quota-exhausted.
     if (
       !watching.length &&
+      !isErroredAgent &&
       looked &&
       (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")
     ) {
@@ -6072,7 +6085,9 @@ export class Assistant {
     const verdict: NoticeVerdict =
       told && (told.verdict === "failed" || told.verdict === "paused")
         ? told.verdict
-        : "decide";
+        : isErroredAgent
+          ? "failed"
+          : "decide";
 
     // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
     // when lastEventId & wants (or terminal-only hash) have not advanced.
@@ -6108,7 +6123,14 @@ export class Assistant {
     }
 
     const title = verdict === "decide" ? `${handle} · 等你` : `${handle} · ${VERDICT_TITLE[verdict]}`;
-    const say = told?.say ?? `${handle}在等你。`;
+    const errNote = (latestAgent?.statusNote ?? a.statusNote)?.trim();
+    const say =
+      told?.say ??
+      (isErroredAgent
+        ? errNote
+          ? `${handle}已暂停：${errNote}`
+          : `${handle}出错已暂停。`
+        : `${handle}在等你。`);
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
     this.lastNotice.set(`${key}:blocked`, this.now());
     const stateFingerprint = blocked
@@ -6162,8 +6184,10 @@ export class Assistant {
     };
     const a = this.agentByKey(stop.key);
     if (a?.restoredQuiet) return drop();
+    const initialIsErrored = Boolean(a?.errored) || isQuotaOrRateLimitErrorText(a?.statusNote);
     // `done` that became `idle` within the delay was opened on the desktop; working or blocked again is not a stop.
-    const still = a && !a.isShell && (stop.desk ? a.status === "idle" || a.status === "done" : a.status === "done");
+    const still =
+      a && !a.isShell && (stop.desk || initialIsErrored ? a.status === "idle" || a.status === "done" : a.status === "done");
     if (!a || !still) return drop();
     const watching = this.watchers(stop.key, "finished");
     if ((a.subagentsWorking ?? 0) > 0 && this.now() - stop.at < (this.opts.subagentWaitMs ?? 30 * 60_000)) {
@@ -6203,7 +6227,7 @@ export class Assistant {
       });
       return;
     }
-    if (!watching.length && finished && !finished.hasNewEvents && !finished.material) {
+    if (!watching.length && !initialIsErrored && finished && !finished.hasNewEvents && !finished.material) {
       this.event({
         kind: "wake",
         msg: `suppressed unchanged stop poll for ${handle} (no new events after watermark)`,
@@ -6213,12 +6237,15 @@ export class Assistant {
     }
     const fallbackLastEv = this.lastWakeEventId.get(stop.key) ?? "";
     const fallbackTerminalHash = !finished
-      ? hashWakeContent(`no-material:stopped:${a.status}:${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`)
+      ? hashWakeContent(
+          `no-material:stopped:${a.status}:${initialIsErrored ? `errored:${a.statusNote ?? ""}:` : ""}${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`,
+        )
       : "";
     const allowBlindFallbackRepeat = this.opts.noticeGapMs === 0;
     if (!watching.length && !finished) {
       const priorHadObservedState = Boolean(prevFp && (prevFp.lastEventId || prevFp.wants));
       if (
+        !initialIsErrored &&
         prevFp &&
         NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) &&
         (priorHadObservedState
@@ -6232,7 +6259,7 @@ export class Assistant {
         });
         return;
       }
-      if (!this.gapPassed(stop.key, "done")) return;
+      if (!initialIsErrored && !this.gapPassed(stop.key, "done")) return;
     }
 
     const priorFp = prevFp;
@@ -6267,7 +6294,11 @@ export class Assistant {
     if (finished?.lastEventId) {
       this.lastWakeEventId.set(stop.key, finished.lastEventId);
     }
-    if (looked?.verdict === "skip" && !watching.length) {
+    const latestAgent = this.agentByKey(stop.key);
+    const isErroredAgent =
+      Boolean(latestAgent?.errored ?? a.errored) ||
+      isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
+    if (looked?.verdict === "skip" && !watching.length && !isErroredAgent) {
       if (finished && priorFp && finished.lastEventId === priorFp.lastEventId && finished.wants === priorFp.wants) {
         this.recordWakeFingerprint(stop.key, {
           ...priorFp,
@@ -6279,14 +6310,22 @@ export class Assistant {
       return;
     }
     const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
-    // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known.
-    const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
+    // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known,
+    // EXCEPT when `isErroredAgent` is true — preserve `verdict: "failed"` and `statusNote` symmetrically with `onBlocked()`.
+    const verdict: NoticeVerdict = told
+      ? isErroredAgent && told.verdict !== "failed" && told.verdict !== "paused"
+        ? "failed"
+        : (told.verdict as NoticeVerdict)
+      : isErroredAgent
+        ? "failed"
+        : "stopped";
 
     // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
     // when lastEventId & wants (or terminal-only hash) have not advanced.
     const latestPriorFp = this.activeWakeFingerprint(stop.key, interactionToken).fp ?? priorFp;
     if (
       !watching.length &&
+      !isErroredAgent &&
       finished &&
       latestPriorFp &&
       this.isUnchangedNonProgressRepeat(
@@ -6315,7 +6354,14 @@ export class Assistant {
       return;
     }
 
-    const say = told?.say ?? `${handle}停了。`;
+    const errNote = (latestAgent?.statusNote ?? a.statusNote)?.trim();
+    const say =
+      told?.say ??
+      (isErroredAgent
+        ? errNote
+          ? `${handle}出错已暂停：${errNote}`
+          : `${handle}出错已暂停。`
+        : `${handle}停了。`);
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
     this.lastNotice.set(`${stop.key}:done`, this.now());
     const stateFingerprint = finished

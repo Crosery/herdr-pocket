@@ -313,11 +313,17 @@ export class Screen {
         else if (this.y > 0) this.y--;
         break;
       case "c":
+        // Full terminal reset (RIS): exit alt screen, restore scroll margins, cursor, SGR, and modes.
+        this.alt = null;
+        this.top = 0;
+        this.bottom = this.rows - 1;
         this.grid = this.blankGrid();
         this.x = this.y = 0;
         this.sgr = "";
         this.wrapNext = false;
+        this.saved = { x: 0, y: 0, sgr: "", wrapNext: false };
         this._cursorVisible = true;
+        this._bracketedPaste = false;
         break;
       default:
         break; // ESC H (tab set), ESC =, ESC > ...
@@ -326,6 +332,18 @@ export class Screen {
   }
 
   private csi(body: string, final: string): void {
+    // Soft Terminal Reset (DECSTR: `CSI ! p`) carries `!` as its intermediate byte.
+    // Handle it explicitly before the generic intermediate-byte drop below.
+    if (body === "!" && final === "p") {
+      this.top = 0;
+      this.bottom = this.rows - 1;
+      this.sgr = "";
+      this.wrapNext = false;
+      this.saved = { x: 0, y: 0, sgr: "", wrapNext: false };
+      this._cursorVisible = true;
+      this._bracketedPaste = false;
+      return;
+    }
     const priv = /^[?<=>!]/.test(body) ? body[0] : "";
     const params = (priv ? body.slice(1) : body).replace(/[ -/]+$/, "");
     if (/[ -/]$/.test(body)) return; // intermediate bytes: DECSCUSR etc.

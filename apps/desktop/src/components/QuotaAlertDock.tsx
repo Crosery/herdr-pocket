@@ -113,11 +113,43 @@ export interface QuotaAlertDockProps {
 }
 
 /**
+ * Pure guard deciding whether the passive `QUOTA_BANNER_AUTO_DISMISS_MS` auto-dismiss &
+ * auto-acknowledge countdown may run:
+ * - NEVER auto-dismisses severe `"exhausted"` quota alerts (they require explicit user action).
+ * - NEVER starts the countdown while the window is hidden (`visibilityState !== "visible"`)
+ *   or unfocused (`!document.hasFocus()`), preventing missed alerts from silently self-acking.
+ */
+export function shouldAutoDismissQuotaBanner(opts: {
+  visible: boolean;
+  alertBatchKey: string;
+  paused: boolean;
+  severity: CoalescedQuotaAlertSummary["severity"] | undefined;
+  documentVisible: boolean;
+  windowFocused: boolean;
+}): boolean {
+  if (!opts.visible || !opts.alertBatchKey || opts.paused) return false;
+  if (opts.severity === "exhausted") return false;
+  if (!opts.documentVisible || !opts.windowFocused) return false;
+  return true;
+}
+
+function readDocumentVisible(): boolean {
+  if (typeof document === "undefined") return true;
+  return document.visibilityState === "visible";
+}
+
+function readWindowFocused(): boolean {
+  if (typeof document === "undefined") return true;
+  return typeof document.hasFocus === "function" ? document.hasFocus() : true;
+}
+
+/**
  * Refined, top-center auto-dismissing frosted capsule for unacknowledged quota alerts.
  * - Strictly positioned at TOP-CENTER (zero bottom-right sticky card).
  * - Coalesces 1..N alerts into ONE compact single-row pill (`height <= 42px`).
- * - Zero mandatory click: passively auto-dismisses & auto-acknowledges after `QUOTA_BANNER_AUTO_DISMISS_MS`
- *   (paused while hovered/focused so users can inspect or click `查看`).
+ * - Passively auto-dismisses & auto-acknowledges non-exhausted alerts after
+ *   `QUOTA_BANNER_AUTO_DISMISS_MS` ONLY while the window is visible, focused, and not hovered.
+ *   Severe `"exhausted"` alerts stay visible until explicitly inspected or dismissed.
  */
 export const QuotaAlertDock = memo(function QuotaAlertDock({
   variant = "desktop",
@@ -129,6 +161,8 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
   const [paused, setPaused] = useState(false);
+  const [documentVisible, setDocumentVisible] = useState(readDocumentVisible);
+  const [windowFocused, setWindowFocused] = useState(readWindowFocused);
 
   const summary = useMemo(() => buildCoalescedQuotaAlertSummary(alerts), [alerts]);
   const visible =
@@ -141,6 +175,31 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     () => (visible ? alerts.map((a) => a.alertKey).join("\u0001") : ""),
     [alerts, visible],
   );
+
+  // Track window visibility and focus so hidden/unfocused windows never auto-ack unseen alerts.
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const syncState = () => {
+      setDocumentVisible(readDocumentVisible());
+      setWindowFocused(readWindowFocused());
+    };
+    const onFocus = () => {
+      setDocumentVisible(readDocumentVisible());
+      setWindowFocused(true);
+    };
+    const onBlur = () => {
+      setWindowFocused(false);
+    };
+    syncState();
+    document.addEventListener("visibilitychange", syncState);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", syncState);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
 
   // Coordinate with `.toast-viewport` so regular toasts never overlap the top-center banner.
   useEffect(() => {
@@ -157,16 +216,26 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     };
   }, [variant, visible, workbenchMode]);
 
-  // Passive seen-once auto-dismiss + auto-ack after QUOTA_BANNER_AUTO_DISMISS_MS (paused on hover).
+  const allowAutoDismiss = shouldAutoDismissQuotaBanner({
+    visible,
+    alertBatchKey,
+    paused,
+    severity: summary?.severity,
+    documentVisible,
+    windowFocused,
+  });
+
+  // Passive seen-once auto-dismiss + auto-ack after QUOTA_BANNER_AUTO_DISMISS_MS (only when
+  // visible, focused, unhovered, and non-exhausted).
   useEffect(() => {
-    if (!visible || !alertBatchKey || paused) return;
+    if (!allowAutoDismiss) return;
     const timer = setTimeout(() => {
       acknowledgeVisibleQuotaAlerts({ flush: true });
     }, QUOTA_BANNER_AUTO_DISMISS_MS);
     return () => {
       clearTimeout(timer);
     };
-  }, [alertBatchKey, paused, visible]);
+  }, [alertBatchKey, allowAutoDismiss]);
 
   const handleDismiss = useCallback(() => {
     setPaused(false);

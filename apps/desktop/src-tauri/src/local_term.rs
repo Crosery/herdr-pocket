@@ -1776,15 +1776,18 @@ fn spawn_one_warm_shell(client: &ClientHandle) -> Option<WarmShellEntry> {
     };
     let mut labels = serde_json::Map::new();
     labels.insert(STANDBY_LABEL_KEY.into(), json!(STANDBY_LABEL_VAL));
-    let params = json!({
-        "cwd": cwd,
-        "size": { "cols": cols, "rows": rows },
-        "keep": false,
-        "no_parent": true,
-        "no_notify": true,
-        "labels": labels,
-    });
-    let res = call_channel0(client, "terminal.run", params).ok()?;
+    let mut params = serde_json::Map::new();
+    params.insert("cwd".into(), json!(cwd));
+    params.insert("size".into(), json!({ "cols": cols, "rows": rows }));
+    params.insert("keep".into(), json!(false));
+    params.insert("no_parent".into(), json!(true));
+    params.insert("no_notify".into(), json!(true));
+    params.insert("labels".into(), Value::Object(labels));
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    if let Some(shell_env) = crate::pty_termios::build_bare_zsh_ttyctl_env(&shell) {
+        params.insert("env".into(), json!(shell_env));
+    }
+    let res = call_channel0(client, "terminal.run", Value::Object(params)).ok()?;
     let terminal = res
         .get("address")
         .and_then(Value::as_str)
@@ -2228,11 +2231,14 @@ pub async fn local_term_create_shell(
         params.insert("keep".into(), json!(true));
         params.insert("no_parent".into(), json!(true));
         let mut labels = serde_json::Map::new();
+        let shell = std::env::var("SHELL").unwrap_or_default();
         if let Some(args) = argv.filter(|v| !v.is_empty()) {
-            let shell = std::env::var("SHELL").unwrap_or_default();
             labels.insert("pocket.launcher".into(), json!(args[0]));
             let launch = crate::agent_pty::wrap_interactive(args, cfg!(windows), &shell)?;
             params.insert("argv".into(), json!(launch));
+        }
+        if let Some(shell_env) = crate::pty_termios::build_bare_zsh_ttyctl_env(&shell) {
+            params.insert("env".into(), json!(shell_env));
         }
         if let Some(sp) = space_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             labels.insert("where".into(), json!(sp));
@@ -2844,6 +2850,106 @@ pub async fn local_term_interrupt(terminal: String) -> Result<String, String> {
             }
         }
         Ok(stdout.trim().chars().take(300).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_term_sanitize_shell_termios(
+    app: AppHandle,
+    terminal: String,
+    manual_reset: Option<bool>,
+) -> Result<Value, String> {
+    let target = terminal.trim().to_string();
+    if target.is_empty() {
+        return Err("terminal 不能为空".into());
+    }
+    let allow_manual_reseed = manual_reset.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = ensure_client(&app)?;
+        let info = call_channel0(&client, "terminal.get", json!({ "terminal": target }))?;
+        if info.get("state").and_then(Value::as_str) == Some("finished") {
+            return Ok(json!({ "status": "skipped_no_tty" }));
+        }
+        let Some(root_pid) = info
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&p| p > 1)
+        else {
+            return Ok(json!({ "status": "skipped_no_tty" }));
+        };
+        let fg_pid = info
+            .pointer("/foreground/pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let fg_argv0 = info
+            .pointer("/foreground/argv/0")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fg_argv1 = info.pointer("/foreground/argv/1").and_then(Value::as_str);
+
+        // Hard guard: NEVER touch termios unless hc confirms the bare interactive shell itself
+        // (and not a child TUI or intermediate `/bin/sh -ic`) is currently in the foreground.
+        let confirmed_bare_shell = fg_pid == Some(root_pid)
+            && crate::pty_termios::is_shell_program_name(fg_argv0)
+            && fg_argv1 != Some("-ic");
+        if !confirmed_bare_shell {
+            return Ok(json!({ "status": "skipped_foreground_busy" }));
+        }
+
+        let res = crate::pty_termios::sanitize_pty_termios_for_shell_pid(root_pid);
+        let mut shell_reseeded = false;
+        // Explicit user-initiated "Reset Terminal" ONLY (automatic path strictly injects 0 bytes):
+        // reseed legacy pre-upgrade shells without `ttyctl -f` so ZLE's cached `shttyinfo` never
+        // flips `OPOST` back to 0 on the next command. Send leading `\x03` first (after `ISIG=1`
+        // is restored) with a brief settle window so any unsent prompt draft or `dquote>` continuation
+        // is cleanly aborted without executing and without kernel `TCIFLUSH` dropping the reseed line.
+        const MANUAL_RESEED_INTR_SETTLE_MS: u64 = 35;
+        if allow_manual_reseed
+            && matches!(
+                res,
+                crate::pty_termios::TermiosSanitizeResult::Restored { .. }
+                    | crate::pty_termios::TermiosSanitizeResult::AlreadyHealthy { .. }
+            )
+        {
+            if let Some(reseed_cmd) =
+                crate::pty_termios::build_manual_shell_tty_reseed_command(fg_argv0)
+            {
+                let write_to_target = |bytes: &[u8]| -> bool {
+                    if let Ok(s) = client.state.lock() {
+                        if let Some(att) = s.attachments.by_id.values().find(|a| a.terminal == target)
+                        {
+                            return s.write_frame(att.channel, KIND_DATA, bytes).is_ok();
+                        } else if let Some(pre) = s.preattached.get(&target) {
+                            return s.write_frame(pre.channel, KIND_DATA, bytes).is_ok();
+                        }
+                    }
+                    false
+                };
+                if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid) {
+                    let raw = reseed_cmd.as_bytes();
+                    if raw.first() == Some(&0x03) {
+                        if write_to_target(&raw[..1]) {
+                            thread::sleep(Duration::from_millis(MANUAL_RESEED_INTR_SETTLE_MS));
+                            if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid)
+                                && write_to_target(&raw[1..])
+                            {
+                                shell_reseeded = true;
+                            }
+                        }
+                    } else if write_to_target(raw) {
+                        shell_reseeded = true;
+                    }
+                }
+            }
+        }
+        let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("shell_reseeded".into(), json!(shell_reseeded));
+        }
+        Ok(val)
     })
     .await
     .map_err(|e| e.to_string())?

@@ -609,18 +609,43 @@ export function parseOmpUsageReport(raw: string): {
       const account = sanitizeAccountLabel(rec.account ?? rec.label ?? rec.credentialId ?? rec.redactedAccount);
       const plan = sanitizeSafeText(rec.plan ?? rec.tier ?? rec.planName ?? inferOmpSpecialPlan(provider), MAX_ACCOUNT_PLAN_LEN);
 
-      const bucketList = Array.isArray(rec.windows)
-        ? rec.windows
-        : Array.isArray(rec.buckets)
-          ? rec.buckets
-          : Array.isArray(rec.limits)
-            ? rec.limits
-            : [rec];
+      const bucketList: unknown[] = [];
+      if (Array.isArray(rec.windows)) {
+        bucketList.push(...rec.windows);
+      } else if (Array.isArray(rec.buckets)) {
+        bucketList.push(...rec.buckets);
+      } else if (Array.isArray(rec.limits)) {
+        bucketList.push(...rec.limits);
+      } else if (Array.isArray(rec.groups)) {
+        for (const grp of rec.groups) {
+          if (!isRecord(grp) || !Array.isArray(grp.buckets)) continue;
+          const grpName = nonEmptyString(grp.name ?? grp.label ?? grp.title ?? grp.id);
+          for (const b of grp.buckets) {
+            if (!isRecord(b)) continue;
+            bucketList.push(grpName && !b.group ? { ...b, group: grpName } : b);
+          }
+        }
+      } else {
+        bucketList.push(rec);
+      }
+
+      const providerSlug = provider.toLowerCase();
+      const isGooglePrimaryOmp =
+        providerSlug === "google-ai-ultra" ||
+        providerSlug === "google-antigravity" ||
+        providerSlug === "antigravity";
 
       let reportBarCount = 0;
       for (const b of bucketList) {
         if (!b || typeof b !== "object") continue;
         const item = b as Record<string, unknown>;
+        if (
+          item.disabled === true ||
+          item.enabled === false ||
+          (typeof item.status === "string" && item.status.trim().toLowerCase() === "disabled")
+        ) {
+          continue;
+        }
         const rawPct =
           typeof item.usedPct === "number"
             ? item.usedPct
@@ -632,19 +657,28 @@ export function parseOmpUsageReport(raw: string): {
                   ? item.used_pct
                   : typeof item.utilization === "number"
                     ? item.utilization * (item.utilization <= 1 ? PCT_MAX : 1)
-                    : undefined;
+                    : parseAgyBucketUsedPct(item);
         if (rawPct === undefined || !Number.isFinite(rawPct)) continue;
         const clamped = clampUsedPct(rawPct);
         const label =
           String(item.label ?? item.window ?? item.name ?? "额度占用")
             .trim()
             .slice(0, MAX_QUOTA_LABEL_LEN) || "额度占用";
-        const resetAt = parseTimestampMs(item.resetAt ?? item.reset_at ?? item.resetsAt ?? item.resets_at);
+        const resetAt = parseTimestampMs(
+          item.resetAt ?? item.reset_at ?? item.resetsAt ?? item.resets_at ?? item.resetTime ?? item.reset_time,
+        );
         const note = sanitizeSafeText(item.note, MAX_QUOTA_NOTE_LEN);
         const windowMinutes =
           extractExplicitWindowMinutes(item) ??
           inferQuotaWindowMinutes({ label }) ??
           (typeof item.window === "string" ? inferQuotaWindowMinutes({ label: item.window }) : undefined);
+        const groupHint = nonEmptyString(item.group);
+        const agySecondary =
+          isGooglePrimaryOmp &&
+          Boolean(
+            (groupHint && /claude|gpt|openai|anthropic|3p|third[\s_-]?party/i.test(groupHint)) ||
+              /claude\s*(?:\/|&|\band\b)\s*gpt/i.test(label),
+          );
         if (bars.length < MAX_QUOTA_BARS) {
           bars.push({
             provider,
@@ -654,6 +688,7 @@ export function parseOmpUsageReport(raw: string): {
             ...(resetAt ? { resetAt } : {}),
             ...(note ? { note } : {}),
             ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+            ...(isGooglePrimaryOmp ? { focusTier: agySecondary ? "secondary" : "primary" } : {}),
             source: "omp",
           });
           reportBarCount += 1;
@@ -726,6 +761,10 @@ export function isAgyUsageUnsupportedError(stderrOrMsg: string): boolean {
   return AGY_UNSUPPORTED_USAGE_RE.test(stderrOrMsg);
 }
 
+const AGY_THIRD_PARTY_GROUP_RE = /claude|gpt|openai|anthropic|\b3p\b|third[\s_-]?party/i;
+const AGY_GOOGLE_PRIMARY_GROUP_RE =
+  /gemini|google|antigravity|\bagy\b|ultra|argon|neon|carbon|hydrogen|credits?|overall|default|plan|primary/i;
+
 function classifyAgyGroup(groupRaw: string): {
   provider: string;
   groupTag: string;
@@ -740,12 +779,20 @@ function classifyAgyGroup(groupRaw: string): {
       focusTier: "primary",
     };
   }
-  if (/claude|gpt/i.test(groupRaw)) {
+  if (AGY_THIRD_PARTY_GROUP_RE.test(groupRaw)) {
     return {
       provider: "claude",
       groupTag: "Claude/GPT",
       originProvider: "antigravity",
       focusTier: "secondary",
+    };
+  }
+  if (AGY_GOOGLE_PRIMARY_GROUP_RE.test(groupRaw)) {
+    return {
+      provider: "google",
+      groupTag: groupRaw.slice(0, MAX_AGY_GROUP_TAG_LEN),
+      originProvider: "antigravity",
+      focusTier: "primary",
     };
   }
   const provider =
@@ -757,7 +804,7 @@ function classifyAgyGroup(groupRaw: string): {
     provider,
     groupTag: groupRaw.slice(0, MAX_AGY_GROUP_TAG_LEN),
     originProvider: "antigravity",
-    focusTier: "secondary",
+    focusTier: "primary",
   };
 }
 
@@ -1034,10 +1081,13 @@ export function readAntigravityOAuthInfo(homeDir = homedir()): AntigravityOAuthI
 
   if (!hasOAuth || !account) {
     const piProviders = detectPiOAuthProviders(join(homeDir, ".pi"));
-    const piAgy = piProviders.find((p) => p.provider === "google-antigravity");
+    const piAgy = piProviders.find(
+      (p) => p.provider === "google-antigravity" || p.provider === "google-ai-ultra",
+    );
     if (piAgy) {
       hasOAuth = true;
       if (!account && piAgy.account) account = sanitizeAccountLabel(piAgy.account);
+      if (!plan && piAgy.provider === "google-ai-ultra") plan = "Google AI Ultra";
     }
   }
 
@@ -4339,6 +4389,67 @@ function getCachedMergedQuotas(harness?: string, model?: string): AgentQuotaBar[
   return ordered.slice(0, MAX_QUOTA_BARS);
 }
 
+/**
+ * Reconciles `omp` `google-ai-ultra` / `google-antigravity` `no_quota_api` entries against live
+ * primary Google/Antigravity quota bars collected on the same host (e.g. from `agy usage --json`),
+ * preventing active Google AI Ultra subscriptions from being misclassified as lacking live quota.
+ */
+export function reconcileQuotaAccountsWithLiveBars(
+  accounts: readonly HostSubscriptionAccount[],
+  bars: readonly AgentQuotaBar[],
+): HostSubscriptionAccount[] {
+  if (accounts.length === 0 || bars.length === 0) return accounts.slice();
+  const liveGooglePrimaryBars = bars.filter(
+    (b) => canonicalQuotaProvider(b.provider) === "google" && b.focusTier !== "secondary",
+  );
+  if (liveGooglePrimaryBars.length === 0) return accounts.slice();
+
+  const hasUltraAccount = accounts.some(
+    (a) =>
+      canonicalQuotaProvider(a.provider) === "google" &&
+      (a.id.toLowerCase().includes("google-ai-ultra") || (a.plan ?? "").toLowerCase().includes("google ai ultra")),
+  );
+
+  return accounts.map((acc) => {
+    const accProv = canonicalQuotaProvider(acc.provider);
+    if (accProv !== "google") return acc;
+
+    if (
+      acc.source === "omp" &&
+      acc.status === "no_quota_api" &&
+      (acc.id.toLowerCase().includes("google-ai-ultra") ||
+        acc.id.toLowerCase().includes("google-antigravity") ||
+        (acc.plan ?? "").toLowerCase().includes("google ai ultra"))
+    ) {
+      const accLabel = (acc.account ?? "").trim().toLowerCase();
+      const matchingBars = liveGooglePrimaryBars.filter((b) => {
+        const bAcc = (b.account ?? "").trim().toLowerCase();
+        return !accLabel || !bAcc || bAcc === accLabel;
+      });
+      if (matchingBars.length > 0) {
+        const next: HostSubscriptionAccount = {
+          ...acc,
+          status: "ok",
+          quotaCount: matchingBars.length,
+          statusNote: "已关联 Antigravity 实时额度",
+        };
+        return next;
+      }
+    }
+
+    if (
+      acc.source === "agy" &&
+      acc.status === "ok" &&
+      hasUltraAccount &&
+      (!acc.plan || acc.plan === "Antigravity")
+    ) {
+      return { ...acc, plan: "Google AI Ultra" };
+    }
+
+    return acc;
+  });
+}
+
 function computeHostQuotasSnapshot(): HostQuotasResult {
   if (hostQuotasSnapshot !== null) {
     return hostQuotasSnapshot;
@@ -4368,7 +4479,8 @@ function computeHostQuotasSnapshot(): HostQuotasResult {
   }
 
   const quotas = timed.length > 0 ? deduplicateTimedQuotaBars(timed).slice(0, MAX_HOST_QUOTA_BARS) : [];
-  const accounts = rawAccounts.length > 0 ? deduplicateSubscriptionAccounts(rawAccounts) : [];
+  const reconciledAccounts = rawAccounts.length > 0 ? reconcileQuotaAccountsWithLiveBars(rawAccounts, quotas) : [];
+  const accounts = reconciledAccounts.length > 0 ? deduplicateSubscriptionAccounts(reconciledAccounts) : [];
   const sources = [...activeSources].sort();
   hostQuotasSnapshot = {
     quotas,
