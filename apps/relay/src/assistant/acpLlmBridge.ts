@@ -210,8 +210,9 @@ export function buildAcpSystemWithRelayToolProtocol(baseSystem: string, tools: r
     baseSystem,
     "",
     "## 跨设备中枢工具调用协议（Relay Tool Bridge）",
-    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接输出如下纯 JSON（不要夹杂多余解释）：",
+    "当你需要查看或操控配对电脑（如远端 Mac 浏览器、桌面窗口、其他 Agent 会话、日历排期、长期记忆或联网检索）时，请不要只用口头猜测或只在本机终端摸索；请直接以纯文本输出如下 JSON（不要夹杂多余解释）：",
     '{"tool_calls":[{"name":"工具名","input":{"参数名":"参数值"}}]}',
+    "严格禁止调用你自身内置的任何本机 Shell/Bash/终端/文件读写/代码搜索/网页抓取工具（包括严禁执行 `true`、`:`、`grep`、`find`、`cat` 等空操作或磁盘扫描探测命令）；所有工具调用一律直接输出上面的纯文本 JSON 交给中枢执行。",
     "中枢执行完工具后会把真实结果（含远端设备返回的数据）发给你，你再继续下一步或用自然中文回复用户。普通闲聊或无需上述跨设备中枢工具时，直接正常用中文回答即可，不要暴露工具协议名或 JSON。",
     "可用中枢工具（带 * 为必填参数）：",
     toolLines,
@@ -262,8 +263,8 @@ export function formatAcpRoundPrompt(
 
   const suffix =
     toolChoice === "none"
-      ? "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，不要再输出 tool_calls JSON。"
-      : "\n\n如需继续调用中枢工具，请继续只输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
+      ? "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，禁止调用内置 Shell/Bash/文件工具，也不要再输出 tool_calls JSON。"
+      : "\n\n禁止调用内置 Shell/Bash/文件/搜索工具（严禁执行 true/grep 等命令）。如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
   return `${latestText}${suffix}`;
 }
 
@@ -705,6 +706,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
           fallbackToRelayModel: cfg.fallbackToModel !== false,
           permissionMode: cfg.permissionMode ?? "auto",
+          ...(req.tools.length > 0 ? { disableNativeTools: true } : {}),
           timeoutMs: deps.timeoutMs,
         },
         deps.timeoutMs + 5_000,
@@ -718,6 +720,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
                   deps.callAcpCancel?.(hostDev.id, { sessionKey: deps.sessionKey }, ACP_CANCEL_RPC_TIMEOUT_MS),
                 ).catch(() => {});
               }
+              promptPromise.catch(() => {});
               reject(new Error("cancelled"));
             };
             if (req.signal!.aborted) {

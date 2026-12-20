@@ -132,6 +132,7 @@ import {
   loadAssistantConfig,
   saveAssistantConfigWithRevRetry,
   sendToAssistant,
+  stopAssistantTurn,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
@@ -2203,7 +2204,39 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
-              {!canSendNow && (voice || isMockServer(server)) && !inCall ? (
+              {busy ? (
+                <>
+                  {canSendNow ? (
+                    <PocketButton
+                      size="sm"
+                      className="composer-send is-dot-action"
+                      data-testid="assistant-send-btn"
+                      disabled={sending}
+                      aria-label="发送并切换指令"
+                      title="立即中断当前回复并执行新指令"
+                      onClick={() => void send(composer.readValue())}
+                    >
+                      <ArrowUp size={15} />
+                    </PocketButton>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="composer-stop-btn is-dot-action"
+                    data-testid="assistant-stop-btn"
+                    aria-label="停止当前回复"
+                    title="停止当前回复"
+                    onClick={() => {
+                      void stopAssistantTurn().catch((e) => {
+                        toast(assistantActionError(e, "停止回复失败"), true);
+                      });
+                    }}
+                  >
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                      <rect x="2" y="2" width="8" height="8" rx="1.5" />
+                    </svg>
+                  </button>
+                </>
+              ) : !canSendNow && (voice || isMockServer(server)) && !inCall ? (
                 <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
@@ -2211,6 +2244,7 @@ export function AssistantView({
                 <PocketButton
                   size="sm"
                   className="composer-send is-dot-action"
+                  data-testid="assistant-send-btn"
                   disabled={!canSendNow || sending}
                   aria-label="发送"
                   onClick={() => void send(composer.readValue())}

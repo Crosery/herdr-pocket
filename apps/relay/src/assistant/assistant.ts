@@ -356,6 +356,8 @@ interface Turn {
   requiresIsolatedBrowserOpen?: boolean;
   /** Per-turn pinned browser space per host device so concurrent tasks never cross-contaminate spaces. */
   browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
+  /** Optional per-turn abort signal for immediate mid-turn stop / steer cancellation. */
+  signal?: AbortSignal;
 }
 
 /** Per-turn memory prompt injection snapshot kept local to `run()` to avoid concurrent foreground/background races. */
@@ -513,6 +515,11 @@ export function formatUserFacingAssistantError(
   if (/output_limit/i.test(clean)) {
     return "本轮输出内容过长已触发保护上限，请缩小范围或分步提问重试。";
   }
+  if (/tool_loop/i.test(clean)) {
+    return isAcp
+      ? `电脑智能体${harnessName}陷入了重复空转工具调用，已自动中断保护。请重试或切换其他智能体/模型。`
+      : "模型陷入了重复工具调用循环，已自动中断保护，请重试。";
+  }
   if (/^cancelled$/i.test(clean)) {
     return "本轮回复已取消。";
   }
@@ -520,6 +527,35 @@ export function formatUserFacingAssistantError(
     return `电脑智能体${harnessName}本轮未能完成答复，请重试或切换其他智能体/模型。`;
   }
   return "你的消息收到了，但这次模型没能给出答复。";
+}
+
+/**
+ * Races an async operation against an optional `AbortSignal`, rejecting immediately with
+ * `Error("cancelled")` when aborted while suppressing any late rejection from the abandoned promise.
+ */
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new Error("cancelled"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(new Error("cancelled"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export interface OnboardingPresetSpec {
@@ -881,6 +917,13 @@ export class Assistant {
   private wakesRunning = 0;
   private wakeQueue: Array<() => void> = [];
   private activeWakeAborts = new Set<AbortController>();
+  private activeForegroundTurn: {
+    controller: AbortController;
+    kind: "chat" | "channel";
+    draftId: string;
+    stopReason?: "user_stopped" | "user_steered";
+  } | null = null;
+  private queuedTurnCancelled = false;
   private foregroundExclusiveBusy = false;
   private foregroundIdleWaiters: Array<() => void> = [];
   private boardSig = "";
@@ -1298,6 +1341,7 @@ export class Assistant {
 
   close(): void {
     this.closed = true;
+    this.stopActiveTurn("user_stopped");
     for (const fn of this.foregroundIdleWaiters.splice(0)) {
       fn();
     }
@@ -2218,6 +2262,7 @@ export class Assistant {
 
 
   clear(): void {
+    this.stopActiveTurn("user_stopped");
     this.items = [];
     this.statefulAcpSessions.clear();
     this.store.clearAssistantItems();
@@ -2302,9 +2347,89 @@ export class Assistant {
     for (const ac of this.activeWakeAborts) ac.abort();
   }
 
-  /** A typed message: stored at once, answered in the background. */
+  /**
+   * Immediately interrupts the active foreground assistant turn (`answer()` or `askFromChannel()`).
+   * Cascades cancellation to in-flight `acp.prompt` (`acp.cancel`) and `actionChain.run`
+   * (`actionChain.cancel`), and aborts waiting on `cu.act`/`browser.act` WITHOUT calling `cu.stop`
+   * so OpenCU's `stoppedPermanent` latch is never poisoned.
+   */
+  stopActiveTurn(reason: "user_stopped" | "user_steered" = "user_stopped"): {
+    stopped: boolean;
+    hadActiveTurn: boolean;
+  } {
+    const active = this.activeForegroundTurn;
+    if (reason === "user_stopped" && this.queued) {
+      this.queuedTurnCancelled = true;
+    }
+    if (!active) {
+      if (reason === "user_stopped" && this.busy) {
+        this.setBusy(false);
+      }
+      return { stopped: false, hadActiveTurn: false };
+    }
+    active.stopReason = reason;
+    if (!active.controller.signal.aborted) {
+      active.controller.abort(reason);
+    }
+    if (reason === "user_stopped") {
+      this.setBusy(false);
+    }
+    this.event({
+      kind: "assistant.turn",
+      level: "info",
+      msg: `foreground turn ${active.kind}(${active.draftId}) interrupted (${reason})`,
+      data: { reason, kind: active.kind, draftId: active.draftId },
+    });
+    return { stopped: true, hadActiveTurn: true };
+  }
+
+  /** Cleanly settles an aborted foreground draft bubble so no viewer stays stuck in streaming state. */
+  private finalizeAbortedForegroundDraft(
+    draftId: string,
+    reason: "user_stopped" | "user_steered",
+  ): string {
+    const existing = this.items.find((x) => x.id === draftId);
+    const finalizedTraceSteps = existing?.traceSteps?.map((step) =>
+      step.status === "running" ? { ...step, status: "done" as const } : step,
+    );
+    if (reason === "user_steered") {
+      if (!existing) return "";
+      const settledText = existing.text?.trim() ? existing.text : "已按新指令切换处理。";
+      this.put({
+        ...existing,
+        id: draftId,
+        ts: existing.ts,
+        role: "assistant",
+        text: settledText,
+        ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
+        thinkingStreaming: false,
+        streaming: false,
+        via: existing.via ?? "text",
+      });
+      return settledText;
+    }
+    const stoppedText = existing?.text?.trim() ? existing.text : "已停止当前回复。";
+    this.put({
+      ...(existing ?? {}),
+      id: draftId,
+      ts: existing?.ts ?? this.now(),
+      role: "assistant",
+      text: stoppedText,
+      ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
+      thinkingStreaming: false,
+      streaming: false,
+      via: existing?.via ?? "text",
+    });
+    return stoppedText;
+  }
+
+  /** A typed message: stored at once, answered in the background (preempting any stuck foreground turn). */
   say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice): AssistantItem {
     this.preemptBackgroundWakes();
+    if (this.activeForegroundTurn) {
+      this.stopActiveTurn("user_steered");
+    }
+    this.queuedTurnCancelled = false;
     const item = this.put({
       id: newId("u"),
       ts: this.now(),
@@ -2333,6 +2458,9 @@ export class Assistant {
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
     this.preemptBackgroundWakes();
+    if (this.activeForegroundTurn) {
+      this.stopActiveTurn("user_steered");
+    }
     const label = req.channel.trim() || "社交账号";
     this.put({
       id: newId("u"),
@@ -2353,6 +2481,13 @@ export class Assistant {
           return errReply;
         }
       }
+      const controller = new AbortController();
+      const turnHandle: NonNullable<typeof this.activeForegroundTurn> = {
+        controller,
+        kind: "channel",
+        draftId,
+      };
+      this.activeForegroundTurn = turnHandle;
       this.setBusy(true, `${label}消息`);
       const t0 = Date.now();
       const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
@@ -2364,12 +2499,14 @@ export class Assistant {
         const run = await this.run(this.messagesFromThread(), {
           occasion: "text",
           reportBusy: true,
+          signal: controller.signal,
           sourceContext: {
             kind: "chat",
             excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
             at: this.now(),
           },
-          onDraft: (draftText, steps, meta) =>
+          onDraft: (draftText, steps, meta) => {
+            if (controller.signal.aborted) return;
             this.put({
               id: draftId,
               ts: this.now(),
@@ -2381,8 +2518,12 @@ export class Assistant {
               ...(meta?.traceSteps?.length ? { traceSteps: meta.traceSteps } : {}),
               ...(meta?.streaming !== undefined ? { streaming: meta.streaming } : {}),
               via: "text",
-            }),
+            });
+          },
         });
+        if (controller.signal.aborted) {
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        }
         const said = filterTalk(run.text);
         if (!said) throw new Error("model returned no displayable answer");
         this.put({
@@ -2419,6 +2560,9 @@ export class Assistant {
         });
         return said;
       } catch (e) {
+        if (controller.signal.aborted) {
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        }
         this.event({
           kind: "assistant.turn",
           level: "error",
@@ -2441,7 +2585,13 @@ export class Assistant {
         });
         return failReply;
       } finally {
-        this.setBusy(false);
+        if (this.activeForegroundTurn === turnHandle) {
+          this.activeForegroundTurn = null;
+          const steeredIntoQueuedNext = turnHandle.stopReason === "user_steered" && this.queued;
+          if (!steeredIntoQueuedNext && this.busy) {
+            this.setBusy(false);
+          }
+        }
       }
     };
     const next = this.chain.catch(() => undefined).then(runTurn);
@@ -2505,6 +2655,10 @@ export class Assistant {
     this.chain = this.chain
       .then(async () => {
         this.queued = false;
+        if (this.queuedTurnCancelled) {
+          this.queuedTurnCancelled = false;
+          return;
+        }
         await this.answer();
       })
       .catch((e) => this.host.log(`assistant: ${(e as Error).message}`));
@@ -2560,28 +2714,36 @@ export class Assistant {
       }
     }
     void zeroStateAcp;
+    const controller = new AbortController();
+    const turnHandle: NonNullable<typeof this.activeForegroundTurn> = {
+      controller,
+      kind: "chat",
+      draftId,
+    };
+    this.activeForegroundTurn = turnHandle;
     this.setBusy(true, "在想");
     const t0 = Date.now();
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
     const asked = latestUser?.text ?? "";
     const turnSourceDevice = latestUser?.sourceDevice;
-    const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
-    if (bgReply !== null) {
-      this.setBusy(false);
-      return;
-    }
     try {
+      const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
+      if (bgReply !== null) {
+        return;
+      }
       const run = await this.run(this.messagesFromThread(), {
         occasion: "text",
         reportBusy: true,
+        signal: controller.signal,
         ...(turnSourceDevice ? { sourceDevice: turnSourceDevice } : {}),
         sourceContext: {
           kind: "chat",
           excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
           at: this.now(),
         },
-        onDraft: (text, steps, meta) =>
+        onDraft: (text, steps, meta) => {
+          if (controller.signal.aborted) return;
           this.put({
             id: draftId,
             ts: this.now(),
@@ -2593,8 +2755,13 @@ export class Assistant {
             ...(meta?.traceSteps?.length ? { traceSteps: meta.traceSteps } : {}),
             ...(meta?.streaming !== undefined ? { streaming: meta.streaming } : {}),
             via: "text",
-          }),
+          });
+        },
       });
+      if (controller.signal.aborted) {
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        return;
+      }
       const said = filterTalk(run.text);
       if (!said) throw new Error("model returned no displayable answer");
       this.put({
@@ -2624,6 +2791,10 @@ export class Assistant {
         toolNames: run.tools,
       });
     } catch (e) {
+      if (controller.signal.aborted) {
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        return;
+      }
       // The raw error is for the log; the bubble receives a safe, actionable Chinese diagnostic.
       this.event({ kind: "assistant.turn", level: "error", msg: `text from ${who} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`, data: { asked: clip(oneLine(asked), 200) } });
       this.put({
@@ -2639,7 +2810,13 @@ export class Assistant {
         error: true,
       });
     } finally {
-      this.setBusy(false);
+      if (this.activeForegroundTurn === turnHandle) {
+        this.activeForegroundTurn = null;
+        const steeredIntoQueuedNext = turnHandle.stopReason === "user_steered" && this.queued;
+        if (!steeredIntoQueuedNext && this.busy) {
+          this.setBusy(false);
+        }
+      }
     }
   }
 
@@ -3121,6 +3298,7 @@ export class Assistant {
       isBackgroundTask,
       requiresIsolatedBrowserOpen,
       browserSpaces: opts.browserSpaces ?? new Map(),
+      ...(opts.signal ? { signal: opts.signal } : {}),
       ...(goalId ? { goalId } : {}),
       ...(liveSourceDevice ? { sourceDevice: liveSourceDevice } : {}),
     };
@@ -3291,86 +3469,90 @@ export class Assistant {
         toolChoice: override?.toolChoice ?? "auto",
       });
       try {
-        const out = await activeLlm({
-          system,
-          messages: compacted,
-          tools,
-          toolChoice: override?.toolChoice,
-          maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
-          signal: opts.signal,
-          onReasoning: (delta) => {
-            if (!live && !notedReasoning && reportBusy) {
-              notedReasoning = true;
-              this.setBusy(
-                true,
-                currentRound > 0
-                  ? override?.toolChoice === "none"
-                    ? "正在汇总结果…"
-                    : "正在分析结果，规划下一步…"
-                  : "正在思考…",
-              );
-            }
-            if (typeof delta === "string" && delta) {
-              // Ignore leading whitespace-only reasoning deltas before a thinking step opens so
-              // empty whitespace chunks never flip thinkingStreaming=true or create blank steps.
-              if (!activeThinkingStepId && !delta.trim()) {
-                return;
+        const out = await raceWithAbortSignal(
+          activeLlm({
+            system,
+            messages: compacted,
+            tools,
+            toolChoice: override?.toolChoice,
+            maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
+            signal: opts.signal,
+            onReasoning: (delta) => {
+              if (opts.signal?.aborted) return;
+              if (!live && !notedReasoning && reportBusy) {
+                notedReasoning = true;
+                this.setBusy(
+                  true,
+                  currentRound > 0
+                    ? override?.toolChoice === "none"
+                      ? "正在汇总结果…"
+                      : "正在分析结果，规划下一步…"
+                    : "正在思考…",
+                );
               }
-              const wasEmpty = fullThinking.length === 0;
-              const wasOpen = activeThinkingStepId !== null;
-              if (fullThinking && !thinkingStreaming) {
-                fullThinking += `\n${delta}`;
-              } else {
-                fullThinking += delta;
+              if (typeof delta === "string" && delta) {
+                // Ignore leading whitespace-only reasoning deltas before a thinking step opens so
+                // empty whitespace chunks never flip thinkingStreaming=true or create blank steps.
+                if (!activeThinkingStepId && !delta.trim()) {
+                  return;
+                }
+                const wasEmpty = fullThinking.length === 0;
+                const wasOpen = activeThinkingStepId !== null;
+                if (fullThinking && !thinkingStreaming) {
+                  fullThinking += `\n${delta}`;
+                } else {
+                  fullThinking += delta;
+                }
+                roundStreamedReasoning = true;
+                thinkingStreaming = true;
+                if (!activeThinkingStepId) {
+                  const startedAt = this.now();
+                  activeThinkingStepId = `think_${++thinkingSeq}`;
+                  activeThinkingText = delta;
+                  activeThinkingStartedAt = startedAt;
+                  upsertTraceStep({
+                    id: activeThinkingStepId,
+                    title: THINKING_TRACE_STEP_TITLE,
+                    kind: "thinking",
+                    status: "running",
+                    detail: extractThinkingTraceDetail(activeThinkingText, true),
+                    content: activeThinkingText,
+                    startedAt,
+                  });
+                } else {
+                  activeThinkingText += delta;
+                  upsertTraceStep({
+                    id: activeThinkingStepId,
+                    title: THINKING_TRACE_STEP_TITLE,
+                    kind: "thinking",
+                    status: "running",
+                    detail: extractThinkingTraceDetail(activeThinkingText, true),
+                    content: activeThinkingText,
+                    startedAt: activeThinkingStartedAt,
+                  });
+                }
+                emitLiveDraft(wasEmpty || (!wasOpen && activeThinkingStepId !== null));
               }
-              roundStreamedReasoning = true;
-              thinkingStreaming = true;
-              if (!activeThinkingStepId) {
-                const startedAt = this.now();
-                activeThinkingStepId = `think_${++thinkingSeq}`;
-                activeThinkingText = delta;
-                activeThinkingStartedAt = startedAt;
-                upsertTraceStep({
-                  id: activeThinkingStepId,
-                  title: THINKING_TRACE_STEP_TITLE,
-                  kind: "thinking",
-                  status: "running",
-                  detail: extractThinkingTraceDetail(activeThinkingText, true),
-                  content: activeThinkingText,
-                  startedAt,
-                });
-              } else {
-                activeThinkingText += delta;
-                upsertTraceStep({
-                  id: activeThinkingStepId,
-                  title: THINKING_TRACE_STEP_TITLE,
-                  kind: "thinking",
-                  status: "running",
-                  detail: extractThinkingTraceDetail(activeThinkingText, true),
-                  content: activeThinkingText,
-                  startedAt: activeThinkingStartedAt,
-                });
+            },
+            onText: (d) => {
+              if (opts.signal?.aborted || !d) return;
+              // Suppress leading whitespace-only text deltas so standalone newlines before
+              // tool calls or real prose never prematurely close thinking or emit empty bubbles.
+              if (!live && !/\S/.test(d)) return;
+              const closedThinking = activeThinkingStepId !== null;
+              closeActiveThinkingStep();
+              thinkingStreaming = false;
+              live += d;
+              currentLiveText = live;
+              const t = this.now();
+              if (opts.onDraft && (closedThinking || t - lastDraft > 60 || live.length === d.length)) {
+                lastDraft = t;
+                emitLiveDraft(true);
               }
-              emitLiveDraft(wasEmpty || (!wasOpen && activeThinkingStepId !== null));
-            }
-          },
-          onText: (d) => {
-            if (!d) return;
-            // Suppress leading whitespace-only text deltas so standalone newlines before
-            // tool calls or real prose never prematurely close thinking or emit empty bubbles.
-            if (!live && !/\S/.test(d)) return;
-            const closedThinking = activeThinkingStepId !== null;
-            closeActiveThinkingStep();
-            thinkingStreaming = false;
-            live += d;
-            currentLiveText = live;
-            const t = this.now();
-            if (opts.onDraft && (closedThinking || t - lastDraft > 60 || live.length === d.length)) {
-              lastDraft = t;
-              emitLiveDraft(true);
-            }
-          },
-        });
+            },
+          }),
+          opts.signal,
+        );
         closeActiveThinkingStep();
         thinkingStreaming = false;
         if (!roundStreamedReasoning && typeof out.reasoning === "string" && out.reasoning.trim()) {
@@ -3497,6 +3679,7 @@ export class Assistant {
         });
         const t0 = Date.now();
         try {
+          if (opts.signal?.aborted) throw new Error("cancelled");
           if (opts.allow && !opts.allow.has(call.name)) throw new Error("这次只看不动手，没有这个工具");
           const r = await this.tool(call.name, input, turn);
           out = r.out;
@@ -3504,6 +3687,10 @@ export class Assistant {
           images = r.images;
           toolSpan.end("ok", undefined, { step, hasImages: Boolean(images?.length) });
         } catch (e) {
+          if (opts.signal?.aborted) {
+            toolSpan.end("aborted", e);
+            throw e;
+          }
           out = `出错：${(e as Error).message}`;
           isError = true;
           toolSpan.end("error", e);
@@ -3538,19 +3725,26 @@ export class Assistant {
         return false;
       };
       const parallel = calls.length > 1 && calls.every(isParallelReadOnlyCall);
-      const outcomes = parallel
-        ? await Promise.all(calls.map(execCall))
-        : await (async () => {
-            const seq: Array<Awaited<ReturnType<typeof execCall>>> = [];
-            for (const c of calls) {
-              if (opts.signal?.aborted) {
-                rootSpan.end("aborted");
-                throw new Error("cancelled");
+      let outcomes: Array<Awaited<ReturnType<typeof execCall>>>;
+      try {
+        outcomes = parallel
+          ? await Promise.all(calls.map(execCall))
+          : await (async () => {
+              const seq: Array<Awaited<ReturnType<typeof execCall>>> = [];
+              for (const c of calls) {
+                if (opts.signal?.aborted) {
+                  throw new Error("cancelled");
+                }
+                seq.push(await execCall(c));
               }
-              seq.push(await execCall(c));
-            }
-            return seq;
-          })();
+              return seq;
+            })();
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          rootSpan.end("aborted");
+        }
+        throw err;
+      }
       if (opts.signal?.aborted) {
         rootSpan.end("aborted");
         throw new Error("cancelled");
@@ -3810,10 +4004,17 @@ export class Assistant {
   }
 
   /** A call to a computer; an older herdr-pocket there answers "unknown method" for newer features. */
-  private async ask<M extends RpcMethod>(deviceId: string, method: M, params: RpcParams<M>, timeoutMs = 15_000): Promise<RpcResult<M>> {
+  private async ask<M extends RpcMethod>(
+    deviceId: string,
+    method: M,
+    params: RpcParams<M>,
+    timeoutMs = 15_000,
+    signal?: AbortSignal,
+  ): Promise<RpcResult<M>> {
     try {
-      return await this.host.call(deviceId, method, params, timeoutMs);
+      return await raceWithAbortSignal(this.host.call(deviceId, method, params, timeoutMs), signal);
     } catch (e) {
+      if (signal?.aborted) throw new Error("cancelled");
       if (/^unknown method/i.test((e as Error).message)) throw new Error(`「${this.deviceName(deviceId)}」上的 herdr-pocket 版本旧，还没有这个功能，要先在那台电脑上更新`);
       throw e;
     }
@@ -5038,6 +5239,7 @@ export class Assistant {
             ...(ownerDelegatedResume ? { ownerDelegatedResume: true } : {}),
           },
           COMPUTER_USE_RPC_TIMEOUT_MS,
+          turn.signal,
         );
         const recovery = computerUseRecovery(r);
         if (recovery) return recovery;
@@ -5126,7 +5328,16 @@ export class Assistant {
           resolveDevice: (ref) => this.resolveDevice(ref),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
-            this.ask(id, method as RpcMethod, params as never, timeoutMs) as unknown as Promise<T>,
+            this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
+          signal: turn.signal,
+          cancelActionChain: (devId, runId) => {
+            void this.ask(
+              devId,
+              "actionChain.cancel",
+              runId ? { runId } : {},
+              ACP_CANCEL_RPC_TIMEOUT_MS,
+            ).catch(() => {});
+          },
           ownerDelegatedBrowserResume,
           traceId: turn.traceId,
           goalId: turn.goalId,
@@ -8071,7 +8282,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "computer_act",
     description:
-      "操控已授权的电脑或手机。先用 list_apps 查应用，再用 get_app_state({app, includeScreenshot?}) 查看控件，应用未启动时会打开。切到前台用 activate_app，组合按键用 press_key，批量操作用 run_actions。急停、接管、登录、支付或授权时必须停下并告知用户，不得绕过。",
+      "操控已授权的电脑或手机。先用 list_apps 查应用，再用 get_app_state({app, includeScreenshot?}) 查看控件，应用未启动时会打开。切到前台用 activate_app，组合按键用 press_key，批量操作用 run_actions。若目标是 GPU/Canvas/云游戏/云电脑等无障碍树（AX tree）为空或 set_value 报错的应用，严禁在 AX get_app_state 或 set_value 上循环重试，立刻改用 get_app_state({app, includeScreenshot: true}) 看截图并配合坐标 click / press_key / type_text / run_actions 视觉操控；若用户要求改用 AI 浏览器，立刻切到 browser_act。急停、接管、登录、支付或授权时必须停下并告知用户，不得绕过。",
     input_schema: {
       type: "object",
       properties: {
@@ -8081,7 +8292,7 @@ const TOOLS: ToolDef[] = [
           description:
             "OpenCU MCP 工具名：list_apps / get_app_state / activate_app / click / drag / type_text / paste / press_key / scroll / set_value / select_text / perform_secondary_action / run_actions / agent_desktop（也兼容 open_url）",
         },
-        args: { type: "object", description: "工具参数。读取应用时传 app，需要图片才加 includeScreenshot: true。查询独立桌面传 { action: \"status\" }" },
+        args: { type: "object", description: "工具参数。读取应用时传 app；面对 GPU/Canvas/云游戏或空 AX 树应用务必传 includeScreenshot: true 看图后按坐标点击或按键。查询独立桌面传 { action: \"status\" }" },
         target: { type: "string", description: "目标为 host 或 computer_devices 返回的 android:<序列号>" },
         session_id: { type: "string", description: "复用既有 OpenCU 会话 id" },
         confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },

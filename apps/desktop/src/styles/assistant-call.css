@@ -2137,6 +2137,36 @@ html[data-app-focused="false"] .asst-think-media-video,
   place-items: center;
 }
 
+.composer-stop-btn.is-dot-action {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  background: #e14d67;
+  color: var(--on-accent, #fff8fa);
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(225, 77, 103, 0.28);
+  transition: transform 0.1s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.composer-stop-btn.is-dot-action:hover {
+  background: #cb3c55;
+}
+
+.composer-stop-btn.is-dot-action:active {
+  transform: scale(0.94);
+}
+
+.composer-stop-btn.is-dot-action:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
 /* Big-Head Companion Portrait + Rolling-Out Avatar Reel Chooser */
 .asst-dot-mascot-anchor-host {
   display: inline-flex;

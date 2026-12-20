@@ -196,6 +196,22 @@ const ACP_MIN_PROBE_CONCURRENCY = 2;
 const ACP_INTERACTIVE_PERMISSION_NOTIFY_DELAY_MS = 50;
 /** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
 const ACP_EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+/** Maximum consecutive identical `(toolName, detail)` invocations before tripping the ACP tool-loop circuit breaker. */
+export const ACP_IDENTICAL_TOOL_LOOP_LIMIT = 3;
+/** Degenerate no-op shell commands (`true` / `:`) that indicate an ACP tool-calling stall. */
+const ACP_NOOP_SHELL_COMMAND_RE = /^\s*(?:true|:)\s*$/;
+const ACP_SHELL_TOOL_NAMES = new Set([
+  "bash",
+  "sh",
+  "zsh",
+  "shell",
+  "exec",
+  "execute",
+  "run_command",
+  "terminal",
+  "execute_command",
+  "run_shell_command",
+]);
 const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
 const ACP_SLASH_EFFORT_SUFFIX_RE = /^(.+?)\/(none|minimal|low|medium|high|xhigh|max)$/i;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
@@ -304,6 +320,8 @@ export interface AcpSessionRequest {
   model?: string;
   effort?: string;
   mode?: string;
+  /** When true, Relay owns tool execution; disable native harness CLI tools and deny stray native permission prompts. */
+  disableNativeTools?: boolean;
   configOptions?: Readonly<Record<string, string | boolean>>;
   signal?: AbortSignal;
 }
@@ -326,7 +344,7 @@ export interface AcpPromptRequest extends AcpSessionRequest {
 export type AcpFailureReason =
   | "rate_limit" | "quota" | "timeout" | "first_token_timeout" | "model_unavailable" | "harness_unavailable"
   | "process_exit" | "auth_required" | "upstream_unavailable" | "protocol_error" | "permission_required"
-  | "cancelled" | "closed" | "queue_full" | "invalid_request" | "resume_failed" | "output_limit" | "rpc_error";
+  | "tool_loop" | "cancelled" | "closed" | "queue_full" | "invalid_request" | "resume_failed" | "output_limit" | "rpc_error";
 export interface AcpAttempt extends AcpFallbackCandidate {
   harness: AcpHarnessId;
   status: "ok" | "failed" | "skipped";
@@ -388,7 +406,7 @@ function rpcFailure(error: Json): Failure {
 }
 const RETRYABLE = new Set<AcpFailureReason>([
   "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
-  "process_exit", "auth_required", "upstream_unavailable",
+  "process_exit", "auth_required", "upstream_unavailable", "tool_loop",
 ]);
 
 function findTrustedExecutable(bin: string, env: NodeJS.ProcessEnv, includeDefaultSystemBins: boolean): string | undefined {
@@ -1141,6 +1159,44 @@ function prepareDshLaunchPatch(
   };
 }
 
+function prepareBuddyLaunchArgs(
+  config: AcpHarnessConfig,
+  baseArgs: readonly string[],
+  probe: boolean,
+  opts: { disableNativeTools?: boolean; system?: string },
+): { args: string[]; injectedSystem?: string; cleanup?: () => void } {
+  if (probe || (config.id !== "workbuddy" && config.id !== "codebuddy")) {
+    return { args: [...baseArgs] };
+  }
+  const args = [...baseArgs];
+  if (opts.disableNativeTools === true && !args.includes("--tools")) {
+    args.push("--tools", "");
+  }
+  let injectedSystem: string | undefined;
+  let cleanup: (() => void) | undefined;
+  if (
+    typeof opts.system === "string" &&
+    opts.system.trim() &&
+    !args.includes("--system-prompt-file") &&
+    !args.includes("--system-prompt")
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "hp-buddy-sys-"));
+    if (process.platform !== "win32") chmodSync(dir, POSIX_PRIVATE_DIR_MODE);
+    const sysPath = join(dir, "system-prompt.md");
+    writeFileSync(sysPath, opts.system, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+    args.push("--system-prompt-file", sysPath);
+    injectedSystem = opts.system;
+    cleanup = () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }
+  return { args, injectedSystem, cleanup };
+}
+
 async function launch(
   config: AcpHarnessConfig,
   cwd: string,
@@ -1151,12 +1207,14 @@ async function launch(
   system?: string,
   preResolved?: PreparedHarnessLaunch,
   launchModel?: { model?: string; effort?: string },
+  disableNativeTools = false,
 ): Promise<{
   wire: AcpWire;
   injectedSystem?: string;
   cliModel?: string;
   cliEffort?: string;
   isBuiltinBridge?: boolean;
+  nativeToolsDisabled?: boolean;
   cleanup?: () => void;
 }> {
   let env: NodeJS.ProcessEnv;
@@ -1178,21 +1236,27 @@ async function launch(
     await ensureCodexProjectTrust(cwd, { codexHome: home });
     if (signal.aborted) throw new Failure("cancelled");
   }
+  const isBuiltinBridge = resolved.displayArgs.includes("(builtin-acp)");
   const ompPrep =
-    config.id === "omp" && !resolved.displayArgs.includes("(builtin-acp)")
+    config.id === "omp" && !isBuiltinBridge
       ? buildOmpLaunchArgs(resolved.args, probe, system)
       : { args: resolved.args, injectedSystem: undefined };
+  const buddyPrep =
+    !isBuiltinBridge && (config.id === "workbuddy" || config.id === "codebuddy")
+      ? prepareBuddyLaunchArgs(config, ompPrep.args, probe, { disableNativeTools, system })
+      : { args: ompPrep.args, injectedSystem: undefined, cleanup: undefined };
   const dshPrep =
     !probe && !deps.spawn && config.id === "dsh" && (launchModel?.model?.trim() || launchModel?.effort?.trim())
-      ? prepareDshLaunchPatch(config, ompPrep.args, launchModel.model, launchModel.effort)
-      : { args: ompPrep.args, cleanup: undefined };
+      ? prepareDshLaunchPatch(config, buddyPrep.args, launchModel.model, launchModel.effort)
+      : { args: buddyPrep.args, cleanup: undefined };
   const isolated =
-    probe && !deps.spawn && !resolved.displayArgs.includes("(builtin-acp)")
+    probe && !deps.spawn && !isBuiltinBridge
       ? prepareIsolatedProbeArgs(config, dshPrep.args, env)
       : { args: dshPrep.args };
   const combinedCleanup =
-    dshPrep.cleanup || isolated.cleanup
+    buddyPrep.cleanup || dshPrep.cleanup || isolated.cleanup
       ? () => {
+          buddyPrep.cleanup?.();
           dshPrep.cleanup?.();
           isolated.cleanup?.();
         }
@@ -1208,10 +1272,11 @@ async function launch(
     });
     return {
       wire: new AcpWire(child, limits),
-      injectedSystem: ompPrep.injectedSystem,
+      injectedSystem: ompPrep.injectedSystem ?? buddyPrep.injectedSystem,
       cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
       cliEffort: config.id === "dsh" ? launchModel?.effort?.trim() || undefined : undefined,
-      isBuiltinBridge: resolved.displayArgs.includes("(builtin-acp)"),
+      isBuiltinBridge,
+      nativeToolsDisabled: !probe && disableNativeTools,
       cleanup: combinedCleanup,
     };
   } catch {
@@ -1954,6 +2019,72 @@ function safeTool(tool: Json, cwd: string): boolean {
   });
 }
 
+function isShellLikeTool(step: AcpToolStep, rawTool: Json): boolean {
+  const kind = (step.kind ?? string(rawTool.kind) ?? "").trim().toLowerCase();
+  if (kind === "execute" || kind === "command") return true;
+  const toolName = (step.toolName ?? "").trim().toLowerCase();
+  if (toolName && ACP_SHELL_TOOL_NAMES.has(toolName)) return true;
+  const title = (step.title ?? string(rawTool.title) ?? "").trim();
+  return /^(?:bash|sh|zsh|shell|exec|execute|run_command|terminal)\b/i.test(title);
+}
+
+function extractToolCommandText(step: AcpToolStep, rawTool: Json): string {
+  const rawInput = object(rawTool.rawInput);
+  for (const key of ["command", "cmd", "script"]) {
+    const val = rawInput[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  if (typeof step.detail === "string" && step.detail.trim()) return step.detail.trim();
+  const title = (step.title ?? string(rawTool.title) ?? "").trim();
+  const inlineMatch = /^(?:bash|sh|zsh|shell|exec|execute|run_command|terminal)\s*[:(]\s*(.+?)\s*\)?$/i.exec(title);
+  if (inlineMatch?.[1]) return inlineMatch[1].trim().replace(/^["']|["']$/g, "");
+  return "";
+}
+
+/**
+ * Deterministic per-turn tool-loop circuit breaker:
+ * 1) Immediately breaks on degenerate no-op shell commands (`true` / `:`).
+ * 2) Breaks when `>= ACP_IDENTICAL_TOOL_LOOP_LIMIT` (3) consecutive distinct invocations repeat
+ *    the exact same `(toolName, detail)` signature (deduplicated per `toolCallId` so streaming
+ *    `tool_call_update` frames for one call never false-positive).
+ */
+function checkAndTrackToolLoop(turn: Turn, step: AcpToolStep, rawTool: Json, isUpdate: boolean): boolean {
+  const cmd = extractToolCommandText(step, rawTool);
+  if (cmd && isShellLikeTool(step, rawTool) && ACP_NOOP_SHELL_COMMAND_RE.test(cmd)) {
+    return true;
+  }
+  const normTool = (step.toolName || step.kind || string(rawTool.kind) || step.title || "").trim().toLowerCase();
+  const normDetail = (cmd || step.detail || "").trim();
+  if (!normTool && !normDetail) return false;
+  const sig = `${normTool}\0${normDetail}`;
+
+  if (step.toolCallId) {
+    const prevSig = turn.countedToolCallSigs.get(step.toolCallId);
+    if (prevSig !== undefined) {
+      // Refine stored signature if initial `tool_call` omitted detail and `tool_call_update` supplies it,
+      // without double-counting the same invocation.
+      if (prevSig.endsWith("\0") && normDetail) {
+        turn.countedToolCallSigs.set(step.toolCallId, sig);
+        if (turn.lastToolLoopSig === prevSig) {
+          turn.lastToolLoopSig = sig;
+        }
+      }
+      return false;
+    }
+    turn.countedToolCallSigs.set(step.toolCallId, sig);
+  } else if (isUpdate) {
+    return false;
+  }
+
+  if (sig === turn.lastToolLoopSig) {
+    turn.identicalToolLoopStreak += 1;
+  } else {
+    turn.lastToolLoopSig = sig;
+    turn.identicalToolLoopStreak = 1;
+  }
+  return turn.identicalToolLoopStreak >= ACP_IDENTICAL_TOOL_LOOP_LIMIT;
+}
+
 interface Turn {
   id: string;
   request: AcpPromptRequest;
@@ -1964,6 +2095,10 @@ interface Turn {
   steps: string[];
   toolStepsById: Map<string, AcpToolStep>;
   recordedStepIds: Set<string>;
+  countedToolCallSigs: Map<string, string>;
+  lastToolLoopSig: string;
+  identicalToolLoopStreak: number;
+  loopBroken: boolean;
   unsafeToRetry: boolean;
   permission?: AcpToolStep;
   firstToken?: NodeJS.Timeout;
@@ -1984,6 +2119,7 @@ class AcpSession {
   private readonly cliPinnedModel?: string;
   private readonly cliPinnedEffort?: string;
   private readonly isBuiltinBridge: boolean;
+  private readonly nativeToolsDisabled: boolean;
   private readonly launchCleanup?: () => void;
   private appliedEffort?: string;
   private closing?: Promise<void>;
@@ -2003,6 +2139,7 @@ class AcpSession {
     cliPinnedEffort?: string,
     launchCleanup?: () => void,
     isBuiltinBridge = false,
+    nativeToolsDisabled = false,
   ) {
     this.wire = wire;
     this.harness = config.id;
@@ -2012,6 +2149,7 @@ class AcpSession {
     this.cliPinnedEffort = cliPinnedEffort;
     this.launchCleanup = launchCleanup;
     this.isBuiltinBridge = isBuiltinBridge;
+    this.nativeToolsDisabled = nativeToolsDisabled;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
@@ -2034,11 +2172,15 @@ class AcpSession {
     const requestedEffort = effort?.trim() || undefined;
     return requestedModel !== this.cliPinnedModel || requestedEffort !== this.cliPinnedEffort;
   }
+  needsNativeToolsChange(disableNativeTools?: boolean) {
+    return Boolean(disableNativeTools) !== this.nativeToolsDisabled;
+  }
   needsSystemChange(system?: string) {
     const canInject =
       this.supports("systemPrompt") ||
       this.cliInjectedSystem !== undefined ||
-      (this.harness === "omp" && Boolean(system?.trim()));
+      ((this.harness === "omp" || this.harness === "workbuddy" || this.harness === "codebuddy") &&
+        Boolean(system?.trim()));
     return canInject && this.system !== system;
   }
   get thoughtOption() { return this.option("thought_level", "reasoning_effort", "effort", "thinking"); }
@@ -2247,6 +2389,25 @@ class AcpSession {
       const locations = list(tool.locations)
         .map((loc) => string(object(loc).path))
         .filter((p): p is string => Boolean(p));
+      if (this.nativeToolsDisabled || turn?.request.disableNativeTools) {
+        const rejectOpt = permOptions.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+        this.wire.send({
+          id,
+          result: {
+            outcome: rejectOpt
+              ? { outcome: "selected", optionId: rejectOpt.optionId }
+              : { outcome: "cancelled" },
+          },
+        });
+        if (turn && !turn.loopBroken) {
+          const deniedStep = toolStep(tool);
+          if (checkAndTrackToolLoop(turn, deniedStep, tool, false)) {
+            turn.loopBroken = true;
+            this.wire.interrupt("tool_loop", this.sessionId);
+          }
+        }
+        return;
+      }
       const allowOnce = rawOptions.find((v) => v.kind === "allow_once");
       const autoOptionId =
         turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd)
@@ -2416,6 +2577,11 @@ class AcpSession {
         if (stepId) turn.recordedStepIds.add(stepId);
       }
       turn.request.onToolStep?.(step);
+      if (!turn.loopBroken && checkAndTrackToolLoop(turn, step, update, kind === "tool_call_update")) {
+        turn.loopBroken = true;
+        this.wire.interrupt("tool_loop", this.sessionId);
+        return;
+      }
     } else turn.notify({ type: "update", update: kind });
   }
 
@@ -3031,6 +3197,7 @@ export class AcpAssistantRunner {
       session &&
       (session.closed ||
         session.needsSystemChange(request.system) ||
+        session.needsNativeToolsChange(request.disableNativeTools) ||
         session.needsCliModelChange(request.model, request.effort) ||
         session.needsEffortResetRestart(request.effort) ||
         session.harness !== harness ||
@@ -3052,6 +3219,7 @@ export class AcpAssistantRunner {
         request.system,
         undefined,
         { model: request.model, effort: request.effort },
+        request.disableNativeTools === true,
       );
       session = new AcpSession(
         config,
@@ -3062,6 +3230,7 @@ export class AcpAssistantRunner {
         launched.cliEffort,
         launched.cleanup,
         launched.isBuiltinBridge,
+        launched.nativeToolsDisabled === true,
       );
       slot.session = session;
       await session.initialize(signal);
@@ -3129,6 +3298,10 @@ export class AcpAssistantRunner {
             steps: [],
             toolStepsById: new Map(),
             recordedStepIds: new Set(),
+            countedToolCallSigs: new Map(),
+            lastToolLoopSig: "",
+            identicalToolLoopStreak: 0,
+            loopBroken: false,
             unsafeToRetry: false,
           };
           try {
@@ -3154,7 +3327,8 @@ export class AcpAssistantRunner {
               await slot.session?.close();
               delete slot.session;
             }
-            if (!RETRYABLE.has(reason) || signal.aborted || turn.unsafeToRetry) return failure(reason, false, turn);
+            const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
+            if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
             const cooldownUntil = this.now() + this.limits.cooldownMs;
             attempt.cooldownUntil = cooldownUntil;
             remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);

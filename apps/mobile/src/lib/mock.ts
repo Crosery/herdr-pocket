@@ -2454,12 +2454,18 @@ function demoState(): AssistantState {
   };
 }
 
+let mockAssistantReplyTimer: ReturnType<typeof setTimeout> | null = null;
+
 export const mockAssistant = {
   bind(sink: AssistantSink) {
     assistantSink = sink;
   },
   state: demoState,
   say(text: string, sourceHint?: AssistantSourceDeviceHint) {
+    if (mockAssistantReplyTimer) {
+      clearTimeout(mockAssistantReplyTimer);
+      mockAssistantReplyTimer = null;
+    }
     const sourceDevice: AssistantSourceDevice | undefined = sourceHint
       ? {
           viewerDeviceId: "mock-mobile",
@@ -2479,7 +2485,8 @@ export const mockAssistant = {
     assistantSink?.busy(true, "在想");
     // Once per demo: a little later the assistant speaks up on its own.
     if (!assistantItems.some((x) => x.role === "notice")) setTimeout(() => mockAssistant.notice("done"), 5000);
-    setTimeout(() => {
+    mockAssistantReplyTimer = setTimeout(() => {
+      mockAssistantReplyTimer = null;
       const blocked = agents.filter((a) => a.status === "blocked" && !a.isShell);
       const working = agents.filter((a) => a.status === "working" && !a.isShell);
       const done = agents.filter((a) => a.status === "done" && !a.isShell);
@@ -2563,7 +2570,23 @@ export const mockAssistant = {
     if (!it?.action || it.action.state !== "pending") return;
     aput({ ...it, action: { ...it.action, state: decision === "confirm" ? "done" : "cancelled", result: decision === "confirm" ? "发了（演示，没有真的发）" : "不做了" } });
   },
+  stop(): { ok: boolean; stopped: boolean } {
+    const hadTimer = mockAssistantReplyTimer !== null;
+    if (mockAssistantReplyTimer) {
+      clearTimeout(mockAssistantReplyTimer);
+      mockAssistantReplyTimer = null;
+    }
+    if (hadTimer) {
+      aput({ id: aid("a"), ts: now(), role: "assistant", text: "已停止当前回复。", via: "text" });
+    }
+    assistantSink?.busy(false);
+    return { ok: true, stopped: hadTimer };
+  },
   clear() {
+    if (mockAssistantReplyTimer) {
+      clearTimeout(mockAssistantReplyTimer);
+      mockAssistantReplyTimer = null;
+    }
     assistantItems = [];
     assistantCleared = true;
     assistantSink?.reset(demoState());

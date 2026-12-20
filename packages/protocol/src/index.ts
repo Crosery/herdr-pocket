@@ -2499,6 +2499,8 @@ export interface RpcMethods {
       /** Optional screenshot/image blocks forwarded natively when supported by the target harness. */
       images?: AcpPromptImageBlock[];
       permissionMode?: AcpPermissionMode;
+      /** When true, Relay owns the tool loop (Relay Tool Bridge); disable native harness tools (e.g. Bash/Grep/Read). */
+      disableNativeTools?: boolean;
       cwd?: string;
       timeoutMs?: number;
       /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */

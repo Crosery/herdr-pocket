@@ -2058,6 +2058,11 @@ export class Relay {
       sendJson(res, 200, { item: this.assistant.say(text, asker, sourceDevice) });
       return;
     }
+    if (req.method === "POST" && path === "/v1/assistant/stop") {
+      const result = this.assistant.stopActiveTurn();
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
     if (path === "/v1/assistant/memories" || path.startsWith("/v1/assistant/memories/")) {
       await this.handleAssistantMemories(req, res, path, auth);
       return;

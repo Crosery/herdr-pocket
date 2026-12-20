@@ -4465,8 +4465,33 @@ export const mockApi = {
     };
     return userItem;
   },
+  stopAssistant(): { ok: boolean; stopped: boolean } {
+    const hadActive = Boolean(demoAssistantState.busy);
+    demoAssistantState = {
+      ...demoAssistantState,
+      busy: false,
+      items: demoAssistantState.items.map((it) =>
+        it.streaming || it.thinkingStreaming
+          ? {
+              ...it,
+              streaming: false,
+              thinkingStreaming: false,
+              text: it.text.trim() ? it.text : "已停止当前回复。",
+              ...(it.traceSteps
+                ? {
+                    traceSteps: it.traceSteps.map((s) =>
+                      s.status === "running" ? { ...s, status: "done" as const } : s,
+                    ),
+                  }
+                : {}),
+            }
+          : it,
+      ),
+    };
+    return { ok: true, stopped: hadActive };
+  },
   clearAssistant(): void {
-    demoAssistantState = { ...demoAssistantState, items: [] };
+    demoAssistantState = { ...demoAssistantState, busy: false, items: [] };
   },
   assistantSettings: (): AssistantSettings => {
     const cur: AssistantSettings = demoAssistantState.settings ?? { confirm: "never" };

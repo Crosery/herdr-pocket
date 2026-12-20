@@ -48,6 +48,7 @@ import {
   loadAssistant,
   sendToAssistant,
   setAssistantWatching,
+  stopAssistantTurn,
   useAssistant,
   useAssistantDraft,
 } from "../../lib/assistant";
@@ -348,6 +349,12 @@ export default function AssistantScreen() {
     });
   }, []);
 
+  const handleStopTurn = useCallback(() => {
+    void stopAssistantTurn().catch((e) => {
+      setToast((e as Error).message || "停止回复失败");
+    });
+  }, []);
+
   async function call_() {
     setCallOpen(true);
     const err = await startCall();
@@ -639,7 +646,9 @@ export default function AssistantScreen() {
         <AssistantComposerSlot
           companionName={assistantName}
           onSend={send}
+          onStop={handleStopTurn}
           onCall={() => void call_()}
+          busy={busy}
           sending={sending}
           voice={voice || isMockServer(server)}
           inCall={inCall}
@@ -913,14 +922,18 @@ const AssistantChatBody = memo(function AssistantChatBody({
 const AssistantComposerSlot = memo(function AssistantComposerSlot({
   companionName,
   onSend,
+  onStop,
   onCall,
+  busy,
   sending,
   voice,
   inCall,
 }: {
   companionName: string;
   onSend: (raw: string) => Promise<boolean>;
+  onStop: () => void;
   onCall: () => void;
+  busy: boolean;
   sending: boolean;
   voice: boolean;
   inCall: boolean;
@@ -933,7 +946,9 @@ const AssistantComposerSlot = memo(function AssistantComposerSlot({
       value={draft}
       onChangeText={setDraft}
       onSend={onSend}
+      onStop={onStop}
       onCall={onCall}
+      busy={busy}
       sending={sending}
       voice={voice}
       inCall={inCall}
@@ -2556,7 +2571,9 @@ function Composer({
   value,
   onChangeText,
   onSend,
+  onStop,
   onCall,
+  busy,
   sending,
   voice,
   inCall,
@@ -2565,7 +2582,9 @@ function Composer({
   value: string;
   onChangeText: (text: string) => void;
   onSend: (text: string) => Promise<boolean>;
+  onStop: () => void;
   onCall: () => void;
+  busy: boolean;
   sending: boolean;
   voice: boolean;
   inCall: boolean;
@@ -2624,7 +2643,26 @@ function Composer({
         }}
         accessibilityLabel={`发给${name}的消息`}
       />
-      {empty && voice && !inCall ? (
+      {busy ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          {!empty ? (
+            <SendPill
+              width={metrics.sendWidth}
+              height={metrics.actionHeight}
+              disabled={sending}
+              a11y="发送并切换指令"
+              onPress={() => void onSend(value)}
+            />
+          ) : null}
+          <IconTile
+            icon="stop"
+            tone="danger"
+            size={metrics.actionHeight}
+            onPress={onStop}
+            a11y="停止当前回复"
+          />
+        </View>
+      ) : empty && voice && !inCall ? (
         <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
       ) : (
         <SendPill

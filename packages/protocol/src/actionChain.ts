@@ -1171,12 +1171,18 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
   let targetExtras: Omit<ActionChainTargetConfig, "mode"> = {};
   if (rawTarget !== undefined && rawTarget !== null) {
     if (typeof rawTarget !== "object" || Array.isArray(rawTarget)) {
-      throw new ActionChainValidationError("target", "must be an object");
+      throw new ActionChainValidationError(
+        "target",
+        'must be an object (not a string or array). Use {"mode":"desktop","appName":"<AppName>"} or {"mode":"browser"}. Minimal valid JSON example: {"goal":"点击开始按钮","target":{"mode":"desktop","appName":"Finder"}}',
+      );
     }
     const t = rawTarget as Record<string, unknown>;
     if (t.mode !== undefined) {
       if (t.mode !== "desktop" && t.mode !== "browser") {
-        throw new ActionChainValidationError("target.mode", 'must be "desktop" or "browser"');
+        throw new ActionChainValidationError(
+          "target.mode",
+          'must be "desktop" or "browser", e.g. {"mode":"desktop","appName":"Finder"}',
+        );
       }
       targetMode = t.mode;
     }

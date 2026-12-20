@@ -103,22 +103,33 @@ export function inferAssistantStepToolMeta(
   rawKind?: string,
 ): { name: string; category: ToolCategory } {
   const kind = (rawKind ?? "").toLowerCase();
-  if (kind === "browser" || /浏览器|网页|页面|标签页|打开网页|点击元素|滚动页面|截取画面|视觉地标|校验画面|联网|web|fetch|http/i.test(rawTitle)) {
+  const title = rawTitle.trim();
+  if (
+    kind !== "command" &&
+    kind !== "search" &&
+    /^(?:行动链快决策|执行行动链|行动链触发人工移交|等确认执行行动链|run_action_chain$|actionChain(?:\.run)?$)/i.test(title)
+  ) {
+    return { name: "run_action_chain", category: "other" };
+  }
+  if (kind !== "command" && kind !== "search" && /桌面操控|操作桌面|OpenCU|computer_act/i.test(title)) {
+    return { name: "computer_act", category: "other" };
+  }
+  if (kind === "browser" || /浏览器|网页|页面|标签页|打开网页|点击元素|滚动页面|截取画面|视觉地标|校验画面|联网|web|fetch|http/i.test(title)) {
     return { name: "browser_act", category: "web" };
   }
-  if (kind === "command" || /终端|命令|脚本|运行|执行|桌面操控|OpenCU|bash|exec|shell/i.test(rawTitle)) {
+  if (kind === "command" || /终端|命令|脚本|运行|执行|bash|exec|shell/i.test(title)) {
     return { name: "run_command", category: "run" };
   }
-  if (kind === "search" || /搜|检索|查会话|查日志|回忆|recall/i.test(rawTitle)) {
+  if (kind === "search" || /搜|检索|查会话|查日志|回忆|recall/i.test(title)) {
     return { name: "search", category: "search" };
   }
-  if (kind === "read" || /读|查看|检查|列表|设备|在线|日程|提醒/i.test(rawTitle)) {
+  if (kind === "read" || /读|查看|检查|列表|设备|在线|日程|提醒/i.test(title)) {
     return { name: "read_file", category: "read" };
   }
-  if (kind === "edit" || /写|改|编辑|创建|添加任务|记下|记忆|更新/i.test(rawTitle)) {
+  if (kind === "edit" || /写|改|编辑|创建|添加任务|记下|记忆|更新/i.test(title)) {
     return { name: "edit_file", category: "edit" };
   }
-  if (/Agent|智能体|传话|发送给|派发|子任务/i.test(rawTitle)) {
+  if (/Agent|智能体|传话|发送给|派发|子任务/i.test(title)) {
     return { name: "subagent", category: "agent" };
   }
   return { name: "tool", category: "other" };

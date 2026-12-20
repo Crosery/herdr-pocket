@@ -8452,6 +8452,7 @@ export class Host {
         }
       }
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
+      const disableNativeTools = p?.disableNativeTools === true;
       const requestedPermissionMode =
         p?.permissionMode === "ask" ? "ask" : p?.permissionMode === "full" ? "full" : "auto";
       const resolvedCwd =
@@ -8467,7 +8468,8 @@ export class Host {
         fallbacks: Array.isArray(p?.fallbacks) ? p.fallbacks : undefined,
         fallbackToRelayModel: p?.fallbackToRelayModel === true,
         permissionMode: requestedPermissionMode,
-        ...(requestedPermissionMode !== "ask"
+        ...(disableNativeTools ? { disableNativeTools: true } : {}),
+        ...(!disableNativeTools && requestedPermissionMode !== "ask"
           ? {
               onPermissionRequest: (req) =>
                 evaluateAssistantToolPermission({ ...req, cwd: req.cwd || resolvedCwd }),

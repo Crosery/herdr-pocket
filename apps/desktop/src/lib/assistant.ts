@@ -1191,6 +1191,29 @@ export async function sendToAssistant(text: string): Promise<void> {
   }
 }
 
+export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boolean }> {
+  const server = settingsStore.get().server;
+  optimisticBusyTurn = null;
+  serverBusy = false;
+  serverBusyLabel = null;
+  serverBusyMutationSeq = ++liveMutationSeq;
+  assistantStore.set((prev) => ({
+    ...prev,
+    busy: false,
+    busyLabel: null,
+  }));
+  if (server && isMockServer(server)) {
+    const res = mockApi.stopAssistant();
+    applyAssistantState(mockApi.assistantState());
+    return res;
+  }
+  const r = await assistantApi<{ ok?: boolean; stopped?: boolean }>("/v1/assistant/stop", {
+    method: "POST",
+    body: {},
+  });
+  return { ok: r?.ok !== false, stopped: Boolean(r?.stopped) };
+}
+
 export async function decideAssistantAction(id: string, decision: "confirm" | "cancel"): Promise<void> {
   const r = await assistantApi<{ item: AssistantItem }>(`/v1/assistant/actions/${encodeURIComponent(id)}`, {
     body: { decision },
