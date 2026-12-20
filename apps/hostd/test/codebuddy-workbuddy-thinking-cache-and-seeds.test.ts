@@ -49,7 +49,11 @@ function writeFakeExecutable(dir: string, name: string, jsBody: string): string 
   writeFileSync(jsPath, jsBody, "utf8");
   if (process.platform === "win32") {
     const cmdPath = join(dir, `${name}.cmd`);
-    writeFileSync(cmdPath, `@ECHO off\r\n"${process.execPath}" "%~dp0\\${name}.mjs" %*\r\n`, "utf8");
+    writeFileSync(
+      cmdPath,
+      `@ECHO off\r\nSET "dp0=%~dp0"\r\n"${process.execPath}" "%dp0%\\${name}.mjs" %*\r\n`,
+      "utf8",
+    );
     return cmdPath;
   }
   const binPath = join(dir, name);
