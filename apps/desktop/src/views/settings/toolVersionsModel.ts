@@ -44,6 +44,8 @@ export interface StatusBadge {
 export interface HostGuardView {
   supported: boolean;
   autoInstall: boolean;
+  managedInstall: boolean;
+  busyReasons: string[];
   stagedEntries: Array<{ id: "hc" | "uniflo"; label: string; version: string }>;
   deferredEntries: Array<{ id: HostToolId; label: string }>;
   hostdReceipt: StatusBadge | null;
@@ -389,6 +391,12 @@ export function describeHostdTerminal(entry: HostUpgradeEntry): StatusBadge {
   return { tone: "err", label: "失败", title: entry.message };
 }
 
+/** True when a hostd failure message indicates a legacy daemon falsely rejected an explicit update as busy. */
+export function isLegacyBusyHostdFailure(entry: HostUpgradeEntry | undefined): boolean {
+  if (!entry || entry.phase !== "failed") return false;
+  return /当前有活跃任务或操控会话|误判为繁忙/.test(entry.message);
+}
+
 export function describeToolItemResult(item: ToolUpdateItemResult): StatusBadge {
   if (item.status === "failed" || (!item.ok && item.status !== "deferred")) {
     return { tone: "err", label: "失败", title: item.message };
@@ -523,6 +531,8 @@ export function describeHostGuard(tools: HostTools | undefined): HostGuardView {
     return {
       supported: false,
       autoInstall: false,
+      managedInstall: true,
+      busyReasons: [],
       stagedEntries: [],
       deferredEntries: [],
       hostdReceipt: null,
@@ -543,9 +553,12 @@ export function describeHostGuard(tools: HostTools | undefined): HostGuardView {
     seenDeferred.add(id);
     deferredEntries.push({ id, label: TOOL_LABELS[id] ?? id });
   }
+  const managedInstall = guard.managedInstall !== false;
   return {
     supported: true,
-    autoInstall: guard.autoInstall === true,
+    autoInstall: managedInstall && guard.autoInstall === true,
+    managedInstall,
+    busyReasons: Array.isArray(guard.busyReasons) ? guard.busyReasons.filter((r): r is string => typeof r === "string" && r.length > 0) : [],
     stagedEntries,
     deferredEntries,
     hostdReceipt: guard.hostd ? describeHostdReceipt(guard.hostd) : null,

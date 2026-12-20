@@ -1148,6 +1148,7 @@ export function mockLink(): Link {
   }, 350);
   // Gentle liveliness: the working agent's turn ticks. The perf demo sends every agent anew, as a relay snapshot does.
   const perf = perfDemo();
+  const demoAutoInstallByHost = new Map<string, boolean>();
   const demoToolUpdates = createDemoToolUpdates({
     [HOST_A]: {
       app: "0.9.4",
@@ -1309,7 +1310,13 @@ export function mockLink(): Link {
             platform: d?.platform ?? "darwin",
             sources: d?.sources ?? ["hc"],
             version: d?.version ?? "0.2.25",
-            tools: demoToolUpdates.inventory(_to),
+            tools: (() => {
+              const t = demoToolUpdates.inventory(_to);
+              if (demoAutoInstallByHost.has(_to) && t.guard) {
+                t.guard = { ...t.guard, autoInstall: demoAutoInstallByHost.get(_to)! };
+              }
+              return t;
+            })(),
             files: true,
             portal: capsForHost(_to),
           };
@@ -1934,8 +1941,20 @@ export function mockLink(): Link {
           }
           return { ports: hit.listeningPorts ?? [] };
         }
-        case "tools.check":
-          return demoToolUpdates.check(_to, devices.find((d) => d.id === _to)?.version ?? "0.2.25");
+        case "tools.check": {
+          const checked = demoToolUpdates.check(_to, devices.find((d) => d.id === _to)?.version ?? "0.2.25");
+          if (demoAutoInstallByHost.has(_to) && checked.tools.guard) {
+            checked.tools.guard = { ...checked.tools.guard, autoInstall: demoAutoInstallByHost.get(_to)! };
+          }
+          return checked;
+        }
+        case "tools.setAutoUpdate": {
+          const autoInstall = Boolean((params as { autoInstall?: boolean } | undefined)?.autoInstall);
+          demoAutoInstallByHost.set(_to, autoInstall);
+          const tools = demoToolUpdates.inventory(_to);
+          if (tools.guard) tools.guard = { ...tools.guard, autoInstall };
+          return { ok: true as const, autoInstall, autoCheck: true, managedInstall: true, triggered: false, tools };
+        }
         case "tools.update": {
           const device = devices.find((d) => d.id === _to);
           const { snapshot, version } = demoToolUpdates.update(_to, device?.version ?? "0.2.25", params as RpcParams<"tools.update">);

@@ -435,6 +435,16 @@ export async function checkForUpdate(
     }
     if (wasDownloading) {
       void startUpdateDownload();
+    } else if (
+      info.hasUpdate &&
+      isTauri() &&
+      isReleaseEligibleForChannel(info.latest, effectiveCh, info.prerelease) &&
+      clientConfigStore.get().config.update.autoCheck &&
+      clientConfigStore.get().config.update.autoInstall &&
+      updateStore.get().installPhase === "idle"
+    ) {
+      // Auto-install enabled: silently download & verify the eligible update in background.
+      void startUpdateDownload();
     }
     if (reason === "manual" && !info.hasUpdate) {
       showManualNotice(formatUpToDateNotice(info));
@@ -775,6 +785,9 @@ export function startAutoUpdateChecks(
   };
 
   let prevAuto = clientConfigStore.get().config.update.autoCheck;
+  let prevEffectiveAutoInstall = Boolean(
+    clientConfigStore.get().config.update.autoCheck && clientConfigStore.get().config.update.autoInstall,
+  );
   let prevHours = clientConfigStore.get().config.update.checkIntervalHours;
   let prevChannel = clientConfigStore.get().config.update.channel;
 
@@ -830,7 +843,7 @@ export function startAutoUpdateChecks(
 
   plan();
   const off = clientConfigStore.subscribe(() => {
-    const { autoCheck, checkIntervalHours, channel } = clientConfigStore.get().config.update;
+    const { autoCheck, autoInstall, checkIntervalHours, channel } = clientConfigStore.get().config.update;
     if (channel !== prevChannel) {
       prevChannel = channel;
       const cur = updateStore.get();
@@ -843,6 +856,21 @@ export function startAutoUpdateChecks(
         updateStore.set({ info: null, dismissedVersion: null, minimized: false, supersededFrom: null });
       }
     }
+    const effectiveAutoInstall = Boolean(autoCheck && autoInstall);
+    if (effectiveAutoInstall && !prevEffectiveAutoInstall) {
+      const cur = updateStore.get();
+      if (
+        cur.info?.hasUpdate &&
+        isTauri() &&
+        isReleaseEligibleForChannel(cur.info.latest, activeUpdateChannel(), cur.info.prerelease) &&
+        cur.installPhase === "idle"
+      ) {
+        void startUpdateDownload();
+      } else if (!cur.checking) {
+        void checkFn("auto");
+      }
+    }
+    prevEffectiveAutoInstall = effectiveAutoInstall;
     if (autoCheck !== prevAuto || checkIntervalHours !== prevHours) {
       prevAuto = autoCheck;
       prevHours = checkIntervalHours;

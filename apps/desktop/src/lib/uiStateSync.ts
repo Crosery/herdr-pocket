@@ -50,6 +50,12 @@ export interface SyncedUiStateStoreValue {
   serverSynced: boolean;
   /** Monotonic counter bumped whenever authoritative remote state arrives from Relay. */
   remoteHydrationSeq: number;
+  /**
+   * Agent keys whose `agentViewModes` value genuinely changed in the most recent authoritative
+   * remote hydration (or cold-start keys without a local ephemeral override). Empty on unrelated
+   * `lastFocus` broadcasts or same-rev WS reconnect `welcome` frames.
+   */
+  remoteChangedAgentModeKeys: readonly string[];
   /** Epoch ms of the most recent local user interaction on this device (0 = fresh boot). */
   localLastInteractionAt: number;
   /** Pending remote focus to hydrate once live agents/spaces snapshot is ready. */
@@ -101,9 +107,47 @@ export const syncedUiStateStore = createStore<SyncedUiStateStoreValue>({
   state: readPersistedSyncedUiState(),
   serverSynced: false,
   remoteHydrationSeq: 0,
+  remoteChangedAgentModeKeys: [],
   localLastInteractionAt: 0,
   pendingRemoteFocus: null,
 });
+
+/**
+ * In-memory, device-local ephemeral agent view mode overrides (e.g. local one-shot auto-ChatUI
+ * switch or startup-gate defer). Never persisted to localStorage, never written to
+ * `agentViewModes` / `defaultAgentViewMode`, and never broadcast via `PATCH /v1/ui-state`.
+ */
+export const localEphemeralAgentModesStore = createStore<Record<string, "chat" | "term">>({});
+
+export function setLocalEphemeralAgentViewMode(agentKey: string, mode: "chat" | "term"): void {
+  const cleanKey = agentKey.trim();
+  if (!cleanKey) return;
+  localEphemeralAgentModesStore.set((prev) => {
+    if (prev[cleanKey] === mode) return prev;
+    return { ...prev, [cleanKey]: mode };
+  });
+}
+
+export function clearLocalEphemeralAgentViewMode(agentKey?: string): void {
+  if (agentKey === undefined) {
+    if (Object.keys(localEphemeralAgentModesStore.get()).length === 0) return;
+    localEphemeralAgentModesStore.set({});
+    return;
+  }
+  const cleanKey = agentKey.trim();
+  if (!cleanKey) return;
+  localEphemeralAgentModesStore.set((prev) => {
+    if (!(cleanKey in prev)) return prev;
+    const next = { ...prev };
+    delete next[cleanKey];
+    return next;
+  });
+}
+
+export function getLocalEphemeralAgentViewMode(agentKey: string | undefined): "chat" | "term" | undefined {
+  if (!agentKey) return undefined;
+  return localEphemeralAgentModesStore.get()[agentKey.trim()];
+}
 
 let transport: UiStateSyncTransport | null = null;
 let pendingOutboundPatch: SyncedUiStatePatchV1 | null = null;
@@ -248,9 +292,11 @@ export function resetUiStateSyncSession(): void {
   pendingOutboundPatch = null;
   lastServerRev = -1;
   unsupportedServerUrl = null;
+  clearLocalEphemeralAgentViewMode();
   syncedUiStateStore.set((prev) => ({
     ...prev,
     serverSynced: false,
+    remoteChangedAgentModeKeys: [],
     pendingRemoteFocus: null,
   }));
 }
@@ -264,14 +310,14 @@ export function applyRemoteUiState(
   opts?: { fromSelfPatchResponse?: boolean; selfDeviceId?: string | null },
 ): SyncedUiStateV1 {
   const remote = sanitizeSyncedUiState(raw);
+  const prev = syncedUiStateStore.get();
   if (remote.rev > 0 && remote.rev < lastServerRev) {
-    return syncedUiStateStore.get().state;
+    return prev.state;
   }
+  const isSameRevReconnect = prev.serverSynced && remote.rev > 0 && remote.rev === lastServerRev;
   if (remote.rev > lastServerRev) {
     lastServerRev = remote.rev;
   }
-
-  const prev = syncedUiStateStore.get();
   // Merge remote over local acknowledgments so monotonic acks are never downgraded, while letting
   // authoritative remote default/per-agent view modes and remote focus win cleanly.
   const baseForMerge: SyncedUiStateV1 = {
@@ -301,12 +347,33 @@ export function applyRemoteUiState(
     !opts?.fromSelfPatchResponse &&
     shouldApplyRemoteFocus(prev.localLastInteractionAt, remote.lastFocus, selfId);
 
+  const changedAgentModeKeys: string[] = [];
+  if (!opts?.fromSelfPatchResponse && !isSameRevReconnect && remote.agentViewModes) {
+    const prevModes = prev.state.agentViewModes ?? {};
+    for (const [k, nextSurface] of Object.entries(remote.agentViewModes)) {
+      const prevSurface = prevModes[k];
+      if (nextSurface !== prevSurface) {
+        clearLocalEphemeralAgentViewMode(k);
+        changedAgentModeKeys.push(k);
+      } else if (!prev.serverSynced && !getLocalEphemeralAgentViewMode(k)) {
+        changedAgentModeKeys.push(k);
+      }
+    }
+  }
+
+  const mergedChangedKeys = opts?.fromSelfPatchResponse
+    ? prev.remoteChangedAgentModeKeys
+    : changedAgentModeKeys.length === 0
+      ? prev.remoteChangedAgentModeKeys
+      : Array.from(new Set([...prev.remoteChangedAgentModeKeys, ...changedAgentModeKeys]));
+
   syncedUiStateStore.set({
     state: merged,
     serverSynced: true,
     remoteHydrationSeq: opts?.fromSelfPatchResponse
       ? prev.remoteHydrationSeq
       : prev.remoteHydrationSeq + 1,
+    remoteChangedAgentModeKeys: mergedChangedKeys,
     localLastInteractionAt: prev.localLastInteractionAt,
     pendingRemoteFocus: shouldHydrateFocus ? (remote.lastFocus ?? null) : prev.pendingRemoteFocus,
   });
@@ -361,6 +428,21 @@ export function clearPendingRemoteFocus(): void {
 }
 
 /**
+ * Atomically drains accumulated remote-changed `agentViewModes` keys (surviving batched
+ * rapid `ui_state` frames before React effects flush) without bumping `remoteHydrationSeq`.
+ */
+export function consumeRemoteChangedAgentModeKeys(): readonly string[] {
+  const prev = syncedUiStateStore.get();
+  if (prev.remoteChangedAgentModeKeys.length === 0) return [];
+  const drained = prev.remoteChangedAgentModeKeys;
+  syncedUiStateStore.set({
+    ...prev,
+    remoteChangedAgentModeKeys: [],
+  });
+  return drained;
+}
+
+/**
  * Records a user-initiated ChatUI / Terminal view mode change on this device and syncs it to Relay.
  * Plain shells (`isShell: true`) keep their per-agent mode without overwriting `defaultAgentViewMode`.
  */
@@ -372,13 +454,23 @@ export function recordLocalAgentViewMode(
   if (suppressOutboundDepth > 0) return;
   const cleanKey = agentKey.trim();
   if (!cleanKey) return;
+  clearLocalEphemeralAgentViewMode(cleanKey);
   const surfaceMode: AgentSurfaceMode = paneModeToSurfaceMode(paneMode);
   const nowMs = opts?.nowMs ?? Date.now();
   const shouldUpdateDefault = opts?.updateDefault ?? !opts?.isShell;
   const prev = syncedUiStateStore.get();
+  const nextPendingRemoteKeys = prev.remoteChangedAgentModeKeys.includes(cleanKey)
+    ? prev.remoteChangedAgentModeKeys.filter((k) => k !== cleanKey)
+    : prev.remoteChangedAgentModeKeys;
   const existingMode = prev.state.agentViewModes?.[cleanKey];
   const existingDefault = prev.state.defaultAgentViewMode;
   if (existingMode === surfaceMode && (!shouldUpdateDefault || existingDefault === surfaceMode)) {
+    if (nextPendingRemoteKeys !== prev.remoteChangedAgentModeKeys) {
+      syncedUiStateStore.set({
+        ...prev,
+        remoteChangedAgentModeKeys: nextPendingRemoteKeys,
+      });
+    }
     return;
   }
 
@@ -392,6 +484,7 @@ export function recordLocalAgentViewMode(
   syncedUiStateStore.set({
     ...prev,
     state: nextState,
+    remoteChangedAgentModeKeys: nextPendingRemoteKeys,
     localLastInteractionAt: Math.max(prev.localLastInteractionAt, nowMs),
     pendingRemoteFocus: null,
   });
@@ -502,6 +595,10 @@ export function resolveSyncedAgentPaneMode(
   fallbackMode: "chat" | "term" = "term",
 ): "chat" | "term" {
   if (!canChat) return "term";
+  if (agentKey) {
+    const ephemeral = getLocalEphemeralAgentViewMode(agentKey);
+    if (ephemeral) return ephemeral;
+  }
   const uiState = syncedUiStateStore.get().state;
   if (agentKey && uiState.agentViewModes?.[agentKey]) {
     return surfaceModeToPaneMode(uiState.agentViewModes[agentKey]!);
@@ -526,6 +623,7 @@ export function clearSyncedUiStateForTest(): void {
   lastServerRev = -1;
   unsupportedServerUrl = null;
   suppressOutboundDepth = 0;
+  clearLocalEphemeralAgentViewMode();
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(SYNCED_UI_STATE_STORAGE_KEY);
@@ -537,6 +635,7 @@ export function clearSyncedUiStateForTest(): void {
     state: createEmptySyncedUiState(),
     serverSynced: false,
     remoteHydrationSeq: 0,
+    remoteChangedAgentModeKeys: [],
     localLastInteractionAt: 0,
     pendingRemoteFocus: null,
   });

@@ -683,15 +683,45 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   };
 }
 
+/**
+ * Suppresses empty and leading whitespace-only text deltas so whitespace chunks before prose
+ * (or standalone newlines before tool calls) never prematurely close thinking or create empty bubbles.
+ * Once any non-whitespace glyph arrives, all subsequent deltas (including interior spaces/newlines)
+ * pass straight through unmodified.
+ */
+function createTextDeltaGate(onText?: (delta: string) => void): {
+  push: (delta: string) => boolean;
+} {
+  let seenVisible = false;
+  return {
+    push(delta: string): boolean {
+      if (!delta) return false;
+      if (!seenVisible) {
+        if (!/\S/.test(delta)) return false;
+        seenVisible = true;
+      }
+      onText?.(delta);
+      return true;
+    },
+  };
+}
+
 async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
   const blocks: Array<{ type: string; text?: string; id?: string; name?: string; json?: string }> = [];
+  const textGate = createTextDeltaGate(req.onText);
+  let reasoning = "";
   let stopReason: string | null = null;
   for await (const d of events) {
     switch (d.type) {
       case "content_block_start": {
         stream.started();
         const b = d.content_block ?? {};
-        blocks[d.index] = { type: b.type, text: b.text ?? "", id: b.id, name: b.name, json: "" };
+        const initialText = typeof b.text === "string" && textGate.push(b.text) ? b.text : "";
+        if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking) {
+          reasoning += b.thinking;
+          req.onReasoning?.(b.thinking);
+        }
+        blocks[d.index] = { type: b.type, text: initialText, id: b.id, name: b.name, json: "" };
         break;
       }
       case "content_block_delta": {
@@ -699,9 +729,11 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
         const b = blocks[d.index];
         if (!b) break;
         if (d.delta?.type === "text_delta" && typeof d.delta.text === "string") {
-          b.text += d.delta.text;
-          req.onText?.(d.delta.text);
-        } else if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string") {
+          if (textGate.push(d.delta.text)) {
+            b.text += d.delta.text;
+          }
+        } else if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string" && d.delta.thinking) {
+          reasoning += d.delta.thinking;
           req.onReasoning?.(d.delta.thinking);
         } else if (d.delta?.type === "input_json_delta" && typeof d.delta.partial_json === "string") {
           b.json += d.delta.partial_json;
@@ -718,10 +750,10 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
   const content: ContentBlock[] = [];
   for (const b of blocks) {
     if (!b) continue;
-    if (b.type === "text" && b.text) content.push({ type: "text", text: b.text });
+    if (b.type === "text" && b.text && b.text.trim()) content.push({ type: "text", text: b.text });
     else if (b.type === "tool_use" && b.id && b.name) content.push({ type: "tool_use", id: b.id, name: b.name, input: parseArgs(b.json) });
   }
-  return { content, stopReason, model: t.model };
+  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +822,7 @@ export function toOpenaiMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 const OPENAI_STOP: Record<string, string> = { tool_calls: "tool_use", function_call: "tool_use", stop: "end_turn", length: "max_tokens" };
 
 async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+  const textGate = createTextDeltaGate(req.onText);
   let text = "";
   let reasoning = "";
   const calls: Array<{ id: string; name: string; args: string }> = [];
@@ -801,8 +834,9 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     const delta = ch.delta ?? {};
     if (typeof delta.content === "string" && delta.content) {
       stream.started();
-      text += delta.content;
-      req.onText?.(delta.content);
+      if (textGate.push(delta.content)) {
+        text += delta.content;
+      }
     }
     // Thinking models reason before they answer: that counts as having started, but is not the answer.
     if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
@@ -829,12 +863,12 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (ch.finish_reason) stopReason = OPENAI_STOP[ch.finish_reason] ?? ch.finish_reason;
   }
   const content: ContentBlock[] = [];
-  if (text) content.push({ type: "text", text });
+  if (text.trim()) content.push({ type: "text", text });
   calls.forEach((c, n) => {
     if (!c?.name) return;
     content.push({ type: "tool_use", id: c.id || `call_${Date.now().toString(36)}_${n}`, name: c.name, input: parseArgs(c.args) });
   });
-  return { content, stopReason, model: t.model, ...(reasoning ? { reasoning } : {}) };
+  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -896,7 +930,9 @@ function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
 }
 
 async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+  const textGate = createTextDeltaGate(req.onText);
   let text = "";
+  let reasoning = "";
   const callsByKey = new Map<string, { callId: string; name: string; args: string }>();
   const callOrder: string[] = [];
   const getCall = (key: string) => {
@@ -914,13 +950,19 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       const msg = d.error?.message ?? d.response?.error?.message ?? d.message ?? "responses stream error";
       throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(msg), t.apiKey)}`);
     }
-    if (d.type === "response.output_text.delta" && typeof d.delta === "string") {
+    if (d.type === "response.output_text.delta" && typeof d.delta === "string" && d.delta) {
       stream.started();
-      text += d.delta;
-      req.onText?.(d.delta);
+      if (textGate.push(d.delta)) {
+        text += d.delta;
+      }
     } else if (d.type === "response.reasoning_summary_text.delta" || d.type === "response.reasoning_text.delta") {
       stream.started();
-      req.onReasoning?.(typeof d.delta === "string" ? d.delta : undefined);
+      if (typeof d.delta === "string" && d.delta) {
+        reasoning += d.delta;
+        req.onReasoning?.(d.delta);
+      } else {
+        req.onReasoning?.(undefined);
+      }
     } else if (d.type === "response.output_item.added" && d.item?.type === "function_call") {
       stream.started();
       const key = String(d.item.id ?? d.output_index ?? callOrder.length);
@@ -950,13 +992,18 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     }
   }
   const content: ContentBlock[] = [];
-  if (text) content.push({ type: "text", text });
+  if (text.trim()) content.push({ type: "text", text });
   callOrder.forEach((key, n) => {
     const c = callsByKey.get(key);
     if (!c?.name) return;
     content.push({ type: "tool_use", id: c.callId || `call_${Date.now().toString(36)}_${n}`, name: c.name, input: parseArgs(c.args) });
   });
-  return { content, stopReason: stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"), model: t.model };
+  return {
+    content,
+    stopReason: stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"),
+    model: t.model,
+    ...(reasoning.trim() ? { reasoning } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,7 +1057,9 @@ function geminiBody(req: LlmRequest): Record<string, unknown> {
 }
 
 async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+  const textGate = createTextDeltaGate(req.onText);
   let text = "";
+  let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
   let stopReason: string | null = null;
   let seq = 0;
@@ -1022,13 +1071,19 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     for (const part of parts) {
       if (part.thought) {
         stream.started();
-        req.onReasoning?.(typeof part.text === "string" ? part.text : undefined);
+        if (typeof part.text === "string" && part.text) {
+          reasoning += part.text;
+          req.onReasoning?.(part.text);
+        } else {
+          req.onReasoning?.(undefined);
+        }
         continue;
       }
       if (typeof part.text === "string" && part.text) {
         stream.started();
-        text += part.text;
-        req.onText?.(part.text);
+        if (textGate.push(part.text)) {
+          text += part.text;
+        }
       }
       if (part.functionCall?.name) {
         stream.started();
@@ -1044,9 +1099,9 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     }
   }
   const content: ContentBlock[] = [];
-  if (text) content.push({ type: "text", text });
+  if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : stopReason, model: t.model };
+  return { content, stopReason: calls.length ? "tool_use" : stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,7 +1150,9 @@ function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
 }
 
 async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+  const textGate = createTextDeltaGate(req.onText);
   let text = "";
+  let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
   let seq = 0;
   for await (const d of events) {
@@ -1104,12 +1161,14 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (msg) {
       if (typeof msg.thinking === "string" && msg.thinking) {
         stream.started();
+        reasoning += msg.thinking;
         req.onReasoning?.(msg.thinking);
       }
       if (typeof msg.content === "string" && msg.content) {
         stream.started();
-        text += msg.content;
-        req.onText?.(msg.content);
+        if (textGate.push(msg.content)) {
+          text += msg.content;
+        }
       }
       if (Array.isArray(msg.tool_calls)) {
         for (const tc of msg.tool_calls) {
@@ -1124,9 +1183,9 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     }
   }
   const content: ContentBlock[] = [];
-  if (text) content.push({ type: "text", text });
+  if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : "end_turn", model: t.model };
+  return { content, stopReason: calls.length ? "tool_use" : "end_turn", model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 function parseArgs(json: string | undefined): unknown {

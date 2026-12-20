@@ -9,7 +9,6 @@ import {
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   Wifi,
   XCircle,
@@ -21,9 +20,9 @@ import {
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
+  applyActionChainProtocolSwitch,
   resolveActionChainPluginState,
-  validateActionChainBackendDraft,
-  type ActionChainDiscoveredModel,
+  validateActionChainManualForm,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
   type ActionChainQuickPreset,
@@ -66,6 +65,9 @@ export interface ActionChainPluginModalProps {
   onToggleEnabled: (next: boolean) => Promise<void>;
   onUninstall: () => Promise<void>;
   onSaveBackend: (backend: DecisionBackendConfig, opts?: ActionChainSaveBackendOpts) => Promise<void>;
+  /** Clears only the cloud-sealed API key independently even when draft baseUrl is empty. */
+  onClearApiKey?: () => Promise<void>;
+  /** @deprecated Unused compatibility prop; host discovery has been removed. */
   onDiscoverModels?: () => Promise<ActionChainDiscoverResult>;
   onProbeBackend?: (backend: DecisionBackendConfig, apiKey?: string) => Promise<ActionChainProbeResult>;
 }
@@ -84,7 +86,7 @@ export function ActionChainPluginPanel({
   onToggleEnabled,
   onUninstall,
   onSaveBackend,
-  onDiscoverModels,
+  onClearApiKey,
   onProbeBackend,
 }: Omit<ActionChainPluginModalProps, "open" | "onOpenChange" | "inline">) {
   const toast = useToast();
@@ -93,15 +95,11 @@ export function ActionChainPluginPanel({
   const [model, setModel] = useState(initialDraft.model);
   const [baseUrl, setBaseUrl] = useState(initialDraft.baseUrl);
   const [apiKeyEnv, setApiKeyEnv] = useState(initialDraft.apiKeyEnv);
-  const [localAuthSource, setLocalAuthSource] = useState<string | undefined>(initialDraft.localAuthSource);
   const [bypassProxy, setBypassProxy] = useState<boolean | undefined>(initialDraft.bypassProxy);
   const [supportsImages, setSupportsImages] = useState<boolean | undefined>(initialDraft.supportsImages);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [discoverBusy, setDiscoverBusy] = useState(false);
-  const [discovered, setDiscovered] = useState<ActionChainDiscoverResult | null>(null);
-  const [quickBusyId, setQuickBusyId] = useState<string | null>(null);
   const [probeBusy, setProbeBusy] = useState(false);
   const [probeResult, setProbeResult] = useState<ActionChainProbeResult | null>(null);
   const [selfTestBusy, setSelfTestBusy] = useState(false);
@@ -112,28 +110,10 @@ export function ActionChainPluginPanel({
     setModel(initialDraft.model);
     setBaseUrl(initialDraft.baseUrl);
     setApiKeyEnv(initialDraft.apiKeyEnv);
-    setLocalAuthSource(initialDraft.localAuthSource);
     setBypassProxy(initialDraft.bypassProxy);
     setSupportsImages(initialDraft.supportsImages);
     setValidationError(null);
   }, [initialDraft]);
-
-  const runDiscover = useCallback(async () => {
-    if (!onDiscoverModels) return;
-    setDiscoverBusy(true);
-    try {
-      const res = await onDiscoverModels();
-      setDiscovered(res);
-    } catch {
-      // Discovery failure falls back cleanly to static quick presets.
-    } finally {
-      setDiscoverBusy(false);
-    }
-  }, [onDiscoverModels]);
-
-  useEffect(() => {
-    void runDiscover();
-  }, [runDiscover]);
 
   const pluginState = useMemo(
     () =>
@@ -151,152 +131,30 @@ export function ActionChainPluginPanel({
   );
   const metrics = useMemo(() => actionChainBenchmarkMetrics(), []);
 
-  const quickItems = useMemo(() => {
-    const list: Array<{
-      id: string;
-      label: string;
-      badge: string;
-      note: string;
-      ready: boolean;
-      provider: Exclude<DecisionBackendConfig["provider"], "mock">;
-      model: string;
-      baseUrl: string;
-      apiKeyEnv: string;
-      localAuthSource?: string;
-      bypassProxy?: boolean;
-      supportsImages?: boolean;
-    }> = [];
-    const seen = new Set<string>();
-
-    for (const dm of discovered?.models ?? []) {
-      const key = `${dm.provider}|${dm.model.toLowerCase()}|${(dm.baseUrl ?? "").toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      list.push({
-        id: dm.id,
-        label: dm.label,
-        badge: dm.sourceLabel,
-        note: dm.authHint,
-        ready: dm.ready,
-        provider: dm.provider,
-        model: dm.model,
-        baseUrl: dm.baseUrl ?? "",
-        apiKeyEnv: dm.apiKeyEnv ?? "",
-        localAuthSource: dm.localAuthSource,
-        bypassProxy: dm.bypassProxy,
-        supportsImages: dm.supportsImages,
-      });
-    }
-
-    for (const preset of ACTION_CHAIN_QUICK_PRESETS as readonly ActionChainQuickPreset[]) {
-      const key = `${preset.provider}|${preset.model.toLowerCase()}|${preset.baseUrl.toLowerCase()}`;
-      if (preset.provider === "gemini_decisions" && list.some((x) => x.provider === "gemini_decisions")) {
-        continue;
-      }
-      if (seen.has(key)) continue;
-      seen.add(key);
-      list.push({
-        id: preset.id,
-        label: preset.label,
-        badge: preset.badge,
-        note: preset.note,
-        ready: false,
-        provider: preset.provider,
-        model: preset.model,
-        baseUrl: preset.baseUrl,
-        apiKeyEnv: preset.apiKeyEnv,
-        bypassProxy: preset.bypassProxy,
-        supportsImages: preset.supportsImages,
-      });
-    }
-    return list;
-  }, [discovered]);
-
-  const isSameBackend = useCallback(
-    (item: { provider: string; model: string; baseUrl: string }) => {
-      if (!savedBackend) return false;
-      return (
-        savedBackend.provider === item.provider &&
-        (savedBackend.model ?? "") === item.model &&
-        (savedBackend.baseUrl ?? "") === item.baseUrl
-      );
-    },
-    [savedBackend],
-  );
-
-  const handleApplyQuickItem = useCallback(
-    async (item: (typeof quickItems)[number]) => {
-      setProvider(item.provider);
-      setModel(item.model);
-      setBaseUrl(item.baseUrl);
-      setApiKeyEnv(item.apiKeyEnv);
-      setLocalAuthSource(item.localAuthSource);
-      setBypassProxy(item.bypassProxy);
-      setSupportsImages(item.supportsImages);
+  /** Switch protocol locally without wiping user-typed custom model/URL/env fields. */
+  const handleSelectProtocolPreset = useCallback(
+    (preset: ActionChainQuickPreset) => {
+      const next = applyActionChainProtocolSwitch({ model, baseUrl, apiKeyEnv }, preset);
+      setProvider(next.provider);
+      setModel(next.model);
+      setBaseUrl(next.baseUrl);
+      setApiKeyEnv(next.apiKeyEnv);
+      setBypassProxy(next.bypassProxy);
+      setSupportsImages(next.supportsImages);
       setValidationError(null);
       setProbeResult(null);
-
-      // Gateway template without a URL yet just prefills the form so user can enter URL & Key.
-      if (item.provider !== "gemini_decisions" && !item.baseUrl.trim()) {
-        toast(`已切换至「${item.label}」模板，请填写服务地址与密钥后保存`);
-        return;
-      }
-
-      const validated = validateActionChainBackendDraft(
-        {
-          provider: item.provider,
-          model: item.model,
-          baseUrl: item.baseUrl,
-          apiKeyEnv: item.apiKeyEnv,
-          localAuthSource: item.localAuthSource,
-          bypassProxy: item.bypassProxy,
-          supportsImages: item.supportsImages,
-        },
-        savedBackend,
-      );
-      if (!validated.ok) {
-        setValidationError(validated.message);
-        toast(validated.message, true);
-        return;
-      }
-
-      setQuickBusyId(item.id);
-      try {
-        await onSaveBackend(validated.backend, { enable: true });
-        if (onProbeBackend) {
-          setProbeBusy(true);
-          try {
-            const res = await onProbeBackend(validated.backend, apiKeyDraft.trim() || undefined);
-            setProbeResult(res);
-            toast(
-              res.ok
-                ? `已接入「${item.label}」并连通（${res.latencyMs}ms）`
-                : `已保存「${item.label}」，连通提示：${res.error || "待检查密钥或网络"}`,
-              !res.ok,
-            );
-          } finally {
-            setProbeBusy(false);
-          }
-        }
-      } catch (err) {
-        const msg = (err as Error).message || "快速接入失败";
-        setValidationError(msg);
-        toast(msg, true);
-      } finally {
-        setQuickBusyId(null);
-      }
     },
-    [apiKeyDraft, onProbeBackend, onSaveBackend, savedBackend, toast],
+    [apiKeyEnv, baseUrl, model],
   );
 
   const handleSaveBackend = useCallback(async () => {
-    const validated = validateActionChainBackendDraft(
+    const validated = validateActionChainManualForm(
       {
         provider,
         model,
         baseUrl,
         apiKeyEnv,
-        localAuthSource,
+        localAuthSource: "",
         bypassProxy,
         supportsImages,
       },
@@ -325,7 +183,6 @@ export function ActionChainPluginPanel({
     apiKeyEnv,
     baseUrl,
     bypassProxy,
-    localAuthSource,
     model,
     onSaveBackend,
     provider,
@@ -335,14 +192,23 @@ export function ActionChainPluginPanel({
   ]);
 
   const handleClearApiKey = useCallback(async () => {
-    const validated = validateActionChainBackendDraft(
-      { provider, model, baseUrl, apiKeyEnv, localAuthSource, bypassProxy, supportsImages },
+    const validated = validateActionChainManualForm(
+      { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
-    if (!validated.ok) return;
+    if (!validated.ok && !onClearApiKey) {
+      setValidationError(validated.message);
+      toast(validated.message, true);
+      return;
+    }
+    setValidationError(null);
     setSaving(true);
     try {
-      await onSaveBackend(validated.backend, { apiKey: null });
+      if (validated.ok) {
+        await onSaveBackend(validated.backend, { apiKey: null });
+      } else if (onClearApiKey) {
+        await onClearApiKey();
+      }
       setApiKeyDraft("");
       toast("已清除云端加密同步的 API Key");
     } catch (err) {
@@ -350,12 +216,12 @@ export function ActionChainPluginPanel({
     } finally {
       setSaving(false);
     }
-  }, [apiKeyEnv, baseUrl, bypassProxy, localAuthSource, model, onSaveBackend, provider, savedBackend, supportsImages, toast]);
+  }, [apiKeyEnv, baseUrl, bypassProxy, model, onClearApiKey, onSaveBackend, provider, savedBackend, supportsImages, toast]);
 
   const handleProbeBackend = useCallback(async () => {
     if (!onProbeBackend) return;
-    const validated = validateActionChainBackendDraft(
-      { provider, model, baseUrl, apiKeyEnv, localAuthSource, bypassProxy, supportsImages },
+    const validated = validateActionChainManualForm(
+      { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
     if (!validated.ok) {
@@ -386,7 +252,6 @@ export function ActionChainPluginPanel({
     apiKeyEnv,
     baseUrl,
     bypassProxy,
-    localAuthSource,
     model,
     onProbeBackend,
     provider,
@@ -451,7 +316,7 @@ export function ActionChainPluginPanel({
                 ? pluginState.enabled
                   ? "已启用，移动鼠标或双击 Esc 可随时接管。"
                   : "已停用，小羊不会调用此功能。"
-                : "未安装，安装后可一键接入模型并随时卸载。"}
+                : "未安装，安装后可手动填写决策模型参数并随时卸载。"}
             </div>
           </div>
         </div>
@@ -491,69 +356,7 @@ export function ActionChainPluginPanel({
         </div>
       </div>
 
-      {/* 2. One-click quick connect (OMP / Google Gemini Decision 2 / Relay / Local) */}
-      <PocketCard className="ac-modal-card">
-        <div className="ac-section-head" data-testid="action-chain-quick-connect">
-          <div className="ac-section-title">
-            <Sparkles size={14} />
-            <span>一键快速接入</span>
-            {discovered?.hostName ? (
-              <PocketBadge tone="neutral">已扫描 · {discovered.hostName}</PocketBadge>
-            ) : null}
-          </div>
-          {onDiscoverModels ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              disabled={discoverBusy}
-              data-testid="action-chain-discover-refresh-btn"
-              onClick={() => void runDiscover()}
-            >
-              <RefreshCw size={12} className={discoverBusy ? "pk-spin" : ""} />
-              <span>{discoverBusy ? "扫描中…" : "重新扫描"}</span>
-            </PocketButton>
-          ) : null}
-        </div>
-        <div className="ac-quick-grid">
-          {quickItems.map((item) => {
-            const active = isSameBackend(item);
-            const itemBusy = quickBusyId === item.id;
-            return (
-              <div
-                key={item.id}
-                className={`ac-quick-item${active ? " is-active" : ""}`}
-                data-testid={`action-chain-quick-item-${item.id}`}
-              >
-                <div className="ac-quick-top">
-                  <span className="ac-quick-name" title={item.label}>
-                    {item.label}
-                  </span>
-                  <PocketBadge tone={active ? "mint" : item.ready ? "sky" : "neutral"}>
-                    {active ? "当前使用" : item.ready ? "已就绪" : item.badge}
-                  </PocketBadge>
-                </div>
-                <div className="ac-quick-meta">{item.note}</div>
-                <div className="ac-quick-foot">
-                  <span className="faint mono" style={{ fontSize: 11 }}>
-                    {item.provider}
-                  </span>
-                  <PocketButton
-                    size="sm"
-                    variant={active ? "soft" : "primary"}
-                    disabled={busy || saving || itemBusy}
-                    data-testid={`action-chain-quick-apply-${item.id}`}
-                    onClick={() => void handleApplyQuickItem(item)}
-                  >
-                    <span>{itemBusy ? "接入中…" : active ? "重新测速" : "一键接入"}</span>
-                  </PocketButton>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </PocketCard>
-
-      {/* 3. Decision model & protocol settings */}
+      {/* 2. Decision model & protocol settings */}
       <PocketCard className="ac-modal-card">
         <div className="ac-section-head">
           <div className="ac-section-title">
@@ -565,9 +368,34 @@ export function ActionChainPluginPanel({
           </PocketBadge>
         </div>
 
-        <div className="ac-form-grid">
+        <div
+          className="ac-proto-bar"
+          role="radiogroup"
+          aria-label="决策协议预设"
+          data-testid="action-chain-quick-connect"
+        >
+          {(ACTION_CHAIN_QUICK_PRESETS as readonly ActionChainQuickPreset[]).map((preset) => {
+            const active = provider === preset.provider;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`ac-proto-btn${active ? " is-active" : ""}`}
+                data-testid={`action-chain-proto-${preset.id}`}
+                onClick={() => handleSelectProtocolPreset(preset)}
+              >
+                <span className="ac-proto-btn-name">{preset.label}</span>
+                <span className="ac-proto-btn-sub mono">{preset.provider}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {savedBackend?.provider === "mock" ? (
           <div className="ac-field">
-            <label className="ac-field-label">决策协议</label>
+            <label className="ac-field-label">当前为离线模拟引擎（测试用）</label>
             <PocketSelect
               size="sm"
               ariaLabel="决策协议"
@@ -578,9 +406,10 @@ export function ActionChainPluginPanel({
               }}
               options={providerOptions}
             />
-            <span className="ac-field-hint">支持 Gemini Decisions、OpenAI 兼容接口与 SystemOne</span>
           </div>
+        ) : null}
 
+        <div className="ac-form-grid">
           <div className="ac-field">
             <label className="ac-field-label" htmlFor="ac-model-input">
               决策模型名称
@@ -593,10 +422,10 @@ export function ActionChainPluginPanel({
                 setModel(e.target.value);
                 setValidationError(null);
               }}
-              placeholder="例如 gemini-decision-2 / ui-decision-4b"
+              placeholder="例如 gemini-decision-2 / gpt-4.1-mini"
               spellCheck={false}
             />
-            <span className="ac-field-hint">可选；留空时使用中继或宿主机默认快决策模型</span>
+            <span className="ac-field-hint">填写目标模型 ID；留空时使用服务端默认决策模型</span>
           </div>
 
           <div className="ac-field">
@@ -620,7 +449,7 @@ export function ActionChainPluginPanel({
 
           <div className="ac-field">
             <label className="ac-field-label" htmlFor="ac-key-env-input">
-              凭据环境变量名（可选）
+              宿主机环境变量名（可选）
             </label>
             <PocketInput
               id="ac-key-env-input"
@@ -642,7 +471,7 @@ export function ActionChainPluginPanel({
           <label className="ac-field-label" htmlFor="ac-api-key-input">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
               <KeyRound size={12} />
-              <span>API Key（加密同步至云端，可选）</span>
+              <span>API Key（中继加密同步）</span>
               {hasApiKey ? (
                 <PocketBadge tone="mint" data-testid="action-chain-key-saved-badge">
                   已保存 {keyPreview ? `(${keyPreview})` : ""}
@@ -662,7 +491,7 @@ export function ActionChainPluginPanel({
                 setApiKeyDraft(e.target.value);
                 setValidationError(null);
               }}
-              placeholder={hasApiKey ? "已加密保存，留空保持不变，输入新值可覆盖" : "直接粘贴 API Key，中继 AES-256-GCM 加密后全端可用"}
+              placeholder={hasApiKey ? "留空保持当前密钥，输入新值可覆盖" : "直接粘贴 API Key，留空时改用宿主机环境变量"}
               spellCheck={false}
             />
             {hasApiKey ? (
@@ -678,8 +507,43 @@ export function ActionChainPluginPanel({
             ) : null}
           </div>
           <span className="ac-field-hint">
-            密钥经中继加密保存，绝不明文回传前端；已在本机 OMP / 环境变量就绪的模型可留空。
+            中继加密保存，多端自动同步，留空保持当前密钥
           </span>
+        </div>
+
+        <div className="ac-switch-row">
+          <div className="ac-switch-item">
+            <div className="ac-switch-copy">
+              <span className="ac-field-label">跳过本机代理直连</span>
+              <span className="ac-field-hint">直连局域网或自建决策网关，不走系统代理</span>
+            </div>
+            <PocketSwitch
+              checked={Boolean(bypassProxy)}
+              disabled={saving || busy}
+              label="跳过本机代理直连"
+              data-testid="action-chain-bypass-proxy-switch"
+              onCheckedChange={(v) => {
+                setBypassProxy(v);
+                setValidationError(null);
+              }}
+            />
+          </div>
+          <div className="ac-switch-item">
+            <div className="ac-switch-copy">
+              <span className="ac-field-label">发送屏幕图像帧</span>
+              <span className="ac-field-hint">多模态决策模型可附带当前画面截图提升命中率</span>
+            </div>
+            <PocketSwitch
+              checked={Boolean(supportsImages)}
+              disabled={saving || busy}
+              label="发送屏幕图像帧"
+              data-testid="action-chain-supports-images-switch"
+              onCheckedChange={(v) => {
+                setSupportsImages(v);
+                setValidationError(null);
+              }}
+            />
+          </div>
         </div>
 
         {validationError ? (

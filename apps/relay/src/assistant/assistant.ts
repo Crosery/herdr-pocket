@@ -893,14 +893,22 @@ export class Assistant {
     this.llm = m.llm;
     this.subLlm = m.subLlm;
     this.name = m.name;
-    if (m.executionMode) this.executionMode = m.executionMode;
+    if (m.executionMode) {
+      if (m.executionMode !== this.executionMode) {
+        this.statefulAcpSessions.clear();
+        this.zeroStateAcpCache = undefined;
+      }
+      this.executionMode = m.executionMode;
+    }
     if (m.acp !== undefined) {
       const changed =
         (this.acpConfig?.harness ?? "") !== (m.acp?.harness ?? "") ||
         (this.acpConfig?.deviceId ?? "") !== (m.acp?.deviceId ?? "") ||
         (this.acpConfig?.model ?? "") !== (m.acp?.model ?? "");
+      const effortChanged = (this.acpConfig?.effort ?? "") !== (m.acp?.effort ?? "");
       this.acpConfig = m.acp;
       if (changed) this.statefulAcpSessions.clear();
+      if (changed || effortChanged) this.zeroStateAcpCache = undefined;
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
     if (m.connectors !== undefined) this.connectors = m.connectors;
@@ -2065,47 +2073,9 @@ export class Assistant {
     return undefined;
   }
 
-  async discoverActionChainModels(deviceId?: string): Promise<ActionChainDiscoverResult> {
-    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
-    const chosen =
-      (deviceId?.trim() ? hosts.find((h) => h.id === deviceId.trim()) : undefined) ?? hosts[0];
-
-    const merged: ActionChainDiscoveredModel[] = [];
-    const seen = new Set<string>();
-    const pushUnique = (item: ActionChainDiscoveredModel) => {
-      const key = `${item.provider}|${item.model.toLowerCase()}|${(item.baseUrl ?? "").toLowerCase()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(item);
-    };
-
-    let hasProxy = false;
-    if (chosen) {
-      try {
-        const res = (await this.ask(
-          chosen.id,
-          "actionChain.discover" as RpcMethod,
-          {} as never,
-          6_000,
-        )) as ActionChainDiscoverResult | undefined;
-        if (res && Array.isArray(res.models)) {
-          hasProxy = Boolean(res.hasProxy);
-          for (const m of res.models) pushUnique(m);
-        }
-      } catch {
-        // Older hostd without `actionChain.discover` still surfaces Relay assistant candidates.
-      }
-    }
-
-    const assistantModels = this.opts.actionChainSecrets?.listAssistantModels() ?? [];
-    for (const m of assistantModels) pushUnique(m);
-
-    merged.sort((a, b) => Number(b.ready) - Number(a.ready));
-    return {
-      ...(chosen ? { hostId: chosen.id, hostName: chosen.name } : {}),
-      models: merged,
-      hasProxy,
-    };
+  async discoverActionChainModels(_deviceId?: string): Promise<ActionChainDiscoverResult> {
+    // Host-side OMP/Pi discovery is retired; never dispatch `actionChain.discover` to hosts.
+    return { models: [], hasProxy: false };
   }
 
   async probeActionChainBackend(opts: {
@@ -2975,6 +2945,19 @@ export class Assistant {
     const GENERIC_FALLBACK_STEP_TITLE = "执行操作步骤";
     const THINKING_TRACE_STEP_TITLE = "思考过程";
     const THINKING_TRACE_DETAIL_MAX_CHARS = 96;
+    const extractThinkingTraceDetail = (raw: string, streaming: boolean): string => {
+      const stripped = raw
+        .replace(/^\s*<signature>[\s\S]*?<\/signature>\s*/gi, "")
+        .replace(/([^\s*])\*\*\*\*([^\s*])/g, "$1**\n**$2");
+      const lines = stripped
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((line) => line.replace(/\*\*/g, "").replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
+        .filter(Boolean);
+      if (lines.length === 0) return "";
+      const chosen = streaming ? lines[lines.length - 1]! : lines[0]!;
+      return clip(oneLine(chosen), THINKING_TRACE_DETAIL_MAX_CHARS);
+    };
     let activeThinkingStepId: string | null = null;
     let activeThinkingText = "";
     let activeThinkingStartedAt = 0;
@@ -3011,7 +2994,7 @@ export class Assistant {
         title: THINKING_TRACE_STEP_TITLE,
         kind: "thinking",
         status: "done",
-        detail: clip(oneLine(finalizedText), THINKING_TRACE_DETAIL_MAX_CHARS),
+        detail: extractThinkingTraceDetail(finalizedText, false),
         content: finalizedText || activeThinkingText,
         startedAt: activeThinkingStartedAt,
         durationMs,
@@ -3266,6 +3249,11 @@ export class Assistant {
               );
             }
             if (typeof delta === "string" && delta) {
+              // Ignore leading whitespace-only reasoning deltas before a thinking step opens so
+              // empty whitespace chunks never flip thinkingStreaming=true or create blank steps.
+              if (!activeThinkingStepId && !delta.trim()) {
+                return;
+              }
               const wasEmpty = fullThinking.length === 0;
               const wasOpen = activeThinkingStepId !== null;
               if (fullThinking && !thinkingStreaming) {
@@ -3276,21 +3264,19 @@ export class Assistant {
               roundStreamedReasoning = true;
               thinkingStreaming = true;
               if (!activeThinkingStepId) {
-                if (delta.trim()) {
-                  const startedAt = this.now();
-                  activeThinkingStepId = `think_${++thinkingSeq}`;
-                  activeThinkingText = delta;
-                  activeThinkingStartedAt = startedAt;
-                  upsertTraceStep({
-                    id: activeThinkingStepId,
-                    title: THINKING_TRACE_STEP_TITLE,
-                    kind: "thinking",
-                    status: "running",
-                    detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
-                    content: activeThinkingText,
-                    startedAt,
-                  });
-                }
+                const startedAt = this.now();
+                activeThinkingStepId = `think_${++thinkingSeq}`;
+                activeThinkingText = delta;
+                activeThinkingStartedAt = startedAt;
+                upsertTraceStep({
+                  id: activeThinkingStepId,
+                  title: THINKING_TRACE_STEP_TITLE,
+                  kind: "thinking",
+                  status: "running",
+                  detail: extractThinkingTraceDetail(activeThinkingText, true),
+                  content: activeThinkingText,
+                  startedAt,
+                });
               } else {
                 activeThinkingText += delta;
                 upsertTraceStep({
@@ -3298,7 +3284,7 @@ export class Assistant {
                   title: THINKING_TRACE_STEP_TITLE,
                   kind: "thinking",
                   status: "running",
-                  detail: clip(oneLine(activeThinkingText), THINKING_TRACE_DETAIL_MAX_CHARS),
+                  detail: extractThinkingTraceDetail(activeThinkingText, true),
                   content: activeThinkingText,
                   startedAt: activeThinkingStartedAt,
                 });
@@ -3307,6 +3293,10 @@ export class Assistant {
             }
           },
           onText: (d) => {
+            if (!d) return;
+            // Suppress leading whitespace-only text deltas so standalone newlines before
+            // tool calls or real prose never prematurely close thinking or emit empty bubbles.
+            if (!live && !/\S/.test(d)) return;
             const closedThinking = activeThinkingStepId !== null;
             closeActiveThinkingStep();
             thinkingStreaming = false;
@@ -3330,14 +3320,14 @@ export class Assistant {
             title: THINKING_TRACE_STEP_TITLE,
             kind: "thinking",
             status: "done",
-            detail: clip(oneLine(nonStreamReasoning), THINKING_TRACE_DETAIL_MAX_CHARS),
+            detail: extractThinkingTraceDetail(nonStreamReasoning, false),
             content: nonStreamReasoning,
             startedAt: nowTs,
             durationMs: 0,
           });
           emitLiveDraft(true);
-        } else if (!fullThinking && out.reasoning) {
-          fullThinking = out.reasoning;
+        } else if (!fullThinking && typeof out.reasoning === "string" && out.reasoning.trim()) {
+          fullThinking = out.reasoning.trim();
         }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;

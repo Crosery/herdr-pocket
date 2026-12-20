@@ -33,15 +33,16 @@ import {
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import {
-  ACP_EFFORT_STOPS,
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
   COMMON_ACP_HARNESS_CATALOG,
+  clampAcpModelEffort,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
-  getCommonAcpHarnessEntry,
+  formatEffortLabel,
   mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -576,10 +577,24 @@ export function AssistantInlineOnboarding({
     [acpModel, modelChoices, modelSearch, modelVisibleLimit],
   );
 
-  const supportsEffort = useMemo(
-    () => getCommonAcpHarnessEntry(acpHarness)?.supportsEffort !== false,
-    [acpHarness],
+  const activeHarnessInfo = useMemo(
+    () => harnesses.find((h) => h.id === acpHarness),
+    [acpHarness, harnesses],
   );
+  const effortLevels = useMemo(
+    () =>
+      resolveAcpModelThinkingLevels({
+        harnessId: acpHarness,
+        modelId: acpModel,
+        models: modelChoices,
+        supportsEffort: activeHarnessInfo?.supportsEffort,
+      }),
+    [acpHarness, acpModel, activeHarnessInfo?.supportsEffort, modelChoices],
+  );
+
+  useEffect(() => {
+    setAcpEffort((prev) => clampAcpModelEffort(effortLevels, prev, acpModel) ?? "");
+  }, [acpModel, effortLevels]);
 
   const togglePreset = (id: string) => {
     setSelectedPresets((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -815,25 +830,26 @@ export function AssistantInlineOnboarding({
                 </div>
               </div>
 
-              {supportsEffort ? (
+              {effortLevels.length >= 2 ? (
                 <div className="v3-inset-section">
                   <div className="v3-inset-section-head">
                     <span className="v3-inset-section-label">思考深度</span>
                   </div>
                   <div className="v3-ump-effort-track" role="radiogroup" aria-label="引导思考深度">
-                    {ACP_EFFORT_STOPS.map((stop) => {
-                      const active = acpEffort === stop.value;
+                    {["", ...effortLevels].map((lvl) => {
+                      const active = acpEffort === lvl;
+                      const label = lvl ? formatEffortLabel(lvl, true) : "默认";
                       return (
                         <button
-                          key={stop.value || "default"}
+                          key={lvl || "default"}
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          title={stop.description}
+                          title={lvl ? `思考强度：${formatEffortLabel(lvl)}` : "跟随智能体默认深度"}
                           className={`v3-ump-effort-stop${active ? " is-active" : ""}`}
-                          onClick={() => setAcpEffort(stop.value)}
+                          onClick={() => setAcpEffort(lvl)}
                         >
-                          {stop.label}
+                          {label}
                         </button>
                       );
                     })}

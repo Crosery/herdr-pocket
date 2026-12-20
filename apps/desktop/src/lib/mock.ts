@@ -830,6 +830,7 @@ function demoSpacesForHost(hostId: string) {
   }));
 }
 
+const demoAutoInstallByHost = new Map<string, boolean>();
 const demoToolUpdates = createDemoToolUpdates({
   "dev-mac": {
     app: "0.9.4",
@@ -1828,6 +1829,9 @@ export const mockApi = {
     if (method === "host.info") {
       const d = DEMO_DEVICES.find((x) => x.id === to);
       const tools = demoToolUpdates.inventory(to);
+      if (demoAutoInstallByHost.has(to) && tools.guard) {
+        tools.guard = { ...tools.guard, autoInstall: demoAutoInstallByHost.get(to)! };
+      }
       return {
         name: d?.name ?? "demo",
         platform: d?.platform ?? "darwin",
@@ -3266,7 +3270,26 @@ export const mockApi = {
       return { ok: true };
     }
     if (method === "tools.check") {
-      return demoToolUpdates.check(to, DEMO_DEVICES.find((d) => d.id === to)?.version ?? "0.2.25");
+      const checked = demoToolUpdates.check(to, DEMO_DEVICES.find((d) => d.id === to)?.version ?? "0.2.25");
+      if (demoAutoInstallByHost.has(to) && checked.tools.guard) {
+        checked.tools.guard = { ...checked.tools.guard, autoInstall: demoAutoInstallByHost.get(to)! };
+      }
+      return checked;
+    }
+    if (method === "tools.setAutoUpdate") {
+      const autoInstall = Boolean(params?.autoInstall);
+      demoAutoInstallByHost.set(to, autoInstall);
+      const tools = demoToolUpdates.inventory(to);
+      if (tools.guard) {
+        tools.guard = { ...tools.guard, autoInstall };
+      }
+      return {
+        ok: true as const,
+        autoInstall,
+        autoCheck: true,
+        triggered: false,
+        tools,
+      };
     }
     if (method === "tools.update") {
       const index = DEMO_DEVICES.findIndex((d) => d.id === to);
@@ -4549,43 +4572,6 @@ export const mockApi = {
       },
     };
     return mockApi.assistantSettings();
-  },
-  discoverActionChainModels() {
-    return {
-      hostId: "demo-mac",
-      hostName: "Demo Mac",
-      hasProxy: false,
-      models: [
-        {
-          id: "omp:demo:ui-decision-4b",
-          label: "ui-decision-4b",
-          source: "omp" as const,
-          sourceLabel: "OMP · decision",
-          provider: "openai_json" as const,
-          model: "ui-decision-4b",
-          baseUrl: "https://decision.example.com/v1/chat/completions",
-          localAuthSource: "omp:decision",
-          bypassProxy: true,
-          supportsImages: false,
-          ready: true,
-          authHint: "自动复用本机 OMP 凭据",
-        },
-        {
-          id: "google:gemini-decision-2",
-          label: "Google Gemini Decision 2",
-          source: "google" as const,
-          sourceLabel: "Google 官方",
-          provider: "gemini_decisions" as const,
-          model: "gemini-decision-2",
-          baseUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
-          apiKeyEnv: "GEMINI_API_KEY",
-          bypassProxy: false,
-          supportsImages: true,
-          ready: true,
-          authHint: "支持图像与文本联合快决策",
-        },
-      ],
-    };
   },
   probeActionChainBackend(backend: { provider: "systemone" | "openai_json" | "gemini_decisions" | "mock"; model?: string; baseUrl?: string }) {
     return {

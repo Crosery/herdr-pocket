@@ -584,6 +584,19 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       throw new Error("未选择可用的电脑智能体且未设置备用模型");
     }
 
+    const emitFallbackNotice = (reasonLabel: string, fallbackModel: string) => {
+      const fallbackLabel = formatUserModelDisplayName(fallbackModel, { fallback: fallbackModel });
+      const title = `已切换至备用模型 ${fallbackLabel}`;
+      deps.onAcpSteps?.([`${reasonLabel}，${title}`]);
+      deps.onAcpToolStep?.({
+        id: `acp-fallback-${roundCounter}-${Date.now()}`,
+        kind: "note",
+        title,
+        detail: reasonLabel,
+        status: "done",
+      });
+    };
+
     const hostDev = deps.resolveHostDevice();
     if (!hostDev) {
       deps.onEvent?.(
@@ -592,7 +605,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       );
       if (cfg.fallbackToModel !== false && deps.fallbackLlm) {
         fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
+        const fallbackRes = await deps.fallbackLlm(req);
+        emitFallbackNotice(`本地电脑离线（${cfg.harness} 不可用）`, fallbackRes.model);
+        return fallbackRes;
       }
       throw new Error("当前没有在线的电脑可运行本地智能体");
     }
@@ -685,8 +700,8 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           ...(promptImages.length > 0 ? { images: promptImages } : {}),
           system: systemWithTools,
           harness: cfg.harness,
-          ...(cfg.model ? { model: cfg.model } : {}),
-          ...(cfg.effort ? { effort: cfg.effort } : {}),
+          model: cfg.model ?? "",
+          effort: cfg.effort ?? "",
           ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
           fallbackToRelayModel: cfg.fallbackToModel !== false,
           permissionMode: cfg.permissionMode ?? "auto",
@@ -727,7 +742,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           `ACP prompt failed (${clip((rpcErr as Error).message, 160)}); falling back to relay model mode`,
         );
         fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
+        const fallbackRes = await deps.fallbackLlm(req);
+        emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
+        return fallbackRes;
       }
       throw rpcErr;
     } finally {
@@ -796,7 +813,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
       );
       fellBackToHttpLlm = true;
-      return deps.fallbackLlm(req);
+      const fallbackRes = await deps.fallbackLlm(req);
+      emitFallbackNotice(`本地智能体 ${cfg.harness} 不可用`, fallbackRes.model);
+      return fallbackRes;
     }
 
     // Thrown outside the RPC transport try/catch so explicit non-retryable responses

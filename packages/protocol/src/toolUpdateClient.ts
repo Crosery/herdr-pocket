@@ -36,6 +36,8 @@ export interface ToolUpdateClientOptions {
   hostId: string;
   targets: readonly HostToolId[];
   mode?: GuardedUpdateMode;
+  /** Explicit user-initiated manual force-update skips host busy deferral (ignored in fleet/automatic modes). */
+  force?: boolean;
   /** Required for guarded updates. Automatic callers supply the just-read host.info, not a saved version. */
   tools?: HostTools;
   fromVersion?: string;
@@ -51,6 +53,53 @@ export interface ToolUpdateClientOptions {
 
 export function supportsGuardedUpdates(tools?: HostTools | null): boolean {
   return typeof tools?.guard?.autoInstall === "boolean";
+}
+
+const CONTROL_RPC_LABELS: Record<string, string> = {
+  "browser.act": "浏览器自动化操作中",
+  "browser.run": "浏览器脚本执行中",
+  "cu.act": "桌面操控执行中",
+  "cu.install": "桌面操控组件安装中",
+  "cu.setup": "桌面操控初始化中",
+  "actionChain.run": "行动链执行中",
+  "acp.prompt": "本地智能体对话中",
+  "portal.input": "远程界面交互中",
+};
+
+/**
+ * Translates internal machine busy-reason codes (e.g. `agent:working(1)`, `control_rpc:browser.act`)
+ * into concise plain-Chinese labels for user-facing banners, tooltips, and deferral messages.
+ */
+export function formatHostBusyReason(code: string): string {
+  const clean = code.trim();
+  if (!clean) return "";
+  const agentMatch = /^agent:working\((\d+)\)$/.exec(clean);
+  if (agentMatch) return `${agentMatch[1]} 个智能体正在运行`;
+  if (clean === "agent:working") return "智能体正在运行";
+  if (clean.startsWith("control_rpc:")) {
+    const method = clean.slice("control_rpc:".length);
+    return CONTROL_RPC_LABELS[method] ?? "远程操控执行中";
+  }
+  if (clean === "upload:active") return "文件上传中";
+  if (clean.startsWith("pty:creating")) return "终端启动中";
+  if (clean.startsWith("terminal:sending")) return "终端指令发送中";
+  if (clean.startsWith("session:waking")) return "会话唤醒中";
+  if (clean === "tool_update:component") return "组件升级中";
+  return "正在处理活跃任务";
+}
+
+export function formatHostBusyReasons(reasons: readonly string[] | undefined | null): string {
+  if (!Array.isArray(reasons) || reasons.length === 0) return "";
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of reasons) {
+    if (typeof raw !== "string") continue;
+    const label = formatHostBusyReason(raw);
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    labels.push(label);
+  }
+  return labels.join("、");
 }
 
 function version(value: string | undefined): string {
@@ -177,6 +226,7 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
         targets,
         waitMs: mode ? 0 : MANUAL_WAIT_MS,
         ...(mode ? { mode } : {}),
+        ...(options.force && !mode ? { force: true } : {}),
       }));
     if (!snapshot?.jobId?.trim()) return failed("主机未返回更新任务编号");
     const jobId: string = snapshot.jobId;
@@ -241,6 +291,9 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
         } catch {
           check();
           if (!includesHost || !ticket) continue;
+          // Switch to receipt observation once status polling fails during a host restart
+          // so subsequent ticks avoid firing two timed-out RPCs per poll cycle.
+          watchReceipt = true;
         }
       }
       // A running job can disappear with the old process. A relay device version never proves a clean restart.

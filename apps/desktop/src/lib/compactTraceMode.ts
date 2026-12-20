@@ -7,6 +7,7 @@ import {
   type ToolStep,
   type TurnEntry,
 } from "./chatFold";
+import { extractThinkingPreview } from "./smoothStream";
 
 export type CompactTraceStyle = "deepseek" | "t3" | "detailed";
 
@@ -176,6 +177,33 @@ const SCHEDULE_STEP_RE = /(?:日程|日历|提醒|待办|定时任务|calendar|r
 const SOCIAL_STEP_RE = /(?:茶会|好友请教|请教好友|tea_ask_peer|tea_list_peers|tea_)/i;
 const WEB_SEARCH_STEP_RE = /(?:联网搜索|联网检索|网络搜索|网页搜索|搜索了|web_search|search_web)/i;
 
+const GENERIC_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "思考中", "思考"]);
+
+const VERB_SYNONYM_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  运行命令: ["运行命令", "执行命令", "运行终端命令", "执行终端命令", "执行终端", "运行脚本", "执行脚本", "终端执行", "执行了命令"],
+  读取文件: ["读取文件", "读取了文件", "查看文件", "查看了文件", "查阅文件", "查阅代码", "打开文件", "阅读文件"],
+  编辑文件: ["编辑文件", "编辑了文件", "修改文件", "修改了文件", "修改代码", "编辑代码", "写入文件", "创建文件", "更新文件"],
+  搜索代码: ["搜索代码", "搜索文件", "检索代码", "查找代码", "查找文件"],
+  查阅网页: ["查阅网页", "浏览网页", "打开网页", "访问网页"],
+  打开网页: ["打开网页", "访问网页", "浏览网页", "浏览器 open", "浏览器 goto"],
+  读取页面: ["读取页面", "页面快照", "浏览器 snapshot"],
+  截取画面: ["截取画面", "屏幕截图", "截屏", "浏览器 screenshot"],
+  点击元素: ["点击元素", "点击坐标", "浏览器 click"],
+  滚动页面: ["滚动页面", "浏览器 scroll"],
+  输入文字: ["输入文字", "输入文本", "填写输入", "填写表单", "浏览器 fill", "浏览器 type"],
+  等待页面就绪: ["等待页面就绪", "等待页面", "等待加载", "浏览器 wait"],
+  查看标签页: ["查看标签页", "标签页", "浏览器 tabs"],
+  网络请求: ["网络请求", "网络抓包", "浏览器 network"],
+  批量操作: ["批量操作浏览器", "批量操作"],
+  联网搜索: ["联网搜索", "联网检索", "网络搜索", "网页搜索"],
+  操控桌面: ["操控桌面", "桌面操控", "操作桌面"],
+  调度子任务: ["调度子任务", "子任务", "后台从助理"],
+  查阅记忆: ["查阅记忆", "记忆", "回忆"],
+  处理日程: ["处理日程", "日程", "提醒"],
+  茶会协作: ["茶会协作", "茶会"],
+  取消后台任务: ["取消后台任务", "取消任务"],
+};
+
 function stripInlineMarkdownNoise(text: string): string {
   return text
     .replace(/\*\*/g, "")
@@ -184,25 +212,6 @@ function stripInlineMarkdownNoise(text: string): string {
     .replace(/^[-*]\s+/, "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function latestCompletedParagraphFirstLine(raw: string): string {
-  const normalized = raw.replace(/\r\n?/g, "\n");
-  let summary = "";
-  let start = 0;
-  const sep = /\n(?:[\t ]*\n)+/g;
-  while (true) {
-    const match = sep.exec(normalized);
-    const paraEnd = match === null ? normalized.length : match.index;
-    const nl = normalized.indexOf("\n", start);
-    if (nl !== -1 && nl <= paraEnd) {
-      const candidate = stripInlineMarkdownNoise(normalized.slice(start, nl));
-      if (candidate) summary = candidate;
-    }
-    if (match === null) break;
-    start = match.index + match[0].length;
-  }
-  return summary;
 }
 
 function truncateInline(raw: string, maxChars = COMPACT_TRACE_SNIPPET_MAX_CHARS): string {
@@ -217,19 +226,39 @@ function truncateInline(raw: string, maxChars = COMPACT_TRACE_SNIPPET_MAX_CHARS)
   return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
 }
 
+function extractCleanThinkingSummary(raw: string, streaming: boolean): string {
+  const preview = extractThinkingPreview(raw, streaming);
+  const compact = truncateInline(preview);
+  if (!compact || GENERIC_THINKING_PLACEHOLDERS.has(compact)) return "";
+  return compact;
+}
+
 function stripRedundantVerbPrefix(verb: string, rawSummary: string): string {
-  const clean = truncateInline(rawSummary);
+  let clean = truncateInline(rawSummary);
   if (!clean) return "";
-  if (clean === verb) return "";
-  const escaped = verb.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const prefixed = new RegExp(`^${escaped}\\s*(?:[·•:：—-]\\s*|\\s+)`).exec(clean);
-  if (prefixed) return clean.slice(prefixed[0].length).trim();
-  // Also dedupe synonym prefixes like "点击元素 · (100, 200)" when verb is "点击元素" or "等待页面就绪"
-  const dotIdx = clean.indexOf(" · ");
-  if (dotIdx > 0) {
-    const head = clean.slice(0, dotIdx).trim();
-    const tail = clean.slice(dotIdx + 3).trim();
-    if (head === verb) return tail;
+  const candidates = VERB_SYNONYM_PREFIXES[verb] ?? [verb];
+  // Run up to 2 passes so chains like "操作浏览器 · https://..." or "运行命令 · 执行命令 · git status" collapse cleanly.
+  for (let pass = 0; pass < 2 && clean; pass += 1) {
+    let stripped = false;
+    if (verb === "查阅网页" || verb === "打开网页") {
+      const browserUrlMatch = /^(?:操作浏览器|浏览器)\s*(?:[·•:：—-]\s*|\s+)(?=(?:https?:\/\/|www\.|打开网页|浏览网页|访问网页))/i.exec(clean);
+      if (browserUrlMatch) {
+        clean = clean.slice(browserUrlMatch[0].length).trim();
+        stripped = true;
+      }
+    }
+    if (stripped) continue;
+    for (const prefix of candidates) {
+      if (clean === prefix) return "";
+      const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const prefixed = new RegExp(`^${escaped}\\s*(?:[·•:：—-]\\s*|\\s+)`).exec(clean);
+      if (prefixed) {
+        clean = clean.slice(prefixed[0].length).trim();
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
   }
   return clean;
 }
@@ -311,13 +340,12 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
 
 export function classifyTraceEntry(entry: TurnEntry): ClassifiedTraceEntry {
   if (entry.kind === "thinking") {
-    const streamed = entry.streaming ? latestCompletedParagraphFirstLine(entry.text) : "";
     return {
       id: entry.id,
       kind: "thinking",
       iconKind: "thinking",
       verb: "思考",
-      summary: truncateInline(streamed || entry.text) || "分析上下文与下一步计划",
+      summary: extractCleanThinkingSummary(entry.text, Boolean(entry.streaming)),
       running: Boolean(entry.streaming),
       isError: false,
       ts: entry.ts,
@@ -379,9 +407,12 @@ export function buildDeepSeekHeaderSummary(
     (c) => c.kind === "tool" && c.iconKind !== "shell",
   );
   const hasAnyTool = row.tools.length > 0 || classified.some((c) => c.kind === "tool");
+  const hasOnlyNotes = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "note");
   const lastEntry = classified.length > 0 ? classified[classified.length - 1] : undefined;
 
   let leadText: string;
+  let activeHeaderVerb: string | null = null;
+  let activeActionVerb: string | null = null;
   if (groupActive) {
     if (row.activeStep) {
       const activeAction = classifyToolStepAction(row.activeStep);
@@ -390,6 +421,8 @@ export function buildDeepSeekHeaderSummary(
         (activeAction.iconKind === "inspect" || activeAction.iconKind === "web")
           ? "查阅网页"
           : activeAction.verb;
+      activeHeaderVerb = headerVerb;
+      activeActionVerb = activeAction.verb;
       leadText = `正在${headerVerb}`;
     } else if (hasShell && hasOtherTool) {
       leadText = "执行了命令并已调用工具，正在思考下一步";
@@ -398,7 +431,7 @@ export function buildDeepSeekHeaderSummary(
     } else if (hasAnyTool) {
       leadText = "已调用工具，正在思考下一步";
     } else {
-      leadText = "正在深度思考与规划";
+      leadText = "思考中…";
     }
   } else {
     if (hasShell && hasOtherTool) {
@@ -407,17 +440,28 @@ export function buildDeepSeekHeaderSummary(
       leadText = "已执行命令并完成推演";
     } else if (hasAnyTool) {
       leadText = row.headline || `已调用 ${row.tools.length} 个工具`;
+    } else if (hasOnlyNotes) {
+      leadText = lastEntry?.summary || row.headline || "状态记录";
     } else {
-      leadText = "已完成深度思考";
+      leadText = "思考过程";
     }
   }
 
-  const latestThoughtSnippet = row.latestThought ? truncateInline(row.latestThought) : "";
+  const latestThoughtSnippet = row.latestThought ? extractCleanThinkingSummary(row.latestThought, groupActive) : "";
+  const rawActiveSnippet = row.activeStep ? truncateInline(row.activeStep.summary || row.activeStep.name) : "";
+  const activeSnippet = row.activeStep
+    ? stripRedundantVerbPrefix(
+        activeHeaderVerb ?? "",
+        stripRedundantVerbPrefix(activeActionVerb ?? "", rawActiveSnippet),
+      )
+    : "";
+  const fallbackDetail = truncateInline(row.detailLine || "");
+  const cleanFallbackDetail = GENERIC_THINKING_PLACEHOLDERS.has(fallbackDetail) ? "" : fallbackDetail;
   const snippet = row.activeStep
-    ? truncateInline(row.activeStep.summary || row.activeStep.name)
+    ? activeSnippet
     : lastEntry?.kind === "thinking"
       ? lastEntry.summary
-      : latestThoughtSnippet || lastEntry?.summary || truncateInline(row.detailLine || "");
+      : latestThoughtSnippet || lastEntry?.summary || cleanFallbackDetail;
 
   return { leadText, snippet };
 }
@@ -432,7 +476,10 @@ export function buildDeepSeekFooterPhase(
   groupActive: boolean,
   elapsedSeconds: number,
 ): DeepSeekFooterPhase {
-  const stepCount = Math.max(row.entries.length, row.tools.length + row.thoughts.length);
+  const stepCount = Math.max(
+    row.entries?.length ?? 0,
+    (row.tools?.length ?? 0) + (row.thoughts?.length ?? 0) + (row.notes?.length ?? 0),
+  );
 
   if (groupActive) {
     const dur = formatCompactDuration(Math.max(1, elapsedSeconds));

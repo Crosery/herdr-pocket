@@ -301,6 +301,7 @@ export interface MobileMergedAcpHarness {
   featured: boolean;
   probed: boolean;
   available: boolean;
+  supportsEffort?: boolean;
   version?: string;
   models?: readonly AcpModelOptionView[];
   authRequired?: boolean;
@@ -324,6 +325,7 @@ export function mergeMobileAcpHarnesses(
       featured: Boolean(meta.featured),
       probed: hasLive && Boolean(live),
       available: Boolean(live?.available),
+      ...(typeof live?.supportsEffort === "boolean" ? { supportsEffort: live.supportsEffort } : {}),
       version: live?.version,
       ...(live?.models?.length ? { models: live.models } : {}),
       ...(live?.authRequired ? { authRequired: true } : {}),
@@ -342,6 +344,7 @@ export function mergeMobileAcpHarnesses(
         featured: false,
         probed: true,
         available: live.available,
+        ...(typeof live.supportsEffort === "boolean" ? { supportsEffort: live.supportsEffort } : {}),
         version: live.version,
         ...(live.models?.length ? { models: live.models } : {}),
         ...(live.authRequired ? { authRequired: true } : {}),

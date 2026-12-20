@@ -68,7 +68,6 @@ import {
 } from "../../lib/hrpOptional";
 import {
   assistantStore,
-  discoverActionChainModels,
   loadAssistantSettings,
   probeActionChainBackend,
   resolveAssistantPlugins,
@@ -839,7 +838,24 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         },
       });
     }
-    toast(opts?.enable ? "已一键接入并启用行动链决策模型" : "已保存行动链决策模型参数");
+    if (opts?.apiKey !== null) {
+      toast(opts?.enable ? "已保存并启用行动链决策模型" : "已保存行动链决策模型参数");
+    }
+  };
+
+  const handleClearActionChainApiKey = async () => {
+    if (server) {
+      await updateAssistantSettings({ actionChainApiKey: null });
+    } else {
+      const prev = assistantStore.get().settings;
+      assistantStore.set({
+        settings: {
+          ...prev,
+          actionChainHasApiKey: false,
+          actionChainKeyPreview: "",
+        },
+      });
+    }
   };
 
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
@@ -2716,7 +2732,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               setActionChainModalOpen(false);
             }}
             onSaveBackend={handleSaveActionChainBackend}
-            onDiscoverModels={() => discoverActionChainModels(selectedCuHostId || initialCuHostId || undefined)}
+            onClearApiKey={handleClearActionChainApiKey}
             onProbeBackend={(backend, apiKey) =>
               probeActionChainBackend({
                 deviceId: selectedCuHostId || initialCuHostId || undefined,

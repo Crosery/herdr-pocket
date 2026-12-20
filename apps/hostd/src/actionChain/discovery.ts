@@ -585,27 +585,6 @@ export function resolveLocalActionChainApiKey(
     if (env.GOOGLE_API_KEY?.trim()) return { apiKey: env.GOOGLE_API_KEY.trim(), authMode: "env:GOOGLE_API_KEY" };
   }
 
-  // Last-resort origin match against OMP/Pi configured providers
-  if (backend?.baseUrl) {
-    try {
-      const targetOrigin = new URL(backend.baseUrl).origin;
-      const providers = scanHarnessProviders(homeDir, env);
-      const matched = providers.find((p) => {
-        if (!p.apiKey || !p.baseUrl) return false;
-        try {
-          return new URL(p.baseUrl).origin === targetOrigin;
-        } catch {
-          return false;
-        }
-      });
-      if (matched?.apiKey) {
-        return { apiKey: matched.apiKey, authMode: `${matched.source}:${matched.providerName}` };
-      }
-    } catch {
-      // ignore invalid URL
-    }
-  }
-
   return { apiKey: "", authMode: "none" };
 }
 

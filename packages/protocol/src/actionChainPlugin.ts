@@ -233,6 +233,59 @@ export function validateActionChainBackendDraft(
   }
 }
 
+const PRESET_DEFAULT_MODELS = new Set(
+  ACTION_CHAIN_QUICK_PRESETS.map((p) => p.model.trim()).filter(Boolean),
+);
+const PRESET_DEFAULT_URLS = new Set(
+  ACTION_CHAIN_QUICK_PRESETS.map((p) => p.baseUrl.trim()).filter(Boolean),
+);
+const PRESET_DEFAULT_KEY_ENVS = new Set(
+  ACTION_CHAIN_QUICK_PRESETS.map((p) => p.apiKeyEnv.trim()).filter(Boolean),
+);
+
+/**
+ * Switches protocol preset without wiping user-typed custom `model`, `baseUrl`, or `apiKeyEnv`.
+ * Only empty fields or values matching another built-in preset's default are replaced.
+ * Always clears `localAuthSource` to `""`.
+ */
+export function applyActionChainProtocolSwitch(
+  current: Pick<ActionChainBackendDraft, "model" | "baseUrl" | "apiKeyEnv">,
+  preset: ActionChainQuickPreset,
+): ActionChainBackendDraft {
+  const curModel = current.model.trim();
+  const curUrl = current.baseUrl.trim();
+  const curKeyEnv = current.apiKeyEnv.trim();
+  return {
+    provider: preset.provider,
+    model: !curModel || PRESET_DEFAULT_MODELS.has(curModel) ? preset.model : current.model,
+    baseUrl: !curUrl || PRESET_DEFAULT_URLS.has(curUrl) ? preset.baseUrl : current.baseUrl,
+    apiKeyEnv: !curKeyEnv || PRESET_DEFAULT_KEY_ENVS.has(curKeyEnv) ? preset.apiKeyEnv : current.apiKeyEnv,
+    localAuthSource: "",
+    bypassProxy: preset.bypassProxy,
+    supportsImages: preset.supportsImages,
+  };
+}
+
+/**
+ * Validates the user-facing manual Action-Chain form before saving or probing:
+ * 1. Requires a non-empty `baseUrl` for `openai_json` and `systemone` protocols.
+ * 2. Always forces `localAuthSource: ""` so legacy local auth sources never resurrect on save/probe.
+ */
+export function validateActionChainManualForm(
+  draft: ActionChainBackendDraft,
+  previous?: DecisionBackendConfig | null,
+): ActionChainDraftValidation {
+  const provider = draft.provider.trim();
+  if ((provider === "openai_json" || provider === "systemone") && !draft.baseUrl.trim()) {
+    return {
+      ok: false,
+      field: "baseUrl",
+      message: "请填写决策服务地址 URL（以 http:// 或 https:// 开头）",
+    };
+  }
+  return validateActionChainBackendDraft({ ...draft, localAuthSource: "" }, previous);
+}
+
 // ---------------------------------------------------------------------------
 // Built-in D01–D12 native desktop benchmark catalog (mirrors scripts/verify/bench-action-chain.mjs)
 // ---------------------------------------------------------------------------

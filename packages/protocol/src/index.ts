@@ -1928,12 +1928,24 @@ export interface RpcMethods {
   };
   "tools.update": {
     /** Omit mode for the existing explicit per-component update. Never send a fleet request to a host without tools.guard. */
-    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode };
+    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode; force?: boolean };
     result: ToolUpdateJobSnapshot;
   };
   "tools.updateStatus": {
     params: { jobId?: string };
     result: ToolUpdateJobSnapshot | null;
+  };
+  "tools.setAutoUpdate": {
+    params: { autoInstall: boolean };
+    result: {
+      ok: boolean;
+      autoInstall: boolean;
+      autoCheck: boolean;
+      managedInstall?: boolean;
+      triggered?: boolean;
+      message?: string;
+      tools: HostTools;
+    };
   };
   "files.readChunk": {
     params: { agent?: string; path: string; cwd?: string; offset?: number; length?: number };
@@ -2856,10 +2868,14 @@ export interface HostdUpdateReceipt {
 export interface ToolUpdateGuard {
   /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
   autoInstall: boolean;
+  /** False when hostd runs from a git checkout/unmanaged directory and cannot self-upgrade automatically. */
+  managedInstall?: boolean;
   /** Verified on disk for next launch. This does not change a running daemon's version. */
   staged: Partial<Record<"hc" | "uniflo", string>>;
   /** Busy targets retained by this host for the next idle pass. */
   deferred: HostToolId[];
+  /** Specific live reasons currently blocking idle updates (e.g. "agent:working", "control_rpc:browser.act"). */
+  busyReasons?: string[];
   /** Last handoff for this installation. Only a matching healthy receipt confirms a restart. */
   hostd?: HostdUpdateReceipt;
 }
@@ -3997,6 +4013,7 @@ export interface AcpModelOptionView {
   label?: string;
   description?: string;
   isDefault?: boolean;
+  reasoning?: boolean;
   thinkingLevels?: readonly string[];
 }
 
@@ -4008,6 +4025,7 @@ export interface AcpHarnessInfoView {
   args: string[];
   supportsModelSelect: boolean;
   supportsSessionResume: boolean;
+  supportsEffort?: boolean;
   version?: string;
   models?: AcpModelOptionView[];
   /** True when the local CLI binary exists but requires interactive login before answering. */
@@ -6661,7 +6679,7 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     default: false,
     usedBy: D,
     label: "终端启动 Agent 后自动切换对话视图",
-    doc: "When a plain terminal tab detects a supported AI agent CLI (Claude Code, Codex, omp, Gemini, etc.), automatically switch that pane from terminal view to ChatUI.",
+    doc: "When a foreground focused plain terminal launches a supported AI agent CLI and its conversation becomes ready, perform a local one-shot switch to ChatUI without overriding manual terminal switches or broadcasting across devices (off by default).",
   },
   {
     key: "plugins.aiBrowser",
@@ -8679,6 +8697,7 @@ export function matchesOptimisticCommandInNotes(
 const SWITCH_EFFORT_LABELS: Record<string, string> = {
   off: "关闭",
   none: "关闭",
+  disabled: "关闭",
   minimal: "极简",
   min: "极简",
   low: "低",
@@ -8691,6 +8710,7 @@ const SWITCH_EFFORT_LABELS: Record<string, string> = {
   persistent: "持续模式",
   auto: "自动",
   default: "默认",
+  enabled: "默认",
   normal: "标准",
   fast: "快速",
   smart: "深度",

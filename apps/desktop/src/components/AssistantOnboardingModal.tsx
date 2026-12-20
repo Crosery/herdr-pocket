@@ -20,8 +20,11 @@ import {
 import {
   LIVE_AVATAR_BACKGROUND_HEX,
   PROVIDER_PRESETS,
+  clampAcpModelEffort,
   createDefaultLiveAvatarRig,
   isLiveAvatarId,
+  mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AssistantExecutionMode,
   type AssistantOnboardingStepId,
@@ -39,12 +42,14 @@ import {
   assistantConfigStore,
   closeAssistantOnboardingModal,
   fetchAcpHarnesses,
+  getCachedAcpModelsMap,
   isLegacyRelayOnboardingError,
   loadAssistantConfig,
   markLocalAssistantOnboardingDismissed,
   patchOnboardingLifecycle,
   saveAssistantConfig,
   updateAssistantSettings,
+  useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import {
   COMPANION_CHARACTERS,
@@ -205,6 +210,8 @@ export function AssistantOnboardingModal({
   const toast = useToast();
   const cfg = assistantConfigStore.use((s) => s.config);
   const cfgLoaded = assistantConfigStore.use((s) => s.loaded);
+  const _acpModelsCacheVersion = useAcpModelsCacheVersion();
+  void _acpModelsCacheVersion;
   const devicesMap = liveStore.use((s) => s.devices);
   const agentsMap = liveStore.use((s) => s.agents);
   const lifecycle = liveStore.use((s) => s.lifecycle);
@@ -1239,8 +1246,30 @@ export function AssistantOnboardingModal({
                         }}
                         onSelectAcp={(harnessId, modelId) => {
                           userTouchedHarnessRef.current = true;
+                          const cleanModel = modelId ?? "";
+                          const harnessChanged = harnessId !== acpHarness;
+                          const liveHarness = harnesses.find((h) => h.id === harnessId);
+                          const cachedModels = getCachedAcpModelsMap(acpDeviceId || undefined)[harnessId] ?? [];
+                          const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
+                          const mergedChoices = mergeAcpHarnessModelChoices(
+                            harnessId,
+                            liveModels,
+                            cleanModel || undefined,
+                          );
+                          const nextLevels = resolveAcpModelThinkingLevels({
+                            harnessId,
+                            modelId: cleanModel || undefined,
+                            models: mergedChoices,
+                            supportsEffort: liveHarness?.supportsEffort,
+                          });
+                          const nextEffort = clampAcpModelEffort(
+                            nextLevels,
+                            harnessChanged ? undefined : acpEffort,
+                            cleanModel || undefined,
+                          );
                           setAcpHarness(harnessId);
-                          setAcpModel(modelId ?? "");
+                          setAcpModel(cleanModel);
+                          setAcpEffort(nextEffort ?? "");
                         }}
                         onSelectEffort={(effort) => setAcpEffort(effort ?? "")}
                         onSelectHttpModel={() => setExecMode("model")}

@@ -209,9 +209,41 @@ export interface MobileTraceStepInput {
   durationMs?: number;
 }
 
+export type MobileTraceToolIconName =
+  | "head-lightbulb-outline"
+  | "information-outline"
+  | "console"
+  | "magnify"
+  | "web"
+  | "camera-outline"
+  | "cursor-default-click-outline"
+  | "file-document-outline"
+  | "file-edit-outline"
+  | "robot-outline"
+  | "wrench-outline";
+
+const MOBILE_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "思考中", "思考"]);
+
+export function classifyMobileToolIconName(title: string, stepKind?: string): MobileTraceToolIconName {
+  const kind = (stepKind ?? "").toLowerCase();
+  if (kind === "thinking") return "head-lightbulb-outline";
+  if (kind === "note") return "information-outline";
+  const signal = `${kind} ${title}`;
+  if (/截取画面|截屏|screenshot|visual_diff|校验画面/i.test(signal)) return "camera-outline";
+  if (/点击|拖拽|操控桌面|批量操作|行动链|click|drag|computer_act/i.test(signal)) return "cursor-default-click-outline";
+  if (kind === "search" || /联网搜索|搜索|检索|grep|find/i.test(signal)) return "magnify";
+  if (kind === "command" || /命令|终端|脚本|bash|shell|exec/i.test(signal)) return "console";
+  if (kind === "edit" || /编辑|修改|写入|创建文件|edit|write|patch/i.test(signal)) return "file-edit-outline";
+  if (kind === "read" || /读取文件|查看文件|查阅|read_file/i.test(signal)) return "file-document-outline";
+  if (kind === "browser" || /浏览器|网页|页面|标签页|http|web/i.test(signal)) return "web";
+  if (/子任务|智能体|agent|subagent|delegate/i.test(signal)) return "robot-outline";
+  return "wrench-outline";
+}
+
 export interface MobileTraceTimelineEntry {
   id: string;
   kind: "thinking" | "tool";
+  iconName?: MobileTraceToolIconName;
   title: string;
   preview: string;
   fullText: string;
@@ -230,14 +262,18 @@ export interface MobileTraceTimelineSummary {
   showTailPlanning: boolean;
 }
 
-function clipMobilePreview(raw: string, maxChars = MOBILE_THINKING_PREVIEW_MAX_CHARS): string {
-  const singleLine = raw
+function clipMobilePreview(raw: string, streaming = false, maxChars = MOBILE_THINKING_PREVIEW_MAX_CHARS): string {
+  const stripped = raw
+    .replace(/^\s*<signature>[\s\S]*?<\/signature>\s*/gi, "")
+    .replace(/([^\s*])\*\*\*\*([^\s*])/g, "$1**\n**$2");
+  const lines = stripped
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  const compact = (singleLine ?? raw).replace(/\s+/g, " ").trim();
-  if (!compact) return "";
+    .map((l) => l.replace(/\*\*/g, "").replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim())
+    .filter((l) => l.length > 0);
+  const chosen = lines.length > 0 ? (streaming ? lines[lines.length - 1]! : lines[0]!) : "";
+  const compact = chosen.replace(/\s+/g, " ").trim();
+  if (!compact || MOBILE_THINKING_PLACEHOLDERS.has(compact)) return "";
   return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
 }
 
@@ -283,8 +319,9 @@ export function buildMobileInterleavedTraceTimeline(params: {
     entries.push({
       id: "legacy-thinking",
       kind: "thinking",
+      iconName: "head-lightbulb-outline",
       title: isThinkingRunning ? "思考中…" : "思考过程",
-      preview: clipMobilePreview(cleanThinking),
+      preview: clipMobilePreview(cleanThinking, isThinkingRunning),
       fullText: cleanThinking,
       status: isThinkingRunning ? "running" : "done",
       expandable: true,
@@ -294,14 +331,17 @@ export function buildMobileInterleavedTraceTimeline(params: {
   if (hasStructured) {
     for (const st of traceSteps) {
       if (st.kind === "thinking") {
-        const fullText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
-        const preview = clipMobilePreview((st.detail ?? "").trim() || fullText);
+        const rawBody = (st.content ?? st.detail ?? "").trim();
+        const rawTitle = formatStep(st.title);
+        const fullText = rawBody || (rawTitle && !MOBILE_THINKING_PLACEHOLDERS.has(rawTitle) ? rawTitle : "");
         const isRunning = st.status === "running";
+        const preview = clipMobilePreview((st.detail ?? "").trim() || fullText, isRunning);
         thinkingCount += 1;
         if (isRunning) hasRunningThinking = true;
         entries.push({
           id: st.id,
           kind: "thinking",
+          iconName: "head-lightbulb-outline",
           title: isRunning ? "思考中…" : "思考过程",
           preview,
           fullText,
@@ -318,8 +358,9 @@ export function buildMobileInterleavedTraceTimeline(params: {
         entries.push({
           id: st.id,
           kind: "tool",
+          iconName: classifyMobileToolIconName(label, st.kind),
           title: label,
-          preview: detail ? clipMobilePreview(detail) : "",
+          preview: detail && detail !== label ? clipMobilePreview(detail, false) : "",
           fullText: detail,
           status: st.status,
           expandable: Boolean(detail),
@@ -340,6 +381,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
       entries.push({
         id: `legacy-${idx}:${g.label}`,
         kind: "tool",
+        iconName: classifyMobileToolIconName(g.label),
         title,
         preview: "",
         fullText: "",
@@ -349,7 +391,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
     });
   }
 
-  const showTailPlanning = Boolean(isTurnActive && !runningToolTitle && !hasRunningThinking);
+  const showTailPlanning = Boolean(isTurnActive && toolLabels.length > 0 && !runningToolTitle && !hasRunningThinking);
 
   return {
     entries,

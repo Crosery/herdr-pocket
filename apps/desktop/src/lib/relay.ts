@@ -70,7 +70,8 @@ import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound"
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
-import { maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
+import { clientConfigStore } from "./config";
+import { clearLocalHostCoUpgradeEntry, maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
 import { createReadCoalescer } from "./rpcCoalesce";
 import { native, onNativeEvent } from "./native";
 import { isWindowEffectivelyHidden } from "./energyClock";
@@ -760,6 +761,7 @@ class SocketClient {
   private stuckSince = 0;
   private readonly offWake: () => void;
   private readonly offLocalHostId: () => void;
+  private readonly offClientConfig: () => void;
   private readonly onVisible = () => {
     if (document.visibilityState === "visible") this.wake("window visible");
   };
@@ -798,6 +800,19 @@ class SocketClient {
       if (this.welcomed) {
         maybeAutoUpgradeLocalHost();
       }
+    });
+    const initUpdate = clientConfigStore.get().config.update;
+    let prevEffectiveAutoInstall = Boolean(initUpdate.autoCheck && initUpdate.autoInstall);
+    this.offClientConfig = clientConfigStore.subscribe(() => {
+      if (this.closed) return;
+      const cfg = clientConfigStore.get();
+      const nowEffectiveAutoInstall = Boolean(cfg.config.update.autoCheck && cfg.config.update.autoInstall);
+      if (nowEffectiveAutoInstall && !prevEffectiveAutoInstall) {
+        const localId = localHostIdStore.get()?.trim();
+        if (localId) clearLocalHostCoUpgradeEntry(localId);
+        if (this.welcomed) maybeAutoUpgradeLocalHost();
+      }
+      prevEffectiveAutoInstall = nowEffectiveAutoInstall;
     });
   }
 
@@ -2623,6 +2638,7 @@ class SocketClient {
     if (this.directAgentsTimer) clearInterval(this.directAgentsTimer);
     this.offWake();
     this.offLocalHostId();
+    this.offClientConfig();
     if (typeof window !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisible);
       window.removeEventListener("focus", this.onFocus);
