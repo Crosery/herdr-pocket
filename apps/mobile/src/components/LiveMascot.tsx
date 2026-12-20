@@ -4,13 +4,14 @@
  * agents are doing. A long press opens the assistant.
  */
 import { useEffect, useRef, useState } from "react";
-import { AccessibilityInfo, AppState, Image, Pressable, View } from "react-native";
+import { AccessibilityInfo, AppState, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import Animated, { cancelAnimation, Easing, FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withSpring, withTiming } from "react-native-reanimated";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { Mascot, MASCOT_ANIM, type MascotMood } from "./Mascot";
+import { PocketAnimatedSticker } from "./PocketAnimatedSticker";
 
 export interface MascotCounts {
   blocked: number;
@@ -107,7 +108,15 @@ export function LiveMascot({ counts, mood, size = 64, onLongPress }: { counts: M
         <Animated.View style={body}>
           {/* Static crisp sticker at rest (0% Android WebP jank); plays animated WebP on tap burst when active. */}
           {happy && canAnimate ? (
-            <Image key={`tap-${taps}`} source={MASCOT_ANIM.tap} resizeMode="contain" style={{ width: size, height: size }} accessibilityLabel="小羊开心地挥手" />
+            <PocketAnimatedSticker
+              key={`tap-${taps}`}
+              source={MASCOT_ANIM.tap}
+              paused={!canAnimate}
+              resizeMode="contain"
+              style={{ width: size, height: size }}
+              accessible
+              accessibilityLabel="小羊开心地挥手"
+            />
           ) : (
             <Mascot mood={mood} size={size} />
           )}

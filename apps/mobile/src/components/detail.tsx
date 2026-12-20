@@ -1772,6 +1772,9 @@ export function Composer({
   const [picking, setPicking] = useState(false);
   const [extra, setExtra] = useState(false);
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
+  const v3InputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
+  const v3InputFocusedRef = useRef(false);
+  const classicInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
   const [toast, setToast] = useState<string | null>(null);
   /** The host cannot take direct typing: fall back to the one-line box. */
   const [boxOnly, setBoxOnly] = useState(false);
@@ -5487,9 +5490,17 @@ export function Composer({
                 <MaterialCommunityIcons name="plus" size={21} color={p.ink} />
               </Pressable>
               <RNTextInput
+                ref={v3InputRef}
                 value={text}
                 onChangeText={setText}
-                onFocus={bumpKeyboardShowSeq}
+                onFocus={() => {
+                  v3InputFocusedRef.current = true;
+                  bumpKeyboardShowSeq();
+                }}
+                onBlur={() => {
+                  v3InputFocusedRef.current = false;
+                }}
+                blurOnSubmit={false}
                 placeholder={!online ? "这台电脑离线了" : agent.status === "working" ? "正在忙，随心输入排队…" : "随心输入"}
                 placeholderTextColor={p.faint}
                 editable={online}
@@ -5510,69 +5521,80 @@ export function Composer({
                 }}
                 accessibilityLabel="发送给 agent 的内容"
               />
-              {!text.trim() && !pictures.length ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="打开小羊语音助理"
-                  onPress={() => router.push("/(tabs)")}
-                  style={({ pressed }) => ({
-                    width: 38,
-                    height: 38,
-                    borderRadius: 19,
-                    flexShrink: 0,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: pressed ? p.surface3 : p.surface2,
-                  })}
-                >
-                  <MaterialCommunityIcons name="microphone-outline" size={20} color={p.ink} />
-                </Pressable>
-              ) : null}
-              {showV3Stop ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="中断当前运行"
-                  disabled={stopping}
-                  onPress={stopAgent}
-                  style={({ pressed }) => ({
-                    width: 38,
-                    height: 38,
-                    borderRadius: 19,
-                    flexShrink: 0,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: pressed ? p.surface3 : p.surface2,
-                    opacity: stopping ? 0.55 : 1,
-                  })}
-                >
-                  <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.ink }} />
-                </Pressable>
-              ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    isBtwDraft
-                      ? "发送旁路提问（不打断主线）"
-                      : agent.status === "working"
-                        ? "发送（运行中将自动排队）"
-                        : "发送"
-                  }
-                  disabled={!canSendV3}
-                  onPress={send}
-                  style={({ pressed }) => ({
-                    width: 38,
-                    height: 38,
-                    borderRadius: 19,
-                    flexShrink: 0,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: !canSendV3 ? p.surface2 : pressed ? p.primaryPressed : p.primary,
-                    opacity: !canSendV3 ? 0.6 : 1,
-                  })}
-                >
-                  <MaterialCommunityIcons name="arrow-up" size={20} color={canSendV3 ? p.onPrimary : p.faint} />
-                </Pressable>
-              )}
+              {/* Stable right-hand action slot wrapper so clearing text or flipping stop/send never mutates RNTextInput's sibling tree or collapses keyboard focus. */}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                {!text.trim() && !pictures.length ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="打开小羊语音助理"
+                    onPress={() => router.push("/(tabs)")}
+                    style={({ pressed }) => ({
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      flexShrink: 0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="microphone-outline" size={20} color={p.ink} />
+                  </Pressable>
+                ) : null}
+                {showV3Stop ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="中断当前运行"
+                    disabled={stopping}
+                    onPress={stopAgent}
+                    style={({ pressed }) => ({
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      flexShrink: 0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                      opacity: stopping ? 0.55 : 1,
+                    })}
+                  >
+                    <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.ink }} />
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isBtwDraft
+                        ? "发送旁路提问（不打断主线）"
+                        : agent.status === "working"
+                          ? "发送（运行中将自动排队）"
+                          : "发送"
+                    }
+                    disabled={!canSendV3}
+                    onPress={() => {
+                      const keepFocus = v3InputRef.current?.isFocused?.() || v3InputFocusedRef.current;
+                      send();
+                      if (keepFocus) {
+                        requestAnimationFrame(() => {
+                          if (online) v3InputRef.current?.focus?.();
+                        });
+                      }
+                    }}
+                    style={({ pressed }) => ({
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      flexShrink: 0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: !canSendV3 ? p.surface2 : pressed ? p.primaryPressed : p.primary,
+                      opacity: !canSendV3 ? 0.6 : 1,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="arrow-up" size={20} color={canSendV3 ? p.onPrimary : p.faint} />
+                  </Pressable>
+                )}
+              </View>
             </View>
             {v3PlusOpen ? (
               <PocketActionSheet
@@ -5612,9 +5634,12 @@ export function Composer({
         }}
       >
         <RNTextInput
+          ref={classicInputRef}
           value={text}
           onChangeText={setText}
           onFocus={bumpKeyboardShowSeq}
+          blurOnSubmit={false}
+          submitBehavior={mode === "terminal" ? "submit" : undefined}
           placeholder={!online ? "这台电脑离线了" : mode === "chat" ? (agent.status === "working" ? "正在忙，发送会加入排队…" : agent.isShell ? "输入终端命令（如 ls、git status）…" : "回它一句（输入 / 调用命令）…") : "输入到终端，发送时带回车"}
           placeholderTextColor={p.faint}
           editable={online}

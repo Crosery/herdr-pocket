@@ -728,10 +728,10 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 }) {
   const p = usePalette();
   const draft = useAssistantDraft((s) => s.draft);
-  const isTyping = draft.trim().length > 0;
+  const hasDraft = draft.trim().length > 0;
   const mood = useMemo(
     () =>
-      isTyping
+      hasDraft
         ? deriveMobileCompanionMood({
             busy,
             busyLabel,
@@ -744,7 +744,7 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
             lastNoticeText,
           })
         : baseMood,
-    [baseMood, blockedCount, busy, busyLabel, draft, hasError, isTyping, lastConversationRole, lastConversationText, lastNoticeText],
+    [baseMood, blockedCount, busy, busyLabel, draft, hasDraft, hasError, lastConversationRole, lastConversationText, lastNoticeText],
   );
   const moodLabel = MOBILE_COMPANION_MOOD_META[mood]?.label;
 
@@ -765,7 +765,7 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
       <MobileLivingCompanion
         mood={mood}
         busy={busy}
-        isTyping={isTyping}
+        isTyping={false}
         pauseWhenIdle={false}
         size={46}
       />
@@ -2653,11 +2653,22 @@ function Composer({
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const inputFocusedRef = useRef(false);
   const empty = !value.trim();
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
+  const handlePressSend = () => {
+    const keepFocus = inputRef.current?.isFocused?.() || inputFocusedRef.current;
+    void onSend(value);
+    if (keepFocus) {
+      requestAnimationFrame(() => {
+        inputRef.current?.focus?.();
+      });
+    }
+  };
   return (
     <View
       style={{
@@ -2683,9 +2694,17 @@ function Composer({
       }}
     >
       <TextInput
+        ref={inputRef}
         value={value}
         onChangeText={onChangeText}
-        onFocus={bumpKeyboardShowSeq}
+        onFocus={() => {
+          inputFocusedRef.current = true;
+          bumpKeyboardShowSeq();
+        }}
+        onBlur={() => {
+          inputFocusedRef.current = false;
+        }}
+        blurOnSubmit={false}
         placeholder={`和${name}说点什么…`}
         placeholderTextColor={p.faint}
         multiline
@@ -2700,35 +2719,38 @@ function Composer({
         }}
         accessibilityLabel={`发给${name}的消息`}
       />
-      {busy ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          {!empty ? (
-            <SendPill
-              width={metrics.sendWidth}
-              height={metrics.actionHeight}
-              disabled={sending}
-              a11y="发送并切换指令"
-              onPress={() => void onSend(value)}
+      {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+        {busy ? (
+          <>
+            {!empty ? (
+              <SendPill
+                width={metrics.sendWidth}
+                height={metrics.actionHeight}
+                disabled={sending}
+                a11y="发送并切换指令"
+                onPress={handlePressSend}
+              />
+            ) : null}
+            <IconTile
+              icon="stop"
+              tone="danger"
+              size={metrics.actionHeight}
+              onPress={onStop}
+              a11y="停止当前回复"
             />
-          ) : null}
-          <IconTile
-            icon="stop"
-            tone="danger"
-            size={metrics.actionHeight}
-            onPress={onStop}
-            a11y="停止当前回复"
+          </>
+        ) : empty && voice && !inCall ? (
+          <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
+        ) : (
+          <SendPill
+            width={metrics.sendWidth}
+            height={metrics.actionHeight}
+            disabled={empty || sending}
+            onPress={handlePressSend}
           />
-        </View>
-      ) : empty && voice && !inCall ? (
-        <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
-      ) : (
-        <SendPill
-          width={metrics.sendWidth}
-          height={metrics.actionHeight}
-          disabled={empty || sending}
-          onPress={() => void onSend(value)}
-        />
-      )}
+        )}
+      </View>
     </View>
   );
 }

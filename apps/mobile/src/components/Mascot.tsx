@@ -8,6 +8,7 @@ import { AccessibilityInfo, AppState, Image, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
 import { usePalette } from "../theme/theme";
 import { brand } from "../theme/tokens";
+import { PocketAnimatedSticker } from "./PocketAnimatedSticker";
 import { ProductBrandAvatar } from "./ProductBrandAvatar";
 
 export type MascotMood = "default" | "hello" | "waiting" | "sleepy" | "yay";
@@ -97,9 +98,21 @@ export const BusyMascot = memo(function BusyMascot({ size = 30, paused = false }
   }, []);
 
   const animate = !paused && appActive && !reduced;
+  if (animate) {
+    return (
+      <PocketAnimatedSticker
+        source={MASCOT_ANIM.working}
+        paused={false}
+        resizeMode="contain"
+        style={{ width: size, height: size }}
+        accessible
+        accessibilityLabel="小羊在忙"
+      />
+    );
+  }
   return (
     <Image
-      source={animate ? MASCOT_ANIM.working : STICKERS.default}
+      source={STICKERS.default}
       resizeMode="contain"
       style={{ width: size, height: size }}
       accessible

@@ -982,31 +982,38 @@ export function useSmoothStreamText(
   const displayedText = effectiveLen >= targetText.length ? targetText : targetText.slice(0, effectiveLen);
   const isAnimating = shouldAnimate && effectiveLen < targetText.length;
 
+  // Effect A: Own unmount cancellation ONLY so `streaming: true -> false` with `allowDrainAfterStop: true`
+  // NEVER cancels an active draining rAF loop mid-reveal.
   useEffect(() => {
-    if (!streaming && !allowDrain) {
-      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
-      if (stateRef.current && stateRef.current.displayedLen !== targetTextRef.current.length) {
-        stateRef.current = {
-          displayedLen: targetTextRef.current.length,
-          carry: 0,
-          lastFrameMs: null,
-        };
-        setDisplayedLen(targetTextRef.current.length);
-      }
-      return;
-    }
-
     return () => {
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
     };
-  }, [allowDrain, streaming]);
+  }, []);
 
+  // Effect B: Cancel & snap to full text ONLY when animation is disabled (`!shouldAnimate`, i.e.
+  // `!streaming && !allowDrain` or `instant` / no rAF).
+  useEffect(() => {
+    if (shouldAnimate) return;
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    const fullLen = targetTextRef.current.length;
+    if (stateRef.current && stateRef.current.displayedLen !== fullLen) {
+      stateRef.current = {
+        displayedLen: fullLen,
+        carry: 0,
+        lastFrameMs: null,
+      };
+      setDisplayedLen(fullLen);
+    }
+  }, [shouldAnimate]);
+
+  // Effect C: Lazily start the rAF loop whenever `displayedLen < targetText.length` while
+  // animating or draining (`allowDrainAfterStop`), without interrupting an already-running loop.
   useEffect(() => {
     if (!shouldAnimate || !canRaf) return;
     if (!stateRef.current || stateRef.current.displayedLen >= targetText.length) return;
@@ -1049,7 +1056,7 @@ export function useSmoothStreamText(
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
-  }, [canRaf, shouldAnimate, targetText]);
+  }, [allowDrain, canRaf, shouldAnimate, streaming, targetText]);
 
   return { displayedText, isAnimating };
 }
