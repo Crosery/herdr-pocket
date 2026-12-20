@@ -8,11 +8,53 @@ import {
 } from "@herdr-pocket/protocol";
 
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
+const INLINE_MD_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
 
 export interface ProseSegment {
   kind: "text" | "anchor";
   text?: string;
   anchor?: AssistantInlineAnchor;
+}
+
+export interface InlineMarkdownRun {
+  kind: "text" | "bold" | "italic" | "code" | "link";
+  text: string;
+  href?: string;
+}
+
+/**
+ * Parses safe inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `[label](https://...)`)
+ * without inserting block elements, so prose interleaved with clickable `[[anchor:...]]` capsules
+ * stays on one natural flowing line while rendering Markdown formatting cleanly.
+ */
+export function parseInlineMarkdownRuns(input: string): InlineMarkdownRun[] {
+  if (!input) return [];
+  const runs: InlineMarkdownRun[] = [];
+  let cursor = 0;
+  INLINE_MD_TOKEN_RE.lastIndex = 0;
+  for (const m of input.matchAll(INLINE_MD_TOKEN_RE)) {
+    const idx = m.index ?? 0;
+    const raw = m[0]!;
+    if (idx > cursor) {
+      runs.push({ kind: "text", text: input.slice(cursor, idx) });
+    }
+    if (raw.startsWith("`") && raw.endsWith("`")) {
+      runs.push({ kind: "code", text: raw.slice(1, -1) });
+    } else if (raw.startsWith("**") && raw.endsWith("**")) {
+      runs.push({ kind: "bold", text: raw.slice(2, -2) });
+    } else if (raw.startsWith("*") && raw.endsWith("*")) {
+      runs.push({ kind: "italic", text: raw.slice(1, -1) });
+    } else if (m[2] && m[3]) {
+      runs.push({ kind: "link", text: m[2], href: m[3] });
+    } else {
+      runs.push({ kind: "text", text: raw });
+    }
+    cursor = idx + raw.length;
+  }
+  if (cursor < input.length) {
+    runs.push({ kind: "text", text: input.slice(cursor) });
+  }
+  return runs;
 }
 
 /**
@@ -48,16 +90,14 @@ export function anchorStatusLabel(status: AssistantAnchorStatus): string {
 
 /**
  * Splits prose containing optional `[[anchor:<id>]]` placeholders into ordered text & anchor
- * segments while collecting any anchors not explicitly referenced in text so none are dropped.
+ * segments while cleanly stripping any unknown/orphaned `[[anchor:...]]` placeholders and
+ * collecting any anchors not explicitly referenced in text so none are dropped.
  */
 export function splitProseWithAnchors(
   text: string,
   anchors?: readonly AssistantInlineAnchor[],
 ): { segments: ProseSegment[]; unreferencedAnchors: AssistantInlineAnchor[] } {
   const list = anchors ?? [];
-  if (list.length === 0) {
-    return { segments: text ? [{ kind: "text", text }] : [], unreferencedAnchors: [] };
-  }
   const byId = new Map(list.map((a) => [a.id, a]));
   const used = new Set<string>();
   const segments: ProseSegment[] = [];
@@ -67,13 +107,15 @@ export function splitProseWithAnchors(
   for (const m of text.matchAll(ANCHOR_TOKEN_RE)) {
     const idx = m.index ?? 0;
     const id = m[1]!.trim();
-    const anchor = byId.get(id);
-    if (!anchor) continue;
     if (idx > cursor) {
       segments.push({ kind: "text", text: text.slice(cursor, idx) });
     }
-    segments.push({ kind: "anchor", anchor });
-    used.add(id);
+    const anchor = byId.get(id);
+    if (anchor) {
+      segments.push({ kind: "anchor", anchor });
+      used.add(id);
+    }
+    // Always advance past the token so unknown `[[anchor:ghost_id]]` placeholders are cleanly stripped.
     cursor = idx + m[0].length;
   }
   if (cursor < text.length) {

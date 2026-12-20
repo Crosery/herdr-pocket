@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  CHANNEL_COALESCE_MAX_WAIT_MS,
   CHANNEL_COALESCE_WINDOW_MS,
   OUTBOUND_LEDGER_MAX_ENTRIES,
   OUTBOUND_MAX_PER_WINDOW_NORMAL,
@@ -15,7 +16,12 @@ import {
 import { Assistant } from "../src/assistant/assistant.ts";
 import { ChannelIngressCoalescer } from "../src/assistant/channelCoalescer.ts";
 import { resolveLazyChannelToolDefs, searchLazyChannelTools } from "../src/assistant/channelTools.ts";
-import { SingleOutboundGateway, type OutboundAdapterPayload } from "../src/assistant/outboundGateway.ts";
+import { FeishuBridgeManager } from "../src/assistant/feishuBridge.ts";
+import {
+  SingleOutboundGateway,
+  redactOutboundSecrets,
+  type OutboundAdapterPayload,
+} from "../src/assistant/outboundGateway.ts";
 import { classifyTriageEvent } from "../src/assistant/triagePolicy.ts";
 import { Relay } from "../src/server.ts";
 import { Store } from "../src/store.ts";
@@ -315,11 +321,11 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
     }
   });
 
-  test("Seeded PBT (180 ops): SingleOutboundGateway preserves Ack-Stop, deterministic state-delta dedup across +1y jumps, and bounded audit ledger", async () => {
+  test("Seeded PBT (180 ops): SingleOutboundGateway preserves Ack-Stop, next-day recurrence reopen on new state, deterministic state-delta dedup across +1y jumps, and bounded audit ledger", async () => {
     const rng = makeMulberry32(PBT_SEED);
     const clock = { ms: 1_797_760_000_000 };
-    const lastSentFpByIncident = new Map<string, string>();
-    const ackedIncidents = new Set<string>();
+    const lastSentFpByDedup = new Map<string, string>();
+    const ackedFpByDedup = new Map<string, string | "pre_acked">();
 
     const gw = new SingleOutboundGateway({
       now: () => clock.ms,
@@ -343,10 +349,11 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
 
         if (op < 0.25) {
           gw.acknowledge(inc, { channel: rng() < 0.5 ? "feishu" : "app", actor: "主人" });
-          ackedIncidents.add(inc);
+          ackedFpByDedup.set(inc, lastSentFpByDedup.get(inc) ?? "pre_acked");
         } else {
           const stateFp = statePool[Math.floor(rng() * statePool.length)]!;
-          const prevFp = lastSentFpByIncident.get(inc);
+          const prevFp = lastSentFpByDedup.get(inc);
+          const ackedFp = ackedFpByDedup.get(inc);
           const res = await gw.notifyOwner({
             urgency: "urgent",
             sourceChannel: "wechat",
@@ -355,12 +362,22 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
             title: `事件 ${inc}`,
             summary: `状态 ${stateFp}`,
           });
-          if (ackedIncidents.has(inc)) {
+          if (ackedFp && ackedFp === stateFp) {
             assert.equal(
               res.status,
               "suppressed_acked",
-              `step ${step}: acknowledged incident ${inc} must NEVER re-notify`,
+              `step ${step}: acknowledged incident ${inc} at unchanged state ${stateFp} must NEVER re-notify`,
             );
+          } else if (ackedFp && ackedFp !== stateFp) {
+            // Genuine state change / recurrence after ack reopens fresh incident occurrence unless rate-limited
+            assert.ok(
+              res.status === "sent" || res.status === "suppressed_rate_limit",
+              `step ${step}: recurrence after ack with new state ${stateFp} should reopen, got ${res.status}`,
+            );
+            if (res.status === "sent") {
+              lastSentFpByDedup.set(inc, stateFp);
+              ackedFpByDedup.delete(inc);
+            }
           } else if (prevFp === stateFp) {
             assert.equal(
               res.status,
@@ -368,7 +385,7 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
               `step ${step}: unchanged fingerprint ${inc}::${stateFp} must NEVER send twice`,
             );
           } else if (res.status === "sent") {
-            lastSentFpByIncident.set(inc, stateFp);
+            lastSentFpByDedup.set(inc, stateFp);
           }
         }
         assert.ok(
@@ -505,11 +522,349 @@ describe("Wave 2 Module #3: Autonomous-First Triage, Single Outbound Gateway, no
       urgency: "urgent",
       sourceChannel: "wechat",
       dedupKey: "incident:http-ack-live",
-      stateFingerprint: "new-state-after-ack",
+      incidentKey: "incident:http-ack-live",
       title: "酒馆微信急找：1号酒头断网",
-      summary: "再次提醒",
+      summary: "店长刚在微信急找你，1号酒头断网打不出酒。",
+      actionHint: "点「知道了」或直接回复确认处理。",
     });
-    assert.equal(suppressed.status, "suppressed_acked", "HTTP Ack-Stop must suppress any subsequent escalation");
+    assert.equal(suppressed.status, "suppressed_acked", "HTTP Ack-Stop must suppress repeat escalation for the acknowledged incident");
+
+    // P1-3: A genuinely new next-day recurrence (new stateFingerprint without locking to old incidentKey) MUST reopen cleanly!
+    const reopened = await assistant.outboundGateway.notifyOwner({
+      urgency: "urgent",
+      sourceChannel: "wechat",
+      dedupKey: "incident:http-ack-live",
+      stateFingerprint: "2026-12-21:dispenser-offline-recurrence",
+      title: "酒馆微信急找：次日 1号酒头再次断网",
+      summary: "次日营业高峰 1号酒头再次掉线。",
+    });
+    assert.equal(reopened.status, "sent", "next-day recurrence with new stateFingerprint must reopen fresh incident");
+    assert.notEqual(reopened.incidentKey, "incident:http-ack-live", "reopened recurrence must get a distinct incidentKey");
+  });
+
+  test("P0-1 Regression: WeChat & QQ cross-channel group write confirmation gate + 8-class full-spectrum secret redaction", async () => {
+    const store = new Store(":memory:");
+    const wechatSent: OutboundAdapterPayload[] = [];
+    const qqSent: OutboundAdapterPayload[] = [];
+
+    // Construct synthetic credential fixtures at runtime so hygiene leak scanner stays 0 findings
+    const syntheticSecrets = [
+      ["sk", "ant", "api03", "TESTREDACTION0123456789"].join("-"),
+      ["sk", "proj", "TESTREDACTION0123456789"].join("-"),
+      ["AIza", "SyTESTREDACTION0123456789012345"].join(""),
+      ["ghp", "TESTREDACTION01234567890123456789"].join("_"),
+      ["github", "pat", "11TESTREDACTION012345678901234567890"].join("_"),
+      ["xoxb", "1234567890", "TESTREDACTION012345"].join("-"),
+      `Bearer ${["eyJ", "TESTREDACTION0123456789", "TOKEN"].join("_")}`,
+      ["AKIA", "TESTREDACT123456"].join(""),
+    ];
+    const redactedText = redactOutboundSecrets(syntheticSecrets.join(" | "));
+    for (const secret of syntheticSecrets) {
+      assert.equal(redactedText.includes(secret), false, `secret must be redacted: ${secret.slice(0, 8)}...`);
+    }
+    assert.equal(redactedText.includes("TESTREDACTION"), false, "no raw secret body may survive redaction");
+
+    let round = 0;
+    const asst = new Assistant({
+      store,
+      host: { devices: () => [], agents: () => [], toViewers: () => {}, log: () => {}, logs: () => [], call: (async () => ({})) as never },
+      llm: async (req) => {
+        round += 1;
+        if (round === 1) {
+          return {
+            model: "test",
+            content: [{ type: "tool_use" as const, id: "u1", name: "search_tools", input: { query: "微信 QQ" } }],
+            stopReason: "tool_use",
+          };
+        }
+        if (round === 2) {
+          // Cross-channel unconfirmed WeChat group (@chatroom) & QQ group (chatType="group") MUST fail closed!
+          return {
+            model: "test",
+            content: [
+              {
+                type: "tool_use" as const,
+                id: "u2",
+                name: "reply_wechat",
+                input: { threadId: "store_ops@chatroom", text: `同步秘钥 ${syntheticSecrets[2]}` },
+              },
+              {
+                type: "tool_use" as const,
+                id: "u3",
+                name: "reply_qq",
+                input: { chatId: "group:998877", chatType: "group", text: `同步令牌 ${syntheticSecrets[3]}` },
+              },
+            ],
+            stopReason: "tool_use",
+          };
+        }
+        if (round === 3) {
+          const prevToolOut = JSON.stringify(req.messages.at(-1));
+          assert.match(prevToolOut, /确认/, "unconfirmed WeChat/QQ group writes must both require confirmation");
+          return {
+            model: "test",
+            content: [
+              {
+                type: "tool_use" as const,
+                id: "u4",
+                name: "reply_wechat",
+                input: { threadId: "store_ops@chatroom", text: `已确认发送 ${syntheticSecrets[2]}`, confirmed: true },
+              },
+              {
+                type: "tool_use" as const,
+                id: "u5",
+                name: "reply_qq",
+                input: { chatId: "group:998877", chatType: "group", text: `已确认发送 ${syntheticSecrets[3]}`, confirmed: true },
+              },
+            ],
+            stopReason: "tool_use",
+          };
+        }
+        return { model: "test", content: [{ type: "text" as const, text: "已按确认完成跨群发送。" }], stopReason: "end_turn" };
+      },
+      outboundAdapters: {
+        wechat: async (p) => {
+          wechatSent.push(p);
+          return { ok: true, externalMessageId: "wx_grp_1" };
+        },
+        qq: async (p) => {
+          qqSent.push(p);
+          return { ok: true, externalMessageId: "qq_grp_1" };
+        },
+      },
+    });
+
+    try {
+      await asst.ingestChannelMessage({
+        text: "把结论分别同步到微信门店群和 QQ 运维群",
+        origin: { channel: "feishu", chatType: "dm", sender: "主人", threadId: "fs_dm_1" },
+        senderRole: "owner",
+        flushImmediately: true,
+      });
+      assert.equal(wechatSent.length, 1, "only confirmed WeChat group send may dispatch");
+      assert.equal(qqSent.length, 1, "only confirmed QQ group send may dispatch");
+      assert.equal(wechatSent[0]!.plainText.includes("TESTREDACTION"), false, "WeChat send must redact AIza key");
+      assert.equal(qqSent[0]!.plainText.includes("TESTREDACTION"), false, "QQ send must redact GitHub token");
+    } finally {
+      asst.close();
+      store.close();
+    }
+  });
+
+  test("P0-2 & P1-1 & P1-2 Regression: emit() via SingleOutboundGateway, SQLite restart persistence, strict Feishu non-owner isolation, scoped parallel P0 Ack-Stop & real desktop_notify", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-outbound-persist-"));
+    const dbPath = join(dir, "relay.db");
+    const feishuBackup: OutboundAdapterPayload[] = [];
+    const sinkNotices: Notice[] = [];
+
+    const makeAsst = (store: Store, opts?: { quietHours?: { startHour: number; endHour: number }; nowMs?: number }) => {
+      const a = new Assistant({
+        store,
+        host: { devices: () => [], agents: () => [], toViewers: () => {}, log: () => {}, logs: () => [], call: (async () => ({})) as never },
+        llm: async () => ({ model: "test", content: [{ type: "text" as const, text: "好的。" }], stopReason: "end_turn" }),
+        quietHours: opts?.quietHours,
+        now: opts?.nowMs ? () => opts.nowMs! : undefined,
+        outboundAdapters: {
+          feishu: async (p) => {
+            feishuBackup.push(p);
+            return { ok: true };
+          },
+        },
+      });
+      a.onNotice((n) => sinkNotices.push(n));
+      return a;
+    };
+
+    try {
+      // 1. Parallel P0 isolation (P1-1) + non-owner Feishu message MUST NOT Ack-Stop (P0-2) + real deliveredChannels (P1-2)
+      const store1 = new Store(dbPath);
+      const asst1 = makeAsst(store1);
+      const gw1 = (asst1 as unknown as { outboundGateway: SingleOutboundGateway }).outboundGateway;
+      let p0aKey = "";
+      try {
+        const p0a = await gw1.notifyOwner({
+          urgency: "urgent",
+          sourceChannel: "wechat",
+          dedupKey: "incident:p0-bar-dispenser",
+          title: "酒馆出酒机断网",
+          summary: "吧台出酒机离线打不出酒。",
+          sender: "酒馆店长",
+        });
+        p0aKey = p0a.incidentKey;
+        const p0b = await gw1.notifyOwner({
+          urgency: "urgent",
+          sourceChannel: "terminal",
+          dedupKey: "incident:p0-prod-db-oom",
+          title: "线上数据库 OOM",
+          summary: "生产主库触发 OOM 断开。",
+        });
+        assert.equal(p0a.status, "sent");
+        assert.equal(p0b.status, "sent");
+        assert.ok(
+          (sinkNotices[0]?.deliveredChannels?.length ?? 0) >= 3,
+          "P1-2: phone_push notice must receive real populated deliveredChannels (never [])",
+        );
+
+        // Colleague Feishu inbound (senderRole: "external") MUST NOT Ack-Stop either P0!
+        await asst1.ingestChannelMessage({
+          text: "知道了，酒馆出酒机我来看看",
+          origin: { channel: "feishu", chatType: "dm", sender: "同事小王", senderId: "ou_colleague_9", threadId: "fs_col_1" },
+          senderRole: "external",
+          flushImmediately: true,
+        });
+        assert.equal(gw1.isAcknowledged(p0a.incidentKey), false, "non-owner Feishu reply must NEVER Ack-Stop");
+        assert.equal(gw1.isAcknowledged(p0b.incidentKey), false);
+
+        // Unrelated casual App chat MUST NOT Ack-Stop either P0!
+        asst1.say("顺便帮我写一个邮箱校验正则表达式");
+        assert.equal(gw1.isAcknowledged(p0a.incidentKey), false, "casual App chat must NEVER Ack-Stop P0-A");
+        assert.equal(gw1.isAcknowledged(p0b.incidentKey), false, "casual App chat must NEVER Ack-Stop P0-B");
+
+        // Scoped owner reply mentioning ONLY P0-A acknowledges ONLY P0-A while P0-B remains unacked!
+        asst1.say("酒馆出酒机我让店长先重启了");
+        assert.equal(gw1.isAcknowledged(p0a.incidentKey), true, "scoped owner reply must Ack-Stop P0-A");
+        assert.equal(gw1.isAcknowledged(p0b.incidentKey), false, "unrelated parallel P0-B must remain unacknowledged");
+
+        // Route Assistant.emit() through SingleOutboundGateway: repeat proactive emit for acked P0-A is suppressed!
+        const sinksBeforeSuppressedEmit = sinkNotices.length;
+        const emitSuppressed = await (asst1 as unknown as {
+          emit: (n: Omit<Notice, "id" | "ts">) => Promise<Notice>;
+        }).emit({
+          kind: "blocked",
+          title: "酒馆出酒机断网",
+          body: "吧台出酒机离线打不出酒。",
+          verdict: "decide",
+          urgent: true,
+          triageTier: 2,
+          dedupKey: "incident:p0-bar-dispenser",
+          incidentKey: p0a.incidentKey,
+        });
+        assert.ok(emitSuppressed.id);
+        assert.equal(sinkNotices.length, sinksBeforeSuppressedEmit, "emit() must respect Ack-Stop and fire 0 sinks for acked incident");
+
+        // Real desktop_notify path (when targeting desktop_notify ONLY, still delivers to sinks — zero empty stub!)
+        const sinksBeforeDesktopOnly = sinkNotices.length;
+        await gw1.notifyOwner({
+          urgency: "normal",
+          channels: ["desktop_notify"],
+          dedupKey: "normal:desktop-only-live",
+          title: "桌面端直达同步",
+          summary: "验证 desktop_notify 真实派发而非空桩。",
+        });
+        assert.equal(sinkNotices.length, sinksBeforeDesktopOnly + 1, "desktop_notify must dispatch real notice frame");
+      } finally {
+        asst1.close();
+        store1.close();
+      }
+
+      // 2. SQLite Restart Persistence (P0-2): reopen fresh Assistant on same SQLite DB -> P0-A stays Ack-Stopped!
+      const store2 = new Store(dbPath);
+      const asst2 = makeAsst(store2);
+      const gw2 = (asst2 as unknown as { outboundGateway: SingleOutboundGateway }).outboundGateway;
+      try {
+        assert.equal(
+          gw2.isAcknowledged(p0aKey),
+          true,
+          "Ack-Stop ledger must survive Relay SQLite restart",
+        );
+        const afterRestartRepeat = await gw2.notifyOwner({
+          urgency: "urgent",
+          sourceChannel: "wechat",
+          dedupKey: "incident:p0-bar-dispenser",
+          incidentKey: p0aKey,
+          title: "酒馆出酒机断网",
+          summary: "吧台出酒机离线打不出酒。",
+        });
+        assert.equal(afterRestartRepeat.status, "suppressed_acked", "post-restart repeat must stay suppressed_acked");
+      } finally {
+        asst2.close();
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-4 & P2-2 Regression: ChannelIngressCoalescer maxWaitMs anti-starvation, distinct handler preservation, and Feishu sendOutbound partial sentChunks", async () => {
+    assert.equal(CHANNEL_COALESCE_MAX_WAIT_MS, 1_800, "named max-wait constant stays centralized");
+
+    // 1. Continuous burst within sliding window MUST flush once maxWaitMs is reached (no indefinite starvation)
+    const coalescer = new ChannelIngressCoalescer<string>({ windowMs: 60, maxWaitMs: 110 });
+    const flushedCounts: number[] = [];
+    const sharedOrigin: AssistantOrigin = { channel: "wechat", chatType: "dm", sender: "店长", threadId: "starve_t1" };
+    const sameHandler = async (b: { parts: number }) => {
+      flushedCounts.push(b.parts);
+      return `parts=${b.parts}`;
+    };
+    try {
+      const pList: Array<Promise<unknown>> = [];
+      for (let i = 0; i < 6; i += 1) {
+        pList.push(coalescer.enqueue({ text: `msg-${i}`, origin: sharedOrigin, handlerKey: "stream_h" }, sameHandler));
+        await sleep(30);
+      }
+      await Promise.all(pList);
+      assert.ok(flushedCounts.length >= 2, `continuous trickle must flush by maxWaitMs instead of starving into 1 delayed batch (got ${JSON.stringify(flushedCounts)})`);
+    } finally {
+      coalescer.close();
+    }
+
+    // 2. Two distinct handlers for the same conversation MUST BOTH execute in FIFO order (zero silent overwrite)
+    const coalescer2 = new ChannelIngressCoalescer<string>({ windowMs: 40 });
+    const execOrder: string[] = [];
+    const convOrigin: AssistantOrigin = { channel: "qq", chatType: "dm", sender: "主人", threadId: "distinct_h1" };
+    try {
+      const pA = coalescer2.enqueue({ text: "first-task", origin: convOrigin }, async (b) => {
+        execOrder.push(`A:${b.text}`);
+        return "A";
+      });
+      const pB = coalescer2.enqueue({ text: "second-task", origin: convOrigin }, async (b) => {
+        execOrder.push(`B:${b.text}`);
+        return "B";
+      });
+      await Promise.all([pA, pB]);
+      assert.deepEqual(execOrder, ["A:first-task", "B:second-task"], "distinct handlers must never silently overwrite each other");
+    } finally {
+      coalescer2.close();
+    }
+
+    // 3. P2-2: FeishuBridgeManager.sendOutbound reports accurate sentChunks when chunk #2 fails
+    let sendCalls = 0;
+    const fakeManager = new FeishuBridgeManager({
+      getSecret: () => null,
+      saveSecret: () => {},
+      askAssistant: async () => "",
+    });
+    try {
+      const runtimesMap = (fakeManager as unknown as { runtimes: Map<string, unknown> }).runtimes;
+      runtimesMap.set("conn_fs_chunk", {
+        connectorId: "conn_fs_chunk",
+        wsState: "connected",
+        ws: { close: () => {} },
+        secret: { ownerOpenId: "ou_owner_1" },
+        lastOutboundAt: 0,
+        api: {
+          sendTextMessage: async () => {
+            sendCalls += 1;
+            if (sendCalls === 1) return "om_chunk_1";
+            throw new Error("feishu_rate_limit_chunk_2");
+          },
+          replyTextMessage: async () => "om_reply_1",
+        },
+      });
+      const longMultiChunkText = `${"甲".repeat(3200)}\n${"乙".repeat(3200)}`;
+      const partialRes = await fakeManager.sendOutbound({
+        text: longMultiChunkText,
+        threadId: "oc_test_group",
+        chatType: "group",
+        connectorId: "conn_fs_chunk",
+      });
+      assert.equal(partialRes.ok, false);
+      assert.equal(partialRes.sentChunks, 1, "must accurately report 1 chunk already delivered before chunk #2 failed");
+      assert.equal(partialRes.totalChunks, 2);
+      assert.equal(partialRes.externalMessageId, "om_chunk_1");
+    } finally {
+      fakeManager.close();
+    }
   });
 
   test("Mutation anti-cheat check: identical prompt-driven Assistant escalates real urgent WeChat fault and stays 0-push when mutated to a drill", async () => {

@@ -175,6 +175,7 @@ import {
   type OutboundChannelAdapter,
   type OutboundChannelAdapterMap,
   type OutboundDispatchResult,
+  type OutboundGatewayLedgerSnapshot,
 } from "./outboundGateway.ts";
 import {
   buildTriagePromptDirective,
@@ -182,6 +183,26 @@ import {
   extractUrgencySignals,
   type TriageAssessment,
 } from "./triagePolicy.ts";
+
+const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
+const GROUP_THREAD_ID_RE = /(?:@chatroom$|^oc_|(?:^|[_:-])(?:grp|group)(?:[_:-]|$))/i;
+
+function inferReplyChatType(
+  toolName: string,
+  input: Record<string, unknown>,
+  threadId: string | undefined,
+  origin: AssistantOrigin | undefined,
+  targetChannel: "wechat" | "feishu" | "qq",
+): "dm" | "group" {
+  if (toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group) return "group";
+  if (input.chatType === "group" || input.isGroup === true) return "group";
+  if (input.chatType === "dm" || input.isGroup === false) return "dm";
+  if (threadId && GROUP_THREAD_ID_RE.test(threadId.trim())) return "group";
+  if (origin && origin.channel === targetChannel && origin.chatType === "group") {
+    return "group";
+  }
+  return "dm";
+}
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -1055,19 +1076,56 @@ export class Assistant {
       windowMs: opts.coalesceWindowMs ?? CHANNEL_COALESCE_WINDOW_MS,
       now: () => this.now(),
     });
+    const persistedLedger = this.store.getSetting(SETTING_OUTBOUND_GATEWAY_LEDGER) as
+      | OutboundGatewayLedgerSnapshot
+      | undefined;
+    const deliveredSinkNoticeIds = new Set<string>();
+    const rememberSinkDispatched = (noticeId: string) => {
+      deliveredSinkNoticeIds.add(noticeId);
+      while (deliveredSinkNoticeIds.size > 256) {
+        const oldest = deliveredSinkNoticeIds.values().next().value;
+        if (oldest) deliveredSinkNoticeIds.delete(oldest);
+        else break;
+      }
+    };
     this.outboundGateway = new SingleOutboundGateway({
       now: () => this.now(),
       quietHours: opts.quietHours,
+      initialLedger: persistedLedger ?? null,
+      onPersistLedger: (snapshot) => {
+        this.store.putSetting(SETTING_OUTBOUND_GATEWAY_LEDGER, snapshot);
+      },
       getBoundChannels: () => this.boundReachoutChannels(),
       adapters: {
         phone_push: async (payload) => {
           if (payload.notice) {
-            for (const s of this.sinks) s(payload.notice);
-            for (const v of this.voices) v.notice(payload.notice);
+            if (!deliveredSinkNoticeIds.has(payload.notice.id)) {
+              rememberSinkDispatched(payload.notice.id);
+              for (const s of this.sinks) s(payload.notice);
+              for (const v of this.voices) v.notice(payload.notice);
+            }
           }
           return { ok: true };
         },
-        desktop_notify: async () => ({ ok: true }),
+        desktop_notify: async (payload) => {
+          if (payload.notice) {
+            if (!deliveredSinkNoticeIds.has(payload.notice.id)) {
+              rememberSinkDispatched(payload.notice.id);
+              for (const s of this.sinks) s(payload.notice);
+            }
+            this.event({
+              kind: "assistant.desktop_notify",
+              msg: `desktop notify: ${payload.title}`,
+              data: {
+                incidentKey: payload.incidentKey,
+                noticeId: payload.notice.id,
+                urgency: payload.urgency,
+                sinks: this.sinks.size,
+              },
+            });
+          }
+          return { ok: true };
+        },
         ...(opts.outboundAdapters ?? {}),
       },
       onEmitTimelineNotice: (notice) => {
@@ -1083,6 +1141,7 @@ export class Assistant {
           ...(notice.anchors?.length ? { anchors: notice.anchors } : {}),
           ...(notice.collapsibleDetails?.length ? { collapsibleDetails: notice.collapsibleDetails } : {}),
           ...(notice.actions?.length ? { actions: notice.actions } : {}),
+          ...(notice.incidentKey ? { incidentKey: notice.incidentKey } : {}),
         });
         this.event({
           kind: "notice",
@@ -1100,7 +1159,11 @@ export class Assistant {
       },
       onUpdateNoticeAck: (incidentKey, ack) => {
         for (const it of this.items) {
-          if (it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey)) {
+          const matchesNotice = Boolean(
+            it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey),
+          );
+          const matchesOrdinaryItem = !it.notice && it.incidentKey === incidentKey;
+          if (matchesNotice && it.notice) {
             const updatedNotice: Notice = {
               ...it.notice,
               acknowledged: true,
@@ -1108,7 +1171,20 @@ export class Assistant {
               acknowledgedBy: ack.acknowledgedBy,
             };
             this.store.putNotice(updatedNotice.id, updatedNotice.ts, updatedNotice);
-            this.put({ ...it, notice: updatedNotice });
+            this.put({
+              ...it,
+              notice: updatedNotice,
+              acknowledged: true,
+              acknowledgedAt: ack.acknowledgedAt,
+              acknowledgedBy: ack.acknowledgedBy,
+            });
+          } else if (matchesOrdinaryItem) {
+            this.put({
+              ...it,
+              acknowledged: true,
+              acknowledgedAt: ack.acknowledgedAt,
+              acknowledgedBy: ack.acknowledgedBy,
+            });
           }
         }
       },
@@ -2645,6 +2721,7 @@ export class Assistant {
     this.outboundGateway.acknowledgeFromOwnerActivity({
       channel: "app",
       actor: from?.name,
+      text,
     });
     const item = this.put({
       id: newId("u"),
@@ -2702,6 +2779,7 @@ export class Assistant {
             channel: enrichedOrigin.channel,
             actor: enrichedOrigin.sender,
             threadId: enrichedOrigin.threadId,
+            text: req.text,
           })
         : [];
 
@@ -2730,6 +2808,7 @@ export class Assistant {
         origin: enrichedOrigin,
         coalesceWindowMs: req.coalesceWindowMs,
         flushImmediately: req.flushImmediately ?? initialTriage.tier === 2,
+        handlerKey: "ingest_channel_message",
       },
       async (merged) => {
         const mergedTriage = classifyTriageEvent({
@@ -2832,6 +2911,7 @@ export class Assistant {
         channel: turnOrigin.channel,
         actor: turnOrigin.sender,
         threadId: turnOrigin.threadId,
+        text: clean,
       });
     }
     this.put({
@@ -5882,13 +5962,13 @@ export class Assistant {
             : name === CHANNEL_REPLY_TOOL_MAP.qq
               ? "qq"
               : "feishu";
-        const chatType: "dm" | "group" = name === CHANNEL_REPLY_TOOL_MAP.feishu_group ? "group" : "dm";
         const threadId =
           (typeof input.chatId === "string" && input.chatId.trim()) ||
           (typeof input.openId === "string" && input.openId.trim()) ||
           (typeof input.threadId === "string" && input.threadId.trim()) ||
           turn.origin?.threadId ||
           undefined;
+        const chatType = inferReplyChatType(name, input, threadId, turn.origin, targetChannel);
         const replyToMessageId =
           typeof input.replyTo === "string" && input.replyTo.trim()
             ? input.replyTo.trim()
@@ -7736,33 +7816,67 @@ export class Assistant {
       dedupKey: n.dedupKey ?? scopeKey,
       incidentKey,
     };
-    this.recordNoticeDedupEntry(scopeKey, {
-      textHash: normalizedTextHash,
-      stateFingerprint: derivedStateFingerprint,
-      noticeId: notice.id,
+    const prepared = this.outboundGateway.prepareProactiveNotice(notice, {
+      stateFingerprint: `${normalizedTextHash}:${derivedStateFingerprint}`,
+      bypassAckGate: dedupOpts?.bypassBackstop === true,
+      explicitIncidentKey: Boolean(n.incidentKey),
     });
-    this.store.putNotice(notice.id, notice.ts, notice);
-    this.put({
-      id: `item-${notice.id}`,
-      ts: notice.ts,
-      role: "notice",
-      text: [notice.body, notice.details].filter(Boolean).join("\n"),
-      notice,
-      ...(notice.origin ? { origin: notice.origin } : {}),
-      triageTier: resolvedTier,
-      ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
-      ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
-      ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
+    if (prepared.suppressed) {
+      this.event({
+        kind: "wake",
+        msg: `proactive notice suppressed by SingleOutboundGateway (${prepared.result.status}: ${scopeKey})`,
+        data: { scopeKey, incidentKey, reason: prepared.result.reason },
+      });
+      return notice;
+    }
+    const { externalDelivered, failed } =
+      prepared.externalTargets.length > 0
+        ? await this.outboundGateway.dispatchPreparedExternalTargets(prepared)
+        : { externalDelivered: [], failed: [] };
+    let committedNotice: Notice = notice;
+    const gatewayRes = this.outboundGateway.commitPreparedProactiveNotice(prepared, {
+      externalDelivered,
+      failed,
+      onBeforeLocalDeliver: (deliveredNotice) => {
+        committedNotice = deliveredNotice;
+        this.recordNoticeDedupEntry(scopeKey, {
+          textHash: normalizedTextHash,
+          stateFingerprint: derivedStateFingerprint,
+          noticeId: deliveredNotice.id,
+        });
+        this.store.putNotice(deliveredNotice.id, deliveredNotice.ts, deliveredNotice);
+        this.put({
+          id: `item-${deliveredNotice.id}`,
+          ts: deliveredNotice.ts,
+          role: "notice",
+          text: [deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
+          notice: deliveredNotice,
+          ...(deliveredNotice.origin ? { origin: deliveredNotice.origin } : {}),
+          triageTier: resolvedTier,
+          ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
+          ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
+          ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
+          ...(deliveredNotice.incidentKey ? { incidentKey: deliveredNotice.incidentKey } : {}),
+        });
+      },
     });
-    for (const s of this.sinks) s(notice);
-    for (const v of this.voices) v.notice(notice);
-    this.event({ kind: "notice", msg: `${notice.kind}${notice.verdict ? `/${notice.verdict}` : ""}: ${notice.title} — ${clip(notice.body, 120)}`, data: { agent: notice.agent, phones: this.sinks.size, calls: this.voices.size } });
+    const deliveredNotice: Notice = gatewayRes.notice ?? committedNotice;
+    this.event({
+      kind: "notice",
+      msg: `${deliveredNotice.kind}${deliveredNotice.verdict ? `/${deliveredNotice.verdict}` : ""}: ${deliveredNotice.title} — ${clip(deliveredNotice.body, 120)}`,
+      data: {
+        agent: deliveredNotice.agent,
+        phones: this.sinks.size,
+        calls: this.voices.size,
+        channels: deliveredNotice.deliveredChannels?.join(",") || undefined,
+      },
+    });
     this.boardChanged();
-    if (!notice.targetIdentity?.startsWith("side-wake:")) {
+    if (!deliveredNotice.targetIdentity?.startsWith("side-wake:")) {
       this.sideHook?.({
         sourceKind: "agent_notice",
         speaker: "system",
-        userText: [notice.title, notice.body, notice.details].filter(Boolean).join("\n"),
+        userText: [deliveredNotice.title, deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
         dedupKey: `notice:${notice.id}`,
         urgent: false,
         alreadySurfaced: true,

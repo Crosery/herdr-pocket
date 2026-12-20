@@ -584,7 +584,7 @@ export class Relay {
             channelLabel: req.channelLabel,
             direction: "inbound",
           },
-          senderRole: "owner",
+          senderRole: req.isOwner === true ? "owner" : "external",
           isMentioned: true,
         });
         return res.reply;

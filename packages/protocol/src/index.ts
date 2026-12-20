@@ -4901,6 +4901,14 @@ export interface AssistantItem {
   collapsibleDetails?: AssistantCollapsibleDetail[];
   /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
   actions?: AssistantInlineAction[];
+  /** Optional incident key linking an ordinary assistant item to Ack-Stop state synchronization. */
+  incidentKey?: string;
+  /** True once the owner has acknowledged this item's incident via Ack-Stop. */
+  acknowledged?: boolean;
+  /** Epoch ms when Ack-Stop was recorded on this item. */
+  acknowledgedAt?: number;
+  /** Human-readable channel/actor label that acknowledged this item. */
+  acknowledgedBy?: string;
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
   /** Live or settled model thinking / reasoning trace for expandable inspection. */

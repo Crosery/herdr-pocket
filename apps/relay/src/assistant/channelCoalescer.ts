@@ -8,6 +8,7 @@
 import {
   CHANNEL_COALESCE_MAX_CHARS,
   CHANNEL_COALESCE_MAX_PARTS,
+  CHANNEL_COALESCE_MAX_WAIT_MS,
   CHANNEL_COALESCE_WINDOW_MS,
   OUTBOUND_LEDGER_MAX_ENTRIES,
   type AssistantOrigin,
@@ -20,6 +21,8 @@ export interface CoalesceInboundItem {
   coalesceWindowMs?: number;
   /** Flush immediately when an urgent single message should not wait for trailing fragments. */
   flushImmediately?: boolean;
+  /** Logical handler identity allowing closures from the same ingress pipeline to coalesce safely. */
+  handlerKey?: string;
 }
 
 export interface CoalescedBatch<T = string> {
@@ -33,6 +36,7 @@ export interface CoalescedBatch<T = string> {
 
 interface PendingBucket<T> {
   conversationKey: string;
+  firstEnqueuedAt: number;
   items: CoalesceInboundItem[];
   timer: ReturnType<typeof setTimeout> | null;
   waiters: Array<{
@@ -40,6 +44,7 @@ interface PendingBucket<T> {
     reject: (err: unknown) => void;
   }>;
   handler: (batch: CoalescedBatch<T>) => Promise<T>;
+  handlerKey?: string;
 }
 
 /** Deterministic conversation key scoping coalescing & serial locks to one channel thread. */
@@ -50,23 +55,30 @@ export function buildConversationKey(origin: AssistantOrigin): string {
 
 export class ChannelIngressCoalescer<T = string> {
   private readonly defaultWindowMs: number;
+  private readonly maxWaitMs: number;
   private readonly now: () => number;
   private readonly pending = new Map<string, PendingBucket<T>>();
   private readonly serialQueues = new Map<string, Promise<void>>();
   private readonly seenExternalIds = new Map<string, number>();
   private closed = false;
 
-  constructor(opts: { windowMs?: number; now?: () => number } = {}) {
+  constructor(opts: { windowMs?: number; maxWaitMs?: number; now?: () => number } = {}) {
     this.defaultWindowMs =
       typeof opts.windowMs === "number" && Number.isFinite(opts.windowMs) && opts.windowMs >= 0
         ? opts.windowMs
         : CHANNEL_COALESCE_WINDOW_MS;
+    this.maxWaitMs =
+      typeof opts.maxWaitMs === "number" && Number.isFinite(opts.maxWaitMs) && opts.maxWaitMs >= 0
+        ? Math.max(this.defaultWindowMs, opts.maxWaitMs)
+        : Math.max(this.defaultWindowMs, CHANNEL_COALESCE_MAX_WAIT_MS);
     this.now = opts.now ?? Date.now;
   }
 
   /**
    * Enqueues one inbound channel message into the 450ms same-conversation burst buffer
-   * and executes `handler` strictly serially per conversation key.
+   * (bounded by `CHANNEL_COALESCE_MAX_WAIT_MS` to prevent continuous-stream starvation)
+   * and executes `handler` strictly serially per conversation key without silently overwriting
+   * distinct caller handlers.
    * Returns `null` when `externalMessageId` was already processed (idempotent redelivery dedup).
    */
   enqueue(
@@ -101,26 +113,42 @@ export class ChannelIngressCoalescer<T = string> {
           : this.defaultWindowMs;
 
     return new Promise<CoalescedBatch<T>>((resolve, reject) => {
+      const nowMs = this.now();
       let bucket = this.pending.get(convKey);
+      // Never silently overwrite a pending bucket's distinct handler: flush the prior bucket first
+      // so both handlers execute in strict serial FIFO order on `convKey`.
+      const sameLogicalHandler =
+        bucket !== undefined &&
+        (bucket.handlerKey !== undefined || normalizedItem.handlerKey !== undefined
+          ? bucket.handlerKey === normalizedItem.handlerKey
+          : bucket.handler === handler);
+      if (bucket && !sameLogicalHandler) {
+        this.flushBucket(convKey);
+        bucket = undefined;
+      }
       if (!bucket) {
         bucket = {
           conversationKey: convKey,
+          firstEnqueuedAt: nowMs,
           items: [],
           timer: null,
           waiters: [],
           handler,
+          handlerKey: normalizedItem.handlerKey,
         };
         this.pending.set(convKey, bucket);
       }
       bucket.items.push(normalizedItem);
       bucket.waiters.push({ resolve, reject });
-      bucket.handler = handler;
 
       const totalChars = bucket.items.reduce((acc, it) => acc + it.text.length, 0);
+      const elapsedSinceFirst = Math.max(0, nowMs - bucket.firstEnqueuedAt);
+      const remainingMaxWait = Math.max(0, this.maxWaitMs - elapsedSinceFirst);
+      const nextDelayMs = Math.min(windowMs, remainingMaxWait);
       const hitCap =
         bucket.items.length >= CHANNEL_COALESCE_MAX_PARTS ||
         totalChars >= CHANNEL_COALESCE_MAX_CHARS ||
-        windowMs === 0;
+        nextDelayMs === 0;
 
       if (bucket.timer) {
         clearTimeout(bucket.timer);
@@ -132,7 +160,7 @@ export class ChannelIngressCoalescer<T = string> {
       } else {
         bucket.timer = setTimeout(() => {
           this.flushBucket(convKey);
-        }, windowMs);
+        }, nextDelayMs);
         bucket.timer.unref?.();
       }
     });

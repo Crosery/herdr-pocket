@@ -138,7 +138,9 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
       input_schema: {
         type: "object",
         properties: {
-          threadId: { type: "string", description: "目标微信会话 ID 或联系人标识" },
+          threadId: { type: "string", description: "目标微信会话 ID 或联系人标识（群聊如 xxx@chatroom）" },
+          chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
+          isGroup: { type: "boolean", description: "是否为微信群聊" },
           text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔）" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
@@ -189,7 +191,9 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
       input_schema: {
         type: "object",
         properties: {
-          chatId: { type: "string", description: "目标 QQ 会话 ID" },
+          chatId: { type: "string", description: "目标 QQ 会话 ID（群聊可填群号或 group:xxx）" },
+          chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
+          isGroup: { type: "boolean", description: "是否为 QQ 群聊" },
           text: { type: "string", description: "简洁自然的回复正文" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },

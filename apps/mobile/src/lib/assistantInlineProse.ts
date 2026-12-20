@@ -13,11 +13,49 @@ import {
 } from "@herdr-pocket/protocol";
 
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
+const MOBILE_INLINE_MD_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
 
 export interface MobileProseSegment {
   kind: "text" | "anchor";
   text?: string;
   anchor?: AssistantInlineAnchor;
+}
+
+export interface MobileInlineMarkdownRun {
+  kind: "text" | "bold" | "italic" | "code" | "link";
+  text: string;
+  href?: string;
+}
+
+/** Parses safe inline Markdown spans for React Native nested `<Text>` rendering without raw markers. */
+export function parseMobileInlineMarkdownRuns(input: string): MobileInlineMarkdownRun[] {
+  if (!input) return [];
+  const runs: MobileInlineMarkdownRun[] = [];
+  let cursor = 0;
+  MOBILE_INLINE_MD_RE.lastIndex = 0;
+  for (const m of input.matchAll(MOBILE_INLINE_MD_RE)) {
+    const idx = m.index ?? 0;
+    const raw = m[0]!;
+    if (idx > cursor) {
+      runs.push({ kind: "text", text: input.slice(cursor, idx) });
+    }
+    if (raw.startsWith("`") && raw.endsWith("`")) {
+      runs.push({ kind: "code", text: raw.slice(1, -1) });
+    } else if (raw.startsWith("**") && raw.endsWith("**")) {
+      runs.push({ kind: "bold", text: raw.slice(2, -2) });
+    } else if (raw.startsWith("*") && raw.endsWith("*")) {
+      runs.push({ kind: "italic", text: raw.slice(1, -1) });
+    } else if (m[2] && m[3]) {
+      runs.push({ kind: "link", text: m[2], href: m[3] });
+    } else {
+      runs.push({ kind: "text", text: raw });
+    }
+    cursor = idx + raw.length;
+  }
+  if (cursor < input.length) {
+    runs.push({ kind: "text", text: input.slice(cursor) });
+  }
+  return runs;
 }
 
 export function isMobileInlineProseNotice(n: Notice | undefined | null): boolean {
@@ -35,9 +73,6 @@ export function splitMobileProseWithAnchors(
   anchors?: readonly AssistantInlineAnchor[],
 ): { segments: MobileProseSegment[]; unreferencedAnchors: AssistantInlineAnchor[] } {
   const list = anchors ?? [];
-  if (list.length === 0) {
-    return { segments: text ? [{ kind: "text", text }] : [], unreferencedAnchors: [] };
-  }
   const byId = new Map(list.map((a) => [a.id, a]));
   const used = new Set<string>();
   const segments: MobileProseSegment[] = [];
@@ -47,13 +82,15 @@ export function splitMobileProseWithAnchors(
   for (const m of text.matchAll(ANCHOR_TOKEN_RE)) {
     const idx = m.index ?? 0;
     const id = m[1]!.trim();
-    const anchor = byId.get(id);
-    if (!anchor) continue;
     if (idx > cursor) {
       segments.push({ kind: "text", text: text.slice(cursor, idx) });
     }
-    segments.push({ kind: "anchor", anchor });
-    used.add(id);
+    const anchor = byId.get(id);
+    if (anchor) {
+      segments.push({ kind: "anchor", anchor });
+      used.add(id);
+    }
+    // Always advance past unknown `[[anchor:ghost_id]]` tokens so raw placeholders never leak to UI.
     cursor = idx + m[0].length;
   }
   if (cursor < text.length) {

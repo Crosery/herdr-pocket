@@ -35,7 +35,7 @@ import { openAgent } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
 import { CallBar, CallScreen } from "../../components/CallScreen";
-import { AgentLink, InlineAnchorStrip, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
@@ -640,6 +640,8 @@ export default function AssistantScreen() {
           padRight={padRight}
           onPickSuggestion={(s) => void send(s)}
           onOpenPicker={() => setPickerOpen(true)}
+          onOpenTask={() => setSegment("routines")}
+          onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)}
           onError={setToast}
         />
 
@@ -788,6 +790,8 @@ const AssistantChatBody = memo(function AssistantChatBody({
   padRight,
   onPickSuggestion,
   onOpenPicker,
+  onOpenTask,
+  onPrefillReply,
   onError,
 }: {
   listRef: React.RefObject<FlatList<AssistantItem> | null>;
@@ -805,6 +809,8 @@ const AssistantChatBody = memo(function AssistantChatBody({
   padRight: number;
   onPickSuggestion: (s: string) => void;
   onOpenPicker: () => void;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
 }) {
   const p = usePalette();
@@ -852,11 +858,13 @@ const AssistantChatBody = memo(function AssistantChatBody({
           busyLabel={isTurnActive ? busyLabel : null}
           freshLive={Boolean(freshLiveIds?.has(item.id))}
           streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
           onError={onError}
         />
       );
     },
-    [busy, busyLabel, freshLiveIds, onError, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
   const latestOwnsLiveProgress = useMemo(() => {
@@ -2281,6 +2289,8 @@ const Bubble = memo(function Bubble({
   busyLabel = null,
   freshLive = false,
   streamKey,
+  onOpenTask,
+  onPrefillReply,
   onError,
 }: {
   item: AssistantItem;
@@ -2288,6 +2298,8 @@ const Bubble = memo(function Bubble({
   busyLabel?: string | null;
   freshLive?: boolean;
   streamKey?: string;
+  onOpenTask?: (taskId?: string) => void;
+  onPrefillReply?: (prompt: string) => void;
   onError: (m: string) => void;
 }) {
   const p = usePalette();
@@ -2345,7 +2357,9 @@ const Bubble = memo(function Bubble({
 
   if (item.action) return <ActionCard item={item} onError={onError} />;
 
-  if (item.role === "notice" && item.notice) return <NoticeBubble item={item} />;
+  if (item.role === "notice" && item.notice) {
+    return <NoticeBubble item={item} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />;
+  }
 
   if (item.role === "user") {
     const originLabel = formatMobileOriginBadge(item.origin);
@@ -2449,14 +2463,16 @@ const Bubble = memo(function Bubble({
           )}
         </View>
       ) : null}
-      {item.anchors && item.anchors.length > 0 ? (
-        <InlineAnchorStrip
+      {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+        <MobileInlineExtras
           anchors={item.anchors}
-          onSelectAnchor={(anchor) => {
-            if (anchor.targetKind === "agent" && anchor.targetId) {
-              openAgent(anchor.targetId);
-            }
-          }}
+          collapsibleDetails={item.collapsibleDetails}
+          actions={item.actions}
+          incidentKey={item.incidentKey}
+          acknowledged={item.acknowledged}
+          onOpenAgent={openAgent}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
         />
       ) : null}
       {isTurnActive ? (

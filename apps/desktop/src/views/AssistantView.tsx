@@ -1927,7 +1927,16 @@ export function AssistantView({
             </div>
           ) : (
             <>
-              <AssistantMessages items={items} busy={busy} busyLabel={busyLabel} onOpenAgent={onOpenAgent} />
+              <AssistantMessages
+                items={items}
+                busy={busy}
+                busyLabel={busyLabel}
+                onOpenAgent={onOpenAgent}
+                onPrefillPrompt={(prompt) => {
+                  setText(prompt);
+                  window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
+                }}
+              />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
                 const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
                 return (
@@ -2630,11 +2639,13 @@ const AssistantMessages = memo(function AssistantMessages({
   busy = false,
   busyLabel = null,
   onOpenAgent,
+  onPrefillPrompt,
 }: {
   items: readonly AssistantItem[];
   busy?: boolean;
   busyLabel?: string | null;
   onOpenAgent: (key: string) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
   const saveTask = useCallback((title: string, notes?: string) => {
@@ -2661,6 +2672,7 @@ const AssistantMessages = memo(function AssistantMessages({
         onOpenAgent={onOpenAgent}
         onSaveTask={saveTask}
         onError={reportError}
+        onPrefillPrompt={onPrefillPrompt}
       />
     );
   });
@@ -2699,6 +2711,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent,
   onSaveTask,
   onError,
+  onPrefillPrompt,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
@@ -2706,6 +2719,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onOpenAgent: (key: string) => void;
   onSaveTask?: (title: string, notes?: string) => void;
   onError: (error: unknown) => void;
+  onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [copiedReply, setCopiedReply] = useState(false);
@@ -2809,13 +2823,8 @@ const AssistantBubble = memo(function AssistantBubble({
           onOpenAgent={onOpenAgent}
           onOpenTask={() => openTasksTab()}
           onOpenFile={handleOpenFile}
-          onAckIncident={async (incidentKey) => {
-            try {
-              await ackAssistantIncident(incidentKey, "app");
-            } catch (e) {
-              onError(e);
-            }
-          }}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
         />
       );
     }
@@ -2886,21 +2895,18 @@ const AssistantBubble = memo(function AssistantBubble({
           )}
         </div>
       ) : null}
-      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
+      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <AssistantInlineExtras
           anchors={item.anchors}
           collapsibleDetails={item.collapsibleDetails}
           actions={item.actions}
+          incidentKey={item.incidentKey}
+          acknowledged={item.acknowledged}
           onOpenAgent={onOpenAgent}
           onOpenTask={() => openTasksTab()}
           onOpenFile={handleOpenFile}
-          onAckIncident={async (incidentKey) => {
-            try {
-              await ackAssistantIncident(incidentKey, "app");
-            } catch (e) {
-              onError(e);
-            }
-          }}
+          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
+          onPrefillReply={onPrefillPrompt}
         />
       ) : null}
       {activeTurn ? (

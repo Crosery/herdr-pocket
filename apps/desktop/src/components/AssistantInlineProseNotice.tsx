@@ -14,9 +14,11 @@ import {
   formatDeliveredChannelsLabel,
   formatOriginSourceBadge,
   isInlineProseNotice,
+  parseInlineMarkdownRuns,
   splitProseWithAnchors,
   type ProseSegment,
 } from "../lib/assistantInlineProse";
+import type { AckIncidentResult } from "../lib/assistant";
 import { RichMarkdown } from "../lib/markdown";
 
 export {
@@ -24,9 +26,65 @@ export {
   formatDeliveredChannelsLabel,
   formatOriginSourceBadge,
   isInlineProseNotice,
+  parseInlineMarkdownRuns,
   splitProseWithAnchors,
   type ProseSegment,
 };
+
+const InlineMarkdownText = memo(function InlineMarkdownText({ text }: { text: string }) {
+  const runs = useMemo(() => parseInlineMarkdownRuns(text), [text]);
+  return (
+    <>
+      {runs.map((run, idx) => {
+        if (run.kind === "bold") return <strong key={idx}>{run.text}</strong>;
+        if (run.kind === "italic") return <em key={idx}>{run.text}</em>;
+        if (run.kind === "code") {
+          return (
+            <code key={idx} className="asst-inline-code">
+              {run.text}
+            </code>
+          );
+        }
+        if (run.kind === "link" && run.href) {
+          return (
+            <a
+              key={idx}
+              className="asst-inline-link"
+              href={run.href}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {run.text}
+            </a>
+          );
+        }
+        return <span key={idx}>{run.text}</span>;
+      })}
+    </>
+  );
+});
+
+function isActionExecutable(
+  act: AssistantInlineAction,
+  opts: {
+    hasAck: boolean;
+    hasPrefill: boolean;
+  },
+): boolean {
+  switch (act.kind) {
+    case "ack":
+      return opts.hasAck;
+    case "open_agent":
+      return Boolean(act.targetId);
+    case "open_task":
+      return true;
+    case "confirm_action":
+    case "reply_channel":
+      return opts.hasPrefill;
+    default:
+      return false;
+  }
+}
 
 function fmtInlineClock(ts: number): string {
   const d = new Date(ts);
@@ -92,6 +150,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
   onOpenTask,
   onOpenFile,
   onAckIncident,
+  onPrefillReply,
 }: {
   anchors?: readonly AssistantInlineAnchor[];
   collapsibleDetails?: readonly AssistantCollapsibleDetail[];
@@ -101,11 +160,13 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
   onOpenAgent: (key: string) => void;
   onOpenTask: (taskId?: string) => void;
   onOpenFile?: (target: string) => void;
-  onAckIncident?: (incidentKey: string) => Promise<void> | void;
+  onAckIncident?: (incidentKey: string) => Promise<AckIncidentResult | void> | void;
+  onPrefillReply?: (prompt: string) => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
   const [acking, setAcking] = useState(false);
+  const [ackError, setAckError] = useState<string | null>(null);
 
   const activateAnchor = useCallback(
     (anchor: AssistantInlineAnchor) => {
@@ -132,8 +193,14 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         const key = act.targetId || incidentKey;
         if (!key || !onAckIncident || acking) return;
         setAcking(true);
+        setAckError(null);
         try {
-          await onAckIncident(key);
+          const res = await onAckIncident(key);
+          if (res && res.ok === false) {
+            setAckError(res.error || "确认失败，请点击重试");
+          }
+        } catch (err) {
+          setAckError(err instanceof Error ? err.message : "确认失败，请点击重试");
         } finally {
           setAcking(false);
         }
@@ -145,20 +212,34 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
       }
       if (act.kind === "open_task") {
         onOpenTask(act.targetId);
+        return;
+      }
+      if (act.kind === "confirm_action" && onPrefillReply) {
+        onPrefillReply(`确认执行：${act.label}`);
+        return;
+      }
+      if (act.kind === "reply_channel" && onPrefillReply) {
+        const ch = act.channel ? channelDisplayLabel(act.channel) : "原渠道";
+        onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, incidentKey, onAckIncident, onOpenAgent, onOpenTask],
+    [acking, incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply],
   );
 
   const visibleActions = useMemo(() => {
     if (!actions?.length) return [];
-    if (acknowledged) return actions.filter((a) => a.kind !== "ack");
-    return actions;
-  }, [acknowledged, actions]);
+    const base = acknowledged ? actions.filter((a) => a.kind !== "ack") : actions;
+    return base.filter((a) =>
+      isActionExecutable(a, {
+        hasAck: Boolean(onAckIncident && (a.targetId || incidentKey)),
+        hasPrefill: Boolean(onPrefillReply),
+      }),
+    );
+  }, [acknowledged, actions, incidentKey, onAckIncident, onPrefillReply]);
 
   const hasDetails = Boolean(collapsibleDetails && collapsibleDetails.length > 0);
   const hasAnchors = Boolean(anchors && anchors.length > 0);
-  if (!hasAnchors && !hasDetails && visibleActions.length === 0 && !peekAnchor) return null;
+  if (!hasAnchors && !hasDetails && visibleActions.length === 0 && !peekAnchor && !acknowledged && !ackError) return null;
 
   return (
     <div className="asst-inline-extras">
@@ -249,6 +330,21 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
           ))}
         </div>
       ) : null}
+
+      {ackError ? (
+        <div className="asst-inline-ack-error" role="alert" data-testid="inline-prose-ack-error">
+          {ackError}
+        </div>
+      ) : null}
+
+      {acknowledged ? (
+        <div className="asst-inline-meta">
+          <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
+            <Check size={11} />
+            <span>已收到，后续提醒已停止</span>
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 });
@@ -267,16 +363,19 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
   onOpenTask,
   onOpenFile,
   onAckIncident,
+  onPrefillReply,
 }: {
   notice: Notice;
   onOpenAgent: (key: string) => void;
   onOpenTask: (taskId?: string) => void;
   onOpenFile?: (target: string) => void;
-  onAckIncident?: (incidentKey: string) => Promise<void> | void;
+  onAckIncident?: (incidentKey: string) => Promise<AckIncidentResult | void> | void;
+  onPrefillReply?: (prompt: string) => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
   const [acking, setAcking] = useState(false);
+  const [ackError, setAckError] = useState<string | null>(null);
 
   const leadStatus = useMemo(
     () =>
@@ -348,11 +447,14 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
 
   const humanActions = useMemo<AssistantInlineAction[]>(() => {
     const raw = notice.actions ?? [];
-    if (notice.acknowledged) {
-      return raw.filter((a) => a.kind !== "ack");
-    }
-    return raw;
-  }, [notice.acknowledged, notice.actions]);
+    const base = notice.acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
+    return base.filter((a) =>
+      isActionExecutable(a, {
+        hasAck: Boolean(onAckIncident && (a.targetId || notice.incidentKey || notice.dedupKey || notice.id)),
+        hasPrefill: Boolean(onPrefillReply),
+      }),
+    );
+  }, [notice.acknowledged, notice.actions, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onPrefillReply]);
 
   const activateAnchor = useCallback(
     (anchor: AssistantInlineAnchor) => {
@@ -379,8 +481,14 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         const key = act.targetId || notice.incidentKey || notice.dedupKey || notice.id;
         if (!key || !onAckIncident || acking) return;
         setAcking(true);
+        setAckError(null);
         try {
-          await onAckIncident(key);
+          const res = await onAckIncident(key);
+          if (res && res.ok === false) {
+            setAckError(res.error || "确认失败，请点击重试");
+          }
+        } catch (err) {
+          setAckError(err instanceof Error ? err.message : "确认失败，请点击重试");
         } finally {
           setAcking(false);
         }
@@ -392,9 +500,18 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
       }
       if (act.kind === "open_task") {
         onOpenTask(act.targetId);
+        return;
+      }
+      if (act.kind === "confirm_action" && onPrefillReply) {
+        onPrefillReply(`确认执行：${act.label}`);
+        return;
+      }
+      if (act.kind === "reply_channel" && onPrefillReply) {
+        const ch = act.channel ? channelDisplayLabel(act.channel) : "原渠道";
+        onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onOpenAgent, onOpenTask],
+    [acking, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply],
   );
 
   const deliveredSummary = useMemo(
@@ -403,6 +520,18 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
   );
 
   const hasEmbeddedAnchors = segments.some((s) => s.kind === "anchor");
+  const firstNonEmptySeg = segments.find((s) => s.kind === "anchor" || Boolean(s.text?.trim()));
+  const startsImmediatelyWithAnchor =
+    (!hasEmbeddedAnchors && unreferencedAnchors.length > 0) ||
+    (hasEmbeddedAnchors && firstNonEmptySeg?.kind === "anchor");
+  const strippedPlainText = useMemo(
+    () =>
+      segments
+        .filter((s) => s.kind === "text")
+        .map((s) => s.text ?? "")
+        .join(""),
+    [segments],
+  );
 
   return (
     <div
@@ -414,11 +543,13 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     >
       <div className="asst-inline-prose-wrap">
         <div className="asst-inline-prose-body">
-          <span
-            className={`asst-inline-dot asst-inline-lead-dot is-${leadStatus}`}
-            title={anchorStatusLabel(leadStatus)}
-            aria-label={anchorStatusLabel(leadStatus)}
-          />
+          {!startsImmediatelyWithAnchor ? (
+            <span
+              className={`asst-inline-dot asst-inline-lead-dot is-${leadStatus}`}
+              title={anchorStatusLabel(leadStatus)}
+              aria-label={anchorStatusLabel(leadStatus)}
+            />
+          ) : null}
           {!hasEmbeddedAnchors && unreferencedAnchors.length > 0 ? (
             <>
               {unreferencedAnchors.map((a) => (
@@ -433,13 +564,13 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 <InlineAnchorButton key={`${seg.anchor.id}-${idx}`} anchor={seg.anchor} onActivate={activateAnchor} />
               ) : (
                 <span key={`txt-${idx}`} className="asst-inline-prose-text">
-                  {seg.text}
+                  <InlineMarkdownText text={seg.text ?? ""} />
                 </span>
               ),
             )
           ) : (
             <span className="asst-inline-prose-text">
-              <RichMarkdown text={notice.body || notice.title} onOpenFile={onOpenFile} />
+              <RichMarkdown text={strippedPlainText || notice.title} onOpenFile={onOpenFile} />
             </span>
           )}
           {hasEmbeddedAnchors && unreferencedAnchors.length > 0 ? (
@@ -527,6 +658,12 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 <span>{act.label}</span>
               </button>
             ))}
+          </div>
+        ) : null}
+
+        {ackError ? (
+          <div className="asst-inline-ack-error" role="alert" data-testid="inline-prose-ack-error">
+            {ackError}
           </div>
         ) : null}
 

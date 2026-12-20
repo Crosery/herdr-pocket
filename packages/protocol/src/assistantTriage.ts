@@ -13,6 +13,9 @@
 /** Burst coalescing window (ms) merging rapid fragmented messages within one IM conversation. */
 export const CHANNEL_COALESCE_WINDOW_MS = 450;
 
+/** Hard upper bound (ms) on sliding burst coalescing so continuous message streams never starve indefinitely. */
+export const CHANNEL_COALESCE_MAX_WAIT_MS = 1_800;
+
 /** Maximum fragmented messages merged into one coalesced conversation turn. */
 export const CHANNEL_COALESCE_MAX_PARTS = 12;
 
@@ -349,7 +352,8 @@ export function formatExternalImSummary(
   let out = prose.trim();
   if (anchors?.length) {
     for (const anchor of anchors) {
-      const ch = anchor.channel ? `${channelDisplayLabel(anchor.channel)} · ` : "";
+      const chLabel = anchor.channel ? channelDisplayLabel(anchor.channel) : "";
+      const ch = chLabel && !anchor.label.includes(chLabel) ? `${chLabel} · ` : "";
       const replacement = `「${ch}${anchor.label}」`;
       out = out.split(`[[anchor:${anchor.id}]]`).join(replacement);
     }

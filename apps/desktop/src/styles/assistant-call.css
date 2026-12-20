@@ -5993,6 +5993,38 @@ html[data-app-focused="false"] .asst-think-pill,
   font-weight: 600;
 }
 
+.asst-inline-ack-error {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--blush-text);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.asst-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--ink);
+}
+
+.asst-inline-link {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bubble-row.assistant.is-inline-prose.is-acked .asst-inline-dot.is-urgent {
+  box-shadow: none;
+  opacity: 0.48;
+}
+
+.bubble-row.assistant.is-inline-prose.is-acked .asst-inline-prose-wrap {
+  opacity: 0.88;
+}
+
 .asst-inline-extras {
   display: flex;
   flex-direction: column;

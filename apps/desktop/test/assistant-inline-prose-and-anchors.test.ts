@@ -20,12 +20,14 @@ import {
   formatDeliveredChannelsLabel,
   formatOriginSourceBadge,
   isInlineProseNotice,
+  parseInlineMarkdownRuns,
   splitProseWithAnchors,
 } from "../src/lib/assistantInlineProse.ts";
 import {
   formatMobileDeliveredChannels,
   formatMobileOriginBadge,
   isMobileInlineProseNotice,
+  parseMobileInlineMarkdownRuns,
   resolveMobileDotColorKey,
   resolveMobileNoticeAnchorStatus,
   splitMobileProseWithAnchors,
@@ -413,7 +415,7 @@ function buildWave2AssistantFixtures(now: number): {
     ts: now - 25_000,
     kind: "blocked",
     title: "酒馆店长微信急找",
-    body: "酒馆店长刚在 [[anchor:anc-wx-1]] 急找你，说 1 号吧台出酒机离线打不出酒；我先查了 [[anchor:anc-agent-1]] 的心跳日志，确认是网关掉线。现在只需你拍板是立刻重启网关，还是先切 2 号备用酒头。",
+    body: "酒馆店长刚在 [[anchor:anc-wx-1]] 急找你，说 1 号吧台出酒机离线打不出酒；我先查了 [[anchor:anc-agent-1]] 的 **网络心跳超时** 日志（节点 `node-bar-01`）[[anchor:ghost_unknown]]，确认是网关掉线。现在只需你拍板是立刻重启网关，还是先切 2 号备用酒头。",
     verdict: "decide",
     agent: barAgent.key,
     presentation: "inline_prose",
@@ -593,6 +595,8 @@ function buildWave2AssistantFixtures(now: number): {
       text: "已同步给飞书值班通道，随时等你拍板。",
       via: "text",
       triageTier: 1,
+      incidentKey: "incident:ordinary-extra-ack",
+      acknowledged: false,
       origin: {
         channel: "feishu",
         chatType: "dm",
@@ -600,6 +604,14 @@ function buildWave2AssistantFixtures(now: number): {
         direction: "outbound_reply",
         deliveredChannels: ["feishu"],
       },
+      actions: [
+        {
+          id: "act-extra-ack",
+          label: "确认同步",
+          kind: "ack",
+          targetId: "incident:ordinary-extra-ack",
+        },
+      ],
     },
   ];
 
@@ -656,30 +668,46 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
     assert.equal(resolveMobileDotColorKey("done"), "mint");
 
     const { segments, unreferencedAnchors } = splitProseWithAnchors(
-      "刚才 [[anchor:a1]] 急找你，我已排查完成。",
+      "刚才 [[anchor:a1]] 急找你，已定位 **关键故障** [[anchor:ghost_unknown]] 并查过 `node-01`。",
       wave2Notice.anchors ?? [],
     );
     assert.equal(segments.filter((s) => s.kind === "anchor").length, 1, "matched token embeds inline inside prose");
     assert.equal(unreferencedAnchors.length, 1, "unreferenced anchor collects cleanly without dropping");
     assert.equal(unreferencedAnchors[0]?.id, "a2");
+    const joinedText = segments.filter((s) => s.kind === "text").map((s) => s.text).join("");
+    assert.equal(joinedText.includes("[[anchor:"), false, "P1-6: unknown [[anchor:ghost_unknown]] placeholder must be cleanly stripped");
+
+    const mdRuns = parseInlineMarkdownRuns("定位 **关键故障** 节点 `node-01` 和 *细节*");
+    assert.ok(mdRuns.some((r) => r.kind === "bold" && r.text === "关键故障"));
+    assert.ok(mdRuns.some((r) => r.kind === "code" && r.text === "node-01"));
+    assert.ok(mdRuns.some((r) => r.kind === "italic" && r.text === "细节"));
 
     const mobileSplit = splitMobileProseWithAnchors(
-      "刚才 [[anchor:a1]] 急找你，我已排查完成。",
+      "刚才 [[anchor:a1]] 急找你 [[anchor:ghost_unknown]]，我已排查完成。",
       wave2Notice.anchors ?? [],
     );
     assert.equal(mobileSplit.segments.filter((s) => s.kind === "anchor").length, 1);
     assert.equal(mobileSplit.unreferencedAnchors.length, 1);
+    assert.equal(
+      mobileSplit.segments.filter((s) => s.kind === "text").map((s) => s.text).join("").includes("[[anchor:"),
+      false,
+      "P1-6 Mobile parity: unknown [[anchor:...]] placeholder must be cleanly stripped",
+    );
+    const mobileMdRuns = parseMobileInlineMarkdownRuns("定位 **关键故障** `node-01`");
+    assert.ok(mobileMdRuns.some((r) => r.kind === "bold" && r.text === "关键故障"));
+    assert.ok(mobileMdRuns.some((r) => r.kind === "code" && r.text === "node-01"));
 
     assert.equal(formatOriginSourceBadge(wave2Notice.origin), "来自 微信 · 酒馆店长");
     assert.equal(formatMobileOriginBadge(wave2Notice.origin), "来自 微信 · 酒馆店长");
     assert.equal(formatDeliveredChannelsLabel(wave2Notice.deliveredChannels), "已同步 手机推送 · 飞书 · QQ");
     assert.equal(formatMobileDeliveredChannels(wave2Notice.deliveredChannels), "已同步 手机推送 · 飞书 · QQ");
 
-    // Static purity check: zero emojis, zero raw #fff/#000 in assistant-call.css, zero sticky/absolute in new prose CSS/Mobile notice
+    // Static purity + P0-4 / P1-5 / P2-4 wiring contract checks
     const desktopCompSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/components/AssistantInlineProseNotice.tsx"), "utf8");
     const desktopCssSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/styles/assistant-call.css"), "utf8");
     const mobileNoticeSrc = fs.readFileSync(path.join(MOBILE_ROOT, "src/components/notice.tsx"), "utf8");
     const mobileTabSrc = fs.readFileSync(path.join(MOBILE_ROOT, "src/app/(tabs)/index.tsx"), "utf8");
+    const mobileAsstLibSrc = fs.readFileSync(path.join(MOBILE_ROOT, "src/lib/assistant.ts"), "utf8");
 
     assert.equal(EMOJI_RE.test(desktopCompSrc), false, "Desktop inline prose component must contain 0 emojis");
     assert.equal(EMOJI_RE.test(desktopCssSrc), false, "assistant-call.css must contain 0 emojis");
@@ -687,6 +715,15 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
     assert.equal(EMOJI_RE.test(mobileTabSrc), false, "Mobile (tabs)/index.tsx must contain 0 emojis");
     assert.equal(/#(?:fff|ffffff|000|000000)\b/i.test(desktopCssSrc), false, "assistant-call.css must use tokens only (0 raw #fff/#000)");
     assert.equal(/position\s*:\s*["']?(?:sticky|absolute)/i.test(mobileNoticeSrc), false, "Mobile notice.tsx must have 0 sticky/absolute positioning");
+    // P2-4: soft .is-acked CSS styling
+    assert.match(desktopCssSrc, /\.bubble-row\.assistant\.is-inline-prose\.is-acked/, "P2-4: .is-acked must dim urgent red dot glow");
+    // P0-4 & P1-5: Mobile rollback + MobileInlineExtras + all action kinds wired (0 dead buttons)
+    assert.match(mobileAsstLibSrc, /priorById/, "P0-4 Mobile: ackIncident must snapshot & roll back on HTTP failure");
+    assert.match(mobileNoticeSrc, /export const MobileInlineExtras/, "P1-5 Mobile: MobileInlineExtras must render ordinary bubble extras");
+    assert.match(mobileNoticeSrc, /notice\.taskId/, "P1-5 Mobile: taskId anchor fallback must exist");
+    assert.match(mobileNoticeSrc, /isMobileActionExecutable/, "P1-5 Mobile: guard against dead un-handled action buttons");
+    assert.match(mobileTabSrc, /<MobileInlineExtras/, "P1-5 Mobile: (tabs)/index.tsx must mount MobileInlineExtras");
+    assert.match(mobileTabSrc, /onOpenTask=\{\(\) => setSegment\("routines"\)\}/, "P1-5 Mobile: open_task wired to routines segment");
   });
 
   test("Real Headless Chrome (Light + Dark × Wide 1280px + Narrow 430px): inline prose, semantic dots, clickable anchors, fold & Ack-Stop", async (t) => {
@@ -695,7 +732,8 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
 
     const now = Date.now();
     const fixture = buildWave2AssistantFixtures(now);
-    const receivedAcks: Array<{ incidentKey: string; channel: string }> = [];
+    const receivedAcks: Array<{ incidentKey: string; channel: string; status: number }> = [];
+    let failNextUrgentAckWith500 = false;
     const wsClients = new Set<net.Socket>();
 
     // Pure-Node loopback mock Relay (HTTP + RFC 6455 WebSocket, zero external deps)
@@ -731,7 +769,13 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
           const parsed = JSON.parse(body || "{}") as { incidentKey?: string; channel?: string };
           const key = String(parsed.incidentKey ?? "");
           const ch = String(parsed.channel ?? "desktop");
-          receivedAcks.push({ incidentKey: key, channel: ch });
+          if (failNextUrgentAckWith500 && key === "incident:chrome-bar-offline") {
+            failNextUrgentAckWith500 = false;
+            receivedAcks.push({ incidentKey: key, channel: ch, status: 500 });
+            sendJson(500, { error: "simulated_relay_ack_500" });
+            return;
+          }
+          receivedAcks.push({ incidentKey: key, channel: ch, status: 200 });
           for (const item of fixture.state.items) {
             if (item.notice?.incidentKey === key) {
               item.notice = {
@@ -740,6 +784,11 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
                 acknowledgedAt: Date.now(),
                 acknowledgedBy: "桌面端",
               };
+            }
+            if (!item.notice && item.incidentKey === key) {
+              item.acknowledged = true;
+              item.acknowledgedAt = Date.now();
+              item.acknowledgedBy = "桌面端";
             }
           }
           sendJson(200, { ok: true, acknowledged: true, stoppedTimers: 1, incidentKey: key });
@@ -877,13 +926,20 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
 
     for (const theme of ["light", "dark"] as const) {
       for (const vp of [WIDE_VIEWPORT, NARROW_VIEWPORT] as const) {
-        // Reset notice ack state before each theme/viewport pass so every pass verifies fresh interactive ack
+        // Reset notice & ordinary item ack state before each theme/viewport pass
         const n1 = fixture.state.items.find((i) => i.notice?.id === "n-urgent-wechat-1")?.notice;
         if (n1) {
           n1.acknowledged = false;
           delete n1.acknowledgedAt;
           delete n1.acknowledgedBy;
         }
+        const extraItem = fixture.state.items.find((i) => i.id === "a-feishu-mirror-4");
+        if (extraItem) {
+          extraItem.acknowledged = false;
+          delete extraItem.acknowledgedAt;
+          delete extraItem.acknowledgedBy;
+        }
+        failNextUrgentAckWith500 = true;
         const ackCountBeforePass = receivedAcks.length;
 
         browser.consoleErrors.length = 0;
@@ -1016,6 +1072,31 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
           assert.equal(ctrl.hitSelf, true, `[${passTag}] control "${ctrl.label}" occluded by ${ctrl.hitSummary}`);
         }
 
+        // 1b. P1-6 & P2-3 real DOM verification: inline Markdown rendered, unknown [[anchor:ghost_unknown]] stripped, no duplicate adjacent dot on anchor-first notice
+        const mdAndDotCheck = await browser.eval<{
+          strongTexts: string[];
+          codeTexts: string[];
+          hasRawAnchorToken: boolean;
+          hasRawAsterisks: boolean;
+          autoDoneLeadDots: number;
+        }>(`(() => {
+          const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
+          const urgent = notices[0];
+          const autoDone = notices.find((el) => el.textContent && el.textContent.includes('日常巡检'));
+          return {
+            strongTexts: Array.from(urgent.querySelectorAll('strong')).map((el) => el.textContent || ''),
+            codeTexts: Array.from(urgent.querySelectorAll('code')).map((el) => el.textContent || ''),
+            hasRawAnchorToken: notices.some((el) => (el.textContent || '').includes('[[anchor:')),
+            hasRawAsterisks: (urgent.textContent || '').includes('**'),
+            autoDoneLeadDots: autoDone ? autoDone.querySelectorAll('.asst-inline-lead-dot').length : -1,
+          };
+        })()`);
+        assert.ok(mdAndDotCheck.strongTexts.includes("网络心跳超时"), `[${passTag}] P1-6: inline **bold** must render as <strong>`);
+        assert.ok(mdAndDotCheck.codeTexts.includes("node-bar-01"), `[${passTag}] P1-6: inline \`code\` must render as <code>`);
+        assert.equal(mdAndDotCheck.hasRawAnchorToken, false, `[${passTag}] P1-6: unknown [[anchor:ghost_unknown]] must NEVER leak to DOM`);
+        assert.equal(mdAndDotCheck.hasRawAsterisks, false, `[${passTag}] P1-6: raw ** markdown delimiters must NEVER leak to DOM`);
+        assert.equal(mdAndDotCheck.autoDoneLeadDots, 0, `[${passTag}] P2-3: anchor-leading notice must omit duplicate lead dot`);
+
         // 2. Real interactive click #1 (bidirectional): fold toggle expand -> 3 rows -> collapse
         await browser.eval(`(() => {
           const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
@@ -1050,9 +1131,37 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
         await browser.eval(`document.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-wx-1"]').click()`);
         await browser.waitFor(`document.querySelector('[data-testid="inline-prose-anchor-peek"]') === null`, 5_000);
 
-        // 4. Real interactive click #3: Ack-Stop button sends REAL POST /v1/assistant/incidents/ack and flips data-acked="1"
+        // 4a. P0-4 Real interactive click #3a (HTTP 500 rollback): first Ack-Stop returns 500 -> rolls back cleanly, keeps button clickable, shows retry error
         await browser.eval(`(() => {
-          const btn = document.querySelector('[data-testid="inline-action-ack"]');
+          const n = document.querySelector('[data-testid="assistant-inline-prose-item"][data-anchor-status="urgent"]');
+          const btn = n.querySelector('[data-testid="inline-action-ack"]');
+          btn.scrollIntoView({ block: 'center' });
+          btn.click();
+        })()`);
+        await browser.waitFor(`document.querySelector('[data-testid="inline-prose-ack-error"]') !== null`, 5_000);
+        const rollbackCheck = await browser.eval<{
+          ackedAttr: string | null;
+          ackBtnPresent: boolean;
+          hasFalseSuccessCopy: boolean;
+          errText: string;
+        }>(`(() => {
+          const n = document.querySelector('[data-testid="assistant-inline-prose-item"][data-anchor-status="urgent"]');
+          return {
+            ackedAttr: n.getAttribute('data-acked'),
+            ackBtnPresent: n.querySelector('[data-testid="inline-action-ack"]') !== null,
+            hasFalseSuccessCopy: (n.innerText || '').includes('已收到，后续提醒已停止'),
+            errText: n.querySelector('[data-testid="inline-prose-ack-error"]')?.textContent || '',
+          };
+        })()`);
+        assert.equal(rollbackCheck.ackedAttr, "0", `[${passTag}] P0-4: HTTP 500 MUST roll back data-acked to 0`);
+        assert.equal(rollbackCheck.ackBtnPresent, true, `[${passTag}] P0-4: HTTP 500 MUST keep 知道了 button visible for retry`);
+        assert.equal(rollbackCheck.hasFalseSuccessCopy, false, `[${passTag}] P0-4: HTTP 500 MUST NOT show fake 已停止 confirmation`);
+        assert.ok(rollbackCheck.errText.length > 0, `[${passTag}] P0-4: HTTP 500 MUST show clear failure/retry hint`);
+
+        // 4b. Real interactive click #3b (HTTP 200 retry): second click succeeds -> flips data-acked="1", clears error, hides button
+        await browser.eval(`(() => {
+          const n = document.querySelector('[data-testid="assistant-inline-prose-item"][data-anchor-status="urgent"]');
+          const btn = n.querySelector('[data-testid="inline-action-ack"]');
           btn.scrollIntoView({ block: 'center' });
           btn.click();
         })()`);
@@ -1060,17 +1169,32 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
           `document.querySelector('[data-testid="assistant-inline-prose-item"][data-acked="1"]') !== null`,
           5_000,
         );
-        const ackState = await browser.eval<{ ackBtnGone: boolean; ackedText: string }>(`(() => {
+        const ackState = await browser.eval<{ ackBtnGone: boolean; errGone: boolean; ackedText: string }>(`(() => {
           const n = document.querySelector('[data-testid="assistant-inline-prose-item"][data-acked="1"]');
           return {
             ackBtnGone: n.querySelector('[data-testid="inline-action-ack"]') === null,
+            errGone: n.querySelector('[data-testid="inline-prose-ack-error"]') === null,
             ackedText: n.innerText,
           };
         })()`);
-        assert.equal(ackState.ackBtnGone, true, `[${passTag}] Ack-Stop button must disappear after acknowledging`);
+        assert.equal(ackState.ackBtnGone, true, `[${passTag}] Ack-Stop button must disappear after 200 retry`);
+        assert.equal(ackState.errGone, true, `[${passTag}] retry error hint must clear after 200 success`);
         assert.match(ackState.ackedText, /已收到，后续提醒已停止/, `[${passTag}] Ack-Stop confirmation text must appear`);
-        assert.equal(receivedAcks.length, ackCountBeforePass + 1, `[${passTag}] real POST /v1/assistant/incidents/ack must fire`);
+        assert.equal(receivedAcks.length, ackCountBeforePass + 2, `[${passTag}] expected 1st 500 attempt + 2nd 200 retry`);
+        assert.equal(receivedAcks.at(-2)?.status, 500);
+        assert.equal(receivedAcks.at(-1)?.status, 200);
         assert.equal(receivedAcks.at(-1)?.incidentKey, "incident:chrome-bar-offline");
+
+        // 4c. P1-7 Real interactive click on ordinary assistant item's AssistantInlineExtras ack button
+        await browser.eval(`(() => {
+          const btn = document.querySelector('.asst-inline-extras [data-testid="inline-action-ack"]');
+          btn.scrollIntoView({ block: 'center' });
+          btn.click();
+        })()`);
+        await browser.waitFor(
+          `document.querySelector('.asst-inline-extras [data-testid="inline-prose-acked-tag"]') !== null`,
+          5_000,
+        );
 
         // 5. Real interactive click #4: clickable Agent anchor jumps directly to the linked Agent view cleanly
         await browser.eval(`(() => {

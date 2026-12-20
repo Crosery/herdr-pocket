@@ -1273,36 +1273,89 @@ export async function decideAction(id: string, decision: "confirm" | "cancel"): 
   upsertItem(r.item);
 }
 
-/** Acknowledges an urgent incident (Ack-Stop), updating mobile UI immediately and halting relay escalations. */
+export interface MobileAckIncidentResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Acknowledges an urgent incident (Ack-Stop): optimistically updates matching notice AND ordinary
+ * assistant items, persists via Relay `POST /v1/assistant/incidents/ack`, and atomically rolls back
+ * to the exact pre-ack snapshot on HTTP/network failure (zero unhandled rejections).
+ */
 export async function ackIncident(
   incidentKey: string,
   channel: AssistantOriginChannel = "app",
-): Promise<void> {
+): Promise<MobileAckIncidentResult> {
   const cleanKey = incidentKey.trim();
-  if (!cleanKey) return;
+  if (!cleanKey) return { ok: false, error: "缺少事件标识" };
   const nowTs = Date.now();
+  const matchesKey = (it: AssistantItem): boolean =>
+    Boolean(
+      (it.notice &&
+        (it.notice.incidentKey === cleanKey || it.notice.dedupKey === cleanKey || it.notice.id === cleanKey)) ||
+        it.incidentKey === cleanKey,
+    );
+
+  const priorById = new Map<string, AssistantItem>();
+  for (const it of useAssistant.getState().items) {
+    if (matchesKey(it)) {
+      priorById.set(it.id, {
+        ...it,
+        ...(it.notice ? { notice: { ...it.notice } } : {}),
+      });
+    }
+  }
+
   useAssistant.setState((prev) => ({
     items: prev.items.map((it) => {
-      if (!it.notice) return it;
-      if (it.notice.incidentKey !== cleanKey && it.notice.dedupKey !== cleanKey && it.notice.id !== cleanKey) {
-        return it;
-      }
+      if (!matchesKey(it)) return it;
       return {
         ...it,
-        notice: {
-          ...it.notice,
-          acknowledged: true,
-          acknowledgedAt: nowTs,
-          acknowledgedBy: "Herdr Pocket",
-        },
+        acknowledged: true,
+        acknowledgedAt: nowTs,
+        acknowledgedBy: "Herdr Pocket",
+        ...(it.notice
+          ? {
+              notice: {
+                ...it.notice,
+                acknowledged: true,
+                acknowledgedAt: nowTs,
+                acknowledgedBy: "Herdr Pocket",
+              },
+            }
+          : {}),
       };
     }),
   }));
-  if (isMockServer(useSettings.getState().server)) return;
-  await api("/v1/assistant/incidents/ack", {
-    method: "POST",
-    body: { incidentKey: cleanKey, channel },
-  });
+
+  if (isMockServer(useSettings.getState().server)) return { ok: true };
+  try {
+    await api("/v1/assistant/incidents/ack", {
+      method: "POST",
+      body: { incidentKey: cleanKey, channel },
+    });
+    return { ok: true };
+  } catch (err) {
+    useAssistant.setState((prev) => ({
+      items: prev.items.map((it) => {
+        const snap = priorById.get(it.id);
+        if (!snap) return it;
+        return {
+          ...it,
+          acknowledged: snap.acknowledged,
+          acknowledgedAt: snap.acknowledgedAt,
+          acknowledgedBy: snap.acknowledgedBy,
+          ...(snap.notice ? { notice: { ...snap.notice } } : {}),
+        };
+      }),
+    }));
+    const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
+    return {
+      ok: false,
+      error: rawMsg && !rawMsg.includes("/v1/") ? rawMsg : "确认失败，请点击重试",
+    };
+  }
 }
 
 export async function clearAssistant(): Promise<void> {
