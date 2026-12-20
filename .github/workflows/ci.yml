@@ -186,7 +186,11 @@ jobs:
         working-directory: .
         run: node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/browser-space-instance-parity-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts tests/bugs/browser-space-yellow-thumb-bugs.test.ts tests/bugs/ai-browser-stage-cursor-parity-bugs.test.ts tests/bugs/desktop-browser-edge-and-pip-bugs.test.ts
       - run: pnpm build
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
       - run: pnpm build:harmony
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
 
   desktop-rust:
     name: Desktop Rust tests

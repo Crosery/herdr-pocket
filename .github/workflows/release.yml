@@ -408,6 +408,8 @@ jobs:
       # Must run on Node 24 before setup-ohos prepends Node 18 to PATH.
       - name: Build web rawfile bundle
         working-directory: apps/desktop
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
         run: |
           pnpm install --frozen-lockfile
           pnpm build:harmony
@@ -537,6 +539,7 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+          NODE_OPTIONS: "--max-old-space-size=6144"
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
         run: |
           bundles="${{ matrix.bundles }}"
