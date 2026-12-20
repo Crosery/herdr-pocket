@@ -19,16 +19,18 @@
  *     `aiBrowserLastActionAt` stamping in `PortalManager` (unaffected by background `networkCount` churn)
  */
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import type {
   BrowserCursorOverlay,
+  PortalFramePayload,
   PortalInputAction,
   PortalStreamEvent,
   RemoteWindowInfo,
@@ -40,8 +42,9 @@ import {
   OPENCU_SET_VALUE_VISUAL_HINT,
   isEmptyAccessibilityTreeResponse,
 } from "../src/computerUseEngine.ts";
-import type { CdpBrowserPool } from "../src/portal/cdpBrowser.ts";
+import { CdpSession, type CdpBrowserPool } from "../src/portal/cdpBrowser.ts";
 import { PortalManager } from "../src/portal/index.ts";
+import { OsCaptureDriver } from "../src/portal/osCapture.ts";
 
 const THIS_DIR = resolve(fileURLToPath(import.meta.url), "..");
 const HOSTD_ROOT = resolve(THIS_DIR, "..");
@@ -137,13 +140,13 @@ describe("1. OpenCU post-action poke latency (<250ms) with idle cuLastFrames cac
   test("preserves idle cuLastFrames cache (captureCount === 0), invalidates & pokes fresh frame (<250ms, allowDedup=false, sinceNativeSeq=undefined) after write action without screenshot", async (t) => {
     const { portal } = makePortalFixture(t);
     let captureCount = 0;
-    const captureOptsSeen: Array<{ sinceNativeSeq?: string }> = [];
+    const captureOptsSeen: Array<{ sinceNativeSeq?: string; freshSinceMs?: number }> = [];
     const capDriver = (
       portal as unknown as {
         capture: {
           captureWindow: (
             win: string,
-            opts?: { sinceNativeSeq?: string },
+            opts?: { sinceNativeSeq?: string; freshSinceMs?: number },
           ) => Promise<{ mime: "image/jpeg"; data: string; width: number; height: number; nativeSeq?: string } | null>;
           checkPermissionNote: () => Promise<string | null>;
         };
@@ -151,7 +154,7 @@ describe("1. OpenCU post-action poke latency (<250ms) with idle cuLastFrames cac
     ).capture;
     capDriver.captureWindow = async (_win, opts) => {
       captureCount += 1;
-      captureOptsSeen.push({ sinceNativeSeq: opts?.sinceNativeSeq });
+      captureOptsSeen.push({ sinceNativeSeq: opts?.sinceNativeSeq, freshSinceMs: opts?.freshSinceMs });
       return {
         mime: "image/jpeg",
         // Intentionally constant payload to prove post-action poke uses allowDedup=false!
@@ -274,9 +277,9 @@ describe("1. OpenCU post-action poke latency (<250ms) with idle cuLastFrames cac
       `expected < 250ms frame latency, got ${firstPokeFrame.receivedAt - tAction}ms`,
     );
     assert.equal(
-      captureOptsSeen.some((o) => o.sinceNativeSeq === undefined),
+      captureOptsSeen.some((o) => o.sinceNativeSeq === undefined && typeof o.freshSinceMs === "number" && o.freshSinceMs >= tAction),
       true,
-      "post-action poke must pass sinceNativeSeq: undefined to bypass unchanged short-circuit",
+      "post-action poke must pass sinceNativeSeq: undefined AND freshSinceMs >= actionAt to trigger SCScreenshotManager fallback on stale SCStream",
     );
 
     // Second back-to-back write action with IDENTICAL frame bytes must ALSO deliver (proving allowDedup=false!)
@@ -983,5 +986,311 @@ describe("4. AI Browser cursor persistence across open/navigate/reload/back/forw
     const afterTakeover = portal.listPortals().find((p) => p.id === portalId)!;
     assert.equal(afterTakeover.aiBrowserCursor, undefined, "takeover must clear aiBrowserCursor");
     assert.equal(sess.getCursorOverlay(), null, "takeover must clear CDP session cursor overlay");
+  });
+});
+
+describe("5. QA P1 fixes: pid:NNN window resolution, macOS SCStream stale-cache SCScreenshotManager fallback & CdpSession persistent cursor", () => {
+  test("resolveOpenCuBackgroundWindow parses pid:75858 with priority over loose title matches and preserves windowId across pid/name alternation", async (t) => {
+    const { portal } = makePortalFixture(t);
+    const capDriver = (
+      portal as unknown as {
+        capture: {
+          listWindows: () => Promise<RemoteWindowInfo[]>;
+          captureWindow: () => Promise<{ mime: "image/jpeg"; data: string; width: number; height: number } | null>;
+          checkPermissionNote: () => Promise<string | null>;
+        };
+      }
+    ).capture;
+    capDriver.listWindows = async () => [
+      { id: "screen:0", appName: "macOS 桌面", title: "主屏幕", isScreen: true },
+      {
+        id: "9002",
+        pid: 11111,
+        appName: "Terminal",
+        bundleId: "com.apple.Terminal",
+        title: "Debug log pid:75858",
+        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      },
+      {
+        id: "9003",
+        pid: 75858,
+        appName: "海马云电脑",
+        bundleId: "com.haima.cloudpc",
+        title: "状态栏",
+        bounds: { x: 0, y: 0, width: 240, height: 120 },
+      },
+      {
+        id: "9001",
+        pid: 75858,
+        appName: "海马云电脑",
+        bundleId: "com.haima.cloudpc",
+        title: "",
+        bounds: { x: 40, y: 40, width: 1280, height: 800 },
+      },
+    ];
+    capDriver.captureWindow = async () => ({
+      mime: "image/jpeg",
+      data: "ZmFrZQ==",
+      width: 960,
+      height: 556,
+    });
+    capDriver.checkPermissionNote = async () => null;
+
+    const resolveBg = (
+      portal as unknown as {
+        resolveOpenCuBackgroundWindowId: (targetApp: string) => Promise<string | undefined>;
+      }
+    ).resolveOpenCuBackgroundWindowId.bind(portal);
+
+    assert.equal(
+      await resolveBg("pid:75858"),
+      "9001",
+      "pid:75858 must match w.pid === 75858 (largest window) with priority over loose title match",
+    );
+    assert.equal(await resolveBg("PID:75858"), "9001", "PID:NNN matching must be case-insensitive");
+    assert.equal(
+      await resolveBg("pid:99999"),
+      undefined,
+      "unknown pid:NNN must return undefined instead of falling back to loose title/substring match",
+    );
+
+    // Verify PortalManager preserves windowId with zero geometryEpoch++ when alternating pid:75858 <-> 海马云电脑
+    let hooks!: {
+      onSessionChanged: (snap: Record<string, unknown>) => void;
+    };
+    portal.bindComputerUseEngine({
+      setHooks: (h: typeof hooks) => {
+        hooks = h;
+      },
+      dispatchPortalInput: async () => ({ handled: false }),
+      captureAndroidFrame: async () => null,
+    } as never);
+    const now = Date.now();
+    hooks.onSessionChanged({
+      sessionId: "s-pid",
+      portalId: "ptl-cu-s-pid",
+      platform: "macos",
+      mode: "background",
+      ownership: "agentWorking",
+      targetApp: "pid:75858",
+      createdAt: now,
+      updatedAt: now,
+      upstreamVersion: "0.9.2",
+      upstreamRepoUrl: "https://example.invalid/opencu",
+    });
+    const cap = await portal.captureFrame("ptl-cu-s-pid");
+    assert.ok(cap.frame);
+    const item = portal.listPortals().find((p) => p.id === "ptl-cu-s-pid")!;
+    assert.equal(item.windowId, "9001");
+    const epochBefore = item.geometryEpoch;
+
+    hooks.onSessionChanged({
+      sessionId: "s-pid",
+      portalId: "ptl-cu-s-pid",
+      platform: "macos",
+      mode: "background",
+      ownership: "agentWorking",
+      targetApp: "海马云电脑",
+      windowId: undefined,
+      createdAt: now,
+      updatedAt: Date.now(),
+      upstreamVersion: "0.9.2",
+      upstreamRepoUrl: "https://example.invalid/opencu",
+    });
+    const afterAlias = portal.listPortals().find((p) => p.id === "ptl-cu-s-pid")!;
+    assert.equal(afterAlias.windowId, "9001");
+    assert.equal(afterAlias.geometryEpoch, epochBefore);
+  });
+
+  test("OsCaptureDriver forwards freshSinceMs bypassing lastFrameCache, and macOS Swift helper falls back to SCScreenshotManager when SCStream is stale", async (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), "hp-oscap-fresh-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const fakeBin = join(tmp, "hp-mac-portal-v3");
+    writeFileSync(fakeBin, "#!/bin/sh\n");
+
+    const seenArgs: string[][] = [];
+    let callNum = 0;
+    const driver = new OsCaptureDriver({
+      platform: "darwin",
+      binDir: tmp,
+      hasCmd: () => true,
+      execBin: async (_cmd, args) => {
+        if (args[0] === "windows") {
+          return {
+            code: 0,
+            stdout: Buffer.from(
+              JSON.stringify([{ id: "8812", pid: 75858, appName: "Notes", title: "Notes", bounds: { x: 0, y: 0, width: 960, height: 600 } }]),
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] !== "capture") {
+          return { code: 0, stdout: Buffer.alloc(0), stderr: "" };
+        }
+        seenArgs.push([...args]);
+        callNum += 1;
+        return {
+          code: 0,
+          stdout: Buffer.from(`fake-jpeg-${callNum}`),
+          stderr: `dims:960x600\nbounds:0,0,960,600\ncursor:0.5000,0.5000,1\nseq:${callNum}\n`,
+        };
+      },
+    });
+    t.after(() => driver.dispose());
+
+    // 1. Regular capture populates lastFrameCache
+    const first = await driver.captureWindow("8812", { maxWidth: 960, quality: 72, fps: 1 });
+    assert.ok(first);
+    assert.equal(seenArgs.length, 1);
+
+    // 2. Immediate repeat without freshSinceMs hits lastFrameCache (0 extra helper calls)
+    const cachedHit = await driver.captureWindow("8812", { maxWidth: 960, quality: 72, fps: 1 });
+    assert.ok(cachedHit);
+    assert.equal(seenArgs.length, 1, "idle repeat within TTL must reuse lastFrameCache");
+
+    // 3. Immediate post-action refresh WITH freshSinceMs MUST bypass lastFrameCache and forward [sinceSeq="0", String(freshSinceMs)]!
+    const actionAt = 1_760_000_123_456;
+    const postAction = await driver.captureWindow("8812", {
+      maxWidth: 960,
+      quality: 72,
+      fps: 1,
+      freshSinceMs: actionAt,
+    });
+    assert.ok(postAction);
+    assert.equal(seenArgs.length, 2, "freshSinceMs must bypass lastFrameCache and invoke macOS helper");
+    assert.equal(seenArgs[1]![0], "capture");
+    assert.equal(seenArgs[1]![1], "8812");
+    assert.equal(seenArgs[1]![6], "0");
+    assert.equal(seenArgs[1]![7], String(actionAt));
+
+    // 4. Verify macOS Swift helper tracks latestFrameAtMs & falls back to SCScreenshotManager when frameAtMs < freshSinceMs
+    const osCapSrc = readFileSync(resolve(HOSTD_ROOT, "src/portal/osCapture.ts"), "utf8");
+    assert.match(osCapSrc, /var latestFrameAtMs:\s*Int64\s*=\s*0/);
+    assert.match(osCapSrc, /let streamFreshForAction = freshSinceMs <= 0 \|\| frameAtMs >= freshSinceMs/);
+    assert.match(osCapSrc, /let freshSinceMs = args\.count >= 8 \? \(Int64\(args\[7\]\) \?\? 0\) : 0/);
+    assert.match(osCapSrc, /SCScreenshotManager\.captureImage\(contentFilter:\s*filter,\s*configuration:\s*shotCfg\)/);
+
+    // 5. On macOS with swiftc installed, compile MAC_SWIFT_SRC cleanly to prove 0 syntax/type regressions
+    if (process.platform === "darwin" && spawnSync("which", ["swiftc"]).status === 0) {
+      const m = /const MAC_SWIFT_SRC = `([\s\S]*?)`;\n/.exec(osCapSrc);
+      assert.ok(m?.[1], "MAC_SWIFT_SRC literal must be extractable");
+      const swiftCode = m[1]
+        .replace(/\\`/g, "`")
+        .replace(/\\\\/g, "\\")
+        .replace(/\\\$/g, "$");
+      const swFile = join(tmp, "verify-mac-helper.swift");
+      const swBin = join(tmp, "verify-mac-helper");
+      writeFileSync(swFile, swiftCode, "utf8");
+      const comp = spawnSync("swiftc", ["-O", swFile, "-o", swBin], { encoding: "utf8" });
+      assert.equal(comp.status, 0, `swiftc must compile MAC_SWIFT_SRC cleanly: ${comp.stderr}`);
+    }
+  });
+
+  test("CdpSession keeps cursorVisible=true beyond 5000ms on both screencastFrame and captureScreenshot, clearing only on setCursorOverlay(null)/close", async (t) => {
+    const fakeJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x01, 0xff, 0xd9]).toString("base64");
+    const fakeScreencastB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x02, 0xff, 0xd9]).toString("base64");
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    t.after(async () => {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((r) => wss.close(() => r()));
+    });
+    const addr = wss.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    let activeWs: WsSocket | null = null;
+    wss.on("connection", (ws) => {
+      activeWs = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { id?: number; method?: string };
+        if (typeof msg.id !== "number") return;
+        if (msg.method === "Page.captureScreenshot") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: fakeJpegB64 } }));
+        } else if (msg.method === "Page.getNavigationHistory") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { currentIndex: 0, entries: [{ id: 1, url: "https://example.com", title: "Example" }] },
+            }),
+          );
+        } else if (msg.method === "Page.getLayoutMetrics") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: {
+                cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 800, scale: 1 },
+                visualViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 800, scale: 1 },
+              },
+            }),
+          );
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+
+    const session = new CdpSession("ptl-cdp-cursor", "tgt-cdp-cursor", "https://example.com", undefined, false, {
+      width: 1280,
+      height: 800,
+    });
+    t.after(() => session.close());
+    await session.connect(`ws://127.0.0.1:${addr.port}`, { skipInitialNavigate: true });
+
+    const emitted: PortalFramePayload[] = [];
+    const unsub = session.onFrame((f) => emitted.push(f));
+    t.after(unsub);
+
+    // Seed cursor with timestamp 15 seconds in the past (> 5000ms old!)
+    const staleCursor: BrowserCursorOverlay = {
+      x: 320,
+      y: 240,
+      viewportW: 1280,
+      viewportH: 800,
+      op: "click",
+      label: "思考中",
+      at: Date.now() - 15_000,
+    };
+    session.setCursorOverlay(staleCursor);
+
+    // 1. Page.captureScreenshot path MUST keep cursorVisible === true past 5000ms
+    const snap = await session.captureOnce();
+    assert.ok(snap);
+    assert.equal(snap.cursorVisible, true, "captureScreenshot must keep cursorVisible=true beyond 5000ms while cursorOverlay is active");
+
+    // 2. Page.screencastFrame path MUST also keep cursorVisible === true past 5000ms
+    const beforeLen = emitted.length;
+    assert.ok(activeWs);
+    (activeWs as WsSocket).send(
+      JSON.stringify({
+        method: "Page.screencastFrame",
+        params: {
+          sessionId: 1,
+          data: fakeScreencastB64,
+          metadata: { deviceWidth: 1280, deviceHeight: 800, timestamp: Date.now() / 1000 },
+        },
+      }),
+    );
+    const deadline = Date.now() + 1_000;
+    while (emitted.length <= beforeLen && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(emitted.length > beforeLen, "screencastFrame must emit frame to subscriber");
+    assert.equal(
+      emitted[emitted.length - 1]!.cursorVisible,
+      true,
+      "screencastFrame must keep cursorVisible=true beyond 5000ms while cursorOverlay is active",
+    );
+
+    // 3. Clearing via setCursorOverlay(null) immediately stops emitting cursorVisible
+    session.setCursorOverlay(null);
+    const snapCleared = await session.captureOnce();
+    assert.ok(snapCleared);
+    assert.equal(snapCleared.cursorVisible, undefined, "setCursorOverlay(null) must immediately omit cursorVisible");
   });
 });

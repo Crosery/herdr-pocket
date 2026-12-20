@@ -222,6 +222,7 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
         spaceId={guardedItem.aiBrowserSpaceId ?? cu?.sessionId}
         portalId={guardedItem.id}
         pageKey={guardedItem.aiBrowserPageLabel}
+        pageUrl={guardedItem.url}
         hidden={hidden}
       />
       <AiBrowserCursorOverlay
@@ -236,7 +237,7 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
         persistWhileWorking
       />
     </>
-  ), [cu?.sessionId, cursor, guardedItem.aiBrowserPageLabel, guardedItem.aiBrowserSpaceId, guardedItem.id, hidden, ownership]);
+  ), [cu?.sessionId, cursor, guardedItem.aiBrowserPageLabel, guardedItem.aiBrowserSpaceId, guardedItem.id, guardedItem.url, hidden, ownership]);
 
   const Icon = !cu ? Globe : cu.platform === "android" ? Smartphone : Monitor;
   return (
@@ -322,8 +323,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const [dismissedById, setDismissedById] = useState<Record<string, number>>({});
   const [dismissedHandoffAtById, setDismissedHandoffAtById] = useState<Record<string, number>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [manualSelectAt, setManualSelectAt] = useState<number>(0);
-  const [manualBaselineById, setManualBaselineById] = useState<Record<string, number>>({});
+  const [manualSelectionBaselines, setManualSelectionBaselines] = useState<Record<string, number> | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [box, setBox] = useState(INITIAL_BOX);
   const [dockSize, setDockSize] = useState<{ paneWidth: number; height: number } | null>(null);
@@ -495,13 +495,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         items,
         prevActiveId: lastStickyActiveIdRef.current,
         userSelectedId: selectedId,
-        manualSelectAt,
-        manualBaselineById,
+        manualActionBaselines: manualSelectionBaselines ?? undefined,
         prevActionAtById: prevActionAtByIdRef.current,
         getOwnership: (it) => it.computerUse?.ownership ?? it.aiBrowserOwnership,
         getActionAt: (it) => getFloatingPipAiActionAt(it),
+        getHostId: (it) => it.hostId,
       }),
-    [items, manualBaselineById, manualSelectAt, selectedId],
+    [items, manualSelectionBaselines, selectedId],
   );
 
   useLayoutEffect(() => {
@@ -516,8 +516,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   useEffect(() => {
     if (selectedId && activeItem && activeItem.id !== selectedId) {
       setSelectedId(null);
-      setManualSelectAt(0);
-      setManualBaselineById({});
+      setManualSelectionBaselines(null);
     }
   }, [activeItem, selectedId]);
 
@@ -882,13 +881,12 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   const recordManualFocus = useCallback(
     (portalId: string) => {
-      const baseline: Record<string, number> = {};
+      const baselines: Record<string, number> = {};
       for (const it of items) {
-        baseline[it.id] = getFloatingPipAiActionAt(it);
+        baselines[it.id] = getFloatingPipAiActionAt(it);
       }
       setSelectedId(portalId);
-      setManualSelectAt(Date.now());
-      setManualBaselineById(baseline);
+      setManualSelectionBaselines(baselines);
     },
     [items],
   );

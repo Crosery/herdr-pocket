@@ -169,7 +169,9 @@ const {
 } = await import("../src/components/AiBrowserCursorOverlay.tsx");
 const {
   AiBrowserCursorTrailLayer,
+  CURSOR_TRAIL_HOLD_MS,
   CURSOR_TRAIL_MAX_POINTS,
+  CURSOR_TRAIL_RESTING_FLOOR,
   pushCursorTrailWaypoint,
   resolveTrailSegmentAlpha,
 } = await import("../src/components/AiBrowserCursorTrailLayer.tsx");
@@ -317,34 +319,32 @@ describe("1. AI Browser multi-space auto-focus (#1 -> #2), manual click respect 
     });
     assert.equal(switchedTo3?.id, "ptl-aib-3", "newly opened #3 with newer AI action must auto-focus");
 
-    // 4. User manually clicks #1 at t=15_000 (capturing baseline {1: 10_000, 2: 12_000}) -> stays on #1!
+    // 4. User manually clicks #1 (capturing baseline {1: 10_000, 2: 12_000}) -> stays on #1!
     const manualStay = resolveAutoFocusFloatingPipItem({
       items: [sp2NewAction, sp1],
       prevActiveId: "ptl-aib-2",
       userSelectedId: "ptl-aib-1",
-      manualSelectAt: 15_000,
-      manualBaselineById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
+      manualActionBaselines: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       prevActionAtById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       getOwnership: (it) => it.aiBrowserOwnership,
       getActionAt: getFloatingPipAiActionAt,
     });
     assert.equal(manualStay?.id, "ptl-aib-1", "manual pill click on #1 must be respected");
 
-    // 5. Delayed/older AI event on #2 (14_000 <= manualSelectAt 15_000) MUST NOT break user's manual click!
+    // 5. Legacy fallback (caller passes ONLY manualSelectAt without baselines): older AI event <= manualSelectAt stays on #1
     const sp2BeforeManual = { ...sp2Initial, aiBrowserLastActionAt: 14_000 };
-    const stillManual = resolveAutoFocusFloatingPipItem({
+    const stillManualLegacy = resolveAutoFocusFloatingPipItem({
       items: [sp2BeforeManual, sp1],
       prevActiveId: "ptl-aib-1",
       userSelectedId: "ptl-aib-1",
       manualSelectAt: 15_000,
-      manualBaselineById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       prevActionAtById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       getOwnership: (it) => it.aiBrowserOwnership,
       getActionAt: getFloatingPipAiActionAt,
     });
-    assert.equal(stillManual?.id, "ptl-aib-1", "older AI action <= manualSelectAt must not override manual click");
+    assert.equal(stillManualLegacy?.id, "ptl-aib-1", "legacy manualSelectAt without baselines must still block older actions");
 
-    // 6. Strictly NEWER AI cursor action on #2 AFTER manual click (18_000 > 15_000) -> auto-switches to #2!
+    // 6. Strictly NEWER AI cursor action on #2 AFTER manual click (18_000 > baseline 12_000) -> auto-switches to #2!
     const sp2AfterManual = {
       ...sp2Initial,
       aiBrowserLastActionAt: 18_000,
@@ -354,8 +354,7 @@ describe("1. AI Browser multi-space auto-focus (#1 -> #2), manual click respect 
       items: [sp2AfterManual, sp1],
       prevActiveId: "ptl-aib-1",
       userSelectedId: "ptl-aib-1",
-      manualSelectAt: 15_000,
-      manualBaselineById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
+      manualActionBaselines: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       prevActionAtById: { "ptl-aib-1": 10_000, "ptl-aib-2": 12_000 },
       getOwnership: (it) => it.aiBrowserOwnership,
       getActionAt: getFloatingPipAiActionAt,
@@ -368,6 +367,183 @@ describe("1. AI Browser multi-space auto-focus (#1 -> #2), manual click respect 
       resolveStickyFloatingPipItem([sp2AfterManual, sp1], "ptl-aib-1", null, (it) => it.aiBrowserOwnership)?.id,
       "ptl-aib-1",
     );
+  });
+
+  test("P0 regression: ±24h and ±1y cross-host clock skew never breaks #1 -> #2 manual-override auto-focus", () => {
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+    const YEAR_MS = 365 * DAY_MS;
+    const viewerNow = 1_760_000_000_000;
+
+    for (const skewMs of [-DAY_MS, DAY_MS, -YEAR_MS, YEAR_MS]) {
+      const hostBase = viewerNow + skewMs;
+      const sp1 = makeSpacePortal("ptl-aib-1", {
+        hostId: "host-skewed",
+        createdAt: hostBase,
+        updatedAt: hostBase + 10_000,
+        aiBrowserLastActionAt: hostBase + 10_000,
+      });
+      const sp2 = makeSpacePortal("ptl-aib-2", {
+        hostId: "host-skewed",
+        createdAt: hostBase + 1_000,
+        updatedAt: hostBase + 12_000,
+        aiBrowserLastActionAt: hostBase + 12_000,
+      });
+
+      const baselines = {
+        "ptl-aib-1": getFloatingPipAiActionAt(sp1),
+        "ptl-aib-2": getFloatingPipAiActionAt(sp2),
+      };
+
+      // Even if a caller passes local viewer `manualSelectAt: viewerNow` alongside `manualActionBaselines`,
+      // unchanged #2 stays pinned on user-selected #1 (including when host is +24h/+1y ahead of viewer!).
+      const pinned = resolveAutoFocusFloatingPipItem({
+        items: [sp2, sp1],
+        prevActiveId: "ptl-aib-2",
+        userSelectedId: "ptl-aib-1",
+        manualSelectAt: viewerNow,
+        manualActionBaselines: baselines,
+        prevActionAtById: baselines,
+        getOwnership: (it) => it.aiBrowserOwnership,
+        getActionAt: getFloatingPipAiActionAt,
+        getHostId: (it) => it.hostId,
+      });
+      assert.equal(pinned?.id, "ptl-aib-1", `skew=${skewMs}ms: unchanged #2 must keep manual pin on #1`);
+
+      // Now #2 receives a genuinely NEW AI click (+500ms on its own remote clock, still -24h/-1y behind viewer!).
+      const sp2Next = {
+        ...sp2,
+        updatedAt: hostBase + 12_500,
+        aiBrowserLastActionAt: hostBase + 12_500,
+      };
+      const switched = resolveAutoFocusFloatingPipItem({
+        items: [sp2Next, sp1],
+        prevActiveId: "ptl-aib-1",
+        userSelectedId: "ptl-aib-1",
+        manualSelectAt: viewerNow,
+        manualActionBaselines: baselines,
+        prevActionAtById: baselines,
+        getOwnership: (it) => it.aiBrowserOwnership,
+        getActionAt: getFloatingPipAiActionAt,
+        getHostId: (it) => it.hostId,
+      });
+      assert.equal(switched?.id, "ptl-aib-2", `skew=${skewMs}ms: newer remote action on #2 must auto-switch #1 -> #2`);
+
+      // Brand-new space #3 (not present in baselines -> watermark defaults to 0) opens on skewed host -> auto-focuses #3!
+      const sp3Opened = makeSpacePortal("ptl-aib-3", {
+        hostId: "host-skewed",
+        createdAt: hostBase + 13_000,
+        updatedAt: hostBase + 13_000,
+        aiBrowserLastActionAt: hostBase + 13_000,
+      });
+      const switchedTo3 = resolveAutoFocusFloatingPipItem({
+        items: [sp3Opened, sp2, sp1],
+        prevActiveId: "ptl-aib-1",
+        userSelectedId: "ptl-aib-1",
+        manualSelectAt: viewerNow,
+        manualActionBaselines: baselines,
+        prevActionAtById: baselines,
+        getOwnership: (it) => it.aiBrowserOwnership,
+        getActionAt: getFloatingPipAiActionAt,
+        getHostId: (it) => it.hostId,
+      });
+      assert.equal(switchedTo3?.id, "ptl-aib-3", `skew=${skewMs}ms: unseen new space #3 must auto-focus`);
+    }
+
+    // Two DIFFERENT hosts skewed 24h apart: #1 on local host (viewerNow), #2 on lagging remote host (viewerNow - 24h)
+    const hostA1 = makeSpacePortal("ptl-aib-hostA", {
+      hostId: "host-a",
+      aiBrowserLastActionAt: viewerNow + 10_000,
+    });
+    const hostB2Before = makeSpacePortal("ptl-aib-hostB", {
+      hostId: "host-b",
+      aiBrowserLastActionAt: viewerNow - DAY_MS + 10_000,
+    });
+    const crossHostBaselines = {
+      "ptl-aib-hostA": getFloatingPipAiActionAt(hostA1),
+      "ptl-aib-hostB": getFloatingPipAiActionAt(hostB2Before),
+    };
+    const hostB2After = {
+      ...hostB2Before,
+      aiBrowserLastActionAt: viewerNow - DAY_MS + 11_000,
+    };
+    const crossHostSwitch = resolveAutoFocusFloatingPipItem({
+      items: [hostB2After, hostA1],
+      prevActiveId: "ptl-aib-hostA",
+      userSelectedId: "ptl-aib-hostA",
+      manualActionBaselines: crossHostBaselines,
+      prevActionAtById: crossHostBaselines,
+      getOwnership: (it) => it.aiBrowserOwnership,
+      getActionAt: getFloatingPipAiActionAt,
+      getHostId: (it) => it.hostId,
+    });
+    assert.equal(
+      crossHostSwitch?.id,
+      "ptl-aib-hostB",
+      "remote host B lagging 24h behind host A must still auto-focus on genuinely new action",
+    );
+
+    // AiBrowserFloatingPiP must use clock-skew-immune manualSelectionBaselines without passing local viewer Date.now() as manualSelectAt
+    const pipSrc = readDesktop("src/components/AiBrowserFloatingPiP.tsx");
+    assert.match(pipSrc, /manualSelectionBaselines/);
+    assert.match(pipSrc, /manualActionBaselines:\s*manualSelectionBaselines/);
+    assert.doesNotMatch(pipSrc, /setManualSelectAt\(Date\.now\(\)\)/);
+
+    // Seeded 200-run adversarial cross-host clock-skew storm (±1 year, random frame churn, manual pins, new actions)
+    let seed = 0x517cc1b7;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x1_0000_0000;
+    };
+    for (let i = 0; i < 200; i += 1) {
+      const skewA = Math.floor((nextRand() * 2 - 1) * YEAR_MS);
+      const skewB = i % 2 === 0 ? skewA : Math.floor((nextRand() * 2 - 1) * YEAR_MS);
+      const sameHost = i % 2 === 0;
+      const hostA = sameHost ? "host-shared" : `host-a-${i}`;
+      const hostB = sameHost ? "host-shared" : `host-b-${i}`;
+      const tA = viewerNow + skewA;
+      const tB = sameHost ? tA + Math.floor(nextRand() * 5_000) : viewerNow + skewB;
+      const p1 = makeSpacePortal("sp-1", { hostId: hostA, aiBrowserLastActionAt: tA, updatedAt: tA });
+      const p2 = makeSpacePortal("sp-2", { hostId: hostB, aiBrowserLastActionAt: tB, updatedAt: tB });
+      const base = { "sp-1": tA, "sp-2": tB };
+
+      // Pure frame churn (huge updatedAt jump, unchanged aiBrowserLastActionAt) MUST keep manual pin on sp-1
+      const churnRes = resolveAutoFocusFloatingPipItem({
+        items: [{ ...p2, updatedAt: tB + 999_999 }, p1],
+        prevActiveId: "sp-1",
+        userSelectedId: "sp-1",
+        manualSelectAt: viewerNow,
+        manualActionBaselines: base,
+        prevActionAtById: base,
+        getOwnership: (it) => it.aiBrowserOwnership,
+        getActionAt: getFloatingPipAiActionAt,
+        getHostId: (it) => it.hostId,
+      });
+      assert.equal(churnRes?.id, "sp-1", `iter ${i}: frame churn must not override manual pin`);
+
+      // Genuine new AI action on sp-2 (+1..500ms on sp-2's own host clock) MUST switch to sp-2
+      const nextTB = sameHost ? Math.max(tA, tB) + 1 + Math.floor(nextRand() * 500) : tB + 1 + Math.floor(nextRand() * 500);
+      const actionRes = resolveAutoFocusFloatingPipItem({
+        items: [{ ...p2, aiBrowserLastActionAt: nextTB, updatedAt: nextTB }, p1],
+        prevActiveId: "sp-1",
+        userSelectedId: "sp-1",
+        manualSelectAt: viewerNow,
+        manualActionBaselines: base,
+        prevActionAtById: base,
+        getOwnership: (it) => it.aiBrowserOwnership,
+        getActionAt: getFloatingPipAiActionAt,
+        getHostId: (it) => it.hostId,
+      });
+      assert.equal(actionRes?.id, "sp-2", `iter ${i}: genuine new action on sp-2 must auto-switch despite skew`);
+    }
+  });
+
+  test("P1 regression: PureAssistantStage inline expanded browser wires #1/#2 switcher pills & clock-skew-immune auto-follow", () => {
+    const stageSrc = readDesktop("src/components/PureAssistantStage.tsx");
+    assert.match(stageSrc, /orderFloatingPipSpacePills/);
+    assert.match(stageSrc, /resolveAutoFocusFloatingPipItem/);
+    assert.match(stageSrc, /manualActionBaselines:\s*inlineManualBaselines/);
+    assert.match(stageSrc, /data-testid="assistant-inline-browser-spaces"/);
+    assert.match(stageSrc, /data-testid=\{`assistant-inline-space-pill-\$\{idx \+ 1\}`\}/);
   });
 });
 
@@ -451,15 +627,43 @@ describe("2. previewFps P2P 3rd arg, proportional frame acceptance & persistent 
     );
     assert.match(trailHtml, /<canvas[^>]*data-testid="aib-cursor-trail-canvas"/);
 
-    // Pure trail waypoint ring tests
+    // Pure trail waypoint ring tests: must survive 8s+ LLM thinking gaps while agentWorking & stay bounded!
     let pts = pushCursorTrailWaypoint([], { nx: 0.2, ny: 0.2, at: 1_000, op: "move" }, 1_000);
     pts = pushCursorTrailWaypoint(pts, { nx: 0.6, ny: 0.5, fromNx: 0.2, fromNy: 0.2, at: 1_100, op: "click" }, 1_100);
     assert.equal(pts.length, 2);
+    // Simulate an 8-second LLM thinking pause (> 2.4s CURSOR_TRAIL_HOLD_MS): prior waypoints MUST remain retained!
+    pts = pushCursorTrailWaypoint(pts, { nx: 0.8, ny: 0.7, at: 1_100 + 8_000, op: "click" }, 1_100 + 8_000);
+    assert.equal(pts.length, 3, "8s LLM thinking gap must not erase recent trail polyline while agentWorking");
     for (let i = 0; i < CURSOR_TRAIL_MAX_POINTS + 15; i += 1) {
-      pts = pushCursorTrailWaypoint(pts, { nx: (i % 10) / 10, ny: 0.4, at: 1_200 + i * 20, op: "move" }, 1_200 + i * 20);
+      pts = pushCursorTrailWaypoint(pts, { nx: (i % 10) / 10, ny: 0.4, at: 10_000 + i * 20, op: "move" }, 10_000 + i * 20);
     }
     assert.ok(pts.length <= CURSOR_TRAIL_MAX_POINTS, "trail buffer must stay bounded");
     assert.ok(resolveTrailSegmentAlpha(0, 1) > resolveTrailSegmentAlpha(1200, 0.2));
+    assert.ok(
+      resolveTrailSegmentAlpha(CURSOR_TRAIL_HOLD_MS + 6_000, 1.0) >= CURSOR_TRAIL_RESTING_FLOOR - 1e-6,
+      "trail segment alpha must settle to calm resting visibility instead of vanishing at 2.4s",
+    );
+    assert.equal(
+      resolveTrailSegmentAlpha(CURSOR_TRAIL_HOLD_MS + 6_000, 1.0, false),
+      0,
+      "non-persistent trail mode must still fade to 0 after hold window",
+    );
+
+    // React 19 pure render guardrail: AiBrowserCursorTrailLayer must NOT mutate or read .current inside render body
+    const trailSrc = readDesktop("src/components/AiBrowserCursorTrailLayer.tsx");
+    const compBody = trailSrc.slice(trailSrc.indexOf("export function AiBrowserCursorTrailLayer("));
+    const beforeEffect = compBody.slice(0, compBody.indexOf("useIsomorphicLayoutEffect("));
+    const afterEffect = compBody.slice(compBody.indexOf("if (!activeWorking)"));
+    assert.doesNotMatch(
+      beforeEffect,
+      /\.current\b/,
+      "AiBrowserCursorTrailLayer must not read or mutate ref.current in render body before layout effect",
+    );
+    assert.doesNotMatch(
+      afterEffect,
+      /\.current\b/,
+      "AiBrowserCursorTrailLayer JSX must not read ref.current during render",
+    );
 
     // Zero trail SVG lines in AiBrowserCursorOverlay.tsx / ai-browser.css
     const overlaySrc = readDesktop("src/components/AiBrowserCursorOverlay.tsx");
@@ -480,15 +684,28 @@ describe("2. previewFps P2P 3rd arg, proportional frame acceptance & persistent 
 });
 
 describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <canvas> trail pixels", () => {
-  test("renders persistent cursor past 5.5s, paints visible pink motion trail & click ripple pixels on <canvas>, and clears immediately on ownership exit", async (t) => {
+  test("renders persistent cursor past 5.5s, keeps calm trail across 8s thinking gap under React 19 StrictMode, clears on URL/space/ownership exit", async (t) => {
     const chromeBin = findChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser cursor & trail verification");
 
-    // 1. Start Vite dev server on ephemeral loopback port to compile & serve our REAL React components
+    // 1. Start Vite dev server on genuine ephemeral loopback port with isolated cacheDir
+    const vitePort = await new Promise<number>((resolvePort, rejectPort) => {
+      const probe = createServer();
+      probe.listen(0, "127.0.0.1", () => {
+        const p = (probe.address() as AddressInfo).port;
+        probe.close(() => resolvePort(p));
+      });
+      probe.on("error", rejectPort);
+    });
+    const viteCacheDir = mkdtempSync(path.join(tmpdir(), "hp-vite-cursor-trail-"));
+    t.after(() => {
+      rmSync(viteCacheDir, { recursive: true, force: true });
+    });
+
     const harnessVirtualUrl = "/__cursor_trail_harness__.tsx";
     const harnessResolvedId = path.join(DESKTOP_ROOT, "__cursor_trail_harness__.tsx");
     const harnessCode = `
-      import React, { useEffect, useState } from "react";
+      import React, { StrictMode, useEffect, useState } from "react";
       import { createRoot } from "react-dom/client";
       import "/src/styles/ai-browser.css";
       import { AiBrowserCursorOverlay } from "/src/components/AiBrowserCursorOverlay.tsx";
@@ -499,6 +716,10 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
       function Harness() {
         const [state, setState] = useState({
           ownership: "agentWorking",
+          portalId: "ptl-aib-chrome-1",
+          spaceId: "sp-chrome-1",
+          pageKey: "p1",
+          pageUrl: "https://example.com/page-a",
           cursor: {
             x: 160,
             y: 120,
@@ -511,7 +732,7 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
           },
         });
         useEffect(() => {
-          (window as any).__setCursorState = (next: any) => setState(next);
+          (window as any).__setCursorState = (next: any) => setState((prev) => ({ ...prev, ...next }));
           (window as any).__harnessReady = true;
         }, []);
 
@@ -531,38 +752,53 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
               ownership={state.ownership as any}
               stageRect={STAGE_RECT}
               surface="pip"
-              portalId="ptl-aib-chrome-1"
-              spaceId="sp-chrome-1"
-              pageKey="p1"
+              portalId={state.portalId}
+              spaceId={state.spaceId}
+              pageKey={state.pageKey}
+              pageUrl={state.pageUrl}
             />
             <AiBrowserCursorOverlay
               cursor={state.cursor}
               ownership={state.ownership as any}
               stageRect={STAGE_RECT}
               surface="pip"
-              portalId="ptl-aib-chrome-1"
-              spaceId="sp-chrome-1"
-              pageKey="p1"
+              portalId={state.portalId}
+              spaceId={state.spaceId}
+              pageKey={state.pageKey}
               persistWhileWorking
             />
           </div>
         );
       }
 
-      createRoot(document.getElementById("root")!).render(<Harness />);
+      createRoot(document.getElementById("root")!).render(
+        <StrictMode>
+          <Harness />
+        </StrictMode>,
+      );
     `;
 
+    const desktopNodeModules = path.resolve(path.dirname(DESKTOP_PKG_PATH), "node_modules");
     const viteServer = await vite.createServer({
       root: DESKTOP_ROOT,
+      cacheDir: viteCacheDir,
       configFile: false,
       logLevel: "silent",
       esbuild: { jsx: "automatic" },
       resolve: {
         alias: {
           "@herdr-pocket/protocol": path.resolve(REPO_ROOT, "packages/protocol/src/index.ts"),
+          react: path.join(desktopNodeModules, "react"),
+          "react-dom": path.join(desktopNodeModules, "react-dom"),
+          "lucide-react": path.join(desktopNodeModules, "lucide-react"),
         },
       },
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
+      server: {
+        host: "127.0.0.1",
+        port: vitePort,
+        strictPort: true,
+        fs: { allow: [REPO_ROOT, path.dirname(DESKTOP_PKG_PATH)] },
+      },
       optimizeDeps: { noDiscovery: false },
       plugins: [
         {
@@ -831,11 +1067,145 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
       `expected continuous visible motion trail pixels along mid-path segment, got ${trailMetrics.midSegmentPinkPixels}`,
     );
 
-    // Step 3: Ownership exits to "user" -> BOTH pointer overlay AND <canvas> trail layer unmount immediately!
+    // Step 2b: Simulate an 8-second LLM thinking gap (+8000ms past 2.4s hold): calm resting trail MUST remain painted!
+    const after8sThinking = await evalJs<{
+      midSegmentPinkPixels: number;
+      dataPoints: number;
+      pointerCount: number;
+    }>(`(async () => {
+      const realNow = Date.now.bind(Date);
+      Date.now = () => realNow() + 8000;
+      try {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const canvas = document.querySelector('[data-testid="aib-cursor-trail-canvas"]');
+        const ctx = canvas.getContext("2d");
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const dpr = canvas.width / 640;
+        let midSegmentPinkPixels = 0;
+        for (let y = 0; y < canvas.height; y += 1) {
+          for (let x = 0; x < canvas.width; x += 1) {
+            const idx = (y * canvas.width + x) * 4;
+            const r = img.data[idx];
+            const g = img.data[idx + 1];
+            const b = img.data[idx + 2];
+            const a = img.data[idx + 3];
+            if (a > 12 && r > 150 && r > g + 40 && b > 60) {
+              const cssX = x / dpr;
+              const cssY = y / dpr;
+              if (cssX >= 150 && cssX <= 430 && cssY >= 95 && cssY <= 260) {
+                midSegmentPinkPixels += 1;
+              }
+            }
+          }
+        }
+        return {
+          midSegmentPinkPixels,
+          dataPoints: Number(canvas.getAttribute("data-points") || "0"),
+          pointerCount: document.querySelectorAll(".aib-ghost-pointer").length,
+        };
+      } finally {
+        Date.now = realNow;
+      }
+    })()`);
+    assert.equal(after8sThinking.pointerCount, 1, "pointer must remain visible during 8s thinking gap");
+    assert.ok(after8sThinking.dataPoints >= 3, "8s thinking gap must preserve bounded trail waypoints");
+    assert.ok(
+      after8sThinking.midSegmentPinkPixels > 20,
+      `expected resting trail pixels to stay painted across 8s thinking gap, got ${after8sThinking.midSegmentPinkPixels}`,
+    );
+
+    // Step 2c: Page URL navigation resets trail cleanly (same pageKey="p1", new pageUrl)
+    const afterUrlChange = await evalJs<{ dataPoints: number; midSegmentPinkPixels: number }>(`(async () => {
+      window.__setCursorState({
+        pageUrl: "https://example.com/page-b",
+        cursor: { x: 100, y: 100, viewportW: 1280, viewportH: 800, op: "navigate", label: "新页面", at: Date.now() + 200 },
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const canvas = document.querySelector('[data-testid="aib-cursor-trail-canvas"]');
+      const ctx = canvas.getContext("2d");
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const dpr = canvas.width / 640;
+      let midSegmentPinkPixels = 0;
+      for (let y = 0; y < canvas.height; y += 1) {
+        for (let x = 0; x < canvas.width; x += 1) {
+          const idx = (y * canvas.width + x) * 4;
+          if (img.data[idx + 3] > 12 && img.data[idx] > 150 && img.data[idx] > img.data[idx + 1] + 40) {
+            const cssX = x / dpr;
+            const cssY = y / dpr;
+            if (cssX >= 150 && cssX <= 430 && cssY >= 95 && cssY <= 260) midSegmentPinkPixels += 1;
+          }
+        }
+      }
+      return { dataPoints: Number(canvas.getAttribute("data-points") || "0"), midSegmentPinkPixels };
+    })()`);
+    assert.equal(afterUrlChange.dataPoints, 1, "URL change must reset trail buffer to single new waypoint");
+    assert.equal(afterUrlChange.midSegmentPinkPixels, 0, "URL change must clear previous page's mid-path trail pixels");
+
+    // Step 2d: Space switch (new spaceId/portalId) builds fresh trail then clears cleanly on switch!
+    const afterSpaceSwitch = await evalJs<{ beforePoints: number; afterPoints: number; midSegmentPinkPixels: number }>(`(async () => {
+      const waitFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const now = Date.now();
+      window.__setCursorState({
+        cursor: { x: 640, y: 360, viewportW: 1280, viewportH: 800, op: "move", label: "移动", at: now + 220 },
+      });
+      await waitFrames();
+      window.__setCursorState({
+        cursor: { x: 960, y: 560, viewportW: 1280, viewportH: 800, op: "click", label: "点击", at: now + 250 },
+      });
+      await waitFrames();
+      const canvasBefore = document.querySelector('[data-testid="aib-cursor-trail-canvas"]');
+      const beforePoints = Number(canvasBefore.getAttribute("data-points") || "0");
+
+      window.__setCursorState({
+        portalId: "ptl-aib-chrome-2",
+        spaceId: "sp-chrome-2",
+        cursor: { x: 100, y: 100, viewportW: 1280, viewportH: 800, op: "open", label: "空间2", at: now + 280 },
+      });
+      await waitFrames();
+      const canvas = document.querySelector('[data-testid="aib-cursor-trail-canvas"]');
+      const ctx = canvas.getContext("2d");
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const dpr = canvas.width / 640;
+      let midSegmentPinkPixels = 0;
+      for (let y = 0; y < canvas.height; y += 1) {
+        for (let x = 0; x < canvas.width; x += 1) {
+          const idx = (y * canvas.width + x) * 4;
+          if (img.data[idx + 3] > 12 && img.data[idx] > 150 && img.data[idx] > img.data[idx + 1] + 40) {
+            const cssX = x / dpr;
+            const cssY = y / dpr;
+            if (cssX >= 150 && cssX <= 430 && cssY >= 95 && cssY <= 260) midSegmentPinkPixels += 1;
+          }
+        }
+      }
+      return {
+        beforePoints,
+        afterPoints: Number(canvas.getAttribute("data-points") || "0"),
+        midSegmentPinkPixels,
+      };
+    })()`);
+    assert.ok(afterSpaceSwitch.beforePoints >= 3, "space 1 should have accumulated >= 3 trail points before switch");
+    assert.equal(afterSpaceSwitch.afterPoints, 1, "space switch must reset trail buffer to single new waypoint");
+    assert.equal(afterSpaceSwitch.midSegmentPinkPixels, 0, "space switch must clear previous space's mid-path trail pixels");
+
+    // Step 3: Ownership exits to "agentHandoff" and "user" -> BOTH pointer overlay AND <canvas> trail layer unmount immediately!
+    const afterHandoffExit = await evalJs<{ pointerCount: number; canvasCount: number }>(`(async () => {
+      window.__setCursorState({
+        ownership: "agentHandoff",
+        cursor: { x: 960, y: 560, viewportW: 1280, viewportH: 800, op: "click", at: Date.now() + 300 },
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {
+        pointerCount: document.querySelectorAll(".aib-ghost-pointer").length,
+        canvasCount: document.querySelectorAll('[data-testid="aib-cursor-trail-canvas"]').length,
+      };
+    })()`);
+    assert.equal(afterHandoffExit.pointerCount, 0, "agentHandoff must immediately hide virtual cursor");
+    assert.equal(afterHandoffExit.canvasCount, 0, "agentHandoff must immediately unmount canvas trail layer");
+
     const afterUserExit = await evalJs<{ pointerCount: number; canvasCount: number }>(`(async () => {
       window.__setCursorState({
         ownership: "user",
-        cursor: { x: 960, y: 560, viewportW: 1280, viewportH: 800, op: "click", at: Date.now() },
+        cursor: { x: 960, y: 560, viewportW: 1280, viewportH: 800, op: "click", at: Date.now() + 400 },
       });
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       return {
@@ -845,5 +1215,6 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
     })()`);
     assert.equal(afterUserExit.pointerCount, 0, "user ownership must immediately hide virtual cursor");
     assert.equal(afterUserExit.canvasCount, 0, "user ownership must immediately unmount canvas trail layer");
+    assert.deepEqual(browserErrors, [], "React 19 StrictMode cursor + trail harness must produce zero console/runtime errors");
   });
 });

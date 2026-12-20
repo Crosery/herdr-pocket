@@ -1005,10 +1005,12 @@ export function isFreshAiCursor(
   cursor: BrowserCursorOverlay | undefined,
   ownership: string | undefined,
   nowMs: number,
+  persistWhileWorking = false,
 ): cursor is BrowserCursorOverlay {
   if (ownership !== "agentWorking") return false;
   if (!cursor) return false;
   if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) || !Number.isFinite(cursor.at)) return false;
+  if (persistWhileWorking) return true;
   return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
 }
 
@@ -1127,6 +1129,7 @@ function MobileAiCursorOverlay({
   panOffsetX,
   panOffsetY,
   onActiveChange,
+  persistWhileWorking = true,
 }: {
   portalId: string;
   cursor?: BrowserCursorOverlay;
@@ -1139,6 +1142,8 @@ function MobileAiCursorOverlay({
   panOffsetX: number;
   panOffsetY: number;
   onActiveChange?: (active: boolean) => void;
+  /** Keep the virtual cursor persistently rendered across thinking gaps while `ownership === "agentWorking"` (default `true`). */
+  persistWhileWorking?: boolean;
 }) {
   const p = usePalette();
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -1158,16 +1163,16 @@ function MobileAiCursorOverlay({
   const lastRippleSigRef = useRef("");
 
   useEffect(() => {
-    if (!cursor || ownership !== "agentWorking") return;
+    if (persistWhileWorking || !cursor || ownership !== "agentWorking") return;
     const now = Date.now();
     setNowTick(now);
     const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
     if (remaining <= 0) return;
     const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
     return () => clearTimeout(timer);
-  }, [cursor?.at, ownership]);
+  }, [cursor?.at, ownership, persistWhileWorking]);
 
-  const visible = isFreshAiCursor(cursor, ownership, nowTick) && boxW > 0 && boxH > 0;
+  const visible = isFreshAiCursor(cursor, ownership, nowTick, persistWhileWorking) && boxW > 0 && boxH > 0;
 
   useEffect(() => {
     onActiveChange?.(visible);
@@ -3011,6 +3016,7 @@ function MobilePortalModalContent({
               panOffsetX={panOffsetX}
               panOffsetY={panOffsetY}
               onActiveChange={setAiCursorActive}
+              persistWhileWorking
             />
           ) : null}
           {hasFrame && effectiveControlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (

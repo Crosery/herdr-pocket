@@ -853,10 +853,13 @@ export class PortalManager {
         const prevTargetApp = existing.computerUse?.targetApp?.trim().toLowerCase() ?? "";
         const nextTargetApp = snap.targetApp?.trim().toLowerCase() ?? "";
         const cachedWin = this.resolvedCuWindowByPortal.get(portalId);
+        const nextPidMatch = /^pid:(\d+)$/i.exec(nextTargetApp);
+        const nextParsedPid = nextPidMatch ? Number(nextPidMatch[1]) : null;
         const matchesCachedWin = Boolean(
           cachedWin &&
             nextTargetApp &&
-            (cachedWin.appName?.trim().toLowerCase() === nextTargetApp ||
+            ((nextParsedPid !== null && Number.isSafeInteger(nextParsedPid) && cachedWin.pid === nextParsedPid) ||
+              cachedWin.appName?.trim().toLowerCase() === nextTargetApp ||
               cachedWin.bundleId?.trim().toLowerCase() === nextTargetApp ||
               cachedWin.title?.trim().toLowerCase() === nextTargetApp),
         );
@@ -925,7 +928,7 @@ export class PortalManager {
         // Invalidate stale cached OpenCU screenshot so live osCapture runs immediately after write actions,
         // while keeping the idle cuLastFrames cache intact when no action just mutated the window.
         this.cuLastFrames.delete(portalId);
-        this.schedulePostActionPoke(portalId);
+        this.schedulePostActionPoke(portalId, info.at);
       },
       onSessionClosed: (sessionId) => {
         const portalId = `ptl-cu-${sessionId}`;
@@ -1686,7 +1689,15 @@ export class PortalManager {
 
   async captureFrame(
     portalId: string,
-    opts?: { maxWidth?: number; quality?: number; showCursor?: boolean; fps?: number; sinceNativeSeq?: string; skipBase64?: boolean },
+    opts?: {
+      maxWidth?: number;
+      quality?: number;
+      showCursor?: boolean;
+      fps?: number;
+      sinceNativeSeq?: string;
+      freshSinceMs?: number;
+      skipBase64?: boolean;
+    },
     isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
     const item = this.items.get(portalId) ?? null;
@@ -1864,30 +1875,39 @@ export class PortalManager {
     const rawClean = targetApp.trim().toLowerCase();
     const clean = rawClean.replace(/\.app$/i, "");
     if (!clean) return undefined;
+    const pidMatch = /^pid:(\d+)$/i.exec(rawClean);
+    const parsedPid = pidMatch ? Number(pidMatch[1]) : null;
+    const hasExactPidTarget = parsedPid !== null && Number.isSafeInteger(parsedPid) && parsedPid > 0;
     const baseAliases = APP_ALIASES[clean] ?? APP_ALIASES[rawClean] ?? [clean];
     const aliases = [...new Set([clean, rawClean, ...baseAliases].filter(Boolean))];
     const wins = await this.capture.listWindows().catch(() => []);
     let best: { win: RemoteWindowInfo; rank: number; area: number } | null = null;
     for (const w of wins) {
       if (w.isScreen || !w.id) continue;
-      const bundleLower = (w.bundleId ?? "").trim().toLowerCase();
-      const appLower = (w.appName ?? "").trim().toLowerCase().replace(/\.app$/i, "");
-      const titleLower = (w.title ?? "").trim().toLowerCase();
-      if (!bundleLower && !appLower && !titleLower) continue;
-
       let rank = 0;
-      if (bundleLower && aliases.some((a) => bundleLower === a)) {
-        rank = 4;
-      } else if (appLower && aliases.some((a) => appLower === a)) {
-        rank = 3;
-      } else if (titleLower && aliases.some((a) => titleLower === a)) {
-        rank = 2;
-      } else if (
-        (bundleLower && aliases.some((a) => a.length >= 3 && (bundleLower.includes(a) || a.includes(bundleLower)))) ||
-        (appLower && aliases.some((a) => appLower.includes(a) || a.includes(appLower))) ||
-        (titleLower && aliases.some((a) => a.length >= 2 && titleLower.includes(a)))
-      ) {
-        rank = 1;
+      if (hasExactPidTarget) {
+        if (typeof w.pid === "number" && w.pid === parsedPid) {
+          rank = 5;
+        }
+      } else {
+        const bundleLower = (w.bundleId ?? "").trim().toLowerCase();
+        const appLower = (w.appName ?? "").trim().toLowerCase().replace(/\.app$/i, "");
+        const titleLower = (w.title ?? "").trim().toLowerCase();
+        if (!bundleLower && !appLower && !titleLower) continue;
+
+        if (bundleLower && aliases.some((a) => bundleLower === a)) {
+          rank = 4;
+        } else if (appLower && aliases.some((a) => appLower === a)) {
+          rank = 3;
+        } else if (titleLower && aliases.some((a) => titleLower === a)) {
+          rank = 2;
+        } else if (
+          (bundleLower && aliases.some((a) => a.length >= 3 && (bundleLower.includes(a) || a.includes(bundleLower)))) ||
+          (appLower && aliases.some((a) => appLower.includes(a) || a.includes(appLower))) ||
+          (titleLower && aliases.some((a) => a.length >= 2 && titleLower.includes(a)))
+        ) {
+          rank = 1;
+        }
       }
       if (rank === 0) continue;
       const area = Math.max(1, (w.bounds?.width ?? 1) * (w.bounds?.height ?? 1));
@@ -2083,10 +2103,14 @@ export class PortalManager {
    * an inline screenshot (`allowDedup: false`, `sinceNativeSeq: undefined`), delivering a fresh
    * rendered frame in `< 250ms` while leaving the idle `cuLastFrames` cache untouched.
    */
-  private schedulePostActionPoke(portalId: string): void {
+  private schedulePostActionPoke(portalId: string, actionAt?: number): void {
     this.clearPostActionPokes(portalId);
     if (![...this.streamWatchers.values()].some((w) => w.portalId === portalId)) return;
     const scheduledAt = Date.now();
+    const freshSinceMs =
+      typeof actionAt === "number" && Number.isFinite(actionAt) && actionAt > 0
+        ? Math.floor(actionAt)
+        : scheduledAt;
     const timers: NodeJS.Timeout[] = [];
     for (const delayMs of POST_ACTION_POKE_DELAYS_MS) {
       const t = setTimeout(() => {
@@ -2124,6 +2148,7 @@ export class PortalManager {
             showCursor: lead.showCursor,
             fps: lead.fps,
             sinceNativeSeq: undefined,
+            freshSinceMs,
             skipBase64,
           },
           isPokeStale,

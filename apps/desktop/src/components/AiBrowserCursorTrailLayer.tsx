@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import {
@@ -12,14 +12,22 @@ import {
 
 /** Maximum recent cursor waypoints retained in the continuous canvas trail buffer. */
 export const CURSOR_TRAIL_MAX_POINTS = 28;
-/** Duration (ms) a motion ribbon stays visible after movement before gently fading into the active cursor halo. */
+/** Duration (ms) a motion ribbon stays at vivid active opacity before settling into calm resting visibility while working. */
 export const CURSOR_TRAIL_HOLD_MS = 2_400;
+/** Calm resting opacity floor retained across 3-10s+ LLM thinking gaps while `ownership === "agentWorking"`. */
+export const CURSOR_TRAIL_RESTING_FLOOR = 0.34;
 /** Duration (ms) for expanding canvas click / double-click ripple rings. */
 export const CURSOR_TRAIL_RIPPLE_MS = 680;
+/** Backdated timestamp offset (ms) for synthetic drag/click origin hops so segments ease smoothly into the head point. */
+const CURSOR_TRAIL_ORIGIN_OFFSET_MS = 60;
+/** Stagger delay (ms) between the primary and secondary rings of a double-click ripple. */
+const CURSOR_TRAIL_DOUBLE_RING_DELAY_MS = 120;
 /** Minimum normalized travel distance required to record an intermediate drag/motion hop. */
 const CURSOR_TRAIL_MIN_DELTA = 1e-4;
 /** Default Herdr Pocket primary pink accent used when CSS custom properties are unavailable (e.g. offscreen canvas tests). */
 const DEFAULT_TRAIL_ACCENT = "#ec4899";
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface CursorTrailPoint {
   nx: number;
@@ -43,6 +51,8 @@ export interface AiBrowserCursorTrailLayerProps {
   spaceId?: string;
   portalId?: string;
   pageKey?: string;
+  /** Optional active page URL; changing URL clears stale cross-page trails cleanly even within the same tab label. */
+  pageUrl?: string;
   hidden?: boolean;
 }
 
@@ -53,7 +63,7 @@ function clamp01(v: number): number {
 
 /**
  * Pure helper appending a new cursor waypoint (and optional drag/click origin) into a bounded
- * waypoint ring while retaining the live head point for continuous active-cursor rendering.
+ * waypoint ring while retaining the recent motion polyline throughout `agentWorking` thinking gaps.
  */
 export function pushCursorTrailWaypoint(
   prevPoints: readonly CursorTrailPoint[],
@@ -66,12 +76,16 @@ export function pushCursorTrailWaypoint(
     op: CursorOpKind;
   },
   nowMs = next.at,
+  opts?: { persistWhileWorking?: boolean },
 ): CursorTrailPoint[] {
+  const persistWhileWorking = opts?.persistWhileWorking ?? true;
   const nx = clamp01(next.nx);
   const ny = clamp01(next.ny);
   const at = Number.isFinite(next.at) ? next.at : nowMs;
-  const pruned = prevPoints.filter((pt) => nowMs - pt.at <= CURSOR_TRAIL_HOLD_MS);
-  const out = [...pruned];
+  const retained = persistWhileWorking
+    ? prevPoints
+    : prevPoints.filter((pt) => nowMs - pt.at <= CURSOR_TRAIL_HOLD_MS);
+  const out = [...retained];
 
   if (
     typeof next.fromNx === "number" &&
@@ -86,7 +100,7 @@ export function pushCursorTrailWaypoint(
       !last || Math.hypot(fnx - last.nx, fny - last.ny) > CURSOR_TRAIL_MIN_DELTA;
     const farFromNext = Math.hypot(nx - fnx, ny - fny) > CURSOR_TRAIL_MIN_DELTA;
     if (farFromLast && farFromNext) {
-      out.push({ nx: fnx, ny: fny, at: Math.max(0, at - 60), op: "move" });
+      out.push({ nx: fnx, ny: fny, at: Math.max(0, at - CURSOR_TRAIL_ORIGIN_OFFSET_MS), op: "move" });
     }
   }
 
@@ -107,10 +121,20 @@ export function pushCursorTrailWaypoint(
 
 /**
  * Computes segment opacity for a trail ribbon segment based on age and position along the path.
+ * When `persistWhileWorking` is true (default), smoothly eases from vivid active opacity down
+ * to `CURSOR_TRAIL_RESTING_FLOOR` so the bounded recent polyline stays calmly visible across
+ * 3-10s+ LLM thinking gaps without vanishing.
  */
-export function resolveTrailSegmentAlpha(ageMs: number, progress01: number): number {
+export function resolveTrailSegmentAlpha(
+  ageMs: number,
+  progress01: number,
+  persistWhileWorking = true,
+): number {
   const safeAge = Math.max(0, Number.isFinite(ageMs) ? ageMs : CURSOR_TRAIL_HOLD_MS);
-  const timeFactor = Math.max(0, 1 - safeAge / CURSOR_TRAIL_HOLD_MS);
+  const decayProgress = Math.min(1, safeAge / CURSOR_TRAIL_HOLD_MS);
+  const timeFactor = persistWhileWorking
+    ? CURSOR_TRAIL_RESTING_FLOOR + (1 - CURSOR_TRAIL_RESTING_FLOOR) * (1 - decayProgress)
+    : Math.max(0, 1 - decayProgress);
   const tailFactor = 0.16 + 0.84 * clamp01(progress01);
   return Math.max(0, Math.min(1, timeFactor * tailFactor));
 }
@@ -133,7 +157,7 @@ function resolvePrimaryCssColor(canvas: HTMLCanvasElement): string {
 /**
  * Pure Canvas 2D renderer for the continuous AI cursor motion ribbon, live anchor halo,
  * and expanding click/dblclick ripple rings. Returns `true` when additional animation frames
- * are still active (e.g. fading trail or expanding ripple).
+ * are still active (e.g. active decay ramp or expanding ripple).
  */
 export function drawCursorTrailFrame(
   ctx: CanvasRenderingContext2D,
@@ -146,9 +170,20 @@ export function drawCursorTrailFrame(
     nowMs: number;
     accentColor: string;
     surface: AiBrowserCursorSurface;
+    persistWhileWorking?: boolean;
   },
 ): { needsNextFrame: boolean; drewSegments: number; drewRipples: number } {
-  const { canvasWidth, canvasHeight, stageRect, points, ripples, nowMs, accentColor, surface } = opts;
+  const {
+    canvasWidth,
+    canvasHeight,
+    stageRect,
+    points,
+    ripples,
+    nowMs,
+    accentColor,
+    surface,
+    persistWhileWorking = true,
+  } = opts;
   ctx.clearRect(0, 0, canvasWidth, canvasHeight);
 
   if (
@@ -173,7 +208,9 @@ export function drawCursorTrailFrame(
   let drewSegments = 0;
   let drewRipples = 0;
 
-  const activePoints = points.filter((p) => nowMs - p.at <= CURSOR_TRAIL_HOLD_MS);
+  const activePoints = persistWhileWorking
+    ? points
+    : points.filter((p) => nowMs - p.at <= CURSOR_TRAIL_HOLD_MS);
   const headPoint = points[points.length - 1] ?? null;
 
   // 1. Continuous smooth motion trail ribbon across recent waypoints
@@ -188,7 +225,7 @@ export function drawCursorTrailFrame(
       const pt = activePoints[i]!;
       const age = Math.max(0, nowMs - pt.at);
       const progress = i / (coords.length - 1);
-      const alpha = resolveTrailSegmentAlpha(age, progress);
+      const alpha = resolveTrailSegmentAlpha(age, progress, persistWhileWorking);
       if (alpha <= 0.015) continue;
       if (age < CURSOR_TRAIL_HOLD_MS) needsNextFrame = true;
 
@@ -241,7 +278,7 @@ export function drawCursorTrailFrame(
     if (elapsed < 0 || elapsed > CURSOR_TRAIL_RIPPLE_MS) continue;
     needsNextFrame = true;
     const center = toCanvasPoint(r);
-    const ringDelays = r.double ? [0, 120] : [0];
+    const ringDelays = r.double ? [0, CURSOR_TRAIL_DOUBLE_RING_DELAY_MS] : [0];
     for (const delay of ringDelays) {
       const localElapsed = elapsed - delay;
       const ringDur = CURSOR_TRAIL_RIPPLE_MS - delay;
@@ -268,8 +305,9 @@ export function drawCursorTrailFrame(
 /**
  * Sibling `<canvas>` layer mounted alongside `<AiBrowserCursorOverlay />` in Floating PiP
  * and full stage `renderStageOverlay`. Continuously records `(nx, ny, at, op)` cursor
- * waypoints while `ownership === "agentWorking"` and renders a smooth pink motion trail
- * plus click ripples without adding any SVG trail lines to `AiBrowserCursorOverlay.tsx`.
+ * waypoints while `ownership === "agentWorking"`, retains the bounded recent motion polyline
+ * at a calm resting visibility across multi-second LLM thinking gaps, and keeps React 19
+ * rendering 100% pure by confining all ref updates and canvas draws strictly to layout effects.
  */
 export function AiBrowserCursorTrailLayer({
   cursor,
@@ -279,6 +317,7 @@ export function AiBrowserCursorTrailLayer({
   spaceId,
   portalId,
   pageKey,
+  pageUrl,
   hidden = false,
 }: AiBrowserCursorTrailLayerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -288,7 +327,6 @@ export function AiBrowserCursorTrailLayer({
   const lastCursorKeyRef = useRef<string>("");
   const rafRef = useRef<number | null>(null);
   const stageRectRef = useRef<ContainedFrameRect>(stageRect);
-  stageRectRef.current = stageRect;
 
   const visible = isAiCursorOverlayVisible({
     cursor,
@@ -296,20 +334,40 @@ export function AiBrowserCursorTrailLayer({
     hidden,
     persistWhileWorking: true,
   });
+  const activeWorking = visible && Boolean(cursor) && ownership === "agentWorking";
+  const identity = `${portalId ?? ""}|${spaceId ?? ""}|${pageKey ?? ""}|${pageUrl ?? ""}`;
 
-  const identity = `${portalId ?? ""}|${spaceId ?? ""}|${pageKey ?? ""}`;
-  if (lastIdentityRef.current !== identity) {
-    lastIdentityRef.current = identity;
-    pointsRef.current = [];
-    ripplesRef.current = [];
-    lastCursorKeyRef.current = "";
-  }
+  useIsomorphicLayoutEffect(() => {
+    stageRectRef.current = stageRect;
 
-  if (!visible || !cursor) {
-    pointsRef.current = [];
-    ripplesRef.current = [];
-    lastCursorKeyRef.current = "";
-  } else {
+    const stopRaf = () => {
+      if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafRef.current);
+      }
+      rafRef.current = null;
+    };
+
+    if (lastIdentityRef.current !== identity) {
+      lastIdentityRef.current = identity;
+      pointsRef.current = [];
+      ripplesRef.current = [];
+      lastCursorKeyRef.current = "";
+    }
+
+    if (!activeWorking || !cursor) {
+      pointsRef.current = [];
+      ripplesRef.current = [];
+      lastCursorKeyRef.current = "";
+      stopRaf();
+      const canvas = canvasRef.current;
+      if (canvas) {
+        canvas.dataset.points = "0";
+        const ctx = canvas.getContext("2d");
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      return stopRaf;
+    }
+
     const projected = projectCursorToStage(cursor, stageRect, surface);
     if (projected) {
       const opKind = classifyCursorOp(cursor.op);
@@ -327,6 +385,7 @@ export function AiBrowserCursorTrailLayer({
             op: opKind,
           },
           now,
+          { persistWhileWorking: true },
         );
         if (opKind === "click" || opKind === "dblclick") {
           ripplesRef.current = [
@@ -336,24 +395,9 @@ export function AiBrowserCursorTrailLayer({
         }
       }
     }
-  }
 
-  useEffect(() => {
-    const stopRaf = () => {
-      if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafRef.current);
-      }
-      rafRef.current = null;
-    };
-
-    if (!visible || !cursor) {
-      stopRaf();
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext("2d");
-        ctx?.clearRect(0, 0, canvas.width, canvas.height);
-      }
-      return stopRaf;
+    if (canvasRef.current) {
+      canvasRef.current.dataset.points = String(pointsRef.current.length);
     }
 
     const paint = () => {
@@ -391,6 +435,7 @@ export function AiBrowserCursorTrailLayer({
         nowMs: now,
         accentColor: resolvePrimaryCssColor(canvas),
         surface,
+        persistWhileWorking: true,
       });
 
       if (res.needsNextFrame && typeof requestAnimationFrame === "function") {
@@ -402,24 +447,26 @@ export function AiBrowserCursorTrailLayer({
     paint();
     return stopRaf;
   }, [
+    activeWorking,
     cursor?.at,
+    cursor?.fromX,
+    cursor?.fromY,
     cursor?.op,
+    cursor?.viewportH,
+    cursor?.viewportW,
     cursor?.x,
     cursor?.y,
-    hidden,
-    ownership,
-    pageKey,
-    portalId,
-    spaceId,
+    identity,
     stageRect.height,
     stageRect.left,
+    stageRect.scaleX,
+    stageRect.scaleY,
     stageRect.top,
     stageRect.width,
     surface,
-    visible,
   ]);
 
-  if (!visible || !cursor || ownership !== "agentWorking") {
+  if (!activeWorking) {
     return null;
   }
 
@@ -429,7 +476,7 @@ export function AiBrowserCursorTrailLayer({
       className="aib-cursor-trail-canvas"
       data-testid="aib-cursor-trail-canvas"
       data-surface={surface}
-      data-points={pointsRef.current.length}
+      data-points={0}
       aria-hidden="true"
       style={{
         position: "absolute",

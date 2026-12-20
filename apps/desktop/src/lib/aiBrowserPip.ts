@@ -680,18 +680,30 @@ export function getFloatingPipAiActionAt(item: {
   return Math.max(explicitAt, cursorAt);
 }
 
-export interface AutoFocusFloatingPipInput<T extends { id: string }> {
+export interface AutoFocusFloatingPipInput<T extends { id: string; hostId?: string }> {
   items: readonly T[];
   prevActiveId: string | null;
   userSelectedId: string | null;
-  /** Timestamp of the user's explicit manual pill click / takeover (`0` when none). */
+  /**
+   * Optional legacy local-clock timestamp of manual pill click / takeover (`0` when none).
+   * Only used as a fallback when neither `manualActionBaselines` nor `manualBaselineById`
+   * is provided, because comparing remote host timestamps against viewer `Date.now()` fails
+   * under cross-host clock skew.
+   */
   manualSelectAt?: number;
-  /** Per-item AI action watermark captured at manual selection (guards against cross-host clock skew). */
+  /**
+   * Per-space AI action watermark captured at manual selection (same-host clock vs same-host clock;
+   * unseen spaces default to `0`). 100% immune to cross-host clock skew (±24h / ±1y).
+   */
+  manualActionBaselines?: Readonly<Record<string, number>>;
+  /** Backward-compatible alias of `manualActionBaselines`. */
   manualBaselineById?: Readonly<Record<string, number>>;
   /** Per-item AI action timestamp seen on the previous committed render (identifies genuinely NEW actions). */
   prevActionAtById?: Readonly<Record<string, number>>;
   getOwnership: (item: T) => unknown;
   getActionAt: (item: T) => number;
+  /** Optional host identifier extractor so cross-host comparisons never compare unsynchronized wall clocks. */
+  getHostId?: (item: T) => string | undefined;
 }
 
 /**
@@ -699,13 +711,15 @@ export interface AutoFocusFloatingPipInput<T extends { id: string }> {
  *
  * - Keeps sticky anti-flicker behavior when concurrent spaces only churn frames (`updatedAt`).
  * - Auto-switches focus to another AI-active space (`#2`) whenever `#2` receives a genuinely NEW
- *   AI open/action/cursor timestamp strictly newer than both `#1`'s last AI action AND any manual
- *   user pill-click / takeover timestamp (and strictly newer than `#2`'s previously observed action).
- * - Respects explicit manual user clicks / takeovers until a strictly newer AI action occurs.
+ *   AI open/action/cursor timestamp strictly newer than its previously observed action (and for
+ *   same-host spaces, strictly newer than `#1`'s last AI action).
+ * - Respects explicit manual user clicks / takeovers using clock-skew-immune per-space baseline
+ *   watermarks (`candActionAt > (manualActionBaselines[cand.id] ?? 0)`), comparing each space's
+ *   remote-host timestamp strictly against its own remote-host watermark.
  * - Never lets a background `agentWorking` action hijack an active `agentHandoff` unless the
  *   challenger is also in `agentHandoff`.
  */
-export function resolveAutoFocusFloatingPipItem<T extends { id: string }>(
+export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?: string }>(
   input: AutoFocusFloatingPipInput<T>,
 ): T | null {
   const {
@@ -713,22 +727,32 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string }>(
     prevActiveId,
     userSelectedId,
     manualSelectAt = 0,
+    manualActionBaselines,
     manualBaselineById,
     prevActionAtById,
     getOwnership,
     getActionAt,
+    getHostId,
   } = input;
   const sticky = resolveStickyFloatingPipItem(items, prevActiveId, userSelectedId, getOwnership);
   if (!sticky || items.length <= 1) return sticky;
 
   const stickyOwn = getOwnership(sticky);
   const stickyActionAt = getActionAt(sticky);
+  const stickyHostId = getHostId ? getHostId(sticky) : sticky.hostId;
   const hasManualPin = Boolean(userSelectedId && sticky.id === userSelectedId);
   const effectiveManualAt =
     Number.isFinite(manualSelectAt) && manualSelectAt > 0 ? manualSelectAt : 0;
+  const effectiveBaselines = manualActionBaselines ?? manualBaselineById;
+  const hasPrevMap = prevActionAtById !== undefined;
+  const stickyHasNewAction =
+    hasPrevMap &&
+    Object.prototype.hasOwnProperty.call(prevActionAtById, sticky.id) &&
+    stickyActionAt > (prevActionAtById[sticky.id] ?? 0);
 
   let winner: T | null = null;
   let winnerActionAt = stickyActionAt;
+  let winnerDelta = 0;
   let winnerIsHandoff = false;
 
   for (const cand of items) {
@@ -743,33 +767,52 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string }>(
     if (!(candActionAt > 0)) continue;
 
     // Must be genuinely NEW compared to the previous render (or a newly opened space).
-    if (prevActionAtById !== undefined && Object.prototype.hasOwnProperty.call(prevActionAtById, cand.id)) {
-      const prevCandActionAt = prevActionAtById[cand.id] ?? 0;
+    let prevCandActionAt = 0;
+    if (hasPrevMap && Object.prototype.hasOwnProperty.call(prevActionAtById, cand.id)) {
+      prevCandActionAt = prevActionAtById[cand.id] ?? 0;
       if (!(candActionAt > prevCandActionAt)) continue;
     }
 
-    // Must be strictly newer than the currently focused space's last AI action.
-    if (!(candActionAt > stickyActionAt)) continue;
+    // Same-host spaces share a clock so candidate action must be strictly newer than sticky's last action.
+    // Different hosts may have arbitrary wall-clock skew (±24h+): never compare raw wall clocks across
+    // different hosts; instead require that sticky did not also receive a new action on this tick.
+    const candHostId = getHostId ? getHostId(cand) : cand.hostId;
+    const isCrossHost = Boolean(stickyHostId && candHostId && stickyHostId !== candHostId);
+    if (isCrossHost) {
+      if (stickyHasNewAction) continue;
+      if (!hasPrevMap && effectiveBaselines === undefined && !(candActionAt > stickyActionAt)) continue;
+    } else if (!(candActionAt > stickyActionAt)) {
+      continue;
+    }
 
     // Respect manual user pill-click / takeover until a strictly newer AI action occurs.
+    let candRefAt = prevCandActionAt;
     if (hasManualPin || effectiveManualAt > 0) {
-      if (effectiveManualAt > 0 && !(candActionAt > effectiveManualAt)) continue;
-      if (
-        manualBaselineById &&
-        Object.prototype.hasOwnProperty.call(manualBaselineById, cand.id) &&
-        !(candActionAt > (manualBaselineById[cand.id] ?? 0))
-      ) {
+      if (effectiveBaselines !== undefined) {
+        // Clock-skew-immune same-space watermark comparison: remote clock vs same space's remote clock
+        // (`0` for newly opened spaces not present at manual selection time).
+        const baselineAt = effectiveBaselines[cand.id] ?? 0;
+        if (!(candActionAt > baselineAt)) continue;
+        candRefAt = Math.max(candRefAt, baselineAt);
+      } else if (effectiveManualAt > 0 && !(candActionAt > effectiveManualAt)) {
+        // Backward-compatible fallback when caller supplies only `manualSelectAt` without baselines.
         continue;
       }
     }
 
+    const candDelta = candActionAt - candRefAt;
+    const winnerHostId = winner ? (getHostId ? getHostId(winner) : winner.hostId) : undefined;
+    const challengersCrossHost = Boolean(winner && winnerHostId && candHostId && winnerHostId !== candHostId);
+
     if (
       !winner ||
       (candIsHandoff && !winnerIsHandoff) ||
-      (candIsHandoff === winnerIsHandoff && candActionAt > winnerActionAt)
+      (candIsHandoff === winnerIsHandoff &&
+        (challengersCrossHost ? candDelta > winnerDelta : candActionAt > winnerActionAt))
     ) {
       winner = cand;
       winnerActionAt = candActionAt;
+      winnerDelta = candDelta;
       winnerIsHandoff = candIsHandoff;
     }
   }
