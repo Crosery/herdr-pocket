@@ -489,6 +489,11 @@ export function shouldDesktopShellYieldKeyToMonaco(ev: KeyEventShortcutLike): bo
     if (ev.shiftKey && lower === "k") {
       return true;
     }
+  } else {
+    // macOS Cmd+Option+F (Find & Replace) and Cmd+Option+Up/Down (Add Cursor Above/Below).
+    if (lower === "f" || key === "ArrowUp" || key === "ArrowDown") {
+      return true;
+    }
   }
 
   return false;

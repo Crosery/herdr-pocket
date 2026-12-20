@@ -1558,6 +1558,7 @@ export class AiBrowserEngine {
   private profileReadyBarriers = new Map<string, Promise<BrowserSpaceAuthState>>();
   private prewarmedClaimBySpace = new Map<string, CdpSession>();
   private activeSpaceOps = new Map<string, number>();
+  private allocQueueTail: Promise<void> = Promise.resolve();
   private readonly maxActiveSpaces: number;
   private readonly ephemeralIdleReapMs: number;
   private readonly finishedAgentIdleReapMs: number;
@@ -2097,12 +2098,64 @@ export class AiBrowserEngine {
     else this.activeSpaceOps.set(spaceId, next);
   }
 
-  /** Never auto-reap human-owned spaces, human handoff spaces, auth-blackout spaces, or spaces actively running ops. */
+  /** Never auto-reap human-owned spaces, human handoff spaces, auth-blackout spaces, actively watched spaces, or spaces actively running ops. */
   private isSpaceProtectedFromReap(sp: ManagedSpace): boolean {
     if (sp.ownership === "user" || sp.ownership === "agentHandoff") return true;
     if (sp.authBlackout) return true;
     if (this.hasActiveSpaceLock(sp.id)) return true;
+    for (const pg of sp.pages) {
+      const sess = sp.pool.get(pg.portalKey);
+      if (sess && typeof sess.hasActiveWatchers === "function" && sess.hasActiveWatchers()) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  private hasActiveStreamWatchers(sp: ManagedSpace): boolean {
+    for (const pg of sp.pages) {
+      const sess = sp.pool.get(pg.portalKey);
+      if (sess && typeof sess.hasActiveWatchers === "function" && sess.hasActiveWatchers()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async withAllocationLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.allocQueueTail;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.allocQueueTail = prev.then(
+      () => gate,
+      () => gate,
+    );
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** Wait for at least one disposable (non-user, non-handoff, unwatched) in-flight AI space lock to release before quota eviction. */
+  private async waitForAnyDisposableSpaceLockToSettle(): Promise<boolean> {
+    const lockPromises: Promise<void>[] = [];
+    for (const sp of this.spaces.values()) {
+      if (sp.ownership === "user" || sp.ownership === "agentHandoff" || sp.authBlackout) continue;
+      if (this.hasActiveStreamWatchers(sp)) continue;
+      const prefix = `${sp.id}:`;
+      for (const [k, p] of this.pageWriteLocks.entries()) {
+        if (k.startsWith(prefix)) {
+          lockPromises.push(p.catch(() => {}));
+        }
+      }
+    }
+    if (lockPromises.length === 0) return false;
+    await Promise.race(lockPromises);
+    return true;
   }
 
   /** Reaps idle disposable AI spaces past their configured idle threshold. Never touches user/handoff/active spaces. */
@@ -2199,112 +2252,128 @@ export class AiBrowserEngine {
     auth?: "optional" | "required";
     background?: boolean;
   }): Promise<ManagedSpace> {
-    this.reapIdleSpaces();
-    this.evictDisposableSpacesForQuota(Math.max(0, this.maxActiveSpaces - 1));
-    const isUser = opts.actor === "user";
-    const isEphemeral = opts.profileMode === "ephemeral";
-    const rawProfileId = opts.profileId?.trim() || "";
-    if (isEphemeral && opts.auth === "required") {
-      throw makeEngineError(
-        "AUTH_PROFILE_REQUIRED",
-        "auth=required 需要持久工作 Profile，已拒绝在匿名临时隔离空间中继续导航 [AUTH_PROFILE_REQUIRED]",
-      );
-    }
-
-    let targetPool: CdpBrowserPool = this.pool;
-    let resolvedWorkProfileId: string | null = null;
-    if (!isEphemeral && rawProfileId && rawProfileId !== "default") {
-      if (!this.supportsIsolatedWorkProfiles) {
-        throw new Error(
-          "当前仅支持 default 持久 Profile 或 profileMode=ephemeral 临时隔离，暂不支持未隔离的自定义持久 Profile",
-        );
+    return this.withAllocationLock(async () => {
+      const targetBeforeAdd = Math.max(0, this.maxActiveSpaces - 1);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        this.reapIdleSpaces();
+        this.evictDisposableSpacesForQuota(targetBeforeAdd);
+        if (this.spaces.size <= targetBeforeAdd) break;
+        const settled = await this.waitForAnyDisposableSpaceLockToSettle();
+        if (!settled) break;
       }
-      const safeId = sanitizeWorkProfileId(rawProfileId);
-      if (!safeId) {
+      this.reapIdleSpaces();
+      this.evictDisposableSpacesForQuota(targetBeforeAdd);
+      if (this.spaces.size >= this.maxActiveSpaces) {
         throw makeEngineError(
-          "INVALID_PROFILE_ID",
-          `无效的工作 Profile 标识 "${rawProfileId}"（仅允许小写字母、数字、点、横线与下划线）`,
+          "SPACE_QUOTA_EXCEEDED",
+          `活跃浏览器空间已达上限（${this.maxActiveSpaces}），且全部处于用户接管/登录交接/直播观看或执行保护中，请先关闭无用空间后重试`,
         );
       }
-      resolvedWorkProfileId = safeId;
-      targetPool = this.getOrCreateWorkProfilePool(safeId);
-    }
+      const isUser = opts.actor === "user";
+      const isEphemeral = opts.profileMode === "ephemeral";
+      const rawProfileId = opts.profileId?.trim() || "";
+      if (isEphemeral && opts.auth === "required") {
+        throw makeEngineError(
+          "AUTH_PROFILE_REQUIRED",
+          "auth=required 需要持久工作 Profile，已拒绝在匿名临时隔离空间中继续导航 [AUTH_PROFILE_REQUIRED]",
+        );
+      }
 
-    const id = opts.id?.trim() || `ai-${this.nextSpaceSeq++}`;
-    let browserContextId: string | undefined;
-    let claimedStandby: CdpSession | null = null;
-    if (isEphemeral) {
-      // Fast path: claim a strictly unused pre-warmed anonymous BrowserContext+Target pair (never recycles dirty pages).
-      const warm =
-        typeof targetPool.claimEphemeralStandby === "function"
-          ? targetPool.claimEphemeralStandby(`ai-${id}-p1`)
-          : null;
-      if (warm) {
-        browserContextId = warm.browserContextId;
-        claimedStandby = warm.session;
-      } else {
-        if (typeof targetPool.createBrowserContext !== "function") {
-          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+      let targetPool: CdpBrowserPool = this.pool;
+      let resolvedWorkProfileId: string | null = null;
+      if (!isEphemeral && rawProfileId && rawProfileId !== "default") {
+        if (!this.supportsIsolatedWorkProfiles) {
+          throw new Error(
+            "当前仅支持 default 持久 Profile 或 profileMode=ephemeral 临时隔离，暂不支持未隔离的自定义持久 Profile",
+          );
         }
-        try {
-          browserContextId = await targetPool.createBrowserContext();
-        } catch {
-          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+        const safeId = sanitizeWorkProfileId(rawProfileId);
+        if (!safeId) {
+          throw makeEngineError(
+            "INVALID_PROFILE_ID",
+            `无效的工作 Profile 标识 "${rawProfileId}"（仅允许小写字母、数字、点、横线与下划线）`,
+          );
         }
-        if (!browserContextId) {
-          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+        resolvedWorkProfileId = safeId;
+        targetPool = this.getOrCreateWorkProfilePool(safeId);
+      }
+
+      const id = opts.id?.trim() || `ai-${this.nextSpaceSeq++}`;
+      let browserContextId: string | undefined;
+      let claimedStandby: CdpSession | null = null;
+      if (isEphemeral) {
+        // Fast path: claim a strictly unused pre-warmed anonymous BrowserContext+Target pair (never recycles dirty pages).
+        const warm =
+          typeof targetPool.claimEphemeralStandby === "function"
+            ? targetPool.claimEphemeralStandby(`ai-${id}-p1`)
+            : null;
+        if (warm) {
+          browserContextId = warm.browserContextId;
+          claimedStandby = warm.session;
+        } else {
+          if (typeof targetPool.createBrowserContext !== "function") {
+            throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+          }
+          try {
+            browserContextId = await targetPool.createBrowserContext();
+          } catch {
+            throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+          }
+          if (!browserContextId) {
+            throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+          }
         }
       }
-    }
-    const profileId = isEphemeral
-      ? `ephemeral:${id}`
-      : resolvedWorkProfileId
-        ? resolvedWorkProfileId
-        : "default";
-    const profileLabel = isEphemeral
-      ? "临时隔离"
-      : resolvedWorkProfileId
-        ? `独立工作 Profile · ${resolvedWorkProfileId}`
-        : "Pocket 持久";
-    const now = this.now();
-    const sp: ManagedSpace = {
-      id,
-      name:
-        opts.name?.trim() ||
-        (isUser ? `浏览空间 · ${id.replace(/^ai-/, "")}` : `AI 浏览 · ${id.replace(/^ai-/, "")}`),
-      kind: isUser ? "user" : "ai",
-      ownership: isUser ? "user" : "agentWorking",
-      activePage: "p1",
-      ...(browserContextId ? { browserContextId } : {}),
-      ...(opts.agentKey ? { agentKey: opts.agentKey, ownerAgentId: opts.agentKey } : {}),
-      ...(opts.createKey ? { createKey: opts.createKey } : {}),
-      profileId,
-      profileLabel,
-      pool: targetPool,
-      authState: isEphemeral ? "anonymous" : "opening",
-      authBlackout: false,
-      timeline: [],
-      nextActionSeq: 0,
-      revision: 1,
-      createdAt: now,
-      updatedAt: now,
-      pages: [],
-      nextPageNum: 1,
-    };
-    if (claimedStandby) {
-      this.prewarmedClaimBySpace.set(sp.id, claimedStandby);
-    }
-    if (!isEphemeral) {
-      await this.ensureProfileReady(sp, opts.auth ?? "optional");
-    }
-    this.spaces.set(sp.id, sp);
-    // Re-enforce bounded quota synchronously after async BrowserContext/profile creation so concurrent opens cannot overshoot.
-    this.evictDisposableSpacesForQuota(this.maxActiveSpaces, sp.id);
-    if (!(opts.background && this.hasForegroundWorkingSpace(sp.id))) {
-      this.activeSpaceId = sp.id;
-    }
-    this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId, authState: sp.authState });
-    return sp;
+      const profileId = isEphemeral
+        ? `ephemeral:${id}`
+        : resolvedWorkProfileId
+          ? resolvedWorkProfileId
+          : "default";
+      const profileLabel = isEphemeral
+        ? "临时隔离"
+        : resolvedWorkProfileId
+          ? `独立工作 Profile · ${resolvedWorkProfileId}`
+          : "Pocket 持久";
+      const now = this.now();
+      const sp: ManagedSpace = {
+        id,
+        name:
+          opts.name?.trim() ||
+          (isUser ? `浏览空间 · ${id.replace(/^ai-/, "")}` : `AI 浏览 · ${id.replace(/^ai-/, "")}`),
+        kind: isUser ? "user" : "ai",
+        ownership: isUser ? "user" : "agentWorking",
+        activePage: "p1",
+        ...(browserContextId ? { browserContextId } : {}),
+        ...(opts.agentKey ? { agentKey: opts.agentKey, ownerAgentId: opts.agentKey } : {}),
+        ...(opts.createKey ? { createKey: opts.createKey } : {}),
+        profileId,
+        profileLabel,
+        pool: targetPool,
+        authState: isEphemeral ? "anonymous" : "opening",
+        authBlackout: false,
+        timeline: [],
+        nextActionSeq: 0,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+        pages: [],
+        nextPageNum: 1,
+      };
+      if (claimedStandby) {
+        this.prewarmedClaimBySpace.set(sp.id, claimedStandby);
+      }
+      if (!isEphemeral) {
+        await this.ensureProfileReady(sp, opts.auth ?? "optional");
+      }
+      this.spaces.set(sp.id, sp);
+      // Final synchronous bound check inside serialized allocation lock.
+      this.evictDisposableSpacesForQuota(this.maxActiveSpaces, sp.id);
+      if (!(opts.background && this.hasForegroundWorkingSpace(sp.id))) {
+        this.activeSpaceId = sp.id;
+      }
+      this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId, authState: sp.authState });
+      return sp;
+    });
   }
 
   private hasForegroundWorkingSpace(excludeId?: string): boolean {
@@ -3908,6 +3977,9 @@ export class AiBrowserEngine {
             // Never silently hijack human-owned or login-handoff spaces on implicit agent open; isolate into a fresh space instead.
             if (candidate.ownership === "user" || candidate.ownership === "agentHandoff") return false;
             if (candidate.ownerAgentId && (!reqAgentKey || candidate.ownerAgentId !== reqAgentKey)) return false;
+          } else {
+            // Implicit user open (no spaceId) prefers user-owned spaces and avoids disrupting an active agentWorking/handoff space.
+            if (candidate.ownership !== "user") return false;
           }
           return true;
         };

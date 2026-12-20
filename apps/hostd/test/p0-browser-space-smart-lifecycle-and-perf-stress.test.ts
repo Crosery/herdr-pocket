@@ -23,6 +23,7 @@ class TrackedFakeSession {
   closed = false;
   canGoBack = false;
   canGoForward = false;
+  activeWatchers = false;
   rawCdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
   private netListeners = new Set<() => void>();
   private cursor: unknown = null;
@@ -89,7 +90,7 @@ class TrackedFakeSession {
 
   setAuthBlackout(): void {}
   hasActiveWatchers(): boolean {
-    return false;
+    return this.activeWatchers;
   }
   getLatestFrame(): null {
     return null;
@@ -111,6 +112,8 @@ class TrackedFakePool {
   createdContextCount = 0;
   disposedContextCount = 0;
   activeNetworkListeners = 0;
+  createContextDelayMs?: (seq: number) => number;
+  openDelayMs?: (seq: number) => number;
   private nextTargetSeq = 1;
   private nextCtxSeq = 1;
   private popupListeners = new Set<(info: PopupTargetInfo) => void>();
@@ -131,7 +134,10 @@ class TrackedFakePool {
   }
 
   async createBrowserContext(): Promise<string> {
-    const ctxId = `ctx-${this.nextCtxSeq++}`;
+    const seq = this.nextCtxSeq++;
+    const waitMs = this.createContextDelayMs?.(seq) ?? 0;
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const ctxId = `ctx-${seq}`;
     this.activeContexts.add(ctxId);
     this.createdContextCount += 1;
     return ctxId;
@@ -148,7 +154,10 @@ class TrackedFakePool {
     url: string,
     opts?: { browserContextId?: string },
   ): Promise<CdpSession> {
-    const targetId = `target-${this.nextTargetSeq++}`;
+    const seq = this.nextTargetSeq++;
+    const waitMs = this.openDelayMs?.(seq) ?? 0;
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const targetId = `target-${seq}`;
     const sess = new TrackedFakeSession(
       portalKey,
       targetId,
@@ -575,6 +584,97 @@ test("Track 11C-04: 50-round high-stress concurrent open/reuse/ephemeral/finish/
   } finally {
     engine.shutdown();
     assert.equal(pool.listenerCount, 0, "shutdown MUST unregister all pool listeners");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Track 11C-05 (P1-3 & P2-4 regression): active stream watchers never reaped/evicted, 10 staggered concurrent opens never exceed MAX_ACTIVE_BROWSER_SPACES=6, and implicit user open never hijacks agentWorking", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hp-11c-p1-3-"));
+  const pool = new TrackedFakePool();
+  let clockMs = 1_700_300_000_000;
+  // Staggered async latencies to stress concurrent quota allocation races
+  pool.createContextDelayMs = (seq) => (seq % 4) * 8;
+  pool.openDelayMs = (seq) => (seq % 3) * 6;
+
+  const engine = new AiBrowserEngine({
+    pool: pool as unknown as CdpBrowserPool,
+    profileRoot: dir,
+    maxActiveSpaces: MAX_ACTIVE_BROWSER_SPACES,
+    ephemeralIdleReapMs: 5_000,
+    finishedAgentIdleReapMs: 10_000,
+    reaperIntervalMs: 0,
+    now: () => clockMs,
+  });
+
+  try {
+    // 1) Watched space MUST NEVER be reaped or LRU-evicted
+    const watchedSp = await engine.act({
+      op: "open",
+      url: "https://live.example.com/stream",
+      agentKey: "stream-agent",
+      profileMode: "ephemeral",
+    });
+    const watchedSess = pool.activeSessions.get(`ai-${watchedSp.spaceId}-p1`);
+    assert.ok(watchedSess);
+    watchedSess.activeWatchers = true;
+
+    clockMs += 60_000; // far beyond ephemeralIdleReapMs (5s)
+    assert.deepEqual(engine.reapIdleSpaces(), [], "actively watched space MUST NOT be idle-reaped");
+
+    // 2) Implicit user open (no spaceId) MUST NOT hijack an active agentWorking space
+    const aiWorkSp = await engine.act({
+      op: "open",
+      url: "https://agent-task.example.com/run",
+      agentKey: "worker-1",
+      explicitCreate: true,
+    });
+    const implicitUserSp = await engine.act({
+      op: "open",
+      url: "https://human-browse.example.com/read",
+      actor: "user",
+    });
+    assert.equal(implicitUserSp.ok, true);
+    assert.equal(implicitUserSp.ownership, "user");
+    assert.notEqual(implicitUserSp.spaceId, aiWorkSp.spaceId, "implicit user open MUST isolate instead of hijacking agentWorking");
+
+    // 3) 10 staggered concurrent opens MUST NEVER exceed MAX_ACTIVE_BROWSER_SPACES (6) at any point
+    let maxDuringStorm = 0;
+    const pollSpaces = () => {
+      const count = engine.listSpaceOverviews().length;
+      if (count > maxDuringStorm) maxDuringStorm = count;
+    };
+    const storm = Array.from({ length: 10 }, (_, idx) =>
+      engine
+        .act({
+          op: "open",
+          url: `https://stagger-${idx}.example.com/p`,
+          agentKey: `stagger-agent-${idx}`,
+          profileMode: "ephemeral",
+        })
+        .then((res) => {
+          pollSpaces();
+          return res;
+        }),
+    );
+    const results = await Promise.all(storm);
+    pollSpaces();
+    for (const r of results) assert.equal(r.ok, true);
+    assert.ok(
+      maxDuringStorm <= MAX_ACTIVE_BROWSER_SPACES,
+      `10 staggered concurrent opens hit ${maxDuringStorm} spaces (ceiling=${MAX_ACTIVE_BROWSER_SPACES})`,
+    );
+    const finalList = engine.listSpaceOverviews();
+    assert.ok(finalList.length <= MAX_ACTIVE_BROWSER_SPACES);
+    assert.ok(
+      finalList.some((s) => s.spaceId === watchedSp.spaceId),
+      "actively watched space MUST survive 10-way quota eviction storm",
+    );
+    assert.ok(
+      finalList.some((s) => s.spaceId === implicitUserSp.spaceId && s.ownership === "user"),
+      "user space MUST survive 10-way quota eviction storm",
+    );
+  } finally {
+    engine.shutdown();
     rmSync(dir, { recursive: true, force: true });
   }
 });

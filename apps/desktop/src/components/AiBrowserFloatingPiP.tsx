@@ -1269,14 +1269,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               tooltip={collapsed ? "展开小窗" : "在原处折叠"}
               aria-label={collapsed ? "展开浮窗" : "收起"}
               onClick={() => {
-                setCollapsed((v) => {
-                  capturePipFlip(
-                    v ? PIP_EXPAND_DURATION_MS : PIP_COLLAPSE_DURATION_MS,
-                    v ? PIP_EXPAND_EASING : PIP_COLLAPSE_EASING,
-                  );
-                  emitPipAction(v ? "expand" : "collapse", activeItem);
-                  return !v;
-                });
+                const nextCollapsed = !collapsed;
+                capturePipFlip(
+                  nextCollapsed ? PIP_COLLAPSE_DURATION_MS : PIP_EXPAND_DURATION_MS,
+                  nextCollapsed ? PIP_COLLAPSE_EASING : PIP_EXPAND_EASING,
+                );
+                emitPipAction(nextCollapsed ? "collapse" : "expand", activeItem);
+                setCollapsed(nextCollapsed);
               }}
             >
               {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
@@ -1411,6 +1410,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                       type="button"
                       className="aib-pip-btn"
                       onClick={() => {
+                        capturePipFlip(PIP_COLLAPSE_DURATION_MS, PIP_COLLAPSE_EASING);
                         emitPipAction("collapse", activeItem);
                         setCollapsed(true);
                       }}

@@ -144,6 +144,7 @@ registerHooks({
 
 const {
   animatePipFlip,
+  animatePipTuckExit,
   computePipFlipTransform,
   PIP_COLLAPSE_DURATION_MS,
   PIP_COLLAPSE_EASING,
@@ -154,7 +155,7 @@ const {
   createAutoCookieSyncController,
   shouldSkipAutoCookieSyncForUrl,
 } = await import("../src/lib/autoCookieSync.ts");
-const { resolveHtmlPreview } = await import("../src/lib/htmlPreview.ts");
+const { isDefiniteLocalFileMissingError, resolveHtmlPreview } = await import("../src/lib/htmlPreview.ts");
 
 function findChromeBinary(): string | null {
   const candidates = [
@@ -260,11 +261,21 @@ async function withRealChromePage<T>(
   assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser acceptance");
 
   const harnessVirtualPath = path.join(DESKTOP_ROOT, "__track11bd_harness.tsx");
+  // P0-1 fix: dedicated per-test Vite cacheDir under node_modules prevents --test-concurrency=2 races
+  const viteCacheDir = mkdtempSync(path.join(path.dirname(DESKTOP_PKG_PATH), "node_modules", ".vite-test-11bd-"));
   const viteServer = await vite.createServer({
     root: DESKTOP_ROOT,
+    cacheDir: viteCacheDir,
     configFile: path.join(DESKTOP_ROOT, "vite.config.ts"),
     logLevel: "silent",
-    server: { port: 0, host: "127.0.0.1", strictPort: false },
+    server: {
+      port: 0,
+      host: "127.0.0.1",
+      strictPort: false,
+      fs: {
+        allow: [DESKTOP_ROOT, REPO_ROOT, viteCacheDir],
+      },
+    },
     plugins: [
       {
         name: "track11bd-harness-plugin",
@@ -381,6 +392,7 @@ async function withRealChromePage<T>(
     }
     await viteServer.close();
     rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -421,6 +433,109 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
       { durationMs: PIP_EXPAND_DURATION_MS, easing: PIP_EXPAND_EASING, origin: "top right" },
     );
     assert.equal(animated, 0, "active drag/resize gesture MUST bypass FLIP animation");
+
+    // P1-11 regression: NaN/Infinity left/top MUST return null (never emit NaNpx/Infinitypx)
+    assert.equal(
+      computePipFlipTransform(
+        { left: Number.NaN, top: 10, width: 200, height: 100 },
+        { left: 10, top: 10, width: 300, height: 200 },
+        "top left",
+      ),
+      null,
+    );
+    assert.equal(
+      computePipFlipTransform(
+        { left: 10, top: Number.POSITIVE_INFINITY, width: 200, height: 100 },
+        { left: 10, top: 10, width: 300, height: 200 },
+        "top right",
+      ),
+      null,
+    );
+
+    // P1-8 regression: superseded WAAPI animation's async oncancel MUST NOT clobber newer animation's transformOrigin or dataset
+    const pendingAsyncCancels: Array<() => void> = [];
+    const animRecords: Array<{ cancelled: boolean; onfinish: (() => void) | null; oncancel: (() => void) | null }> = [];
+    const fakeFlipEl = {
+      dataset: {} as Record<string, string | undefined>,
+      style: { transformOrigin: "center", pointerEvents: "" },
+      getBoundingClientRect: () => ({ left: 400, top: 200, width: 320, height: 200 }),
+      animate: () => {
+        const rec = {
+          cancelled: false,
+          onfinish: null as (() => void) | null,
+          oncancel: null as (() => void) | null,
+          cancel() {
+            rec.cancelled = true;
+            const cb = rec.oncancel;
+            if (cb) pendingAsyncCancels.push(cb);
+          },
+        };
+        animRecords.push(rec);
+        return rec;
+      },
+    } as unknown as HTMLElement;
+
+    animatePipFlip(
+      fakeFlipEl,
+      { left: 500, top: 200, width: 200, height: 60 },
+      { durationMs: PIP_EXPAND_DURATION_MS, easing: PIP_EXPAND_EASING, origin: "top right" },
+    );
+    assert.equal(fakeFlipEl.style.transformOrigin, "top right");
+    // Second FLIP immediately supersedes first
+    animatePipFlip(
+      fakeFlipEl,
+      { left: 420, top: 210, width: 260, height: 120 },
+      { durationMs: PIP_COLLAPSE_DURATION_MS, easing: PIP_COLLAPSE_EASING, origin: "top left" },
+    );
+    // Simulate late async oncancel from animation #1 firing while animation #2 is still running
+    for (const cb of pendingAsyncCancels) cb();
+    assert.equal(fakeFlipEl.style.transformOrigin, "top left", "async oncancel of #1 MUST NOT clobber #2 transformOrigin");
+    assert.equal(fakeFlipEl.dataset.pipAnimating, "flip", "async oncancel of #1 MUST NOT clear #2 data-pip-animating");
+    // Finish animation #2 -> cleanly restores original inline styles
+    animRecords[1]!.onfinish?.();
+    assert.equal(fakeFlipEl.style.transformOrigin, "center", "completion MUST restore original inline transformOrigin");
+    assert.equal(fakeFlipEl.dataset.pipAnimating, undefined);
+
+    // P1-9 regression: animatePipTuckExit sets pointerEvents='none' during exit & cancels forwards fill on completion
+    let tuckDone = 0;
+    let tuckAnimCancelled = false;
+    let tuckFinishCb: (() => void) | null = null;
+    const fakeTuckEl = {
+      dataset: {} as Record<string, string | undefined>,
+      style: { transformOrigin: "", pointerEvents: "auto" },
+      animate: () => ({
+        set onfinish(fn: (() => void) | null) {
+          tuckFinishCb = fn;
+        },
+        get onfinish() {
+          return tuckFinishCb;
+        },
+        oncancel: null as (() => void) | null,
+        cancel() {
+          tuckAnimCancelled = true;
+        },
+      }),
+    } as unknown as HTMLElement;
+    animatePipTuckExit(fakeTuckEl, () => {
+      tuckDone += 1;
+    });
+    assert.equal(fakeTuckEl.dataset.pipAnimating, "tuck-exit");
+    assert.equal(fakeTuckEl.style.pointerEvents, "none", "tuck-exit MUST disable pointer-events during 190ms exit");
+    (tuckFinishCb as (() => void) | null)?.();
+    assert.equal(tuckDone, 1);
+    assert.equal(tuckAnimCancelled, true, "tuck-exit MUST cancel forwards fill so el never sticks at opacity:0");
+    assert.equal(fakeTuckEl.style.pointerEvents, "auto");
+    assert.equal(fakeTuckEl.dataset.pipAnimating, undefined);
+
+    // P1-10 & P2-3 source regressions on real SessionPortalPiP & AiBrowserFloatingPiP & CSS
+    const sessionPipSrc = readFileSync(path.join(DESKTOP_ROOT, "src/components/SessionPortalPiP.tsx"), "utf8");
+    const aibPipSrc = readFileSync(path.join(DESKTOP_ROOT, "src/components/AiBrowserFloatingPiP.tsx"), "utf8");
+    const pipCssSrc = readFileSync(path.join(DESKTOP_ROOT, "src/styles/ai-browser-pip.css"), "utf8");
+    assert.match(sessionPipSrc, /gesture === "idle"/, "SessionPortalPiP FLIP MUST check gesture === 'idle' (not !gesture)");
+    assert.match(sessionPipSrc, /data-gesturing=/, "SessionPortalPiP root MUST emit data-gesturing during drag/resize");
+    assert.match(sessionPipSrc, /handleAnimatedFold\(true\)/, "SessionPortalPiP stack collapse button MUST use FLIP");
+    assert.match(pipCssSrc, /\[data-pip-animating="tuck-exit"\][\s\S]*pointer-events:\s*none\s*!important;/);
+    assert.doesNotMatch(aibPipSrc, /setCollapsed\(\(v\)\s*=>\s*\{\s*capturePipFlip/, "capturePipFlip MUST NOT live inside setCollapsed updater");
   });
 
   test("Track 11D-Unit: local/preview URLs bypass Chrome autoCookieSync (0 backend calls) & ENOENT fast-fails < 50ms without bundleHtml", async () => {
@@ -486,6 +601,26 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
     assert.ok("message" in res && res.message.includes("不存在"), `Expected fast-fail missing message, got ${JSON.stringify(res)}`);
     assert.equal(bundleCalled, 0, "definite same-host ENOENT MUST NOT fall back to portal.bundleHtml");
     assert.ok(elapsedMs < 50, `ENOENT fast-fail took ${elapsedMs.toFixed(2)}ms (SLO < 50ms)`);
+
+    // P1-5 regression: Rust commands.rs returns exact Chinese "没有这个文件或目录" — MUST trigger <50ms fast-fail!
+    assert.equal(isDefiniteLocalFileMissingError(new Error("没有这个文件或目录")), true);
+    let rustMissingBundleCalls = 0;
+    const tRust0 = performance.now();
+    const resRust = await resolveHtmlPreview({
+      local: async () => {
+        throw new Error("没有这个文件或目录");
+      },
+      bundle: async () => {
+        rustMissingBundleCalls += 1;
+        return { html: "<h1>should not run</h1>", title: "gone.html" };
+      },
+      fallbackBundleOnLocalMiss: true,
+      fastFailLocalMissing: true,
+    });
+    const rustMs = performance.now() - tRust0;
+    assert.ok("message" in resRust && resRust.message.includes("不存在"));
+    assert.equal(rustMissingBundleCalls, 0, "Rust '没有这个文件或目录' MUST NOT fall back to portal.bundleHtml");
+    assert.ok(rustMs < 50, `Rust missing-file fast-fail took ${rustMs.toFixed(2)}ms (SLO < 50ms)`);
   });
 
   test("Track 11B + 11D (Real Chrome): 60Hz 120-point ephemeral comet tail (0 pixels <= 950ms & 0 idle rAF), 20x PiP FLIP cycles (0 clip/occlusion), & 20x IsolatedHtmlPreviewStage visibility stress", async () => {
@@ -517,9 +652,16 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
       };
 
       const nativeCalls = [];
+      let deferNextOpenResolve = null;
       const mockNative = {
         browserOpen: async (id, url, bounds) => {
           nativeCalls.push({ fn: "open", id, url, bounds });
+          if (window.__DEFER_NEXT_OPEN) {
+            window.__DEFER_NEXT_OPEN = false;
+            await new Promise((resolve) => {
+              deferNextOpenResolve = resolve;
+            });
+          }
         },
         browserNavigate: async (id, opts) => {
           nativeCalls.push({ fn: "navigate", id, opts });
@@ -536,12 +678,19 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
       };
       window.__NATIVE_CALLS = nativeCalls;
       window.__OVERLAY_STORE = overlayStore;
+      window.__RESOLVE_DEFERRED_OPEN = () => {
+        const fn = deferNextOpenResolve;
+        deferNextOpenResolve = null;
+        if (fn) fn();
+      };
 
       function Harness() {
         const [cursor, setCursor] = useState(null);
         const [pipMode, setPipMode] = useState("expanded"); // expanded | collapsed | tucked
         const [previewActive, setPreviewActive] = useState(true);
         const [previewMounted, setPreviewMounted] = useState(true);
+        const [previewUrl, setPreviewUrl] = useState("pocket-local://preview/docs/reports/heavy-report.html");
+        const [previewSurfaceId, setPreviewSurfaceId] = useState("iso-html-stress-1");
         const [showFallbackCount, setShowFallbackCount] = useState(0);
         const pipRef = React.useRef(null);
 
@@ -572,6 +721,8 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
           };
           window.__SET_PREVIEW_ACTIVE = (v) => setPreviewActive(v);
           window.__SET_PREVIEW_MOUNTED = (v) => setPreviewMounted(v);
+          window.__SET_PREVIEW_URL = (u) => setPreviewUrl(u);
+          window.__SET_PREVIEW_SURFACE = (s) => setPreviewSurfaceId(s);
           window.__HARNESS_READY = true;
         }, [pipMode]);
 
@@ -647,8 +798,8 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
                 "div",
                 { style: { position: "absolute", left: "660px", top: "20px", width: "580px", height: "380px" } },
                 React.createElement(IsolatedHtmlPreviewStage, {
-                  surfaceId: "iso-html-stress-1",
-                  url: "pocket-local://preview/docs/reports/heavy-report.html",
+                  surfaceId: previewSurfaceId,
+                  url: previewUrl,
                   title: "heavy-report.html",
                   byteSize: 3 * 1024 * 1024,
                   active: previewActive,
@@ -728,15 +879,26 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
       })()`);
       assert.equal(idleRafDelta, 0, `Expected 0 idle rAF callbacks at rest, got ${idleRafDelta}`);
 
-      // --- 2) Track 11B: 20 rapid PiP collapse/expand/tuck/restore cycles -> 0 clip, 0 occlusion ---
-      const pipResult = await cdp.evalJson<{ cycles: number; clipped: number; occluded: number }>(`(async () => {
+      // --- 2) Track 11B: 20 rapid PiP collapse/expand/tuck/restore cycles -> P1-9 pointer-events:none during tuck-exit, 0 clip, 0 occlusion ---
+      const pipResult = await cdp.evalJson<{ cycles: number; clipped: number; occluded: number; tuckPointerNoneCount: number }>(`(async () => {
         let clipped = 0;
         let occluded = 0;
+        let tuckPointerNoneCount = 0;
         const modes = ['collapsed', 'expanded', 'tucked', 'expanded'];
         for (let i = 0; i < 20; i++) {
           const next = modes[i % modes.length];
           window.__SET_PIP_MODE(next);
-          await new Promise((r) => setTimeout(r, 25));
+          if (next === 'tucked') {
+            await new Promise((r) => setTimeout(r, 20));
+            const exitingCard = document.querySelector('[data-testid="pip-card"]');
+            if (exitingCard && getComputedStyle(exitingCard).pointerEvents === 'none') {
+              tuckPointerNoneCount++;
+            }
+            // Wait for 190ms tuck-exit to complete and mount the Restore button
+            await new Promise((r) => setTimeout(r, 230));
+          } else {
+            await new Promise((r) => setTimeout(r, 25));
+          }
           const btns = [...document.querySelectorAll('[data-testid="pip-toggle-btn"], [data-testid="pip-tuck-btn"], [data-testid="pip-restore-btn"]')];
           for (const b of btns) {
             const r = b.getBoundingClientRect();
@@ -750,9 +912,10 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
             }
           }
         }
-        return { cycles: 20, clipped, occluded };
+        return { cycles: 20, clipped, occluded, tuckPointerNoneCount };
       })()`);
       assert.equal(pipResult.cycles, 20);
+      assert.equal(pipResult.tuckPointerNoneCount, 5, "P1-9: every tuck-exit cycle MUST apply pointer-events: none during 190ms exit");
       assert.equal(pipResult.clipped, 0, "PiP buttons MUST NOT clip out of viewport across 20 cycles");
       assert.equal(pipResult.occluded, 0, "PiP buttons MUST NOT be occluded across 20 cycles");
 
@@ -795,6 +958,70 @@ describe("Track 11B + 11D + Multi-Platform Performance & Real-Chrome Acceptance"
       assert.ok(stageCheck.hideCount >= 20, `Expected >= 20 visibility hide calls across 20 toggles, got ${stageCheck.hideCount}`);
       assert.ok(stageCheck.showCount >= 20, `Expected >= 20 visibility show calls across 20 toggles, got ${stageCheck.showCount}`);
       assert.equal(stageCheck.closeCount, 1, "Unmount MUST close the native WebView exactly once (0 leaks)");
+
+      // --- 4) P1-6 State Machine Regressions (Real Chrome) ---
+      // (a) Mount while overlaysOpen > 0 -> 0 browserOpen until overlay closes -> mounts zero-click on close
+      // (b) URL change while browserOpen is in-flight -> navigates after open resolves with 0 self-closes
+      // (c) Unmount while browserOpen is in-flight -> single browserClose (never double-close!)
+      const smCheck = await cdp.evalJson<{
+        opensWhileOverlayUp: number;
+        opensAfterOverlayClosed: number;
+        navAfterInflightUrlChange: string | null;
+        closesAfterUrlChange: number;
+        closesAfterFastUnmount: number;
+      }>(`(async () => {
+        window.__NATIVE_CALLS.length = 0;
+        // (a) Overlay open BEFORE mount
+        window.__OVERLAY_STORE.set({ open: 1 });
+        window.__SET_PREVIEW_SURFACE('iso-sm-a');
+        window.__SET_PREVIEW_URL('pocket-local://preview/v1.html');
+        window.__SET_PREVIEW_MOUNTED(true);
+        await new Promise((r) => setTimeout(r, 80));
+        const opensWhileOverlayUp = window.__NATIVE_CALLS.filter((c) => c.fn === 'open' && c.id === 'iso-sm-a').length;
+
+        // Closing overlay + deferring browserOpen lets us test (b) URL change during in-flight open!
+        window.__DEFER_NEXT_OPEN = true;
+        window.__OVERLAY_STORE.set({ open: 0 });
+        await new Promise((r) => setTimeout(r, 60));
+        const opensAfterOverlayClosed = window.__NATIVE_CALLS.filter((c) => c.fn === 'open' && c.id === 'iso-sm-a').length;
+
+        // Change URL while browserOpen('iso-sm-a') is still in flight
+        window.__SET_PREVIEW_URL('pocket-local://preview/v2.html');
+        await new Promise((r) => setTimeout(r, 30));
+        window.__RESOLVE_DEFERRED_OPEN();
+        await new Promise((r) => setTimeout(r, 60));
+        const navCall = window.__NATIVE_CALLS.find((c) => c.fn === 'navigate' && c.id === 'iso-sm-a');
+        const closesAfterUrlChange = window.__NATIVE_CALLS.filter((c) => c.fn === 'close' && c.id === 'iso-sm-a').length;
+
+        // Clean unmount of iso-sm-a
+        window.__SET_PREVIEW_MOUNTED(false);
+        await new Promise((r) => setTimeout(r, 40));
+
+        // (c) Fast unmount while browserOpen('iso-sm-c') is in flight -> MUST close strictly once
+        window.__DEFER_NEXT_OPEN = true;
+        window.__SET_PREVIEW_SURFACE('iso-sm-c');
+        window.__SET_PREVIEW_URL('pocket-local://preview/v3.html');
+        window.__SET_PREVIEW_MOUNTED(true);
+        await new Promise((r) => setTimeout(r, 60));
+        window.__SET_PREVIEW_MOUNTED(false);
+        await new Promise((r) => setTimeout(r, 30));
+        window.__RESOLVE_DEFERRED_OPEN();
+        await new Promise((r) => setTimeout(r, 60));
+        const closesAfterFastUnmount = window.__NATIVE_CALLS.filter((c) => c.fn === 'close' && c.id === 'iso-sm-c').length;
+
+        return {
+          opensWhileOverlayUp,
+          opensAfterOverlayClosed,
+          navAfterInflightUrlChange: navCall ? navCall.opts.url : null,
+          closesAfterUrlChange,
+          closesAfterFastUnmount,
+        };
+      })()`);
+      assert.equal(smCheck.opensWhileOverlayUp, 0, "P1-6(c): MUST NOT open child WebView while overlaysOpen > 0");
+      assert.equal(smCheck.opensAfterOverlayClosed, 1, "P1-6(c): MUST auto-open immediately when overlaysOpen drops to 0");
+      assert.equal(smCheck.navAfterInflightUrlChange, "pocket-local://preview/v2.html", "P1-6(a): URL change during in-flight open MUST navigate on resolve");
+      assert.equal(smCheck.closesAfterUrlChange, 0, "P1-6(a): URL change during in-flight open MUST NOT self-close the WebView");
+      assert.equal(smCheck.closesAfterFastUnmount, 1, "P1-6(b): fast unmount during in-flight open MUST call browserClose strictly once");
 
       assert.deepEqual(cdp.consoleErrors, [], `Zero console errors allowed, got: ${cdp.consoleErrors.join("; ")}`);
       assert.deepEqual(cdp.pageErrors, [], `Zero page errors allowed, got: ${cdp.pageErrors.join("; ")}`);

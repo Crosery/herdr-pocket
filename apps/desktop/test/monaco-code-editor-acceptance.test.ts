@@ -277,7 +277,9 @@ class HeadlessCdpSession {
       if (ok) return;
       await new Promise((r) => setTimeout(r, CDP_POLL_INTERVAL_MS));
     }
-    throw new Error(`Timed out waiting for: ${predicateExpr}`);
+    throw new Error(
+      `Timed out waiting for: ${predicateExpr} (consoleErrors=${JSON.stringify(this.consoleErrors)}, pageErrors=${JSON.stringify(this.pageErrors)})`,
+    );
   }
 
   async dispatchShortcut(key: string, code: string, modifiers: number): Promise<void> {
@@ -461,6 +463,26 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
         `Must NOT yield ${JSON.stringify(c)} outside Monaco`,
       );
     }
+
+    // P2-2 regression: macOS Cmd+Option+F (Find & Replace) and Cmd+Option+ArrowUp/Down (Add Cursor Above/Below)
+    for (const c of [
+      { key: "f", metaKey: true, altKey: true },
+      { key: "ArrowUp", metaKey: true, altKey: true },
+      { key: "ArrowDown", metaKey: true, altKey: true },
+    ]) {
+      assert.equal(
+        shouldDesktopShellYieldKeyToMonaco({
+          key: c.key,
+          metaKey: c.metaKey,
+          ctrlKey: false,
+          altKey: c.altKey,
+          shiftKey: false,
+          target: monacoTarget,
+        }),
+        true,
+        `Must yield macOS shortcut ${JSON.stringify(c)} when Monaco is focused`,
+      );
+    }
   });
 
   test("theme builder, lazy-loading architecture, zero automaticLayout polling, and brand purity guardrails", () => {
@@ -482,6 +504,25 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
     const setupSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/monacoSetup.ts"), "utf8");
     const loaderSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/monacoLoader.ts"), "utf8");
     const compSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/components/PocketMonacoEditor.tsx"), "utf8");
+    const workbenchSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/WorkbenchView.tsx"), "utf8");
+
+    // P1-7 regression: zero per-keystroke full-document TextEncoder/split("\n") on large files
+    assert.doesNotMatch(
+      compSrc,
+      /evaluateLargeFileEditorProfile\(value\),\s*\[value\]/,
+      "largeProfile MUST depend on fileKey (file load), NEVER [value] per keystroke",
+    );
+    assert.match(compSrc, /model\.getLineCount\(\)/, "editor line count MUST use O(1) model.getLineCount()");
+    assert.doesNotMatch(
+      workbenchSrc,
+      /draft\.split\(["']\\n["']\)\.length/,
+      "WorkbenchView MUST NOT run draft.split('\\n') on every keystroke",
+    );
+    assert.doesNotMatch(
+      workbenchSrc,
+      /useMemo\(\(\)\s*=>\s*\(editing\s*\?\s*utf8ByteLength\(draft\)/,
+      "WorkbenchView MUST NOT run full utf8ByteLength(draft) on every keystroke",
+    );
 
     // Zero automaticLayout: true polling (Issue #98 WebKit CPU guardrail)
     assert.match(compSrc, /automaticLayout:\s*false/);
@@ -539,6 +580,7 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
       import { PocketButton, PocketModal, ToastProvider } from "./src/components/PocketUI";
       import { VirtualizedCodeViewer } from "./src/components/VirtualizedCodeViewer";
       import { PocketMonacoEditor, type MonacoInitialCursor, type PocketMonacoEditorHandle } from "./src/components/PocketMonacoEditor";
+      import { loadMonacoEngine } from "./src/lib/monacoLoader";
       import { shouldDesktopShellYieldKeyToMonaco } from "./src/lib/monacoSetup";
 
       const SAMPLE_LINES = [
@@ -620,7 +662,7 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
             return true;
           },
           getMonacoCounts: async () => {
-            const mod = await import("monaco-editor");
+            const mod = await loadMonacoEngine();
             return {
               models: mod.editor.getModels().length,
               editors: mod.editor.getEditors().length,
@@ -704,8 +746,17 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
           if (req.url === "/__monaco_harness.html") {
-            res.setHeader("content-type", "text/html; charset=utf-8");
-            res.end(`<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8" /><title>Monaco Harness</title></head><body style="margin:0"><div id="root"></div><script type="module" src="/__monaco_harness.tsx"></script></body></html>`);
+            const rawHtml = `<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8" /><title>Monaco Harness</title></head><body style="margin:0"><div id="root"></div><script type="module" src="/__monaco_harness.tsx"></script></body></html>`;
+            void server
+              .transformIndexHtml("/__monaco_harness.html", rawHtml)
+              .then((html) => {
+                res.setHeader("content-type", "text/html; charset=utf-8");
+                res.end(html);
+              })
+              .catch((err) => {
+                res.statusCode = 500;
+                res.end(String(err));
+              });
             return;
           }
           next();
@@ -714,11 +765,15 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
     };
 
     const port = await reserveLoopbackPort();
+    // P0-1 fix: dedicated per-test Vite cacheDir under node_modules prevents --test-concurrency=2 races AND avoids /@fs dynamic chunk issues
+    const viteCacheDir = fs.mkdtempSync(path.join(DESKTOP_ROOT, "node_modules", ".vite-test-monaco-"));
     const vite: ViteDevServer = await createViteServer({
       root: DESKTOP_ROOT,
+      cacheDir: viteCacheDir,
       configFile: false,
       plugins: [react(), virtualPlugin],
       resolve: {
+        dedupe: ["react", "react-dom"],
         alias: {
           "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts"),
         },
@@ -730,7 +785,19 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
         hmr: false,
       },
       optimizeDeps: {
-        entries: [],
+        noDiscovery: true,
+        include: [
+          "react",
+          "react-dom",
+          "react-dom/client",
+          "react/jsx-runtime",
+          "react/jsx-dev-runtime",
+          "lucide-react",
+          "@radix-ui/react-dialog",
+          "@radix-ui/react-select",
+          "@radix-ui/react-tooltip",
+          "monaco-editor",
+        ],
       },
       logLevel: "silent",
     });
@@ -739,6 +806,7 @@ describe("Track 11: Professional Monaco Code Editor unit, guardrail, bundle, and
     t.after(async () => {
       if (cdp) await cdp.close();
       await vite.close();
+      fs.rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     });
 
     await vite.listen();

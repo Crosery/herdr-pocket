@@ -198,9 +198,21 @@ const QUOTA_ERROR_RE = /\b429\b|quota exhausted|insufficient_quota|weekly limit|
 const MODEL_NOT_FOUND_RE = /\bHTTP\s+404\b|knows no model|model_not_found|model[^\n]{0,40}does not exist|unknown model/i;
 const TRANSPORT_FAILURE_RE =
   /\bfetch failed\b|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_[A-Z_]+|socket hang up|getaddrinfo|network\s*(?:error|unreachable)/i;
-const GATEWAY_UNAVAILABLE_HTTP_RE =
-  /\bHTTP\s+(?:502|503|504)\b|\brelay_unavailable\b|\bbad gateway\b|\bservice unavailable\b|\bgateway timeout\b/i;
+const ANY_HTTP_STATUS_RE = /\bHTTP\s+\d{3}\b/i;
+const GATEWAY_UNAVAILABLE_STATUS_RE = /\bHTTP\s+(?:502|503|504)\b/i;
+const GATEWAY_UNAVAILABLE_PHRASE_RE =
+  /\brelay_unavailable\b|\bbad gateway\b|\bservice unavailable\b|\bgateway timeout\b/i;
 const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
+
+function isGatewayOrTransportText(text: string): boolean {
+  if (!text) return false;
+  // When an explicit HTTP status code is present, ONLY 502/503/504 qualify as origin gateway outages;
+  // 400/401/403/404/429/500 whose response body mentions "service unavailable" stay per-model isolated.
+  if (ANY_HTTP_STATUS_RE.test(text)) {
+    return GATEWAY_UNAVAILABLE_STATUS_RE.test(text);
+  }
+  return GATEWAY_UNAVAILABLE_PHRASE_RE.test(text) || TRANSPORT_FAILURE_RE.test(text);
+}
 
 /** Normalizes an endpoint root URL to its canonical origin (`scheme://host[:port]`) for transport circuit-breaker scoping so dead proxy paths (`/v1` vs `/`) share one breaker. */
 export function normalizeTransportBaseUrl(baseUrl: string): string {
@@ -220,8 +232,7 @@ export function isTransportFailureError(err: unknown, aborted?: boolean): boolea
   let cur: unknown = err;
   for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth++) {
     if (typeof cur === "string") {
-      if (GATEWAY_UNAVAILABLE_HTTP_RE.test(cur)) return true;
-      if (!/\bHTTP\s+[45]\d{2}\b/.test(cur) && TRANSPORT_FAILURE_RE.test(cur)) return true;
+      if (isGatewayOrTransportText(cur)) return true;
       break;
     }
     if (typeof cur === "object") {
@@ -229,10 +240,7 @@ export function isTransportFailureError(err: unknown, aborted?: boolean): boolea
       const parts = [rec.message, rec.code, rec.name]
         .filter((v): v is string => typeof v === "string" && v.length > 0)
         .join(" ");
-      if (parts && GATEWAY_UNAVAILABLE_HTTP_RE.test(parts)) {
-        return true;
-      }
-      if (parts && !/\bHTTP\s+[45]\d{2}\b/.test(parts) && TRANSPORT_FAILURE_RE.test(parts)) {
+      if (parts && isGatewayOrTransportText(parts)) {
         return true;
       }
       cur = rec.cause;
@@ -263,7 +271,12 @@ export class LlmError extends Error {}
 function summarizeHttpFailoverReason(errMsg: string): string {
   if (QUOTA_ERROR_RE.test(errMsg)) return "主模型额度不足或限流";
   if (MODEL_NOT_FOUND_RE.test(errMsg)) return "主模型不可用";
-  if (GATEWAY_UNAVAILABLE_HTTP_RE.test(errMsg)) return "主模型网关暂不可用";
+  if (
+    GATEWAY_UNAVAILABLE_STATUS_RE.test(errMsg) ||
+    (!ANY_HTTP_STATUS_RE.test(errMsg) && GATEWAY_UNAVAILABLE_PHRASE_RE.test(errMsg))
+  ) {
+    return "主模型网关暂不可用";
+  }
   if (TRANSPORT_FAILURE_RE.test(errMsg)) return "主模型网络不可达";
   if (/timeout|timed out|first byte|abort/i.test(errMsg)) return "主模型响应超时";
   return "主模型暂时不可用";

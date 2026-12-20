@@ -204,13 +204,14 @@ describe("Track 11C Relay: browser space cleanup habit & multi-client broadcast/
     assert.equal(clearedPins.length, 2);
     assert.deepEqual(clearedPins[1], { hostId: "host-1", spaceId: "ai-8" });
 
-    // 4) op="finish" with disposition="keep_for_user" does NOT destroy/unpin erroneously when spaceDestroyed=false
+    // 4) op="finish" with disposition="keep_for_user" MUST ALSO clear pinnedBrowserSpace so next implicit open never collides with user space (TAKEN_OVER)
     await executePluginTool(
       "browser_act",
       { device: "host-1", op: "finish", spaceId: "ai-9", disposition: "keep_for_user" },
       deps,
     );
-    assert.equal(clearedPins.length, 2, "keep_for_user with spaceDestroyed=false should keep pin intact");
+    assert.equal(clearedPins.length, 3, "keep_for_user hands space to user so pin MUST be cleared");
+    assert.deepEqual(clearedPins[2], { hostId: "host-1", spaceId: "ai-9" });
 
     // 5) base.md cleanup habit & natural tone check
     const basePrompt = readFileSync(BASE_PROMPT_PATH, "utf8");

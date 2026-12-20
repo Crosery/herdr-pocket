@@ -23,7 +23,13 @@ export interface PipRectLike {
 
 export type PipFlipOrigin = "top right" | "top left";
 
-const activeAnimations = new WeakMap<HTMLElement, Animation>();
+interface ActivePipMotionRecord {
+  anim: Animation;
+  origOrigin: string;
+  origPointerEvents: string;
+}
+
+const activeAnimations = new WeakMap<HTMLElement, ActivePipMotionRecord>();
 
 export function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -37,14 +43,20 @@ export function prefersReducedMotion(): boolean {
 export function cancelActivePipMotion(el: HTMLElement | null): void {
   if (!el) return;
   const prev = activeAnimations.get(el);
-  if (prev) {
-    try {
-      prev.cancel();
-    } catch {
-      // ignore
-    }
-    activeAnimations.delete(el);
+  if (!prev) return;
+  // Detach callbacks & restore inline styles synchronously BEFORE cancel() so async WAAPI oncancel
+  // from a superseded transition can NEVER clobber a newer animation's transformOrigin or dataset.
+  activeAnimations.delete(el);
+  prev.anim.onfinish = null;
+  prev.anim.oncancel = null;
+  try {
+    prev.anim.cancel();
+  } catch {
+    // ignore
   }
+  el.style.transformOrigin = prev.origOrigin;
+  el.style.pointerEvents = prev.origPointerEvents;
+  delete el.dataset.pipAnimating;
 }
 
 /**
@@ -57,6 +69,10 @@ export function computePipFlipTransform(
   origin: PipFlipOrigin,
 ): { dx: number; dy: number; sx: number; sy: number; transform: string; transformOrigin: PipFlipOrigin } | null {
   if (
+    !Number.isFinite(first.left) ||
+    !Number.isFinite(first.top) ||
+    !Number.isFinite(last.left) ||
+    !Number.isFinite(last.top) ||
     !Number.isFinite(first.width) ||
     !Number.isFinite(first.height) ||
     !Number.isFinite(last.width) ||
@@ -106,7 +122,8 @@ export function animatePipFlip(
     return () => {};
   }
 
-  const prevOrigin = el.style.transformOrigin;
+  const origOrigin = el.style.transformOrigin;
+  const origPointerEvents = el.style.pointerEvents;
   el.style.transformOrigin = inv.transformOrigin;
   el.dataset.pipAnimating = "flip";
   const anim = el.animate(
@@ -120,25 +137,24 @@ export function animatePipFlip(
       fill: "none",
     },
   );
-  activeAnimations.set(el, anim);
+  const rec: ActivePipMotionRecord = { anim, origOrigin, origPointerEvents };
+  activeAnimations.set(el, rec);
 
   const cleanup = () => {
-    if (activeAnimations.get(el) === anim) {
-      activeAnimations.delete(el);
-    }
-    el.style.transformOrigin = prevOrigin;
+    if (activeAnimations.get(el)?.anim !== anim) return;
+    activeAnimations.delete(el);
+    anim.onfinish = null;
+    anim.oncancel = null;
+    el.style.transformOrigin = origOrigin;
+    el.style.pointerEvents = origPointerEvents;
     delete el.dataset.pipAnimating;
   };
   anim.onfinish = cleanup;
   anim.oncancel = cleanup;
 
   return () => {
-    try {
-      anim.cancel();
-    } catch {
-      // ignore
-    }
-    cleanup();
+    if (activeAnimations.get(el)?.anim !== anim) return;
+    cancelActivePipMotion(el);
   };
 }
 
@@ -148,7 +164,8 @@ export function animatePipRestoreEnter(el: HTMLElement | null, origin: PipFlipOr
     return () => {};
   }
   cancelActivePipMotion(el);
-  const prevOrigin = el.style.transformOrigin;
+  const origOrigin = el.style.transformOrigin;
+  const origPointerEvents = el.style.pointerEvents;
   el.style.transformOrigin = origin;
   el.dataset.pipAnimating = "enter";
   const anim = el.animate(
@@ -162,21 +179,21 @@ export function animatePipRestoreEnter(el: HTMLElement | null, origin: PipFlipOr
       fill: "none",
     },
   );
-  activeAnimations.set(el, anim);
+  activeAnimations.set(el, { anim, origOrigin, origPointerEvents });
   const cleanup = () => {
-    if (activeAnimations.get(el) === anim) activeAnimations.delete(el);
-    el.style.transformOrigin = prevOrigin;
+    if (activeAnimations.get(el)?.anim !== anim) return;
+    activeAnimations.delete(el);
+    anim.onfinish = null;
+    anim.oncancel = null;
+    el.style.transformOrigin = origOrigin;
+    el.style.pointerEvents = origPointerEvents;
     delete el.dataset.pipAnimating;
   };
   anim.onfinish = cleanup;
   anim.oncancel = cleanup;
   return () => {
-    try {
-      anim.cancel();
-    } catch {
-      // ignore
-    }
-    cleanup();
+    if (activeAnimations.get(el)?.anim !== anim) return;
+    cancelActivePipMotion(el);
   };
 }
 
@@ -186,7 +203,6 @@ export function animatePipTuckExit(el: HTMLElement | null, onDone: () => void): 
   const finish = () => {
     if (done) return;
     done = true;
-    if (el) delete el.dataset.pipAnimating;
     onDone();
   };
 
@@ -196,8 +212,10 @@ export function animatePipTuckExit(el: HTMLElement | null, onDone: () => void): 
   }
 
   cancelActivePipMotion(el);
-  const prevOrigin = el.style.transformOrigin;
+  const origOrigin = el.style.transformOrigin;
+  const origPointerEvents = el.style.pointerEvents;
   el.style.transformOrigin = "top right";
+  el.style.pointerEvents = "none";
   el.dataset.pipAnimating = "tuck-exit";
   const anim = el.animate(
     [
@@ -210,33 +228,42 @@ export function animatePipTuckExit(el: HTMLElement | null, onDone: () => void): 
       fill: "forwards",
     },
   );
-  activeAnimations.set(el, anim);
+  activeAnimations.set(el, { anim, origOrigin, origPointerEvents });
 
-  const fallbackTimer = setTimeout(() => {
-    el.style.transformOrigin = prevOrigin;
-    finish();
-  }, PIP_TUCK_EXIT_DURATION_MS + 40);
-
-  const finalize = () => {
-    clearTimeout(fallbackTimer);
-    if (activeAnimations.get(el) === anim) activeAnimations.delete(el);
-    el.style.transformOrigin = prevOrigin;
-    finish();
-  };
-  anim.onfinish = finalize;
-  anim.oncancel = () => {
-    clearTimeout(fallbackTimer);
-    if (activeAnimations.get(el) === anim) activeAnimations.delete(el);
-    el.style.transformOrigin = prevOrigin;
-    delete el.dataset.pipAnimating;
-  };
-
-  return () => {
-    clearTimeout(fallbackTimer);
+  const releaseFillAndStyles = () => {
+    if (activeAnimations.get(el)?.anim !== anim) return;
+    activeAnimations.delete(el);
+    anim.onfinish = null;
+    anim.oncancel = null;
+    // Always cancel forwards fill so if React does not immediately unmount `el`, it never stays stuck at opacity:0.
     try {
       anim.cancel();
     } catch {
       // ignore
+    }
+    el.style.transformOrigin = origOrigin;
+    el.style.pointerEvents = origPointerEvents;
+    delete el.dataset.pipAnimating;
+  };
+
+  const finalize = () => {
+    clearTimeout(fallbackTimer);
+    releaseFillAndStyles();
+    finish();
+  };
+
+  const fallbackTimer = setTimeout(finalize, PIP_TUCK_EXIT_DURATION_MS + 40);
+
+  anim.onfinish = finalize;
+  anim.oncancel = () => {
+    clearTimeout(fallbackTimer);
+    releaseFillAndStyles();
+  };
+
+  return () => {
+    clearTimeout(fallbackTimer);
+    if (activeAnimations.get(el)?.anim === anim) {
+      cancelActivePipMotion(el);
     }
   };
 }

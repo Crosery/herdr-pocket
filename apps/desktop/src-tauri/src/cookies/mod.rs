@@ -115,21 +115,21 @@ pub fn should_skip_auto_cookie_sync_for_url(url: &str) -> bool {
     {
         return true;
     }
-    if let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-    {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-            bracketed.split(']').next().unwrap_or("")
-        } else {
-            host_port.split(':').next().unwrap_or("")
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let Ok(parsed) = url::Url::parse(trimmed) else {
+            return false;
         };
-        return matches!(
-            host,
-            "localhost" | "127.0.0.1" | "::1" | "pocket-local.localhost"
-        );
+        return match parsed.host() {
+            Some(url::Host::Domain(d)) => {
+                matches!(
+                    d.to_ascii_lowercase().as_str(),
+                    "localhost" | "pocket-local.localhost"
+                )
+            }
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
     }
     false
 }
@@ -4359,6 +4359,9 @@ mod tests {
             "https://x.com/home",
             "http://example.com:8080/dashboard",
             "https://localhost.example.com/login",
+            "http://evil.com\\@localhost/steal",
+            "http://[::1]evil.com/steal",
+            "http://127.0.0.1.evil.com/steal",
         ] {
             assert!(
                 !should_skip_auto_cookie_sync_for_url(sync_url),

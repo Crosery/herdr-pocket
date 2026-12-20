@@ -49,6 +49,8 @@ export interface PocketMonacoEditorProps {
   onSave: () => void;
   onRequestExit: () => void;
   onAllSelectedChange?: (allSelected: boolean) => void;
+  /** O(1) per-keystroke line count & incremental byte size updates (avoids full-buffer TextEncoder/split per key). */
+  onDocStatsChange?: (stats: { lineCount: number; byteSize: number }) => void;
   initialCursor?: MonacoInitialCursor | null;
   dirty: boolean;
   saving: boolean;
@@ -120,6 +122,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       onSave,
       onRequestExit,
       onAllSelectedChange,
+      onDocStatsChange,
       initialCursor,
       active,
     },
@@ -147,12 +150,17 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     onRequestExitRef.current = onRequestExit;
     const onAllSelectedChangeRef = useRef(onAllSelectedChange);
     onAllSelectedChangeRef.current = onAllSelectedChange;
+    const onDocStatsChangeRef = useRef(onDocStatsChange);
+    onDocStatsChangeRef.current = onDocStatsChange;
     const colorSchemeRef = useRef(colorScheme);
     colorSchemeRef.current = colorScheme;
 
-    const largeProfile = useMemo(() => evaluateLargeFileEditorProfile(value), [value]);
+    // Evaluate large-file profile strictly on file load (`fileKey`), never per keystroke (avoids O(N) TextEncoder/split lag).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const largeProfile = useMemo(() => evaluateLargeFileEditorProfile(valueRef.current), [fileKey]);
     const largeProfileRef = useRef(largeProfile);
     largeProfileRef.current = largeProfile;
+    const approxBytesRef = useRef<number>(0);
 
     const detectedLangId = useMemo(() => resolveMonacoLanguageId(filePath, codeLang), [codeLang, filePath]);
 
@@ -383,6 +391,14 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
             insertSpaces: true,
           });
           modelRef.current = model;
+          const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+          approxBytesRef.current = utf8Encoder
+            ? utf8Encoder.encode(valueRef.current).byteLength
+            : valueRef.current.length;
+          onDocStatsChangeRef.current?.({
+            lineCount: model.getLineCount(),
+            byteSize: approxBytesRef.current,
+          });
 
           const effectiveWrap = wordWrapRef.current && !profile.disableWordWrap;
           const effectiveMinimap = minimapRef.current && !profile.disableMinimap;
@@ -517,10 +533,22 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
           );
 
           disposables.push(
-            model.onDidChangeContent(() => {
+            model.onDidChangeContent((ev) => {
               if (suppressChangeRef.current || !model || model.isDisposed()) return;
               const nextVal = model.getValue();
               valueRef.current = nextVal;
+              // O(1) incremental byte delta + O(1) model.getLineCount() — zero full-document scan on keystrokes.
+              let byteDelta = 0;
+              for (let i = 0; i < ev.changes.length; i += 1) {
+                const ch = ev.changes[i]!;
+                const addedBytes = utf8Encoder ? utf8Encoder.encode(ch.text).byteLength : ch.text.length;
+                byteDelta += addedBytes - ch.rangeLength;
+              }
+              approxBytesRef.current = Math.max(0, approxBytesRef.current + byteDelta);
+              onDocStatsChangeRef.current?.({
+                lineCount: model.getLineCount(),
+                byteSize: approxBytesRef.current,
+              });
               onChangeRef.current(nextVal);
             }),
           );

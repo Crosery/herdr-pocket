@@ -254,14 +254,27 @@ describe("Track 10D: ACP KV-cache stable system split, tool bridge compression, 
     assert.equal(isTransportFailureError(new Error("HTTP 503 Service Unavailable"), false), true);
     assert.equal(isTransportFailureError(new Error("HTTP 504 Gateway Timeout"), false), true);
     assert.equal(isTransportFailureError(new Error('HTTP 502 {"error":{"code":"relay_unavailable"}}'), true), false, "caller abort must not trip");
-    // Per-model HTTP status codes must NOT trip origin-wide transport breaker
+    // Per-model HTTP status codes must NOT trip origin-wide transport breaker EVEN IF body mentions "service unavailable" or "bad gateway" (P1-2 regression)
     for (const code of [400, 401, 403, 404, 429, 500]) {
       assert.equal(
         isTransportFailureError(new Error(`HTTP ${code} upstream model error`), false),
         false,
         `HTTP ${code} must remain per-model and not trip origin transport breaker`,
       );
+      assert.equal(
+        isTransportFailureError(new Error(`HTTP ${code}: service unavailable — model quota exhausted`), false),
+        false,
+        `HTTP ${code} mentioning 'service unavailable' in body MUST NOT trip 60s origin breaker`,
+      );
+      assert.equal(
+        isTransportFailureError(new Error(`HTTP ${code}: bad gateway / gateway timeout detail`), false),
+        false,
+        `HTTP ${code} mentioning 'bad gateway' in body MUST NOT trip 60s origin breaker`,
+      );
     }
+    // Status-less transport / gateway phrase still trips breaker
+    assert.equal(isTransportFailureError(new Error("upstream service unavailable"), false), true);
+    assert.equal(isTransportFailureError(new Error("relay_unavailable"), false), true);
 
     // Real makeLlm failover: 9 models on dead 502 origin + 1 healthy backup on distinct origin
     const originalFetch = globalThis.fetch;
@@ -310,5 +323,35 @@ describe("Track 10D: ACP KV-cache stable system split, tool bridge compression, 
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("10D-5 (P1-1 regression): splitAcpStableSystemAndVolatileContext stops at ## subheadings and [来源渠道] so multi-round stable instructions are never swallowed", () => {
+    const sys = [
+      "你是小羊。",
+      "",
+      "# 现况（01:22 的快照）",
+      "当前时间：2026-12-21 01:22",
+      "在线主机：mac-studio (2 agents)",
+      "",
+      "## 自主优先三级分流",
+      "大部分日常事务直接完成。",
+      "",
+      "## 已启用的扩展工具包",
+      "- browser_act",
+      "",
+      "## 持久目标模式（/goal）",
+      "多步执行直至交付。",
+      "",
+      "[来源渠道：飞书私聊]",
+    ].join("\n");
+
+    const { stableSystem, volatileContext } = splitAcpStableSystemAndVolatileContext(sys);
+    assert.ok(volatileContext.includes("# 现况（01:22 的快照）"), "clock snapshot belongs in volatileContext");
+    assert.ok(stableSystem.includes("## 自主优先三级分流"), "## subheading MUST stay in stableSystem across round >= 1");
+    assert.ok(stableSystem.includes("## 已启用的扩展工具包"), "## tool pack subheading MUST stay in stableSystem");
+    assert.ok(stableSystem.includes("## 持久目标模式（/goal）"), "## goal mode subheading MUST stay in stableSystem");
+    assert.ok(stableSystem.includes("[来源渠道：飞书私聊]"), "[来源渠道] tag MUST stay in stableSystem");
+    assert.equal(volatileContext.includes("## 自主优先三级分流"), false);
+    assert.equal(volatileContext.includes("[来源渠道：飞书私聊]"), false);
   });
 });

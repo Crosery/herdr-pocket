@@ -71,7 +71,7 @@ export function resolveInlineHtmlPreviewDecision(opts: {
 }
 
 const LOCAL_FILE_MISSING_RE =
-  /\bENOENT\b|no such file|cannot find the file|system cannot find|not\s+found|找不到|不存在/i;
+  /\bENOENT\b|no such file|cannot find the file|system cannot find|not\s+found|没有这个文件|找不到|不存在/i;
 
 /** Returns true when a local preview lookup error definitively indicates the file does not exist on disk. */
 export function isDefiniteLocalFileMissingError(err: unknown): boolean {

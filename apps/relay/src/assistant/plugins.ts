@@ -1219,15 +1219,10 @@ export async function executePluginTool(
       callTimeoutMs,
     );
 
-    const finishedAndDestroyed =
-      op === "finish" &&
-      r.ok &&
-      (r.spaceDestroyed === true ||
-        input.disposition === "destroy" ||
-        input.disposition === "save_and_close" ||
-        (input.disposition !== "keep_for_user" && (!Array.isArray(input.keep) || input.keep.length === 0)));
-
-    if (finishedAndDestroyed) {
+    // Any successful `op === "finish"` ends the agent's lease on that space (either destroying it or
+    // transferring ownership to the user on `keep_for_user`), so ALWAYS clear the session pin to prevent
+    // subsequent implicit `open` calls from colliding with a user-owned space (`TAKEN_OVER`).
+    if (op === "finish" && r.ok) {
       deps.clearPinnedBrowserSpace?.(id, typeof r.spaceId === "string" ? r.spaceId.trim() : effectiveSpaceId);
     } else if (op !== "spaces" && typeof r.spaceId === "string" && r.spaceId.trim() && r.spaceId.trim() !== "none") {
       deps.setPinnedBrowserSpace?.(id, r.spaceId.trim(), {

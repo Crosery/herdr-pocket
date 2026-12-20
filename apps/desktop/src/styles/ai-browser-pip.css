@@ -792,3 +792,8 @@ html[data-app-focused="false"] .aib-pip.is-working::before,
 :root[data-user-idle] .aib-pip.is-working::before {
   will-change: auto !important;
 }
+
+/* Never intercept clicks underneath a tucking-out PiP during its 190ms exit transition. */
+[data-pip-animating="tuck-exit"] {
+  pointer-events: none !important;
+}

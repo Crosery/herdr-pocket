@@ -298,7 +298,11 @@ export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcp
     if (VOLATILE_STATUS_HEADING_RE.test(line)) {
       const chunk: string[] = [line];
       i += 1;
-      while (i < lines.length && !/^#\s+/.test(lines[i]!)) {
+      while (
+        i < lines.length &&
+        !/^#{1,6}\s+/.test(lines[i]!) &&
+        !/^\[来源渠道/.test(lines[i]!.trim())
+      ) {
         const sub = lines[i]!;
         if (/^\[当前消息发送设备[：:]/.test(sub.trim())) {
           // Verified client-device binding only changes on cross-device switches (not per-minute);
@@ -321,7 +325,8 @@ export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcp
         const nextLine = lines[i]!;
         if (
           MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
-          /^#\s+/.test(nextLine) ||
+          /^#{1,6}\s+/.test(nextLine) ||
+          /^\[来源渠道/.test(nextLine.trim()) ||
           nextLine.trim() === ""
         ) {
           break;

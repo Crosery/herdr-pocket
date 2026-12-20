@@ -1343,20 +1343,26 @@ export function SessionPortalPiP({
   );
 
   const pendingSessionFlipRef = useRef<{ rect: PipRectLike; durationMs: number; easing: string } | null>(null);
-  const handleAnimatedToggleCollapse = useCallback(() => {
-    const el = rootRef.current;
-    if (el && !gesture) {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        pendingSessionFlipRef.current = {
-          rect: { left: r.left, top: r.top, width: r.width, height: r.height },
-          durationMs: collapsed ? PIP_EXPAND_DURATION_MS : PIP_COLLAPSE_DURATION_MS,
-          easing: collapsed ? PIP_EXPAND_EASING : PIP_COLLAPSE_EASING,
-        };
+  const handleAnimatedFold = useCallback(
+    (nextCollapsed: boolean) => {
+      const el = rootRef.current;
+      if (el && gesture === "idle") {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          pendingSessionFlipRef.current = {
+            rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+            durationMs: nextCollapsed ? PIP_COLLAPSE_DURATION_MS : PIP_EXPAND_DURATION_MS,
+            easing: nextCollapsed ? PIP_COLLAPSE_EASING : PIP_EXPAND_EASING,
+          };
+        }
       }
-    }
-    setFolded(!collapsed);
-  }, [collapsed, gesture, setFolded]);
+      setFolded(nextCollapsed);
+    },
+    [gesture, setFolded],
+  );
+  const handleAnimatedToggleCollapse = useCallback(() => {
+    handleAnimatedFold(!collapsed);
+  }, [collapsed, handleAnimatedFold]);
 
   useIsomorphicLayoutEffect(() => {
     const pending = pendingSessionFlipRef.current;
@@ -1688,7 +1694,7 @@ export function SessionPortalPiP({
         className="session-portal-pip-btn"
         tooltip="在原处折叠"
         aria-label="收起成胶囊"
-        onClick={() => setFolded(true)}
+        onClick={() => handleAnimatedFold(true)}
       >
         <ChevronUp size={13} />
       </PocketHintButton>
@@ -1854,6 +1860,7 @@ export function SessionPortalPiP({
     <div
       ref={rootRef}
       className={`session-portal-pip${mode === "term" ? " in-term" : ""}${collapsed ? " is-collapsed" : ""}${isMulti ? " has-multi" : ""}${compactCls}${aibClearCls}${gesture === "drag" ? " is-dragging" : ""}${gesture === "resize" ? " is-resizing" : ""}`}
+      data-gesturing={gesture !== "idle" ? gesture : undefined}
       style={posStyle}
       role="region"
       aria-label={`跨端回传浮窗 · ${current.title}`}

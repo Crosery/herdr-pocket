@@ -67,22 +67,34 @@ export function IsolatedHtmlPreviewStage({
   nativeAdapter = DEFAULT_NATIVE_ADAPTER,
 }: IsolatedHtmlPreviewStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const openedRef = useRef(false);
-  const lastUrlRef = useRef(url);
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  const phaseRef = useRef<"idle" | "opening" | "open" | "closed">("idle");
+  const closedOnceRef = useRef(false);
+  const latestUrlRef = useRef(url);
+  latestUrlRef.current = url;
+  const openedUrlRef = useRef<string | null>(null);
   const overlaysOpen = overlayStore.use((s) => s.open);
   const shouldShow = resolveIsolatedHtmlVisibility({ active, hidden, overlaysOpen });
   const shouldShowRef = useRef(shouldShow);
   shouldShowRef.current = shouldShow;
+  const syncBoundsRef = useRef<(() => void) | null>(null);
   const [mountError, setMountError] = useState<string | null>(null);
 
-  // Mount / resize / navigate native child WKWebView strictly within the stage container bounds.
+  // Mount / resize native child WKWebView strictly within the stage container bounds.
+  // Decoupled from `url` so URL updates during in-flight `browserOpen` navigate instead of self-closing.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    let alive = true;
+    phaseRef.current = "idle";
+    closedOnceRef.current = false;
+    openedUrlRef.current = null;
     let rafId = 0;
+
+    const closeSurfaceOnce = () => {
+      if (closedOnceRef.current) return;
+      closedOnceRef.current = true;
+      void nativeAdapter.browserSetVisible(surfaceId, false);
+      void nativeAdapter.browserClose(surfaceId);
+    };
 
     const computeBounds = () => {
       const r = el.getBoundingClientRect();
@@ -97,67 +109,86 @@ export function IsolatedHtmlPreviewStage({
     const syncBoundsAndOpen = () => {
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
-        if (!alive) return;
+        if (phaseRef.current === "closed") return;
         const bounds = computeBounds();
         if (bounds.width < 64 || bounds.height < 64) return;
-        if (!openedRef.current) {
-          if (!activeRef.current) return;
-          openedRef.current = true;
-          lastUrlRef.current = url;
+        if (phaseRef.current === "idle") {
+          // Strictly gate initial mount on `shouldShow` so overlays/modals or inactive tabs are never occluded.
+          if (!shouldShowRef.current) return;
+          phaseRef.current = "opening";
+          const openUrl = latestUrlRef.current;
           void nativeAdapter
-            .browserOpen(surfaceId, url, bounds)
+            .browserOpen(surfaceId, openUrl, bounds)
             .then(() => {
-              if (!alive) {
-                void nativeAdapter.browserClose(surfaceId);
+              if (phaseRef.current === "closed") {
+                closeSurfaceOnce();
                 return;
               }
+              phaseRef.current = "open";
+              openedUrlRef.current = openUrl;
+              const liveBounds = computeBounds();
+              if (liveBounds.width >= 64 && liveBounds.height >= 64) {
+                void nativeAdapter.browserSetBounds(surfaceId, liveBounds);
+              }
               void nativeAdapter.browserSetVisible(surfaceId, shouldShowRef.current);
+              // Apply any URL update that arrived while `browserOpen` was in flight.
+              if (latestUrlRef.current !== openUrl) {
+                openedUrlRef.current = latestUrlRef.current;
+                void nativeAdapter.browserNavigate(surfaceId, { url: latestUrlRef.current });
+              }
             })
             .catch((err: unknown) => {
-              if (!alive) return;
-              openedRef.current = false;
+              if (phaseRef.current === "closed") return;
+              phaseRef.current = "idle";
               const msg = err instanceof Error ? err.message : String(err);
               logger.warn("files", "htmlPreview.isolated.open.failed", { surfaceId, error: msg });
               setMountError(msg || "独立进程预览初始化失败");
             });
           return;
         }
-        void nativeAdapter.browserSetBounds(surfaceId, bounds);
-        if (lastUrlRef.current !== url) {
-          lastUrlRef.current = url;
-          void nativeAdapter.browserNavigate(surfaceId, { url });
+        if (phaseRef.current === "open") {
+          void nativeAdapter.browserSetBounds(surfaceId, bounds);
         }
       });
     };
 
+    syncBoundsRef.current = syncBoundsAndOpen;
     syncBoundsAndOpen();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncBoundsAndOpen) : null;
     ro?.observe(el);
     window.addEventListener("resize", syncBoundsAndOpen);
     return () => {
-      alive = false;
+      const prevPhase = phaseRef.current;
+      phaseRef.current = "closed";
+      syncBoundsRef.current = null;
       ro?.disconnect();
       window.removeEventListener("resize", syncBoundsAndOpen);
       cancelAnimationFrame(rafId);
-    };
-  }, [nativeAdapter, surfaceId, url]);
-
-  // Immediately hide child WKWebView when tab deactivates, window hides, or any modal/menu/drawer opens.
-  useEffect(() => {
-    if (!openedRef.current) return;
-    void nativeAdapter.browserSetVisible(surfaceId, shouldShow);
-  }, [nativeAdapter, shouldShow, surfaceId]);
-
-  // Single-close deterministic cleanup: unmounting (closing file tab or switching to Source/Edit) destroys the child WebView immediately.
-  useEffect(() => {
-    return () => {
-      if (openedRef.current) {
-        openedRef.current = false;
-        void nativeAdapter.browserSetVisible(surfaceId, false);
-        void nativeAdapter.browserClose(surfaceId);
+      // Single-close deterministic cleanup: if already open, close once now; if opening, `.then()` will close once.
+      if (prevPhase === "open") {
+        closeSurfaceOnce();
       }
     };
   }, [nativeAdapter, surfaceId]);
+
+  // Dedicated URL navigation effect: navigates an already-open WebView without tearing down or racing `browserOpen`.
+  useEffect(() => {
+    latestUrlRef.current = url;
+    if (phaseRef.current === "open" && openedUrlRef.current !== url) {
+      openedUrlRef.current = url;
+      void nativeAdapter.browserNavigate(surfaceId, { url });
+    }
+  }, [nativeAdapter, surfaceId, url]);
+
+  // Immediately hide child WKWebView when tab deactivates, window hides, or any modal/menu/drawer opens,
+  // and mount on demand the moment `shouldShow` transitions to `true`.
+  useEffect(() => {
+    if (phaseRef.current === "open") {
+      void nativeAdapter.browserSetVisible(surfaceId, shouldShow);
+    } else if (phaseRef.current === "idle" && shouldShow) {
+      syncBoundsRef.current?.();
+    }
+  }, [nativeAdapter, shouldShow, surfaceId]);
 
   const sizeLabel = formatCompactSize(byteSize);
 

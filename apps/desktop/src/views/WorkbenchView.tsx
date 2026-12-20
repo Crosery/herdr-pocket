@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -3641,8 +3641,24 @@ export function FileViewer({
     </PocketButton>
   ) : null;
 
-  const draftLineCount = useMemo(() => (editing ? draft.split("\n").length : 0), [draft, editing]);
-  const draftByteSize = useMemo(() => (editing ? utf8ByteLength(draft) : 0), [draft, editing]);
+  const isolatedPreviewInstanceId = useId();
+  const [editorDocStats, setEditorDocStats] = useState<{ lineCount: number; byteSize: number }>({ lineCount: 0, byteSize: 0 });
+  const draftSnapshotRef = useRef(draft);
+  draftSnapshotRef.current = draft;
+
+  // Seed editor line/byte stats strictly on entering edit mode or switching files (never per keystroke).
+  useEffect(() => {
+    if (!editing) return;
+    const text = draftSnapshotRef.current;
+    let lines = 1;
+    for (let i = 0; i < text.length; i += 1) {
+      if (text.charCodeAt(i) === 10) lines += 1;
+    }
+    setEditorDocStats({ lineCount: lines, byteSize: utf8ByteLength(text) });
+  }, [editing, agent?.key, tab.absPath, tab.path]);
+
+  const draftLineCount = editing ? editorDocStats.lineCount : 0;
+  const draftByteSize = editing ? editorDocStats.byteSize : 0;
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
   const preferredLocalMedia = (isVideoExt || isAudioExt) ? (localHttpMediaUrl || localStreamUrl) : localStreamUrl;
@@ -4270,6 +4286,7 @@ export function FileViewer({
               }}
               onRequestExit={cancelEdit}
               onAllSelectedChange={setEditorAllSelected}
+              onDocStatsChange={setEditorDocStats}
               initialCursor={initialEditCursor}
               dirty={dirty}
               saving={saving}
@@ -4476,7 +4493,7 @@ export function FileViewer({
               if (activeHtmlUrl && native.browserSupported()) {
                 return (
                   <IsolatedHtmlPreviewStage
-                    surfaceId={`file-html:${tab.deviceId ?? "local"}:${tab.absPath ?? tab.path}`}
+                    surfaceId={`file-html:${isolatedPreviewInstanceId}:${tab.deviceId ?? "local"}:${tab.absPath ?? tab.path}`}
                     url={`${activeHtmlUrl}${activeHtmlUrl.includes("#") ? "" : `#r${saveRev}`}`}
                     title={tab.title || tab.path}
                     byteSize={htmlDecision.byteSize}
