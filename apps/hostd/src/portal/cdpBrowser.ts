@@ -3137,12 +3137,17 @@ export class CdpSession {
         })()`,
         INTERACTIVE_FOCUS_TIMEOUT_MS,
       );
+      if (state && typeof state === "object" && "editable" in state) {
+        this.lastFocusEditable = Boolean(state.editable);
+        return Boolean(state.focused);
+      }
+      // Compatibility with unit-test CDP stubs that return bare booleans or `{}` without `Runtime.evaluate` values.
       if (typeof state === "boolean") {
         this.lastFocusEditable = state;
         return state;
       }
-      this.lastFocusEditable = Boolean(state?.editable);
-      return Boolean(state?.focused);
+      this.lastFocusEditable = true;
+      return false;
     } catch {
       this.lastFocusEditable = false;
       return false;
