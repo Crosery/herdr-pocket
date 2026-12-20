@@ -651,6 +651,133 @@ export function resolveStickyFloatingPipItem<T extends { id: string }>(
 }
 
 /**
+ * Extracts the explicit AI action timestamp (`aiBrowserLastActionAt`, `aiBrowserCursor.at`,
+ * or `computerUse.cursor.at`) for an AI-owned floating PiP item. Returns `0` for user-owned
+ * or idle items so background frame/network churn never triggers false auto-focus switches.
+ */
+export function getFloatingPipAiActionAt(item: {
+  aiBrowserOwnership?: unknown;
+  aiBrowserLastActionAt?: number;
+  aiBrowserCursor?: { at?: number };
+  computerUse?: { ownership?: unknown; cursor?: { at?: number } };
+}): number {
+  if (item.computerUse) {
+    const own = item.computerUse.ownership;
+    if (own !== "agentWorking" && own !== "agentHandoff") return 0;
+    const cursorAt = item.computerUse.cursor?.at;
+    return typeof cursorAt === "number" && Number.isFinite(cursorAt) ? cursorAt : 0;
+  }
+  const own = item.aiBrowserOwnership;
+  if (own !== "agentWorking" && own !== "agentHandoff") return 0;
+  const explicitAt =
+    typeof item.aiBrowserLastActionAt === "number" && Number.isFinite(item.aiBrowserLastActionAt)
+      ? item.aiBrowserLastActionAt
+      : 0;
+  const cursorAt =
+    typeof item.aiBrowserCursor?.at === "number" && Number.isFinite(item.aiBrowserCursor.at)
+      ? item.aiBrowserCursor.at
+      : 0;
+  return Math.max(explicitAt, cursorAt);
+}
+
+export interface AutoFocusFloatingPipInput<T extends { id: string }> {
+  items: readonly T[];
+  prevActiveId: string | null;
+  userSelectedId: string | null;
+  /** Timestamp of the user's explicit manual pill click / takeover (`0` when none). */
+  manualSelectAt?: number;
+  /** Per-item AI action watermark captured at manual selection (guards against cross-host clock skew). */
+  manualBaselineById?: Readonly<Record<string, number>>;
+  /** Per-item AI action timestamp seen on the previous committed render (identifies genuinely NEW actions). */
+  prevActionAtById?: Readonly<Record<string, number>>;
+  getOwnership: (item: T) => unknown;
+  getActionAt: (item: T) => number;
+}
+
+/**
+ * Deterministic multi-space auto-focus resolver built on top of `resolveStickyFloatingPipItem`.
+ *
+ * - Keeps sticky anti-flicker behavior when concurrent spaces only churn frames (`updatedAt`).
+ * - Auto-switches focus to another AI-active space (`#2`) whenever `#2` receives a genuinely NEW
+ *   AI open/action/cursor timestamp strictly newer than both `#1`'s last AI action AND any manual
+ *   user pill-click / takeover timestamp (and strictly newer than `#2`'s previously observed action).
+ * - Respects explicit manual user clicks / takeovers until a strictly newer AI action occurs.
+ * - Never lets a background `agentWorking` action hijack an active `agentHandoff` unless the
+ *   challenger is also in `agentHandoff`.
+ */
+export function resolveAutoFocusFloatingPipItem<T extends { id: string }>(
+  input: AutoFocusFloatingPipInput<T>,
+): T | null {
+  const {
+    items,
+    prevActiveId,
+    userSelectedId,
+    manualSelectAt = 0,
+    manualBaselineById,
+    prevActionAtById,
+    getOwnership,
+    getActionAt,
+  } = input;
+  const sticky = resolveStickyFloatingPipItem(items, prevActiveId, userSelectedId, getOwnership);
+  if (!sticky || items.length <= 1) return sticky;
+
+  const stickyOwn = getOwnership(sticky);
+  const stickyActionAt = getActionAt(sticky);
+  const hasManualPin = Boolean(userSelectedId && sticky.id === userSelectedId);
+  const effectiveManualAt =
+    Number.isFinite(manualSelectAt) && manualSelectAt > 0 ? manualSelectAt : 0;
+
+  let winner: T | null = null;
+  let winnerActionAt = stickyActionAt;
+  let winnerIsHandoff = false;
+
+  for (const cand of items) {
+    if (cand.id === sticky.id) continue;
+    const candOwn = getOwnership(cand);
+    const candIsHandoff = candOwn === "agentHandoff";
+    if (candOwn !== "agentWorking" && !candIsHandoff) continue;
+    // Never let a background `agentWorking` action steal focus from an active human handoff.
+    if (stickyOwn === "agentHandoff" && !candIsHandoff) continue;
+
+    const candActionAt = getActionAt(cand);
+    if (!(candActionAt > 0)) continue;
+
+    // Must be genuinely NEW compared to the previous render (or a newly opened space).
+    if (prevActionAtById !== undefined && Object.prototype.hasOwnProperty.call(prevActionAtById, cand.id)) {
+      const prevCandActionAt = prevActionAtById[cand.id] ?? 0;
+      if (!(candActionAt > prevCandActionAt)) continue;
+    }
+
+    // Must be strictly newer than the currently focused space's last AI action.
+    if (!(candActionAt > stickyActionAt)) continue;
+
+    // Respect manual user pill-click / takeover until a strictly newer AI action occurs.
+    if (hasManualPin || effectiveManualAt > 0) {
+      if (effectiveManualAt > 0 && !(candActionAt > effectiveManualAt)) continue;
+      if (
+        manualBaselineById &&
+        Object.prototype.hasOwnProperty.call(manualBaselineById, cand.id) &&
+        !(candActionAt > (manualBaselineById[cand.id] ?? 0))
+      ) {
+        continue;
+      }
+    }
+
+    if (
+      !winner ||
+      (candIsHandoff && !winnerIsHandoff) ||
+      (candIsHandoff === winnerIsHandoff && candActionAt > winnerActionAt)
+    ) {
+      winner = cand;
+      winnerActionAt = candActionAt;
+      winnerIsHandoff = candIsHandoff;
+    }
+  }
+
+  return winner ?? sticky;
+}
+
+/**
  * Preserves deterministic arrival-order `#1 / #2 / #3` pill slots across `updatedAt` ticks
  * so multi-session pills never jump left and right while concurrent sessions stream frames.
  */

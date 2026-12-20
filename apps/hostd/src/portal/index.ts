@@ -92,6 +92,10 @@ const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;
 /** Duration during which OpenCU's pushed Retina frame acts as the sole primary producer before polling osCapture. */
 const CU_PRIMARY_FRAME_FRESH_MS = 2500;
+/** Aspect-ratio tolerance (3%) for recognizing proportional downscales (e.g. 1728x1003 -> 960x556) without triggering geometry oscillation. */
+const CANONICAL_PROPORTIONAL_ASPECT_TOLERANCE = 0.03;
+/** Post-action capture poke delays (ms) so OpenCU write actions without inline screenshots reflect in live streams in <250ms. */
+const POST_ACTION_POKE_DELAYS_MS = [16, 120] as const;
 const SCREEN_FOREGROUND_THROTTLE_MS = 8000;
 const PROCESS_TREE_MAX_HOPS = 14;
 const XSERVER_APP_RE = /\b(?:vcxsrv|x410|xming|xwin|mobaxterm|msrdc|wslg)\b/i;
@@ -315,6 +319,7 @@ export class PortalManager {
   private windowBaselineSeeded = false;
   private browserReviving = new Map<string, Promise<void>>();
   private pokeTimers = new Map<string, NodeJS.Timeout>();
+  private postActionPokeTimers = new Map<string, NodeJS.Timeout[]>();
   private streamWatchers = new Map<string, PortalWatcher>();
   private inputMoveInFlight = new Set<string>();
   private inputMoveQueued = new Map<string, PortalInputAction>();
@@ -325,11 +330,30 @@ export class PortalManager {
   private aiBrowserEngine: AiBrowserEngine | null = null;
   private aiBrowserSessionByPortal = new Map<string, CdpSession | null>();
   private aiBrowserNetEmitAt = new Map<string, number>();
+  private lastAiActionStamp = 0;
   private computerUseEngine: ComputerUseEngine | null = null;
   private cuLastFrames = new Map<string, PortalFramePayload>();
+  private resolvedCuWindowByPortal = new Map<string, RemoteWindowInfo>();
   private controlEpochByPortal = new Map<string, number>();
   private geometryEpochByPortal = new Map<string, number>();
   private portalConfigEpochByPortal = new Map<string, number>();
+
+  private nextAiActionStamp(candidate?: number): number {
+    const base = Math.max(
+      Date.now(),
+      typeof candidate === "number" && Number.isFinite(candidate) ? candidate : 0,
+    );
+    const next = base > this.lastAiActionStamp ? base : this.lastAiActionStamp + 1;
+    this.lastAiActionStamp = next;
+    return next;
+  }
+
+  private clearPostActionPokes(portalId: string): void {
+    const timers = this.postActionPokeTimers.get(portalId);
+    if (!timers) return;
+    for (const t of timers) clearTimeout(t);
+    this.postActionPokeTimers.delete(portalId);
+  }
 
   private getControlEpoch(portalId: string): number {
     return this.controlEpochByPortal?.get(portalId) ?? 1;
@@ -410,6 +434,13 @@ export class PortalManager {
       authoritativeBounds!.width > 0 &&
       authoritativeBounds!.height > 0;
 
+    const isProportionalAspect = (w1: number, h1: number, w2: number, h2: number): boolean => {
+      if (w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0) return false;
+      const r1 = w1 / h1;
+      const r2 = w2 / h2;
+      return Math.abs(r1 - r2) / Math.max(r1, r2) <= CANONICAL_PROPORTIONAL_ASPECT_TOLERANCE;
+    };
+
     if (hasAuthoritativeBounds) {
       // Authoritative logical OS window bounds remain invariant across PiP/Tab/Modal/ABR maxWidth changes.
       logicalWidth = Math.max(1, Math.round(authoritativeBounds!.width));
@@ -430,19 +461,41 @@ export class PortalManager {
         source === "os_capture" &&
         Math.abs(pixelWidth * 2 - prevCanonicalW) <= 2 &&
         Math.abs(pixelHeight * 2 - prevCanonicalH) <= 2;
+      // Proportional downscale (e.g. PiP maxWidth=960 scaling 1728x1003 -> 960x556):
+      // preserve canonical logical dimensions & aspect ratio so frames never drop or pillarbox.
+      const isProportionalDownscale =
+        source === "os_capture" &&
+        pixelWidth <= prevCanonicalW + 2 &&
+        pixelHeight <= prevCanonicalH + 2 &&
+        isProportionalAspect(pixelWidth, pixelHeight, prevLogicalW, prevLogicalH);
       // 2x Retina push upgrading an earlier 1x logical capture
       const isDoubleScaleUpgrade =
         source === "opencu" &&
         Math.abs(pixelWidth - prevLogicalW * 2) <= 2 &&
         Math.abs(pixelHeight - prevLogicalH * 2) <= 2;
+      // Higher-res proportional Retina push arriving after an earlier maxWidth-downscaled os_capture (e.g. 960x556 -> 1728x1003)
+      const isProportionalRetinaUpgrade =
+        source === "opencu" &&
+        item.computerUse?.platform === "macos" &&
+        pixelWidth >= 640 &&
+        pixelHeight >= 360 &&
+        pixelWidth > prevCanonicalW &&
+        isProportionalAspect(pixelWidth, pixelHeight, prevLogicalW, prevLogicalH);
 
       if (isHalfScaleMatch) {
         logicalWidth = pixelWidth;
         logicalHeight = pixelHeight;
         displayScale = 2;
+      } else if (isProportionalDownscale) {
+        logicalWidth = prevLogicalW;
+        logicalHeight = prevLogicalH;
       } else if (isDoubleScaleUpgrade) {
         logicalWidth = prevLogicalW;
         logicalHeight = prevLogicalH;
+        displayScale = 2;
+      } else if (isProportionalRetinaUpgrade) {
+        logicalWidth = Math.max(1, Math.round(pixelWidth / 2));
+        logicalHeight = Math.max(1, Math.round(pixelHeight / 2));
         displayScale = 2;
       } else if (Math.abs(pixelWidth - prevCanonicalW) > 4 || Math.abs(pixelHeight - prevCanonicalH) > 4) {
         // Real window resize: adopt new logical dimensions cleanly.
@@ -454,12 +507,10 @@ export class PortalManager {
       source === "opencu" &&
       item.computerUse?.platform === "macos" &&
       pixelWidth >= 640 &&
-      pixelHeight >= 360 &&
-      pixelWidth % 2 === 0 &&
-      pixelHeight % 2 === 0
+      pixelHeight >= 360
     ) {
-      logicalWidth = pixelWidth / 2;
-      logicalHeight = pixelHeight / 2;
+      logicalWidth = Math.max(1, Math.round(pixelWidth / 2));
+      logicalHeight = Math.max(1, Math.round(pixelHeight / 2));
       displayScale = 2;
     }
 
@@ -581,7 +632,9 @@ export class PortalManager {
           (pages ?? []).map((p) => `${p.label}\0${p.title}\0${p.url}\0${p.active ? "1" : "0"}`).join("\n");
 
         const existing = this.items.get(portalId);
+        const isAiActive = space.ownership === "agentWorking" || space.ownership === "agentHandoff";
         if (!existing) {
+          const initialActionAt = isAiActive ? this.nextAiActionStamp(space.cursor?.at) : undefined;
           const item: PortalItem = {
             id: portalId,
             hostId: this.deps.hostId(),
@@ -599,6 +652,7 @@ export class PortalManager {
             ...(space.statusText ? { aiBrowserStatusText: space.statusText } : {}),
             aiBrowserNetworkCount: nextNet,
             ...(space.cursor ? { aiBrowserCursor: space.cursor } : {}),
+            ...(initialActionAt !== undefined ? { aiBrowserLastActionAt: initialActionAt } : {}),
             aiBrowserPages: nextPages,
           };
           this.items.set(portalId, item);
@@ -613,7 +667,23 @@ export class PortalManager {
         const sessionChanged = prevSession !== session;
         const agentKeyChanged = Boolean(nextAgentKey && existing.agentKey !== nextAgentKey);
         const pagesChanged = pagesSig(existing.aiBrowserPages) !== pagesSig(nextPages);
+        const aiActionChanged =
+          isAiActive &&
+          (sessionChanged ||
+            pagesChanged ||
+            existing.url !== nextUrl ||
+            existing.aiBrowserPageLabel !== space.activePage ||
+            existing.aiBrowserOwnership !== space.ownership ||
+            existing.aiBrowserStatusText !== space.statusText ||
+            existing.aiBrowserCursor?.at !== space.cursor?.at ||
+            existing.aiBrowserCursor?.x !== space.cursor?.x ||
+            existing.aiBrowserCursor?.y !== space.cursor?.y ||
+            existing.aiBrowserCursor?.fromX !== space.cursor?.fromX ||
+            existing.aiBrowserCursor?.fromY !== space.cursor?.fromY ||
+            existing.aiBrowserCursor?.op !== space.cursor?.op ||
+            existing.aiBrowserCursor?.label !== space.cursor?.label);
         const structuralChanged =
+          aiActionChanged ||
           sessionChanged ||
           agentKeyChanged ||
           pagesChanged ||
@@ -648,6 +718,9 @@ export class PortalManager {
         existing.aiBrowserStatusText = space.statusText;
         existing.aiBrowserNetworkCount = nextNet;
         existing.aiBrowserCursor = space.cursor;
+        if (aiActionChanged) {
+          existing.aiBrowserLastActionAt = this.nextAiActionStamp(space.cursor?.at);
+        }
         existing.aiBrowserPages = nextPages;
         existing.updatedAt = Date.now();
 
@@ -777,16 +850,44 @@ export class PortalManager {
 
         const prevOwnership = existing.computerUse?.ownership;
         const prevWindowId = existing.windowId;
+        const prevTargetApp = existing.computerUse?.targetApp?.trim().toLowerCase() ?? "";
+        const nextTargetApp = snap.targetApp?.trim().toLowerCase() ?? "";
+        const cachedWin = this.resolvedCuWindowByPortal.get(portalId);
+        const matchesCachedWin = Boolean(
+          cachedWin &&
+            nextTargetApp &&
+            (cachedWin.appName?.trim().toLowerCase() === nextTargetApp ||
+              cachedWin.bundleId?.trim().toLowerCase() === nextTargetApp ||
+              cachedWin.title?.trim().toLowerCase() === nextTargetApp),
+        );
+        const sameTargetApp =
+          existing.computerUse?.mode === snap.mode &&
+          existing.computerUse?.platform === snap.platform &&
+          (prevTargetApp === nextTargetApp || matchesCachedWin);
+        // When OpenCU omits `_meta["opencu/window"]` (`snap.windowId === undefined`) while `targetApp`
+        // (or its resolved window alias) is unchanged, preserve the resolved `existing.windowId` instead
+        // of resetting it to `undefined` and thrashing `geometryEpoch++`.
+        const effectiveWindowId =
+          nextWindowId ??
+          (sameTargetApp && existing.windowId && !existing.windowId.startsWith("display:")
+            ? existing.windowId
+            : undefined);
+        if (!sameTargetApp && cachedWin) {
+          this.resolvedCuWindowByPortal.delete(portalId);
+        }
+        if (effectiveWindowId && !cuState.windowId) {
+          cuState.windowId = effectiveWindowId;
+        }
         existing.title = nextTitle;
         existing.subtitle = nextSubtitle;
-        existing.windowId = nextWindowId;
+        existing.windowId = effectiveWindowId;
         if (nextAgentKey) existing.agentKey = nextAgentKey;
         existing.computerUse = cuState;
         existing.updatedAt = Date.now();
-        if (prevOwnership !== cuState.ownership || prevWindowId !== nextWindowId) {
+        if (prevOwnership !== cuState.ownership || prevWindowId !== effectiveWindowId) {
           this.bumpControlEpoch(portalId);
         }
-        if (prevWindowId && prevWindowId !== nextWindowId) {
+        if (prevWindowId && prevWindowId !== effectiveWindowId) {
           this.bumpGeometryEpoch(portalId);
         }
         this.emitEvent("updated", existing);
@@ -795,6 +896,7 @@ export class PortalManager {
         const portalId = `ptl-cu-${sessionId}`;
         const item = this.items.get(portalId);
         if (!item) return;
+        this.clearPostActionPokes(portalId);
         const geom = this.applyCanonicalFrameGeometry(item, rawFrame.width, rawFrame.height, "opencu");
         const frame: PortalFramePayload = {
           portalId,
@@ -816,8 +918,19 @@ export class PortalManager {
         this.syncItemStreamError(item, undefined);
         this.emitPortalFrame(item, frame);
       },
+      onSessionActionCompleted: (sessionId, info) => {
+        if (info.hadScreenshot) return;
+        const portalId = `ptl-cu-${sessionId}`;
+        if (!this.items.has(portalId)) return;
+        // Invalidate stale cached OpenCU screenshot so live osCapture runs immediately after write actions,
+        // while keeping the idle cuLastFrames cache intact when no action just mutated the window.
+        this.cuLastFrames.delete(portalId);
+        this.schedulePostActionPoke(portalId);
+      },
       onSessionClosed: (sessionId) => {
         const portalId = `ptl-cu-${sessionId}`;
+        this.clearPostActionPokes(portalId);
+        this.resolvedCuWindowByPortal.delete(portalId);
         this.cuLastFrames.delete(portalId);
         if (this.items.has(portalId)) {
           this.closePortal(portalId);
@@ -894,6 +1007,11 @@ export class PortalManager {
     this.scanFollowupTimers = [];
     for (const t of this.pokeTimers.values()) clearTimeout(t);
     this.pokeTimers.clear();
+    for (const timers of this.postActionPokeTimers.values()) {
+      for (const t of timers) clearTimeout(t);
+    }
+    this.postActionPokeTimers.clear();
+    this.resolvedCuWindowByPortal.clear();
     this.autoWindowMeta.clear();
     this.pendingWindowIntents.clear();
     for (const id of this.egoPages.keys()) this.stopEgoPage(id);
@@ -1394,6 +1512,8 @@ export class PortalManager {
     this.inputMoveQueued.delete(portalId);
     this.aiBrowserSessionByPortal.delete(portalId);
     this.aiBrowserNetEmitAt.delete(portalId);
+    this.clearPostActionPokes(portalId);
+    this.resolvedCuWindowByPortal.delete(portalId);
     this.cuLastFrames.delete(portalId);
     this.controlEpochByPortal.delete(portalId);
     this.geometryEpochByPortal.delete(portalId);
@@ -1664,13 +1784,14 @@ export class PortalManager {
         // On macOS `background` sessions where OpenCU omits `_meta["opencu/window"]`, resolve the matching
         // `targetApp` window from `osCapture.listWindows()` so live streaming starts immediately.
         if (!item.windowId && item.computerUse.platform === "macos" && item.computerUse.mode === "background" && item.computerUse.targetApp) {
-          const matchedId = await this.resolveOpenCuBackgroundWindowId(item.computerUse.targetApp);
+          const matchedWin = await this.resolveOpenCuBackgroundWindow(item.computerUse.targetApp);
           if (isStale?.() || this.items.get(portalId) !== item) {
             return { frame: null, item };
           }
-          if (matchedId && !item.windowId) {
-            item.windowId = matchedId;
-            item.computerUse = { ...item.computerUse, windowId: matchedId };
+          if (matchedWin && !item.windowId) {
+            this.resolvedCuWindowByPortal.set(portalId, matchedWin);
+            item.windowId = matchedWin.id;
+            item.computerUse = { ...item.computerUse, windowId: matchedWin.id };
             item.updatedAt = Date.now();
             this.emitEvent("updated", item);
           }
@@ -1739,25 +1860,46 @@ export class PortalManager {
     return { frame: null, item };
   }
 
-  private async resolveOpenCuBackgroundWindowId(targetApp: string): Promise<string | undefined> {
-    const clean = targetApp.trim().toLowerCase();
+  private async resolveOpenCuBackgroundWindow(targetApp: string): Promise<RemoteWindowInfo | undefined> {
+    const rawClean = targetApp.trim().toLowerCase();
+    const clean = rawClean.replace(/\.app$/i, "");
     if (!clean) return undefined;
-    const aliases = APP_ALIASES[clean] ?? [clean];
+    const baseAliases = APP_ALIASES[clean] ?? APP_ALIASES[rawClean] ?? [clean];
+    const aliases = [...new Set([clean, rawClean, ...baseAliases].filter(Boolean))];
     const wins = await this.capture.listWindows().catch(() => []);
-    let best: { id: string; exact: boolean; area: number } | null = null;
+    let best: { win: RemoteWindowInfo; rank: number; area: number } | null = null;
     for (const w of wins) {
       if (w.isScreen || !w.id) continue;
-      const appLower = (w.appName ?? "").trim().toLowerCase();
-      if (!appLower) continue;
-      const exact = aliases.some((a) => appLower === a);
-      const fuzzy = exact || aliases.some((a) => appLower.includes(a) || a.includes(appLower));
-      if (!fuzzy) continue;
+      const bundleLower = (w.bundleId ?? "").trim().toLowerCase();
+      const appLower = (w.appName ?? "").trim().toLowerCase().replace(/\.app$/i, "");
+      const titleLower = (w.title ?? "").trim().toLowerCase();
+      if (!bundleLower && !appLower && !titleLower) continue;
+
+      let rank = 0;
+      if (bundleLower && aliases.some((a) => bundleLower === a)) {
+        rank = 4;
+      } else if (appLower && aliases.some((a) => appLower === a)) {
+        rank = 3;
+      } else if (titleLower && aliases.some((a) => titleLower === a)) {
+        rank = 2;
+      } else if (
+        (bundleLower && aliases.some((a) => a.length >= 3 && (bundleLower.includes(a) || a.includes(bundleLower)))) ||
+        (appLower && aliases.some((a) => appLower.includes(a) || a.includes(appLower))) ||
+        (titleLower && aliases.some((a) => a.length >= 2 && titleLower.includes(a)))
+      ) {
+        rank = 1;
+      }
+      if (rank === 0) continue;
       const area = Math.max(1, (w.bounds?.width ?? 1) * (w.bounds?.height ?? 1));
-      if (!best || (exact && !best.exact) || (exact === best.exact && area > best.area)) {
-        best = { id: w.id, exact, area };
+      if (!best || rank > best.rank || (rank === best.rank && area > best.area)) {
+        best = { win: w, rank, area };
       }
     }
-    return best?.id;
+    return best?.win;
+  }
+
+  private async resolveOpenCuBackgroundWindowId(targetApp: string): Promise<string | undefined> {
+    return (await this.resolveOpenCuBackgroundWindow(targetApp))?.id;
   }
 
   private flushBrowserFrame(w: PortalWatcher): void {
@@ -1934,6 +2076,72 @@ export class PortalManager {
     }, 18);
     t.unref?.();
     this.pokeTimers.set(portalId, t);
+  }
+
+  /**
+   * Immediately pokes live window watchers after an OpenCU write action finishes without returning
+   * an inline screenshot (`allowDedup: false`, `sinceNativeSeq: undefined`), delivering a fresh
+   * rendered frame in `< 250ms` while leaving the idle `cuLastFrames` cache untouched.
+   */
+  private schedulePostActionPoke(portalId: string): void {
+    this.clearPostActionPokes(portalId);
+    if (![...this.streamWatchers.values()].some((w) => w.portalId === portalId)) return;
+    const scheduledAt = Date.now();
+    const timers: NodeJS.Timeout[] = [];
+    for (const delayMs of POST_ACTION_POKE_DELAYS_MS) {
+      const t = setTimeout(() => {
+        const list = this.postActionPokeTimers.get(portalId);
+        if (list) {
+          const idx = list.indexOf(t);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) this.postActionPokeTimers.delete(portalId);
+        }
+        const item = this.items.get(portalId);
+        if (!item || item.kind !== "window") return;
+        const freshCu = this.cuLastFrames.get(portalId);
+        if (freshCu && freshCu.at >= scheduledAt) return;
+        const targets = [...this.streamWatchers.entries()]
+          .filter(([, w]) => w.portalId === portalId)
+          .map(([streamId, w]) => ({ streamId, w, gen: w.pumpGen ?? 0 }));
+        if (!targets.length) return;
+        const leadTarget = targets[0]!;
+        const startPortalConfigEpoch = this.getPortalConfigEpoch(portalId);
+        const isTargetLive = (target: { streamId: string; w: PortalWatcher; gen: number }) =>
+          this.streamWatchers.get(target.streamId) === target.w &&
+          target.w.portalId === portalId &&
+          (target.w.pumpGen ?? 0) === target.gen;
+        const isPokeStale = () =>
+          !isTargetLive(leadTarget) ||
+          this.getPortalConfigEpoch(portalId) !== startPortalConfigEpoch ||
+          !targets.some(isTargetLive);
+        const lead = leadTarget.w;
+        const skipBase64 = targets.every((target) => Boolean(target.w.binaryFrames));
+        void this.captureFrame(
+          portalId,
+          {
+            maxWidth: lead.effectiveMaxWidth,
+            quality: lead.effectiveQuality,
+            showCursor: lead.showCursor,
+            fps: lead.fps,
+            sinceNativeSeq: undefined,
+            skipBase64,
+          },
+          isPokeStale,
+        )
+          .then(({ frame, nativeSeq }) => {
+            if (!frame || isPokeStale()) return;
+            for (const target of targets) {
+              if (!isTargetLive(target)) continue;
+              if (nativeSeq) target.w.lastNativeSeq = nativeSeq;
+              this.sendFrameToWatcher(target.w, frame, false);
+            }
+          })
+          .catch(() => {});
+      }, delayMs);
+      t.unref?.();
+      timers.push(t);
+    }
+    this.postActionPokeTimers.set(portalId, timers);
   }
 
   private drainQueuedWindowMove(portalId: string, windowId: string, expectedEpoch: number): void {

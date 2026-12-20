@@ -1127,6 +1127,7 @@ func buildWindowListJson() -> Data {
   let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
   let info = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
   let blockedOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "Spotlight", "Herdr Pocket", "herdr-pocket-desktop"]
+  var bundleIdByPid: [Int: String] = [:]
   for w in info {
     guard let wid = w[kCGWindowNumber as String] as? Int,
           let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
@@ -1139,15 +1140,31 @@ func buildWindowListJson() -> Data {
     let title = (w[kCGWindowName as String] as? String) ?? ""
     if blockedOwners.contains(owner) || title == "WatermarkWidget" { continue }
     let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+    let bundleId: String
+    if pid > 0 {
+      if let cached = bundleIdByPid[pid] {
+        bundleId = cached
+      } else {
+        let resolved = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier ?? ""
+        bundleIdByPid[pid] = resolved
+        bundleId = resolved
+      }
+    } else {
+      bundleId = ""
+    }
     let bx = (b["X"] as? Double) ?? 0
     let by = (b["Y"] as? Double) ?? 0
-    out.append([
+    var entry: [String: Any] = [
       "id": String(wid),
       "appName": owner,
       "title": title.isEmpty ? owner : title,
       "pid": pid,
       "bounds": ["x": Int(bx), "y": Int(by), "width": Int(bw), "height": Int(bh)]
-    ])
+    ]
+    if !bundleId.isEmpty {
+      entry["bundleId"] = bundleId
+    }
+    out.append(entry)
   }
   return (try? JSONSerialization.data(withJSONObject: out)) ?? Data("[]".utf8)
 }
@@ -3016,12 +3033,16 @@ export class OsCaptureDriver {
             try {
               var name = p.name();
               var pid = p.unixId();
+              var bundleId = "";
+              try { bundleId = p.bundleIdentifier() || ""; } catch (e2) {}
               var wins = p.windows();
               for (var i = 0; i < wins.length; i++) {
                 var w = wins[i];
                 var pos = w.position();
                 var sz = w.size();
-                out.push({ id: "jxa:" + pid + ":" + i, appName: name, title: w.name() || name, pid: pid, bounds: { x: pos[0], y: pos[1], width: sz[0], height: sz[1] } });
+                var item = { id: "jxa:" + pid + ":" + i, appName: name, title: w.name() || name, pid: pid, bounds: { x: pos[0], y: pos[1], width: sz[0], height: sz[1] } };
+                if (bundleId) item.bundleId = bundleId;
+                out.push(item);
               }
             } catch (e) {}
           }

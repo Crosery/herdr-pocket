@@ -162,11 +162,11 @@ import {
 import { liveStore } from "../lib/store";
 import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
 import {
-  AI_CURSOR_STALE_MS,
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
   projectCursorToStage,
 } from "./AiBrowserCursorOverlay";
+import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
 import { BrowserAnnotationOverlay } from "./BrowserAnnotationOverlay";
 import { BrowserFindBar } from "./BrowserFindBar";
 import {
@@ -1128,16 +1128,12 @@ export function AiBrowserTabPane({
     }
   }, [currentUrl, urlFocused]);
 
-  // Ghost cursor fade timer: never resurrect stale space.cursor once portalItem cleared it
+  // Ghost cursor freshness: never resurrect stale space.cursor once portalItem cleared it;
+  // keep virtual cursor persistently visible while ownership === "agentWorking".
   const activeCursor = portalItem !== undefined ? portalItem.aiBrowserCursor : space?.cursor;
   useEffect(() => {
     if (!activeCursor) return;
-    const now = Date.now();
-    setNowTick(now);
-    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - activeCursor.at);
-    if (remaining <= 0) return;
-    const t = setTimeout(() => setNowTick(Date.now()), remaining + 32);
-    return () => clearTimeout(t);
+    setNowTick(Date.now());
   }, [activeCursor?.at]);
 
   // Network Inspector polling when drawer is open
@@ -3150,6 +3146,7 @@ export function AiBrowserTabPane({
     ownership,
     hidden: !hasLiveSession || cefNativeActive,
     nowMs: nowTick,
+    persistWhileWorking: true,
   });
 
   const ghostOverlayGeometry = useMemo(() => {
@@ -3182,16 +3179,29 @@ export function AiBrowserTabPane({
 
   const renderStageCursorOverlay = useCallback(
     (stageRect: ContainedFrameRect) => (
-      <AiBrowserCursorOverlay
-        cursor={activeCursor}
-        ownership={ownership}
-        stageRect={stageRect}
-        surface="full"
-        spaceId={spaceId}
-        portalId={resolvedPortalId}
-        pageKey={activePage?.label ?? livePageLabel}
-        hidden={!hasLiveSession || cefNativeActive || active === false}
-      />
+      <>
+        <AiBrowserCursorTrailLayer
+          cursor={activeCursor}
+          ownership={ownership}
+          stageRect={stageRect}
+          surface="full"
+          spaceId={spaceId}
+          portalId={resolvedPortalId}
+          pageKey={activePage?.label ?? livePageLabel}
+          hidden={!hasLiveSession || cefNativeActive || active === false}
+        />
+        <AiBrowserCursorOverlay
+          cursor={activeCursor}
+          ownership={ownership}
+          stageRect={stageRect}
+          surface="full"
+          spaceId={spaceId}
+          portalId={resolvedPortalId}
+          pageKey={activePage?.label ?? livePageLabel}
+          hidden={!hasLiveSession || cefNativeActive || active === false}
+          persistWhileWorking
+        />
+      </>
     ),
     [
       active,

@@ -2938,6 +2938,7 @@ export interface HostPortalCapabilities {
 export interface RemoteWindowInfo {
   id: string;
   appName: string;
+  bundleId?: string;
   title: string;
   bounds?: { x: number; y: number; width: number; height: number };
   pid?: number;
@@ -2990,6 +2991,8 @@ export interface PortalItem {
   aiBrowserStatusText?: string;
   aiBrowserNetworkCount?: number;
   aiBrowserCursor?: BrowserCursorOverlay;
+  /** Monotonic timestamp stamped on genuine AI browser open/action/cursor transitions (excludes background network/frame churn). */
+  aiBrowserLastActionAt?: number;
   aiBrowserPages?: PortalAiBrowserPage[];
   /** Optional Computer Use (Daily-AC/opencu, MIT) live state attached to a window/display portal. */
   computerUse?: PortalComputerUseState;

@@ -40,10 +40,10 @@ import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
 import { FileViewer } from "../views/WorkbenchView";
 import {
-  AI_CURSOR_STALE_MS,
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
+import { AiBrowserCursorTrailLayer } from "./AiBrowserCursorTrailLayer";
 import { PocketButton, PocketHintButton, PocketIconButton, useToast } from "./PocketUI";
 import { PortalRemoteStage, type RemoteControlMode } from "./PortalRemoteStage";
 
@@ -124,12 +124,7 @@ export function PortalTabPane({
   useEffect(() => {
     const c = cu?.cursor;
     if (!c || cu?.ownership !== "agentWorking") return;
-    const now = Date.now();
-    setCursorTick(now);
-    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - c.at);
-    if (remaining <= 0) return;
-    const t = setTimeout(() => setCursorTick(Date.now()), remaining + 32);
-    return () => clearTimeout(t);
+    setCursorTick(Date.now());
   }, [cu?.cursor?.at, cu?.ownership]);
 
   const controlPolicy = useMemo(
@@ -192,24 +187,56 @@ export function PortalTabPane({
         cursor: cu.cursor,
         ownership: cuCursorOwnership,
         nowMs: cursorTick,
+        persistWhileWorking: true,
       }),
   );
 
   const renderCuCursorOverlay = useCallback(
     (stageRect: ContainedFrameRect) => {
-      if (active?.egoSpace?.pagePreview) return <AiBrowserCursorOverlay cursor={active.aiBrowserCursor}
-        ownership={active.aiBrowserOwnership} stageRect={stageRect} surface="full" portalId={active.id} />;
+      if (active?.egoSpace?.pagePreview) {
+        return (
+          <>
+            <AiBrowserCursorTrailLayer
+              cursor={active.aiBrowserCursor}
+              ownership={active.aiBrowserOwnership}
+              stageRect={stageRect}
+              surface="full"
+              portalId={active.id}
+            />
+            <AiBrowserCursorOverlay
+              cursor={active.aiBrowserCursor}
+              ownership={active.aiBrowserOwnership}
+              stageRect={stageRect}
+              surface="full"
+              portalId={active.id}
+              persistWhileWorking
+            />
+          </>
+        );
+      }
       if (!active?.computerUse) return null;
       const cuState = active.computerUse;
+      const effOwnership = cuState.ownership === "stoppedByPerson" ? "user" : cuState.ownership;
       return (
-        <AiBrowserCursorOverlay
-          cursor={cuState.cursor}
-          ownership={cuState.ownership === "stoppedByPerson" ? "user" : cuState.ownership}
-          stageRect={stageRect}
-          surface="full"
-          spaceId={cuState.sessionId}
-          portalId={active.id}
-        />
+        <>
+          <AiBrowserCursorTrailLayer
+            cursor={cuState.cursor}
+            ownership={effOwnership}
+            stageRect={stageRect}
+            surface="full"
+            spaceId={cuState.sessionId}
+            portalId={active.id}
+          />
+          <AiBrowserCursorOverlay
+            cursor={cuState.cursor}
+            ownership={effOwnership}
+            stageRect={stageRect}
+            surface="full"
+            spaceId={cuState.sessionId}
+            portalId={active.id}
+            persistWhileWorking
+          />
+        </>
       );
     },
     [active],

@@ -276,16 +276,51 @@ export function mergePortalItemUpdatedAt(
   if (!prevItem) return nextItem;
   const prevTs = typeof prevItem.updatedAt === "number" && Number.isFinite(prevItem.updatedAt) ? prevItem.updatedAt : 0;
   const nextTs = typeof nextItem.updatedAt === "number" && Number.isFinite(nextItem.updatedAt) ? nextItem.updatedAt : 0;
+  const prevActionAt =
+    typeof prevItem.aiBrowserLastActionAt === "number" && Number.isFinite(prevItem.aiBrowserLastActionAt)
+      ? prevItem.aiBrowserLastActionAt
+      : 0;
+  const nextActionAt =
+    typeof nextItem.aiBrowserLastActionAt === "number" && Number.isFinite(nextItem.aiBrowserLastActionAt)
+      ? nextItem.aiBrowserLastActionAt
+      : 0;
+  const aibStateChanged =
+    prevItem.aiBrowserOwnership !== nextItem.aiBrowserOwnership ||
+    prevItem.aiBrowserCursor?.at !== nextItem.aiBrowserCursor?.at ||
+    prevItem.aiBrowserStatusText !== nextItem.aiBrowserStatusText ||
+    prevItem.aiBrowserPageLabel !== nextItem.aiBrowserPageLabel ||
+    prevItem.url !== nextItem.url;
   const stateChanged =
     prevItem.computerUse?.ownership !== nextItem.computerUse?.ownership ||
     prevItem.computerUse?.handoffReason !== nextItem.computerUse?.handoffReason ||
     prevItem.computerUse?.statusText !== nextItem.computerUse?.statusText ||
     prevItem.computerUse?.mode !== nextItem.computerUse?.mode ||
-    prevItem.aiBrowserOwnership !== nextItem.aiBrowserOwnership;
+    prevItem.computerUse?.cursor?.at !== nextItem.computerUse?.cursor?.at ||
+    aibStateChanged;
   const evTs =
     stateChanged && typeof eventAt === "number" && Number.isFinite(eventAt) ? eventAt : 0;
   const mergedUpdatedAt = Math.max(prevTs, nextTs, evTs);
-  return mergedUpdatedAt === nextItem.updatedAt ? nextItem : { ...nextItem, updatedAt: mergedUpdatedAt };
+
+  const isAiOwned =
+    nextItem.aiBrowserOwnership === "agentWorking" ||
+    nextItem.aiBrowserOwnership === "agentHandoff";
+  const cursorAt =
+    typeof nextItem.aiBrowserCursor?.at === "number" && Number.isFinite(nextItem.aiBrowserCursor.at)
+      ? nextItem.aiBrowserCursor.at
+      : 0;
+  let mergedActionAt = Math.max(prevActionAt, nextActionAt);
+  if (isAiOwned && aibStateChanged) {
+    mergedActionAt = Math.max(mergedActionAt, mergedUpdatedAt, cursorAt, evTs);
+  }
+
+  const updatedChanged = mergedUpdatedAt !== nextItem.updatedAt;
+  const actionChanged = mergedActionAt > 0 && mergedActionAt !== nextItem.aiBrowserLastActionAt;
+  if (!updatedChanged && !actionChanged) return nextItem;
+  return {
+    ...nextItem,
+    ...(updatedChanged ? { updatedAt: mergedUpdatedAt } : {}),
+    ...(actionChanged ? { aiBrowserLastActionAt: mergedActionAt } : {}),
+  };
 }
 
 /**

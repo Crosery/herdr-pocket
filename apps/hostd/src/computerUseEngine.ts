@@ -234,6 +234,131 @@ export function normalizeOpenCuToolInvocation(
   return { tool, args };
 }
 
+export const OPENCU_EMPTY_AX_VISUAL_HINT =
+  "[OpenCU 视觉模式提示] 当前窗口未暴露可交互的无障碍控件树（常见于云电脑、游戏、GPU/Canvas/Metal/WebGL 或自绘界面）。" +
+  "请改用视觉操作：1) 调用 get_app_state 并传 { includeScreenshot: true } 获取实时画面截图；" +
+  "2) 依据截图使用视觉坐标 (x, y) 调用 click / drag / scroll，配合 type_text / paste / press_key 完成操作；" +
+  "3) 若任务目标为网页浏览/填写，请改用 AI 浏览器工具。";
+
+export const OPENCU_SET_VALUE_VISUAL_HINT =
+  "[OpenCU 视觉模式提示] 当前应用不支持通过无障碍树直接执行 set_value（常见于 GPU/Canvas/云桌面/自绘控件）。" +
+  "请先调用 get_app_state({ includeScreenshot: true }) 获取截图，再用视觉坐标 (x, y) 执行 click 聚焦目标区域，配合 type_text / paste / press_key 输入（若目标为网页请改用 AI 浏览器）。";
+
+function normalizeAppAliasKey(raw: string | undefined): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase().replace(/\.app$/i, "");
+}
+
+function extractAliasesFromMetaAndContent(
+  tool: string,
+  meta: Record<string, unknown> | undefined,
+  content: Array<{ type: string; text?: string }>,
+): Array<string[]> {
+  const groups: Array<string[]> = [];
+  const metaAliases: string[] = [];
+  const collectObj = (obj: unknown, out: string[]) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const rec = obj as Record<string, unknown>;
+    for (const key of ["name", "app", "appName", "bundleId", "bundle_id", "bundleIdentifier"] as const) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim()) out.push(val.trim());
+    }
+  };
+  if (meta) {
+    collectObj(meta["opencu/app"], metaAliases);
+    collectObj(meta["opencu/window"], metaAliases);
+  }
+  if (metaAliases.length > 0) groups.push(metaAliases);
+
+  for (const item of content) {
+    if (item.type !== "text" || typeof item.text !== "string") continue;
+    const text = item.text.trim();
+    if (!text) continue;
+    // Try JSON payloads (e.g. list_apps array or structured get_app_state object)
+    if (text.startsWith("[") || text.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        const list = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).apps)
+            ? ((parsed as Record<string, unknown>).apps as unknown[])
+            : [parsed];
+        for (const entry of list) {
+          const entryAliases: string[] = [];
+          collectObj(entry, entryAliases);
+          if (entryAliases.length >= 2) groups.push(entryAliases);
+        }
+      } catch {
+        // non-JSON text; fall through to line parser
+      }
+    }
+    // Line patterns such as:
+    // "App: 海马云电脑 (com.haima.cloudpc)" / "- 海马云电脑 (com.haima.cloudpc)" / "海马云电脑 [com.haima.cloudpc]"
+    const lines = text.split(/\r?\n/);
+    let headerAppName: string | undefined;
+    let headerBundleId: string | undefined;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parenMatch = /^(?:[-*•]\s*|\d+[.)]\s*|(?:App|Application):\s*)?(.+?)\s*[([]([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9_-]+){1,})[\])]\s*$/i.exec(line);
+      if (parenMatch && parenMatch[1] && parenMatch[2]) {
+        const namePart = parenMatch[1].replace(/^["']|["']$/g, "").trim();
+        const bidPart = parenMatch[2].trim();
+        if (namePart && bidPart) {
+          groups.push([namePart, bidPart]);
+          continue;
+        }
+      }
+      const appHeader = /^(?:App|Application):\s*(.+)$/i.exec(line);
+      if (appHeader?.[1]) {
+        headerAppName = appHeader[1].replace(/^["']|["']$/g, "").trim();
+      }
+      const bidHeader = /^(?:Bundle(?:\s*ID)?|bundle_id|bundleId):\s*([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9_-]+){1,})/i.exec(line);
+      if (bidHeader?.[1]) {
+        headerBundleId = bidHeader[1].trim();
+      }
+    }
+    if (headerAppName && headerBundleId) {
+      groups.push([headerAppName, headerBundleId]);
+    } else if (tool === "get_app_state" && headerAppName) {
+      groups.push([headerAppName]);
+    }
+  }
+  return groups;
+}
+
+export function isEmptyAccessibilityTreeResponse(
+  content: Array<{ type: string; text?: string }>,
+  meta?: Record<string, unknown>,
+): boolean {
+  if (Array.isArray(meta?.["opencu/elements"]) && meta["opencu/elements"].length > 0) {
+    return false;
+  }
+  const textParts = content
+    .filter((c) => c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text!.trim())
+    .filter(Boolean);
+  if (textParts.length === 0) return true;
+  const combined = textParts.join("\n");
+  if (
+    /(?:no\s+(?:accessibility|ax|ui|interactive)\s+(?:elements|nodes|controls)|empty\s+(?:ax|accessibility)\s+tree|\b0\s+(?:elements|nodes|controls)\b|accessibility\s+tree\s+(?:is\s+)?empty|无障碍树为空|未检测到可交互控件|"(?:elements|children|nodes|tree)"\s*:\s*\[\s*\])/i.test(
+      combined,
+    )
+  ) {
+    return true;
+  }
+  // Detect AX tree dumps that only expose root container nodes (AXApplication / AXWindow / AXGroup)
+  // with zero interactive/leaf accessibility elements (typical of Metal/WebGL/Canvas/cloud-PC windows).
+  if (/\b(?:AXApplication|AXWindow)\b/.test(combined)) {
+    const hasInteractiveAx =
+      /\b(?:AXButton|AXTextField|AXTextArea|AXStaticText|AXLink|AXMenuItem|AXCheckBox|AXRadioButton|AXPopUpButton|AXComboBox|AXImage|AXWebArea|AXList|AXTable|AXToolbar|AXTabGroup|AXSearchField|AXSecureTextField)\b/i.test(
+        combined,
+      ) || /\[e\d+\]|@e\d+|\bref\s*=|\bindex\s*=/i.test(combined);
+    if (!hasInteractiveAx) return true;
+  }
+  return false;
+}
+
 export function formatOpenCuDiagnosticHint(
   errorCode: string | undefined,
   errorMessage: string | undefined,
@@ -253,6 +378,9 @@ export function formatOpenCuDiagnosticHint(
   }
   if (/consent|授权窗口|agent.?desktop.*approv/i.test(combined)) {
     return "macOS 正在等待你在桌面弹窗中点击同意授权该应用加入虚拟桌面（系统安全机制不支持绕过弹窗自动点击同意）。";
+  }
+  if (/set_value|not\s+writable|cannot\s+set\s+value|no\s+(?:ax|accessibility|ui)\s+elements|empty\s+ax/i.test(combined)) {
+    return OPENCU_SET_VALUE_VISUAL_HINT;
   }
   return undefined;
 }
@@ -299,6 +427,10 @@ export interface ComputerUseFrameEvent {
 export interface ComputerUseEngineHooks {
   onSessionChanged?: (snapshot: ComputerUsePortalSnapshot) => void;
   onSessionFrame?: (sessionId: string, frame: ComputerUseFrameEvent) => void;
+  onSessionActionCompleted?: (
+    sessionId: string,
+    info: { tool: string; hadScreenshot: boolean; at: number },
+  ) => void;
   onSessionClosed?: (sessionId: string) => void;
 }
 
@@ -393,9 +525,13 @@ interface CuSession {
   targetApp?: string;
   /** Last successful explicit app binding. Companion events are telemetry only. */
   lastApp?: string;
+  /** Known normalized aliases (localized appName / bundleId) of the currently bound app. */
+  boundAppAliases: Set<string>;
   browserStateDigest?: string;
   windowId?: string;
   windowBounds?: { x: number; y: number; width: number; height: number };
+  /** Last known non-empty window bounds preserved across transient missing-bounds frames. */
+  lastWindowBounds?: { x: number; y: number; width: number; height: number };
   displayId?: string;
   displayBounds?: { x: number; y: number; width: number; height: number };
   androidSerial?: string;
@@ -434,6 +570,7 @@ interface CuSession {
 
 function forgetAppBinding(s: CuSession): void {
   s.lastApp = undefined;
+  s.boundAppAliases.clear();
   s.browserStateDigest = undefined;
 }
 
@@ -1207,6 +1344,7 @@ export class ComputerUseEngine {
   private readonly sessionsById = new Map<string, CuSession>();
   private readonly activeAppOwners = new Map<string, string>(); // `${target}|${appLower}` -> sessionId
   private readonly activeDesktopOwners = new Map<string, string>(); // target -> sessionId
+  private readonly appAliasGroups = new Map<string, Set<string>>(); // normalized alias -> equivalence group
   private hooks: ComputerUseEngineHooks = {};
   private logger: ComputerUseLogFn | null;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -1265,6 +1403,50 @@ export class ComputerUseEngine {
       return { target: `android:${serial}`, platform: "android", androidSerial: serial };
     }
     throw new Error(`不支持的 Computer Use 目标 "${trimmed}"（应为 host 或 android:<serial>）`);
+  }
+
+  private recordKnownAppAliases(s: CuSession | null, aliases: Array<string | undefined>): void {
+    const keys = aliases.map((a) => normalizeAppAliasKey(a)).filter(Boolean);
+    if (keys.length === 0) return;
+    let merged = new Set<string>(keys);
+    for (const k of keys) {
+      const existing = this.appAliasGroups.get(k);
+      if (existing) {
+        for (const item of existing) merged.add(item);
+      }
+    }
+    for (const k of merged) {
+      this.appAliasGroups.set(k, merged);
+    }
+    if (s) {
+      const lastKey = normalizeAppAliasKey(s.lastApp);
+      const matchesBound =
+        (lastKey && merged.has(lastKey)) ||
+        [...s.boundAppAliases].some((bk) => merged.has(bk));
+      if (matchesBound) {
+        for (const k of merged) s.boundAppAliases.add(k);
+      }
+    }
+  }
+
+  private isSameBoundApp(s: CuSession, candidateApp: string | undefined): boolean {
+    const candKey = normalizeAppAliasKey(candidateApp);
+    if (!candKey) return false;
+    const lastKey = normalizeAppAliasKey(s.lastApp);
+    if (lastKey && candKey === lastKey) return true;
+    if (s.boundAppAliases.has(candKey)) return true;
+    if (lastKey) {
+      const group = this.appAliasGroups.get(lastKey);
+      if (group?.has(candKey)) return true;
+    }
+    return false;
+  }
+
+  private canonicalAppLockName(appArg: string): string {
+    const key = normalizeAppAliasKey(appArg);
+    const group = this.appAliasGroups.get(key);
+    if (!group || group.size <= 1) return key;
+    return [...group].sort()[0] ?? key;
   }
 
   private toSummary(s: CuSession): ComputerUseSessionSummary {
@@ -1401,6 +1583,7 @@ export class ComputerUseEngine {
       ownership: "agentWorking",
       ...(params.agentKey?.trim() ? { agentKey: params.agentKey.trim() } : {}),
       ...(norm.androidSerial ? { androidSerial: norm.androidSerial } : {}),
+      boundAppAliases: new Set(),
       androidElements: new Map(),
       needsObservation: false,
       stoppedPermanent: false,
@@ -1562,7 +1745,10 @@ export class ComputerUseEngine {
     const s = this.sessionsById.get(sessionId);
     if (!s || !ev || typeof ev.event !== "string") return;
 
-    if (ev.app?.name) s.targetApp = ev.app.name;
+    if (ev.app?.name || ev.app?.bundleId) {
+      this.recordKnownAppAliases(s, [ev.app?.name, ev.app?.bundleId]);
+      if (ev.app?.name) s.targetApp = ev.app.name;
+    }
     if (ev.display && ev.display.width > 0 && ev.display.height > 0) {
       if (ev.display.id !== undefined) s.displayId = String(ev.display.id);
       s.displayBounds = {
@@ -1574,12 +1760,14 @@ export class ComputerUseEngine {
     }
     if (ev.window && ev.window.width > 0 && ev.window.height > 0) {
       if (ev.window.id) s.windowId = String(ev.window.id);
-      s.windowBounds = {
+      const nextBounds = {
         x: ev.window.x,
         y: ev.window.y,
         width: ev.window.width,
         height: ev.window.height,
       };
+      s.windowBounds = nextBounds;
+      s.lastWindowBounds = nextBounds;
     }
 
     if (ev.event === "stopped") {
@@ -1590,18 +1778,43 @@ export class ComputerUseEngine {
     if (s.ownership === "agentWorking") {
       // In macOS `agent-desktop` mode Portal captures the entire virtual display (`display:<id>`),
       // so normalize global CG points against the virtual display bounds rather than the single window frame.
+      // When `ev.window` is temporarily omitted, fall back to cached window/screenshot dims so the virtual cursor stays live.
       const refBounds =
         s.platform === "macos" && s.mode === "agent-desktop" && s.displayBounds
           ? s.displayBounds
-          : undefined;
+          : ev.window && ev.window.width > 0 && ev.window.height > 0
+            ? undefined
+            : s.windowBounds ??
+              s.lastWindowBounds ??
+              (s.lastObservedImageDims && s.lastObservedImageDims.width > 0 && s.lastObservedImageDims.height > 0
+                ? { x: 0, y: 0, width: s.lastObservedImageDims.width, height: s.lastObservedImageDims.height }
+                : s.lastFrame && s.lastFrame.width > 0 && s.lastFrame.height > 0
+                  ? { x: 0, y: 0, width: s.lastFrame.width, height: s.lastFrame.height }
+                  : s.displayBounds);
       const cursor = parseOpenCuCompanionCursor(ev, refBounds);
       if (cursor) {
         s.cursor = cursor;
         s.statusText = cursor.label;
       } else if (ev.event === "action_done") {
-        s.statusText = ev.action?.kind ? sanitizeCuActionLabel(ev.action.kind) : s.statusText;
+        const doneLabel = ev.action?.kind ? sanitizeCuActionLabel(ev.action.kind) : s.statusText;
+        s.statusText = doneLabel;
+        if (s.cursor) {
+          s.cursor = {
+            ...s.cursor,
+            ...(ev.action?.kind ? { op: ev.action.kind, label: doneLabel || s.cursor.label } : {}),
+            at: Date.now(),
+          };
+        }
       }
       this.emitChanged(s);
+    }
+
+    if (ev.event === "action_done") {
+      this.hooks.onSessionActionCompleted?.(s.sessionId, {
+        tool: ev.action?.kind || "action",
+        hadScreenshot: false,
+        at: Date.now(),
+      });
     }
   }
 
@@ -2101,6 +2314,9 @@ export class ComputerUseEngine {
       s.androidScreenshotDims?.width ??
       (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.width : undefined) ??
       s.windowBounds?.width ??
+      s.lastWindowBounds?.width ??
+      s.lastFrame?.width ??
+      s.displayBounds?.width ??
       s.androidScreen?.imageWidth ??
       s.androidScreen?.width;
     const refH =
@@ -2108,6 +2324,9 @@ export class ComputerUseEngine {
       s.androidScreenshotDims?.height ??
       (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.height : undefined) ??
       s.windowBounds?.height ??
+      s.lastWindowBounds?.height ??
+      s.lastFrame?.height ??
+      s.displayBounds?.height ??
       s.androidScreen?.imageHeight ??
       s.androidScreen?.height;
 
@@ -2151,7 +2370,15 @@ export class ComputerUseEngine {
       (typeof args.x === "number" && typeof args.y === "number") ||
       (typeof args.to_x === "number" && typeof args.to_y === "number")
     ) {
-      // Geometry unknown: surface status text only without guessing a bogus cursor position.
+      // Geometry completely unknown: preserve any existing cursor freshness without guessing bogus coordinates.
+      if (s.cursor) {
+        s.cursor = {
+          ...s.cursor,
+          op: tool,
+          label,
+          at: Date.now(),
+        };
+      }
       s.statusText = label;
       this.emitChanged(s);
       return;
@@ -2458,10 +2685,15 @@ export class ComputerUseEngine {
         args.app = s.lastApp;
       }
       const appArg = typeof args.app === "string" ? args.app.trim() : undefined;
-      const appLockKey = appArg && MUTATION_TOOLS.has(tool) ? `${s.target}|${appArg.toLowerCase()}` : null;
+      const appLockKey =
+        appArg && MUTATION_TOOLS.has(tool)
+          ? `${s.target}|${this.canonicalAppLockName(appArg)}`
+          : null;
       const initialMode = s.mode;
-      // Failed switches (including lock conflicts) must not leave an implicit target behind.
-      if (appArg && appArg !== s.lastApp) forgetAppBinding(s);
+      // Failed switches (including lock conflicts) must not leave an implicit target behind,
+      // but alternating aliases of the SAME app (e.g. "com.haima.cloudpc" <-> "海马云电脑")
+      // must keep the active binding intact.
+      if (appArg && s.lastApp && !this.isSameBoundApp(s, appArg)) forgetAppBinding(s);
       // 4. Atomic single-owner lock check-and-acquire with ZERO `await` between check and `Map.set()`
       //    so concurrent sessions cannot race past `activeAppOwners` or `activeDesktopOwners` (TOCTOU fix).
       let acquiredAppLock = false;
@@ -2512,7 +2744,9 @@ export class ComputerUseEngine {
         acquiredDesktopLock = true;
       }
 
-      if (appArg) s.targetApp = appArg;
+      if (appArg && (!s.targetApp || !this.isSameBoundApp(s, appArg))) {
+        s.targetApp = appArg;
+      }
 
       try {
         if (s.platform !== "android" && tool.toLowerCase() === "open_url") {
@@ -2567,7 +2801,7 @@ export class ComputerUseEngine {
         const rawRes = normalized.ensureAppStateFirst ? await navigate(normalized.ensureAppStateFirst) : await invoke(tool, args);
 
         s.lastActivityAt = Date.now();
-        const content = Array.isArray(rawRes?.content) ? rawRes.content : [];
+        const content = Array.isArray(rawRes?.content) ? [...rawRes.content] : [];
         const meta = rawRes?._meta && typeof rawRes._meta === "object" ? rawRes._meta : undefined;
         const detectedErr = detectErrorCodeFromContent(meta, content, Boolean(rawRes?.isError));
         const outcomeUnknown = meta?.["opencu/actionOutcome"] === "unknown";
@@ -2606,11 +2840,33 @@ export class ComputerUseEngine {
             const w = meta["opencu/window"] as Record<string, unknown>;
             if (w.id !== undefined) s.windowId = String(w.id);
             const box = parseBoundsLike(w);
-            if (box) s.windowBounds = box;
+            if (box) {
+              s.windowBounds = box;
+              s.lastWindowBounds = box;
+            }
           }
           const consent = extractConsentPendingFromMeta(meta, s.targetApp);
           if (consent !== undefined) {
             s.consentPending = consent ?? undefined;
+          }
+        }
+
+        // Learn same-app aliases (localized display name <-> bundleId) from metadata, list_apps, and headers.
+        const extractedAliasGroups = extractAliasesFromMetaAndContent(tool, meta, content);
+        for (const group of extractedAliasGroups) {
+          if (tool === "list_apps") {
+            this.recordKnownAppAliases(s, group);
+          } else if (appArg && !isError) {
+            this.recordKnownAppAliases(s, [appArg, ...group]);
+          } else {
+            this.recordKnownAppAliases(s, group);
+          }
+        }
+        // Prefer human-readable display name over reverse-DNS bundleId if metadata provides one.
+        if (meta?.["opencu/app"] && typeof meta["opencu/app"] === "object") {
+          const appMeta = meta["opencu/app"] as Record<string, unknown>;
+          if (typeof appMeta.name === "string" && appMeta.name.trim()) {
+            s.targetApp = appMeta.name.trim();
           }
         }
 
@@ -2800,13 +3056,35 @@ export class ComputerUseEngine {
           if (normalized.ensureAppStateFirst && (!digest || !navigationBaseline || digest === navigationBaseline)) {
             content.push({ type: "text", text: "已发送导航按键，尚未确认页面变化。请用 get_app_state 核实，未重复发送回车。" });
           } else if (s.mode === "background" && tool === "press_key" && /^(return|enter)$/i.test(String(args.key)) &&
-              s.lastApp === appArg && digest && digest === s.browserStateDigest) {
+              this.isSameBoundApp(s, appArg) && digest && digest === s.browserStateDigest) {
             // A Return can also submit a form. Advise only, even if Chromium reports no change.
             content.push({ type: "text", text: "浏览器窗口标题和可见地址未检测到变化。若要打开网址，请核实当前页面后使用 open_url。未重复发送回车。" });
           }
           s.lastApp = appArg;
+          const normKey = normalizeAppAliasKey(appArg);
+          const aliasGroup = this.appAliasGroups.get(normKey);
+          if (aliasGroup) {
+            for (const alias of aliasGroup) s.boundAppAliases.add(alias);
+          } else if (normKey) {
+            s.boundAppAliases.add(normKey);
+          }
           s.browserStateDigest = digest;
         }
+
+        const emptyAxDetected =
+          s.platform !== "android" &&
+          tool === "get_app_state" &&
+          !isError &&
+          isEmptyAccessibilityTreeResponse(content, meta);
+        if (emptyAxDetected && !content.some((c) => c.type === "text" && c.text?.includes("includeScreenshot"))) {
+          content.push({ type: "text", text: OPENCU_EMPTY_AX_VISUAL_HINT });
+        }
+
+        const setValueFailed = s.platform !== "android" && tool === "set_value" && isError;
+        if (setValueFailed && !content.some((c) => c.type === "text" && c.text?.includes("includeScreenshot"))) {
+          content.push({ type: "text", text: OPENCU_SET_VALUE_VISUAL_HINT });
+        }
+
         if (detectedErr.code === "PERSON_ACTIVE" || detectedErr.code === "AGENT_DISPLAY_PERSON_ACTIVE") {
           s.ownership = "agentHandoff";
           s.handoffReason = detectedErr.code;
@@ -2817,13 +3095,29 @@ export class ComputerUseEngine {
           s.statusText = "屏幕已锁定";
         } else if (outcomeUnknown) {
           s.statusText = "操作结果未知（需重新观察界面）";
-        } else if (!isError && OBSERVATION_TOOLS.has(tool)) {
+        } else if (isError) {
+          if (s.ownership === "agentWorking") {
+            if (tool === "get_app_state") {
+              s.statusText = s.targetApp ? `读取 ${s.targetApp} 状态失败` : "读取界面状态失败";
+            } else if (tool === "set_value") {
+              s.statusText = "设置控件值失败（需改用视觉操作）";
+            } else {
+              s.statusText = `${sanitizeCuActionLabel(tool, args)}失败`;
+            }
+          }
+        } else if (OBSERVATION_TOOLS.has(tool)) {
           // Fresh get_app_state clears post-resume observation requirement!
           if (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe") {
             s.needsObservation = false;
           }
           if (s.ownership === "agentWorking" && tool !== "agent_desktop") {
-            s.statusText = s.targetApp ? `观察 ${s.targetApp}` : sanitizeCuActionLabel(tool, args);
+            s.statusText = emptyAxDetected
+              ? s.targetApp
+                ? `视觉观察 ${s.targetApp}`
+                : "视觉观察窗口"
+              : s.targetApp
+                ? `观察 ${s.targetApp}`
+                : sanitizeCuActionLabel(tool, args);
           }
         }
 
@@ -2834,8 +3128,17 @@ export class ComputerUseEngine {
           this.emitChanged(s);
         }
 
+        if (MUTATION_TOOLS.has(tool) && !isError) {
+          this.hooks.onSessionActionCompleted?.(s.sessionId, {
+            tool,
+            hadScreenshot: Boolean(screenshotBase64),
+            at: Date.now(),
+          });
+        }
+
         const diagHint = isError
-          ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform)
+          ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform) ??
+            (setValueFailed ? OPENCU_SET_VALUE_VISUAL_HINT : undefined)
           : undefined;
         const enrichedErrorMessage =
           isError && detectedErr.message
@@ -2871,6 +3174,14 @@ export class ComputerUseEngine {
         const msg = err instanceof Error ? err.message : String(err);
         if (STOP_ERROR_CODES.has(code)) {
           this.latchPersonStop(s, code as "STOPPED_BY_PERSON" | "USER_STOPPED", msg);
+        } else if (s.ownership === "agentWorking") {
+          s.statusText =
+            tool === "get_app_state"
+              ? s.targetApp
+                ? `读取 ${s.targetApp} 状态失败`
+                : "读取界面状态失败"
+              : `${sanitizeCuActionLabel(tool, args)}出错`;
+          this.emitChanged(s);
         }
         return {
           ok: false,
