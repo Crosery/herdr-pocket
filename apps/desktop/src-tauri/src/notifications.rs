@@ -35,6 +35,10 @@ pub(crate) const UN_PRESENTATION_OPTION_BANNER: usize = 1 << 4;
 /// audio output completes cleanly without clipping the tail.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SOUND_RELEASE_GRACE_MS: u64 = 250;
+/// Polling cadence while `NSSound::isPlaying()` remains true after the initial delay
+/// (e.g. when `NSSound::duration()` reports `0.0` for files like `Funk.aiff`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SOUND_RELEASE_POLL_INTERVAL_MS: u64 = 250;
 /// Minimum scheduled release delay when an OS audio file reports zero or non-finite duration.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SOUND_RELEASE_MIN_MS: u64 = 500;
@@ -117,6 +121,48 @@ impl<T> ActiveSoundSlot<T> {
     pub fn is_empty(&self) -> bool {
         self.current.is_none()
     }
+}
+
+/// Outcome of one bounded post-playback cleanup poll on `ActiveSoundSlot`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundReleaseStep {
+    /// Sound is still playing and below `SOUND_RELEASE_MAX_MS`; sleep `SOUND_RELEASE_POLL_INTERVAL_MS` and poll again.
+    KeepWaiting,
+    /// Sound finished playing naturally and its handle was released to close its fd.
+    ReleasedFinished,
+    /// Sound hit `SOUND_RELEASE_MAX_MS` hard leak ceiling and was released to be stopped/dropped.
+    ReleasedAtCap,
+    /// Slot is already empty or superseded by a newer generation; do not touch it.
+    SupersededOrEmpty,
+}
+
+/// Runs a single bounded cleanup step for `expected_gen` at `elapsed` since playback started.
+/// Never truncates an actively playing sound before `SOUND_RELEASE_MAX_MS`, and guarantees
+/// eventual release once playback finishes or reaches `SOUND_RELEASE_MAX_MS`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn step_active_sound_release<T>(
+    slot: &mut ActiveSoundSlot<T>,
+    expected_gen: u64,
+    elapsed: Duration,
+    is_playing: impl FnOnce(&T) -> bool,
+) -> (SoundReleaseStep, Option<T>) {
+    let Some(current) = slot.peek_if_gen(expected_gen) else {
+        return (SoundReleaseStep::SupersededOrEmpty, None);
+    };
+    if !is_playing(current) {
+        return (
+            SoundReleaseStep::ReleasedFinished,
+            slot.release_if_gen(expected_gen),
+        );
+    }
+    if elapsed >= Duration::from_millis(SOUND_RELEASE_MAX_MS) {
+        return (
+            SoundReleaseStep::ReleasedAtCap,
+            slot.release_if_gen(expected_gen),
+        );
+    }
+    (SoundReleaseStep::KeepWaiting, None)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -846,42 +892,50 @@ mod mac {
             };
             let _ = tx.send(started_info.is_some());
             if let Some((sound_gen, duration_secs)) = started_info {
-                let release_delay = compute_sound_release_delay(duration_secs);
+                let initial_delay = compute_sound_release_delay(duration_secs);
+                let poll_interval = Duration::from_millis(SOUND_RELEASE_POLL_INTERVAL_MS);
+                let max_wait = Duration::from_millis(SOUND_RELEASE_MAX_MS);
                 let app_for_release = app_for_main.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(release_delay).await;
-                    let (check_tx, check_rx) = tokio::sync::oneshot::channel::<bool>();
-                    let run_res = app_for_release.run_on_main_thread(move || {
-                        let still_playing = ACTIVE_SOUND.with(|slot| {
-                            slot.borrow()
-                                .peek_if_gen(sound_gen)
-                                .is_some_and(|snd| snd.isPlaying())
-                        });
-                        if !still_playing {
-                            ACTIVE_SOUND.with(|slot| {
-                                let _ = slot.borrow_mut().release_if_gen(sound_gen);
+                    let started_at = std::time::Instant::now();
+                    tokio::time::sleep(initial_delay).await;
+                    loop {
+                        let elapsed = started_at.elapsed();
+                        let (step_tx, step_rx) =
+                            tokio::sync::oneshot::channel::<SoundReleaseStep>();
+                        let run_res = app_for_release.run_on_main_thread(move || {
+                            let (step, dropped) = ACTIVE_SOUND.with(|slot| {
+                                let mut guard = slot.borrow_mut();
+                                step_active_sound_release(&mut guard, sound_gen, elapsed, |snd| {
+                                    snd.isPlaying()
+                                })
                             });
-                        }
-                        let _ = check_tx.send(still_playing);
-                    });
-                    if run_res.is_ok()
-                        && matches!(
-                            tokio::time::timeout(
-                                Duration::from_millis(SOUND_RELEASE_GRACE_MS),
-                                check_rx,
-                            )
-                            .await,
-                            Ok(Ok(true))
-                        )
-                    {
-                        tokio::time::sleep(Duration::from_millis(SOUND_RELEASE_GRACE_MS)).await;
-                        let _ = app_for_release.run_on_main_thread(move || {
-                            ACTIVE_SOUND.with(|slot| {
-                                if let Some(snd) = slot.borrow_mut().release_if_gen(sound_gen) {
+                            if step == SoundReleaseStep::ReleasedAtCap {
+                                if let Some(snd) = dropped {
                                     snd.stop();
                                 }
-                            });
+                            } else {
+                                drop(dropped);
+                            }
+                            let _ = step_tx.send(step);
                         });
+                        if run_res.is_err() {
+                            break;
+                        }
+                        let step = match tokio::time::timeout(
+                            Duration::from_millis(SOUND_RELEASE_POLL_INTERVAL_MS.saturating_mul(4)),
+                            step_rx,
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            _ => break,
+                        };
+                        if step != SoundReleaseStep::KeepWaiting || elapsed >= max_wait {
+                            break;
+                        }
+                        let remaining = max_wait.saturating_sub(started_at.elapsed());
+                        tokio::time::sleep(poll_interval.min(remaining)).await;
                     }
                 });
             }
@@ -1685,5 +1739,106 @@ mod sound_spam_p0_tests {
         {
             assert!(!cat.default_error.is_empty());
         }
+    }
+
+    #[test]
+    fn bounded_polling_never_truncates_zero_duration_sound_past_750ms_and_converges_at_cap() {
+        struct MockSound {
+            id: u32,
+            playing_until_ms: u64,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for MockSound {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: NSSound::duration() == 0.0 for a 2.16s file (e.g. Funk.aiff).
+        // Must NOT truncate at 500ms or 750ms; must keep waiting until finished at 2250ms.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut slot = ActiveSoundSlot::new();
+        let (gen_funk, _) = slot.replace(MockSound {
+            id: 1,
+            playing_until_ms: 2_160,
+            dropped: Arc::clone(&drops),
+        });
+
+        let mut elapsed_ms = compute_sound_release_delay(0.0).as_millis() as u64;
+        assert_eq!(elapsed_ms, SOUND_RELEASE_MIN_MS);
+
+        let mut polls = 0usize;
+        let final_step = loop {
+            polls += 1;
+            let (step, dropped) = step_active_sound_release(
+                &mut slot,
+                gen_funk,
+                Duration::from_millis(elapsed_ms),
+                |s| elapsed_ms < s.playing_until_ms,
+            );
+            drop(dropped);
+            if step != SoundReleaseStep::KeepWaiting {
+                break step;
+            }
+            // Verify still retained past 750ms (old bug cut off at 750ms).
+            if elapsed_ms == 750 {
+                assert!(!slot.is_empty(), "2.16s sound must never be truncated at 750ms");
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+            }
+            elapsed_ms += SOUND_RELEASE_POLL_INTERVAL_MS;
+            assert!(polls < 100, "poll loop must terminate");
+        };
+        assert_eq!(final_step, SoundReleaseStep::ReleasedFinished);
+        assert!(elapsed_ms >= 2_160, "must wait until sound finished playing");
+        assert!(slot.is_empty(), "handle must be released once playback completes");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Case 2: Stuck sound (isPlaying == true indefinitely) must converge at SOUND_RELEASE_MAX_MS.
+        let (gen_stuck, _) = slot.replace(MockSound {
+            id: 2,
+            playing_until_ms: u64::MAX,
+            dropped: Arc::clone(&drops),
+        });
+        let mut stuck_elapsed_ms = compute_sound_release_delay(0.0).as_millis() as u64;
+        let cap_step = loop {
+            let (step, dropped) = step_active_sound_release(
+                &mut slot,
+                gen_stuck,
+                Duration::from_millis(stuck_elapsed_ms),
+                |_| true,
+            );
+            drop(dropped);
+            if step != SoundReleaseStep::KeepWaiting {
+                break step;
+            }
+            stuck_elapsed_ms = (stuck_elapsed_ms + SOUND_RELEASE_POLL_INTERVAL_MS)
+                .min(SOUND_RELEASE_MAX_MS);
+        };
+        assert_eq!(cap_step, SoundReleaseStep::ReleasedAtCap);
+        assert_eq!(stuck_elapsed_ms, SOUND_RELEASE_MAX_MS);
+        assert!(slot.is_empty(), "stuck sound must be released at SOUND_RELEASE_MAX_MS cap");
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // Case 3: Stale generation poll never touches a newer replacement sound.
+        let (gen_old, _) = slot.replace(MockSound {
+            id: 3,
+            playing_until_ms: 1_000,
+            dropped: Arc::clone(&drops),
+        });
+        let (gen_new, prev_old) = slot.replace(MockSound {
+            id: 4,
+            playing_until_ms: 3_000,
+            dropped: Arc::clone(&drops),
+        });
+        drop(prev_old);
+        let (stale_step, stale_drop) = step_active_sound_release(
+            &mut slot,
+            gen_old,
+            Duration::from_millis(SOUND_RELEASE_MAX_MS),
+            |_| false,
+        );
+        assert_eq!(stale_step, SoundReleaseStep::SupersededOrEmpty);
+        assert!(stale_drop.is_none());
+        assert_eq!(slot.peek_if_gen(gen_new).map(|s| s.id), Some(4));
     }
 }

@@ -67,6 +67,7 @@ import {
   type NativeRelayHttpResponse,
 } from "./bridge";
 import {
+  LONG_TASK_ALERT_THRESHOLD_MS,
   getCachedSoundCatalog,
   isSubagentLikeAgent,
   logNotifySound,
@@ -133,12 +134,15 @@ export interface RelayNoticePayload {
   body: string;
   verdict?: string;
   agent?: string;
+  urgent?: boolean;
+  elapsedMs?: number;
 }
 
 /**
  * Routes a relay `/v1/notify` notice through the unified single sound gate and focus
- * suppression rules so relay notices share cooldown with local attention alerts and never
- * bypass `notifySuppressWhenFocused`.
+ * suppression rules so relay notices share cooldown with local attention alerts, respect
+ * `alertChimeOnlyLongTasks` for routine completions, and allow urgent notices to preempt
+ * lower-priority cooldown windows once.
  */
 export async function dispatchRelayNoticeNotification(
   notice: RelayNoticePayload,
@@ -146,6 +150,11 @@ export async function dispatchRelayNoticeNotification(
 ): Promise<boolean> {
   const curSettings = settingsStore.get();
   const soundCat = relayNoticeSoundCategory(notice);
+  const isUrgent = Boolean(notice.urgent);
+  const elapsedMs =
+    typeof notice.elapsedMs === "number" && Number.isFinite(notice.elapsedMs)
+      ? Math.max(0, notice.elapsedMs)
+      : undefined;
   const soundId = resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), curSettings);
 
   if (!curSettings.notifications) {
@@ -154,18 +163,42 @@ export async function dispatchRelayNoticeNotification(
       category: soundCat,
       soundId,
       suppressedReason: "notifications_disabled",
+      elapsedMs,
       agentKey: notice.agent,
     });
     return false;
   }
 
   const targetAgent = notice.agent ? findAgent(notice.agent) : undefined;
-  if (soundCat === "done" && isSubagentLikeAgent(targetAgent ?? (notice.agent ? { key: notice.agent } : undefined))) {
+  if (
+    soundCat === "done" &&
+    !isUrgent &&
+    isSubagentLikeAgent(targetAgent ?? (notice.agent ? { key: notice.agent } : undefined))
+  ) {
     logNotifySound({
       source: "relay",
       category: soundCat,
       soundId,
       suppressedReason: "subagent",
+      elapsedMs,
+      agentKey: notice.agent,
+    });
+    return false;
+  }
+
+  if (
+    soundCat === "done" &&
+    !isUrgent &&
+    curSettings.alertChimeOnlyLongTasks &&
+    elapsedMs !== undefined &&
+    elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS
+  ) {
+    logNotifySound({
+      source: "relay",
+      category: soundCat,
+      soundId,
+      suppressedReason: "short_task",
+      elapsedMs,
       agentKey: notice.agent,
     });
     return false;
@@ -179,6 +212,7 @@ export async function dispatchRelayNoticeNotification(
       category: soundCat,
       soundId,
       suppressedReason: "deduped",
+      elapsedMs,
       agentKey: notice.agent,
     });
     return false;
@@ -198,6 +232,7 @@ export async function dispatchRelayNoticeNotification(
       category: soundCat,
       soundId,
       suppressedReason: "focused",
+      elapsedMs,
       agentKey: notice.agent,
     });
     return false;
@@ -211,6 +246,8 @@ export async function dispatchRelayNoticeNotification(
     dedupKey: `relay:${notice.id}`,
     source: "relay",
     windowFocused: winActive,
+    urgent: isUrgent,
+    elapsedMs,
     agentKey: notice.agent,
     now: opts?.now,
   });
@@ -1285,7 +1322,7 @@ class SocketClient {
       try {
         const msg = JSON.parse(ev.data) as {
           type?: string;
-          notice?: { id: string; ts?: number; kind?: string; title: string; body: string; verdict?: string; agent?: string };
+          notice?: RelayNoticePayload;
         } | null;
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {

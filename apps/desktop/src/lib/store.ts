@@ -154,7 +154,21 @@ type PersistedPrefs = Partial<AppSettings> & {
   sidebarWidthV2?: boolean;
   sidebarSchemeDefaultV2?: boolean;
   modifierHintsExplicit?: boolean;
+  alertChimeOnlyLongTasksExplicit?: boolean;
 };
+
+/**
+ * One-time preference migration for `alertChimeOnlyLongTasks`: legacy clients wrote the old
+ * `false` default into localStorage without `alertChimeOnlyLongTasksExplicit`. Upgrading
+ * migrates those legacy profiles to `true` (quiet micro-tasks) while permanently honoring any
+ * explicit user toggle (`alertChimeOnlyLongTasksExplicit === true`).
+ */
+export function resolveAlertChimeOnlyLongTasks(saved: PersistedPrefs): boolean {
+  if (saved.alertChimeOnlyLongTasksExplicit === true && typeof saved.alertChimeOnlyLongTasks === "boolean") {
+    return saved.alertChimeOnlyLongTasks;
+  }
+  return true;
+}
 
 export function parsePersistedPrefs(raw: string | null | undefined): PersistedPrefs {
   if (!raw) return {};
@@ -177,6 +191,7 @@ function loadPrefs(): PersistedPrefs {
 }
 
 let modifierHintsExplicit = Boolean(loadPrefs().modifierHintsExplicit);
+let alertChimeOnlyLongTasksExplicit = Boolean(loadPrefs().alertChimeOnlyLongTasksExplicit);
 
 let prefsPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPrefsState: AppSettings | null = null;
@@ -203,6 +218,7 @@ function writePrefsNow(s: AppSettings): void {
     modifierHintsExplicit,
     alertSound: s.alertSound,
     alertChimeOnlyLongTasks: s.alertChimeOnlyLongTasks,
+    alertChimeOnlyLongTasksExplicit,
     notifySuppressWhenFocused: s.notifySuppressWhenFocused,
     alertSoundBlocked: s.alertSoundBlocked,
     alertSoundDone: s.alertSoundDone,
@@ -401,7 +417,7 @@ export const settingsStore = createStore<AppSettings>({
       ? saved.showModifierHoldHints
       : true,
   alertSound: typeof saved.alertSound === "boolean" ? saved.alertSound : true,
-  alertChimeOnlyLongTasks: typeof saved.alertChimeOnlyLongTasks === "boolean" ? saved.alertChimeOnlyLongTasks : true,
+  alertChimeOnlyLongTasks: resolveAlertChimeOnlyLongTasks(saved),
   notifySuppressWhenFocused: typeof saved.notifySuppressWhenFocused === "boolean" ? saved.notifySuppressWhenFocused : true,
   alertSoundBlocked: typeof saved.alertSoundBlocked === "string" && saved.alertSoundBlocked.trim() ? saved.alertSoundBlocked : "auto",
   alertSoundDone: typeof saved.alertSoundDone === "string" && saved.alertSoundDone.trim() ? saved.alertSoundDone : "auto",
@@ -468,6 +484,9 @@ export interface UpdateSettingsOptions {
 export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSettingsOptions): void {
   if (patch.showModifierHoldHints !== undefined) {
     modifierHintsExplicit = true;
+  }
+  if (patch.alertChimeOnlyLongTasks !== undefined) {
+    alertChimeOnlyLongTasksExplicit = true;
   }
   const normalizedPatch: Partial<AppSettings> = {
     ...patch,

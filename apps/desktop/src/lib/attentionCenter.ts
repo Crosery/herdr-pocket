@@ -779,6 +779,7 @@ function syncAttentionFromRuntime(): void {
     );
     const primary = eligibleAlerts[0]!;
     const primaryCat = soundCategoryFor(primary.category);
+    const burstContainsError = eligibleAlerts.some((a) => a.category === "error");
     for (const alert of eligibleAlerts) {
       markAgentAlertNotified(alert.item.agentKey, soundCategoryFor(alert.category));
     }
@@ -798,6 +799,7 @@ function syncAttentionFromRuntime(): void {
       dedupKey: isBurst ? `${primary.item.id}:burst:${eligibleAlerts.length}` : primary.item.id,
       source: "attention",
       windowFocused: prevState.windowFocused,
+      urgent: burstContainsError,
       elapsedMs: primary.elapsedMs,
       agentKey: primary.item.agentKey,
     });

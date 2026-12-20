@@ -351,6 +351,12 @@ export function resetNotificationDedupForTest(): void {
   recentAgentAlertAt.clear();
 }
 
+/** Non-mutating peek for whether `key` is already inside the recent notification dedup window. */
+export function isSystemNotificationRecentlyDeduped(key: string, now = Date.now()): boolean {
+  const prev = recentNotifSentAt.get(key);
+  return prev !== undefined && now >= prev && now - prev < RECENT_NOTIF_TTL_MS;
+}
+
 function isRecentDuplicateNotification(key: string): boolean {
   const now = Date.now();
   for (const [k, ts] of recentNotifSentAt) {

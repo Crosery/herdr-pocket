@@ -9,20 +9,22 @@ import type { Agent } from "@herdr-pocket/protocol";
 
 registerHooks({
   load(url, context, nextLoad) {
-    if (url.endsWith(".css")) {
+    const pathname = url.startsWith("file:") ? new URL(url).pathname : url;
+    if (pathname.endsWith(".css")) {
       return { format: "module", shortCircuit: true, source: "" };
     }
-    if (/\.(?:png|webp|svg|jpg|jpeg|mp4)$/.test(url)) {
+    if (/\.(?:png|webp|svg|jpg|jpeg|mp4)$/.test(pathname)) {
       return { format: "module", shortCircuit: true, source: 'export default "";' };
     }
     if (
-      (url.endsWith(".tsx") || url.endsWith(".ts")) &&
-      !url.includes("/node_modules/") &&
-      !url.endsWith("sound-spam-single-gate-and-focus-suppress.test.ts")
+      (pathname.endsWith(".tsx") || pathname.endsWith(".ts")) &&
+      !pathname.includes("/node_modules/") &&
+      !pathname.endsWith("sound-spam-single-gate-and-focus-suppress.test.ts")
     ) {
-      const sourceText = readFileSync(fileURLToPath(url), "utf8");
+      const filePath = fileURLToPath(url);
+      const sourceText = readFileSync(filePath, "utf8");
       const out = ts.transpileModule(sourceText, {
-        fileName: fileURLToPath(url),
+        fileName: filePath,
         compilerOptions: {
           module: ts.ModuleKind.ESNext,
           target: ts.ScriptTarget.ES2022,
@@ -36,12 +38,14 @@ registerHooks({
 });
 
 const {
+  ALERT_SOUND_PRIORITY,
   LONG_TASK_ALERT_THRESHOLD_MS,
   UNIFIED_SOUND_COOLDOWN_MS,
   isSubagentLikeAgent,
   notifyWithSelectedSound,
   playAttentionChime,
   resetSoundCatalogCacheForTest,
+  resolveAlertSoundPriority,
 } = await import("../src/lib/alertSound.ts");
 const {
   attentionStore,
@@ -52,7 +56,12 @@ const {
 const { resetNotificationDedupForTest } = await import("../src/lib/bridge.ts");
 const { logStore } = await import("../src/lib/log.ts");
 const { dispatchRelayNoticeNotification } = await import("../src/lib/relay.ts");
-const { liveStore, settingsStore } = await import("../src/lib/store.ts");
+const {
+  liveStore,
+  parsePersistedPrefs,
+  resolveAlertChimeOnlyLongTasks,
+  settingsStore,
+} = await import("../src/lib/store.ts");
 
 function makeAgent(patch: Partial<Agent> & Pick<Agent, "key">): Agent {
   return {
@@ -494,9 +503,23 @@ test("micro-tasks (<45s) and subagent/swarm completions emit 0 sounds while genu
     alertSoundError: "chime:beep",
   });
 
-  // Structural detector unit checks
+  // Structural detector unit checks (zero false positives on multi-colon main sessionKeys)
   assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t1", sessionKey: "claude:root-id" })), false);
-  assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t2", sessionKey: "claude:root-id:sub-worker-1" })), true);
+  assert.equal(
+    isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t1b", sessionKey: "codex:workspace:main-session-123" })),
+    false,
+    "normal multi-colon main agent sessionKey must not be misclassified as a subagent",
+  );
+  assert.equal(
+    isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t1c", sessionKey: "claude:win:C:\\repo\\app" })),
+    false,
+    "Windows path colon in main agent sessionKey must not be misclassified as a subagent",
+  );
+  assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t2", sessionKey: "claude:root-id:subagent:worker-1" })), true);
+  assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t2b", sessionKey: "claude:root-id:sub:1" })), true);
+  assert.equal(isSubagentLikeAgent({ key: "host-a/hc:t2c", isSubagent: true }), true);
+  assert.equal(isSubagentLikeAgent({ key: "host-a/hc:t2d", parentAgentKey: "host-a/hc:root" }), true);
+  assert.equal(isSubagentLikeAgent({ key: "host-a/hc:t2e", role: "subagent" }), true);
   assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t3", sessionKey: "agy-swarm-qa-1" })), true);
   assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t4", name: "swarm-sound-spam-p0-fixer" })), true);
   assert.equal(isSubagentLikeAgent(makeAgent({ key: "host-a/hc:t5", title: "子代理 · 代码审查" })), true);
@@ -519,7 +542,7 @@ test("micro-tasks (<45s) and subagent/swarm completions emit 0 sounds while genu
     const longSubagent = makeAgent({
       key: "host-a/hc:sub-1",
       title: "Subagent Worker",
-      sessionKey: "claude:root-session:sub-1",
+      sessionKey: "claude:root-session:subagent:1",
       status: "working",
       statusSince: now - LONG_TASK_ALERT_THRESHOLD_MS - 60_000,
     });
@@ -698,5 +721,299 @@ test("silent looping avatar and thumbnail video elements set disableRemotePlayba
         `silent looping <video> at ${rel}:${el.line} must include disableRemotePlayback`,
       );
     }
+  }
+});
+
+test("P0-1: legacy persisted prefs with alertChimeOnlyLongTasks=false migrate to true on cold boot while explicit user disable persists across restart", async () => {
+  // 1) Legacy user JSON persisted by older versions (alertChimeOnlyLongTasks: false, no explicit flag)
+  const legacyRaw = JSON.stringify({
+    alertSound: true,
+    alertChimeOnlyLongTasks: false,
+    notifySuppressWhenFocused: true,
+  });
+  const legacyParsed = parsePersistedPrefs(legacyRaw);
+  assert.equal(
+    resolveAlertChimeOnlyLongTasks(legacyParsed),
+    true,
+    "legacy persisted alertChimeOnlyLongTasks=false without explicit marker must migrate to true",
+  );
+
+  // 2) Fresh install (empty prefs) also defaults to true
+  assert.equal(resolveAlertChimeOnlyLongTasks(parsePersistedPrefs(null)), true);
+
+  // 3) Full cold-boot module init from legacy localStorage -> migrates to true -> explicit user toggle false -> second cold boot stays false
+  const prevSettings = settingsStore.get();
+  const storageMap = new Map<string, string>([["herdr-pocket-client-prefs-v1", legacyRaw]]);
+  const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const fakeStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+  };
+  (globalThis as Record<string, unknown>).localStorage = fakeStorage;
+  (globalThis as Record<string, unknown>).window = {};
+  try {
+    const legacyBootStore = await import("../src/lib/store.ts?boot=legacy-upgrade-1");
+    assert.equal(
+      legacyBootStore.settingsStore.get().alertChimeOnlyLongTasks,
+      true,
+      "cold-booting store.ts with legacy localStorage alertChimeOnlyLongTasks=false must migrate to true",
+    );
+
+    // User manually disables the switch in Settings -> writes alertChimeOnlyLongTasksExplicit: true
+    legacyBootStore.updateSettings({ alertChimeOnlyLongTasks: false });
+    legacyBootStore.flushSettingsPersistenceNow();
+
+    const persistedRaw = storageMap.get("herdr-pocket-client-prefs-v1");
+    assert.ok(persistedRaw, "updateSettings must persist client preferences to localStorage");
+    const persisted = parsePersistedPrefs(persistedRaw);
+    assert.equal(persisted.alertChimeOnlyLongTasks, false);
+    assert.equal(persisted.alertChimeOnlyLongTasksExplicit, true);
+    assert.equal(
+      resolveAlertChimeOnlyLongTasks(persisted),
+      false,
+      "explicitly disabled alertChimeOnlyLongTasks must stay false across restarts",
+    );
+
+    // Second cold boot after restart must honor the user's explicit false choice permanently
+    const restartBootStore = await import("../src/lib/store.ts?boot=explicit-false-restart-2");
+    assert.equal(
+      restartBootStore.settingsStore.get().alertChimeOnlyLongTasks,
+      false,
+      "cold-booting store.ts after explicit user disable must keep alertChimeOnlyLongTasks=false",
+    );
+  } finally {
+    settingsStore.set(prevSettings);
+    (globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+    (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test("P1-1: higher-priority error/urgent preempts low-priority done cooldown once while 19 subsequent errors stay silent", async () => {
+  assert.ok(ALERT_SOUND_PRIORITY.done < ALERT_SOUND_PRIORITY.blocked);
+  assert.ok(ALERT_SOUND_PRIORITY.blocked < ALERT_SOUND_PRIORITY.error);
+  assert.equal(resolveAlertSoundPriority("blocked", true), ALERT_SOUND_PRIORITY.urgent);
+
+  const prevSettings = settingsStore.get();
+  const harness = installAudioAndNotifHarness({ focused: false });
+  resetAllState();
+  settingsStore.set({
+    notifications: true,
+    alertSound: true,
+    alertChimeOnlyLongTasks: true,
+    notifySuppressWhenFocused: true,
+    alertSoundBlocked: "chime:ding",
+    alertSoundDone: "chime:two-tone",
+    alertSoundError: "chime:beep",
+  });
+
+  try {
+    const t0 = 1_900_000_000_000;
+    // 1) Routine long-task completion chimes at t0 (priority 1)
+    await dispatchRelayNoticeNotification(
+      {
+        id: "prio-done-1",
+        kind: "done",
+        verdict: "ok",
+        title: "Build finished",
+        body: "Long build complete",
+        agent: "host-a/hc:build-1",
+        elapsedMs: LONG_TASK_ALERT_THRESHOLD_MS + 10_000,
+      },
+      { windowFocused: false, now: t0 },
+    );
+    await flushMicrotasks();
+    assert.equal(harness.totalSoundTriggers, 1);
+
+    // 2) 1s later (inside 4s cooldown), a real urgent/error alert arrives -> MUST preempt once!
+    await dispatchRelayNoticeNotification(
+      {
+        id: "prio-urgent-1",
+        kind: "blocked",
+        verdict: "decide",
+        urgent: true,
+        title: "Production outage",
+        body: "Immediate approval needed",
+        agent: "host-a/hc:prod-1",
+      },
+      { windowFocused: false, now: t0 + 1_000 },
+    );
+    await flushMicrotasks();
+    assert.equal(harness.totalSoundTriggers, 2, "urgent alert 1s after done must preempt low-priority cooldown");
+
+    // 3) Immediately followed by 19 errors + urgent notices -> ALL 19 must be silenced!
+    const followUps: Array<Promise<boolean>> = [];
+    for (let i = 0; i < 19; i += 1) {
+      followUps.push(
+        dispatchRelayNoticeNotification(
+          {
+            id: `prio-err-storm-${i}`,
+            kind: "done",
+            verdict: "failed",
+            urgent: i % 2 === 0,
+            title: `Error storm #${i}`,
+            body: `Failure ${i}`,
+            agent: `host-a/hc:err-${i}`,
+          },
+          { windowFocused: false, now: t0 + 1_010 + i * 20 },
+        ),
+      );
+    }
+    await Promise.all(followUps);
+    await flushMicrotasks();
+    assert.equal(
+      harness.totalSoundTriggers,
+      2,
+      "19 subsequent errors after priority preemption must all coalesce silently",
+    );
+
+    const logs = soundLogs();
+    const preemptLogs = logs.filter((e) => e.data?.suppressedReason === null && e.data?.preempted === true);
+    const stormCooldownLogs = logs.filter(
+      (e) => e.data?.source === "relay" && e.data?.suppressedReason === "cooldown",
+    );
+    assert.equal(preemptLogs.length, 1);
+    assert.equal(stormCooldownLogs.length, 19);
+  } finally {
+    harness.restore();
+    settingsStore.set(prevSettings);
+  }
+});
+
+test("P1-1: pre-gate dedup and monotonic gateGeneration prevent concurrent duplicate from silencing legitimate alert B", async () => {
+  const prevSettings = settingsStore.get();
+  const harness = installAudioAndNotifHarness({ focused: false });
+  resetAllState();
+  settingsStore.set({
+    notifications: true,
+    alertSound: true,
+    alertChimeOnlyLongTasks: true,
+    notifySuppressWhenFocused: true,
+    alertSoundBlocked: "chime:ding",
+    alertSoundDone: "chime:two-tone",
+    alertSoundError: "chime:beep",
+  });
+
+  try {
+    const t0 = 1_950_000_000_000;
+    // Seed dedup key "dup-k" via a low-priority done notification at t0
+    await notifyWithSelectedSound("Seed Done", "First done", {
+      category: "done",
+      playSound: true,
+      dedupKey: "dup-k",
+      windowFocused: false,
+      now: t0,
+    });
+    await flushMicrotasks();
+    assert.equal(harness.totalSoundTriggers, 1);
+
+    // In the SAME tick at t0 + 1000ms:
+    // - Call A is a duplicate of "dup-k" (would return deduped: true)
+    // - Call B is a brand-new legitimate high-priority error "fresh-k"
+    // Call A MUST short-circuit on pre-gate dedup without claiming the gate, so Call B plays!
+    const [resA, resB] = await Promise.all([
+      notifyWithSelectedSound("Seed Done", "Duplicate error replay", {
+        category: "error",
+        playSound: true,
+        dedupKey: "dup-k",
+        windowFocused: false,
+        now: t0 + 1_000,
+      }),
+      notifyWithSelectedSound("Real Error", "Fresh legitimate error", {
+        category: "error",
+        playSound: true,
+        dedupKey: "fresh-k",
+        windowFocused: false,
+        now: t0 + 1_000,
+      }),
+    ]);
+    await flushMicrotasks();
+
+    assert.equal(resA.deduped, true, "duplicate call A must be deduped before claiming gate");
+    assert.equal(resB.deduped, undefined, "legitimate call B must not be deduped");
+    assert.equal(
+      harness.totalSoundTriggers,
+      2,
+      "legitimate alert B in the same tick as duplicate call A must still sound",
+    );
+
+    // Same-millisecond clock safety: a third error at the exact same timestamp t0 + 1000ms must coalesce
+    await notifyWithSelectedSound("Third Error", "Same ms", {
+      category: "error",
+      playSound: true,
+      dedupKey: "third-k",
+      windowFocused: false,
+      now: t0 + 1_000,
+    });
+    await flushMicrotasks();
+    assert.equal(harness.totalSoundTriggers, 2, "same-ms follow-up error must be gated");
+  } finally {
+    harness.restore();
+    settingsStore.set(prevSettings);
+  }
+});
+
+test("P2-2: relay done notice filtering aligns strictly with alertChimeOnlyLongTasks toggle", async () => {
+  const prevSettings = settingsStore.get();
+  const harness = installAudioAndNotifHarness({ focused: false });
+  resetAllState();
+  settingsStore.set({
+    notifications: true,
+    alertSound: true,
+    alertChimeOnlyLongTasks: true,
+    notifySuppressWhenFocused: true,
+    alertSoundBlocked: "chime:ding",
+    alertSoundDone: "chime:two-tone",
+    alertSoundError: "chime:beep",
+  });
+
+  try {
+    const t0 = 1_980_000_000_000;
+    // With alertChimeOnlyLongTasks=true, short relay done notice is silenced
+    const suppressed = await dispatchRelayNoticeNotification(
+      {
+        id: "relay-short-done-1",
+        kind: "done",
+        verdict: "ok",
+        title: "Quick check",
+        body: "Done in 5s",
+        agent: "host-a/hc:quick-1",
+        elapsedMs: 5_000,
+      },
+      { windowFocused: false, now: t0 },
+    );
+    await flushMicrotasks();
+    assert.equal(suppressed, false);
+    assert.equal(harness.totalSoundTriggers, 0);
+
+    // When user explicitly disables alertChimeOnlyLongTasks, normal short done notice MUST sound
+    settingsStore.set({ alertChimeOnlyLongTasks: false });
+    const allowed = await dispatchRelayNoticeNotification(
+      {
+        id: "relay-short-done-2",
+        kind: "done",
+        verdict: "ok",
+        title: "Quick check 2",
+        body: "Done in 5s",
+        agent: "host-a/hc:quick-2",
+        elapsedMs: 5_000,
+      },
+      { windowFocused: false, now: t0 + 100 },
+    );
+    await flushMicrotasks();
+    assert.equal(allowed, true);
+    assert.equal(
+      harness.totalSoundTriggers,
+      1,
+      "normal short relay done notice must play when user explicitly turned off alertChimeOnlyLongTasks",
+    );
+  } finally {
+    harness.restore();
+    settingsStore.set(prevSettings);
   }
 });

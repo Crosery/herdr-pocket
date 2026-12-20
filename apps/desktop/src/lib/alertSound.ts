@@ -1,6 +1,11 @@
 import type { Agent } from "@herdr-pocket/protocol";
 import type { SelectOption } from "../components/PocketUI";
-import { isTauri, pushSystemNotification, type SystemNotificationResult } from "./bridge";
+import {
+  isSystemNotificationRecentlyDeduped,
+  isTauri,
+  pushSystemNotification,
+  type SystemNotificationResult,
+} from "./bridge";
 import { logger } from "./log";
 import { native, type SoundCatalog } from "./native";
 import { settingsStore, type AppSettings } from "./store";
@@ -20,11 +25,40 @@ export type AlertSoundSuppressedReason =
   | "deduped"
   | "catalog_unavailable";
 
+/**
+ * Semantic alert priority ordering for unified sound cooldown preemption:
+ * `done (1) < blocked (2) < error / urgent (3)`.
+ * Same-or-lower priority events inside `UNIFIED_SOUND_COOLDOWN_MS` coalesce silently,
+ * while strictly higher priority alerts (e.g. a real error or urgent notice arriving
+ * 1s after a routine completion chime) preempt the low-priority cooldown once and
+ * refresh the active cooldown window priority and timestamp.
+ */
+export const ALERT_SOUND_PRIORITY = {
+  none: 0,
+  done: 1,
+  blocked: 2,
+  error: 3,
+  urgent: 3,
+} as const;
+
+export type AlertSoundPriority = (typeof ALERT_SOUND_PRIORITY)[keyof typeof ALERT_SOUND_PRIORITY];
+
+export function resolveAlertSoundPriority(
+  category: AlertSoundCategory,
+  urgent?: boolean,
+): AlertSoundPriority {
+  if (urgent) return ALERT_SOUND_PRIORITY.urgent;
+  if (category === "error") return ALERT_SOUND_PRIORITY.error;
+  if (category === "blocked") return ALERT_SOUND_PRIORITY.blocked;
+  return ALERT_SOUND_PRIORITY.done;
+}
+
 export interface AttentionChimeOptions {
   source?: AlertSoundSource;
   windowFocused?: boolean;
   isSubagent?: boolean;
   agentKey?: string;
+  urgent?: boolean;
   now?: number;
 }
 
@@ -257,10 +291,15 @@ const WEBAUDIO_SUSPEND_GRACE_MS = 250;
 const WEBAUDIO_MIN_SUSPEND_DELAY_MS = 300;
 
 const SUBAGENT_LABEL_RE = /\b(?:subagent|sub-agent|swarm-worker)\b|^swarm-[a-z0-9][a-z0-9._-]*|子代理|子\s*Agent/i;
+const SUBAGENT_ROLE_RE = /\b(?:subagent|sub-agent|swarm-worker|worker|helper)\b/i;
+const SUBAGENT_SESSION_MARKER_RE = /(?:^|:)(?:subagent|sub)(?::|$)|^agy-swarm-/i;
 const SUBAGENT_PATH_RE = /(?:^|[\\/])(?:subagents|worktrees[\\/][^\\/]+[\\/]swarm-)/i;
 
+let gateGeneration = 0;
 let lastUnifiedSoundAt = 0;
+let lastUnifiedSoundPriority: AlertSoundPriority = ALERT_SOUND_PRIORITY.none;
 let coalescedSuppressedInWindow = 0;
+const pendingDedupKeys = new Set<string>();
 let sharedCtx: AudioContext | null = null;
 let audioSuspendTimer: ReturnType<typeof setTimeout> | null = null;
 let activeHtmlAudio: HTMLAudioElement | null = null;
@@ -273,26 +312,37 @@ let nativeCatalogLoaded = false;
 /**
  * Deterministic structural detector for subagent / swarm worker sessions whose routine
  * completions belong to their parent coordinator and must not spam user audio alerts.
+ * Checks explicit structured fields (`isSubagent`, `parent`, `parentAgentKey`, `parentSessionKey`,
+ * `role`) and explicit known subagent/swarm prefixes without guessing by colon count.
  */
 export function isSubagentLikeAgent(
   agent:
     | (Partial<Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where">> & {
         isSubagent?: boolean;
         parent?: string;
+        parentAgentKey?: string;
+        parentSessionKey?: string;
+        role?: string;
       })
     | null
     | undefined,
 ): boolean {
   if (!agent) return false;
   if (agent.isSubagent === true) return true;
-  if (typeof agent.parent === "string" && agent.parent.trim().length > 0) return true;
+  for (const parentRef of [agent.parent, agent.parentAgentKey, agent.parentSessionKey]) {
+    if (typeof parentRef === "string" && parentRef.trim().length > 0) return true;
+  }
+  if (typeof agent.role === "string" && agent.role.trim() && SUBAGENT_ROLE_RE.test(agent.role.trim())) {
+    return true;
+  }
 
   const sessionKey = typeof agent.sessionKey === "string" ? agent.sessionKey.trim() : "";
   if (sessionKey) {
-    // Uniflo root sessions use `<harness>:<id>` (single colon); nested subagents add `:<sub>`.
-    const firstColon = sessionKey.indexOf(":");
-    if (firstColon > 0 && sessionKey.indexOf(":", firstColon + 1) > firstColon) return true;
-    if (/^agy-swarm-/i.test(sessionKey) || SUBAGENT_LABEL_RE.test(sessionKey) || SUBAGENT_PATH_RE.test(sessionKey)) {
+    if (
+      SUBAGENT_SESSION_MARKER_RE.test(sessionKey) ||
+      SUBAGENT_LABEL_RE.test(sessionKey) ||
+      SUBAGENT_PATH_RE.test(sessionKey)
+    ) {
       return true;
     }
   }
@@ -322,6 +372,8 @@ export function logNotifySound(entry: {
   category: AlertSoundCategory;
   soundId: string;
   suppressedReason: AlertSoundSuppressedReason | null;
+  priority?: AlertSoundPriority;
+  preempted?: boolean;
   elapsedMs?: number;
   agentKey?: string;
   coalescedCount?: number;
@@ -332,6 +384,8 @@ export function logNotifySound(entry: {
     category: entry.category,
     soundId: entry.soundId,
     suppressedReason: entry.suppressedReason,
+    ...(entry.priority !== undefined ? { priority: entry.priority } : {}),
+    ...(entry.preempted ? { preempted: true } : {}),
     ...(entry.elapsedMs !== undefined ? { elapsedMs: entry.elapsedMs } : {}),
     ...(entry.agentKey ? { agentKey: entry.agentKey } : {}),
     ...(entry.coalescedCount !== undefined && entry.coalescedCount > 0
@@ -349,46 +403,75 @@ function isWindowActivelyFocused(override?: boolean): boolean {
 
 interface SoundGateClaim {
   allowed: boolean;
+  generation: number;
   prevTimestamp: number;
-  claimedTimestamp: number;
+  prevPriority: AlertSoundPriority;
+  prevCoalescedCount: number;
   coalescedCount: number;
+  preemptedLowerPriority: boolean;
 }
 
-function tryAcquireUnifiedSoundGate(now: number, bypassCooldown: boolean): SoundGateClaim {
+function tryAcquireUnifiedSoundGate(
+  now: number,
+  priority: AlertSoundPriority,
+  bypassCooldown: boolean,
+): SoundGateClaim {
   if (bypassCooldown) {
     return {
       allowed: true,
+      generation: 0,
       prevTimestamp: lastUnifiedSoundAt,
-      claimedTimestamp: 0,
+      prevPriority: lastUnifiedSoundPriority,
+      prevCoalescedCount: coalescedSuppressedInWindow,
       coalescedCount: 0,
+      preemptedLowerPriority: false,
     };
   }
-  if (lastUnifiedSoundAt > 0 && now >= lastUnifiedSoundAt && now - lastUnifiedSoundAt < UNIFIED_SOUND_COOLDOWN_MS) {
+  const withinWindow =
+    lastUnifiedSoundAt > 0 &&
+    now >= lastUnifiedSoundAt &&
+    now - lastUnifiedSoundAt < UNIFIED_SOUND_COOLDOWN_MS;
+
+  if (withinWindow && priority <= lastUnifiedSoundPriority) {
     coalescedSuppressedInWindow += 1;
     return {
       allowed: false,
+      generation: gateGeneration,
       prevTimestamp: lastUnifiedSoundAt,
-      claimedTimestamp: 0,
+      prevPriority: lastUnifiedSoundPriority,
+      prevCoalescedCount: coalescedSuppressedInWindow,
       coalescedCount: coalescedSuppressedInWindow,
+      preemptedLowerPriority: false,
     };
   }
-  const prev = lastUnifiedSoundAt;
-  const coalescedCount = coalescedSuppressedInWindow;
+
+  const preemptedLowerPriority = withinWindow && priority > lastUnifiedSoundPriority;
+  const prevTimestamp = lastUnifiedSoundAt;
+  const prevPriority = lastUnifiedSoundPriority;
+  const prevCoalescedCount = coalescedSuppressedInWindow;
+
+  gateGeneration += 1;
   lastUnifiedSoundAt = now;
+  lastUnifiedSoundPriority = priority;
   coalescedSuppressedInWindow = 0;
+
   return {
     allowed: true,
-    prevTimestamp: prev,
-    claimedTimestamp: now,
-    coalescedCount,
+    generation: gateGeneration,
+    prevTimestamp,
+    prevPriority,
+    prevCoalescedCount,
+    coalescedCount: prevCoalescedCount,
+    preemptedLowerPriority,
   };
 }
 
 function refundUnifiedSoundGate(claim: SoundGateClaim | null): void {
-  if (!claim || !claim.allowed || claim.claimedTimestamp <= 0) return;
-  if (lastUnifiedSoundAt === claim.claimedTimestamp) {
+  if (!claim || !claim.allowed || claim.generation <= 0) return;
+  if (gateGeneration === claim.generation) {
     lastUnifiedSoundAt = claim.prevTimestamp;
-    coalescedSuppressedInWindow = claim.coalescedCount;
+    lastUnifiedSoundPriority = claim.prevPriority;
+    coalescedSuppressedInWindow = claim.prevCoalescedCount;
   }
 }
 
@@ -423,8 +506,11 @@ export function resetSoundCatalogCacheForTest(): void {
   cachedCatalog = null;
   catalogPromise = null;
   nativeCatalogLoaded = false;
+  gateGeneration = 0;
   lastUnifiedSoundAt = 0;
+  lastUnifiedSoundPriority = ALERT_SOUND_PRIORITY.none;
   coalescedSuppressedInWindow = 0;
+  pendingDedupKeys.clear();
   sharedCtx = null;
   if (audioSuspendTimer !== null) {
     clearTimeout(audioSuspendTimer);
@@ -870,13 +956,15 @@ export function playAttentionChime(
   }
 
   const now = opts?.now ?? Date.now();
-  const claim = tryAcquireUnifiedSoundGate(now, false);
+  const priority = resolveAlertSoundPriority(kind, opts?.urgent);
+  const claim = tryAcquireUnifiedSoundGate(now, priority, false);
   if (!claim.allowed) {
     logNotifySound({
       source,
       category: kind,
       soundId: previewSoundId,
       suppressedReason: "cooldown",
+      priority,
       elapsedMs,
       agentKey,
       coalescedCount: claim.coalescedCount,
@@ -898,6 +986,7 @@ export function playAttentionChime(
         category: kind,
         soundId: "none",
         suppressedReason: "catalog_unavailable",
+        priority,
         elapsedMs,
         agentKey,
       });
@@ -911,6 +1000,7 @@ export function playAttentionChime(
         category: kind,
         soundId,
         suppressedReason: "silent_sound_id",
+        priority,
         elapsedMs,
         agentKey,
       });
@@ -921,6 +1011,8 @@ export function playAttentionChime(
       category: kind,
       soundId,
       suppressedReason: null,
+      priority,
+      preempted: claim.preemptedLowerPriority,
       elapsedMs,
       agentKey,
       coalescedCount: claim.coalescedCount,
@@ -945,6 +1037,8 @@ export interface NotifyWithSoundOptions {
   windowFocused?: boolean;
   /** Bypass the unified sound cooldown (automatically true when `skipDedup` is true for manual tests). */
   bypassCooldown?: boolean;
+  /** True for urgent / high-severity notices that may preempt a lower-priority cooldown once. */
+  urgent?: boolean;
   /** Elapsed task duration for structured telemetry. */
   elapsedMs?: number;
   /** Originating agent key for structured telemetry. */
@@ -967,7 +1061,8 @@ export function relayNoticeSoundCategory(notice: {
 /**
  * Coordinates an OS native system notification banner with the user's selected system or
  * built-in notification sound through the unified single sound gate (`UNIFIED_SOUND_COOLDOWN_MS`),
- * ensuring zero double-dings, zero burst spam, and structured `notify.sound` logging.
+ * supporting higher-priority urgent preemption, monotonic generation refund safety, pre-gate
+ * dedup verification, and structured `notify.sound` logging.
  */
 export async function notifyWithSelectedSound(
   title: string,
@@ -976,11 +1071,13 @@ export async function notifyWithSelectedSound(
 ): Promise<SystemNotificationResult> {
   const settings = settingsStore.get();
   const category = opts?.category ?? "blocked";
+  const priority = resolveAlertSoundPriority(category, opts?.urgent);
   const source: AlertSoundSource = opts?.source ?? (opts?.skipDedup ? "test" : "system");
   const bypassCooldown = Boolean(opts?.bypassCooldown || opts?.skipDedup);
   const wantSound = opts?.playSound ?? settings.alertSound;
   const elapsedMs = opts?.elapsedMs;
   const agentKey = opts?.agentKey;
+  const effectiveDedupKey = opts?.dedupKey ?? `${title}\0${body}`;
 
   if (
     !opts?.forceForeground &&
@@ -993,6 +1090,7 @@ export async function notifyWithSelectedSound(
       category,
       soundId: resolveSoundIdForCategory(category, cachedCatalog, settings),
       suppressedReason: "focused",
+      priority,
       elapsedMs,
       agentKey,
     });
@@ -1005,116 +1103,148 @@ export async function notifyWithSelectedSound(
     };
   }
 
-  const explicitSoundArg = opts?.soundId && opts.soundId !== "auto" ? normalizeSoundId(opts.soundId) : null;
-  const normalizedRaw = rawConfiguredSoundForCategory(category, settings);
-  const isExplicitlySilent =
-    !wantSound ||
-    explicitSoundArg === "none" ||
-    explicitSoundArg === "silent" ||
-    (!explicitSoundArg && (normalizedRaw === "none" || normalizedRaw === "silent"));
-
-  let suppressedReason: AlertSoundSuppressedReason | null = null;
-  let claim: SoundGateClaim | null = null;
-
-  if (isExplicitlySilent) {
-    suppressedReason = !wantSound ? "alert_sound_disabled" : "silent_sound_id";
-  } else {
-    // Acquire the unified single sound gate synchronously before any await so concurrent
-    // burst callers in the same tick cannot race past the cooldown window.
-    const now = opts?.now ?? Date.now();
-    claim = tryAcquireUnifiedSoundGate(now, bypassCooldown);
-    if (!claim.allowed) {
-      suppressedReason = "cooldown";
-    }
-  }
-
-  const catalog = cachedCatalog ?? (isTauri() ? await loadSoundCatalog() : FALLBACK_WEB_CATALOG);
-  const usesAuto = !explicitSoundArg && (!normalizedRaw || normalizedRaw === "auto");
-
-  let resolvedSound: string;
-  if (!wantSound) {
-    resolvedSound = "none";
-  } else if (explicitSoundArg) {
-    resolvedSound = explicitSoundArg;
-  } else if (usesAuto && isTauri() && !nativeCatalogLoaded) {
-    // Avoid creating WebAudio AudioContext when Tauri native catalog failed/unavailable.
-    resolvedSound = "none";
-    if (suppressedReason === null) {
-      refundUnifiedSoundGate(claim);
-      suppressedReason = "catalog_unavailable";
-    }
-  } else {
-    resolvedSound = resolveSoundIdForCategory(category, catalog, settings);
-  }
-
-  if ((resolvedSound === "none" || resolvedSound === "silent") && suppressedReason === null) {
-    refundUnifiedSoundGate(claim);
-    suppressedReason = "silent_sound_id";
-  }
-
-  const allowAudioForThisCall =
-    suppressedReason === null &&
-    Boolean(claim?.allowed) &&
-    resolvedSound !== "none" &&
-    resolvedSound !== "silent";
-
-  const volume = clampAlertVolume(settings.alertSoundVolume);
-  const isSystemDefault = allowAudioForThisCall && resolvedSound === "system:default";
-  const isNativeSystemSound = allowAudioForThisCall && !isSystemDefault && resolvedSound.startsWith("system:");
-
-  const result = await pushSystemNotification(title, body, {
-    subtitle: opts?.subtitle,
-    osSound: isSystemDefault ? "default" : "none",
-    soundId: isNativeSystemSound && isTauri() ? resolvedSound : undefined,
-    volume,
-    forceForeground: opts?.forceForeground,
-    skipDedup: opts?.skipDedup,
-    dedupKey: opts?.dedupKey,
-  });
-
-  if (result.deduped) {
-    if (allowAudioForThisCall) {
-      refundUnifiedSoundGate(claim);
-    }
+  // Pre-gate dedup verification BEFORE claiming the unified sound gate so duplicate calls
+  // can never momentarily occupy the gate and suppress a concurrent legitimate alert.
+  if (
+    !opts?.skipDedup &&
+    (pendingDedupKeys.has(effectiveDedupKey) || isSystemNotificationRecentlyDeduped(effectiveDedupKey))
+  ) {
     logNotifySound({
       source,
       category,
-      soundId: resolvedSound,
+      soundId: resolveSoundIdForCategory(category, cachedCatalog, settings),
       suppressedReason: "deduped",
+      priority,
       elapsedMs,
       agentKey,
     });
-    return result;
+    return { ok: true, status: "sent", backend: "dedup", deduped: true, soundPlayed: false };
   }
 
-  if (!allowAudioForThisCall) {
+  if (!opts?.skipDedup) {
+    pendingDedupKeys.add(effectiveDedupKey);
+  }
+
+  try {
+    const explicitSoundArg = opts?.soundId && opts.soundId !== "auto" ? normalizeSoundId(opts.soundId) : null;
+    const normalizedRaw = rawConfiguredSoundForCategory(category, settings);
+    const isExplicitlySilent =
+      !wantSound ||
+      explicitSoundArg === "none" ||
+      explicitSoundArg === "silent" ||
+      (!explicitSoundArg && (normalizedRaw === "none" || normalizedRaw === "silent"));
+
+    let suppressedReason: AlertSoundSuppressedReason | null = null;
+    let claim: SoundGateClaim | null = null;
+
+    if (isExplicitlySilent) {
+      suppressedReason = !wantSound ? "alert_sound_disabled" : "silent_sound_id";
+    } else {
+      // Acquire the unified single sound gate synchronously before any await so concurrent
+      // burst callers in the same tick cannot race past the cooldown window.
+      const now = opts?.now ?? Date.now();
+      claim = tryAcquireUnifiedSoundGate(now, priority, bypassCooldown);
+      if (!claim.allowed) {
+        suppressedReason = "cooldown";
+      }
+    }
+
+    const catalog = cachedCatalog ?? (isTauri() ? await loadSoundCatalog() : FALLBACK_WEB_CATALOG);
+    const usesAuto = !explicitSoundArg && (!normalizedRaw || normalizedRaw === "auto");
+
+    let resolvedSound: string;
+    if (!wantSound) {
+      resolvedSound = "none";
+    } else if (explicitSoundArg) {
+      resolvedSound = explicitSoundArg;
+    } else if (usesAuto && isTauri() && !nativeCatalogLoaded) {
+      // Avoid creating WebAudio AudioContext when Tauri native catalog failed/unavailable.
+      resolvedSound = "none";
+      if (suppressedReason === null) {
+        refundUnifiedSoundGate(claim);
+        suppressedReason = "catalog_unavailable";
+      }
+    } else {
+      resolvedSound = resolveSoundIdForCategory(category, catalog, settings);
+    }
+
+    if ((resolvedSound === "none" || resolvedSound === "silent") && suppressedReason === null) {
+      refundUnifiedSoundGate(claim);
+      suppressedReason = "silent_sound_id";
+    }
+
+    const allowAudioForThisCall =
+      suppressedReason === null &&
+      Boolean(claim?.allowed) &&
+      resolvedSound !== "none" &&
+      resolvedSound !== "silent";
+
+    const volume = clampAlertVolume(settings.alertSoundVolume);
+    const isSystemDefault = allowAudioForThisCall && resolvedSound === "system:default";
+    const isNativeSystemSound = allowAudioForThisCall && !isSystemDefault && resolvedSound.startsWith("system:");
+
+    const result = await pushSystemNotification(title, body, {
+      subtitle: opts?.subtitle,
+      osSound: isSystemDefault ? "default" : "none",
+      soundId: isNativeSystemSound && isTauri() ? resolvedSound : undefined,
+      volume,
+      forceForeground: opts?.forceForeground,
+      skipDedup: opts?.skipDedup,
+      dedupKey: opts?.dedupKey,
+    });
+
+    if (result.deduped) {
+      if (allowAudioForThisCall) {
+        refundUnifiedSoundGate(claim);
+      }
+      logNotifySound({
+        source,
+        category,
+        soundId: resolvedSound,
+        suppressedReason: "deduped",
+        priority,
+        elapsedMs,
+        agentKey,
+      });
+      return result;
+    }
+
+    if (!allowAudioForThisCall) {
+      logNotifySound({
+        source,
+        category,
+        soundId: resolvedSound,
+        suppressedReason: suppressedReason ?? "silent_sound_id",
+        priority,
+        elapsedMs,
+        agentKey,
+        coalescedCount: claim?.coalescedCount,
+      });
+      return result;
+    }
+
     logNotifySound({
       source,
       category,
       soundId: resolvedSound,
-      suppressedReason: suppressedReason ?? "silent_sound_id",
+      suppressedReason: null,
+      priority,
+      preempted: claim?.preemptedLowerPriority,
       elapsedMs,
       agentKey,
       coalescedCount: claim?.coalescedCount,
     });
+
+    // Always play fallback audio if allowed by the unified gate, notification wasn't deduped,
+    // and native/OS didn't already play it.
+    if (!result.soundPlayed) {
+      void playSoundById(resolvedSound, { volume, fallbackKind: category });
+    }
+
     return result;
+  } finally {
+    if (!opts?.skipDedup) {
+      pendingDedupKeys.delete(effectiveDedupKey);
+    }
   }
-
-  logNotifySound({
-    source,
-    category,
-    soundId: resolvedSound,
-    suppressedReason: null,
-    elapsedMs,
-    agentKey,
-    coalescedCount: claim?.coalescedCount,
-  });
-
-  // Always play fallback audio if allowed by the unified gate, notification wasn't deduped,
-  // and native/OS didn't already play it.
-  if (!result.soundPlayed) {
-    void playSoundById(resolvedSound, { volume, fallbackKind: category });
-  }
-
-  return result;
 }
