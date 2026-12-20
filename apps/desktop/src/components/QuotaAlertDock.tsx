@@ -7,6 +7,7 @@ import {
   quotaAlertCenterStore,
 } from "../lib/hostQuotasStore";
 import { fmtPctClean } from "../lib/turnTelemetry";
+import { teaHouseStore } from "../lib/teaHouse";
 import { openSettingsFrame, shellStore } from "../shell/shellStore";
 
 /** Maximum individual quota alerts previewed inline in a multi-alert pill summary. */
@@ -126,12 +127,16 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const settingsOpen = shellStore.use((s) => s.settings);
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
+  const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
   const [paused, setPaused] = useState(false);
 
   const summary = useMemo(() => buildCoalescedQuotaAlertSummary(alerts), [alerts]);
   const visible =
     Boolean(summary) &&
-    !(variant === "desktop" && (settingsOpen === "quotas" || hasOpenModal));
+    !(
+      variant === "desktop" &&
+      (settingsOpen === "quotas" || hasOpenModal || (workbenchMode === "assistant" && teaSurfaceActive))
+    );
   const alertBatchKey = useMemo(
     () => (visible ? alerts.map((a) => a.alertKey).join("\u0001") : ""),
     [alerts, visible],

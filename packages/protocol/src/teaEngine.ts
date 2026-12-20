@@ -531,7 +531,7 @@ export class TeaHouseEngine {
     const senderMember = room ? this.resolveMember(room, env.senderIdentityId) : undefined;
     const senderDisplayName =
       senderMember?.displayName ??
-      (env.senderIdentityId === this.identity?.identityId ? this.identity.displayName : "茶友");
+      (env.senderIdentityId === this.identity?.identityId ? this.identity.displayName : "好友");
     const senderAvatarId =
       senderMember?.avatarId ??
       (env.senderIdentityId === this.identity?.identityId ? this.identity.avatarId : undefined);
@@ -925,6 +925,27 @@ export class TeaHouseEngine {
     this.emit();
   }
 
+  async removePeer(peerIdentityId: string): Promise<void> {
+    if (!this.keys) await this.init();
+    const res = await this.transport.request<{ ok: true; roomId?: string }>(
+      `/v1/tea/peers/${encodeURIComponent(peerIdentityId)}`,
+      { method: "DELETE" },
+    );
+    const dmRoomId =
+      res.roomId ||
+      (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, peerIdentityId) : null);
+    this.peers = this.peers.filter((p) => p.peerIdentityId !== peerIdentityId);
+    if (dmRoomId) {
+      this.rooms.delete(dmRoomId);
+      this.messagesByRoom.delete(dmRoomId);
+      this.msgIdsByRoom.delete(dmRoomId);
+      this.lastSeqByRoom.delete(dmRoomId);
+      this.unreadByRoom.delete(dmRoomId);
+      if (this.activeRoomId === dmRoomId) this.activeRoomId = null;
+    }
+    this.emit();
+  }
+
   async createInvite(
     kind: TeaInviteKind,
     roomId?: string,
@@ -1002,7 +1023,7 @@ export class TeaHouseEngine {
       resp.peer.dhPublicKey !== verified.preview.creator.dhPublicKey ||
       (verified.preview.kind === "group" && verified.preview.roomId && resp.room.id !== verified.preview.roomId)
     ) {
-      throw new Error("中继返回的茶友身份与已核验邀请不匹配，已中止加入");
+      throw new Error("中继返回的好友身份与已核验邀请不匹配，已中止加入");
     }
     this.rooms.set(resp.room.id, resp.room);
     await this.syncAll();
@@ -1039,6 +1060,23 @@ export class TeaHouseEngine {
       return true;
     }
     if (frame.type === "tea_event") {
+      if (frame.event?.kind === "peer_removed") {
+        const removedPeerId = frame.event.peerIdentityId;
+        const dmRoomId =
+          frame.event.roomId ||
+          (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, removedPeerId) : null);
+        this.peers = this.peers.filter((p) => p.peerIdentityId !== removedPeerId);
+        if (dmRoomId) {
+          this.rooms.delete(dmRoomId);
+          this.messagesByRoom.delete(dmRoomId);
+          this.msgIdsByRoom.delete(dmRoomId);
+          this.lastSeqByRoom.delete(dmRoomId);
+          this.unreadByRoom.delete(dmRoomId);
+          if (this.activeRoomId === dmRoomId) this.activeRoomId = null;
+        }
+        await this.syncAll();
+        return true;
+      }
       if (
         frame.event?.kind === "peer_updated" ||
         frame.event?.kind === "invite_consumed" ||
@@ -1118,7 +1156,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       pinned: true,
       replies: [
         "收到！桌面端和手机端这边都已经同步看到了。",
-        "我把新的页面方案放进茶桌群聊里大家一起看。",
+        "我把新的页面方案放进群聊里大家一起看。",
       ],
     },
     {
@@ -1140,8 +1178,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     keys: generateTeaIdentityKeys(),
     displayName: "星野 · 团子",
     avatarId: "kuro-cat",
-    status: "刚刚加入茶会",
-    statusText: "刚刚加入茶会",
+    status: "刚刚加入茶话会",
+    statusText: "刚刚加入茶话会",
     specialties: ["设计评审", "日常效率"],
     bio: "喜欢整理灵感、梳理节奏和一起聊产品体验",
     pinned: false,
@@ -1249,10 +1287,10 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
 
       const greeting =
         actor.displayName.startsWith("林溪")
-          ? "茶会已经连好了，遇到部署或架构问题随时在茶会里找我或我的小羊聊聊。"
+          ? "茶话会已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
           : actor.displayName.startsWith("知夏")
             ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
-            : "晚点在周末茶桌里一起过一下发版清单。";
+            : "晚点在周末研发群聊里一起过一下发版清单。";
       const msgId = generateTeaMessageId();
       const enc = await encryptTeaDmMessage({
         roomId: dmId,
@@ -1278,7 +1316,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       ]);
     }
 
-    // Seed one E2EE Group room ("周末茶桌") with real Sender Keys!
+    // Seed one E2EE Group room ("周末研发茶话会") with real Sender Keys!
     const grpId = "grp_demo_weekend_tea";
     const fox = demoPeers[0]!;
     const shiba = demoPeers[1]!;
@@ -1294,7 +1332,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     const grpRoom: TeaRoomSummary = {
       id: grpId,
       kind: "group",
-      title: "周末茶桌",
+      title: "周末研发茶话会",
       createdBy: owner.identityId,
       lastSeq: 1,
       createdAt: now - 1_800_000,
@@ -1355,7 +1393,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       senderKeys: fox.keys,
       senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
       senderKeyBytes: foxSk,
-      plaintext: "欢迎来到周末茶桌！大家可以在这里同步进展、互相交流想法。",
+      plaintext: "欢迎来到周末研发茶话会！大家可以在这里同步进展、互相交流想法。",
     });
     messagesByRoom.set(grpId, [
       {
@@ -1467,7 +1505,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       }
       if (path === "/v1/tea/rooms" && method === "POST") {
         if (!selfIdentity) throw new Error("未初始化身份");
-        const title = normalizeTeaTitle(body.title, "新建茶桌");
+        const title = normalizeTeaTitle(body.title, "新建群聊");
         const memberIds = Array.isArray(body.memberIdentityIds) ? (body.memberIdentityIds as string[]) : [];
         const roomId = `grp_${generateTeaMessageId().slice(3)}`;
         const members: TeaRoomMemberView[] = [
@@ -1764,7 +1802,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           dhPublicKey: actor.keys.dhPublicKey,
           fingerprint: actor.keys.fingerprint,
           pinned: false,
-          status: "刚刚加入茶会",
+          status: "刚刚加入茶话会",
           createdAt: now,
           updatedAt: now,
         });
@@ -1859,10 +1897,19 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       if (peerMatch && method === "PATCH") {
         const pid = decodeURIComponent(peerMatch[1]!);
         const p = peersById.get(pid);
-        if (!p) throw new Error("未找到该茶友");
+        if (!p) throw new Error("未找到该好友");
         const next = { ...p, pinned: Boolean(body.pinned), updatedAt: now };
         peersById.set(pid, next);
         return { peer: next } as T;
+      }
+      if (peerMatch && method === "DELETE") {
+        const pid = decodeURIComponent(peerMatch[1]!);
+        if (!selfIdentity) throw new Error("未初始化身份");
+        peersById.delete(pid);
+        const dmId = deterministicTeaDmRoomId(selfIdentity.identityId, pid);
+        rooms.delete(dmId);
+        messagesByRoom.delete(dmId);
+        return { ok: true, roomId: dmId } as T;
       }
 
       throw new Error(`Unsupported demo tea route: ${method} ${path}`);

@@ -257,6 +257,7 @@ function PocketAppShell() {
   const link = liveStore.use((s) => s.link);
   const callMessage = voiceCallStore.use((s) => s.message);
   const teaIncomingAlert = teaHouseStore.use((s) => s.latestIncomingAlert);
+  const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
 
   useEnergyAttributes();
@@ -967,7 +968,7 @@ function PocketAppShell() {
   const overlays = (
     <>
       {!mobileLayout && workbenchMode !== "assistant" ? <TeaHouseFriendConfirmModal /> : null}
-      {teaIncomingAlert ? (
+      {teaIncomingAlert && !teaSurfaceActive ? (
         <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
           <button
             type="button"
@@ -989,7 +990,7 @@ function PocketAppShell() {
             />
             <div className="tea-incoming-toast-body">
               <div className="tea-incoming-toast-top">
-                <span className="tea-incoming-toast-tag">茶会消息</span>
+                <span className="tea-incoming-toast-tag">茶话会消息</span>
                 <span className="tea-incoming-toast-name truncate">{teaIncomingAlert.senderName}</span>
               </div>
               <div className="tea-incoming-toast-msg truncate">{teaIncomingAlert.preview}</div>
@@ -999,7 +1000,7 @@ function PocketAppShell() {
             type="button"
             className="tea-incoming-toast-close"
             data-testid="tea-incoming-alert-close-btn"
-            aria-label="关闭茶会新消息提醒"
+            aria-label="关闭茶话会新消息提醒"
             onClick={dismissTeaIncomingAlert}
           >
             <X size={13} />

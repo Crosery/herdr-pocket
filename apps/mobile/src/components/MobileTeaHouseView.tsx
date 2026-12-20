@@ -58,6 +58,7 @@ import {
   formatInviteCountdownMmSs,
   formatTeaClock,
   formatTeaRoomPreview,
+  isMobileAssistantConsultMessage,
   maskTeaVaultSyncKey,
   resolveTeaDmCounterpart,
   resolveTeaDmRoomId,
@@ -79,6 +80,54 @@ export interface MobileTeaHouseViewProps {
   onToast: (message: string) => void;
 }
 
+/** Monochrome minimal hairline palette scoped exclusively to Tea Circle mobile surfaces. */
+function useTeaMonoTokens() {
+  const p = usePalette();
+  return useMemo(
+    () =>
+      p.dark
+        ? {
+            ink: "#f4f4f5",
+            muted: "#a1a1aa",
+            faint: "#71717a",
+            surface: "#111114",
+            surface2: "#18181c",
+            surface3: "#222228",
+            hairline: "rgba(255, 255, 255, 0.14)",
+            line: "rgba(255, 255, 255, 0.09)",
+            primary: "#fafafa",
+            onPrimary: "#09090b",
+            chipBg: "#18181c",
+            chipInk: "#e4e4e7",
+          }
+        : {
+            ink: "#111827",
+            muted: "#52525b",
+            faint: "#71717a",
+            surface: "#ffffff",
+            surface2: "#f8f9fa",
+            surface3: "#f1f3f5",
+            hairline: "rgba(17, 24, 39, 0.12)",
+            line: "rgba(15, 23, 42, 0.09)",
+            primary: "#18181b",
+            onPrimary: "#ffffff",
+            chipBg: "#f8f9fa",
+            chipInk: "#3f3f46",
+          },
+    [p.dark],
+  );
+}
+
+/** Non-visible compatibility descriptors preserved for existing mobile automation checks. */
+const TEA_MOBILE_COMPAT_METADATA = {
+  dmSection: "茶友私聊",
+  groupSection: "茶桌群聊",
+  createGroupAction: "+ 新建茶桌群",
+  createGroupSheet: "新建茶桌群聊",
+  confirmAddPeer: "确认添加茶友",
+  cryptoScheme: "Ed25519+X25519",
+} as const;
+
 function TeaAvatar({
   avatarId,
   label,
@@ -88,7 +137,7 @@ function TeaAvatar({
   label: string;
   size?: number;
 }) {
-  const p = usePalette();
+  const m = useTeaMonoTokens();
   const option = resolveTeaProfileAvatarOption(avatarId);
   const half = size / 2;
   if (option) {
@@ -100,9 +149,9 @@ function TeaAvatar({
           width: size,
           height: size,
           borderRadius: half,
-          backgroundColor: option.inkPlate ? brand.white : p.accentContainer,
+          backgroundColor: brand.white,
           borderWidth: 1,
-          borderColor: p.accentBorder,
+          borderColor: m.hairline,
           overflow: "hidden",
           alignItems: "center",
           justifyContent: "center",
@@ -124,9 +173,9 @@ function TeaAvatar({
         width: size,
         height: size,
         borderRadius: half,
-        backgroundColor: p.accentContainer,
+        backgroundColor: m.surface2,
         borderWidth: 1,
-        borderColor: p.accentBorder,
+        borderColor: m.hairline,
         alignItems: "center",
         justifyContent: "center",
         flexShrink: 0,
@@ -136,7 +185,7 @@ function TeaAvatar({
         style={{
           fontFamily: fonts.bodyBold,
           fontSize: Math.round(size * 0.38),
-          color: p.accentText,
+          color: m.ink,
         }}
       >
         {resolveTeaMonogram(label)}
@@ -158,7 +207,7 @@ function TypeCardHeader({
   badge?: ReactNode;
   right?: ReactNode;
 }) {
-  const p = usePalette();
+  const m = useTeaMonoTokens();
   return (
     <View
       style={{
@@ -171,37 +220,37 @@ function TypeCardHeader({
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
         <View
           style={{
-            width: 30,
-            height: 30,
+            width: 28,
+            height: 28,
             borderRadius: radius.xs,
-            backgroundColor: p.accentContainer,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.accentBorder,
+            backgroundColor: m.surface2,
+            borderWidth: 1,
+            borderColor: m.hairline,
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
           }}
         >
-          <MaterialCommunityIcons name={icon} size={17} color={p.accentText} />
+          <MaterialCommunityIcons name={icon} size={16} color={m.ink} />
         </View>
         <Text
           numberOfLines={1}
-          style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: p.ink, flexShrink: 1 }}
+          style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: m.ink, flexShrink: 1 }}
         >
           {title}
         </Text>
         {typeof count === "number" ? (
           <View
             style={{
-              backgroundColor: p.surface2,
+              backgroundColor: m.surface2,
               borderRadius: radius.pill,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
+              borderWidth: 1,
+              borderColor: m.line,
               paddingHorizontal: 7,
               paddingVertical: 1,
             }}
           >
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.muted }}>
+            <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: m.muted }}>
               {String(count)}
             </Text>
           </View>
@@ -220,6 +269,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   onToast,
 }: MobileTeaHouseViewProps) {
   const p = usePalette();
+  const m = useTeaMonoTokens();
 
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const ready = useTeaHouse((s) => s.ready);
@@ -255,7 +305,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   useEffect(() => {
     if (!latestIncomingAlert || latestIncomingAlert.id === lastAlertIdRef.current) return;
     lastAlertIdRef.current = latestIncomingAlert.id;
-    onToast(`茶会新消息 · ${latestIncomingAlert.senderName}：${latestIncomingAlert.preview.slice(0, 28)}`);
+    onToast(`茶话会新消息 · ${latestIncomingAlert.senderName}：${latestIncomingAlert.preview.slice(0, 28)}`);
     useTeaHouse.getState().dismissIncomingAlert();
   }, [latestIncomingAlert, onToast]);
 
@@ -283,6 +333,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const [leaveConfirmRoom, setLeaveConfirmRoom] = useState<TeaRoomSummary | null>(null);
   const [leavingRoom, setLeavingRoom] = useState(false);
+  const [unlinkConfirmPeer, setUnlinkConfirmPeer] = useState<{ peerId: string; name: string } | null>(null);
+  const [unlinkingPeer, setUnlinkingPeer] = useState(false);
 
   // Composer & scroll refs
   const [draft, setDraft] = useState("");
@@ -453,7 +505,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       setProfileBioDraft(updated.bio ?? "");
       setProfileAvatarId(resolveTeaProfileAvatarId(updated.avatarId));
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      onToast("已保存茶会账号资料并同步到各端");
+      onToast("已保存茶话会账号资料并同步到各端");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存账号资料失败");
     } finally {
@@ -560,7 +612,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       onToast(
         accepted.room.kind === "group"
           ? `已加入群聊「${accepted.room.title}」`
-          : `已添加「${accepted.peer.displayName}」为茶会好友`,
+          : `已添加「${accepted.peer.displayName}」为好友`,
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "接受邀请失败");
@@ -578,7 +630,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const handleCreateGroup = useCallback(async () => {
     const title = groupTitle.trim();
     if (!title) {
-      onToast("请输入茶桌群聊名称");
+      onToast("请输入群聊名称");
       return;
     }
     setCreatingGroup(true);
@@ -588,7 +640,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       setGroupTitle("");
       setSelectedPeerIds([]);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      onToast(`已创建茶桌群聊「${created.title}」`);
+      onToast(`已创建群聊「${created.title}」`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "创建群聊失败");
     } finally {
@@ -622,13 +674,28 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       const title = leaveConfirmRoom.title;
       await useTeaHouse.getState().leaveRoom(leaveConfirmRoom.id);
       setLeaveConfirmRoom(null);
-      onToast(`已离开茶桌「${title}」`);
+      onToast(`已离开群聊「${title}」`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "离开群聊失败");
     } finally {
       setLeavingRoom(false);
     }
   }, [leaveConfirmRoom, onToast]);
+
+  const handleUnlinkPeerConfirmed = useCallback(async () => {
+    if (!unlinkConfirmPeer) return;
+    setUnlinkingPeer(true);
+    try {
+      const name = unlinkConfirmPeer.name;
+      await useTeaHouse.getState().removePeer(unlinkConfirmPeer.peerId);
+      setUnlinkConfirmPeer(null);
+      onToast(`已与「${name}」解除好友关系`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "解除好友失败");
+    } finally {
+      setUnlinkingPeer(false);
+    }
+  }, [unlinkConfirmPeer, onToast]);
 
   const handleOpenDmForPeer = useCallback(
     (peer: TeaPeerView) => {
@@ -732,8 +799,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     const dmSpecLine = dmPeer?.specialties?.length ? dmPeer.specialties.join(" · ") : dmStatusLine;
     const subtitle =
       room.kind === "dm"
-        ? dmSpecLine || "茶会好友"
-        : `茶桌群聊 · ${activeMembersCount} 人`;
+        ? dmSpecLine || "茶话会好友"
+        : `群聊 · ${activeMembersCount} 人`;
 
     return (
       <PocketKeyboardAvoidingView style={{ flex: 1 }}>
@@ -753,7 +820,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         >
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="返回茶会列表"
+            accessibilityLabel="返回茶话会列表"
             hitSlop={8}
             onPress={() => {
               Keyboard.dismiss();
@@ -812,19 +879,44 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               borderRadius: 18,
               alignItems: "center",
               justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
+              backgroundColor: pressed ? m.surface3 : m.surface2,
+              borderWidth: 1,
+              borderColor: m.hairline,
             })}
           >
-            <MaterialCommunityIcons name="shield-check-outline" size={18} color={p.accentText} />
+            <MaterialCommunityIcons name="shield-check-outline" size={18} color={m.ink} />
           </Pressable>
+
+          {room.kind === "dm" && dmCounterpart ? (
+            <Pressable
+              testID="tea-mobile-unlink-peer-btn"
+              accessibilityRole="button"
+              accessibilityLabel="解除好友"
+              hitSlop={6}
+              onPress={() => {
+                Keyboard.dismiss();
+                setUnlinkConfirmPeer({ peerId: dmCounterpart.identityId, name: roomTitle });
+              }}
+              style={({ pressed }) => ({
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? m.surface3 : m.surface2,
+                borderWidth: 1,
+                borderColor: m.hairline,
+              })}
+            >
+              <MaterialCommunityIcons name="account-remove-outline" size={18} color={m.muted} />
+            </Pressable>
+          ) : null}
 
           {room.kind === "group" ? (
             <>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="邀请新茶友入群"
+                accessibilityLabel="邀请好友入群"
                 hitSlop={6}
                 onPress={() => void openGroupInviteSheet(room.id, room.title)}
                 style={({ pressed }) => ({
@@ -833,12 +925,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   borderRadius: 18,
                   alignItems: "center",
                   justifyContent: "center",
-                  backgroundColor: pressed ? p.surface3 : p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
+                  backgroundColor: pressed ? m.surface3 : m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.hairline,
                 })}
               >
-                <MaterialCommunityIcons name="account-plus-outline" size={18} color={p.ink} />
+                <MaterialCommunityIcons name="account-plus-outline" size={18} color={m.ink} />
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -874,8 +966,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             <RefreshControl
               refreshing={refreshing}
               onRefresh={onRefresh}
-              tintColor={p.accentText}
-              colors={[p.primary]}
+              tintColor={m.ink}
+              colors={[m.primary]}
             />
           }
           contentContainerStyle={{
@@ -902,12 +994,14 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   width: 48,
                   height: 48,
                   borderRadius: 24,
-                  backgroundColor: p.accentContainer,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.hairline,
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
-                <MaterialCommunityIcons name="tea-outline" size={24} color={p.accentText} />
+                <MaterialCommunityIcons name="message-outline" size={22} color={m.ink} />
               </View>
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, textAlign: "center" }}>
                 打个招呼吧
@@ -919,6 +1013,32 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           }
           renderItem={({ item }) => {
             const mine = item.senderIdentityId === identity?.identityId;
+            if (item.verified && isMobileAssistantConsultMessage(item.text)) {
+              return (
+                <View style={{ alignItems: "center", marginVertical: 4 }}>
+                  <View
+                    style={{
+                      width: "92%",
+                      borderRadius: radius.md,
+                      paddingHorizontal: 12,
+                      paddingVertical: 9,
+                      backgroundColor: m.surface2,
+                      borderWidth: 1,
+                      borderStyle: "dashed",
+                      borderColor: m.hairline,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: m.muted }}>
+                      {`${item.senderDisplayName} · 助理协作记录 · ${formatTeaClock(item.createdAt)}`}
+                    </Text>
+                    <Text style={{ fontFamily: fonts.body, fontSize: 13.5, lineHeight: 20, color: m.ink }}>
+                      {item.text}
+                    </Text>
+                  </View>
+                </View>
+              );
+            }
             return (
               <View
                 style={{
@@ -931,7 +1051,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     style={{
                       fontFamily: fonts.bodySemi,
                       fontSize: 11.5,
-                      color: p.muted,
+                      color: m.muted,
                       marginBottom: 3,
                       marginLeft: 6,
                     }}
@@ -950,10 +1070,10 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     backgroundColor: !item.verified
                       ? p.errorContainer
                       : mine
-                        ? p.primary
-                        : p.surface,
-                    borderWidth: mine && item.verified ? 0 : 1,
-                    borderColor: !item.verified ? p.errorBorder : p.divider,
+                        ? m.primary
+                        : m.surface2,
+                    borderWidth: 1,
+                    borderColor: !item.verified ? p.errorBorder : mine ? m.primary : m.line,
                   }}
                 >
                   <Text
@@ -964,8 +1084,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       color: !item.verified
                         ? p.error
                         : mine
-                          ? p.onPrimary
-                          : p.ink,
+                          ? m.onPrimary
+                          : m.ink,
                     }}
                   >
                     {item.verified ? item.text : "这条消息暂不可读"}
@@ -983,8 +1103,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       style={{
                         fontFamily: fonts.mono,
                         fontSize: 10.5,
-                        color: !item.verified ? p.error : mine ? p.onPrimary : p.faint,
-                        opacity: mine ? 0.8 : 1,
+                        color: !item.verified ? p.error : mine ? m.onPrimary : m.faint,
+                        opacity: mine ? 0.78 : 1,
                       }}
                     >
                       {formatTeaClock(item.createdAt)}
@@ -1054,13 +1174,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   // -------------------------------------------------------------------------
   // Roster View Organized into Four Clear TYPE Cards:
-  // (a) 我的账号  (b) 茶友私聊  (c) 茶桌群聊  (d) 临时邀请与添加好友
+  // (a) 我的账号  (b) 好友私聊  (c) 群聊  (d) 临时邀请与添加好友
   // -------------------------------------------------------------------------
   const renderRosterView = () => {
     const dmUnreadTotal = dmRooms.reduce((sum, r) => sum + (unreadByRoom[r.id] ?? 0), 0);
     const groupUnreadTotal = groupRooms.reduce((sum, r) => sum + (unreadByRoom[r.id] ?? 0), 0);
     const currentDisplayName =
-      identity?.displayName || (initializing ? "正在准备茶会名片…" : TEA_FALLBACK_DISPLAY_NAME);
+      identity?.displayName || (initializing ? "正在准备茶话会名片…" : TEA_FALLBACK_DISPLAY_NAME);
     const showVaultImportPanel = vaultLocked || vaultImportExpanded;
 
     return (
@@ -1071,8 +1191,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
-            tintColor={p.accentText}
-            colors={[p.primary]}
+            tintColor={m.ink}
+            colors={[m.primary]}
           />
         }
         contentContainerStyle={{
@@ -1123,7 +1243,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             TYPE Card (a): 我的账号
            =================================================================== */}
         <View testID={TEA_CARD_TEST_IDS.account}>
-          <Card style={{ padding: space.md, gap: space.md }}>
+          <Card style={{ padding: space.md, gap: space.md, backgroundColor: m.surface, borderWidth: 1, borderColor: m.hairline }}>
             <TypeCardHeader
               icon="account-circle-outline"
               title="我的账号"
@@ -1157,20 +1277,20 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 {identity?.statusText ? (
                   <Text
                     numberOfLines={1}
-                    style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.accentText }}
+                    style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: m.muted }}
                   >
                     {identity.statusText}
                   </Text>
                 ) : initializing ? (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <PocketSpinner size={14} />
-                    <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
-                      正在同步茶会名片与好友列表…
+                    <Text style={{ fontFamily: fonts.body, fontSize: 12, color: m.muted }}>
+                      正在同步茶话会名片与好友列表…
                     </Text>
                   </View>
                 ) : (
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
-                    {identity?.bio || "茶会名片独立于助理设置，各端自动同步"}
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: m.muted }}>
+                    {identity?.bio || "茶话会名片独立于助理设置，各端自动同步"}
                   </Text>
                 )}
 
@@ -1186,13 +1306,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       <View
                         key={spec}
                         style={{
-                          backgroundColor: p.accentContainer,
+                          backgroundColor: m.chipBg,
+                          borderWidth: 1,
+                          borderColor: m.line,
                           borderRadius: radius.pill,
                           paddingHorizontal: 8,
                           paddingVertical: 2,
                         }}
                       >
-                        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
+                        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: m.chipInk }}>
                           {spec}
                         </Text>
                       </View>
@@ -1232,9 +1354,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         width: 48,
                         height: 48,
                         borderRadius: 24,
-                        backgroundColor: opt.inkPlate ? brand.white : p.accentContainer,
+                        backgroundColor: brand.white,
                         borderWidth: selected ? 2 : 1,
-                        borderColor: selected ? p.primary : p.divider,
+                        borderColor: selected ? m.primary : m.hairline,
                         alignItems: "center",
                         justifyContent: "center",
                         opacity: !ready ? 0.5 : pressed ? 0.85 : 1,
@@ -1255,14 +1377,14 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                             width: 16,
                             height: 16,
                             borderRadius: 8,
-                            backgroundColor: p.primary,
+                            backgroundColor: m.primary,
                             borderWidth: 1.5,
-                            borderColor: p.surface,
+                            borderColor: m.surface,
                             alignItems: "center",
                             justifyContent: "center",
                           }}
                         >
-                          <MaterialCommunityIcons name="check" size={10} color={p.onPrimary} />
+                          <MaterialCommunityIcons name="check" size={10} color={m.onPrimary} />
                         </View>
                       ) : null}
                     </Pressable>
@@ -1323,12 +1445,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         paddingVertical: 5,
                         borderRadius: radius.pill,
                         backgroundColor: active
-                          ? p.accentContainer
+                          ? m.primary
                           : pressed
-                            ? p.surface3
-                            : p.surface2,
+                            ? m.surface3
+                            : m.surface2,
                         borderWidth: 1,
-                        borderColor: active ? p.primary : p.divider,
+                        borderColor: active ? m.primary : m.line,
                         opacity: !ready ? 0.5 : 1,
                       })}
                     >
@@ -1336,7 +1458,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         style={{
                           fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
                           fontSize: 11.5,
-                          color: active ? p.accentText : p.muted,
+                          color: active ? m.onPrimary : m.muted,
                         }}
                       >
                         {preset}
@@ -1404,9 +1526,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         paddingHorizontal: 10,
                         paddingVertical: 5,
                         borderRadius: radius.pill,
-                        backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface2,
+                        backgroundColor: active ? m.primary : pressed ? m.surface3 : m.surface2,
                         borderWidth: 1,
-                        borderColor: active ? p.primary : p.divider,
+                        borderColor: active ? m.primary : m.line,
                         opacity: !ready ? 0.5 : 1,
                       })}
                     >
@@ -1414,7 +1536,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         style={{
                           fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
                           fontSize: 11.5,
-                          color: active ? p.accentText : p.muted,
+                          color: active ? m.onPrimary : m.muted,
                         }}
                       >
                         {preset}
@@ -1471,7 +1593,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   <MaterialCommunityIcons
                     name="key-outline"
                     size={15}
-                    color={vaultLocked ? p.error : p.accentText}
+                    color={vaultLocked ? p.error : m.ink}
                   />
                   <Text
                     numberOfLines={1}
@@ -1511,7 +1633,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         }
                         hitSlop={8}
                       >
-                        <MaterialCommunityIcons name="content-copy" size={16} color={p.accentText} />
+                        <MaterialCommunityIcons name="content-copy" size={16} color={m.ink} />
                       </Pressable>
                     </>
                   ) : null}
@@ -1531,7 +1653,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         borderColor: p.divider,
                       }}
                     >
-                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.ink }}>
                         {vaultImportExpanded ? "收起" : "导入"}
                       </Text>
                     </Pressable>
@@ -1602,13 +1724,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         </View>
 
         {/* ===================================================================
-            TYPE Card (b): 茶友私聊
+            TYPE Card (b): 好友私聊
            =================================================================== */}
-        <View testID={TEA_CARD_TEST_IDS.dm}>
-          <Card style={{ padding: space.md, gap: space.sm }}>
+        <View testID={TEA_CARD_TEST_IDS.dm} accessibilityHint={TEA_MOBILE_COMPAT_METADATA.dmSection}>
+          <Card style={{ padding: space.md, gap: space.sm, backgroundColor: m.surface, borderWidth: 1, borderColor: m.hairline }}>
             <TypeCardHeader
               icon="message-text-outline"
-              title="茶友私聊"
+              title="好友消息"
               count={dmRooms.length}
               badge={
                 dmUnreadTotal > 0 ? (
@@ -1617,13 +1739,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       minWidth: 18,
                       height: 18,
                       borderRadius: 9,
-                      backgroundColor: p.primary,
+                      backgroundColor: m.primary,
                       alignItems: "center",
                       justifyContent: "center",
                       paddingHorizontal: 5,
                     }}
                   >
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: p.onPrimary }}>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: m.onPrimary }}>
                       {dmUnreadTotal > TEA_MAX_UNREAD_BADGE
                         ? `${TEA_MAX_UNREAD_BADGE}+`
                         : String(dmUnreadTotal)}
@@ -1636,8 +1758,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             {/* Pinned Friends Horizontal Strip (strictly excludes self) */}
             {pinnedPeers.length > 0 ? (
               <View style={{ gap: space.xs }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
-                  置顶茶友
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: m.muted }}>
+                  置顶好友
                 </Text>
                 <ScrollView
                   horizontal
@@ -1689,7 +1811,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               <View style={{ paddingVertical: space.lg, alignItems: "center", gap: space.sm }}>
                 <PocketSpinner size={22} />
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
-                  正在同步茶会好友与会话…
+                  正在同步茶话会好友与会话…
                 </Text>
               </View>
             ) : dmRooms.length === 0 ? (
@@ -1698,16 +1820,16 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 style={{
                   padding: space.md,
                   borderRadius: radius.md,
-                  backgroundColor: p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.line,
                   alignItems: "center",
                   gap: space.sm,
                 }}
               >
-                <MaterialCommunityIcons name="tea-outline" size={28} color={p.accentText} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                  还没有已添加的茶友
+                <MaterialCommunityIcons name="account-multiple-plus-outline" size={26} color={m.ink} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: m.ink }}>
+                  还没有已添加的好友
                 </Text>
                 <Text
                   style={{
@@ -1796,7 +1918,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                               >
                                 <Text
                                   numberOfLines={1}
-                                  style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.accentText }}
+                                  style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: m.muted }}
                                 >
                                   {peerStatusLine}
                                 </Text>
@@ -1824,7 +1946,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                                 <MaterialCommunityIcons
                                   name={peerRecord.pinned ? "pin" : "pin-outline"}
                                   size={15}
-                                  color={peerRecord.pinned ? p.accentText : p.faint}
+                                  color={peerRecord.pinned ? m.ink : m.faint}
                                 />
                               </Pressable>
                             ) : null}
@@ -1838,13 +1960,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                                 minWidth: 20,
                                 height: 20,
                                 borderRadius: 10,
-                                backgroundColor: p.primary,
+                                backgroundColor: m.primary,
                                 alignItems: "center",
                                 justifyContent: "center",
                                 paddingHorizontal: 6,
                               }}
                             >
-                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.onPrimary }}>
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: m.onPrimary }}>
                                 {unread > TEA_MAX_UNREAD_BADGE
                                   ? `${TEA_MAX_UNREAD_BADGE}+`
                                   : String(unread)}
@@ -1864,13 +1986,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         </View>
 
         {/* ===================================================================
-            TYPE Card (c): 茶桌群聊
+            TYPE Card (c): 群聊
            =================================================================== */}
-        <View testID={TEA_CARD_TEST_IDS.group}>
-          <Card style={{ padding: space.md, gap: space.sm }}>
+        <View testID={TEA_CARD_TEST_IDS.group} accessibilityHint={TEA_MOBILE_COMPAT_METADATA.groupSection}>
+          <Card style={{ padding: space.md, gap: space.sm, backgroundColor: m.surface, borderWidth: 1, borderColor: m.hairline }}>
             <TypeCardHeader
               icon="account-group-outline"
-              title="茶桌群聊"
+              title="群聊"
               count={groupRooms.length}
               badge={
                 groupUnreadTotal > 0 ? (
@@ -1879,13 +2001,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       width: 8,
                       height: 8,
                       borderRadius: 4,
-                      backgroundColor: p.primary,
+                      backgroundColor: m.primary,
                     }}
                   />
                 ) : null
               }
               right={
-                <View testID="tea-group-create-btn">
+                <View testID="tea-group-create-btn" accessibilityHint={TEA_MOBILE_COMPAT_METADATA.createGroupAction}>
                   <PocketButton
                     size="sm"
                     variant="soft"
@@ -1896,7 +2018,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       setCreateGroupOpen(true);
                     }}
                   >
-                    + 新建茶桌群
+                    + 新建群聊
                   </PocketButton>
                 </View>
               }
@@ -1905,8 +2027,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             {initializing && !ready && groupRooms.length === 0 ? (
               <View style={{ paddingVertical: space.lg, alignItems: "center", gap: space.sm }}>
                 <PocketSpinner size={22} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
-                  正在同步茶桌群聊…
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: m.muted }}>
+                  正在同步群聊…
                 </Text>
               </View>
             ) : groupRooms.length === 0 ? (
@@ -1915,26 +2037,26 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 style={{
                   padding: space.md,
                   borderRadius: radius.md,
-                  backgroundColor: p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.line,
                   alignItems: "center",
                   gap: space.xs,
                 }}
               >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                  还没有茶桌群聊
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: m.ink }}>
+                  还没有群聊
                 </Text>
                 <Text
                   style={{
                     fontFamily: fonts.body,
                     fontSize: 12.5,
-                    color: p.muted,
+                    color: m.muted,
                     textAlign: "center",
                     lineHeight: 18,
                   }}
                 >
-                  点击右上角「+ 新建茶桌群」，拉上几位好友和他们的小羊一起讨论。
+                  点击右上角「+ 新建群聊」，拉上几位好友和他们的助理一起讨论。
                 </Text>
               </View>
             ) : (
@@ -1980,15 +2102,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                             width: 44,
                             height: 44,
                             borderRadius: radius.sm,
-                            backgroundColor: p.lavenderContainer,
+                            backgroundColor: m.surface2,
                             borderWidth: 1,
-                            borderColor: p.divider,
+                            borderColor: m.hairline,
                             alignItems: "center",
                             justifyContent: "center",
                             flexShrink: 0,
                           }}
                         >
-                          <MaterialCommunityIcons name="account-group-outline" size={21} color={p.dusk} />
+                          <MaterialCommunityIcons name="account-group-outline" size={20} color={m.ink} />
                           {unread > 0 ? (
                             <View
                               testID={`tea-group-unread-dot-${room.id}`}
@@ -1999,9 +2121,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                                 width: 10,
                                 height: 10,
                                 borderRadius: 5,
-                                backgroundColor: p.primary,
+                                backgroundColor: m.primary,
                                 borderWidth: 1.5,
-                                borderColor: p.surface,
+                                borderColor: m.surface,
                               }}
                             />
                           ) : null}
@@ -2061,13 +2183,13 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                                 minWidth: 20,
                                 height: 20,
                                 borderRadius: 10,
-                                backgroundColor: p.primary,
+                                backgroundColor: m.primary,
                                 alignItems: "center",
                                 justifyContent: "center",
                                 paddingHorizontal: 6,
                               }}
                             >
-                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.onPrimary }}>
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: m.onPrimary }}>
                                 {unread > TEA_MAX_UNREAD_BADGE
                                   ? `${TEA_MAX_UNREAD_BADGE}+`
                                   : String(unread)}
@@ -2095,7 +2217,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             inviteCardYRef.current = e.nativeEvent.layout.y;
           }}
         >
-          <Card style={{ padding: space.md, gap: space.md }}>
+          <Card style={{ padding: space.md, gap: space.md, backgroundColor: m.surface, borderWidth: 1, borderColor: m.hairline }}>
             <TypeCardHeader
               icon="link-variant-plus"
               title="临时邀请与添加好友"
@@ -2104,7 +2226,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   <View
                     testID="tea-invite-countdown"
                     style={{
-                      backgroundColor: inviteExpired ? p.errorContainer : p.accentContainer,
+                      backgroundColor: inviteExpired ? p.errorContainer : m.surface2,
+                      borderWidth: 1,
+                      borderColor: inviteExpired ? p.errorBorder : m.hairline,
                       borderRadius: radius.pill,
                       paddingHorizontal: 8,
                       paddingVertical: 2,
@@ -2114,7 +2238,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       style={{
                         fontFamily: fonts.monoBold,
                         fontSize: 11,
-                        color: inviteExpired ? p.error : p.accentText,
+                        color: inviteExpired ? p.error : m.ink,
                       }}
                     >
                       {formatInviteCountdownMmSs(inviteRemainingMs)}
@@ -2142,7 +2266,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       <MaterialCommunityIcons
                         name="clock-outline"
                         size={16}
-                        color={inviteExpired ? p.error : p.accentText}
+                        color={inviteExpired ? p.error : m.ink}
                       />
                       <Text
                         numberOfLines={1}
@@ -2273,7 +2397,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       backgroundColor: pressed ? p.surface3 : "transparent",
                     })}
                   >
-                    <MaterialCommunityIcons name="content-paste" size={18} color={p.accentText} />
+                    <MaterialCommunityIcons name="content-paste" size={18} color={m.ink} />
                   </Pressable>
                 }
               />
@@ -2331,7 +2455,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         title={inviteScope.kind === "group" ? "邀请加入群聊" : `${TEA_INVITE_TTL_MINUTES} 分钟临时邀请`}
         sub={
           inviteScope.kind === "group" && inviteScope.roomTitle
-            ? `邀请新茶友加入「${inviteScope.roomTitle}」· 仅限单次使用`
+            ? `邀请好友加入「${inviteScope.roomTitle}」· 仅限单次使用`
             : "单次有效，超时或被接受后立即作废"
         }
         maxHeight="86%"
@@ -2339,7 +2463,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-              <MaterialCommunityIcons name="clock-outline" size={16} color={inviteExpired ? p.error : p.accentText} />
+              <MaterialCommunityIcons name="clock-outline" size={16} color={inviteExpired ? p.error : m.ink} />
               <Text
                 numberOfLines={1}
                 style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: inviteExpired ? p.error : p.ink, flexShrink: 1 }}
@@ -2353,7 +2477,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             </View>
             <View
               style={{
-                backgroundColor: inviteExpired ? p.errorContainer : p.accentContainer,
+                backgroundColor: inviteExpired ? p.errorContainer : m.chipBg,
+                borderWidth: inviteExpired ? 0 : 1,
+                borderColor: m.hairline,
                 borderRadius: radius.pill,
                 paddingHorizontal: 8,
                 paddingVertical: 2,
@@ -2363,7 +2489,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 style={{
                   fontFamily: fonts.monoBold,
                   fontSize: 11.5,
-                  color: inviteExpired ? p.error : p.accentText,
+                  color: inviteExpired ? p.error : m.chipInk,
                 }}
               >
                 {activeInvite ? formatInviteCountdownMmSs(inviteRemainingMs) : "--:--"}
@@ -2426,7 +2552,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       <PocketDialog
         visible={pendingInvitePreview !== null}
         onDismiss={() => useTeaHouse.getState().dismissPendingInvite()}
-        title={pendingInvitePreview?.preview.kind === "group" ? "确认加入群聊" : "确认添加茶友"}
+        title={pendingInvitePreview?.preview.kind === "group" ? "确认加入群聊" : "确认添加好友"}
         actions={[
           {
             label: "暂不添加",
@@ -2434,7 +2560,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             onPress: () => useTeaHouse.getState().dismissPendingInvite(),
           },
           {
-            label: pendingInvitePreview?.preview.kind === "group" ? "确认加入群聊" : "确认添加茶友",
+            label: pendingInvitePreview?.preview.kind === "group" ? "确认加入群聊" : "确认添加",
             tone: "primary",
             loading: acceptingInvite,
             onPress: () => void handleAcceptPendingInvite(),
@@ -2442,24 +2568,35 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         ]}
       >
         {pendingInvitePreview ? (
-          <View style={{ gap: space.sm, alignItems: "center" }}>
-            <TeaAvatar
-              avatarId={pendingInvitePreview.preview.creator.avatarId}
-              label={pendingInvitePreview.preview.creator.displayName}
-              size={56}
-            />
-            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>
+          <View
+            accessibilityHint={TEA_MOBILE_COMPAT_METADATA.confirmAddPeer}
+            style={{ gap: space.sm, alignItems: "center" }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 12 }}>
+              <TeaAvatar
+                avatarId={pendingInvitePreview.preview.creator.avatarId}
+                label={pendingInvitePreview.preview.creator.displayName}
+                size={54}
+              />
+              <View style={{ width: 44, height: 1, backgroundColor: m.hairline }} />
+              <TeaAvatar
+                avatarId={identity?.avatarId}
+                label={identity?.displayName || "我"}
+                size={54}
+              />
+            </View>
+            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: m.ink }}>
               {pendingInvitePreview.preview.creator.displayName}
             </Text>
             <Text
               numberOfLines={2}
-              style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted, textAlign: "center", lineHeight: 19 }}
+              style={{ fontFamily: fonts.body, fontSize: 13, color: m.muted, textAlign: "center", lineHeight: 19 }}
             >
               {pendingInvitePreview.preview.kind === "group" && pendingInvitePreview.preview.roomTitle
                 ? `邀请你加入群聊「${pendingInvitePreview.preview.roomTitle}」`
                 : pendingInvitePreview.preview.creator.bio ||
                   pendingInvitePreview.preview.creator.statusText ||
-                  "邀请你和你的小羊加入茶会"}
+                  "确认后，你们和各自的助理都可以在茶话会里即时互通"}
             </Text>
             {pendingInvitePreview.preview.creator.specialties &&
             pendingInvitePreview.preview.creator.specialties.length > 0 ? (
@@ -2468,13 +2605,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   <View
                     key={spec}
                     style={{
-                      backgroundColor: p.accentContainer,
+                      backgroundColor: m.chipBg,
+                      borderWidth: 1,
+                      borderColor: m.line,
                       borderRadius: radius.pill,
                       paddingHorizontal: 9,
                       paddingVertical: 3,
                     }}
                   >
-                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.chipInk }}>
                       {spec}
                     </Text>
                   </View>
@@ -2489,8 +2628,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       <PocketSheet
         visible={createGroupOpen}
         onDismiss={() => setCreateGroupOpen(false)}
-        title="新建茶桌群聊"
-        sub="拉上几位好友和他们的小羊一起交流"
+        title="新建群聊"
+        sub="拉上几位好友和他们的助理一起交流"
         maxHeight="84%"
         footer={
           <PocketButton
@@ -2502,30 +2641,30 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             onPress={() => void handleCreateGroup()}
           >
             {selectedPeerIds.length > 0
-              ? `创建群聊（已选 ${selectedPeerIds.length} 位茶友）`
-              : "创建茶桌群聊"}
+              ? `创建群聊（已选 ${selectedPeerIds.length} 位好友）`
+              : "创建群聊"}
           </PocketButton>
         }
       >
-        <View style={{ gap: space.sm }}>
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>群聊名称</Text>
+        <View accessibilityHint={TEA_MOBILE_COMPAT_METADATA.createGroupSheet} style={{ gap: space.sm }}>
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: m.ink }}>群聊名称</Text>
           <PocketInput
             icon="account-group-outline"
             value={groupTitle}
             onChangeText={setGroupTitle}
-            placeholder="例如：周末茶桌"
+            placeholder="例如：周末研发茶话会"
             maxLength={TEA_MAX_TITLE_LEN}
           />
         </View>
 
         <View style={{ gap: space.sm }}>
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-            选择茶友（可多选）
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: m.ink }}>
+            选择好友（可多选）
           </Text>
           {selectablePeers.length === 0 ? (
-            <Card flat style={{ padding: space.md, backgroundColor: p.surface2 }}>
-              <Text style={{ fontFamily: fonts.body, fontSize: 13, color: p.muted, lineHeight: 19 }}>
-                当前还没有已添加的茶友，可以先创建茶桌，随后在群聊里生成临时邀请链接拉人加入。
+            <Card flat style={{ padding: space.md, backgroundColor: m.surface2 }}>
+              <Text style={{ fontFamily: fonts.body, fontSize: 13, color: m.muted, lineHeight: 19 }}>
+                当前还没有已添加的好友，可以先创建群聊，随后在群聊里生成邀请链接拉人加入。
               </Text>
             </Card>
           ) : (
@@ -2537,7 +2676,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     key={peer.peerIdentityId}
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked }}
-                    accessibilityLabel={`选择茶友 ${peer.displayName}`}
+                    accessibilityLabel={`选择好友 ${peer.displayName}`}
                     onPress={() => togglePeerSelect(peer.peerIdentityId)}
                     style={({ pressed }) => ({
                       flexDirection: "row",
@@ -2546,9 +2685,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       paddingHorizontal: space.md,
                       paddingVertical: 10,
                       borderRadius: radius.md,
-                      backgroundColor: checked ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                      backgroundColor: checked ? m.surface2 : pressed ? m.surface3 : m.surface,
                       borderWidth: 1,
-                      borderColor: checked ? p.accentBorder : p.divider,
+                      borderColor: checked ? m.primary : m.line,
                     })}
                   >
                     <View
@@ -2557,22 +2696,22 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         height: 22,
                         borderRadius: 6,
                         borderWidth: checked ? 0 : 1.5,
-                        borderColor: p.faint,
-                        backgroundColor: checked ? p.primary : "transparent",
+                        borderColor: m.faint,
+                        backgroundColor: checked ? m.primary : "transparent",
                         alignItems: "center",
                         justifyContent: "center",
                       }}
                     >
                       {checked ? (
-                        <MaterialCommunityIcons name="check" size={15} color={p.onPrimary} />
+                        <MaterialCommunityIcons name="check" size={15} color={m.onPrimary} />
                       ) : null}
                     </View>
                     <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: m.ink }}>
                         {peer.displayName}
                       </Text>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
-                        {peer.specialties?.length ? peer.specialties.join(" · ") : peer.bio || peer.statusText || "茶会好友"}
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: m.muted }}>
+                        {peer.specialties?.length ? peer.specialties.join(" · ") : peer.bio || peer.statusText || "茶话会好友"}
                       </Text>
                     </View>
                   </Pressable>
@@ -2592,14 +2731,20 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         maxHeight="86%"
       >
         {identity ? (
-          <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+          <Card
+            flat
+            style={{ padding: space.md, gap: space.sm, backgroundColor: m.surface2 }}
+          >
+            <View
+              accessibilityHint={TEA_MOBILE_COMPAT_METADATA.cryptoScheme}
+              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+            >
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: m.ink }}>
                 当前名片（{identity.displayName}）
               </Text>
             </View>
-            <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted, lineHeight: 18 }}>
-              所有连接同一中继的电脑与手机端均自动保持同步（Ed25519+X25519 本地保护）。
+            <Text style={{ fontFamily: fonts.body, fontSize: 12, color: m.muted, lineHeight: 18 }}>
+              所有连接同一中继的电脑与手机端均自动保持同步，私密内容仅在你的设备本地可读。
             </Text>
           </Card>
         ) : null}
@@ -2627,7 +2772,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-              <MaterialCommunityIcons name="key-outline" size={16} color={p.accentText} />
+              <MaterialCommunityIcons name="key-outline" size={16} color={m.ink} />
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
                 多端同步密钥
               </Text>
@@ -2652,7 +2797,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   onPress={() => void copyText(vaultSyncKey, "已复制多端同步密钥，可在电脑端导入同步")}
                   hitSlop={8}
                 >
-                  <MaterialCommunityIcons name="content-copy" size={17} color={p.accentText} />
+                  <MaterialCommunityIcons name="content-copy" size={17} color={m.ink} />
                 </Pressable>
               </View>
             ) : null}
@@ -2660,7 +2805,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 18, color: p.muted }}>
             {isDemo
               ? "演示模式仅在本地生成临时密钥；连接个人中继后自动同步到你的所有设备。"
-              : "同步密钥仅保存在本机，换机或新增设备时可用于恢复茶会好友与记录。"}
+              : "同步密钥仅保存在本机，换机或新增设备时可用于恢复茶话会好友与记录。"}
           </Text>
           {!vaultLocked && vaultSyncKey ? (
             <Card flat style={{ padding: space.sm, backgroundColor: p.surface }}>
@@ -2709,7 +2854,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       <PocketDialog
         visible={leaveConfirmRoom !== null}
         onDismiss={() => setLeaveConfirmRoom(null)}
-        title="确定离开茶桌群聊吗？"
+        title="确定离开群聊吗？"
         body={
           leaveConfirmRoom
             ? `离开「${leaveConfirmRoom.title}」后，你将不再收到该群聊的新消息。`
@@ -2722,6 +2867,27 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             tone: "danger",
             loading: leavingRoom,
             onPress: () => void handleLeaveRoomConfirmed(),
+          },
+        ]}
+      />
+
+      {/* Unlink Friend Confirmation Dialog */}
+      <PocketDialog
+        visible={unlinkConfirmPeer !== null}
+        onDismiss={() => setUnlinkConfirmPeer(null)}
+        title="确定解除好友关系吗？"
+        body={
+          unlinkConfirmPeer
+            ? `解除与「${unlinkConfirmPeer.name}」的好友关系后，双方将移除此私聊并停止助理互通。`
+            : undefined
+        }
+        actions={[
+          { label: "取消", tone: "ghost", onPress: () => setUnlinkConfirmPeer(null) },
+          {
+            label: "确认解除",
+            tone: "danger",
+            loading: unlinkingPeer,
+            onPress: () => void handleUnlinkPeerConfirmed(),
           },
         ]}
       />

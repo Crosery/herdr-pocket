@@ -1,20 +1,54 @@
 /* ==========================================================================
-   Tea House (Experimental Multi-Device E2EE Social Network)
-   Scoped strictly to Tea House surfaces & the opt-in 4-tab switcher / side card.
-   Zero impact when teaHouseEnabled is OFF. Zero parent-selector pseudo-classes.
+   Tea Circle — Monochrome Minimal Hairline Design System
+   Scoped strictly to Tea Circle surfaces & the opt-in 4-tab switcher / side card.
+   Zero impact when teaHouseEnabled is OFF. Zero parent-selector pseudo-classes. Zero pink gradients.
    ========================================================================== */
 
 :root,
 :root[data-theme="light"] {
-  --tea-rose: #db2777;
-  --tea-rose-soft: #fdf2f8;
-  --tea-rose-line: rgba(219, 39, 119, 0.22);
+  --tea-ink: #111827;
+  --tea-muted: #52525b;
+  --tea-faint: #71717a;
+  --tea-surface: #ffffff;
+  --tea-surface-2: #f8f9fa;
+  --tea-surface-3: #f1f3f5;
+  --tea-hairline: rgba(17, 24, 39, 0.12);
+  --tea-line: rgba(15, 23, 42, 0.09);
+  --tea-line-strong: rgba(15, 23, 42, 0.18);
+  --tea-mono-primary: #18181b;
+  --tea-mono-primary-hover: #27272a;
+  --tea-mono-on-primary: #ffffff;
+  --tea-pulse-ring: rgba(24, 24, 27, 0.18);
+  --tea-pulse-glow: rgba(24, 24, 27, 0.08);
+  --tea-grid-dot: rgba(17, 24, 39, 0.06);
+  --tea-online: #16a34a;
+  --tea-online-text: #15803d;
+  --tea-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --tea-shadow-md: 0 10px 30px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --tea-shadow-lg: 0 22px 56px rgba(15, 23, 42, 0.12), 0 4px 14px rgba(15, 23, 42, 0.05);
 }
 
 :root[data-theme="dark"] {
-  --tea-rose: #f472b6;
-  --tea-rose-soft: rgba(244, 114, 182, 0.14);
-  --tea-rose-line: rgba(244, 114, 182, 0.28);
+  --tea-ink: #f4f4f5;
+  --tea-muted: #a1a1aa;
+  --tea-faint: #71717a;
+  --tea-surface: #111114;
+  --tea-surface-2: #18181c;
+  --tea-surface-3: #222228;
+  --tea-hairline: rgba(255, 255, 255, 0.12);
+  --tea-line: rgba(255, 255, 255, 0.08);
+  --tea-line-strong: rgba(255, 255, 255, 0.16);
+  --tea-mono-primary: #fafafa;
+  --tea-mono-primary-hover: #e4e4e7;
+  --tea-mono-on-primary: #09090b;
+  --tea-pulse-ring: rgba(250, 250, 250, 0.24);
+  --tea-pulse-glow: rgba(250, 250, 250, 0.10);
+  --tea-grid-dot: rgba(255, 255, 255, 0.06);
+  --tea-online: #4ade80;
+  --tea-online-text: #86efac;
+  --tea-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --tea-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --tea-shadow-lg: 0 26px 68px rgba(0, 0, 0, 0.65);
 }
 
 /* 4-Tab Liquid Glass Switcher modifier (applied ONLY when teaHouseEnabled === true) */
@@ -37,8 +71,8 @@
   height: 15px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--tea-rose);
-  color: #ffffff;
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
   font-size: 10px;
   font-weight: 700;
   display: inline-grid;
@@ -46,18 +80,175 @@
   line-height: 1;
 }
 
-@keyframes teaBreathe {
+/* ==========================================================================
+   Motion Keyframes (Strictly Frozen on Reduced Motion / Blur / Idle)
+   ========================================================================== */
+
+@keyframes teaOrbitSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes teaOrbitSpinRev {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes teaAvatarPulse {
   0%,
   100% {
-    transform: translateY(0) scale(1);
+    box-shadow: 0 0 0 0 var(--tea-pulse-ring), 0 0 18px var(--tea-pulse-glow);
   }
   50% {
-    transform: translateY(-2px) scale(1.012);
+    box-shadow: 0 0 0 8px transparent, 0 0 28px var(--tea-pulse-ring);
+  }
+}
+
+@keyframes teaAvatarFlash {
+  0% {
+    box-shadow: 0 0 0 0 var(--tea-ink);
+    transform: scale(1);
+  }
+  45% {
+    box-shadow: 0 0 0 13px transparent;
+    transform: scale(1.06);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    transform: scale(1);
+  }
+}
+
+@keyframes teaSignalFlow {
+  0% {
+    left: -35%;
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.9;
+  }
+  75% {
+    opacity: 0.9;
+  }
+  100% {
+    left: 105%;
+    opacity: 0;
+  }
+}
+
+@keyframes teaCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Zero idle CPU/GPU wakeups when blurred, hidden, calm, idle, or reduced-motion */
+html[data-app-focused="false"] .tea-orbit-ring,
+html[data-app-focused="false"] .tea-av-pulse,
+html[data-app-focused="false"] .tea-av-btn,
+html[data-app-focused="false"] .tea-bridge-line::after,
+html[data-app-focused="false"] .tea-friend-beam-line::after,
+html[data-app-focused="false"] .tea-friend-card,
+:root[data-app-focused="false"] .tea-orbit-ring,
+:root[data-app-focused="false"] .tea-av-pulse,
+:root[data-app-focused="false"] .tea-av-btn,
+:root[data-app-focused="false"] .tea-bridge-line::after,
+:root[data-app-focused="false"] .tea-friend-beam-line::after,
+:root[data-app-focused="false"] .tea-friend-card,
+:root[data-window-hidden="1"] .tea-orbit-ring,
+:root[data-window-hidden="1"] .tea-av-pulse,
+:root[data-window-hidden="1"] .tea-av-btn,
+:root[data-window-hidden="1"] .tea-bridge-line::after,
+:root[data-window-hidden="1"] .tea-friend-beam-line::after,
+:root[data-window-hidden="1"] .tea-friend-card,
+:root[data-window-idle="1"] .tea-orbit-ring,
+:root[data-window-idle="1"] .tea-av-pulse,
+:root[data-window-idle="1"] .tea-av-btn,
+:root[data-window-idle="1"] .tea-bridge-line::after,
+:root[data-window-idle="1"] .tea-friend-beam-line::after,
+:root[data-window-idle="1"] .tea-friend-card,
+:root[data-idle] .tea-orbit-ring,
+:root[data-idle] .tea-av-pulse,
+:root[data-idle] .tea-av-btn,
+:root[data-idle] .tea-bridge-line::after,
+:root[data-idle] .tea-friend-beam-line::after,
+:root[data-idle] .tea-friend-card,
+:root[data-calm] .tea-orbit-ring,
+:root[data-calm] .tea-av-pulse,
+:root[data-calm] .tea-av-btn,
+:root[data-calm] .tea-bridge-line::after,
+:root[data-calm] .tea-friend-beam-line::after,
+:root[data-calm] .tea-friend-card,
+:root[data-blurred] .tea-orbit-ring,
+:root[data-blurred] .tea-av-pulse,
+:root[data-blurred] .tea-av-btn,
+:root[data-blurred] .tea-bridge-line::after,
+:root[data-blurred] .tea-friend-beam-line::after,
+:root[data-blurred] .tea-friend-card,
+:root[data-user-idle] .tea-orbit-ring,
+:root[data-user-idle] .tea-av-pulse,
+:root[data-user-idle] .tea-av-btn,
+:root[data-user-idle] .tea-bridge-line::after,
+:root[data-user-idle] .tea-friend-beam-line::after,
+:root[data-user-idle] .tea-friend-card,
+html[data-idle] .tea-orbit-ring,
+html[data-idle] .tea-av-pulse,
+html[data-idle] .tea-av-btn,
+html[data-idle] .tea-bridge-line::after,
+html[data-idle] .tea-friend-beam-line::after,
+html[data-idle] .tea-friend-card,
+html[data-calm] .tea-orbit-ring,
+html[data-calm] .tea-av-pulse,
+html[data-calm] .tea-av-btn,
+html[data-calm] .tea-bridge-line::after,
+html[data-calm] .tea-friend-beam-line::after,
+html[data-calm] .tea-friend-card,
+html[data-blurred] .tea-orbit-ring,
+html[data-blurred] .tea-av-pulse,
+html[data-blurred] .tea-av-btn,
+html[data-blurred] .tea-bridge-line::after,
+html[data-blurred] .tea-friend-beam-line::after,
+html[data-blurred] .tea-friend-card,
+html[data-user-idle] .tea-orbit-ring,
+html[data-user-idle] .tea-av-pulse,
+html[data-user-idle] .tea-av-btn,
+html[data-user-idle] .tea-bridge-line::after,
+html[data-user-idle] .tea-friend-beam-line::after,
+html[data-user-idle] .tea-friend-card {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tea-orbit-ring,
+  .tea-av-pulse,
+  .tea-av-btn,
+  .tea-bridge-line::after,
+  .tea-friend-beam-line::after,
+  .tea-friend-card {
+    animation: none !important;
+    transition: none !important;
+    opacity: 1;
+    transform: none;
   }
 }
 
 /* ==========================================================================
-   Right Side-Card (`#assistant-profile`) Native Tea House Drill-Down Header
+   Right Side-Card (`#assistant-profile`) Phone-Companion Tea Circle Shell
    ========================================================================== */
 
 .v3-dot-card > .pk-btn.ghost .tea-tab-dot {
@@ -65,23 +256,70 @@
   font-style: normal;
 }
 
+.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="tea-side"] .asst-stage-lower {
+  padding-right: 412px;
+}
+
+.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="tea-side-wide"] .asst-stage-lower {
+  padding-right: min(656px, 56%);
+}
+
+.is-centered-dot .v3-asst-body:not(.is-exclusive) > .v3-dot-card.is-tea-side {
+  bottom: 0;
+  align-self: stretch;
+  max-height: none;
+  overflow: hidden;
+}
+
+.v3-dot-card.is-tea-side {
+  width: min(396px, calc(100% - 24px));
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid var(--tea-hairline);
+  background: var(--tea-surface);
+  color: var(--tea-ink);
+  box-shadow: var(--tea-shadow-md);
+  transition:
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.v3-dot-card.is-tea-side.is-tea-wide {
+  width: min(640px, calc(100% - 24px));
+}
+
+.is-centered-dot .v3-asst-body.is-exclusive > .v3-dot-card.is-tea-side {
+  width: min(416px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  height: calc(100% - 24px);
+}
+
+.is-centered-dot .v3-asst-body.is-exclusive > .v3-dot-card.is-tea-side.is-tea-wide {
+  width: min(640px, calc(100% - 24px));
+}
+
 .v3-dot-tea-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line-soft);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--tea-line);
+  background: var(--tea-surface);
 }
 
 .v3-dot-tea-back-btn {
   appearance: none;
-  height: 26px;
-  padding: 0 8px 0 6px;
-  border: 0;
+  height: 27px;
+  padding: 0 9px 0 6px;
+  border: 1px solid var(--tea-line);
   border-radius: 8px;
-  background: var(--surface-2);
-  color: var(--ink);
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
   font-family: inherit;
   font-size: calc(12px * var(--ts, 1));
   font-weight: 600;
@@ -89,11 +327,13 @@
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: background-color 140ms ease;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .v3-dot-tea-back-btn:hover {
-  background: color-mix(in srgb, var(--ink) 8%, var(--surface-2));
+  background: var(--tea-surface-3);
+  border-color: var(--tea-line-strong);
 }
 
 .v3-dot-tea-title {
@@ -102,24 +342,22 @@
   text-align: center;
   font-size: calc(13.5px * var(--ts, 1));
   font-weight: 700;
-  color: var(--ink);
-}
-
-.v3-dot-card.is-tea-side {
-  padding: 12px;
-  gap: 10px;
+  color: var(--tea-ink);
+  letter-spacing: -0.01em;
 }
 
 .v3-dot-card.is-tea-side .pk-btn.primary {
-  background: var(--primary);
-  color: var(--on-primary);
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
+  border: 1px solid var(--tea-mono-primary);
   height: 30px;
   font-weight: 650;
   border-radius: 9px;
 }
 
 .v3-dot-card.is-tea-side .pk-btn.primary:hover:not(:disabled) {
-  opacity: 0.92;
+  background: var(--tea-mono-primary-hover);
+  border-color: var(--tea-mono-primary-hover);
 }
 
 .v3-dot-card.is-tea-side .pk-btn.primary:disabled {
@@ -127,117 +365,254 @@
 }
 
 .v3-dot-card.is-tea-side .pk-btn.soft {
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
+  background: var(--tea-surface);
+  color: var(--tea-ink);
+  border: 1px solid var(--tea-line);
   height: 30px;
-}
-
-.v3-dot-card.is-tea-side .pk-btn.soft:hover:not(:disabled) {
-  background: var(--surface-2);
-}
-
-.v3-dot-card.is-tea-side .pk-input {
-  height: 30px;
-  min-height: 30px;
-  padding: 0 10px;
-  font-size: calc(12px * var(--ts, 1));
   border-radius: 9px;
 }
 
-.is-centered-dot .v3-asst-body:not(.is-exclusive) > .v3-dot-card.is-tea-thread {
-  bottom: 0;
-  align-self: stretch;
-  max-height: none;
-  overflow: hidden;
+.v3-dot-card.is-tea-side .pk-btn.soft:hover:not(:disabled) {
+  background: var(--tea-surface-2);
+  border-color: var(--tea-line-strong);
 }
 
-.v3-dot-card.is-tea-thread > .tea-side-thread {
+.v3-dot-card.is-tea-side .pk-btn.ghost {
+  background: transparent;
+  color: var(--tea-muted);
+  border: 1px solid transparent;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.v3-dot-card.is-tea-side .pk-btn.ghost:hover:not(:disabled) {
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
+}
+
+.v3-dot-card.is-tea-side .pk-input {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: calc(12.5px * var(--ts, 1));
+  border-radius: 9px;
+  border: 1px solid var(--tea-line);
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
+}
+
+.v3-dot-card.is-tea-side .pk-input:focus {
+  border-color: var(--tea-ink);
+}
+
+.v3-dot-card.is-tea-side .pk-btn.tea-mini-action {
+  height: 26px;
+  padding: 0 8px;
+  font-size: calc(11.5px * var(--ts, 1));
+  border-radius: 8px;
+}
+
+.v3-dot-card.is-tea-thread > .tea-side-panel {
   flex: 1 1 auto;
   min-height: 0;
 }
 
+/* Phone-Companion Inner Shell */
 .tea-side-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  background: var(--tea-surface);
+  overflow: hidden;
+}
+
+.tea-comp-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--tea-line);
+  background: var(--tea-surface);
+}
+
+.tea-comp-seg {
+  display: inline-flex;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.tea-comp-seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--tea-muted);
+  font-family: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tea-comp-seg-btn:hover {
+  color: var(--tea-ink);
+}
+
+.tea-comp-seg-btn.is-active {
+  background: var(--tea-surface);
+  color: var(--tea-ink);
+  box-shadow: var(--tea-shadow-sm);
+}
+
+.tea-comp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tea-comp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.tea-side-panel.is-wide .tea-comp-body {
+  grid-template-columns: 236px minmax(0, 1fr);
+}
+
+.tea-roster-col {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--tea-surface);
+}
+
+.tea-side-panel.is-wide .tea-roster-col {
+  border-right: 1px solid var(--tea-line);
+}
+
+.tea-thread-col {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--tea-surface);
+}
+
+/* Inline incoming invite confirm banner inside companion panel */
+.tea-inline-confirm {
+  flex: none;
+  margin: 10px 12px 0;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--tea-hairline);
+  background: var(--tea-surface-2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Compact Self Bar & Account Section */
+.tea-self-bar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-bottom: 1px solid var(--tea-line);
+  background: var(--tea-surface-2);
+  min-width: 0;
+}
+
+.tea-self-bar-top {
+  display: flex;
+  align-items: center;
   gap: 10px;
   min-width: 0;
 }
 
-.tea-type-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 11px;
-  border-radius: 14px;
-  border: 1px solid var(--line-soft);
-  background: color-mix(in srgb, var(--surface-2) 64%, var(--surface));
-  min-width: 0;
+.tea-av-plate {
+  border-radius: 50%;
+  background: #ffffff;
+  background-clip: padding-box;
+  border: 1px solid var(--tea-hairline);
+  overflow: hidden;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 1.5px;
 }
 
-.tea-type-card-hd {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
+.tea-av-plate img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: #ffffff;
 }
 
-.tea-type-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-size: calc(12px * var(--ts, 1));
-  font-weight: 700;
-  color: var(--ink);
+.tea-av-pulse {
+  appearance: none;
+  cursor: pointer;
+  border-radius: 50%;
+  background: #ffffff;
+  background-clip: padding-box;
+  border: 1.5px solid var(--tea-hairline);
+  padding: 2px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  box-shadow: 0 0 0 0 var(--tea-pulse-ring);
+  transition: transform 160ms ease, border-color 160ms ease;
 }
 
-.tea-type-title svg {
-  color: var(--tea-rose);
+.tea-av-pulse.is-live {
+  animation: teaAvatarPulse 3.2s ease-in-out infinite;
 }
 
-.tea-type-count {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--muted);
+.tea-av-pulse:hover {
+  transform: scale(1.04);
+  border-color: var(--tea-line-strong);
 }
 
-.tea-type-pill {
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--tea-rose-soft);
-  border: 1px solid var(--tea-rose-line);
-  color: var(--tea-rose);
-  font-size: 10px;
-  font-weight: 650;
-  white-space: nowrap;
+.tea-av-pulse.is-flash {
+  animation: teaAvatarFlash 520ms ease;
 }
 
-.v3-dot-card.is-tea-side .pk-btn.tea-mini-action {
-  height: 24px;
-  padding: 0 8px;
-  font-size: calc(11px * var(--ts, 1));
-  border-radius: 8px;
-}
-
-/* TYPE Card 1: 「我的账号」 */
-.tea-account-summary {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
+.tea-av-pulse img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: #ffffff;
 }
 
 .tea-account-av {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
   object-fit: cover;
-  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
   flex: none;
 }
 
@@ -247,232 +622,130 @@
   gap: 6px;
   min-width: 0;
   font-size: calc(13px * var(--ts, 1));
-  color: var(--ink);
+  color: var(--tea-ink);
 }
 
 .tea-online-dot {
-  width: 7px;
-  height: 7px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
-  background: var(--mint-text);
+  background: var(--tea-online);
   flex: none;
 }
 
 .tea-account-status {
   font-size: calc(11px * var(--ts, 1));
-  color: var(--muted);
-  margin-top: 2px;
-}
-
-.tea-account-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 9px;
-  border-radius: 11px;
-  background: var(--surface);
-  border: 1px solid var(--divider);
-}
-
-.tea-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.tea-field-label {
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 650;
-  color: var(--muted);
-}
-
-.tea-preset-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
-}
-
-.tea-preset-chip {
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 550;
-  cursor: pointer;
-}
-
-.tea-preset-chip:hover {
-  color: var(--ink);
-  border-color: var(--divider);
-}
-
-.tea-preset-chip.is-active {
-  background: var(--tea-rose-soft);
-  border-color: var(--tea-rose-line);
-  color: var(--tea-rose);
-  font-weight: 650;
-}
-
-.tea-avatar-grid {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.tea-avatar-pick {
-  aspect-ratio: 1;
-  padding: 1.5px;
-  border-radius: 9px;
-  border: 1.5px solid transparent;
-  background: var(--surface-2);
-  cursor: pointer;
-  overflow: hidden;
-  display: grid;
-  place-items: center;
-}
-
-.tea-avatar-pick img {
-  width: 100%;
-  height: 100%;
-  border-radius: 7px;
-  object-fit: cover;
-  display: block;
-}
-
-.tea-avatar-pick.is-active {
-  border-color: var(--tea-rose);
-  box-shadow: 0 0 0 1px var(--tea-rose-line);
+  color: var(--tea-muted);
+  margin-top: 1px;
 }
 
 .tea-fp-strip {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   padding: 5px 8px;
-  border-radius: 9px;
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
-  font-size: 10.5px;
-  color: var(--muted);
+  border-radius: 8px;
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-line);
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--tea-muted);
   min-width: 0;
 }
 
-.tea-fp-strip svg {
-  color: var(--mint-text);
-  flex: none;
-}
-
-.tea-inline-icon-btn {
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  display: inline-grid;
-  place-items: center;
-  cursor: pointer;
-  flex: none;
-}
-
-.tea-inline-icon-btn:hover {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
-.tea-vault-box {
+/* Monochrome Hairline Sections (DMs / Groups / Invite) */
+.tea-list-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--tea-line);
+  min-width: 0;
 }
 
-.tea-vault-hd {
+.tea-list-section:last-child {
+  border-bottom: 0;
+}
+
+.tea-section-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-}
-
-.tea-vault-toggle {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--ink);
-  font-size: calc(11px * var(--ts, 1));
-  font-weight: 650;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-}
-
-.tea-text-link {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--tea-rose);
-  font-size: calc(11px * var(--ts, 1));
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.tea-text-link:hover {
-  text-decoration: underline;
-}
-
-.tea-vault-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.tea-vault-key-line {
-  font-size: 10.5px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
-  color: var(--ink);
-  word-break: break-all;
-}
-
-/* TYPE Cards 2 & 3: 「茶友私聊」 & 「茶桌群聊」 */
-.tea-type-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.tea-type-row {
-  width: 100%;
-  padding: 7px 8px;
-  border: 0;
-  border-radius: 11px;
-  background: transparent;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-  cursor: pointer;
+  padding: 8px 13px 6px;
   min-width: 0;
 }
 
+.tea-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--tea-faint);
+}
+
+.tea-type-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--tea-muted);
+}
+
+.tea-type-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  color: var(--tea-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tea-type-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.tea-type-row {
+  appearance: none;
+  width: 100%;
+  padding: 10px 13px;
+  border: 0;
+  border-top: 1px solid var(--tea-line);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 120ms ease;
+}
+
+.tea-type-row:first-child {
+  border-top: 0;
+}
+
 .tea-type-row:hover {
-  background: var(--surface);
+  background: var(--tea-surface-2);
+}
+
+.tea-type-row.is-active {
+  background: var(--tea-surface-3);
 }
 
 .tea-type-row .tea-roster-av,
 .tea-type-row .tea-group-cluster {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+
+.tea-type-row .tea-group-cluster {
   border-radius: 10px;
 }
 
@@ -496,27 +769,36 @@
 .tea-type-row-name {
   font-size: calc(12.5px * var(--ts, 1));
   font-weight: 650;
-  color: var(--ink);
+  color: var(--tea-ink);
 }
 
 .tea-type-row-time {
-  font-size: 10px;
-  color: var(--faint);
+  font-size: 10.5px;
+  color: var(--tea-faint);
   flex: none;
 }
 
 .tea-type-row-sub {
-  font-size: calc(11px * var(--ts, 1));
-  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--tea-muted);
 }
 
 .tea-epoch-badge {
-  padding: 1px 5px;
-  border-radius: 6px;
-  background: var(--mint-soft);
-  color: var(--mint-text);
-  font-size: 9.5px;
-  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  color: var(--tea-muted);
+  font-size: 10px;
+  font-weight: 650;
+  flex: none;
+}
+
+.tea-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tea-mono-primary);
   flex: none;
 }
 
@@ -524,14 +806,38 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 5px;
-  padding: 6px 2px 2px;
-  font-size: calc(11.5px * var(--ts, 1));
-  color: var(--ink);
-  line-height: 1.45;
+  gap: 6px;
+  padding: 8px 13px 12px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--tea-ink);
+  line-height: 1.5;
 }
 
-/* TYPE Card 4: 「临时邀请与添加好友」 */
+/* Contacts Sub-view Row */
+.tea-contact-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 13px;
+  border-top: 1px solid var(--tea-line);
+  min-width: 0;
+}
+
+.tea-contact-row:first-child {
+  border-top: 0;
+}
+
+/* Inline Invite Strip */
+.tea-invite-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 13px 12px;
+  background: var(--tea-surface-2);
+  border-top: 1px solid var(--tea-line);
+  min-width: 0;
+}
+
 .tea-invite-inline {
   display: flex;
   flex-direction: column;
@@ -543,43 +849,200 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 6px 9px;
   border-radius: 9px;
-  background: var(--surface);
-  border: 1px solid var(--divider);
-  font-size: 10.5px;
-  color: var(--ink);
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-hairline);
+  font-size: 11px;
+  color: var(--tea-ink);
   min-width: 0;
 }
 
 .tea-invite-cd {
-  font-weight: 750;
-  color: var(--tea-rose);
+  font-weight: 700;
+  color: var(--tea-ink);
   flex: none;
 }
 
 .tea-invite-paste {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 
-/* Inline E2EE Chat Thread inside `#assistant-profile` */
-.tea-side-thread {
-  flex: 1 1 auto;
-  min-height: 0;
+/* Editable Profile Form & Multi-Device Sync Drawer */
+.tea-account-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-hairline);
+}
+
+.tea-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tea-field-label {
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--tea-muted);
+}
+
+.tea-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.tea-preset-chip {
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--tea-line);
+  background: var(--tea-surface-2);
+  color: var(--tea-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.tea-preset-chip:hover {
+  color: var(--tea-ink);
+  border-color: var(--tea-line-strong);
+}
+
+.tea-preset-chip.is-active {
+  background: var(--tea-mono-primary);
+  border-color: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
+  font-weight: 650;
+}
+
+.tea-avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tea-avatar-pick {
+  aspect-ratio: 1;
+  padding: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--tea-line);
+  background: #ffffff;
+  cursor: pointer;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.tea-avatar-pick:hover {
+  border-color: var(--tea-line-strong);
+}
+
+.tea-avatar-pick img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: #ffffff;
+}
+
+.tea-avatar-pick.is-active {
+  border-color: var(--tea-mono-primary);
+  box-shadow: 0 0 0 2px var(--tea-pulse-ring);
+}
+
+.tea-vault-box {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--tea-line);
+}
+
+.tea-vault-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tea-vault-toggle {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--tea-ink);
+  font-family: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.tea-text-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--tea-ink);
+  font-family: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.tea-text-link:hover {
+  opacity: 0.78;
+}
+
+.tea-vault-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tea-vault-key-line {
+  font-size: 10.5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-line);
+  color: var(--tea-ink);
+  word-break: break-all;
+}
+
+/* Inline Side Thread View */
+.tea-side-thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--tea-surface);
 }
 
 .tea-side-thread-hd {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line-soft);
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--tea-line);
   min-width: 0;
 }
 
@@ -587,28 +1050,18 @@
 .tea-side-thread-hd .tea-group-cluster {
   width: 30px;
   height: 30px;
-  border-radius: 10px;
+  border-radius: 50%;
 }
 
-.tea-thread-sub-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  max-width: 100%;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--mint-text);
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
+.tea-side-thread-hd .tea-group-cluster {
+  border-radius: 9px;
 }
 
 .tea-side-thread-msgs {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px 2px;
+  padding: 12px 13px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -618,9 +1071,10 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line-soft);
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--tea-line);
+  background: var(--tea-surface);
 }
 
 .tea-side-input {
@@ -633,25 +1087,31 @@
   height: 32px;
   border-radius: 50%;
   border: 0;
-  background: var(--primary);
-  color: var(--on-primary);
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
   display: inline-grid;
   place-items: center;
   flex: none;
   cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.tea-side-send:hover:not(:disabled) {
+  background: var(--tea-mono-primary-hover);
 }
 
 .tea-side-send:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 
 .tea-group-members-drawer {
   flex: none;
-  padding: 9px 10px;
+  margin: 8px 12px 0;
+  padding: 10px 11px;
   border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-hairline);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -663,7 +1123,7 @@
   justify-content: space-between;
   font-size: 11px;
   font-weight: 700;
-  color: var(--muted);
+  color: var(--tea-muted);
 }
 
 .tea-group-members-list {
@@ -682,90 +1142,132 @@
 }
 
 .tea-role-tag {
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: var(--tea-rose-soft);
-  color: var(--tea-rose);
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-hairline);
+  color: var(--tea-ink);
   font-size: 10px;
   font-weight: 650;
   flex: none;
 }
 
-/* ==========================================================================
-   Shared Roster, Messages & Full-Stage Tea House (4th Topbar Tab)
-   ========================================================================== */
-
-.tea-hd {
+/* Inline Unlink / Leave Confirmation Bar (Zero window.confirm) */
+.tea-inline-confirm-bar {
   flex: none;
-  height: 46px;
-  padding: 0 10px 0 15px;
+  margin: 8px 12px 0;
+  padding: 8px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--tea-hairline);
+  background: var(--tea-surface-2);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  border-bottom: 1px solid var(--line-soft);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--tea-ink);
 }
+
+/* ==========================================================================
+   Shared Roster, Messages, Dual-Assistant Timeline & Full-Stage Tea Circle
+   ========================================================================== */
+
+.tea-hd {
+  flex: none;
+  height: 48px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--tea-line);
+}
+
 .tea-title {
   font-size: calc(14px * var(--ts, 1));
   font-weight: 750;
-  color: var(--ink);
+  color: var(--tea-ink);
   letter-spacing: -0.015em;
+  white-space: nowrap;
+}
+
+.tea-hd-sub {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--tea-faint);
+  font-weight: 550;
   white-space: nowrap;
 }
 
 .tea-pinned-strip {
   flex: none;
-  padding: 12px 14px 8px;
+  padding: 10px 14px 6px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
+
 .tea-pinned-btn {
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
-  padding: 5px 3px;
-  border-radius: 13px;
+  padding: 6px 4px;
+  border-radius: 12px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 5px;
   cursor: pointer;
   min-width: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
+
 .tea-pinned-btn:hover {
-  background: var(--surface-2);
+  background: var(--tea-surface-2);
+  border-color: var(--tea-line);
 }
+
 .tea-pinned-shell {
-  width: 50px;
-  height: 50px;
-  border-radius: 17px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
   padding: 2px;
   position: relative;
-  border: 1.5px solid var(--line-soft);
+  background: #ffffff;
+  background-clip: padding-box;
+  border: 1px solid var(--tea-hairline);
 }
+
+:root[data-theme="dark"] .tea-pinned-shell {
+  border: 1px solid var(--tea-hairline);
+  box-shadow: 0 0 0 1px var(--tea-hairline);
+}
+
 .tea-pinned-shell.is-collab {
-  border-color: color-mix(in srgb, var(--sky-text) 52%, transparent);
+  border-color: var(--tea-ink);
 }
+
 .tea-pinned-shell img {
   width: 100%;
   height: 100%;
-  border-radius: 14px;
+  border-radius: 50%;
   object-fit: cover;
-  animation: teaBreathe 5s ease-in-out infinite;
+  display: block;
+  background: #ffffff;
 }
+
 .tea-pinned-name {
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 650;
-  color: var(--ink);
+  color: var(--tea-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
 }
+
 .tea-pinned-sub {
   font-size: calc(10.5px * var(--ts, 1));
-  color: var(--faint);
-  margin-top: -3px;
+  color: var(--tea-faint);
+  margin-top: -2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -774,29 +1276,35 @@
 
 .tea-filter-row {
   flex: none;
-  padding: 2px 14px 8px;
+  padding: 6px 14px 8px;
   display: flex;
   align-items: center;
   gap: 4px;
 }
+
 .tea-filter-pill {
-  height: 24px;
+  height: 25px;
   padding: 0 10px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
-  color: var(--faint);
+  color: var(--tea-faint);
+  font-family: inherit;
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
+
 .tea-filter-pill:hover {
-  color: var(--ink);
+  color: var(--tea-ink);
 }
+
 .tea-filter-pill.is-active {
-  background: var(--surface-3);
-  color: var(--ink);
+  background: var(--tea-surface-2);
+  border-color: var(--tea-hairline);
+  color: var(--tea-ink);
 }
 
 .tea-roster-list {
@@ -808,39 +1316,46 @@
   flex-direction: column;
   gap: 2px;
 }
+
 .tea-roster-row {
   width: 100%;
   padding: 9px 10px;
-  border: 0;
-  border-radius: 13px;
+  border: 1px solid transparent;
+  border-radius: 12px;
   background: transparent;
   display: flex;
   align-items: center;
   gap: 10px;
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
+
 .tea-roster-row:hover {
-  background: var(--surface-2);
+  background: var(--tea-surface-2);
 }
+
 .tea-roster-row.is-selected {
-  background: var(--surface-2);
-  box-shadow: inset 0 0 0 1px var(--line-soft);
+  background: var(--tea-surface-2);
+  border-color: var(--tea-hairline);
 }
+
 .tea-roster-av {
-  width: 38px;
-  height: 38px;
-  border-radius: 13px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
   object-fit: cover;
-  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
   flex: none;
 }
+
 .tea-group-cluster {
-  width: 38px;
-  height: 38px;
-  border-radius: 13px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-hairline);
   display: grid;
   grid-template-columns: 1fr 1fr;
   grid-template-rows: 1fr 1fr;
@@ -849,12 +1364,15 @@
   flex: none;
   overflow: hidden;
 }
+
 .tea-group-cluster img {
   width: 100%;
   height: 100%;
   border-radius: 4px;
   object-fit: cover;
+  background: #ffffff;
 }
+
 .tea-roster-body {
   flex: 1;
   min-width: 0;
@@ -862,45 +1380,51 @@
   flex-direction: column;
   gap: 2px;
 }
+
 .tea-roster-top {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 6px;
 }
+
 .tea-roster-name {
   font-size: calc(13px * var(--ts, 1));
   font-weight: 650;
-  color: var(--ink);
+  color: var(--tea-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .tea-roster-time {
   font-size: calc(10.5px * var(--ts, 1));
-  color: var(--faint);
+  color: var(--tea-faint);
   flex: none;
 }
+
 .tea-roster-bottom {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
 }
+
 .tea-roster-prev {
   font-size: calc(12px * var(--ts, 1));
-  color: var(--muted);
+  color: var(--tea-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .tea-unread-pill {
-  min-width: 16px;
-  height: 16px;
+  min-width: 17px;
+  height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--primary);
-  color: var(--on-primary);
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
   font-size: 10px;
   font-weight: 700;
   display: inline-grid;
@@ -908,59 +1432,148 @@
   flex: none;
 }
 
+/* Message Bubbles & Dual-Assistant Transparent Collaboration Record */
 .tea-msg {
   display: flex;
   gap: 8px;
   align-items: flex-end;
 }
+
 .tea-msg.is-self {
   flex-direction: row-reverse;
 }
+
 .tea-msg-av {
   width: 26px;
   height: 26px;
-  border-radius: 9px;
+  border-radius: 50%;
   object-fit: cover;
-  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
   flex: none;
 }
+
 .tea-msg-col {
-  max-width: 78%;
+  max-width: 82%;
   display: flex;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
 }
+
 .tea-msg.is-self .tea-msg-col {
   align-items: flex-end;
 }
+
 .tea-msg-meta {
   font-size: calc(10.5px * var(--ts, 1));
-  color: var(--faint);
+  color: var(--tea-faint);
   padding: 0 3px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
 }
+
 .tea-bubble {
   padding: 8px 12px;
-  border-radius: 14px;
-  background: var(--surface-2);
-  color: var(--ink);
+  border-radius: 13px;
+  border: 1px solid var(--tea-line);
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
   font-size: calc(12.5px * var(--ts, 1));
   line-height: 1.52;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
 .tea-msg.is-self .tea-bubble {
-  background: var(--primary);
-  color: var(--on-primary);
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
+  border-color: var(--tea-mono-primary);
   border-bottom-right-radius: 4px;
 }
+
 .tea-msg:not(.is-self) .tea-bubble {
   border-bottom-left-radius: 4px;
 }
 
+.tea-whisper-row {
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+  margin: 2px 0;
+}
+
+.tea-whisper-card {
+  max-width: 92%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--tea-hairline);
+  background: var(--tea-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tea-whisper-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--tea-muted);
+}
+
+.tea-whisper-body {
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--tea-ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* Dual-Assistant Connection Bridge Pill (Thread Header / Full Stage) */
+.tea-link-bridge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 0 auto 12px;
+  width: 220px;
+  max-width: 100%;
+}
+
+.tea-bridge-node {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--tea-muted);
+  white-space: nowrap;
+  max-width: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tea-bridge-line {
+  position: relative;
+  flex: 1;
+  height: 1px;
+  background: var(--tea-hairline);
+  overflow: hidden;
+}
+
+.tea-bridge-line::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: -35%;
+  width: 35%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--tea-ink);
+  animation: teaSignalFlow 2.4s ease-in-out infinite;
+}
+
+/* Full-Stage Two-Column Tea Circle */
 .tea-full {
   flex: 1 1 auto;
   min-width: 0;
@@ -969,75 +1582,98 @@
   height: 100%;
   display: flex;
   background: var(--page);
+  color: var(--tea-ink);
 }
+
+.tea-full .pk-btn.primary {
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
+  border: 1px solid var(--tea-mono-primary);
+}
+
+.tea-full .pk-btn.primary:hover:not(:disabled) {
+  background: var(--tea-mono-primary-hover);
+  border-color: var(--tea-mono-primary-hover);
+}
+
 .tea-rail {
   width: 296px;
   flex: none;
-  border-right: 1px solid var(--divider);
-  background: var(--surface);
+  border-right: 1px solid var(--tea-line);
+  background: var(--tea-surface);
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
+
 .tea-self-card-wrap {
   flex: none;
 }
+
 .tea-self-card {
-  margin: 12px 12px 4px;
+  margin: 12px 12px 6px;
   padding: 10px 12px;
-  border-radius: 15px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-hairline);
   display: flex;
   align-items: center;
   gap: 10px;
 }
+
 .tea-self-av {
-  width: 44px;
-  height: 44px;
-  border-radius: 14px;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
   object-fit: cover;
-  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
   flex: none;
 }
+
 .tea-self-actions {
-  margin: 4px 12px 2px;
+  margin: 6px 12px 2px;
   display: flex;
   gap: 6px;
 }
+
 .tea-self-actions .pk-btn {
   flex: 1;
 }
+
 .tea-chat-pane {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--page);
+  background: var(--tea-surface);
 }
+
 .tea-chat-hd {
   flex: none;
   height: 56px;
   padding: 0 22px;
-  border-bottom: 1px solid var(--divider);
+  border-bottom: 1px solid var(--tea-line);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
+
 .tea-chat-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 22px 28px;
+  padding: 20px 28px;
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 13px;
   max-width: 820px;
   width: 100%;
   margin: 0 auto;
 }
+
 .tea-composer-wrap {
   flex: none;
   padding: 0 28px 18px;
@@ -1045,13 +1681,17 @@
   width: 100%;
   margin: 0 auto;
 }
+
 .tea-full-composer {
   padding: 8px 10px 8px 14px;
   display: flex;
   flex-direction: row;
   align-items: center;
   gap: 8px;
+  border: 1px solid var(--tea-hairline);
+  background: var(--tea-surface-2);
 }
+
 .tea-full-input {
   flex: 1;
   min-width: 0;
@@ -1059,74 +1699,161 @@
   background: transparent;
   outline: none;
   font-size: calc(13.5px * var(--ts, 1));
-  color: var(--ink);
+  color: var(--tea-ink);
   appearance: none;
 }
 
-/* Modals: Ephemeral Invite Ticket, Confirm Incoming Peer, Create Group, E2EE Sheet */
+/* Modals: Monochrome Orbit Invite Ticket, Confirm Incoming Peer, Create Group, Sync Sheet */
 .tea-invite-ticket {
   border-radius: 18px;
-  padding: 18px;
-  background: linear-gradient(155deg, var(--tea-rose-soft), var(--surface-2) 68%);
-  border: 1px solid var(--tea-rose-line);
+  padding: 20px 18px 18px;
+  background-color: var(--tea-surface-2);
+  background-image: radial-gradient(var(--tea-grid-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
+  border: 1px solid var(--tea-hairline);
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
   gap: 10px;
 }
-.tea-invite-av {
-  width: 68px;
-  height: 68px;
-  border-radius: 20px;
-  object-fit: cover;
-  border: 2px solid var(--surface);
-  box-shadow: var(--shadow-sm);
+
+.tea-orbit-stage {
+  position: relative;
+  height: 112px;
+  width: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
+
+.tea-orbit-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px dashed var(--tea-hairline);
+  pointer-events: none;
+}
+
+.tea-orbit-ring.r1 {
+  width: 98px;
+  height: 98px;
+  border-color: var(--tea-line-strong);
+  animation: teaOrbitSpin 18s linear infinite;
+}
+
+.tea-orbit-ring.r1::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--tea-ink);
+  box-shadow: 0 0 8px var(--tea-pulse-ring);
+}
+
+.tea-orbit-ring.r2 {
+  width: 134px;
+  height: 134px;
+  opacity: 0.65;
+  animation: teaOrbitSpinRev 28s linear infinite;
+}
+
+.tea-orbit-ring.r2::before {
+  content: "";
+  position: absolute;
+  bottom: -2.5px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--tea-muted);
+}
+
+.tea-av-btn {
+  position: relative;
+  z-index: 2;
+  width: 70px;
+  height: 70px;
+  border-radius: 50%;
+  border: 1.5px solid var(--tea-hairline);
+  background: #ffffff;
+  padding: 2px;
+  cursor: pointer;
+  box-shadow: 0 0 0 0 var(--tea-pulse-ring);
+  animation: teaAvatarPulse 3.2s ease-in-out infinite;
+  transition: transform 180ms ease;
+}
+
+.tea-av-btn:hover {
+  transform: scale(1.04);
+}
+
+.tea-av-btn.is-flash {
+  animation: teaAvatarFlash 520ms ease;
+}
+
+.tea-av-btn img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: #ffffff;
+}
+
+.tea-invite-av {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
+}
+
 .tea-invite-url {
   width: 100%;
   padding: 9px 12px;
-  border-radius: 11px;
-  border: 1px solid var(--divider);
-  background: var(--surface);
+  border-radius: 10px;
+  border: 1px solid var(--tea-hairline);
+  background: var(--tea-surface);
   font-family: var(--font-mono);
   font-size: calc(11.5px * var(--ts, 1));
+  color: var(--tea-ink);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+
 .tea-invite-pills {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
 }
+
 .tea-invite-pill {
   padding: 3px 9px;
   border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-line);
   font-size: calc(11px * var(--ts, 1));
-  color: var(--muted);
+  color: var(--tea-muted);
 }
+
 .tea-fp-box {
   width: 100%;
   padding: 12px 14px;
   border-radius: 14px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
-.tea-fp-code {
-  font-family: var(--font-mono);
-  font-size: calc(13px * var(--ts, 1));
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--ink);
-}
+
 .tea-member-pick-list {
   display: flex;
   flex-direction: column;
@@ -1134,19 +1861,24 @@
   max-height: 240px;
   overflow-y: auto;
 }
+
 .tea-member-pick-row {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: 12px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
+  border-radius: 11px;
+  border: 1px solid var(--tea-line);
+  background: var(--tea-surface-2);
   cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
+
 .tea-member-pick-row:hover {
-  border-color: var(--line-pink);
+  border-color: var(--tea-line-strong);
+  background: var(--tea-surface-3);
 }
+
 .tea-empty-box {
   flex: 1;
   display: flex;
@@ -1156,14 +1888,7 @@
   text-align: center;
   gap: 10px;
   padding: 32px 20px;
-  color: var(--muted);
-}
-
-.tea-hd-sub {
-  font-size: calc(11px * var(--ts, 1));
-  color: var(--faint);
-  font-weight: 550;
-  white-space: nowrap;
+  color: var(--tea-muted);
 }
 
 .tea-spec-chips {
@@ -1179,60 +1904,25 @@
 }
 
 .tea-spec-chip {
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: var(--tea-rose-soft);
-  border: 1px solid var(--tea-rose-line);
-  color: var(--tea-rose);
-  font-size: calc(10.5px * var(--ts, 1));
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  color: var(--tea-muted);
+  font-size: calc(11px * var(--ts, 1));
   font-weight: 600;
   line-height: 1.5;
 }
 
+/* Monochrome Compact Friend Invite Confirmation Card */
 .tea-friend-card {
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 11px;
+  gap: 12px;
   padding: 10px 6px 4px;
-  animation: teaCardEnter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes teaCardEnter {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-html[data-app-focused="false"] .tea-friend-card,
-:root[data-app-focused="false"] .tea-friend-card,
-:root[data-window-hidden="1"] .tea-friend-card,
-:root[data-window-idle="1"] .tea-friend-card,
-:root[data-idle] .tea-friend-card,
-:root[data-calm] .tea-friend-card,
-:root[data-blurred] .tea-friend-card,
-:root[data-user-idle] .tea-friend-card,
-html[data-idle] .tea-friend-card,
-html[data-calm] .tea-friend-card,
-html[data-blurred] .tea-friend-card,
-html[data-user-idle] .tea-friend-card {
-  animation: none !important;
-  opacity: 1;
-  transform: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .tea-friend-card {
-    animation: none;
-    opacity: 1;
-    transform: none;
-  }
+  animation: teaCardEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .tea-friend-card-hero {
@@ -1245,29 +1935,29 @@ html[data-user-idle] .tea-friend-card {
 
 .tea-friend-av-ring {
   position: relative;
-  padding: 3px;
-  border-radius: 22px;
-  background: linear-gradient(135deg, rgba(219, 39, 119, 0.42), rgba(244, 63, 94, 0.2), rgba(167, 139, 250, 0.36));
-  box-shadow: 0 8px 22px rgba(219, 39, 119, 0.14);
+  padding: 2px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1.5px solid var(--tea-hairline);
+  box-shadow: var(--tea-shadow-sm);
 }
 
 .tea-friend-av-ring.is-self {
-  background: linear-gradient(135deg, rgba(148, 163, 184, 0.25), rgba(219, 39, 119, 0.22));
-  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
+  border-color: var(--tea-line);
 }
 
 .tea-friend-av-ring .tea-invite-av {
   display: block;
   width: 58px;
   height: 58px;
-  border-radius: 19px;
+  border-radius: 50%;
   background: #ffffff;
-  border: 2px solid #ffffff;
+  border: 0;
 }
 
 .tea-friend-beam {
   position: relative;
-  width: 56px;
+  width: 68px;
   height: 24px;
   display: flex;
   align-items: center;
@@ -1275,41 +1965,54 @@ html[data-user-idle] .tea-friend-card {
 }
 
 .tea-friend-beam-line {
+  position: relative;
   width: 100%;
-  height: 2px;
+  height: 1px;
+  background: var(--tea-hairline);
+  overflow: hidden;
+}
+
+.tea-friend-beam-line::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: -35%;
+  width: 35%;
+  height: 3px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(219, 39, 119, 0.2), rgba(219, 39, 119, 0.65), rgba(167, 139, 250, 0.28));
+  background: var(--tea-ink);
+  animation: teaSignalFlow 2.4s ease-in-out infinite;
 }
 
 .tea-friend-beam-node {
   position: absolute;
   width: 24px;
   height: 24px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--tea-rose-line);
-  color: var(--tea-rose);
+  border-radius: 50%;
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-hairline);
+  color: var(--tea-ink);
   display: grid;
   place-items: center;
-  box-shadow: 0 4px 12px rgba(219, 39, 119, 0.16);
+  box-shadow: var(--tea-shadow-sm);
 }
 
 .tea-friend-card-name {
   font-size: calc(17px * var(--ts, 1));
-  font-weight: 800;
-  color: var(--ink);
-  letter-spacing: -0.015em;
+  font-weight: 750;
+  color: var(--tea-ink);
+  letter-spacing: -0.02em;
 }
 
 .tea-friend-card-sub {
   font-size: calc(12.5px * var(--ts, 1));
-  color: var(--muted);
+  color: var(--tea-muted);
   line-height: 1.55;
-  max-width: 310px;
+  max-width: 320px;
   padding: 8px 12px;
   border-radius: 12px;
-  background: var(--tea-rose-soft);
-  border: 1px solid var(--tea-rose-line);
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
 }
 
 .tea-friend-card-actions {
@@ -1320,7 +2023,67 @@ html[data-user-idle] .tea-friend-card {
   margin-top: 6px;
 }
 
-/* First-class Tea House incoming message source alert toast */
+.tea-friend-card-actions .pk-btn.primary,
+[data-testid="tea-invite-modal"] .pk-btn.primary,
+[data-testid="tea-create-group-modal"] .pk-btn.primary,
+[data-testid="tea-e2ee-modal"] .pk-btn.primary,
+[data-testid="tea-confirm-invite-modal"] .pk-btn.primary {
+  background: var(--tea-mono-primary);
+  color: var(--tea-mono-on-primary);
+  border-color: var(--tea-mono-primary);
+}
+
+.tea-friend-card-actions .pk-btn.primary:hover:not(:disabled),
+[data-testid="tea-invite-modal"] .pk-btn.primary:hover:not(:disabled),
+[data-testid="tea-create-group-modal"] .pk-btn.primary:hover:not(:disabled),
+[data-testid="tea-e2ee-modal"] .pk-btn.primary:hover:not(:disabled),
+[data-testid="tea-confirm-invite-modal"] .pk-btn.primary:hover:not(:disabled) {
+  background: var(--tea-mono-primary-hover);
+  border-color: var(--tea-mono-primary-hover);
+}
+
+.tea-full .pk-btn.soft,
+[data-testid="tea-invite-modal"] .pk-btn.soft,
+[data-testid="tea-create-group-modal"] .pk-btn.soft,
+[data-testid="tea-e2ee-modal"] .pk-btn.soft,
+[data-testid="tea-confirm-invite-modal"] .pk-btn.soft {
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
+  border: 1px solid var(--tea-hairline);
+  box-shadow: none;
+}
+
+.tea-full .pk-btn.soft:hover:not(:disabled),
+[data-testid="tea-invite-modal"] .pk-btn.soft:hover:not(:disabled),
+[data-testid="tea-create-group-modal"] .pk-btn.soft:hover:not(:disabled),
+[data-testid="tea-e2ee-modal"] .pk-btn.soft:hover:not(:disabled),
+[data-testid="tea-confirm-invite-modal"] .pk-btn.soft:hover:not(:disabled) {
+  background: var(--tea-surface-3);
+  border-color: var(--tea-line-strong);
+  color: var(--tea-ink);
+}
+
+.tea-full .pk-btn.ghost,
+[data-testid="tea-invite-modal"] .pk-btn.ghost,
+[data-testid="tea-create-group-modal"] .pk-btn.ghost,
+[data-testid="tea-e2ee-modal"] .pk-btn.ghost,
+[data-testid="tea-confirm-invite-modal"] .pk-btn.ghost {
+  background: var(--tea-surface);
+  color: var(--tea-muted);
+  border: 1px solid var(--tea-line);
+}
+
+.tea-full .pk-btn.ghost:hover:not(:disabled),
+[data-testid="tea-invite-modal"] .pk-btn.ghost:hover:not(:disabled),
+[data-testid="tea-create-group-modal"] .pk-btn.ghost:hover:not(:disabled),
+[data-testid="tea-e2ee-modal"] .pk-btn.ghost:hover:not(:disabled),
+[data-testid="tea-confirm-invite-modal"] .pk-btn.ghost:hover:not(:disabled) {
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
+  border-color: var(--tea-line-strong);
+}
+
+/* Monochrome Incoming Message Source Alert Toast */
 .tea-incoming-toast {
   position: fixed;
   right: 18px;
@@ -1328,10 +2091,10 @@ html[data-user-idle] .tea-friend-card {
   z-index: 420;
   width: min(336px, calc(100vw - 36px));
   padding: 10px 12px;
-  border-radius: 16px;
-  background: var(--surface);
-  border: 1px solid var(--divider);
-  box-shadow: var(--shadow-md, 0 12px 32px rgba(15, 23, 42, 0.14));
+  border-radius: 15px;
+  background: var(--tea-surface);
+  border: 1px solid var(--tea-hairline);
+  box-shadow: var(--tea-shadow-md);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1353,9 +2116,10 @@ html[data-user-idle] .tea-friend-card {
 .tea-incoming-toast-av {
   width: 36px;
   height: 36px;
-  border-radius: 12px;
+  border-radius: 50%;
   object-fit: cover;
-  border: 1px solid var(--line-soft);
+  background: #ffffff;
+  border: 1px solid var(--tea-hairline);
   flex: none;
 }
 
@@ -1377,22 +2141,22 @@ html[data-user-idle] .tea-friend-card {
 .tea-incoming-toast-tag {
   font-size: 10px;
   font-weight: 700;
-  color: var(--tea-rose);
-  background: var(--tea-rose-soft);
+  color: var(--tea-mono-on-primary);
+  background: var(--tea-mono-primary);
   border-radius: 999px;
-  padding: 1px 6px;
+  padding: 1px 7px;
   flex: none;
 }
 
 .tea-incoming-toast-name {
   font-size: calc(12.5px * var(--ts, 1));
   font-weight: 700;
-  color: var(--ink);
+  color: var(--tea-ink);
 }
 
 .tea-incoming-toast-msg {
   font-size: calc(12px * var(--ts, 1));
-  color: var(--muted);
+  color: var(--tea-muted);
 }
 
 .tea-incoming-toast-close {
@@ -1401,7 +2165,7 @@ html[data-user-idle] .tea-friend-card {
   height: 24px;
   border-radius: 8px;
   background: transparent;
-  color: var(--faint);
+  color: var(--tea-faint);
   cursor: pointer;
   flex: none;
   display: inline-grid;
@@ -1409,8 +2173,8 @@ html[data-user-idle] .tea-friend-card {
 }
 
 .tea-incoming-toast-close:hover {
-  background: var(--surface-2);
-  color: var(--ink);
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
 }
 
 @media (max-width: 960px) {
@@ -1420,5 +2184,17 @@ html[data-user-idle] .tea-friend-card {
   .tea-chat-body,
   .tea-composer-wrap {
     padding-inline: 16px;
+  }
+}
+
+@media (max-width: 820px) {
+  .v3-dot-card.is-tea-side.is-tea-wide {
+    width: min(416px, calc(100% - 24px));
+  }
+  .tea-side-panel.is-wide .tea-comp-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tea-side-panel.is-wide .tea-roster-col {
+    border-right: 0;
   }
 }

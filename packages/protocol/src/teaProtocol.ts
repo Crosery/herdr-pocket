@@ -40,7 +40,7 @@ export const TEA_SPECIALTY_PRESETS = [
  * Display name assigned to a brand-new Tea House identity when the client did not supply one
  * and the Relay has no paired-device name to fall back to. The user edits it in「我的账号」.
  */
-export const TEA_FALLBACK_DISPLAY_NAME = "新茶友";
+export const TEA_FALLBACK_DISPLAY_NAME = "新成员";
 /** One-tap status suggestions offered by the「我的账号」card (free text is always allowed). */
 export const TEA_STATUS_PRESETS = ["在线 · 专注开发中", "空闲可聊", "忙碌 · 稍后回复"] as const;
 /**
@@ -227,6 +227,7 @@ export type TeaRelayEvent =
   | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
   | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
   | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean }
+  | { kind: "peer_removed"; peerIdentityId: string; roomId?: string }
   | { kind: "profile_updated"; identityId: string }
   | {
       kind: "peer_consult_request";
