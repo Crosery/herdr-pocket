@@ -46,6 +46,8 @@ interface FileConfig {
     name?: string;
     provider?: string;
     models?: string[] | string;
+    effort?: string;
+    reasoningEffort?: string;
     apiKey?: string;
     url?: string;
     protocol?: string;
@@ -203,6 +205,7 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
     };
   };
 
+  const defaultEffort = (e("POCKET_ASSISTANT_EFFORT") ?? fa.effort ?? fa.reasoningEffort)?.trim().toLowerCase() || undefined;
   const targets: LlmTarget[] = [];
   for (const entry of entries) {
     // "provider:model" when the part before the first colon names a provider; otherwise a model of the default provider
@@ -212,7 +215,7 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
     const [id, model] = head && known(head) ? [head, entry.slice(colon + 1).trim()] : [fallback, entry];
     if (!model) continue;
     const p = resolve(id);
-    if (p) targets.push({ ...p, model });
+    if (p) targets.push({ ...p, model, ...(defaultEffort ? { reasoningEffort: defaultEffort } : {}) });
   }
 
   if (!entries.length) {

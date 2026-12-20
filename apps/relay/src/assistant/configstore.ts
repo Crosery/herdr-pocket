@@ -222,6 +222,13 @@ function sanitizeAcpConfig(raw: Partial<AssistantAcpConfig> | undefined, base: A
   };
 }
 
+function sanitizeModelRefEffort(raw: unknown, model: string): string | undefined {
+  const val = text(raw, 32)?.toLowerCase();
+  if (!val || val === "auto" || val === "default") return undefined;
+  if (isNonReasoningModelName(model)) return undefined;
+  return val;
+}
+
 function sanitizeSubAssistantConfig(
   raw: Partial<AssistantSubAssistantConfig> | undefined,
   base: AssistantSubAssistantConfig,
@@ -237,7 +244,8 @@ function sanitizeSubAssistantConfig(
   } else if (raw.model && typeof raw.model === "object") {
     const p = text(raw.model.provider, 40);
     const m = text(raw.model.model, 120);
-    model = p && m ? { provider: p, model: m } : null;
+    const effort = m ? sanitizeModelRefEffort((raw.model as { effort?: unknown; reasoningEffort?: unknown }).effort ?? (raw.model as { reasoningEffort?: unknown }).reasoningEffort, m) : undefined;
+    model = p && m ? { provider: p, model: m, ...(effort ? { effort } : {}) } : null;
   }
   const rawDebounce = typeof raw.debounceMs === "number" && Number.isFinite(raw.debounceMs) ? Math.round(raw.debounceMs) : (base.debounceMs ?? DEFAULT_SUB_ASSISTANT_DEBOUNCE_MS);
   const debounceMs = Math.max(MIN_SUB_ASSISTANT_DEBOUNCE_MS, Math.min(MAX_SUB_ASSISTANT_DEBOUNCE_MS, rawDebounce));
@@ -531,15 +539,25 @@ export class ConfigStore {
     const s = this.saved();
     const warnings: string[] = [];
     const providers = this.providers(s, warnings);
-    const models = (s.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model })))
-      .filter(m => !s.providers[m.provider]?.deleted);
+    const models: ModelRef[] = (
+      s.models ??
+      this.base.targets.map((t) => {
+        const eff = sanitizeModelRefEffort(t.reasoningEffort ?? t.effort, t.model);
+        return { provider: t.provider, model: t.model, ...(eff ? { effort: eff } : {}) };
+      })
+    )
+      .filter((m) => !s.providers[m.provider]?.deleted)
+      .map((m) => {
+        const eff = sanitizeModelRefEffort(m.effort, m.model);
+        return { provider: m.provider, model: m.model, ...(eff ? { effort: eff } : {}) };
+      });
     const targets: LlmTarget[] = [];
     const named = (id: string) => providers.get(id)?.view.label ?? id;
     for (const m of models) {
       const p = providers.get(m.provider);
       if (!p) warnings.push(`模型 ${m.model}：服务商 ${m.provider} 已经不在了。`);
       else if (p.issue) warnings.push(`模型 ${m.model} 现在用不了：${named(m.provider)}${p.issue}。`);
-      else targets.push({ ...p.target!, model: m.model });
+      else targets.push({ ...p.target!, model: m.model, ...(m.effort ? { reasoningEffort: m.effort } : {}) });
     }
     const fallbackTargets: LlmTarget[] = [];
     if (s.models) {
@@ -550,7 +568,8 @@ export class ConfigStore {
         const p = providers.get(bt.provider);
         if (!p || p.issue || !p.target) continue;
         seen.add(key);
-        fallbackTargets.push({ ...p.target, model: bt.model });
+        const btEffort = sanitizeModelRefEffort(bt.reasoningEffort ?? bt.effort, bt.model);
+        fallbackTargets.push({ ...p.target, model: bt.model, ...(btEffort ? { reasoningEffort: btEffort } : {}) });
       }
     }
     const executionMode: AssistantExecutionMode = s.executionMode === "acp" ? "acp" : "model";
@@ -565,7 +584,8 @@ export class ConfigStore {
     if (subAssistant.model) {
       const sp = providers.get(subAssistant.model.provider);
       if (sp && !sp.issue && sp.target) {
-        subTargets.push({ ...sp.target, model: subAssistant.model.model });
+        const subEffort = sanitizeModelRefEffort(subAssistant.model.effort, subAssistant.model.model);
+        subTargets.push({ ...sp.target, model: subAssistant.model.model, ...(subEffort ? { reasoningEffort: subEffort } : {}) });
       }
     }
     for (const t of targets) {
@@ -620,7 +640,7 @@ export class ConfigStore {
   /** Server providers first (in the order their models come), then the ones phones added. */
   private providers(s: Saved, warnings: string[]): Map<string, { target?: Omit<LlmTarget, "model">; view: ProviderView; issue?: string }> {
     const server = new Map<string, Omit<LlmTarget, "model">>();
-    for (const { model: _, ...p } of this.base.targets) if (!server.has(p.provider)) server.set(p.provider, p);
+    for (const { model: _, reasoningEffort: _re, effort: _ef, ...p } of this.base.targets) if (!server.has(p.provider)) server.set(p.provider, p);
     const ids = [...server.keys(), ...Object.keys(s.providers).filter((id) => !server.has(id))];
     const out = new Map<string, { target?: Omit<LlmTarget, "model">; view: ProviderView; issue?: string }>();
     for (const id of ids) {
@@ -750,9 +770,12 @@ export class ConfigStore {
         if (!model) throw new ConfigError(400, "bad_request", "模型名是空的。");
         if (seen.has(`${provider}:${model}`)) continue;
         seen.add(`${provider}:${model}`);
-        next.models.push({ provider, model });
+        const rawEffort = (m as { effort?: unknown; reasoningEffort?: unknown })?.effort ??
+          (m as { reasoningEffort?: unknown })?.reasoningEffort;
+        const effort = sanitizeModelRefEffort(rawEffort, model);
+        next.models.push({ provider, model, ...(effort ? { effort } : {}) });
       }
-      said.push(`models ${next.models.map((m) => `${m.provider}:${m.model}`).join(",")}`);
+      said.push(`models ${next.models.map((m) => `${m.provider}:${m.model}${m.effort ? `:${m.effort}` : ""}`).join(",")}`);
     }
     if (change.voice !== undefined) {
       if (!change.voice || typeof change.voice !== "object" || Array.isArray(change.voice)) {

@@ -280,22 +280,27 @@ export function resolveEffectiveModelId(opts: {
   );
 }
 const NON_REASONING_MODEL_RE =
-  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@])|[^/:]*(?:embedding|embed|translate|whisper|stt|tts)(?:$|[-_@.:]))/i;
+  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed|dall-e|omni-moderation|text-moderation)(?:$|[-:@])|[^/:]*(?:embedding|embed|translate|whisper|stt|tts|rerank)(?:$|[-_@.:]))/i;
 
 const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
   [/^(?:gemini-4-(?:neon|hydrogen)|gemini-helium)(?:$|[-_@])/i, ["low", "medium", "high", "xhigh"]],
   [/^(?:gemini-4-(?:carbon|argon)|gemini-3\.[78])(?:$|[-_@])/i, ["low", "medium", "high"]],
+  [/^gemini-4(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
   [/^gemini-(?:live-)?2\.5(?:$|[-_@])/i, ["minimal", "low", "medium", "high"]],
   [/^gemini-3(?:\.[156])?-flash(?:$|[-_@])/i, ["minimal", "low", "medium", "high"]],
   [/^gemini-3(?:$|[-_.@])/i, ["low", "high"]],
   [/^gemma-4(?:$|[-_.@])/i, ["high"]],
-  [/^(?:k3(?:$|[-_.@])|kimi-k2-thinking(?:$|[-_@])|kimi-for-coding(?:$|[-_@]))/i, ["low", "high", "max"]],
+  [/^(?:k3(?:$|[-_.@])|kimi-k2-thinking(?:$|[-_@])|kimi-for-coding(?:$|[-_@])|kimi-k3\.1(?:$|[-_.@])|kimi-k2\.8(?:$|[-_.@]))/i, ["low", "high", "max"]],
+  [/^kimi-k3(?:-1)?(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
+  [/^kimi-k2\.5(?:$|[-_.@])/i, ["low", "medium", "high"]],
   [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i, ["low", "medium", "high", "xhigh", "max"]],
   [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.]6(?:$|[-_@[])/i, ["low", "medium", "high", "max"]],
-  [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4[-.]5|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
+  [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4(?:[-.][0-5])?|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
   [/^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex|mimo-v2\.6)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
-  [/^minimax-m4(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh", "max"]],
-  [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:deepseek-)?(?:r1|reasoner|chat|flash|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?)(?:$|[-_.@])/i, ["low", "medium", "high"]],
+  [/^(?:minimax-m4|minimax-m3\.1-flash|space-bunny)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh", "max"]],
+  [/^glm-5\.[34](?:$|[-_.@])/i, ["low", "high", "max"]],
+  [/^glm-5\.2(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
+  [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:deepseek-)?(?:r1|reasoner|chat|flash|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?|qwq|qvq|glm-(?:4\.[5-9]|5(?:\.\d+)?)|step-5)(?:$|[-_.@])/i, ["low", "medium", "high"]],
   [/^(?:o1|o3|o4-mini|gpt-5(?:\.[01]|-(?:mini|nano))?)(?:$|[-_@])/i, ["low", "medium", "high"]],
 ];
 
@@ -436,6 +441,41 @@ function unwrapJsonTupleModelId(raw: string): string {
     // not a JSON tuple
   }
   return s;
+}
+
+/** Default general-purpose reasoning effort stops for cloud/local HTTP API models not marked non-reasoning. */
+export const DEFAULT_HTTP_MODEL_THINKING_LEVELS: readonly string[] = ["low", "medium", "high"] as const;
+
+export interface ResolveHttpModelThinkingLevelsInput {
+  modelId?: string | null;
+  protocol?: string | null;
+  provider?: string | null;
+  reasoning?: boolean;
+  thinkingLevels?: readonly string[];
+}
+
+/**
+ * Single source of truth for resolving supported thinking/reasoning effort levels for
+ * cloud & local HTTP API models across Desktop, Mobile, and Relay.
+ *
+ * Only hides thinking effort when a model is explicitly marked `reasoning: false` /
+ * `thinkingLevels: []`, or matches a known non-reasoning model pattern (`gpt-4o-mini`,
+ * `claude-3-haiku`, `gemini-2.0-flash`, `text-embedding-*`, etc.). Never drops unfamiliar
+ * new/custom reasoning-capable HTTP API models behind a narrow whitelist.
+ */
+export function resolveHttpModelThinkingLevels(
+  opts: ResolveHttpModelThinkingLevelsInput,
+): string[] {
+  if (opts.reasoning === false) return [];
+  if (opts.thinkingLevels !== undefined) return [...opts.thinkingLevels];
+  const raw = (opts.modelId ?? "").trim();
+  if (!raw) return [];
+  const base = stripModelEffortSuffix(unwrapJsonTupleModelId(raw));
+  if (!base || base.startsWith("@")) return [];
+  if (NON_REASONING_MODEL_RE.test(base)) return [];
+  const familyLevels = matchExplicitModelFamilyLevels(base);
+  if (familyLevels) return [...familyLevels];
+  return [...DEFAULT_HTTP_MODEL_THINKING_LEVELS];
 }
 
 /** Returns true when `modelId` matches an explicit non-reasoning model pattern. */

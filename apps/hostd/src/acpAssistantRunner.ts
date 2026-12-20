@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
-import { stateDir } from "@herdr-pocket/update";
+import { configDir, stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import {
   evaluateAssistantToolPermission,
@@ -229,6 +229,149 @@ export function resolveAssistantHome(env: NodeJS.ProcessEnv = process.env): stri
   const override = env.HERDR_POCKET_ASSISTANT_HOME?.trim();
   if (override && isAbsolute(override)) return override;
   return join(stateDir(env), "assistant-home");
+}
+
+/** Subdirectory storing atomic per-harness ACP model & thinking-level capability caches. */
+export const ACP_CATALOG_DISK_CACHE_DIR_NAME = "acp-catalog-cache";
+/** Version stamp for serialized ACP capability cache payloads on disk. */
+const ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION = 1;
+
+export interface AcpCatalogDiskCacheEntry {
+  readonly schemaVersion: number;
+  readonly harnessId: string;
+  readonly updatedAt: number;
+  readonly version?: string;
+  readonly supportsEffort?: boolean;
+  readonly models: AcpModelOption[];
+}
+
+/**
+ * Resolves the per-harness atomic capability cache path under `HERDR_POCKET_HOME`
+ * (when explicitly configured) or the host state directory (`stateDir(env)`).
+ */
+export function resolveAcpCatalogCachePath(
+  harnessId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const safeId = harnessId.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_") || "unknown";
+  const baseDir = env.HERDR_POCKET_HOME?.trim() ? configDir(env) : stateDir(env);
+  return join(baseDir, ACP_CATALOG_DISK_CACHE_DIR_NAME, `${safeId}.json`);
+}
+
+function sanitizeDiskCachedModelOption(raw: unknown): AcpModelOption | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = string(rec.id);
+  if (!id) return null;
+  const label = string(rec.label) ?? id;
+  const description = string(rec.description);
+  const isDefault = rec.isDefault === true ? true : undefined;
+  const reasoning = typeof rec.reasoning === "boolean" ? rec.reasoning : undefined;
+  let thinkingLevels: string[] | undefined;
+  if (Array.isArray(rec.thinkingLevels)) {
+    const clean = rec.thinkingLevels
+      .map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""))
+      .filter(Boolean);
+    thinkingLevels = [...new Set(clean)];
+  }
+  return {
+    id,
+    label,
+    ...(description ? { description } : {}),
+    ...(isDefault ? { isDefault: true } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+  };
+}
+
+/** Reads a validated per-harness ACP capability snapshot from disk, or returns `null` when absent/invalid. */
+export function readAcpCatalogDiskCache(
+  harnessId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  limit = ACP_DEFAULT_LIMITS.maxModels,
+): AcpCatalogDiskCacheEntry | null {
+  try {
+    const cachePath = resolveAcpCatalogCachePath(harnessId, env);
+    if (!existsSync(cachePath)) return null;
+    const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schemaVersion !== ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION) return null;
+    if (!Array.isArray(obj.models) || obj.models.length === 0) return null;
+    const models: AcpModelOption[] = [];
+    const seen = new Set<string>();
+    for (const item of obj.models) {
+      if (models.length >= limit) break;
+      const clean = sanitizeDiskCachedModelOption(item);
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      models.push(clean);
+    }
+    if (models.length === 0) return null;
+    const updatedAt =
+      typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
+        ? obj.updatedAt
+        : 0;
+    const version = string(obj.version);
+    const supportsEffort = typeof obj.supportsEffort === "boolean" ? obj.supportsEffort : undefined;
+    return {
+      schemaVersion: ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+      harnessId: string(obj.harnessId) ?? harnessId,
+      updatedAt,
+      ...(version ? { version } : {}),
+      ...(supportsEffort !== undefined ? { supportsEffort } : {}),
+      models,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Atomically persists a probed ACP harness capability catalog (`tmp` + `renameSync`) with owner-only permissions. */
+export function writeAcpCatalogDiskCache(
+  harnessId: string,
+  entry: { models: readonly AcpModelOption[]; supportsEffort?: boolean; version?: string; updatedAt?: number },
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!Array.isArray(entry.models) || entry.models.length === 0) return;
+  try {
+    const cachePath = resolveAcpCatalogCachePath(harnessId, env);
+    const dir = dirname(cachePath);
+    mkdirSync(dir, { recursive: true, mode: POSIX_PRIVATE_DIR_MODE });
+    const sanitized: AcpModelOption[] = [];
+    const seen = new Set<string>();
+    for (const item of entry.models) {
+      if (sanitized.length >= ACP_DEFAULT_LIMITS.maxModels) break;
+      const clean = sanitizeDiskCachedModelOption(item);
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      sanitized.push(clean);
+    }
+    if (sanitized.length === 0) return;
+    const payload: AcpCatalogDiskCacheEntry = {
+      schemaVersion: ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+      harnessId: harnessId.trim().toLowerCase(),
+      updatedAt: entry.updatedAt ?? Date.now(),
+      ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.supportsEffort !== undefined ? { supportsEffort: entry.supportsEffort } : {}),
+      models: sanitized,
+    };
+    const serialized = JSON.stringify(payload, null, 2);
+    const tmpPath = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+    try {
+      renameSync(tmpPath, cachePath);
+    } catch {
+      writeFileSync(cachePath, serialized, { encoding: "utf8", mode: POSIX_PRIVATE_FILE_MODE });
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore best-effort temp cleanup
+      }
+    }
+  } catch {
+    // Disk cache persistence is best-effort and must never fail live discovery.
+  }
 }
 
 export function loadAcpSavedSessions(filePath: string): AcpSavedSession[] {
@@ -1981,10 +2124,15 @@ async function probeCliModelsFallback(
     const modelsPath = join(dir, "models.json");
     if (existsSync(modelsPath)) {
       try {
-        return parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
+        const parsed = parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
+        if (parsed.length > 0) return parsed;
       } catch {
-        return [];
+        // fall through to atomic disk capability cache
       }
+    }
+    const diskCached = readAcpCatalogDiskCache(config.id, env, limit);
+    if (diskCached?.models.length) {
+      return diskCached.models;
     }
     return [];
   }
@@ -2938,6 +3086,11 @@ export class AcpAssistantRunner {
   }
   dispose() { return this.close(); }
 
+  private shouldUseDiskCatalogCache(env: NodeJS.ProcessEnv): boolean {
+    if (!this.deps.spawn) return true;
+    return Boolean(env.HERDR_POCKET_HOME?.trim() || env.HERDR_POCKET_STATE?.trim());
+  }
+
   private async probe(config: AcpHarnessConfig, options: ProbeOptions) {
     const cwd = resolve(options.cwd ?? process.cwd());
     const key = JSON.stringify(["probe", cwd, config.id]);
@@ -2957,6 +3110,9 @@ export class AcpAssistantRunner {
         const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
         const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
         if (resolved) {
+          const diskCached = this.shouldUseDiskCatalogCache(preEnv)
+            ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels)
+            : null;
           const fastActive: AcpHarnessInfo = {
             id: config.id,
             label: config.label ?? config.id,
@@ -2966,6 +3122,9 @@ export class AcpAssistantRunner {
             probeStatus: "installed",
             supportsModelSelect: true,
             supportsSessionResume: true,
+            ...(diskCached?.version ? { version: diskCached.version } : {}),
+            ...(diskCached?.supportsEffort !== undefined ? { supportsEffort: diskCached.supportsEffort } : {}),
+            ...(diskCached?.models.length ? { models: diskCached.models } : {}),
           };
           return structuredClone(fastActive);
         }
@@ -2989,12 +3148,18 @@ export class AcpAssistantRunner {
       info.args = resolved.displayArgs;
     }
     if (options.fastScan && !options.refresh) {
+      const diskCached = this.shouldUseDiskCatalogCache(preEnv)
+        ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels)
+        : null;
       const fastInfo: AcpHarnessInfo = {
         ...info,
         available: true,
         probeStatus: "installed",
         supportsModelSelect: true,
         supportsSessionResume: true,
+        ...(diskCached?.version ? { version: diskCached.version } : {}),
+        ...(diskCached?.supportsEffort !== undefined ? { supportsEffort: diskCached.supportsEffort } : {}),
+        ...(diskCached?.models.length ? { models: diskCached.models } : {}),
       };
       if (!this.closing) {
         void this.probe(config, { cwd, refresh: false }).catch(() => {});
@@ -3119,6 +3284,15 @@ export class AcpAssistantRunner {
             });
           }
         }
+        if (!info.authRequired && models.length === 0 && this.shouldUseDiskCatalogCache(preEnv)) {
+          const diskCached = readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels);
+          if (diskCached?.models.length) {
+            models = diskCached.models;
+            if (diskCached.supportsEffort !== undefined && info.supportsEffort === undefined) {
+              info.supportsEffort = diskCached.supportsEffort;
+            }
+          }
+        }
         const anyModelHasLevels = models.some((m) => (m.thinkingLevels?.length ?? 0) > 0);
         const allModelsExplicitlyEmpty = models.length > 0 && models.every((m) => m.thinkingLevels !== undefined && m.thinkingLevels.length === 0);
         if (session.hasThoughtOption || anyModelHasLevels) {
@@ -3128,6 +3302,18 @@ export class AcpAssistantRunner {
         }
         info.models = models;
         info.supportsModelSelect = session.canSelect || models.length > 0;
+        if (!info.authRequired && models.length > 0 && this.shouldUseDiskCatalogCache(preEnv)) {
+          writeAcpCatalogDiskCache(
+            config.id,
+            {
+              models,
+              supportsEffort: info.supportsEffort,
+              version: info.version,
+              updatedAt: this.now(),
+            },
+            preEnv,
+          );
+        }
         return info;
       } finally {
         deadline.clear();

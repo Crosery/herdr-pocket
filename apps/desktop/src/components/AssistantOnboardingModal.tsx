@@ -1244,7 +1244,7 @@ export function AssistantOnboardingModal({
                           effort: acpEffort,
                           deviceId: acpDeviceId || undefined,
                         }}
-                        onSelectAcp={(harnessId, modelId) => {
+                        onSelectAcp={(harnessId, modelId, explicitEffort) => {
                           userTouchedHarnessRef.current = true;
                           const cleanModel = modelId ?? "";
                           const harnessChanged = harnessId !== acpHarness;
@@ -1264,7 +1264,11 @@ export function AssistantOnboardingModal({
                           });
                           const nextEffort = clampAcpModelEffort(
                             nextLevels,
-                            harnessChanged ? undefined : acpEffort,
+                            explicitEffort !== undefined
+                              ? explicitEffort
+                              : harnessChanged
+                                ? undefined
+                                : acpEffort,
                             cleanModel || undefined,
                           );
                           setAcpHarness(harnessId);

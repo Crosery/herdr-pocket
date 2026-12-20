@@ -3348,6 +3348,7 @@ export interface HarnessSwitchPlan {
 }
 
 import {
+  DEFAULT_HTTP_MODEL_THINKING_LEVELS,
   HARNESS_DEFAULT_THINKING_LEVELS,
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
@@ -3364,6 +3365,7 @@ import {
   parseTerminalModelAndThinking,
   refinesCodexFamily,
   resolveEffectiveModelId,
+  resolveHttpModelThinkingLevels,
   resolveThinkingLevelsForModel,
   sameModelId,
   sanitizePlausibleModelId,
@@ -3371,10 +3373,12 @@ import {
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
   type OmpModelRole,
+  type ResolveHttpModelThinkingLevelsInput,
   type ResolveThinkingLevelsInput,
 } from "./modelsMeta.ts";
 
 export {
+  DEFAULT_HTTP_MODEL_THINKING_LEVELS,
   HARNESS_DEFAULT_THINKING_LEVELS,
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
@@ -3391,6 +3395,7 @@ export {
   parseTerminalModelAndThinking,
   refinesCodexFamily,
   resolveEffectiveModelId,
+  resolveHttpModelThinkingLevels,
   resolveThinkingLevelsForModel,
   sameModelId,
   sanitizePlausibleModelId,
@@ -3398,6 +3403,7 @@ export {
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
   type OmpModelRole,
+  type ResolveHttpModelThinkingLevelsInput,
   type ResolveThinkingLevelsInput,
 };
 
@@ -3961,6 +3967,8 @@ export interface ProviderView {
 export interface ModelRef {
   provider: string;
   model: string;
+  /** Optional reasoning/thinking effort level for this HTTP API model (e.g. "low", "medium", "high", "xhigh", "max"). */
+  effort?: string;
 }
 
 export type VoiceProviderId = "moss-live" | "openai-realtime";

@@ -45,6 +45,7 @@ import {
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels,
+  resolveHttpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type Agent,
@@ -449,14 +450,16 @@ export function AssistantView({
 
   const effectiveThinkingTarget = useMemo(() => {
     if (driverMode === "agent") {
-      return { modelId: "", harnessId: "", supportsEffort: false };
+      return { kind: "none" as const, modelId: "", harnessId: "", protocol: undefined as string | undefined, supportsEffort: false };
     }
     if (isAcpExecution) {
       const liveModels = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models ?? [];
       const seeded = mergeAcpHarnessModelChoices(activeAcpHarness, liveModels)[0]?.id || "";
       return {
+        kind: "acp" as const,
         modelId: assistantCfg?.acp?.model?.trim() || seeded,
         harnessId: activeAcpHarness,
+        protocol: undefined as string | undefined,
         supportsEffort: getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
       };
     }
@@ -464,27 +467,31 @@ export function AssistantView({
       const liveModels = acpHarnesses.find((h) => h.id === firstReadyZeroStateHarness.id)?.models ?? [];
       const seeded = mergeAcpHarnessModelChoices(firstReadyZeroStateHarness.id, liveModels)[0]?.id || "";
       return {
+        kind: "acp" as const,
         modelId: seeded,
         harnessId: firstReadyZeroStateHarness.id,
+        protocol: undefined as string | undefined,
         supportsEffort: getCommonAcpHarnessEntry(firstReadyZeroStateHarness.id)?.supportsEffort !== false,
       };
     }
     if (primaryModel) {
+      const providerInfo = assistantCfg?.providers?.find((p) => p.id === primaryModel.provider);
       return {
+        kind: "http" as const,
         modelId: primaryModel.model,
         harnessId: primaryModel.provider,
-        supportsEffort: false,
+        protocol: providerInfo?.protocol,
+        supportsEffort: true,
       };
     }
-    return { modelId: "", harnessId: "", supportsEffort: false };
-  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+    return { kind: "none" as const, modelId: "", harnessId: "", protocol: undefined as string | undefined, supportsEffort: false };
+  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, assistantCfg?.providers, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const acpModelsCacheVersion = useAcpModelsCacheVersion();
 
   useEffect(() => {
     if (driverMode === "agent") return;
-    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
-    if (!isEffectiveAcp) return;
+    if (effectiveThinkingTarget.kind !== "acp") return;
     const targetHarness = effectiveThinkingTarget.harnessId;
     if (!targetHarness) return;
     const liveHarness = acpHarnesses.find((h) => h.id === targetHarness);
@@ -498,17 +505,22 @@ export function AssistantView({
     assistantCfg?.acp?.deviceId,
     driverMode,
     effectiveThinkingTarget.harnessId,
-    firstReadyZeroStateHarness,
-    isAcpExecution,
-    primaryModel,
+    effectiveThinkingTarget.kind,
   ]);
 
   const effectiveThinkingLevels = useMemo(() => {
     void acpModelsCacheVersion;
-    if (driverMode === "agent" || !effectiveThinkingTarget.harnessId) return [];
-    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
-    if (!isEffectiveAcp) return [];
+    if (driverMode === "agent" || effectiveThinkingTarget.kind === "none") return [];
+    if (effectiveThinkingTarget.kind === "http") {
+      const resolved = resolveHttpModelThinkingLevels({
+        modelId: effectiveThinkingTarget.modelId,
+        provider: effectiveThinkingTarget.harnessId,
+        protocol: effectiveThinkingTarget.protocol,
+      });
+      return resolved.length >= 2 ? resolved : [];
+    }
     const harnessId = effectiveThinkingTarget.harnessId;
+    if (!harnessId) return [];
     const liveHarness = acpHarnesses.find((h) => h.id === harnessId);
     const cachedModels = getCachedAcpModelsMap(assistantCfg?.acp?.deviceId)[harnessId] ?? [];
     const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
@@ -521,20 +533,25 @@ export function AssistantView({
     });
     // Hide the clickable effort dropdown when a model has 0 levels or only 1 fixed level.
     return resolved.length >= 2 ? resolved : [];
-  }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+  }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget]);
 
   const effectiveCurrentThinking = useMemo(() => {
     if (effectiveThinkingLevels.length === 0) return "";
+    if (effectiveThinkingTarget.kind === "http") {
+      const rawHttpEffort = primaryModel?.effort?.trim();
+      const candidate = rawHttpEffort || "medium";
+      return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
+    }
     const rawEffort = assistantCfg?.acp?.effort?.trim();
     const inferred = !rawEffort && effectiveThinkingTarget.modelId
       ? inferAgentModelAndThinking(effectiveThinkingTarget.harnessId, effectiveThinkingTarget.modelId).currentThinking
       : undefined;
     const candidate = rawEffort || inferred || "medium";
     return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
-  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget]);
+  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget, primaryModel?.effort]);
 
   const switchToAcpHarness = useCallback(
-    async (harnessId: string, modelId?: string) => {
+    async (harnessId: string, modelId?: string, explicitEffort?: string) => {
       setAssistantDriverMode("model");
       setDriverMenuMode(null);
       const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
@@ -551,7 +568,12 @@ export function AssistantView({
         models: mergedChoices,
         supportsEffort: liveHarness?.supportsEffort,
       });
-      const baseEffort = harnessChanged ? undefined : baseCfg.acp?.effort;
+      const baseEffort =
+        explicitEffort !== undefined
+          ? explicitEffort
+          : harnessChanged
+            ? undefined
+            : baseCfg.acp?.effort;
       const clampedEffort = clampAcpModelEffort(nextLevels, baseEffort, cleanModel);
       const preservedPermMode =
         baseCfg.acp?.permissionMode === "ask"
@@ -592,10 +614,11 @@ export function AssistantView({
         }));
         if (engineSwitchSeqRef.current === seq) {
           setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          const effortSuffix = clampedEffort ? ` · ${formatEffortLabel(clampedEffort, true)}` : "";
           toast(
             cleanModel
-              ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}`
-              : `已切换至 ${formatAcpHarnessLabel(harnessId)}`,
+              ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}${effortSuffix}`
+              : `已切换至 ${formatAcpHarnessLabel(harnessId)}${effortSuffix}`,
           );
         }
       } catch (e) {
@@ -606,6 +629,49 @@ export function AssistantView({
       }
     },
     [acpHarnesses, assistantCfg, toast],
+  );
+
+  const switchHttpModelEffort = useCallback(
+    async (effort: string | undefined, targetRef?: ModelRef) => {
+      setAssistantDriverMode("model");
+      const baseCfg = assistantCfg ?? assistantConfigStore.get().config;
+      if (!baseCfg) return;
+      const currentModels = baseCfg.models ?? [];
+      const ref = targetRef ?? currentModels[0];
+      if (!ref) return;
+      const cleanEffort = effort?.trim().toLowerCase() || undefined;
+      const updateModelsList = (list: readonly ModelRef[]): ModelRef[] => {
+        const idx = list.findIndex((m) => m.provider === ref.provider && m.model === ref.model);
+        const existing = idx >= 0 ? list[idx]! : ref;
+        const updated: ModelRef = {
+          provider: existing.provider,
+          model: existing.model,
+          ...(cleanEffort ? { effort: cleanEffort } : {}),
+        };
+        if (idx < 0) return [updated, ...list];
+        if (idx === 0) return [updated, ...list.slice(1)];
+        return [updated, ...list.filter((_, i) => i !== idx)];
+      };
+      const nextModels = updateModelsList(currentModels);
+      const seq = ++engineSwitchSeqRef.current;
+      setOptimisticPatch({ seq, executionMode: "model", models: nextModels });
+      try {
+        await saveAssistantConfigWithRevRetry((latest) => ({
+          rev: latest.rev,
+          executionMode: "model",
+          models: updateModelsList(latest.models ?? []),
+        }));
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+        }
+      } catch (e) {
+        if (engineSwitchSeqRef.current === seq) {
+          setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
+          toast(assistantActionError(e, "更新思考等级失败"), true);
+        }
+      }
+    },
+    [assistantCfg, toast],
   );
 
   const switchAcpEffort = useCallback(
@@ -2130,12 +2196,21 @@ export function AssistantView({
                     <EffortSliderControl
                       levels={effectiveThinkingLevels}
                       currentLevel={effectiveCurrentThinking || "medium"}
+                      allowReselect={
+                        effectiveThinkingTarget.kind === "http"
+                          ? !primaryModel?.effort
+                          : !assistantCfg?.acp?.effort
+                      }
                       modelLabel={
                         effectiveThinkingTarget.modelId ||
                         (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)
                       }
                       onSelect={(lvl) => {
-                        void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                        if (effectiveThinkingTarget.kind === "http") {
+                          void switchHttpModelEffort(lvl);
+                        } else {
+                          void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                        }
                       }}
                       onOpenModels={() => setDriverMenuMode("model")}
                     />
@@ -2158,9 +2233,10 @@ export function AssistantView({
                       activeAgentKey={effectiveDriverAgent?.key ?? null}
                       onlineAgents={onlineAgents}
                       devicesMap={devicesMap}
-                      onSelectAcp={(harnessId, modelId) => void switchToAcpHarness(harnessId, modelId)}
+                      onSelectAcp={(harnessId, modelId, effort) => void switchToAcpHarness(harnessId, modelId, effort)}
                       onSelectEffort={(effort) => void switchAcpEffort(effort)}
                       onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
+                      onSelectHttpEffort={(effort, ref) => void switchHttpModelEffort(effort, ref)}
                       onSelectLiveAgent={(a) => {
                         setAssistantDriverMode("agent", a.key);
                         setDriverMenuMode(null);
