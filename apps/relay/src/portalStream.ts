@@ -72,6 +72,60 @@ export const PORTAL_STREAM_MAX_SAFE_FILENAME_LEN = 120;
 
 const STREAM_ROUTE_RE = /^\/v1\/portal-fs\/stream\/([A-Za-z0-9_-]{32,64})\/([^/]+)$/;
 const RAW_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+/** Hardened sandbox CSP attached to every `/v1/portal-fs/stream/*` response to block active content / same-origin XSS. */
+export const PORTAL_STREAM_SANDBOX_CSP = "default-src 'none'; sandbox";
+/** Referrer policy attached to every `/v1/portal-fs/stream/*` response. */
+export const PORTAL_STREAM_REFERRER_POLICY = "no-referrer";
+
+const SAFE_INLINE_MEDIA_MIME_RE = /^(?:video|audio)\/[a-z0-9][a-z0-9.+-]*$/;
+const SAFE_INLINE_EXACT_MIMES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/x-icon",
+  "application/pdf",
+  "text/plain",
+]);
+
+/** Strips CR/LF, control chars, quotes, backslashes, semicolons, and path separators for safe `Content-Disposition`. */
+export function sanitizeAttachmentHeaderFilename(rawName: string): { ascii: string; utf8Encoded: string } {
+  const cleaned = rawName
+    .replace(/[\r\n\0-\x1f\x7f"\\;/]/g, "_")
+    .trim()
+    .slice(0, PORTAL_STREAM_MAX_SAFE_FILENAME_LEN) || "download.bin";
+  const ascii = cleaned.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_") || "download.bin";
+  const utf8Encoded = encodeURIComponent(cleaned).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return { ascii, utf8Encoded };
+}
+
+/**
+ * Resolves safe `Content-Type` and optional `Content-Disposition` headers for streamed host files.
+ * Strictly allowlists benign inline media/images/PDF/plain text; downgrades active web content
+ * (`text/html`, `image/svg+xml`, `application/xhtml+xml`, XML, JS, CSS, etc.) to
+ * `application/octet-stream` + `Content-Disposition: attachment` to prevent same-origin XSS.
+ */
+export function resolveSafeStreamContentHeaders(
+  rawMime: string,
+  safeName: string,
+): { contentType: string; contentDisposition?: string } {
+  const baseMime = (rawMime || "").split(";")[0]!.trim().toLowerCase();
+  if (SAFE_INLINE_MEDIA_MIME_RE.test(baseMime)) {
+    return { contentType: baseMime };
+  }
+  if (SAFE_INLINE_EXACT_MIMES.has(baseMime)) {
+    return {
+      contentType: baseMime === "text/plain" ? "text/plain; charset=utf-8" : baseMime,
+    };
+  }
+  const { ascii, utf8Encoded } = sanitizeAttachmentHeaderFilename(safeName);
+  return {
+    contentType: "application/octet-stream",
+    contentDisposition: `attachment; filename="${ascii}"; filename*=UTF-8''${utf8Encoded}`,
+  };
+}
 
 export interface ParsedByteRange {
   start: number;
@@ -243,6 +297,8 @@ function sendStreamJson(res: ServerResponse, status: number, body: unknown): voi
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "Content-Security-Policy": PORTAL_STREAM_SANDBOX_CSP,
+    "Referrer-Policy": PORTAL_STREAM_REFERRER_POLICY,
     "X-Content-Type-Options": "nosniff",
   });
   res.end(data);
@@ -260,6 +316,7 @@ function mapHostRpcErrorToHttp(err: unknown): { status: number; code: RpcError["
     if (code === "not_found") return { status: 404, code, message };
     if (code === "forbidden") return { status: 403, code, message };
     if (code === "bad_request") return { status: 400, code, message };
+    if (code === "conflict") return { status: 409, code, message };
     if (code === "offline") return { status: 503, code, message };
     if (code === "timeout") return { status: 504, code, message };
     if (code === "unsupported") return { status: 501, code, message };
@@ -742,6 +799,8 @@ export class PortalStreamManager {
         "Accept-Ranges": "bytes",
         "Content-Range": `bytes */${session.size}`,
         "Cache-Control": "private, no-store",
+        "Content-Security-Policy": PORTAL_STREAM_SANDBOX_CSP,
+        "Referrer-Policy": PORTAL_STREAM_REFERRER_POLICY,
         "X-Content-Type-Options": "nosniff",
       });
       res.end();
@@ -752,14 +811,18 @@ export class PortalStreamManager {
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : Math.max(0, session.size - 1);
     const contentLength = session.size === 0 ? 0 : end - start + 1;
+    const safeContent = resolveSafeStreamContentHeaders(session.mime, session.safeName);
 
     const baseHeaders: Record<string, string> = {
       "Accept-Ranges": "bytes",
-      "Content-Type": session.mime,
+      "Content-Type": safeContent.contentType,
       "Content-Length": String(contentLength),
       "Cache-Control": "private, no-store",
+      "Content-Security-Policy": PORTAL_STREAM_SANDBOX_CSP,
+      "Referrer-Policy": PORTAL_STREAM_REFERRER_POLICY,
       "X-Content-Type-Options": "nosniff",
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
+      ...(safeContent.contentDisposition ? { "Content-Disposition": safeContent.contentDisposition } : {}),
       ...(isPartial ? { "Content-Range": `bytes ${start}-${end}/${session.size}` } : {}),
     };
 
@@ -928,10 +991,18 @@ export class PortalStreamManager {
           );
           if (blockCtrl.signal.aborted || this.closed) throw makeAbortError();
           if (typeof chunk.size === "number" && chunk.size !== session.size) {
+            this.sessions.delete(session.token);
+            this.evictCacheForTokens(new Set([session.token]));
             throw Object.assign(new Error("文件大小已变更，请重新打开播放"), { code: "conflict" });
           }
-          if (session.expectedMtime === undefined && typeof chunk.mtime === "number" && chunk.mtime > 0) {
-            session.expectedMtime = chunk.mtime;
+          if (typeof chunk.mtime === "number" && chunk.mtime > 0) {
+            if (session.expectedMtime === undefined) {
+              session.expectedMtime = chunk.mtime;
+            } else if (chunk.mtime !== session.expectedMtime) {
+              this.sessions.delete(session.token);
+              this.evictCacheForTokens(new Set([session.token]));
+              throw Object.assign(new Error("文件已在宿主机更新，请重新打开播放"), { code: "conflict" });
+            }
           }
           const buf = Buffer.from(chunk.base64 ?? "", "base64");
           if (buf.byteLength === 0 && blockLen > 0) {

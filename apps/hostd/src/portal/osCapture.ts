@@ -4326,7 +4326,7 @@ export class OsCaptureDriver {
       return;
     }
 
-    if (this.hasCmd("ydotool", info.env)) {
+    if (info.sessionType.startsWith("wayland") && this.hasCmd("ydotool", info.env)) {
       await this.applyWaylandYdotoolInput(info.env, input, absPoint);
       return;
     }

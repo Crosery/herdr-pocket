@@ -242,19 +242,38 @@ test("Linux Wayland: missing ydotool rejects clearly, ydotool supports wheel/dbl
     ydotoolDriver.dispose();
   }
 
-  // 3) Headless Linux must reject injectInput cleanly
-  const headlessDriver = new OsCaptureDriver({
-    platform: "linux",
+  // 3) Headless Linux must reject injectInput cleanly (even when ydotool binary is installed!)
+  const headlessExecs: Array<{ cmd: string; args: string[] }> = [];
+  const headlessDeps = {
+    platform: "linux" as const,
     env: {},
     pathExists: () => false,
     readDir: () => [],
-    hasCmd: () => false,
-    execBin: async () => OK_EXEC,
-  });
+    hasCmd: (cmd: string) => cmd === "ydotool",
+    execBin: async (cmd: string, args: string[]) => {
+      headlessExecs.push({ cmd, args });
+      return OK_EXEC;
+    },
+  };
+  const headlessCaps = computeCapabilities({ deps: headlessDeps, hasCdpBrowser: false });
+  assert.equal(headlessCaps.sessionType, "headless");
+  assert.equal(headlessCaps.canInjectInput, false);
+  assert.equal(headlessCaps.inputUnavailableReason, LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON);
+
+  const headlessDriver = new OsCaptureDriver(headlessDeps);
   try {
     await assert.rejects(
       () => headlessDriver.injectInput("screen:0", { type: "pointer", action: "click", nx: 0.5, ny: 0.5 }),
       (err: unknown) => err instanceof Error && err.message === LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON,
+    );
+    await assert.rejects(
+      () => headlessDriver.injectInput("screen:0", { type: "text", text: "must-not-run-ydotool" }),
+      (err: unknown) => err instanceof Error && err.message === LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON,
+    );
+    assert.equal(
+      headlessExecs.length,
+      0,
+      `headless Linux must NEVER invoke ydotool even when installed; observed: ${JSON.stringify(headlessExecs)}`,
     );
   } finally {
     headlessDriver.dispose();

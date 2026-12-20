@@ -12,7 +12,11 @@ import {
 import {
   PORTAL_STREAM_BLOCK_BYTES,
   PORTAL_STREAM_CACHE_MAX_BYTES,
+  PORTAL_STREAM_REFERRER_POLICY,
+  PORTAL_STREAM_SANDBOX_CSP,
   parsePortalHttpRange,
+  resolveSafeStreamContentHeaders,
+  sanitizeAttachmentHeaderFilename,
 } from "../src/portalStream.ts";
 import { Relay } from "../src/server.ts";
 
@@ -485,4 +489,160 @@ test("Active stream concurrency cap returns HTTP 429 cleanly when overloaded", a
   assert.equal(statuses.filter((s) => s === 206).length, 2);
   assert.equal(statuses.filter((s) => s === 429).length, 2);
   assert.equal(h.relay.portalStreams.stats().activeRequests, 0);
+});
+
+test("P0-1 security: HTML/SVG/active web files downgrade to attachment + octet-stream with sandbox CSP, while video/mp4 streams inline with sandbox CSP", async (t) => {
+  const htmlBody = Buffer.from("<!doctype html><script>alert(localStorage.getItem('token'))</script>", "utf8");
+  const svgBody = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>', "utf8");
+  const jsBody = Buffer.from("console.log('active');", "utf8");
+  const mp4Body = Buffer.from("0123456789ABCDEF".repeat(64), "utf8");
+
+  const h = await setupHarness(t, {
+    files: {
+      "pages/evil.html": {
+        size: htmlBody.byteLength,
+        mime: "text/html; charset=utf-8",
+        mtime: 1_750_000_001_000,
+        entryPath: "pages/evil.html",
+        byteAt: (i) => htmlBody[i]!,
+      },
+      "images/xss.svg": {
+        size: svgBody.byteLength,
+        mime: "image/svg+xml",
+        mtime: 1_750_000_001_000,
+        entryPath: "images/xss.svg",
+        byteAt: (i) => svgBody[i]!,
+      },
+      "scripts/app.js": {
+        size: jsBody.byteLength,
+        mime: "application/javascript; charset=utf-8",
+        mtime: 1_750_000_001_000,
+        entryPath: "scripts/app.js",
+        byteAt: (i) => jsBody[i]!,
+      },
+      "clips/demo.mp4": {
+        size: mp4Body.byteLength,
+        mime: "video/mp4",
+        mtime: 1_750_000_001_000,
+        entryPath: "clips/demo.mp4",
+        byteAt: (i) => mp4Body[i]!,
+      },
+    },
+  });
+
+  // Verify header-injection defense in Content-Disposition filename sanitization
+  const sanitized = sanitizeAttachmentHeaderFilename('evil"\r\nX-Injected: 1;\\bad.html');
+  assert.equal(/[\r\n"\\;]/.test(sanitized.ascii), false);
+  const cssHeaders = resolveSafeStreamContentHeaders("text/css", "style.css");
+  assert.equal(cssHeaders.contentType, "application/octet-stream");
+  assert.match(cssHeaders.contentDisposition ?? "", /^attachment;/);
+
+  // Active web files (.html, .svg, .js) MUST downgrade to application/octet-stream + attachment + sandbox CSP
+  for (const activePath of ["pages/evil.html", "images/xss.svg", "scripts/app.js"]) {
+    const minted = await h.api(RELAY_PORTAL_STREAM_SESSION_PATH, {
+      token: h.viewer.token,
+      body: { deviceId: h.host.device.id, path: activePath },
+    });
+    assert.equal(minted.status, 200);
+    const url = `${h.base}${minted.json.streamUrl}`;
+
+    for (const [method, headers] of [
+      ["HEAD", {}],
+      ["GET", {}],
+      ["GET", { Range: "bytes=0-15" }],
+    ] as const) {
+      const res = await fetch(url, { method, headers });
+      assert.ok(res.status === 200 || res.status === 206, `expected 200/206 for ${activePath} ${method}`);
+      assert.equal(res.headers.get("content-type"), "application/octet-stream", `${activePath} must never serve active MIME`);
+      assert.match(res.headers.get("content-disposition") ?? "", /^attachment; filename="/, `${activePath} must force attachment`);
+      assert.equal(res.headers.get("content-security-policy"), PORTAL_STREAM_SANDBOX_CSP);
+      assert.match(res.headers.get("content-security-policy") ?? "", /sandbox/);
+      assert.equal(res.headers.get("referrer-policy"), PORTAL_STREAM_REFERRER_POLICY);
+      assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+      await res.arrayBuffer();
+    }
+  }
+
+  // Benign video/mp4 retains video/mp4 inline playback AND still carries sandbox CSP + no-referrer + nosniff
+  const videoMint = await h.api(RELAY_PORTAL_STREAM_SESSION_PATH, {
+    token: h.viewer.token,
+    body: { deviceId: h.host.device.id, path: "clips/demo.mp4" },
+  });
+  assert.equal(videoMint.status, 200);
+  const videoUrl = `${h.base}${videoMint.json.streamUrl}`;
+  for (const [method, headers] of [
+    ["HEAD", {}],
+    ["GET", { Range: "bytes=0-31" }],
+  ] as const) {
+    const res = await fetch(videoUrl, { method, headers });
+    assert.ok(res.status === 200 || res.status === 206);
+    assert.equal(res.headers.get("content-type"), "video/mp4");
+    assert.equal(res.headers.get("content-disposition"), null, "video/mp4 must play inline without attachment disposition");
+    assert.equal(res.headers.get("content-security-policy"), PORTAL_STREAM_SANDBOX_CSP);
+    assert.equal(res.headers.get("referrer-policy"), PORTAL_STREAM_REFERRER_POLICY);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    await res.arrayBuffer();
+  }
+});
+
+test("P1-1: same-size in-place file overwrite (mtime change) evicts stale LRU blocks and rejects with 409 Conflict instead of splicing corrupt data", async (t) => {
+  const fileSize = 256 * 1024; // 4 blocks of 64 KiB
+  const v1Spec: VirtualFileSpec = {
+    size: fileSize,
+    mime: "video/mp4",
+    mtime: 1_750_000_010_000,
+    entryPath: "clips/mutable.mp4",
+    byteAt: makeVirtualPattern(11),
+  };
+  const files: Record<string, VirtualFileSpec> = {
+    "clips/mutable.mp4": v1Spec,
+  };
+
+  const h = await setupHarness(t, {
+    blockBytes: 64 * 1024,
+    files,
+  });
+
+  const minted = await h.api(RELAY_PORTAL_STREAM_SESSION_PATH, {
+    token: h.viewer.token,
+    body: { deviceId: h.host.device.id, path: "clips/mutable.mp4" },
+  });
+  assert.equal(minted.status, 200);
+  const staleUrl = `${h.base}${minted.json.streamUrl}`;
+
+  // 1) Fetch block 0 (caches block 0 and anchors expectedMtime = v1Spec.mtime)
+  const firstRes = await fetch(staleUrl, { headers: { Range: "bytes=0-65535" } });
+  assert.equal(firstRes.status, 206);
+  assert.deepEqual(Buffer.from(await firstRes.arrayBuffer()), expectedVirtualSlice(v1Spec, 0, 65535));
+  assert.equal(h.relay.portalStreams.stats().cacheEntries, 1);
+
+  // 2) Overwrite file in-place with EXACT SAME SIZE but new mtime and different bytes
+  const v2Spec: VirtualFileSpec = {
+    size: fileSize,
+    mime: "video/mp4",
+    mtime: 1_750_000_099_999,
+    entryPath: "clips/mutable.mp4",
+    byteAt: makeVirtualPattern(99),
+  };
+  files["clips/mutable.mp4"] = v2Spec;
+
+  // 3) Next uncached block read on stale session must detect mtime mismatch, return 409 Conflict, and evict LRU cache
+  const conflictRes = await fetch(staleUrl, { headers: { Range: "bytes=65536-131071" } });
+  assert.equal(conflictRes.status, 409, "same-size mtime mutation must return 409 Conflict");
+  assert.equal(h.relay.portalStreams.stats().cacheEntries, 0, "stale LRU blocks must be immediately evicted");
+  assert.equal(h.relay.portalStreams.stats().cacheBytes, 0);
+
+  // 4) Subsequent read of block 0 on invalidated stale session must NOT serve stale cached bytes
+  const afterConflictRes = await fetch(staleUrl, { headers: { Range: "bytes=0-65535" } });
+  assert.equal(afterConflictRes.status, 404);
+
+  // 5) Fresh stream session serves consistent v2 bytes end-to-end
+  const freshMint = await h.api(RELAY_PORTAL_STREAM_SESSION_PATH, {
+    token: h.viewer.token,
+    body: { deviceId: h.host.device.id, path: "clips/mutable.mp4" },
+  });
+  assert.equal(freshMint.status, 200);
+  const freshRes = await fetch(`${h.base}${freshMint.json.streamUrl}`, { headers: { Range: "bytes=0-131071" } });
+  assert.equal(freshRes.status, 206);
+  assert.deepEqual(Buffer.from(await freshRes.arrayBuffer()), expectedVirtualSlice(v2Spec, 0, 131071));
 });

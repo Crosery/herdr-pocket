@@ -2558,13 +2558,16 @@ export function FileViewer({
     }
     let alive = true;
     const ctrl = new AbortController();
-    const timeout = window.setTimeout(() => ctrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
+    const probeCtrl = new AbortController();
+    const onParentAbort = () => probeCtrl.abort();
+    ctrl.signal.addEventListener("abort", onParentAbort, { once: true });
+    const timeout = window.setTimeout(() => probeCtrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
     const ticketRequest = rpcCall(agentDeviceId, "portal.fileTicket", {
       agent: agentKey,
       path: tab.absPath || tab.path,
       ...(agentCwd ? { cwd: agentCwd } : {}),
     }, DIRECT_PREVIEW_TIMEOUT_MS);
-    void waitForDirectTicket(ticketRequest, ctrl.signal)
+    void waitForDirectTicket(ticketRequest, probeCtrl.signal)
       .then(async (ticket) => {
         if (!alive) return;
         if (!ticket.isDir) setFetchedSize(ticket.size);
@@ -2573,7 +2576,7 @@ export function FileViewer({
           // Verify P2P HTTP port is directly reachable before pointing iframes/media at it.
           const ok = await fetch(candidateUrl, {
             method: "HEAD",
-            signal: ctrl.signal,
+            signal: probeCtrl.signal,
           })
             .then((r) => r.ok)
             .catch(() => false);
@@ -2636,11 +2639,14 @@ export function FileViewer({
       })
       .finally(() => {
         window.clearTimeout(timeout);
+        ctrl.signal.removeEventListener("abort", onParentAbort);
       });
     return () => {
       alive = false;
       window.clearTimeout(timeout);
-      ctrl?.abort();
+      ctrl.signal.removeEventListener("abort", onParentAbort);
+      probeCtrl.abort();
+      ctrl.abort();
     };
   }, [agentCwd, agentDeviceId, agentKey, isDirectFetchBinary, isDirectStreamMedia, remoteP2pKey, tab.absPath, tab.path]);
 

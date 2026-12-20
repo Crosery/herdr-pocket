@@ -99,13 +99,33 @@ test("Desktop PortalViewerModal banner distinguishes Linux missing input compone
   // 5) Browser portals (CDP) do not show OS window missing-input warnings
   assert.equal(resolveDesktopPortalInputBanner(linuxX11, "browser").kind, "none");
 
-  // 6) Source-level verification that PortalViewerModal renders both banners & copy command cleanly
+  // 6) Source-level verification that PortalViewerModal renders both banners, copy command, and disabled mode controls cleanly
   const modalSrc = readDesktop("src/components/PortalViewerModal.tsx");
   assert.match(modalSrc, /resolveDesktopPortalInputBanner/);
   assert.match(modalSrc, /inputBanner\.kind === "macos_accessibility"/);
   assert.match(modalSrc, /inputBanner\.kind === "missing_input_component"/);
   assert.match(modalSrc, /复制安装命令/);
   assert.match(modalSrc, /inputBanner\.badgeLabel/);
+  // P2-2: pointer & trackpad mode buttons must be explicitly disabled when host lacks input components
+  assert.match(
+    modalSrc,
+    /<button(?![^>]*<\/button>)[\s\S]*?disabled=\{inputMissingComponent\}(?:(?!<\/button>)[\s\S])*?<span>指针<\/span>/,
+    "pointer mode button must be disabled when inputMissingComponent is true",
+  );
+  assert.match(
+    modalSrc,
+    /<button(?![^>]*<\/button>)[\s\S]*?disabled=\{inputMissingComponent\}(?:(?!<\/button>)[\s\S])*?<span>触控板<\/span>/,
+    "trackpad mode button must be disabled when inputMissingComponent is true",
+  );
+
+  // P2-1: WorkbenchView LAN HEAD probe uses independent probeCtrl so Relay stream session retains live unmount signal
+  const workbenchSrc = readDesktop("src/views/WorkbenchView.tsx");
+  const probeStart = workbenchSrc.indexOf("const probeCtrl = new AbortController();");
+  assert.ok(probeStart >= 0, "WorkbenchView must construct an independent probeCtrl for LAN probe timeout");
+  const probeBlock = workbenchSrc.slice(probeStart, probeStart + 2_200);
+  assert.match(probeBlock, /setTimeout\(\(\) => probeCtrl\.abort\(\)/);
+  assert.match(probeBlock, /method:\s*"HEAD",\s*signal:\s*probeCtrl\.signal/);
+  assert.match(probeBlock, /requestDesktopRelayPortalStreamUrl\([\s\S]*?signal:\s*ctrl\.signal/);
 });
 
 test("Desktop requestDesktopRelayPortalStreamUrl mints opaque Range URLs, blocks Bearer leaks, and falls back on legacy 404", async () => {
