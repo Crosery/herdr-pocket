@@ -83,7 +83,7 @@ import {
   normalizeLiveFooterLabel,
   resolveIsAssistantTurnActive,
 } from "../lib/assistantExecProgress";
-import { CompactTraceViewport } from "../components/CompactTraceViewport";
+import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl, copyToClipboard } from "../lib/bridge";
@@ -2126,7 +2126,9 @@ export const AssistantLiveTurnFooter = memo(function AssistantLiveTurnFooter({
       aria-live="polite"
     >
       <span className="asst-live-turn-indicator" aria-hidden="true" />
-      <span className="asst-live-turn-phase truncate">{phaseLabel}</span>
+      <TraceShimmerText active={active} className="asst-live-turn-phase truncate">
+        {phaseLabel}
+      </TraceShimmerText>
       <span className="asst-exec-dot-sep" aria-hidden="true">·</span>
       <AssistantLiveElapsedClock active={active} startedAt={startedAt} />
     </div>

@@ -753,7 +753,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     if (b.type === "text" && b.text && b.text.trim()) content.push({ type: "text", text: b.text });
     else if (b.type === "tool_use" && b.id && b.name) content.push({ type: "tool_use", id: b.id, name: b.name, input: parseArgs(b.json) });
   }
-  return { content, stopReason, model: t.model, ...(reasoning ? { reasoning } : {}) };
+  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -868,7 +868,7 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (!c?.name) return;
     content.push({ type: "tool_use", id: c.id || `call_${Date.now().toString(36)}_${n}`, name: c.name, input: parseArgs(c.args) });
   });
-  return { content, stopReason, model: t.model, ...(reasoning ? { reasoning } : {}) };
+  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,7 +1002,7 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     content,
     stopReason: stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"),
     model: t.model,
-    ...(reasoning ? { reasoning } : {}),
+    ...(reasoning.trim() ? { reasoning } : {}),
   };
 }
 
@@ -1101,7 +1101,7 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   const content: ContentBlock[] = [];
   if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : stopReason, model: t.model, ...(reasoning ? { reasoning } : {}) };
+  return { content, stopReason: calls.length ? "tool_use" : stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,7 +1185,7 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   const content: ContentBlock[] = [];
   if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : "end_turn", model: t.model, ...(reasoning ? { reasoning } : {}) };
+  return { content, stopReason: calls.length ? "tool_use" : "end_turn", model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
 }
 
 function parseArgs(json: string | undefined): unknown {

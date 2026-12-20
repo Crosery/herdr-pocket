@@ -205,10 +205,14 @@ export function buildAssistantActivityGroupRow(
       cursorTs = Math.max(cursorTs, stepTs) + stepDuration;
 
       if (st.kind === "thinking") {
-        const thinkingText = (st.content ?? st.detail ?? "").trim() || formatStep(st.title);
+        const rawBody = (st.content ?? st.detail ?? "").trim();
+        const rawTitle = formatStep(st.title);
+        const thinkingText =
+          rawBody ||
+          (rawTitle && rawTitle !== "思考过程" && rawTitle !== "思考中…" && rawTitle !== "思考" ? rawTitle : "");
         const isRunningThinking = st.status === "running";
         const stepId = st.id || `${item.id}-thinking-${idx}`;
-        thoughts.push(thinkingText);
+        if (thinkingText) thoughts.push(thinkingText);
         entries.push({
           kind: "thinking",
           id: stepId,

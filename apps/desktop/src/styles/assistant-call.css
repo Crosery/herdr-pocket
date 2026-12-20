@@ -1852,7 +1852,7 @@ html[data-app-focused="false"] .asst-think-media-video,
   letter-spacing: 0.01em;
   line-height: 1.4;
   color: var(--muted);
-  animation: asst-text-shimmer 2.1s ease-in-out infinite;
+  opacity: 1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3101,8 +3101,8 @@ html[data-app-focused="false"] .asst-think-media-video,
 }
 
 @keyframes asst-text-shimmer {
-  0%, 100% { opacity: 0.68; }
-  50% { opacity: 1; }
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(0); }
 }
 
 :root[data-calm] .asst-dot-mascot-img,
@@ -4826,13 +4826,13 @@ html[data-app-focused="false"] .asst-think-pill,
   flex: none;
 }
 
-/* Calm non-transparent breathing text for active turn titles, tail planning cursor, and live footer */
+/* Live turn titles and phase text stay 100% opaque solid color (shimmer highlight uses non-destructive overlay) */
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-chain.is-chatui.is-live .asst-exec-title,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-exec-step.is-planning .asst-exec-text,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-thinking-trace.is-streaming .asst-thinking-title,
 :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-live-turn-phase {
-  color: var(--ink);
-  animation: asst-text-shimmer 2.1s ease-in-out infinite;
+  color: var(--muted);
+  opacity: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {

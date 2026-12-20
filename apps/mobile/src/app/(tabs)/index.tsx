@@ -70,6 +70,7 @@ import {
   DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
   MOBILE_COMPANION_MOOD_META,
   buildMobileInterleavedTraceTimeline,
+  classifyMobileToolIconName,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
   formatMobileExecFooterPhase,
@@ -1859,12 +1860,113 @@ const AssistantExecChain = memo(function AssistantExecChain({
 
   if (timeline.entries.length === 0) return null;
   const totalDisplayedSteps = timeline.entries.length;
+  const isSinglePureThinking =
+    timeline.toolCount === 0 &&
+    timeline.entries.length === 1 &&
+    timeline.entries[0]?.kind === "thinking" &&
+    !timeline.showTailPlanning;
+
+  // Single pure-thinking turn: render ONE clean disclosure row (live OR settled) without
+  // stacking a duplicate header + scroll item + footer row.
+  if (isSinglePureThinking) {
+    const single = timeline.entries[0]!;
+    const singleExpanded = expandedEntryIds.has(single.id);
+    const singleLabel = isLive ? "思考中…" : "思考过程";
+    const singlePreview = single.preview.trim();
+    return (
+      <View style={{ alignSelf: "stretch", gap: 4 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: singleExpanded }}
+          accessibilityLabel={singlePreview ? `${singleLabel} · ${singlePreview}` : singleLabel}
+          disabled={!single.expandable}
+          onPress={() => {
+            if (single.expandable) toggleEntryExpanded(single.id);
+          }}
+          hitSlop={6}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 2,
+            paddingVertical: 3,
+            opacity: single.expandable && pressed ? 0.65 : 1,
+          })}
+        >
+          {isLive ? (
+            <ActivityIndicator size={12} color={p.muted} />
+          ) : (
+            <MaterialCommunityIcons name="head-lightbulb-outline" size={14} color={p.faint} />
+          )}
+          <Text
+            style={{
+              flexShrink: 0,
+              color: isLive ? p.ink : p.muted,
+              fontSize: 12.5,
+              fontFamily: fonts.bodySemi,
+            }}
+          >
+            {singleLabel}
+          </Text>
+          {singlePreview ? (
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: p.faint,
+                fontSize: 12,
+                fontFamily: fonts.body,
+              }}
+            >
+              {singlePreview}
+            </Text>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          {isLive ? (
+            <AssistantLiveElapsed active={isLive} startedAt={startedAt} color={p.faint} />
+          ) : null}
+          {single.expandable ? (
+            <MaterialCommunityIcons
+              name={singleExpanded ? "chevron-down" : "chevron-right"}
+              size={14}
+              color={p.faint}
+            />
+          ) : null}
+        </Pressable>
+        {singleExpanded && single.fullText ? (
+          <View
+            style={{
+              marginLeft: 18,
+              paddingLeft: 8,
+              paddingVertical: 4,
+              borderLeftWidth: 1.5,
+              borderLeftColor: p.divider,
+            }}
+          >
+            <Text style={{ color: p.muted, fontSize: 11.5, lineHeight: 17, fontFamily: fonts.body }}>
+              {single.fullText}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  const settledCollapsed = !isLive && !open;
+  const settledFooterLabel = formatMobileExecFooterPhase({
+    isTurnActive: false,
+    hasRunningStep: false,
+    totalCount: totalDisplayedSteps,
+  });
+
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        accessibilityLabel={summary}
+        accessibilityLabel={settledCollapsed ? `${summary} · ${settledFooterLabel}` : summary}
         onPress={() => {
           Haptics.selectionAsync().catch(() => undefined);
           setUserToggled((prev) => !(prev !== null ? prev : isLive));
@@ -1879,7 +1981,11 @@ const AssistantExecChain = memo(function AssistantExecChain({
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={15} color={p.faint} />
+        <MaterialCommunityIcons
+          name={timeline.toolCount > 0 ? "wrench-outline" : "head-lightbulb-outline"}
+          size={14}
+          color={p.faint}
+        />
         <Text
           numberOfLines={1}
           style={{
@@ -1892,6 +1998,12 @@ const AssistantExecChain = memo(function AssistantExecChain({
         >
           {summary}
         </Text>
+        {settledCollapsed ? (
+          <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.body, flexShrink: 0 }}>
+            {settledFooterLabel}
+          </Text>
+        ) : null}
+        <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
       {open ? (
         <ScrollView
@@ -1931,7 +2043,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
                       <ActivityIndicator size={11} color={p.accentText} />
                     ) : (
                       <MaterialCommunityIcons
-                        name={isExpanded ? "chevron-down" : "atom"}
+                        name="head-lightbulb-outline"
                         size={13}
                         color={isExpanded ? p.ink : p.faint}
                       />
@@ -1949,6 +2061,13 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     >
                       {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
+                    {entry.expandable ? (
+                      <MaterialCommunityIcons
+                        name={isExpanded ? "chevron-down" : "chevron-right"}
+                        size={12.5}
+                        color={p.faint}
+                      />
+                    ) : null}
                   </Pressable>
                   {isExpanded && entry.fullText ? (
                     <View
@@ -1968,6 +2087,8 @@ const AssistantExecChain = memo(function AssistantExecChain({
                 </View>
               );
             }
+            const toolIcon = entry.iconName ?? classifyMobileToolIconName(entry.title);
+            const toolPreview = entry.preview?.trim() ?? "";
             return (
               <View key={entry.id} style={{ gap: 3 }}>
                 <Pressable
@@ -1988,7 +2109,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     <ActivityIndicator size={11} color={p.accentText} />
                   ) : (
                     <MaterialCommunityIcons
-                      name={entry.status === "error" ? "alert-circle-outline" : "check-circle-outline"}
+                      name={entry.status === "error" ? "alert-circle-outline" : toolIcon}
                       size={12.5}
                       color={entry.status === "error" ? p.error : p.faint}
                     />
@@ -2004,8 +2125,15 @@ const AssistantExecChain = memo(function AssistantExecChain({
                       fontFamily: entry.status === "running" ? fonts.bodySemi : fonts.body,
                     }}
                   >
-                    {entry.title}
+                    {toolPreview ? `${entry.title} · ${toolPreview}` : entry.title}
                   </Text>
+                  {entry.expandable ? (
+                    <MaterialCommunityIcons
+                      name={isExpanded ? "chevron-down" : "chevron-right"}
+                      size={12.5}
+                      color={p.faint}
+                    />
+                  ) : null}
                 </Pressable>
                 {isExpanded && entry.fullText ? (
                   <View
@@ -2038,29 +2166,37 @@ const AssistantExecChain = memo(function AssistantExecChain({
           ) : null}
         </ScrollView>
       ) : null}
-      <View
-        accessibilityLiveRegion={isLive ? "polite" : "none"}
-        style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
-      >
-        <MaterialCommunityIcons
-          name={isLive ? "source-branch" : "check-circle-outline"}
-          size={13}
-          color={isLive ? p.accentText : p.faint}
-        />
-        {isLive ? (
-          <AssistantLiveElapsed
-            active={isLive}
-            startedAt={startedAt}
-            prefix={timeline.runningToolTitle ? "调用工具中，用时 " : "深度推演中，用时 "}
-            suffix=" …"
-            color={p.accentText}
+      {!settledCollapsed ? (
+        <View
+          accessibilityLiveRegion={isLive ? "polite" : "none"}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
+        >
+          <MaterialCommunityIcons
+            name={
+              isLive
+                ? timeline.runningToolTitle
+                  ? "wrench-outline"
+                  : "head-lightbulb-outline"
+                : "check-circle-outline"
+            }
+            size={13}
+            color={isLive ? p.muted : p.faint}
           />
-        ) : (
-          <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.body }}>
-            {formatMobileExecFooterPhase({ isTurnActive: false, hasRunningStep: false, totalCount: totalDisplayedSteps })}
-          </Text>
-        )}
-      </View>
+          {isLive ? (
+            <AssistantLiveElapsed
+              active={isLive}
+              startedAt={startedAt}
+              prefix={timeline.runningToolTitle ? "调用工具中，用时 " : "深度推演中，用时 "}
+              suffix=" …"
+              color={p.muted}
+            />
+          ) : (
+            <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.body }}>
+              {settledFooterLabel}
+            </Text>
+          )}
+        </View>
+      ) : null}
     </View>
   );
 });

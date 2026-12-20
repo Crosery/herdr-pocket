@@ -4,6 +4,8 @@
   --ctv-ink: var(--ink);
   --ctv-muted: var(--muted);
   --ctv-faint: var(--faint);
+  --ctv-shimmer-base: var(--muted);
+  --ctv-shimmer-hi: var(--ink);
   --ctv-phase-live: #4f67d6;
   --ctv-phase-live-soft: rgba(79, 103, 214, 0.11);
   --ctv-diff-add: #b45309;
@@ -22,6 +24,9 @@
 }
 
 :root[data-theme="dark"] .ctv-root {
+  --ctv-faint: #94949e;
+  --ctv-shimmer-base: var(--muted);
+  --ctv-shimmer-hi: var(--ink);
   --ctv-phase-live: #8fa6ff;
   --ctv-phase-live-soft: rgba(143, 166, 255, 0.14);
   --ctv-diff-add: #fbbf24;
@@ -65,9 +70,25 @@
   transition: color 120ms ease, background-color 140ms ease;
 }
 
-.ctv-ds-head-btn:hover {
+.ctv-ds-head-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ink) 4%, transparent);
   color: var(--ctv-ink);
+}
+
+.ctv-ds-head-btn:disabled {
+  cursor: default;
+}
+
+.ctv-ds-head-btn.is-single-thinking-row .ctv-ds-settled-meta.is-duration {
+  margin-left: auto;
+}
+
+.ctv-ds-head-btn.is-single-thinking-row .ctv-ds-head-chev.is-trailing {
+  margin-left: 0;
+}
+
+.ctv-ds-head-btn.is-single-thinking-row .ctv-ds-head-chev.is-open {
+  transform: rotate(90deg);
 }
 
 .ctv-ds-head-btn:focus-visible,
@@ -371,7 +392,7 @@
   color: var(--ctv-ink);
 }
 
-/* DeepSeek Harness 2x2px subtle dot separator */
+/* Subtle 2x2px dot separator */
 .ctv-ds-sep {
   flex: none;
   width: 2px;
@@ -406,31 +427,100 @@
   background: color-mix(in srgb, var(--blush-soft) 72%, transparent);
 }
 
-/* Calm non-transparent live breathing text (NEVER uses color: transparent + currentColor) */
-.is-shimmer {
-  color: var(--ctv-ink);
-  animation: ctvLiveBreath 2.2s ease-in-out infinite;
+/* Non-destructive dual-layer shimmer: 100% opaque solid base text + aria-hidden mask sweep overlay */
+.is-shimmer,
+.ctv-shimmer-root {
+  position: relative;
+  display: inline-grid;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: top;
+  color: var(--ctv-shimmer-base);
 }
 
-.ctv-ds-head-lead.is-thinking.is-shimmer {
-  color: var(--ctv-muted);
+.ctv-shimmer-root.ctv-ds-summary,
+.ctv-shimmer-root.ctv-ds-head-snippet,
+.ctv-shimmer-root.ctv-ds-footer-text {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-.ctv-ds-summary.is-shimmer {
-  color: var(--ctv-muted);
+.ctv-shimmer-root.ctv-ds-head-lead,
+.ctv-shimmer-root.ctv-ds-verb {
+  color: var(--ctv-shimmer-base);
 }
 
-.ctv-ds-footer.is-live .is-shimmer {
-  color: var(--ctv-muted);
+.ctv-shimmer-base {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  opacity: 1;
 }
 
-@keyframes ctvLiveBreath {
-  0%,
-  100% {
-    opacity: 0.68;
+.ctv-shimmer-decor {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ctv-shimmer-sweep {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  color: var(--ctv-shimmer-hi);
+  -webkit-mask-image: linear-gradient(
+    105deg,
+    transparent 0%,
+    rgba(15, 23, 42, 1) 40%,
+    rgba(15, 23, 42, 1) 60%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    105deg,
+    transparent 0%,
+    rgba(15, 23, 42, 1) 40%,
+    rgba(15, 23, 42, 1) 60%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: ctvShimmerSweep 1.5s steps(48, end) 0.25s infinite;
+}
+
+.ctv-shimmer-hi {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  transform: translateX(100%);
+  animation: ctvShimmerHighlight 1.5s steps(48, end) 0.25s infinite;
+}
+
+@keyframes ctvShimmerSweep {
+  0% {
+    transform: translateX(-100%);
   }
-  50% {
-    opacity: 1;
+  66.6667%,
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes ctvShimmerHighlight {
+  0% {
+    transform: translateX(100%);
+  }
+  66.6667%,
+  100% {
+    transform: translateX(-100%);
   }
 }
 
@@ -455,7 +545,7 @@
   }
 }
 
-/* Inline Expanded Step Body inside DeepSeek Viewport (1:1 ReasoningRow + ToolRow ioCard) */
+/* Inline expanded step body inside compact stream viewport */
 .ctv-ds-detail {
   margin: 2px 0 6px 22px;
   font-size: calc(12.5px * var(--ts, 1));
@@ -898,40 +988,76 @@
 }
 
 /* ── Pause All Trace Animations Under Idle / Hidden / Blur / Reduced Motion ── */
+:root[data-app-focused="false"] .ctv-shimmer-decor,
+:root[data-window-hidden="1"] .ctv-shimmer-decor,
+:root[data-window-idle="1"] .ctv-shimmer-decor,
+:root[data-idle] .ctv-shimmer-decor,
+:root[data-calm] .ctv-shimmer-decor,
+:root[data-blurred] .ctv-shimmer-decor,
+:root[data-user-idle] .ctv-shimmer-decor,
+.chat-pane-layer.is-hidden .ctv-shimmer-decor,
+.v3-tab-layer.is-hidden .ctv-shimmer-decor {
+  display: none !important;
+}
+
 :root[data-app-focused="false"] .ctv-ds-row-live-dot,
 :root[data-app-focused="false"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-app-focused="false"] .ctv-shimmer-sweep,
+:root[data-app-focused="false"] .ctv-shimmer-hi,
 :root[data-app-focused="false"] .is-shimmer,
 :root[data-window-hidden="1"] .ctv-ds-row-live-dot,
 :root[data-window-hidden="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-window-hidden="1"] .ctv-shimmer-sweep,
+:root[data-window-hidden="1"] .ctv-shimmer-hi,
 :root[data-window-hidden="1"] .is-shimmer,
 :root[data-window-idle="1"] .ctv-ds-row-live-dot,
 :root[data-window-idle="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-window-idle="1"] .ctv-shimmer-sweep,
+:root[data-window-idle="1"] .ctv-shimmer-hi,
 :root[data-window-idle="1"] .is-shimmer,
 :root[data-idle] .ctv-ds-row-live-dot,
 :root[data-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-idle] .ctv-shimmer-sweep,
+:root[data-idle] .ctv-shimmer-hi,
 :root[data-idle] .is-shimmer,
 :root[data-calm] .ctv-ds-row-live-dot,
 :root[data-calm] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-calm] .ctv-shimmer-sweep,
+:root[data-calm] .ctv-shimmer-hi,
 :root[data-calm] .is-shimmer,
 :root[data-blurred] .ctv-ds-row-live-dot,
 :root[data-blurred] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-blurred] .ctv-shimmer-sweep,
+:root[data-blurred] .ctv-shimmer-hi,
 :root[data-blurred] .is-shimmer,
 :root[data-user-idle] .ctv-ds-row-live-dot,
 :root[data-user-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-user-idle] .ctv-shimmer-sweep,
+:root[data-user-idle] .ctv-shimmer-hi,
 :root[data-user-idle] .is-shimmer,
 .chat-pane-layer.is-hidden .ctv-ds-row-live-dot,
 .chat-pane-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+.chat-pane-layer.is-hidden .ctv-shimmer-sweep,
+.chat-pane-layer.is-hidden .ctv-shimmer-hi,
 .chat-pane-layer.is-hidden .is-shimmer,
 .v3-tab-layer.is-hidden .ctv-ds-row-live-dot,
 .v3-tab-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+.v3-tab-layer.is-hidden .ctv-shimmer-sweep,
+.v3-tab-layer.is-hidden .ctv-shimmer-hi,
 .v3-tab-layer.is-hidden .is-shimmer {
   animation: none !important;
   opacity: 1 !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ctv-shimmer-decor {
+    display: none !important;
+  }
+
   .ctv-ds-row-live-dot,
   .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+  .ctv-shimmer-sweep,
+  .ctv-shimmer-hi,
   .is-shimmer {
     animation: none !important;
     opacity: 1 !important;
