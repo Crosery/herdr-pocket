@@ -105,10 +105,12 @@
 @keyframes teaAvatarPulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 var(--tea-pulse-ring), 0 0 18px var(--tea-pulse-glow);
+    transform: scale(1);
+    opacity: 0.95;
   }
   50% {
-    box-shadow: 0 0 0 8px transparent, 0 0 28px var(--tea-pulse-ring);
+    transform: scale(1.03);
+    opacity: 1;
   }
 }
 
@@ -129,7 +131,7 @@
 
 @keyframes teaSignalFlow {
   0% {
-    left: -35%;
+    transform: translateX(0%);
     opacity: 0;
   }
   25% {
@@ -139,7 +141,7 @@
     opacity: 0.9;
   }
   100% {
-    left: 105%;
+    transform: translateX(400%);
     opacity: 0;
   }
 }
@@ -585,6 +587,7 @@ html[data-user-idle] .tea-friend-card {
 }
 
 .tea-av-pulse.is-live {
+  box-shadow: 0 0 18px var(--tea-pulse-glow);
   animation: teaAvatarPulse 3.2s ease-in-out infinite;
 }
 
@@ -1781,7 +1784,7 @@ html[data-user-idle] .tea-friend-card {
   background: #ffffff;
   padding: 2px;
   cursor: pointer;
-  box-shadow: 0 0 0 0 var(--tea-pulse-ring);
+  box-shadow: 0 0 18px var(--tea-pulse-glow);
   animation: teaAvatarPulse 3.2s ease-in-out infinite;
   transition: transform 180ms ease;
 }

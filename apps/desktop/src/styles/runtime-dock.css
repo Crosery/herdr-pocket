@@ -1919,10 +1919,10 @@
 }
 
 /* Linux WebKit2GTK: disable decorative runtime-dock sheen sweeps and step down spinners (Issue #98). */
-html[data-platform="linux-webkit"] .rt-pin-spin,
-html[data-platform="linux-webkit"] .rt-todo-ic.is-active,
-html[data-platform="linux-webkit"] .rt-todo-ic.spin,
-html[data-platform="linux-webkit"] .inst-btn.port.is-connecting .spin {
+html[data-platform="linux-webkit"]:not([data-idle]):not([data-calm]) .rt-pin-spin,
+html[data-platform="linux-webkit"]:not([data-idle]):not([data-calm]) .rt-todo-ic.is-active,
+html[data-platform="linux-webkit"]:not([data-idle]):not([data-calm]) .rt-todo-ic.spin,
+html[data-platform="linux-webkit"]:not([data-idle]):not([data-calm]) .inst-btn.port.is-connecting .spin {
   animation: rtPinSpin 1.4s steps(10, end) infinite;
   will-change: auto;
 }
