@@ -17,6 +17,7 @@ import {
   type ActionChainMicroStep,
 } from "@herdr-pocket/protocol";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
+import { sniffJpegDimensions } from "../jpeg.ts";
 import { releaseAllHeldInputs, type CdpSession } from "../portal/cdpBrowser.ts";
 import type { DesktopAxNode } from "./candidateRanker.ts";
 import type { FrameGeometry, LogicalRect } from "./coordinateSpace.ts";
@@ -78,6 +79,7 @@ export interface BrowserBatchOutcome {
   ok: boolean;
   stepsExecuted: number;
   aborted: boolean;
+  secureInputBlocked?: boolean;
   abortLatencyMs?: number;
   elapsedMs: number;
   actionsPerSec: number;
@@ -94,6 +96,7 @@ interface DomObservePayload {
   title: string;
   viewportW: number;
   viewportH: number;
+  dpr: number;
   visibleText: string;
   focusedElementSig: string;
   focusedRole: string;
@@ -207,11 +210,13 @@ function buildDomObserveExpression(maxNodes: number, maxTextChars: number): stri
       });
     }
     var bodyText = document.body ? String(document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, ${maxTextChars}) : '';
+    var dpr = (typeof window.devicePixelRatio === 'number' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
     return {
       url: location.href,
       title: document.title || '',
       viewportW: vw,
       viewportH: vh,
+      dpr: dpr,
       visibleText: bodyText,
       focusedElementSig: focusedElementSig,
       focusedRole: activeRole,
@@ -220,6 +225,35 @@ function buildDomObserveExpression(maxNodes: number, maxTextChars: number): stri
     };
   })()`;
 }
+
+const BROWSER_SECURITY_GATE_EXPR = `(function(){
+  function isVis(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+    var r = el.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2;
+  }
+  var a = document.activeElement;
+  if (a && (a.tagName || '').toLowerCase() === 'input') {
+    var tp = (a.getAttribute('type') || '').toLowerCase();
+    var hint = ((a.getAttribute('autocomplete') || '') + ' ' + (a.getAttribute('name') || '') + ' ' + (a.getAttribute('id') || '')).toLowerCase();
+    if (tp === 'password') return { blocked: true, reason: 'focused_password_input' };
+    if (/(one-time-code|otp|2fa|totp|captcha|passcode)/.test(hint)) return { blocked: true, reason: 'focused_otp_or_captcha_input' };
+  }
+  var pw = document.querySelector('input[type="password"]');
+  if (pw && isVis(pw)) return { blocked: true, reason: 'visible_password_auth_gate' };
+  var otp = document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="2fa" i],input[id*="captcha" i],input[name*="captcha" i]');
+  if (otp && isVis(otp)) return { blocked: true, reason: 'visible_otp_or_captcha_gate' };
+  var iframes = document.querySelectorAll('iframe[src]');
+  for (var i = 0; i < iframes.length; i++) {
+    var src = (iframes[i].getAttribute('src') || '').toLowerCase();
+    if ((src.indexOf('captcha') >= 0 || src.indexOf('turnstile') >= 0 || src.indexOf('recaptcha') >= 0 || src.indexOf('hcaptcha') >= 0 || src.indexOf('geetest') >= 0) && isVis(iframes[i])) {
+      return { blocked: true, reason: 'visible_captcha_iframe_gate' };
+    }
+  }
+  return { blocked: false };
+})()`;
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -250,7 +284,9 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
 
   private spaceId?: string;
   private page?: string;
+  private ownsEphemeralSpace = false;
   private attachedSession: CdpSession | null = null;
+  private lastDpr = 1;
   private lastViewport: LogicalRect = {
     x: 0,
     y: 0,
@@ -274,6 +310,10 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
       height: BROWSER_DRIVER_DEFAULT_VIEWPORT_HEIGHT,
       dpr: 1,
     };
+    this.lastDpr =
+      typeof this.viewport.dpr === "number" && Number.isFinite(this.viewport.dpr) && this.viewport.dpr > 0
+        ? this.viewport.dpr
+        : 1;
     this.jpegQuality = opts.jpegQuality ?? ACTION_CHAIN_JPEG_QUALITY;
     this.attachScreencast = opts.attachScreencast !== false;
   }
@@ -294,9 +334,38 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     return this.framesCaptured;
   }
 
-  dispose(): void {
+  get devicePixelRatio(): number {
+    return this.lastDpr;
+  }
+
+  /**
+   * Releases held inputs, detaches screencast, and closes any ephemeral browser space
+   * that this driver auto-opened (preventing orphaned Chromium spaces/tabs).
+   */
+  async close(): Promise<void> {
     this.streamProducer.detach();
+    const sess = this.spaceId ? this.engine.getActiveSession(this.spaceId, this.page) : this.attachedSession;
     this.attachedSession = null;
+    if (sess) {
+      await releaseAllHeldInputs(sess).catch(() => {});
+    }
+    if (this.ownsEphemeralSpace && this.spaceId) {
+      const sid = this.spaceId;
+      this.ownsEphemeralSpace = false;
+      this.spaceId = undefined;
+      await this.engine
+        .act({
+          op: "finish",
+          spaceId: sid,
+          actor: this.actor,
+          agentKey: this.agentKey,
+        })
+        .catch(() => {});
+    }
+  }
+
+  dispose(): void {
+    void this.close();
   }
 
   /** Ensures a live CDP session is attached to the target space/page. */
@@ -316,6 +385,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
         }
         this.spaceId = opened.spaceId;
         this.page = opened.page || "p1";
+        this.ownsEphemeralSpace = this.profileMode === "ephemeral";
       } else {
         const status = await this.engine.getStatus({ includePreviews: false });
         const picked =
@@ -347,6 +417,12 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
         }),
       );
       this.attachedSession = sess;
+      const probedDpr = await sess
+        .evalJson<number>("typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1")
+        .catch(() => null);
+      if (typeof probedDpr === "number" && Number.isFinite(probedDpr) && probedDpr > 0) {
+        this.lastDpr = probedDpr;
+      }
     }
 
     const w = Number.isFinite(sess.viewportW) && sess.viewportW > 0 ? sess.viewportW : this.viewport.width;
@@ -362,34 +438,46 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     };
   }
 
-  /** Captures a real CDP JPEG frame directly from Chrome and publishes it into `frameSlot`. */
-  async captureFrame(): Promise<StreamFrameEntry | null> {
+  /**
+   * Captures a real CDP JPEG frame directly from Chrome and publishes it into `frameSlot`.
+   * Propagates capture failures explicitly (never silently returning a stale cached frame)
+   * and populates real Retina `contentScale` from `devicePixelRatio` & image pixel dimensions.
+   */
+  async captureFrame(): Promise<StreamFrameEntry> {
     const { session } = await this.ensureSession();
-    try {
-      const b64 = await session.captureScreenshot({
-        format: "jpeg",
-        quality: this.jpegQuality,
-      });
-      if (!b64) return this.frameSlot.peek();
-      const jpegBytes = Buffer.from(b64, "base64");
-      const width = Math.max(1, session.viewportW || this.lastViewport.width);
-      const height = Math.max(1, session.viewportH || this.lastViewport.height);
-      const geometry: FrameGeometry = {
-        logicalBounds: { x: 0, y: 0, width, height },
-        imageWidth: width,
-        imageHeight: height,
-        contentScale: 1,
-      };
-      this.framesCaptured += 1;
-      return this.frameSlot.pushJpeg({
-        jpegBytes,
-        width,
-        height,
-        geometry,
-      });
-    } catch {
-      return this.frameSlot.peek();
+    const b64 = await session.captureScreenshot({
+      format: "jpeg",
+      quality: this.jpegQuality,
+    });
+    if (!b64 || typeof b64 !== "string") {
+      throw new Error("BrowserActionDriver.captureFrame received empty screenshot data from CDP");
     }
+    const jpegBytes = Buffer.from(b64, "base64");
+    if (jpegBytes.length < 4 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
+      throw new Error("BrowserActionDriver.captureFrame received non-JPEG bytes from CDP");
+    }
+    const logicalW = Math.max(1, session.viewportW || this.lastViewport.width);
+    const logicalH = Math.max(1, session.viewportH || this.lastViewport.height);
+    const [sniffW, sniffH] = sniffJpegDimensions(jpegBytes);
+    const imageWidth = sniffW > 0 ? sniffW : Math.round(logicalW * this.lastDpr);
+    const imageHeight = sniffH > 0 ? sniffH : Math.round(logicalH * this.lastDpr);
+    const inferredScale = logicalW > 0 && imageWidth > 0 ? Number((imageWidth / logicalW).toFixed(3)) : this.lastDpr;
+    const contentScale =
+      Math.abs(inferredScale - this.lastDpr) <= 0.15 ? this.lastDpr : Math.max(this.lastDpr, inferredScale);
+
+    const geometry: FrameGeometry = {
+      logicalBounds: { x: 0, y: 0, width: logicalW, height: logicalH },
+      imageWidth,
+      imageHeight,
+      contentScale,
+    };
+    this.framesCaptured += 1;
+    return this.frameSlot.pushJpeg({
+      jpegBytes,
+      width: imageWidth,
+      height: imageHeight,
+      geometry,
+    });
   }
 
   async getFocusState(): Promise<DesktopFocusState> {
@@ -444,6 +532,9 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
 
     const width = Math.max(1, payload?.viewportW ?? session.viewportW ?? this.lastViewport.width);
     const height = Math.max(1, payload?.viewportH ?? session.viewportH ?? this.lastViewport.height);
+    if (typeof payload?.dpr === "number" && Number.isFinite(payload.dpr) && payload.dpr > 0) {
+      this.lastDpr = payload.dpr;
+    }
     const bounds: LogicalRect = { x: 0, y: 0, width, height };
     this.lastViewport = bounds;
     this.lastUrl = payload?.url ?? session.url ?? this.lastUrl;
@@ -456,9 +547,9 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
 
     const geometry: FrameGeometry = latestFrame?.geometry ?? {
       logicalBounds: bounds,
-      imageWidth: width,
-      imageHeight: height,
-      contentScale: 1,
+      imageWidth: Math.round(width * this.lastDpr),
+      imageHeight: Math.round(height * this.lastDpr),
+      contentScale: this.lastDpr,
     };
 
     const axRoots: DesktopAxNode[] = (payload?.nodes ?? []).map((n) => ({
@@ -544,6 +635,27 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     }
 
     let errorMessage: string | undefined;
+    let secureInputBlocked = false;
+    let authGateVerifiedUrl: string | null = null;
+    const isMutatingKind = (kind: string): boolean =>
+      kind !== "wait" && kind !== "desktop_wait_stable" && kind !== "mouse_move";
+    const isTypingKind = (kind: string): boolean =>
+      kind === "fill" || kind === "desktop_type" || kind === "opencu_type";
+
+    const checkSecurityGate = async (): Promise<boolean> => {
+      if (this.actor === "user") return false;
+      const res = await session
+        .evalJson<{ blocked?: boolean; reason?: string }>(BROWSER_SECURITY_GATE_EXPR)
+        .catch(() => null);
+      if (res?.blocked) {
+        secureInputBlocked = true;
+        errorMessage = res.reason || "secure_input_or_auth_gate_detected";
+        return true;
+      }
+      authGateVerifiedUrl = session.url || this.lastUrl || "";
+      return false;
+    };
+
     try {
       for (const step of steps) {
         if (aborted || signal?.aborted || opts?.takeoverGuard?.isHalted()) {
@@ -554,6 +666,14 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
         const kind = step.kind ?? "wait";
         const pt = step.point ?? opts?.defaultPoint;
         const button = step.button ?? "left";
+        const curUrl = session.url || this.lastUrl || "";
+
+        // Re-check auth-gate & focused password field before mutating steps when URL changed or before typing!
+        if (isMutatingKind(kind) && kind !== "navigate") {
+          if (isTypingKind(kind) || authGateVerifiedUrl === null || authGateVerifiedUrl !== curUrl) {
+            if (await checkSecurityGate()) break;
+          }
+        }
 
         if (kind === "key_down") {
           const key = step.key || step.keys?.[0];
@@ -661,6 +781,8 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
           if (pt) {
             opts?.takeoverGuard?.recordAgentPointer(pt.x, pt.y);
             await session.clickPoint(pt.x, pt.y, { button: "left", clickCount: 1 });
+            // Re-verify focused input right after clicking so a password input clicked by coordinate is never filled!
+            if (await checkSecurityGate()) break;
             if (kind === "fill") {
               await session.pressKey(process.platform === "darwin" ? "Meta+a" : "Control+a");
               await session.pressKey("Backspace");
@@ -676,7 +798,10 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
               actor: this.actor,
               agentKey: this.agentKey,
             });
-            if (!res.ok) throw new Error(res.note ?? res.code ?? "fill failed");
+            if (!res.ok) {
+              if (res.ownership === "agentHandoff") secureInputBlocked = true;
+              throw new Error(res.note ?? res.code ?? "fill failed");
+            }
           } else if (text) {
             await session.insertText(text);
           }
@@ -690,9 +815,15 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
             actor: this.actor,
             agentKey: this.agentKey,
           });
+          authGateVerifiedUrl = null;
           if (!navRes.ok) throw new Error(navRes.note ?? navRes.code ?? "navigate failed");
+          this.lastUrl = navRes.url ?? step.url;
+          // Immediately probe auth gate on newly navigated page so subsequent batch steps never bypass it!
+          if (await checkSecurityGate()) break;
         } else if (kind === "wait" || kind === "desktop_wait_stable") {
           await sleepAbortable(step.waitMs ?? BROWSER_DRIVER_DEFAULT_WAIT_MS, signal);
+        } else {
+          throw new Error(`BrowserActionDriver does not support action kind "${kind}"`);
         }
 
         if (aborted || signal?.aborted || opts?.takeoverGuard?.isHalted()) {
@@ -711,7 +842,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     let releasedHeldInputs:
       | { releasedKeys: string[]; releasedMouseButtons: Array<"left" | "right" | "middle"> }
       | undefined;
-    if (aborted || errorMessage || releaseHeldOnExit) {
+    if (aborted || errorMessage || secureInputBlocked || releaseHeldOnExit) {
       releasedHeldInputs = await triggerEmergencyRelease().catch(() => ({
         releasedKeys: [],
         releasedMouseButtons: [],
@@ -724,7 +855,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
         : undefined;
 
     let latestFrame = this.frameSlot.peek();
-    if (!aborted && !errorMessage && opts?.captureFrameAfter !== false) {
+    if (!aborted && !errorMessage && !secureInputBlocked && opts?.captureFrameAfter !== false) {
       latestFrame = await this.captureFrame();
     }
 
@@ -732,9 +863,10 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     const actionsPerSec = Number(((stepsExecuted * 1000) / Math.max(1, elapsedMs)).toFixed(2));
 
     return {
-      ok: !aborted && !errorMessage,
+      ok: !aborted && !errorMessage && !secureInputBlocked,
       stepsExecuted,
       aborted,
+      ...(secureInputBlocked ? { secureInputBlocked: true } : {}),
       ...(abortLatencyMs !== undefined ? { abortLatencyMs } : {}),
       elapsedMs,
       actionsPerSec,
@@ -786,6 +918,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     return {
       ok: res.ok,
       subStepsExecuted: res.stepsExecuted,
+      ...(res.secureInputBlocked ? { secureInputBlocked: true } : {}),
       ...(res.error ? { error: res.error } : {}),
       note: res.aborted
         ? `aborted_in_${res.abortLatencyMs ?? 0}ms`

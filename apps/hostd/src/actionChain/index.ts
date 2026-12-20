@@ -5,9 +5,17 @@
  * - `target.mode === "browser"` -> `BrowserActionDriver` (`AiBrowserEngine` + real CDP)
  * - `target.mode === "desktop"` (default) -> `OpenCuActionDriver` (`ComputerUseEngine` + optional
  *   `OsCaptureDriver` fallback) when OpenCU is active, otherwise `NativeDesktopActionDriver`.
+ *
+ * Supports optional production Dual-Layer Tactical Planning when `params.tacticalPlanner?.enabled`
+ * is requested on `"actionChain.run"`, running the upper-tier planner over the live observed frame
+ * and compiling into lower-tier `executeTacticalGoalWithActionChain` with real backends & safety policy.
  */
-import type { ActionChainRunParams, ActionChainRunResult } from "@herdr-pocket/protocol";
-import { ActionChainValidationError } from "@herdr-pocket/protocol";
+import {
+  ActionChainValidationError,
+  validateAndNormalizeActionChainParams,
+  type ActionChainRunParams,
+  type ActionChainRunResult,
+} from "@herdr-pocket/protocol";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
 import type { OsCaptureDriver } from "../portal/osCapture.ts";
@@ -15,9 +23,17 @@ import { BrowserActionDriver } from "./browserDriver.ts";
 import {
   NativeDesktopActionDriver,
   OpenCuActionDriver,
+  type ActionChainObservation,
   type ActionChainTargetDriver,
   type OpenCuCoordSpace,
 } from "./desktopDriver.ts";
+import {
+  executeTacticalGoalWithActionChain,
+  LiveLlmTacticalPlanner,
+  resolveLiveLlmPlannerConfigFromEnv,
+  type ShortHorizonPlanner,
+  type ShortHorizonTacticalGoal,
+} from "./dualLayerPlanner.ts";
 import { runActionChain, type ActionChainExecutorDeps } from "./executor.ts";
 import { sharedActionChainAbortRegistry } from "./safetyGuard.ts";
 
@@ -43,12 +59,15 @@ export async function runHostActionChain(
     backend?: ActionChainExecutorDeps["backend"];
     mockPolicy?: ActionChainExecutorDeps["mockPolicy"];
     tier2Grounder?: ActionChainExecutorDeps["tier2Grounder"];
+    takeoverGuard?: ActionChainExecutorDeps["takeoverGuard"];
     coordSpace?: OpenCuCoordSpace;
     signal?: AbortSignal;
     settleOptions?: ActionChainExecutorDeps["settleOptions"];
+    env?: NodeJS.ProcessEnv;
   },
 ): Promise<ActionChainRunResult> {
-  const mode = params?.target?.mode ?? "desktop";
+  const normalized = validateAndNormalizeActionChainParams(params);
+  const mode = normalized.target.mode;
   let driver: ActionChainTargetDriver;
 
   if (mode === "browser") {
@@ -60,24 +79,24 @@ export async function runHostActionChain(
     }
     driver = new BrowserActionDriver({
       engine: opts.browserEngine,
-      spaceId: params?.target?.spaceId,
-      page: params?.target?.page,
-      url: params?.target?.url,
+      spaceId: normalized.target.spaceId,
+      page: normalized.target.page,
+      url: normalized.target.url,
     });
   } else if (opts.cuEngine) {
     driver = new OpenCuActionDriver({
       cuEngine: opts.cuEngine,
       capture: opts.capture,
-      appName: params?.target?.appName,
-      windowId: params?.target?.windowId,
-      target: params?.target?.target,
+      appName: normalized.target.appName,
+      windowId: normalized.target.windowId,
+      target: normalized.target.target,
       coordSpace: opts.coordSpace,
     });
   } else if (opts.capture) {
     driver = new NativeDesktopActionDriver({
       capture: opts.capture,
-      appName: params?.target?.appName,
-      windowId: params?.target?.windowId,
+      appName: normalized.target.appName,
+      windowId: normalized.target.windowId,
     });
   } else {
     throw new ActionChainValidationError(
@@ -87,17 +106,94 @@ export async function runHostActionChain(
   }
 
   try {
+    if (normalized.tacticalPlanner?.enabled) {
+      const env = opts.env ?? process.env;
+      const obs = await driver.observe({ includeVisual: true });
+      const baselinePlanner: ShortHorizonPlanner<ActionChainObservation> = {
+        name: "host-default-tactical-baseline",
+        async plan(): Promise<ShortHorizonTacticalGoal> {
+          return {
+            id: `host_tactical_${normalized.runId}`,
+            objective: normalized.goal.objective,
+            rationale: `baseline tactical plan for ${obs.appName || mode}`,
+            actions: normalized.actions,
+            chosenActionId: normalized.actions[0]!.id,
+            completeAfterAction: false,
+            plannerSource: "strategy",
+            plannerMs: 0,
+          };
+        },
+      };
+
+      const envLlm = resolveLiveLlmPlannerConfigFromEnv(env);
+      const explicitApiKey =
+        (normalized.tacticalPlanner.apiKeyEnv ? env[normalized.tacticalPlanner.apiKeyEnv]?.trim() : "") ||
+        opts.apiKey?.trim() ||
+        envLlm?.apiKey ||
+        "";
+      const explicitBaseUrl = normalized.tacticalPlanner.baseUrl || envLlm?.baseUrl || "";
+      const explicitModel = normalized.tacticalPlanner.model || envLlm?.model || "gpt-4o-mini";
+
+      const planner: ShortHorizonPlanner<ActionChainObservation> =
+        explicitBaseUrl && explicitApiKey
+          ? new LiveLlmTacticalPlanner<ActionChainObservation>({
+              config: {
+                baseUrl: explicitBaseUrl,
+                apiKey: explicitApiKey,
+                model: explicitModel,
+                timeoutMs: normalized.tacticalPlanner.timeoutMs ?? envLlm?.timeoutMs,
+                bypassProxy: normalized.tacticalPlanner.bypassProxy ?? envLlm?.bypassProxy,
+                fallbackOnError: normalized.tacticalPlanner.fallbackOnError ?? envLlm?.fallbackOnError,
+              },
+              fallback: baselinePlanner,
+              stateSummarizer: (o) =>
+                `App=${o.appName} Title=${o.windowTitle}${o.url ? ` URL=${o.url}` : ""}\nVisible=${o.visibleText.slice(0, 400)}`,
+              env,
+            })
+          : baselinePlanner;
+
+      try {
+        const tacticalGoal = await planner.plan({
+          state: obs,
+          frameJpegBase64: obs.latestFrame?.jpegBytes?.toString("base64"),
+          history: [],
+          signal: opts.signal,
+        });
+        return await executeTacticalGoalWithActionChain({
+          goal: tacticalGoal,
+          driver,
+          target: normalized.target,
+          backend: normalized.backend,
+          backendInstance: opts.backend,
+          apiKey: opts.apiKey,
+          safetyPolicy: normalized.goal.safetyPolicy,
+          textSlots: normalized.goal.textSlots,
+          tier2Grounder: opts.tier2Grounder,
+          takeoverGuard: opts.takeoverGuard,
+          abortRegistry: sharedActionChainAbortRegistry,
+          signal: opts.signal,
+          maxSteps: normalized.budgets.maxSteps,
+          maxWallMs: normalized.budgets.maxWallMs,
+          settleOptions: opts.settleOptions,
+        });
+      } finally {
+        planner.close?.();
+      }
+    }
+
     return await runActionChain(params, {
       driver,
       backend: opts.backend,
       mockPolicy: opts.mockPolicy,
       apiKey: opts.apiKey,
       tier2Grounder: opts.tier2Grounder,
+      takeoverGuard: opts.takeoverGuard,
       abortRegistry: sharedActionChainAbortRegistry,
       signal: opts.signal,
       settleOptions: opts.settleOptions,
     });
   } finally {
+    await driver.close?.();
     driver.dispose?.();
   }
 }

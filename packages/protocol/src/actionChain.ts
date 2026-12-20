@@ -382,11 +382,26 @@ export interface ActionChainBudgets {
   confEscalateFloor?: number;
 }
 
+export interface ActionChainTacticalPlannerConfig {
+  /** Enables the upper-tier short-horizon tactical planner ahead of the lower-tier action-chain executor. */
+  enabled?: boolean;
+  /** Optional OpenAI-compatible multimodal chat completions base URL (validated http/https, zero embedded credentials). */
+  baseUrl?: string;
+  model?: string;
+  /** Environment variable name holding the planner API key (never stores a raw secret). */
+  apiKeyEnv?: string;
+  timeoutMs?: number;
+  bypassProxy?: boolean;
+  /** Whether to fall back to the deterministic strategy planner when LLM output is invalid/unavailable (default true). */
+  fallbackOnError?: boolean;
+}
+
 export interface ActionChainRunParams {
   goal: ActionChainGoal;
   actions?: ActionChainActionDef[];
   target?: ActionChainTargetConfig;
   backend?: DecisionBackendConfig;
+  tacticalPlanner?: ActionChainTacticalPlannerConfig;
   budgets?: ActionChainBudgets;
   runId?: string;
 }
@@ -480,6 +495,7 @@ export interface NormalizedActionChainRun {
   actions: ActionChainActionDef[];
   target: Required<Pick<ActionChainTargetConfig, "mode">> & Omit<ActionChainTargetConfig, "mode">;
   backend: DecisionBackendConfig;
+  tacticalPlanner?: ActionChainTacticalPlannerConfig;
   budgets: Required<ActionChainBudgets>;
 }
 
@@ -1334,6 +1350,49 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
     "budgets.confEscalateFloor",
   );
 
+  let tacticalPlanner: ActionChainTacticalPlannerConfig | undefined;
+  if (obj.tacticalPlanner !== undefined && obj.tacticalPlanner !== null) {
+    if (typeof obj.tacticalPlanner !== "object" || Array.isArray(obj.tacticalPlanner)) {
+      throw new ActionChainValidationError("tacticalPlanner", "must be an object");
+    }
+    const tp = obj.tacticalPlanner as Record<string, unknown>;
+    if (tp.enabled !== undefined && typeof tp.enabled !== "boolean") {
+      throw new ActionChainValidationError("tacticalPlanner.enabled", "must be a boolean");
+    }
+    const tpBaseUrlRaw = cleanOptionalString(tp.baseUrl, ACTION_CHAIN_MAX_URL_CHARS, "tacticalPlanner.baseUrl");
+    const tpBaseUrl = tpBaseUrlRaw ? validateSafeHttpUrl(tpBaseUrlRaw, "tacticalPlanner.baseUrl") : undefined;
+    const tpModel = cleanOptionalString(tp.model, ACTION_CHAIN_MAX_MODEL_CHARS, "tacticalPlanner.model");
+    let tpApiKeyEnv: string | undefined;
+    if (tp.apiKeyEnv !== undefined && tp.apiKeyEnv !== null && String(tp.apiKeyEnv).trim() !== "") {
+      if (typeof tp.apiKeyEnv !== "string" || !VALID_ENV_NAME_RE.test(tp.apiKeyEnv.trim())) {
+        throw new ActionChainValidationError(
+          "tacticalPlanner.apiKeyEnv",
+          "must be an environment variable name (e.g. ACTION_CHAIN_LLM_API_KEY), never a raw secret",
+        );
+      }
+      tpApiKeyEnv = tp.apiKeyEnv.trim().slice(0, ACTION_CHAIN_MAX_ENV_NAME_CHARS);
+    }
+    const tpTimeoutMs =
+      tp.timeoutMs !== undefined
+        ? clampInt(
+            tp.timeoutMs,
+            ACTION_CHAIN_API_TIMEOUT_MS,
+            ACTION_CHAIN_MIN_API_TIMEOUT_MS,
+            ACTION_CHAIN_MAX_API_TIMEOUT_MS,
+            "tacticalPlanner.timeoutMs",
+          )
+        : undefined;
+    tacticalPlanner = {
+      enabled: tp.enabled !== false,
+      ...(tpBaseUrl ? { baseUrl: tpBaseUrl } : {}),
+      ...(tpModel ? { model: tpModel } : {}),
+      ...(tpApiKeyEnv ? { apiKeyEnv: tpApiKeyEnv } : {}),
+      ...(tpTimeoutMs !== undefined ? { timeoutMs: tpTimeoutMs } : {}),
+      ...(typeof tp.bypassProxy === "boolean" ? { bypassProxy: tp.bypassProxy } : {}),
+      ...(typeof tp.fallbackOnError === "boolean" ? { fallbackOnError: tp.fallbackOnError } : {}),
+    };
+  }
+
   const runId =
     cleanOptionalString(obj.runId, 64, "runId") ??
     `ac_${Date.now().toString(36)}_${Math.floor(performance.now() * 1000).toString(36)}`;
@@ -1368,6 +1427,7 @@ export function validateAndNormalizeActionChainParams(raw: unknown): NormalizedA
     actions,
     target: { mode: targetMode, ...targetExtras },
     backend: { ...backend, apiTimeoutMs },
+    ...(tacticalPlanner ? { tacticalPlanner } : {}),
     budgets: { maxSteps, maxWallMs, apiTimeoutMs, confEscalateFloor },
   };
 }

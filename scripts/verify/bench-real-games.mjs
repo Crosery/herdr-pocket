@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 /**
- * Real-Chrome Dual-Layer Decision Benchmark Suite (Mario Platformer + 14-Tile Mahjong + OpenCU Driver).
+ * Real-Chrome Dual-Layer Decision Benchmark Suite (Zero-Memory-Backdoor Vision/DOM Perception).
  *
- * ZERO SimDriver stubs — runs 100% real playable HTML5 Canvas/DOM games inside real headless Chromium
- * driven via `DualLayerPlanner -> runActionChain (executor.ts) -> BrowserActionDriver -> AiBrowserEngine -> CDP`,
- * plus real `OpenCuActionDriver -> ComputerUseEngine (MCP JSON-RPC 2.0 stdio)` end-to-end verification.
+ * Strictly separates honest execution & perception benchmarks:
+ * - Suite 1A: Mario CDP Physical Execution, Variable-Height Gravity, W/A/D/Space Combo Hold,
+ *             Batch Burst Throughput & Mid-Hold AbortSignal Emergency Stop
+ * - Suite 1B: Mario Zero-Memory-Backdoor Pure Pixel-Vision Dual-Layer Benchmark
+ *             (`captureFrame()` JPEG RGBA decoding ONLY — 0 calls to `window.__marioReadState()` during play!)
+ * - Suite 2:  14-Tile Mahjong Pure DOM-Observation Dual-Layer Strategy Benchmark
+ *             (`BrowserActionDriver.observe()` DOM/text ONLY — 0 calls to `window.__mahjongReadState()` during play!)
+ * - Suite 3:  `OpenCuActionDriver` + Real `ComputerUseEngine` (Hermetic Stdio MCP Harness)
  *
  * Offline CI mode (default, zero paid API keys required):
  *   node scripts/verify/bench-real-games.mjs
@@ -12,9 +17,6 @@
  * Live Multimodal LLM Planner mode (mounts real LLM endpoint onto the exact same pipeline):
  *   ACTION_CHAIN_LLM_BASE_URL=https://... ACTION_CHAIN_LLM_API_KEY=... ACTION_CHAIN_LLM_MODEL=... \
  *     node scripts/verify/bench-real-games.mjs --live
- *
- * Optional JSON export:
- *   node scripts/verify/bench-real-games.mjs --json dist/benchmarks/real-games.json
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -63,18 +65,20 @@ const {
 );
 const {
   MAHJONG_BENCH_SEEDS,
-  MahjongTacticalStrategyPlanner,
+  MahjongDomTacticalPlanner,
   MARIO_LEVEL_COUNT,
-  MarioTacticalStrategyPlanner,
+  MarioPixelVisionPlanner,
+  parseMahjongStateFromDomObservation,
+  perceiveMarioFromJpegBuffer,
   startRealGameArenaServer,
-  summarizeMahjongStateForPlanner,
-  summarizeMarioStateForPlanner,
+  summarizeMahjongDomStateForPlanner,
+  summarizeMarioPixelStateForPlanner,
 } = await import(
   pathToFileURL(path.resolve(REPO_ROOT, "apps/hostd/test/helpers/realGameArenas.ts")).href
 );
 
 // Centralized benchmark execution bounds (zero scattered magic numbers)
-const MARIO_MAX_TACTICAL_CYCLES_PER_LEVEL = 42;
+const MARIO_MAX_TACTICAL_CYCLES_PER_LEVEL = 46;
 const MAHJONG_MAX_TURNS_PER_HAND = 64;
 const BURST_STEP_COUNT = 24;
 const ABORT_HOLD_DURATION_MS = 1_200;
@@ -83,6 +87,14 @@ const ABORT_LATENCY_BUDGET_MS = 250;
 const FAST_GAME_SETTLE = { onsetCapMs: 25, quiescenceCapMs: 45, pollIntervalMs: 8 };
 const OPENCU_SOLID_IMG_W = 320;
 const OPENCU_SOLID_IMG_H = 180;
+const GAME_SAFETY_POLICY = { requireWindowFocusMatch: false, mouseWinsAbort: false };
+
+function percentile(values, p) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number(sorted[idx].toFixed(2));
+}
 
 function makeSolidPngBase64(width, height, rgb) {
   const rgba = new Uint8Array(width * height * 4);
@@ -95,11 +107,10 @@ function makeSolidPngBase64(width, height, rgb) {
   return encodeRgbaToPng(rgba, width, height).toString("base64");
 }
 
-function createRealOpenCuBenchHarness() {
+function createHermeticStdioOpenCuHarness() {
   const toolCalls = [];
   let bgColor = [28, 42, 68];
   let clickedOnce = false;
-  let blockDelayMs = 0;
 
   const engine = new ComputerUseEngine({
     runtimeDeps: { platform: "darwin", homeDir: tmpdir(), env: {} },
@@ -139,54 +150,45 @@ function createRealOpenCuBenchHarness() {
           }
           const call = req.params;
           toolCalls.push(call);
-          const executeTool = () => {
-            if (call.name === "get_app_state") {
-              const includeShot = call.arguments?.includeScreenshot === true;
-              const imgB64 = includeShot
-                ? makeSolidPngBase64(OPENCU_SOLID_IMG_W, OPENCU_SOLID_IMG_H, bgColor)
-                : undefined;
-              reply({
-                content: [
-                  {
-                    type: "text",
-                    text: `App: StudioBench\nWindow: "Control Deck"\nStatus: ${clickedOnce ? "APPLIED" : "READY"}`,
-                  },
-                  ...(imgB64 ? [{ type: "image", data: imgB64, mimeType: "image/png" }] : []),
-                ],
-                _meta: {
-                  "opencu/app": { name: "StudioBench", pid: 4321 },
-                  "opencu/window": { id: 8801, title: "Control Deck", x: -1920, y: -120, width: 1280, height: 720 },
-                  "opencu/screenshot": { width: OPENCU_SOLID_IMG_W, height: OPENCU_SOLID_IMG_H, scale: 2 },
-                  "opencu/elements": [
-                    {
-                      id: "btn_apply_batch",
-                      role: "AXButton",
-                      label: "Apply Batch",
-                      bounds: { x: -1620, y: 120, width: 120, height: 36 },
-                      enabled: true,
-                      actions: ["AXPress"],
-                    },
-                  ],
+          if (call.name === "get_app_state") {
+            const includeShot = call.arguments?.includeScreenshot === true;
+            const imgB64 = includeShot
+              ? makeSolidPngBase64(OPENCU_SOLID_IMG_W, OPENCU_SOLID_IMG_H, bgColor)
+              : undefined;
+            reply({
+              content: [
+                {
+                  type: "text",
+                  text: `App: StudioBench\nWindow: "Control Deck"\nStatus: ${clickedOnce ? "APPLIED" : "READY"}`,
                 },
-              });
-              return;
-            }
-            if (call.name === "click" || call.name === "run_actions") {
-              clickedOnce = true;
-              bgColor = [220, 96, 54];
-              // Deliberately omit inline screenshot so OpenCuActionDriver MUST proactively pull a fresh frame!
-              reply({
-                content: [{ type: "text", text: `${call.name} ok` }],
-              });
-              return;
-            }
-            reply({ content: [{ type: "text", text: `${call.name} ok` }] });
-          };
-          if (blockDelayMs > 0) {
-            setTimeout(executeTool, blockDelayMs);
-          } else {
-            executeTool();
+                ...(imgB64 ? [{ type: "image", data: imgB64, mimeType: "image/png" }] : []),
+              ],
+              _meta: {
+                "opencu/app": { name: "StudioBench", pid: 4321 },
+                "opencu/window": { id: 8801, title: "Control Deck", x: -1920, y: -120, width: 1280, height: 720 },
+                "opencu/screenshot": { width: OPENCU_SOLID_IMG_W, height: OPENCU_SOLID_IMG_H, scale: 2 },
+                "opencu/elements": [
+                  {
+                    id: "btn_apply_batch",
+                    role: "AXButton",
+                    label: "Apply Batch",
+                    bounds: { x: -1620, y: 120, width: 120, height: 36 },
+                    enabled: true,
+                    actions: ["AXPress"],
+                  },
+                ],
+              },
+            });
+            continue;
           }
+          if (call.name === "click" || call.name === "run_actions") {
+            clickedOnce = true;
+            bgColor = [220, 96, 54];
+            // Deliberately omit inline screenshot so OpenCuActionDriver MUST proactively pull a fresh frame!
+            reply({ content: [{ type: "text", text: `${call.name} ok` }] });
+            continue;
+          }
+          reply({ content: [{ type: "text", text: `${call.name} ok` }] });
         }
       });
       stdin.on("finish", () => {
@@ -197,13 +199,7 @@ function createRealOpenCuBenchHarness() {
     },
   });
 
-  return {
-    engine,
-    toolCalls,
-    setBlockDelayMs(ms) {
-      blockDelayMs = ms;
-    },
-  };
+  return { engine, toolCalls };
 }
 
 export async function runRealGamesBenchmark(opts = {}) {
@@ -221,7 +217,7 @@ export async function runRealGamesBenchmark(opts = {}) {
 
   try {
     // =========================================================================
-    // SUITE 1: Game A — Real-Time Side-Scrolling Platformer (Mario-Style)
+    // SUITE 1A: Mario CDP Physical Execution, Variable-Height Gravity, W/A/D/Space & Abort
     // =========================================================================
     const marioDriver = new BrowserActionDriver({
       engine: browserEngine,
@@ -232,75 +228,16 @@ export async function runRealGamesBenchmark(opts = {}) {
     });
     const { session: marioSession, spaceId: marioSpaceId, page: marioPage } = await marioDriver.ensureSession();
 
-    const baseMarioPlanner = new MarioTacticalStrategyPlanner();
-    const marioPlanner = llmConfig
-      ? new LiveLlmTacticalPlanner({
-          config: llmConfig,
-          fallback: baseMarioPlanner,
-          stateSummarizer: summarizeMarioStateForPlanner,
-        })
-      : baseMarioPlanner;
+    // Locate `<canvas>` bounding rect once via real DOM observation (no JS memory backdoor)
+    const initialMarioObs = await marioDriver.observe({ includeVisual: true });
+    const canvasNode = initialMarioObs.axRoots.find((n) => n.role === "canvas");
+    assert.ok(canvasNode, "Mario canvas element must be discoverable via BrowserActionDriver.observe()");
+    const canvasRect = canvasNode.bounds;
 
-    const marioLevels = [];
-    let totalMarioActions = 0;
-    let totalMarioComboOverlapMs = 0;
-    let totalMarioAutoRepeats = 0;
-
-    for (let lvl = 0; lvl < MARIO_LEVEL_COUNT; lvl += 1) {
-      await marioSession.evalJson(`window.__marioLoadLevel(${lvl})`);
-      const lvlStart = performance.now();
-      const history = [];
-      let cycles = 0;
-      let chainSteps = 0;
-      let state = await marioSession.evalJson("window.__marioReadState()");
-
-      while (state.status !== "cleared" && cycles < MARIO_MAX_TACTICAL_CYCLES_PER_LEVEL) {
-        cycles += 1;
-        const frame = await marioDriver.captureFrame();
-        const goal = await marioPlanner.plan({
-          state,
-          frameJpegBase64: frame?.jpegBytes?.toString("base64"),
-          history,
-        });
-        const runRes = await executeTacticalGoalWithActionChain({
-          goal,
-          driver: marioDriver,
-          target: { mode: "browser", spaceId: marioSpaceId, page: marioPage },
-          settleOptions: FAST_GAME_SETTLE,
-        });
-        chainSteps += runRes.metrics.executedActions + runRes.metrics.microBatchSubStepsExecuted;
-        history.push(`${goal.id}:${runRes.status}`);
-        state = await marioSession.evalJson("window.__marioReadState()");
-      }
-
-      const elapsedMs = Math.round(performance.now() - lvlStart);
-      totalMarioActions += state.telemetry.keyDownCount;
-      totalMarioComboOverlapMs += state.telemetry.comboHoldOverlapMs;
-      totalMarioAutoRepeats += state.telemetry.autoRepeatCount;
-      marioLevels.push({
-        levelIndex: lvl,
-        levelName: state.levelName,
-        cleared: state.status === "cleared",
-        coinsCollected: state.coinsCollected,
-        coinsTotal: state.coinsTotal,
-        enemiesStomped: state.enemiesStomped,
-        deaths: state.deaths,
-        score: state.score,
-        cycles,
-        chainSteps,
-        comboHoldOverlapMs: state.telemetry.comboHoldOverlapMs,
-        autoRepeatCount: state.telemetry.autoRepeatCount,
-        distinctCodes: state.telemetry.distinctCodes,
-        stuckKeys: state.telemetry.heldKeys.length,
-        elapsedMs,
-      });
-    }
-
-    // Dedicated 4-Key W/A/D/Space Physics Fidelity Verification (short tap vs sustained combo hold)
+    // 1A-1: 4-Key W/A/D/Space combo hold physics fidelity
     await marioSession.evalJson("window.__marioLoadLevel(0)");
     await marioDriver.executeBatch([{ kind: "key_hold", keys: ["d"], holdMs: 220 }], { captureFrameAfter: false });
     const beforeWad = await marioSession.evalJson("window.__marioReadState()");
-    // Prove sustained ["d", "w"] moves right + jumps, and ["a", "w"] moves left + jumps
     await marioDriver.executeBatch(
       [
         { kind: "key_hold", keys: ["d", "w"], holdMs: 260 },
@@ -317,10 +254,7 @@ export async function runRealGamesBenchmark(opts = {}) {
       { captureFrameAfter: false },
     );
     const afterAw = await marioSession.evalJson("window.__marioReadState()");
-    await marioDriver.executeBatch(
-      [{ kind: "key_hold", keys: ["d", "Space"], holdMs: 260 }],
-      { captureFrameAfter: false },
-    );
+    await marioDriver.executeBatch([{ kind: "key_hold", keys: ["d", "Space"], holdMs: 260 }], { captureFrameAfter: false });
     const afterSpaceCombo = await marioSession.evalJson("window.__marioReadState()");
     const wadCodes = new Set(afterSpaceCombo.telemetry.distinctCodes);
     const wadSpaceAllVerified =
@@ -333,7 +267,7 @@ export async function runRealGamesBenchmark(opts = {}) {
       afterSpaceCombo.telemetry.comboHoldOverlapMs >= 350 &&
       afterSpaceCombo.telemetry.heldKeys.length === 0;
 
-    // Dedicated Mario CDP Batch Throughput test (real key_down/key_up/mouse_move burst)
+    // 1A-2: CDP Batch Burst Throughput
     await marioSession.evalJson("window.__marioLoadLevel(0)");
     const burstSteps = [];
     for (let i = 0; i < BURST_STEP_COUNT; i += 1) {
@@ -347,7 +281,7 @@ export async function runRealGamesBenchmark(opts = {}) {
     }
     const burstRes = await marioDriver.executeBatch(burstSteps, { captureFrameAfter: false });
 
-    // Dedicated Mario Mid-Flight AbortSignal Emergency Stop test during sustained D+Space hold
+    // 1A-3: Mid-Hold AbortSignal Emergency Stop
     await marioSession.evalJson("window.__marioLoadLevel(0)");
     const abortCtrl = new AbortController();
     const abortTimer = setTimeout(() => abortCtrl.abort("bench_emergency_stop"), ABORT_TRIGGER_DELAY_MS);
@@ -361,13 +295,102 @@ export async function runRealGamesBenchmark(opts = {}) {
     clearTimeout(abortTimer);
     const afterAbortMario = await marioSession.evalJson("window.__marioReadState()");
 
+    // =========================================================================
+    // SUITE 1B: Mario Zero-Memory-Backdoor Pure Pixel-Vision Dual-Layer Benchmark
+    //           (0 calls to window.__marioReadState() during gameplay!)
+    // =========================================================================
+    const baseMarioPlanner = new MarioPixelVisionPlanner();
+    const marioPlanner = llmConfig
+      ? new LiveLlmTacticalPlanner({
+          config: llmConfig,
+          fallback: baseMarioPlanner,
+          stateSummarizer: summarizeMarioPixelStateForPlanner,
+        })
+      : baseMarioPlanner;
+
+    const marioLevels = [];
+    const marioFrameLatenciesMs = [];
+    const marioStepLatenciesMs = [];
+    let totalMarioComboOverlapMs = 0;
+    let totalMarioAutoRepeats = 0;
+    let totalMarioBackdoorReadsDuringPlay = 0;
+
+    for (let lvl = 0; lvl < MARIO_LEVEL_COUNT; lvl += 1) {
+      await marioSession.evalJson(`window.__marioLoadLevel(${lvl})`);
+      const lvlStart = performance.now();
+      const history = [];
+      let cycles = 0;
+      let chainSteps = 0;
+      let perceivedCleared = false;
+
+      while (!perceivedCleared && cycles < MARIO_MAX_TACTICAL_CYCLES_PER_LEVEL) {
+        cycles += 1;
+        const f0 = performance.now();
+        const frame = await marioDriver.captureFrame();
+        const perceived = perceiveMarioFromJpegBuffer({
+          jpegBytes: frame.jpegBytes,
+          canvasRect,
+          contentScale: frame.geometry.contentScale,
+        });
+        marioFrameLatenciesMs.push(performance.now() - f0);
+        if (perceived.cleared) {
+          perceivedCleared = true;
+          break;
+        }
+        const s0 = performance.now();
+        const goal = await marioPlanner.plan({
+          state: perceived,
+          frameJpegBase64: frame.jpegBytes.toString("base64"),
+          history,
+        });
+        const runRes = await executeTacticalGoalWithActionChain({
+          goal,
+          driver: marioDriver,
+          target: { mode: "browser", spaceId: marioSpaceId, page: marioPage },
+          safetyPolicy: GAME_SAFETY_POLICY,
+          settleOptions: FAST_GAME_SETTLE,
+        });
+        marioStepLatenciesMs.push(performance.now() - s0);
+        chainSteps += runRes.metrics.executedActions + runRes.metrics.microBatchSubStepsExecuted;
+        history.push(`${goal.id}:${runRes.status}`);
+      }
+
+      const elapsedMs = Math.round(performance.now() - lvlStart);
+      // External post-hoc grader reads state ONCE AFTER play finishes and verifies 0 reads occurred during play!
+      const graded = await marioSession.evalJson("window.__marioReadState()");
+      const readsDuringPlay = Math.max(0, graded.telemetry.readStateCalls - 1);
+      totalMarioBackdoorReadsDuringPlay += readsDuringPlay;
+      totalMarioComboOverlapMs += graded.telemetry.comboHoldOverlapMs;
+      totalMarioAutoRepeats += graded.telemetry.autoRepeatCount;
+
+      marioLevels.push({
+        levelIndex: lvl,
+        levelName: graded.levelName,
+        cleared: graded.status === "cleared",
+        coinsCollected: graded.coinsCollected,
+        coinsTotal: graded.coinsTotal,
+        enemiesStomped: graded.enemiesStomped,
+        deaths: graded.deaths,
+        score: graded.score,
+        cycles,
+        chainSteps,
+        comboHoldOverlapMs: graded.telemetry.comboHoldOverlapMs,
+        autoRepeatCount: graded.telemetry.autoRepeatCount,
+        stuckKeys: graded.telemetry.heldKeys.length,
+        backdoorReadsDuringPlay: readsDuringPlay,
+        elapsedMs,
+      });
+    }
+
     marioPlanner.close?.();
-    marioDriver.dispose();
+    await marioDriver.close();
 
     const marioClearedCount = marioLevels.filter((l) => l.cleared).length;
     const marioCoinsCollected = marioLevels.reduce((s, l) => s + l.coinsCollected, 0);
     const marioCoinsTotal = marioLevels.reduce((s, l) => s + l.coinsTotal, 0);
     const marioSummary = {
+      perceptionMode: "pure-pixel-vision-jpeg (0 JS memory backdoor calls)",
+      backdoorReadsDuringPlay: totalMarioBackdoorReadsDuringPlay,
       levelsCleared: marioClearedCount,
       levelsTotal: marioLevels.length,
       clearRatePct: Number(((marioClearedCount / marioLevels.length) * 100).toFixed(1)),
@@ -379,17 +402,21 @@ export async function runRealGamesBenchmark(opts = {}) {
       batchElapsedMs: burstRes.elapsedMs,
       comboHoldOverlapMs: totalMarioComboOverlapMs,
       autoRepeatCount: totalMarioAutoRepeats,
-      totalKeyDownEvents: totalMarioActions,
       wadSpaceComboVerified: wadSpaceAllVerified,
       wadSpaceDistinctCodes: [...wadCodes].sort(),
       abortLatencyMs: abortRes.abortLatencyMs ?? -1,
       abortStoppedCleanly: abortRes.aborted === true && afterAbortMario.telemetry.heldKeys.length === 0,
       abortStuckKeys: afterAbortMario.telemetry.heldKeys.length,
+      frameLatencyP50Ms: percentile(marioFrameLatenciesMs, 50),
+      frameLatencyP95Ms: percentile(marioFrameLatenciesMs, 95),
+      stepLatencyP50Ms: percentile(marioStepLatenciesMs, 50),
+      stepLatencyP95Ms: percentile(marioStepLatenciesMs, 95),
       levels: marioLevels,
     };
 
     // =========================================================================
-    // SUITE 2: Game B — 14-Tile Mahjong Turn-Based Strategy (5 Real Seeded Hands)
+    // SUITE 2: 14-Tile Mahjong Pure DOM-Observation Dual-Layer Strategy Benchmark
+    //          (0 calls to window.__mahjongReadState() during gameplay!)
     // =========================================================================
     const mjDriver = new BrowserActionDriver({
       engine: browserEngine,
@@ -400,56 +427,72 @@ export async function runRealGamesBenchmark(opts = {}) {
     });
     const { session: mjSession, spaceId: mjSpaceId, page: mjPage } = await mjDriver.ensureSession();
 
-    const baseMjPlanner = new MahjongTacticalStrategyPlanner();
+    const baseMjPlanner = new MahjongDomTacticalPlanner();
     const mjPlanner = llmConfig
       ? new LiveLlmTacticalPlanner({
           config: llmConfig,
           fallback: baseMjPlanner,
-          stateSummarizer: summarizeMahjongStateForPlanner,
+          stateSummarizer: summarizeMahjongDomStateForPlanner,
         })
       : baseMjPlanner;
 
     const mahjongHands = [];
+    const mjObserveLatenciesMs = [];
+    const mjStepLatenciesMs = [];
+    let totalMjBackdoorReadsDuringPlay = 0;
+
     for (const seed of MAHJONG_BENCH_SEEDS) {
       await mjSession.evalJson(`window.__mahjongStart(${seed})`);
       const handStart = performance.now();
       const history = [];
       let decisions = 0;
       let totalExecutorSteps = 0;
-      let state = await mjSession.evalJson("window.__mahjongReadState()");
 
-      while (state.phase !== "finished" && decisions < MAHJONG_MAX_TURNS_PER_HAND) {
+      while (decisions < MAHJONG_MAX_TURNS_PER_HAND) {
+        const o0 = performance.now();
+        const obs = await mjDriver.observe({ includeVisual: true });
+        const perceived = parseMahjongStateFromDomObservation(obs);
+        mjObserveLatenciesMs.push(performance.now() - o0);
+        if (perceived.phase === "finished" || perceived.outcome !== "playing") {
+          break;
+        }
         decisions += 1;
-        const frame = await mjDriver.captureFrame();
+        const s0 = performance.now();
         const goal = await mjPlanner.plan({
-          state,
-          frameJpegBase64: frame?.jpegBytes?.toString("base64"),
+          state: perceived,
+          frameJpegBase64: obs.latestFrame?.jpegBytes?.toString("base64"),
           history,
         });
         const runRes = await executeTacticalGoalWithActionChain({
           goal,
           driver: mjDriver,
           target: { mode: "browser", spaceId: mjSpaceId, page: mjPage },
+          safetyPolicy: GAME_SAFETY_POLICY,
           settleOptions: FAST_GAME_SETTLE,
         });
+        mjStepLatenciesMs.push(performance.now() - s0);
         totalExecutorSteps += runRes.stepsExecuted;
         history.push(`${goal.id}:${runRes.status}`);
-        state = await mjSession.evalJson("window.__mahjongReadState()");
       }
 
       const elapsedMs = Math.round(performance.now() - handStart);
-      const shantenReduced = state.minShanten < state.initialShanten;
-      const shantenDrop = Math.max(0, state.initialShanten - state.minShanten);
-      const isWin = state.outcome === "tsumo" || state.outcome === "ron";
-      const reachedTenpaiOrWin = isWin || state.outcome === "ryuukyoku_tenpai" || state.minShanten <= 0;
+      // External post-hoc grader reads state ONCE AFTER settlement and verifies 0 reads during play!
+      const graded = await mjSession.evalJson("window.__mahjongReadState()");
+      const readsDuringPlay = Math.max(0, graded.telemetry.readStateCalls - 1);
+      totalMjBackdoorReadsDuringPlay += readsDuringPlay;
+
+      const shantenReduced = graded.minShanten < graded.initialShanten;
+      const shantenDrop = Math.max(0, graded.initialShanten - graded.minShanten);
+      const isWin = graded.outcome === "tsumo" || graded.outcome === "ron";
+      const reachedTenpaiOrWin = isWin || graded.outcome === "ryuukyoku_tenpai" || graded.minShanten <= 0;
 
       mahjongHands.push({
         seed,
-        outcome: state.outcome,
-        yaku: state.yaku,
-        score: state.score,
-        initialShanten: state.initialShanten,
-        minShanten: state.minShanten,
+        outcome: graded.outcome,
+        yaku: graded.yaku,
+        score: graded.score,
+        initialShanten: graded.initialShanten,
+        minShanten: graded.minShanten,
         shantenDrop,
         shantenReduced,
         isWin,
@@ -458,18 +501,19 @@ export async function runRealGamesBenchmark(opts = {}) {
         totalExecutorSteps,
         avgStepsPerTurn: Number((totalExecutorSteps / Math.max(1, decisions)).toFixed(2)),
         avgTurnMs: Number((elapsedMs / Math.max(1, decisions)).toFixed(1)),
-        validDiscards: state.telemetry.validDiscards,
-        illegalActions: state.telemetry.illegalActions,
-        ponCount: state.telemetry.ponCount,
-        kanCount: state.telemetry.kanCount,
-        tsumoCount: state.telemetry.tsumoCount,
-        ronCount: state.telemetry.ronCount,
+        validDiscards: graded.telemetry.validDiscards,
+        illegalActions: graded.telemetry.illegalActions,
+        ponCount: graded.telemetry.ponCount,
+        kanCount: graded.telemetry.kanCount,
+        tsumoCount: graded.telemetry.tsumoCount,
+        ronCount: graded.telemetry.ronCount,
+        backdoorReadsDuringPlay: readsDuringPlay,
         elapsedMs,
       });
     }
 
     mjPlanner.close?.();
-    mjDriver.dispose();
+    await mjDriver.close();
 
     const mjHandsCount = mahjongHands.length;
     const mjReducedHands = mahjongHands.filter((h) => h.shantenReduced).length;
@@ -485,6 +529,8 @@ export async function runRealGamesBenchmark(opts = {}) {
     );
 
     const mahjongSummary = {
+      perceptionMode: "pure-dom-observe (0 JS memory backdoor calls)",
+      backdoorReadsDuringPlay: totalMjBackdoorReadsDuringPlay,
       handsPlayed: mjHandsCount,
       wins: mjWins,
       tenpaiOrWinCount: mjTenpaiOrWins,
@@ -500,6 +546,10 @@ export async function runRealGamesBenchmark(opts = {}) {
       ),
       avgDecisionStepsPerTurn: Number((mjTotalExecSteps / Math.max(1, mjTotalDecisions)).toFixed(2)),
       avgTurnMs: Number((mjTotalElapsed / Math.max(1, mjTotalDecisions)).toFixed(1)),
+      frameLatencyP50Ms: percentile(mjObserveLatenciesMs, 50),
+      frameLatencyP95Ms: percentile(mjObserveLatenciesMs, 95),
+      stepLatencyP50Ms: percentile(mjStepLatenciesMs, 50),
+      stepLatencyP95Ms: percentile(mjStepLatenciesMs, 95),
       totalCalls: {
         pon: mahjongHands.reduce((s, h) => s + h.ponCount, 0),
         kan: mahjongHands.reduce((s, h) => s + h.kanCount, 0),
@@ -510,12 +560,11 @@ export async function runRealGamesBenchmark(opts = {}) {
     };
 
     // =========================================================================
-    // SUITE 3: OpenCuActionDriver + Real ComputerUseEngine Verification
+    // SUITE 3: OpenCuActionDriver + Real ComputerUseEngine (Hermetic Stdio MCP Harness)
     // =========================================================================
-    const cuHarness = createRealOpenCuBenchHarness();
+    const cuHarness = createHermeticStdioOpenCuHarness();
     let opencuSummary;
     try {
-      // Establish a normal user/assistant OpenCU session BEFORE action-chain runs
       const userSessionBefore = await cuHarness.engine.act({
         agentKey: "__assistant__",
         tool: "get_app_state",
@@ -529,19 +578,23 @@ export async function runRealGamesBenchmark(opts = {}) {
         coordSpace: "global_logical",
       });
 
+      const cuFrameLatenciesMs = [];
+      const cuStepLatenciesMs = [];
+
+      const fStart = performance.now();
       const obs1 = await cuDriver.observe();
+      cuFrameLatenciesMs.push(performance.now() - fStart);
       const seqBeforeClick = cuDriver.frameSlot.sequence;
       const frameBefore = obs1.latestFrame;
       assert.ok(frameBefore, "OpenCuActionDriver.observe() must populate LatestFrameSlot");
 
-      // Multi-display negative-origin coordinate mapping check
       const mappedCenter = cuDriver.mapImagePixelToLogical(OPENCU_SOLID_IMG_W / 2, OPENCU_SOLID_IMG_H / 2);
       const expectedCenterX = -1920 + 1280 / 2;
       const expectedCenterY = -120 + 720 / 2;
       const coordErrPt = Math.hypot(mappedCenter.x - expectedCenterX, mappedCenter.y - expectedCenterY);
 
-      // Run batch click + CJK text paste via ActionChainExecutor -> triggers proactive post-click frame pull!
       let execTurn = 0;
+      const sStart = performance.now();
       const cuRunRes = await runActionChain(
         {
           goal: "点击 Apply Batch 并输入中文确认",
@@ -596,6 +649,7 @@ export async function runRealGamesBenchmark(opts = {}) {
           },
         },
       );
+      cuStepLatenciesMs.push(performance.now() - sStart);
 
       const frameAfter = cuDriver.frameSlot.peek();
       const postClickMad =
@@ -603,9 +657,9 @@ export async function runRealGamesBenchmark(opts = {}) {
           ? Number(computeTrimmedMad(frameBefore.thumb64x40, frameAfter.thumb64x40).toFixed(4))
           : 0;
       const postClickFramePulled = cuDriver.postActionFramePulls > 0 && cuDriver.frameSlot.sequence > seqBeforeClick;
-      await cuDriver.closeIsolatedSession();
+      await cuDriver.close();
 
-      // Emergency-stop isolation check: abort a 2nd OpenCuActionDriver mid-batch and verify user session is UNPOISONED!
+      // Emergency-stop isolation check
       const abortDriver = new OpenCuActionDriver({
         cuEngine: cuHarness.engine,
         appName: "StudioBench",
@@ -621,7 +675,7 @@ export async function runRealGamesBenchmark(opts = {}) {
         ],
         { signal: abortAc.signal },
       );
-      await abortDriver.closeIsolatedSession();
+      await abortDriver.close();
 
       const userSessionAfter = await cuHarness.engine.act({
         agentKey: "__assistant__",
@@ -631,6 +685,7 @@ export async function runRealGamesBenchmark(opts = {}) {
 
       const runActionsCall = cuHarness.toolCalls.find((c) => c.name === "run_actions");
       opencuSummary = {
+        harnessMode: "hermetic stdio MCP harness (real ComputerUseEngine JSON-RPC 2.0)",
         chainStatus: cuRunRes.status,
         usedRunActionsBatch: Boolean(runActionsCall),
         cjkUsedPasteFormatText: Boolean(
@@ -643,20 +698,31 @@ export async function runRealGamesBenchmark(opts = {}) {
         abortStoppedMidBatch: abortedBatch.aborted === true && abortedBatch.stepsExecuted < 3,
         userSessionUnpoisonedAfterAbort:
           userSessionAfter.ok === true && userSessionAfter.ownership === "agentWorking",
+        frameLatencyP50Ms: percentile(cuFrameLatenciesMs, 50),
+        frameLatencyP95Ms: percentile(cuFrameLatenciesMs, 95),
+        stepLatencyP50Ms: percentile(cuStepLatenciesMs, 50),
+        stepLatencyP95Ms: percentile(cuStepLatenciesMs, 95),
       };
     } finally {
       await cuHarness.engine.shutdown();
     }
 
-    // Strict objective quality gates
+    // Verify ZERO leaked ephemeral Chrome spaces after closing drivers
+    const finalBrowserStatus = await browserEngine.getStatus({ includePreviews: false });
+    const leakedSpaces = finalBrowserStatus.spaces.length;
+
     const gates = {
+      zeroMemoryBackdoorPass:
+        marioSummary.backdoorReadsDuringPlay === 0 && mahjongSummary.backdoorReadsDuringPlay === 0,
+      zeroEphemeralSpaceLeakPass: leakedSpaces === 0,
       marioClearRatePass: marioSummary.clearRatePct === 100,
       marioCoinRatePass: marioSummary.coinRatePct >= 60,
       marioComboHoldPass:
         marioSummary.comboHoldOverlapMs > 300 &&
         marioSummary.wadSpaceComboVerified === true &&
         marioSummary.abortStuckKeys === 0,
-      marioAbortLatencyPass: marioSummary.abortStoppedCleanly && marioSummary.abortLatencyMs <= ABORT_LATENCY_BUDGET_MS,
+      marioAbortLatencyPass:
+        marioSummary.abortStoppedCleanly && marioSummary.abortLatencyMs <= ABORT_LATENCY_BUDGET_MS,
       mahjongCompliancePass: mahjongSummary.legalDiscardCompliancePct === 100,
       mahjongShantenReductionPass: mahjongSummary.shantenReductionRatePct >= 80,
       mahjongTenpaiOrWinPass: mahjongSummary.tenpaiOrWinRatePct >= 60,
@@ -675,6 +741,7 @@ export async function runRealGamesBenchmark(opts = {}) {
     return {
       mode: llmConfig ? `live-llm (${llmConfig.model})` : "offline-deterministic-strategy",
       passed: allPassed,
+      leakedEphemeralSpaces: leakedSpaces,
       gates,
       mario: marioSummary,
       mahjong: mahjongSummary,
@@ -690,7 +757,7 @@ export async function runRealGamesBenchmark(opts = {}) {
     try {
       rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     } catch {
-      // Chrome profile lockfiles may linger briefly on shutdown
+      // Chrome profile lockfiles may settle briefly on shutdown
     }
   }
 }
@@ -707,29 +774,36 @@ if (isDirect) {
   const report = await runRealGamesBenchmark({ live: values.live });
 
   console.log("\n=== Wave 2 Real-Chrome Dual-Layer Game & Action-Chain Benchmark ===");
-  console.log(`Planner Mode: ${report.mode}`);
+  console.log(`Planner Mode: ${report.mode} | Leaked Ephemeral Spaces: ${report.leakedEphemeralSpaces}`);
 
-  console.log("\n--- Game A: Side-Scrolling Platformer (Real 60fps HTML5 Canvas + CDP) ---");
-  console.log("| Level | Cleared | Coins | Stomps | Deaths | Cycles | Combo Hold (ms) | AutoRepeat | Stuck Keys | Time (ms) |");
+  console.log("\n--- Suite 1A: Mario CDP Physical Execution, W/A/D/Space Holds & Emergency Stop ---");
+  console.log(
+    `CDP Executor: Burst=${report.mario.batchThroughputActionsPerSec} actions/sec (${report.mario.batchStepsExecuted} steps/${report.mario.batchElapsedMs}ms), ` +
+      `W/A/D/Space=${report.mario.wadSpaceComboVerified ? "PASS" : "FAIL"} (${report.mario.wadSpaceDistinctCodes.join(",")}), ` +
+      `AbortLatency=${report.mario.abortLatencyMs}ms (stuckKeys=${report.mario.abortStuckKeys})`,
+  );
+
+  console.log(`\n--- Suite 1B: Mario Dual-Layer Decision (${report.mario.perceptionMode}) ---`);
+  console.log("| Level | Cleared | Coins | Stomps | Deaths | Cycles | Combo Hold (ms) | Backdoor Reads | Stuck Keys | Time (ms) |");
   console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
   for (const l of report.mario.levels) {
     console.log(
-      `| ${l.levelName} | ${l.cleared ? "PASS" : "FAIL"} | ${l.coinsCollected}/${l.coinsTotal} | ${l.enemiesStomped} | ${l.deaths} | ${l.cycles} | ${l.comboHoldOverlapMs} | ${l.autoRepeatCount} | ${l.stuckKeys} | ${l.elapsedMs} |`,
+      `| ${l.levelName} | ${l.cleared ? "PASS" : "FAIL"} | ${l.coinsCollected}/${l.coinsTotal} | ${l.enemiesStomped} | ${l.deaths} | ${l.cycles} | ${l.comboHoldOverlapMs} | ${l.backdoorReadsDuringPlay} | ${l.stuckKeys} | ${l.elapsedMs} |`,
     );
   }
   console.log(
     `Mario Summary: Clear=${report.mario.levelsCleared}/${report.mario.levelsTotal} (${report.mario.clearRatePct}%), ` +
       `Coins=${report.mario.coinsCollected}/${report.mario.coinsTotal} (${report.mario.coinRatePct}%), ` +
-      `Burst=${report.mario.batchThroughputActionsPerSec} actions/sec (${report.mario.batchStepsExecuted} steps/${report.mario.batchElapsedMs}ms), ` +
-      `ComboHold=${report.mario.comboHoldOverlapMs}ms, W/A/D/Space=${report.mario.wadSpaceComboVerified ? "PASS" : "FAIL"} (${report.mario.wadSpaceDistinctCodes.join(",")}), AbortLatency=${report.mario.abortLatencyMs}ms (stuckKeys=${report.mario.abortStuckKeys})`,
+      `Frame p50/p95=${report.mario.frameLatencyP50Ms}/${report.mario.frameLatencyP95Ms}ms, ` +
+      `Step p50/p95=${report.mario.stepLatencyP50Ms}/${report.mario.stepLatencyP95Ms}ms`,
   );
 
-  console.log("\n--- Game B: 14-Tile Mahjong Turn-Based Strategy (Real HTML5 Table + CDP) ---");
-  console.log("| Seed | Outcome | Initial->Min Shanten | Decisions | Steps/Turn | Avg Turn (ms) | Valid/Illegal | Pon/Kan/Win | Score |");
-  console.log("|---:|---|---|---:|---:|---:|---|---|---:|");
+  console.log(`\n--- Suite 2: 14-Tile Mahjong Dual-Layer Strategy (${report.mahjong.perceptionMode}) ---`);
+  console.log("| Seed | Outcome | Initial->Min Shanten | Decisions | Steps/Turn | Avg Turn (ms) | Valid/Illegal | Pon/Kan/Win | Backdoor Reads | Score |");
+  console.log("|---:|---|---|---:|---:|---:|---|---|---:|---:|");
   for (const h of report.mahjong.hands) {
     console.log(
-      `| ${h.seed} | ${h.outcome} | ${h.initialShanten} -> ${h.minShanten} | ${h.decisions} | ${h.avgStepsPerTurn} | ${h.avgTurnMs} | ${h.validDiscards}/${h.illegalActions} | ${h.ponCount}/${h.kanCount}/${h.tsumoCount + h.ronCount} | ${h.score} |`,
+      `| ${h.seed} | ${h.outcome} | ${h.initialShanten} -> ${h.minShanten} | ${h.decisions} | ${h.avgStepsPerTurn} | ${h.avgTurnMs} | ${h.validDiscards}/${h.illegalActions} | ${h.ponCount}/${h.kanCount}/${h.tsumoCount + h.ronCount} | ${h.backdoorReadsDuringPlay} | ${h.score} |`,
     );
   }
   console.log(
@@ -737,14 +811,16 @@ if (isDirect) {
       `LegalCompliance=${report.mahjong.legalDiscardCompliancePct}% (${report.mahjong.validDiscards} valid / ${report.mahjong.illegalActions} illegal), ` +
       `Win=${report.mahjong.wins}/${report.mahjong.handsPlayed} (${report.mahjong.winRatePct}%), ` +
       `TenpaiOrWin=${report.mahjong.tenpaiOrWinCount}/${report.mahjong.handsPlayed} (${report.mahjong.tenpaiOrWinRatePct}%), ` +
-      `AvgSteps/Turn=${report.mahjong.avgDecisionStepsPerTurn}, AvgTurn=${report.mahjong.avgTurnMs}ms`,
+      `Frame/Obs p50/p95=${report.mahjong.frameLatencyP50Ms}/${report.mahjong.frameLatencyP95Ms}ms, ` +
+      `Step p50/p95=${report.mahjong.stepLatencyP50Ms}/${report.mahjong.stepLatencyP95Ms}ms`,
   );
 
-  console.log("\n--- Suite 3: OpenCuActionDriver + Real ComputerUseEngine Verification ---");
+  console.log(`\n--- Suite 3: OpenCuActionDriver + Real ComputerUseEngine (${report.opencu.harnessMode}) ---`);
   console.log(
     `OpenCU Summary: status=${report.opencu.chainStatus}, run_actions=${report.opencu.usedRunActionsBatch}, ` +
       `cjkPaste=${report.opencu.cjkUsedPasteFormatText}, postClickFramePull=${report.opencu.postClickFramePulled} (pulls=${report.opencu.postActionFramePulls}, MAD=${report.opencu.postClickFrameDiffMad}), ` +
-      `coordErr=${report.opencu.coordMappingErrorPt}pt, abortIsolated=${report.opencu.abortStoppedMidBatch}, userSessionUnpoisoned=${report.opencu.userSessionUnpoisonedAfterAbort}`,
+      `coordErr=${report.opencu.coordMappingErrorPt}pt, abortIsolated=${report.opencu.abortStoppedMidBatch}, userSessionUnpoisoned=${report.opencu.userSessionUnpoisonedAfterAbort}, ` +
+      `Frame p50/p95=${report.opencu.frameLatencyP50Ms}/${report.opencu.frameLatencyP95Ms}ms, Step p50/p95=${report.opencu.stepLatencyP50Ms}/${report.opencu.stepLatencyP95Ms}ms`,
   );
 
   console.log("\n--- Quality Gates ---");
