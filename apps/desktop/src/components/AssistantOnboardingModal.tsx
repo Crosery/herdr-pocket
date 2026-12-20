@@ -20,8 +20,11 @@ import {
 import {
   LIVE_AVATAR_BACKGROUND_HEX,
   PROVIDER_PRESETS,
+  clampAcpModelEffort,
   createDefaultLiveAvatarRig,
   isLiveAvatarId,
+  mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AssistantExecutionMode,
   type AssistantOnboardingStepId,
@@ -1239,8 +1242,28 @@ export function AssistantOnboardingModal({
                         }}
                         onSelectAcp={(harnessId, modelId) => {
                           userTouchedHarnessRef.current = true;
+                          const cleanModel = modelId ?? "";
+                          const harnessChanged = harnessId !== acpHarness;
+                          const liveHarness = harnesses.find((h) => h.id === harnessId);
+                          const mergedChoices = mergeAcpHarnessModelChoices(
+                            harnessId,
+                            liveHarness?.models ?? [],
+                            cleanModel || undefined,
+                          );
+                          const nextLevels = resolveAcpModelThinkingLevels({
+                            harnessId,
+                            modelId: cleanModel || undefined,
+                            models: mergedChoices,
+                            supportsEffort: liveHarness?.supportsEffort,
+                          });
+                          const nextEffort = clampAcpModelEffort(
+                            nextLevels,
+                            harnessChanged ? undefined : acpEffort,
+                            cleanModel || undefined,
+                          );
                           setAcpHarness(harnessId);
-                          setAcpModel(modelId ?? "");
+                          setAcpModel(cleanModel);
+                          setAcpEffort(nextEffort ?? "");
                         }}
                         onSelectEffort={(effort) => setAcpEffort(effort ?? "")}
                         onSelectHttpModel={() => setExecMode("model")}

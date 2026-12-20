@@ -17,6 +17,8 @@ import {
   ASSISTANT_ONBOARDING_STEPS,
   FEATURE_ANNOUNCEMENT_OUTCOMES,
   applyAssistantOnboardingPatch,
+  getCommonAcpHarnessEntry,
+  isNonReasoningModelName,
   isValidFeatureAnnouncementId,
   recordFeatureAnnouncementReceipt,
   sanitizeUserLifecycleState,
@@ -182,10 +184,16 @@ function sanitizeAcpConfig(raw: Partial<AssistantAcpConfig> | undefined, base: A
     raw.model === ""
       ? undefined
       : (text(raw.model, 120) ?? (harnessChanged ? undefined : base.model));
-  const effort =
+  const rawEffort =
     raw.effort === ""
       ? undefined
       : (text(raw.effort, 32) ?? (harnessChanged ? undefined : base.effort));
+  const effort =
+    rawEffort &&
+    !(model && isNonReasoningModelName(model)) &&
+    getCommonAcpHarnessEntry(harness)?.supportsEffort !== false
+      ? rawEffort
+      : undefined;
   const fallbackToModel = typeof raw.fallbackToModel === "boolean" ? raw.fallbackToModel : (base.fallbackToModel ?? true);
   const permissionMode =
     raw.permissionMode === "ask" || raw.permissionMode === "auto" || raw.permissionMode === "full"

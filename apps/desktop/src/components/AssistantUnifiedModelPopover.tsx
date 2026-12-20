@@ -18,10 +18,10 @@ import {
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
+  formatEffortLabel,
   formatUserModelDisplayName,
-  getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
-  resolveThinkingLevelsForModel,
+  resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type Agent,
@@ -275,34 +275,27 @@ export function AssistantUnifiedModelPopover({
     };
   }, [cfg?.models, effectiveLiveModelsByHarness, mergedHarnesses, onlineAgents, showAllSearchHits, trimmedQuery]);
 
-  const supportsEffort = useMemo(() => {
-    if (pane === "api-models" || pane === "live-sessions") return false;
-    const id = activePaneHarnessId || currentAcpHarness;
-    return getCommonAcpHarnessEntry(id)?.supportsEffort !== false;
-  }, [activePaneHarnessId, currentAcpHarness, pane]);
-
   const effortLevels = useMemo(() => {
-    if (!supportsEffort) return [];
+    if (pane === "api-models" || pane === "live-sessions") return [];
     const harnessId = activePaneHarnessId || currentAcpHarness;
     const candidateModel =
-      (harnessId === currentAcpHarness && currentAcpModel) ||
-      activeModelChoices[0]?.id ||
-      undefined;
-    const catalogModels = activeModelChoices.map((m) => ({
-      id: m.id,
-      label: m.label,
-      source: "catalog" as const,
-      ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
-    }));
-    const resolved = resolveThinkingLevelsForModel(
-      { harness: harnessId, modelId: candidateModel, models: catalogModels },
-      candidateModel,
-    );
-    return resolved.length > 0 ? resolved : ["low", "medium", "high", "xhigh"];
-  }, [activeModelChoices, activePaneHarnessId, currentAcpHarness, currentAcpModel, supportsEffort]);
+      harnessId === currentAcpHarness && currentAcpModel
+        ? currentAcpModel
+        : activeModelChoices.find((m) => m.isDefault)?.id || activeModelChoices[0]?.id || undefined;
+    return resolveAcpModelThinkingLevels({
+      harnessId,
+      modelId: candidateModel,
+      models: activeModelChoices,
+      supportsEffort: activePaneHarness?.supportsEffort,
+    });
+  }, [activeModelChoices, activePaneHarness?.supportsEffort, activePaneHarnessId, currentAcpHarness, currentAcpModel, pane]);
+
+  const isViewingActiveHarness =
+    Boolean(selectedAcp) || !activePaneHarnessId || activePaneHarnessId === currentAcpHarness;
+  const showEffortSlider = Boolean(onSelectEffort) && effortLevels.length >= 2 && isViewingActiveHarness;
 
   const effectiveEffortValue = useMemo(
-    () => clampThinkingLevel(effortLevels, currentEffort || "medium") || currentEffort || "medium",
+    () => (effortLevels.length > 0 ? clampThinkingLevel(effortLevels, currentEffort || "medium") || effortLevels[0]! : ""),
     [currentEffort, effortLevels],
   );
 
@@ -799,8 +792,8 @@ export function AssistantUnifiedModelPopover({
       </div>
 
       {/* Bottom 40px Stepped Effort Slider / Pill Bar + Settings Action */}
-      <div className={`v3-ump-foot${supportsEffort && onSelectEffort ? " has-effort-slider" : ""}`}>
-        {supportsEffort && onSelectEffort && effortLevels.length > 0 ? (
+      <div className={`v3-ump-foot${showEffortSlider ? " has-effort-slider" : ""}`}>
+        {showEffortSlider && onSelectEffort ? (
           <div className="v3-ump-effort-slider-wrap">
             <EffortSliderControl
               compact
@@ -811,8 +804,16 @@ export function AssistantUnifiedModelPopover({
             />
           </div>
         ) : (
-          <span className="v3-ump-foot-hint">
-            {pane === "api-models" ? "按顺序自动故障切换" : "直接转发到选定终端会话"}
+          <span className="v3-ump-foot-hint" data-testid="ump-effort-unsupported-hint">
+            {pane === "api-models"
+              ? "按顺序自动故障切换"
+              : pane === "live-sessions"
+                ? "直接转发到选定终端会话"
+                : !isViewingActiveHarness && effortLevels.length >= 2
+                  ? `点选上方模型切至 ${activePaneHarness?.shortLabel || activePaneHarnessId || "该智能体"} 后调节思考强度`
+                  : effortLevels.length === 1
+                    ? `思考强度固定：${formatEffortLabel(effortLevels[0], true)}`
+                    : "当前模型不支持调节思考强度"}
           </span>
         )}
 

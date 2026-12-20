@@ -893,14 +893,22 @@ export class Assistant {
     this.llm = m.llm;
     this.subLlm = m.subLlm;
     this.name = m.name;
-    if (m.executionMode) this.executionMode = m.executionMode;
+    if (m.executionMode) {
+      if (m.executionMode !== this.executionMode) {
+        this.statefulAcpSessions.clear();
+        this.zeroStateAcpCache = undefined;
+      }
+      this.executionMode = m.executionMode;
+    }
     if (m.acp !== undefined) {
       const changed =
         (this.acpConfig?.harness ?? "") !== (m.acp?.harness ?? "") ||
         (this.acpConfig?.deviceId ?? "") !== (m.acp?.deviceId ?? "") ||
         (this.acpConfig?.model ?? "") !== (m.acp?.model ?? "");
+      const effortChanged = (this.acpConfig?.effort ?? "") !== (m.acp?.effort ?? "");
       this.acpConfig = m.acp;
       if (changed) this.statefulAcpSessions.clear();
+      if (changed || effortChanged) this.zeroStateAcpCache = undefined;
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
     if (m.connectors !== undefined) this.connectors = m.connectors;

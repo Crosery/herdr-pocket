@@ -36,6 +36,7 @@ import {
 } from "lucide-react";
 import {
   COMMON_ACP_HARNESS_CATALOG,
+  clampAcpModelEffort,
   clampThinkingLevel,
   formatAcpHarnessLabel,
   formatEffortLabel,
@@ -43,7 +44,7 @@ import {
   getCommonAcpHarnessEntry,
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
-  resolveThinkingLevelsForModel,
+  resolveAcpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type Agent,
@@ -114,6 +115,7 @@ import {
   deleteAssistantReminder,
   fetchAcpHarnesses,
   getCachedAcpHarnesses,
+  getCachedAcpModelsMap,
   loadAssistant,
   loadAssistantConfig,
   saveAssistantConfigWithRevRetry,
@@ -464,29 +466,23 @@ export function AssistantView({
   }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const effectiveThinkingLevels = useMemo(() => {
-    if (driverMode === "agent") return [];
-    const harnessId = effectiveThinkingTarget.harnessId || undefined;
-    const liveModels = harnessId ? (acpHarnesses.find((h) => h.id === harnessId)?.models ?? []) : [];
-    const seedCatalog = harnessId
-      ? mergeAcpHarnessModelChoices(harnessId, liveModels).map((m) => ({
-          id: m.id,
-          label: m.label,
-          source: "catalog" as const,
-          ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
-        }))
-      : undefined;
-    const resolved = resolveThinkingLevelsForModel(
-      {
-        harness: harnessId,
-        modelId: effectiveThinkingTarget.modelId || undefined,
-        models: seedCatalog,
-      },
-      effectiveThinkingTarget.modelId || undefined,
-    );
-    if (resolved.length > 0) return resolved;
-    if (effectiveThinkingTarget.supportsEffort) return ["low", "medium", "high", "xhigh"];
-    return [];
-  }, [acpHarnesses, driverMode, effectiveThinkingTarget]);
+    if (driverMode === "agent" || !effectiveThinkingTarget.harnessId) return [];
+    const isEffectiveAcp = isAcpExecution || (!primaryModel && Boolean(firstReadyZeroStateHarness));
+    if (!isEffectiveAcp) return [];
+    const harnessId = effectiveThinkingTarget.harnessId;
+    const liveHarness = acpHarnesses.find((h) => h.id === harnessId);
+    const cachedModels = getCachedAcpModelsMap(assistantCfg?.acp?.deviceId)[harnessId] ?? [];
+    const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
+    const mergedChoices = mergeAcpHarnessModelChoices(harnessId, liveModels, effectiveThinkingTarget.modelId || undefined);
+    const resolved = resolveAcpModelThinkingLevels({
+      harnessId,
+      modelId: effectiveThinkingTarget.modelId || undefined,
+      models: mergedChoices,
+      supportsEffort: liveHarness?.supportsEffort,
+    });
+    // Hide the clickable effort dropdown when a model has 0 levels or only 1 fixed level.
+    return resolved.length >= 2 ? resolved : [];
+  }, [acpHarnesses, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const effectiveCurrentThinking = useMemo(() => {
     if (effectiveThinkingLevels.length === 0) return "";
@@ -506,22 +502,18 @@ export function AssistantView({
       if (!baseCfg) return;
       const cleanModel = modelId?.trim() || undefined;
       const harnessChanged = harnessId !== baseCfg.acp?.harness;
-      const liveModels = acpHarnesses.find((h) => h.id === harnessId)?.models ?? [];
-      const nextCatalog = mergeAcpHarnessModelChoices(harnessId, liveModels).map((m) => ({
-        id: m.id,
-        label: m.label,
-        source: "catalog" as const,
-        ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
-      }));
-      const nextLevels = resolveThinkingLevelsForModel(
-        { harness: harnessId, modelId: cleanModel, models: nextCatalog },
-        cleanModel,
-      );
+      const liveHarness = acpHarnesses.find((h) => h.id === harnessId);
+      const cachedModels = getCachedAcpModelsMap(baseCfg.acp?.deviceId)[harnessId] ?? [];
+      const liveModels = liveHarness?.models?.length ? liveHarness.models : cachedModels;
+      const mergedChoices = mergeAcpHarnessModelChoices(harnessId, liveModels, cleanModel);
+      const nextLevels = resolveAcpModelThinkingLevels({
+        harnessId,
+        modelId: cleanModel,
+        models: mergedChoices,
+        supportsEffort: liveHarness?.supportsEffort,
+      });
       const baseEffort = harnessChanged ? undefined : baseCfg.acp?.effort;
-      const clampedEffort =
-        nextLevels.length > 0 && baseEffort
-          ? clampThinkingLevel(nextLevels, baseEffort)
-          : baseEffort;
+      const clampedEffort = clampAcpModelEffort(nextLevels, baseEffort, cleanModel);
       const preservedPermMode =
         baseCfg.acp?.permissionMode === "ask"
           ? "ask"
@@ -603,24 +595,29 @@ export function AssistantView({
       const seq = ++engineSwitchSeqRef.current;
       setOptimisticPatch({ seq, executionMode: nextMode, acp: optimisticAcp });
       try {
-        await saveAssistantConfigWithRevRetry((latest) => ({
-          rev: latest.rev,
-          executionMode: nextMode,
-          acp: {
-            harness: targetHarness,
-            model: latest.acp?.model ?? "",
-            deviceId: latest.acp?.deviceId,
-            effort: effort || "",
-            fallbacks: latest.acp?.fallbacks ?? [],
-            fallbackToModel: latest.acp?.fallbackToModel !== false,
-            permissionMode:
-              latest.acp?.permissionMode === "ask"
-                ? "ask"
-                : latest.acp?.permissionMode === "full"
-                  ? "full"
-                  : "auto",
-          },
-        }));
+        await saveAssistantConfigWithRevRetry((latest) => {
+          // If a newer harness switch landed concurrently, do not overwrite the newer harness with stale targetHarness.
+          const latestHarness = latest.acp?.harness || targetHarness;
+          const harnessDrifted = Boolean(latest.acp?.harness && latest.acp.harness !== targetHarness);
+          return {
+            rev: latest.rev,
+            executionMode: nextMode,
+            acp: {
+              harness: latestHarness,
+              model: latest.acp?.model ?? "",
+              deviceId: latest.acp?.deviceId,
+              effort: harnessDrifted ? (latest.acp?.effort ?? "") : (effort || ""),
+              fallbacks: latest.acp?.fallbacks ?? [],
+              fallbackToModel: latest.acp?.fallbackToModel !== false,
+              permissionMode:
+                latest.acp?.permissionMode === "ask"
+                  ? "ask"
+                  : latest.acp?.permissionMode === "full"
+                    ? "full"
+                    : "auto",
+            },
+          };
+        });
         if (engineSwitchSeqRef.current === seq) {
           setOptimisticPatch((cur) => (cur?.seq === seq ? null : cur));
         }

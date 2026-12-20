@@ -120,13 +120,17 @@ export function parseClaudeControlListModelsOutput(raw: string): BridgeDiscovere
       const description =
         typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
       const thinkingLevels =
-        entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+        entry.supportsEffort === false
+          ? []
+          : entry.supportsEffort === true
+            ? cleanEffortList(entry.supportedEffortLevels)
+            : undefined;
       out.push({
         value: id,
         name: label,
         ...(description ? { description } : {}),
         ...(defaultResolved && id === defaultResolved ? { isDefault: true } : {}),
-        ...(thinkingLevels ? { thinkingLevels } : {}),
+        ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
       });
     }
 
@@ -143,12 +147,16 @@ export function parseClaudeControlListModelsOutput(raw: string): BridgeDiscovere
       const description =
         typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
       const thinkingLevels =
-        entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+        entry.supportsEffort === false
+          ? []
+          : entry.supportsEffort === true
+            ? cleanEffortList(entry.supportedEffortLevels)
+            : undefined;
       out.push({
         value: val,
         name: label,
         ...(description ? { description } : {}),
-        ...(thinkingLevels ? { thinkingLevels } : {}),
+        ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
       });
     }
 
@@ -181,14 +189,17 @@ export function parseCodexAppServerModelPages(
       seen.add(id);
       const name = String(item.displayName ?? item.name ?? "").trim() || id;
       const description = typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined;
-      const thinkingLevels = cleanEffortList(item.supportedReasoningEfforts);
+      const thinkingLevels =
+        Array.isArray(item.supportedReasoningEfforts) && item.supportedReasoningEfforts.length === 0
+          ? []
+          : cleanEffortList(item.supportedReasoningEfforts);
       const isDefault = cleanConfigured ? id === cleanConfigured : item.isDefault === true;
       out.push({
         value: id,
         name,
         ...(description ? { description } : {}),
         ...(isDefault ? { isDefault: true } : {}),
-        ...(thinkingLevels ? { thinkingLevels } : {}),
+        ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
       });
     }
   }
@@ -229,7 +240,9 @@ export function parsePiRpcAvailableModels(frame: unknown): BridgeDiscoveredModel
     seen.add(id);
     const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
     let thinkingLevels: string[] | undefined;
-    if (item.reasoning === true) {
+    if (item.reasoning === false) {
+      thinkingLevels = [];
+    } else if (item.reasoning === true) {
       const tMap =
         item.thinkingLevelMap && typeof item.thinkingLevelMap === "object" && !Array.isArray(item.thinkingLevelMap)
           ? (item.thinkingLevelMap as Record<string, unknown>)
@@ -240,14 +253,14 @@ export function parsePiRpcAvailableModels(frame: unknown): BridgeDiscoveredModel
           return mapped !== null && (lvl !== "xhigh" && lvl !== "max" ? true : mapped !== undefined);
         });
       } else {
-        thinkingLevels = ["low", "medium", "high", "xhigh"];
+        thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh"];
       }
     }
     out.push({
       value: id,
       name,
       ...(provider ? { description: provider } : {}),
-      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
     });
   }
 
@@ -271,12 +284,18 @@ export function parsePiListModelsTable(raw: string): BridgeDiscoveredModel[] {
     const id = `${provider}/${model}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    const reasoning = thinking?.toLowerCase() === "yes";
+    const thinkingLow = thinking?.toLowerCase();
+    const thinkingLevels =
+      thinkingLow === "yes"
+        ? ["off", "minimal", "low", "medium", "high", "xhigh"]
+        : thinkingLow === "no"
+          ? []
+          : undefined;
     out.push({
       value: id,
       name: model,
       description: provider,
-      ...(reasoning ? { thinkingLevels: ["low", "medium", "high", "xhigh"] } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
     });
   }
   return out;
@@ -496,17 +515,68 @@ function readCodexLocalCatalogFiles(cfgInfo) {
         if (!slug || seen.has(slug)) continue;
         seen.add(slug);
         const name = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : slug;
-        const thinkingLevels = cleanEffortList(entry.supported_reasoning_levels);
+        const thinkingLevels =
+          Array.isArray(entry.supported_reasoning_levels) && entry.supported_reasoning_levels.length === 0
+            ? []
+            : cleanEffortList(entry.supported_reasoning_levels);
         out.push({
           value: slug,
           name,
-          ...(thinkingLevels ? { thinkingLevels } : {}),
+          ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
         });
       }
     } catch {}
   }
   return out;
 }
+
+function readPiLocalModelsJson() {
+  const out = [];
+  const seen = new Set();
+  try {
+    const cfgPath = join(process.env.HOME || homedir(), ".pi", "agent", "models.json");
+    if (!existsSync(cfgPath)) return out;
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf8"));
+    const providers = parsed && typeof parsed === "object" && parsed.providers && typeof parsed.providers === "object"
+      ? parsed.providers
+      : {};
+    for (const [provName, provVal] of Object.entries(providers)) {
+      const models = provVal && typeof provVal === "object" && Array.isArray(provVal.models) ? provVal.models : [];
+      for (const item of models) {
+        if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
+        if (!item || typeof item !== "object") continue;
+        const rawId = typeof item.id === "string" ? item.id.trim() : "";
+        if (!rawId) continue;
+        const id = provName ? provName + "/" + rawId : rawId;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+        let thinkingLevels;
+        if (item.reasoning === false) {
+          thinkingLevels = [];
+        } else if (item.reasoning === true) {
+          const tMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === "object" ? item.thinkingLevelMap : null;
+          thinkingLevels = tMap
+            ? PI_ORDERED_THINKING_LEVELS.filter((lvl) => {
+                const mapped = tMap[lvl];
+                return mapped !== null && (lvl !== "xhigh" && lvl !== "max" ? true : mapped !== undefined);
+              })
+            : ["off", "minimal", "low", "medium", "high", "xhigh"];
+        }
+        out.push({
+          value: id,
+          name,
+          ...(provName ? { description: provName } : {}),
+          ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
+        });
+      }
+    }
+  } catch {}
+  return out;
+}
+
+const BRIDGE_NON_REASONING_RE =
+  /(?:^|[/:])(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$|pro-orchestrator(?:$|[-_@])|[^/:]*-tts(?:$|[-_@]))|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@])|[^/:]*(?:embedding|embed|translate|whisper|stt|tts)(?:$|[-_@.:]))/i;
 
 function readClaudeSettingsModels() {
   const out = [];
@@ -559,13 +629,18 @@ function parseClaudeControlModels(models) {
     const label = resolved && resolved !== val && val === "default" ? resolved : displayName;
     usedLabels.add(label);
     const description = typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
-    const thinkingLevels = entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+    const thinkingLevels =
+      entry.supportsEffort === false
+        ? []
+        : entry.supportsEffort === true
+          ? cleanEffortList(entry.supportedEffortLevels)
+          : undefined;
     out.push({
       value: id,
       name: label,
       ...(description ? { description } : {}),
       ...(defaultResolved && id === defaultResolved ? { isDefault: true } : {}),
-      ...(thinkingLevels ? { thinkingLevels } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
     });
   }
 
@@ -578,12 +653,17 @@ function parseClaudeControlModels(models) {
     const label = disambiguateAliasLabel(val, rawLabel, usedLabels);
     usedLabels.add(label);
     const description = typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : undefined;
-    const thinkingLevels = entry.supportsEffort === true ? cleanEffortList(entry.supportedEffortLevels) : undefined;
+    const thinkingLevels =
+      entry.supportsEffort === false
+        ? []
+        : entry.supportsEffort === true
+          ? cleanEffortList(entry.supportedEffortLevels)
+          : undefined;
     out.push({
       value: val,
       name: label,
       ...(description ? { description } : {}),
-      ...(thinkingLevels ? { thinkingLevels } : {}),
+      ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
     });
   }
   return out;
@@ -805,20 +885,22 @@ function probePiRpcModels() {
               seen.add(id);
               const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
               let thinkingLevels;
-              if (item.reasoning === true) {
+              if (item.reasoning === false) {
+                thinkingLevels = [];
+              } else if (item.reasoning === true) {
                 const tMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === "object" ? item.thinkingLevelMap : null;
                 thinkingLevels = tMap
                   ? PI_ORDERED_THINKING_LEVELS.filter((lvl) => {
                       const mapped = tMap[lvl];
                       return mapped !== null && (lvl !== "xhigh" && lvl !== "max" ? true : mapped !== undefined);
                     })
-                  : ["low", "medium", "high", "xhigh"];
+                  : ["off", "minimal", "low", "medium", "high", "xhigh"];
               }
               out.push({
                 value: id,
                 name,
                 ...(provider ? { description: provider } : {}),
-                ...(thinkingLevels && thinkingLevels.length ? { thinkingLevels } : {}),
+                ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
               });
             }
             return finish(out);
@@ -861,12 +943,18 @@ function probePiListModelsFallback() {
       const id = provider + "/" + model;
       if (seen.has(id)) continue;
       seen.add(id);
-      const reasoning = thinking && thinking.toLowerCase() === "yes";
+      const thinkingLow = thinking ? thinking.toLowerCase() : "";
+      const thinkingLevels =
+        thinkingLow === "yes"
+          ? ["off", "minimal", "low", "medium", "high", "xhigh"]
+          : thinkingLow === "no"
+            ? []
+            : undefined;
       out.push({
         value: id,
         name: model,
         description: provider,
-        ...(reasoning ? { thinkingLevels: ["low", "medium", "high", "xhigh"] } : {}),
+        ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
       });
     }
     return out;
@@ -919,13 +1007,16 @@ async function discoverModelCatalog() {
         seen.add(id);
         const name = String(item.displayName || item.name || "").trim() || id;
         const description = typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined;
-        const thinkingLevels = cleanEffortList(item.supportedReasoningEfforts);
+        const thinkingLevels =
+          Array.isArray(item.supportedReasoningEfforts) && item.supportedReasoningEfforts.length === 0
+            ? []
+            : cleanEffortList(item.supportedReasoningEfforts);
         out.push({
           value: id,
           name,
           ...(description ? { description } : {}),
           ...(item.isDefault === true ? { isDefault: true } : {}),
-          ...(thinkingLevels ? { thinkingLevels } : {}),
+          ...(thinkingLevels !== undefined ? { thinkingLevels } : {}),
         });
       }
     }
@@ -968,6 +1059,7 @@ async function discoverModelCatalog() {
   // pi-cli
   let piModels = probeLive ? await probePiRpcModels() : [];
   if (probeLive && piModels.length === 0) piModels = probePiListModelsFallback();
+  if (piModels.length === 0) piModels = readPiLocalModelsJson();
   if (piModels.length > 0) {
     return { defaultModel: piModels[0].value, options: piModels };
   }
@@ -985,8 +1077,36 @@ function getDiscoveredCatalog() {
   return cachedCatalogPromise;
 }
 
+const DEFAULT_BRIDGE_EFFORT_LEVELS =
+  kind === "claude-cli"
+    ? ["low", "medium", "high", "xhigh", "max"]
+    : kind === "codex-cli"
+      ? ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+      : ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+function getActiveModelThinkingLevels(session) {
+  const modelKey = String(session.model || "").trim();
+  const activeOpt = Array.isArray(session.catalogOptions)
+    ? session.catalogOptions.find(
+        (o) =>
+          o &&
+          (o.value === modelKey ||
+            (modelKey && o.value.toLowerCase() === modelKey.toLowerCase()) ||
+            (modelKey && o.value.includes("/") && o.value.split("/").pop().toLowerCase() === modelKey.toLowerCase())),
+      )
+    : null;
+  if (activeOpt && Array.isArray(activeOpt.thinkingLevels)) {
+    return activeOpt.thinkingLevels;
+  }
+  if (modelKey && modelKey !== "default" && BRIDGE_NON_REASONING_RE.test(modelKey)) {
+    return [];
+  }
+  return DEFAULT_BRIDGE_EFFORT_LEVELS;
+}
+
 function buildConfigOptions(session) {
-  return [
+  const activeLevels = getActiveModelThinkingLevels(session);
+  const opts = [
     {
       id: "model",
       category: "model",
@@ -997,22 +1117,23 @@ function buildConfigOptions(session) {
         value: o.value,
         name: o.name,
         ...(o.description ? { description: o.description } : {}),
-        ...(o.thinkingLevels && o.thinkingLevels.length ? { _meta: { thinkingLevels: o.thinkingLevels } } : {}),
+        ...(o.thinkingLevels !== undefined
+          ? { _meta: { thinkingLevels: o.thinkingLevels, ...(o.thinkingLevels.length === 0 ? { reasoning: false } : {}) } }
+          : {}),
       })),
     },
-    {
+  ];
+  if (activeLevels.length > 0) {
+    opts.push({
       id: "reasoning_effort",
       category: "thought_level",
       name: "Reasoning Effort",
       type: "select",
-      currentValue: session.effort || "medium",
-      options: [
-        { value: "low", name: "Low" },
-        { value: "medium", name: "Medium" },
-        { value: "high", name: "High" },
-      ],
-    },
-  ];
+      currentValue: session.effort || "",
+      options: activeLevels.map((lvl) => ({ value: lvl, name: lvl })),
+    });
+  }
+  return opts;
 }
 
 function buildModelsPayload(session) {
@@ -1022,7 +1143,9 @@ function buildModelsPayload(session) {
       modelId: o.value,
       name: o.name,
       ...(o.description ? { description: o.description } : {}),
-      ...(o.thinkingLevels && o.thinkingLevels.length ? { _meta: { thinkingLevels: o.thinkingLevels } } : {}),
+      ...(o.thinkingLevels !== undefined
+        ? { _meta: { thinkingLevels: o.thinkingLevels, ...(o.thinkingLevels.length === 0 ? { reasoning: false } : {}) } }
+        : {}),
     })),
   };
 }
@@ -1116,11 +1239,16 @@ function runPromptTurn(reqId, params) {
   }
 
   let tempImages = { dir: null, files: [] };
+  const activeLevels = getActiveModelThinkingLevels(session);
+  const effectiveEffort =
+    session.effort && activeLevels.length > 0 && activeLevels.includes(session.effort.toLowerCase())
+      ? session.effort.toLowerCase()
+      : "";
   let cliArgs = [];
   if (kind === "claude-cli") {
     cliArgs = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
     if (session.model && session.model !== "default") cliArgs.push("--model", session.model);
-    if (session.effort) cliArgs.push("--effort", session.effort);
+    if (effectiveEffort) cliArgs.push("--effort", effectiveEffort);
     if (session.systemPrompt && !session.hasTurn) cliArgs.push("--append-system-prompt", session.systemPrompt);
     if (session.upstreamId) cliArgs.push("--resume", session.upstreamId);
     else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
@@ -1137,7 +1265,7 @@ function runPromptTurn(reqId, params) {
       cliArgs = ["exec", "--json", "--skip-git-repo-check", "-C", session.cwd];
     }
     if (session.model && session.model !== "default") cliArgs.push("-m", session.model);
-    if (session.effort) cliArgs.push("-c", "model_reasoning_effort=" + JSON.stringify(session.effort));
+    if (effectiveEffort) cliArgs.push("-c", "model_reasoning_effort=" + JSON.stringify(effectiveEffort));
     if (promptImages.length > 0) {
       try {
         tempImages = writeTempImages(promptImages);
@@ -1161,6 +1289,7 @@ function runPromptTurn(reqId, params) {
     session.upstreamId = piSessionId;
     cliArgs = ["-p", "--mode", "json"];
     if (session.model && session.model !== "default") cliArgs.push("--model", session.model);
+    if (effectiveEffort) cliArgs.push("--thinking", effectiveEffort);
     cliArgs.push("--session-dir", piSessionDir, "--session-id", piSessionId);
     cliArgs.push(fullPrompt);
   }
@@ -1193,10 +1322,30 @@ function runPromptTurn(reqId, params) {
     msgStreamedText: false,
     msgStreamedThought: false,
     activeStreamMsgId: null,
+    pendingTools: new Map(),
+    codexReasoningLen: new Map(),
     stderrTail: "",
     stdoutBuf: "",
   };
   activeTurn = state;
+
+  function inferBridgeToolKind(toolName) {
+    const low = String(toolName || "").trim().toLowerCase();
+    if (!low) return "read";
+    if (/(?:^|[_.:/-])(bash|shell|sh|zsh|cmd|powershell|exec|execute|run_command|command|terminal)(?:$|[_.:/-])/.test(low)) {
+      return "execute";
+    }
+    if (/(?:^|[_.:/-])(edit|write|patch|replace|str_replace|notebook_edit|create_file|delete_file|remove_file|mkdir|mv|cp|apply_patch)(?:$|[_.:/-])/.test(low)) {
+      return "edit";
+    }
+    if (/(?:^|[_.:/-])(grep|glob|search|find|rg|web_search|websearch|webfetch|web_fetch|fetch|browse|browser)(?:$|[_.:/-])/.test(low)) {
+      return "search";
+    }
+    if (/(?:^|[_.:/-])(think|reason|plan|todo|task)(?:$|[_.:/-])/.test(low)) {
+      return "think";
+    }
+    return "read";
+  }
 
   function emitText(chunk) {
     if (!chunk) return;
@@ -1208,8 +1357,69 @@ function runPromptTurn(reqId, params) {
     state.emittedThought = true;
     emitUpdate(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: chunk } }, turnMeta);
   }
-  function emitTool(id, title, status = "completed", toolKind = "read") {
-    emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: id || randomUUID(), kind: toolKind, title, status }, turnMeta);
+  function emitCodexIncrementalThought(itemId, fullText) {
+    if (typeof fullText !== "string" || !fullText) return;
+    const key = itemId || "__default__";
+    const prevLen = state.codexReasoningLen.get(key) || 0;
+    if (fullText.length > prevLen) {
+      const slice = fullText.slice(prevLen);
+      state.codexReasoningLen.set(key, fullText.length);
+      emitThought(slice);
+    }
+  }
+  function emitToolStart(id, title, toolKind, rawInput) {
+    const toolCallId = id || randomUUID();
+    const safeTitle = title || "tool";
+    const resolvedKind = toolKind || inferBridgeToolKind(safeTitle);
+    const alreadyPending = state.pendingTools.has(toolCallId);
+    state.pendingTools.set(toolCallId, { title: safeTitle, kind: resolvedKind });
+    emitUpdate(
+      sessionId,
+      {
+        sessionUpdate: alreadyPending ? "tool_call_update" : "tool_call",
+        toolCallId,
+        kind: resolvedKind,
+        title: safeTitle,
+        status: "pending",
+        ...(rawInput !== undefined ? { rawInput } : {}),
+      },
+      turnMeta,
+    );
+  }
+  function emitToolEnd(id, status = "completed", fallbackTitle, toolKind) {
+    const toolCallId = id || randomUUID();
+    const prev = state.pendingTools.get(toolCallId);
+    if (prev) state.pendingTools.delete(toolCallId);
+    const resolvedTitle = (prev && prev.title) || fallbackTitle || "tool";
+    const resolvedKind = (prev && prev.kind) || toolKind || inferBridgeToolKind(resolvedTitle);
+    emitUpdate(
+      sessionId,
+      {
+        sessionUpdate: prev ? "tool_call_update" : "tool_call",
+        toolCallId,
+        kind: resolvedKind,
+        title: resolvedTitle,
+        status,
+      },
+      turnMeta,
+    );
+  }
+  function flushPendingTools(status = "completed") {
+    if (state.pendingTools.size === 0) return;
+    for (const [toolCallId, meta] of [...state.pendingTools.entries()]) {
+      state.pendingTools.delete(toolCallId);
+      emitUpdate(
+        sessionId,
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          kind: meta.kind || "read",
+          title: meta.title || "tool",
+          status,
+        },
+        turnMeta,
+      );
+    }
   }
 
   function handleJsonLine(line) {
@@ -1251,11 +1461,20 @@ function runPromptTurn(reqId, params) {
         for (const block of ev.message.content) {
           if (!block || typeof block !== "object") continue;
           if (block.type === "thinking" && typeof block.thinking === "string" && !skipThought) emitThought(block.thinking);
-          else if (block.type === "tool_use" && typeof block.name === "string") emitTool(block.id, block.name, "pending");
-          else if (block.type === "text" && typeof block.text === "string" && !skipText) emitText(block.text);
+          else if (block.type === "tool_use" && typeof block.name === "string") {
+            emitToolStart(block.id, block.name, inferBridgeToolKind(block.name), block.input);
+          } else if (block.type === "text" && typeof block.text === "string" && !skipText) emitText(block.text);
         }
-      } else if (ev.type === "result" && typeof ev.result === "string" && !state.emittedText) {
-        emitText(ev.result);
+      } else if (ev.type === "user" && ev.message && Array.isArray(ev.message.content)) {
+        for (const block of ev.message.content) {
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "tool_result" && typeof block.tool_use_id === "string" && block.tool_use_id) {
+            emitToolEnd(block.tool_use_id, block.is_error === true ? "failed" : "completed");
+          }
+        }
+      } else if (ev.type === "result") {
+        flushPendingTools(ev.is_error === true ? "failed" : "completed");
+        if (typeof ev.result === "string" && !state.emittedText) emitText(ev.result);
       }
       return;
     }
@@ -1263,12 +1482,60 @@ function runPromptTurn(reqId, params) {
     if (kind === "codex-cli") {
       if (ev.type === "thread.started" && typeof ev.thread_id === "string" && ev.thread_id) {
         session.upstreamId = ev.thread_id;
-      } else if ((ev.type === "item.completed" || ev.type === "item.updated") && ev.item && typeof ev.item === "object") {
+      } else if (
+        (ev.type === "item.reasoning.delta" || ev.type === "reasoning.delta" || ev.type === "agent_reasoning_delta") &&
+        typeof ev.delta === "string"
+      ) {
+        emitThought(ev.delta);
+        if (typeof ev.item_id === "string" && ev.item_id) {
+          state.codexReasoningLen.set(ev.item_id, (state.codexReasoningLen.get(ev.item_id) || 0) + ev.delta.length);
+        }
+      } else if (
+        (ev.type === "item.started" || ev.type === "item.completed" || ev.type === "item.updated") &&
+        ev.item &&
+        typeof ev.item === "object"
+      ) {
         const item = ev.item;
-        if (item.type === "reasoning" && typeof item.text === "string" && ev.type === "item.completed") {
-          emitThought(item.text);
+        if (item.type === "reasoning") {
+          const text =
+            typeof item.text === "string"
+              ? item.text
+              : Array.isArray(item.summary)
+                ? item.summary.map((s) => (typeof s === "string" ? s : s && typeof s.text === "string" ? s.text : "")).filter(Boolean).join("\n")
+                : "";
+          if (text) emitCodexIncrementalThought(item.id, text);
         } else if (item.type === "command_execution" && typeof item.command === "string") {
-          emitTool(item.id, item.command, ev.type === "item.completed" ? "completed" : "pending", "execute");
+          if (ev.type === "item.completed") {
+            const failed = typeof item.exit_code === "number" && item.exit_code !== 0;
+            emitToolEnd(item.id, failed ? "failed" : "completed", item.command, "execute");
+          } else {
+            emitToolStart(item.id, item.command, "execute");
+          }
+        } else if (item.type === "file_change") {
+          const paths = Array.isArray(item.changes)
+            ? item.changes.map((c) => (c && typeof c.path === "string" ? c.path : "")).filter(Boolean)
+            : [];
+          const title = paths.length > 0 ? paths.join(", ") : "Edit file";
+          if (ev.type === "item.completed") {
+            emitToolEnd(item.id, item.status === "failed" ? "failed" : "completed", title, "edit");
+          } else {
+            emitToolStart(item.id, title, "edit");
+          }
+        } else if (item.type === "mcp_tool_call") {
+          const name = String(item.tool || item.name || "mcp_tool");
+          const tk = inferBridgeToolKind(name);
+          if (ev.type === "item.completed") {
+            emitToolEnd(item.id, item.status === "failed" || item.error ? "failed" : "completed", name, tk);
+          } else {
+            emitToolStart(item.id, name, tk, item.arguments);
+          }
+        } else if (item.type === "web_search") {
+          const query = typeof item.query === "string" && item.query.trim() ? item.query.trim() : "Web search";
+          if (ev.type === "item.completed") {
+            emitToolEnd(item.id, "completed", query, "search");
+          } else {
+            emitToolStart(item.id, query, "search");
+          }
         } else if ((item.type === "agent_message" || item.type === "message") && ev.type === "item.completed") {
           if (typeof item.text === "string") emitText(item.text);
           else if (Array.isArray(item.content)) {
@@ -1277,6 +1544,8 @@ function runPromptTurn(reqId, params) {
             }
           }
         }
+      } else if (ev.type === "turn.completed" || ev.type === "turn.failed") {
+        flushPendingTools(ev.type === "turn.failed" ? "failed" : "completed");
       }
       return;
     }
@@ -1287,7 +1556,15 @@ function runPromptTurn(reqId, params) {
       if (ae.type === "text_delta" && typeof ae.delta === "string") emitText(ae.delta);
       else if (ae.type === "thinking_delta" && typeof ae.delta === "string") emitThought(ae.delta);
     } else if (ev.type === "tool_execution_start" && typeof ev.toolName === "string") {
-      emitTool(ev.toolCallId, ev.toolName, "pending");
+      emitToolStart(ev.toolCallId, ev.toolName, inferBridgeToolKind(ev.toolName), ev.args);
+    } else if (ev.type === "tool_execution_end") {
+      const toolId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
+      const toolName = typeof ev.toolName === "string" ? ev.toolName : undefined;
+      if (toolId || toolName) {
+        emitToolEnd(toolId, ev.isError === true ? "failed" : "completed", toolName, inferBridgeToolKind(toolName));
+      }
+    } else if (ev.type === "agent_end" || ev.type === "turn_end") {
+      flushPendingTools("completed");
     } else if (ev.type === "message_end" && ev.message && ev.message.role === "assistant" && !state.emittedText) {
       const content = ev.message.content;
       if (typeof content === "string") emitText(content);
@@ -1317,6 +1594,7 @@ function runPromptTurn(reqId, params) {
   child.once("error", (err) => {
     cleanupTempDir(tempImages.dir);
     if (activeTurn !== state) return;
+    flushPendingTools("failed");
     activeTurn = null;
     fail(reqId, -32000, String(err && err.message ? err.message : err));
   });
@@ -1327,12 +1605,15 @@ function runPromptTurn(reqId, params) {
     if (activeTurn !== state) return;
     activeTurn = null;
     if (state.cancelled) {
+      flushPendingTools("cancelled");
       return ok(reqId, { stopReason: "cancelled" });
     }
     if (code === 0 || state.emittedText) {
+      flushPendingTools("completed");
       session.hasTurn = true;
       return ok(reqId, { stopReason: "end_turn" });
     }
+    flushPendingTools("failed");
     fail(reqId, -32000, state.stderrTail.trim() || ("CLI exited with code " + String(code)));
   });
 }
@@ -1376,7 +1657,7 @@ async function handleFrame(frame) {
       cwd: typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd(),
       model: cat.defaultModel,
       catalogOptions: cat.options,
-      effort: "medium",
+      effort: "",
       mode: "default",
       systemPrompt: extractSystemText(params.systemPrompt),
       hasTurn: method !== "session/new",

@@ -591,6 +591,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         `ACP host unavailable; ${cfg.fallbackToModel !== false && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
       );
       if (cfg.fallbackToModel !== false && deps.fallbackLlm) {
+        deps.onAcpSteps?.([`本地电脑离线，已切换至备用模型`]);
         fellBackToHttpLlm = true;
         return deps.fallbackLlm(req);
       }
@@ -685,8 +686,8 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           ...(promptImages.length > 0 ? { images: promptImages } : {}),
           system: systemWithTools,
           harness: cfg.harness,
-          ...(cfg.model ? { model: cfg.model } : {}),
-          ...(cfg.effort ? { effort: cfg.effort } : {}),
+          model: cfg.model ?? "",
+          effort: cfg.effort ?? "",
           ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
           fallbackToRelayModel: cfg.fallbackToModel !== false,
           permissionMode: cfg.permissionMode ?? "auto",
@@ -727,7 +728,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           `ACP prompt failed (${clip((rpcErr as Error).message, 160)}); falling back to relay model mode`,
         );
         fellBackToHttpLlm = true;
-        return deps.fallbackLlm(req);
+        const fallbackRes = await deps.fallbackLlm(req);
+        const fallbackLabel = formatUserModelDisplayName(fallbackRes.model, { fallback: fallbackRes.model });
+        deps.onAcpSteps?.([`本地智能体 ${cfg.harness} 不可用，已切换至备用模型 ${fallbackLabel}`]);
+        return fallbackRes;
       }
       throw rpcErr;
     } finally {
@@ -796,7 +800,10 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
       );
       fellBackToHttpLlm = true;
-      return deps.fallbackLlm(req);
+      const fallbackRes = await deps.fallbackLlm(req);
+      const fallbackLabel = formatUserModelDisplayName(fallbackRes.model, { fallback: fallbackRes.model });
+      deps.onAcpSteps?.([`本地智能体 ${cfg.harness} 不可用，已切换至备用模型 ${fallbackLabel}`]);
+      return fallbackRes;
     }
 
     // Thrown outside the RPC transport try/catch so explicit non-retryable responses

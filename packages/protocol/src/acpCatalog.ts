@@ -3,6 +3,12 @@
  * across hostd, relay, desktop, and mobile, including seeded model options and
  * live-probe catalog merging so switchers open instantaneously without empty states.
  */
+import {
+  clampThinkingLevel,
+  findModelOptionForModel,
+  isNonReasoningModelName,
+  resolveThinkingLevelsForModel,
+} from "./modelsMeta.ts";
 
 export type AcpProbeStatus =
   | "installed"
@@ -141,6 +147,7 @@ export interface AcpSeedModelOption {
   readonly label: string;
   readonly detail?: string;
   readonly isDefault?: boolean;
+  readonly reasoning?: boolean;
   readonly thinkingLevels?: readonly string[];
 }
 
@@ -240,7 +247,7 @@ export const COMMON_ACP_HARNESS_CATALOG: readonly CommonAcpHarnessEntry[] = [
     cmdHint: "gemini",
     tagline: "复用本机已登录的 Gemini 账号",
     featured: true,
-    supportsEffort: true,
+    supportsEffort: false,
     seedModels: [
       { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", detail: "长上下文深度推理", isDefault: true },
       { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", detail: "低延迟响应" },
@@ -310,9 +317,12 @@ export const COMMON_ACP_HARNESS_CATALOG: readonly CommonAcpHarnessEntry[] = [
     featured: true,
     supportsEffort: true,
     seedModels: [
-      { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认", isDefault: true },
-      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", detail: "深度推理" },
-      { id: "glm-5.3", label: "GLM-5.3", detail: "代码与问答" },
+      { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认", isDefault: true, thinkingLevels: ["high"] },
+      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", detail: "深度推理", thinkingLevels: ["low", "high", "max"] },
+      { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", detail: "快速响应", thinkingLevels: ["low", "high", "max"] },
+      { id: "glm-5.3", label: "GLM-5.3", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
+      { id: "glm-5.4", label: "GLM-5.4", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
+      { id: "minimax-m4", label: "MiniMax-M4", detail: "多档推理", thinkingLevels: ["low", "medium", "high", "xhigh", "max"] },
     ],
   },
   {
@@ -324,9 +334,12 @@ export const COMMON_ACP_HARNESS_CATALOG: readonly CommonAcpHarnessEntry[] = [
     featured: true,
     supportsEffort: true,
     seedModels: [
-      { id: "claude-opus-5-5", label: "Claude Opus 5.5", detail: "深度推理", isDefault: true },
-      { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认" },
-      { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", detail: "快速响应" },
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5", detail: "深度推理", isDefault: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"] },
+      { id: "hy4std", label: "Hunyuan 4 Standard", detail: "主力默认", thinkingLevels: ["high"] },
+      { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", detail: "快速响应", thinkingLevels: ["low", "high", "max"] },
+      { id: "glm-5.3", label: "GLM-5.3", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
+      { id: "glm-5.4", label: "GLM-5.4", detail: "代码与问答", thinkingLevels: ["low", "high", "max"] },
+      { id: "minimax-m4", label: "MiniMax-M4", detail: "多档推理", thinkingLevels: ["low", "medium", "high", "xhigh", "max"] },
     ],
   },
   {
@@ -627,12 +640,19 @@ export function formatUserModelDisplayName(
     .split("/")
     .map((p) => p.trim())
     .filter(Boolean);
-  const leaf = segments.at(-1) ?? s;
+  const SLASH_EFFORT_LEAF_RE = /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra)$/i;
+  let leaf = segments.at(-1) ?? s;
+  let slashEffortTag = "";
+  if (segments.length >= 2 && SLASH_EFFORT_LEAF_RE.test(leaf)) {
+    slashEffortTag = leaf.toLowerCase();
+    leaf = segments.at(-2) ?? leaf;
+  }
   if (!leaf || leaf.toLowerCase() === "default") {
     const first = segments[0]?.toLowerCase() ?? "";
     return HARNESS_DEFAULT_DISPLAY_MODEL[first] ?? fallback;
   }
-  return humanizeModelSlug(leaf) || fallback;
+  const baseName = humanizeModelSlug(leaf) || fallback;
+  return slashEffortTag ? `${baseName} (${slashEffortTag})` : baseName;
 }
 
 /**
@@ -694,9 +714,18 @@ function extractModelProviderDetail(id: string, rawLabel: string): { displayLabe
     }
   }
 
-  // Derive provider prefix from slash-delimited IDs (e.g. `openrouter/anthropic/claude-opus-5-5` -> `openrouter/anthropic`).
-  const lastSlash = id.lastIndexOf("/");
-  const idProvider = lastSlash > 0 ? id.slice(0, lastSlash).trim() : undefined;
+  // Derive provider prefix from slash-delimited IDs (e.g. `openrouter/anthropic/claude-opus-5-5` -> `openrouter/anthropic`,
+  // while preserving trailing effort segments like `google/gemini-pro-latest/low` -> provider `google`).
+  const slashParts = id.split("/").filter(Boolean);
+  const trailingEffort =
+    slashParts.length >= 3 && /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra)$/i.test(slashParts.at(-1)!)
+      ? slashParts.at(-1)!
+      : "";
+  const idProvider = trailingEffort
+    ? slashParts.slice(0, -2).join("/").trim() || undefined
+    : slashParts.length >= 2
+      ? slashParts.slice(0, -1).join("/").trim() || undefined
+      : undefined;
 
   if (rawLabel && rawLabel !== id && !rawLabel.includes("/")) {
     return {
@@ -725,6 +754,7 @@ export function mergeAcpHarnessModelChoices(
     label?: string;
     description?: string;
     isDefault?: boolean;
+    reasoning?: boolean;
     thinkingLevels?: readonly string[];
   }> = [],
   currentModel?: string | null,
@@ -747,13 +777,20 @@ export function mergeAcpHarnessModelChoices(
         ? `${providerDetail} · ${desc}`
         : desc
       : providerDetail;
-    const levels = m.thinkingLevels?.length ? m.thinkingLevels : seedMatch?.thinkingLevels;
+    const explicitNonReasoning = m.reasoning === false || (m.thinkingLevels !== undefined && m.thinkingLevels.length === 0);
+    const levels = explicitNonReasoning
+      ? []
+      : m.thinkingLevels !== undefined
+        ? m.thinkingLevels
+        : seedMatch?.thinkingLevels;
+    const reasoning = m.reasoning !== undefined ? m.reasoning : explicitNonReasoning ? false : seedMatch?.reasoning;
     out.push({
       id,
       label,
       ...(detail ? { detail } : {}),
       ...(m.isDefault ? { isDefault: true } : {}),
-      ...(levels?.length ? { thinkingLevels: levels } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(levels !== undefined ? { thinkingLevels: levels } : {}),
     });
   }
 
@@ -829,4 +866,103 @@ export function filterAndWindowAcpModels<T extends AcpSeedModelOption>(
     remainingCount: Math.max(0, matched.length - slice.length),
     truncated: true,
   };
+}
+
+function unwrapTupleModelId(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (!trimmed.startsWith("[")) return trimmed;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[1] === "string" && parsed[1].trim()) {
+      return parsed[1].trim();
+    }
+  } catch {
+    // not a JSON tuple
+  }
+  return trimmed;
+}
+
+/**
+ * Single source of truth for resolving real supported thinking/effort levels for an ACP
+ * harness + model pair across desktop, mobile, and relay.
+ *
+ * Priority:
+ * 1. Explicit live model declaration (`thinkingLevels: []` = explicitly unsupported; non-empty = authoritative).
+ * 2. Harness-level `supportsEffort === false` (when the model did not explicitly advertise levels) -> `[]`.
+ * 3. Known non-reasoning model name (`isNonReasoningModelName`) -> `[]`.
+ * 4. Model-family / harness fallback via `resolveThinkingLevelsForModel` — never fabricating fake levels over `[]`.
+ */
+export function resolveAcpModelThinkingLevels(opts: {
+  harnessId?: string | null;
+  modelId?: string | null;
+  models?: readonly AcpSeedModelOption[];
+  supportsEffort?: boolean;
+}): string[] {
+  const harnessId = (opts.harnessId ?? "").trim();
+  if (!harnessId) return [];
+  const harnessEntry = getCommonAcpHarnessEntry(harnessId);
+  const candidateId =
+    (opts.modelId ?? "").trim() ||
+    opts.models?.find((m) => m.isDefault)?.id ||
+    opts.models?.[0]?.id ||
+    "";
+
+  const catalogModels = (opts.models ?? []).map((m) => ({
+    id: m.id,
+    label: m.label,
+    source: "catalog" as const,
+    ...(m.thinkingLevels !== undefined ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+    ...(m.reasoning === false || (m.thinkingLevels !== undefined && m.thinkingLevels.length === 0)
+      ? { reasoning: false }
+      : m.reasoning === true
+        ? { reasoning: true }
+        : {}),
+  }));
+
+  const matched = candidateId
+    ? findModelOptionForModel(catalogModels, candidateId, { harness: harnessId })
+    : undefined;
+
+  if (matched?.reasoning === false) {
+    return [];
+  }
+  if (matched?.thinkingLevels !== undefined) {
+    return [...matched.thinkingLevels];
+  }
+
+  if (
+    opts.supportsEffort === false ||
+    (opts.supportsEffort === undefined && harnessEntry?.supportsEffort === false)
+  ) {
+    return [];
+  }
+
+  const normalizedCandidate = candidateId ? unwrapTupleModelId(candidateId) : "";
+  if (normalizedCandidate && isNonReasoningModelName(normalizedCandidate)) {
+    return [];
+  }
+
+  return resolveThinkingLevelsForModel(
+    {
+      harness: harnessId,
+      modelId: normalizedCandidate || undefined,
+      models: catalogModels,
+    },
+    normalizedCandidate || undefined,
+  );
+}
+
+/**
+ * Clamps or clears an ACP `effort` value when switching harness or model so unsupported
+ * models never keep a ghost effort level from a previous model.
+ */
+export function clampAcpModelEffort(
+  levels: readonly string[],
+  candidate?: string | null,
+  newModelRaw?: string | null,
+): string | undefined {
+  if (levels.length === 0) return undefined;
+  const clean = (candidate ?? "").trim();
+  if (!clean) return undefined;
+  return clampThinkingLevel(levels, clean, newModelRaw ?? undefined);
 }

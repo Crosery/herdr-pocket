@@ -19,9 +19,12 @@ import {
 } from "lucide-react";
 import {
   COMMON_ACP_HARNESS_CATALOG,
+  clampAcpModelEffort,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
   formatUserModelDisplayName,
+  mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -66,6 +69,7 @@ export interface MergedAcpHarnessOption {
   featured: boolean;
   probed: boolean;
   available: boolean;
+  supportsEffort?: boolean;
   version?: string;
   models?: readonly AcpModelOptionView[];
   authRequired?: boolean;
@@ -87,6 +91,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
       featured: Boolean(meta.featured),
       probed: hasLive && Boolean(live),
       available: Boolean(live?.available),
+      ...(typeof live?.supportsEffort === "boolean" ? { supportsEffort: live.supportsEffort } : {}),
       version: live?.version,
       ...(live?.models?.length ? { models: live.models } : {}),
       ...(live?.authRequired ? { authRequired: true } : {}),
@@ -105,6 +110,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
         featured: false,
         probed: true,
         available: live.available,
+        ...(typeof live.supportsEffort === "boolean" ? { supportsEffort: live.supportsEffort } : {}),
         version: live.version,
         ...(live.models?.length ? { models: live.models } : {}),
         ...(live.authRequired ? { authRequired: true } : {}),
@@ -499,11 +505,25 @@ export function AssistantReplyEnginePanel({
               onSelectAcp={(harnessId, modelId) => {
                 const harnessChanged = harnessId !== acp.harness;
                 const cleanModel = modelId?.trim() || undefined;
+                const liveHarness = harnesses.find((h) => h.id === harnessId);
+                const liveModels = liveHarness?.models ?? [];
+                const mergedChoices = mergeAcpHarnessModelChoices(harnessId, liveModels, cleanModel);
+                const nextLevels = resolveAcpModelThinkingLevels({
+                  harnessId,
+                  modelId: cleanModel,
+                  models: mergedChoices,
+                  supportsEffort: liveHarness?.supportsEffort,
+                });
+                const nextEffort = clampAcpModelEffort(
+                  nextLevels,
+                  harnessChanged ? undefined : acp.effort,
+                  cleanModel,
+                );
                 const nextAcp: AssistantAcpConfig = {
                   ...acp,
                   harness: harnessId,
                   model: cleanModel,
-                  ...(harnessChanged ? { effort: undefined } : {}),
+                  effort: nextEffort,
                 };
                 setAcp(nextAcp);
                 void persistPatch(

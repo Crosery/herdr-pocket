@@ -14,20 +14,21 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { router, usePathname, useSegments } from "expo-router";
 import {
-  ACP_EFFORT_STOPS,
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
   LIVE_AVATAR_BACKGROUND_HEX,
   PROVIDER_PRESETS,
+  clampAcpModelEffort,
   createDefaultLiveAvatarRig,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
+  formatEffortLabel,
   formatUserModelDisplayName,
-  getCommonAcpHarnessEntry,
   isLiveAvatarId,
   mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type AssistantExecutionMode,
@@ -369,10 +370,24 @@ export function MobileAssistantOnboardingModal() {
       }),
     [acpModel, modelChoices, modelSearch, modelVisibleLimit],
   );
-  const supportsEffort = useMemo(
-    () => getCommonAcpHarnessEntry(acpHarness)?.supportsEffort !== false,
-    [acpHarness],
+  const activeHarnessInfo = useMemo(
+    () => mergedHarnesses.find((h) => h.id === acpHarness),
+    [acpHarness, mergedHarnesses],
   );
+  const effortLevels = useMemo(
+    () =>
+      resolveAcpModelThinkingLevels({
+        harnessId: acpHarness,
+        modelId: acpModel,
+        models: modelChoices,
+        supportsEffort: activeHarnessInfo?.supportsEffort,
+      }),
+    [acpHarness, acpModel, activeHarnessInfo?.supportsEffort, modelChoices],
+  );
+
+  useEffect(() => {
+    setAcpEffort((prev) => clampAcpModelEffort(effortLevels, prev, acpModel) ?? "");
+  }, [acpModel, effortLevels]);
 
   const selectedApiModel = useMemo<ModelRef | null>(() => {
     const list = config?.models ?? [];
@@ -1372,24 +1387,27 @@ export function MobileAssistantOnboardingModal() {
                           ) : null}
                         </Card>
 
-                        {/* 5-stop effort selector */}
-                        {supportsEffort ? (
+                        {/* Dynamic per-model effort selector */}
+                        {effortLevels.length >= 2 ? (
                           <Card style={{ padding: space.md, gap: space.xs }}>
                             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
                               思考深度
                             </Text>
-                            <View style={{ flexDirection: "row", gap: 6 }}>
-                              {ACP_EFFORT_STOPS.map((stop) => {
-                                const active = acpEffort === stop.value;
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                              {["", ...effortLevels].map((lvl) => {
+                                const active = acpEffort === lvl;
+                                const label = lvl ? formatEffortLabel(lvl, true) : "默认";
                                 return (
                                   <Pressable
-                                    key={stop.value || "default"}
+                                    key={lvl || "default"}
                                     accessibilityRole="radio"
                                     accessibilityState={{ checked: active }}
-                                    onPress={() => setAcpEffort(stop.value)}
+                                    onPress={() => setAcpEffort(lvl)}
                                     style={{
-                                      flex: 1,
+                                      flexGrow: 1,
+                                      minWidth: 52,
                                       paddingVertical: 8,
+                                      paddingHorizontal: 8,
                                       borderRadius: radius.sm,
                                       alignItems: "center",
                                       borderWidth: 1,
@@ -1404,13 +1422,17 @@ export function MobileAssistantOnboardingModal() {
                                         color: active ? p.accentText : p.ink,
                                       }}
                                     >
-                                      {stop.label}
+                                      {label}
                                     </Text>
                                   </Pressable>
                                 );
                               })}
                             </View>
                           </Card>
+                        ) : effortLevels.length === 1 ? (
+                          <Text style={{ fontSize: 12, color: p.muted, paddingHorizontal: 4 }}>
+                            思考强度固定：{formatEffortLabel(effortLevels[0], true)}
+                          </Text>
                         ) : null}
                       </>
                     )}
