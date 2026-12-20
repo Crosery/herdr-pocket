@@ -1247,6 +1247,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const pendingAttTokensRef = useRef<
     Array<{ tokens: string[]; insertRange?: ChatPasteInsertRange }>
   >([]);
+  const composerPointerDownRef = useRef(false);
+  const composerPointerSelectRef = useRef(false);
+  const composerLastCaretRef = useRef<number | null>(null);
   const compHadChipRef = useRef<boolean | null>(null);
   const [pinBarState, setPinBarState] = useState<ChatRuntimePinBarState>({ visible: false, expanded: false });
   const handlePinBarStateChange = useCallback((next: ChatRuntimePinBarState) => {
@@ -4674,9 +4677,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const leadingSlashRef = useRef(leadingSlash);
   leadingSlashRef.current = leadingSlash;
   const attBackdropRef = useRef<HTMLDivElement | null>(null);
-  const composerPointerDownRef = useRef(false);
-  const composerPointerSelectRef = useRef(false);
-  const composerLastCaretRef = useRef<number | null>(null);
   const liveAttachmentTokens = useMemo(() => {
     const s = new Set<string>();
     for (const a of attachments) {

@@ -16,6 +16,7 @@ import {
   startHostdUpgrade,
 } from "../src/lib/hostUpgrade.ts";
 import {
+  getPortalFrameSubsSnapshotForTest,
   getPortalWatcherSnapshotForTest,
   isHostPortalSuspended,
   resetPortalClientStateForTest,
@@ -408,23 +409,23 @@ describe("Legacy v0.3.32 hostd upgrade: [本机] CLI fallback, remote portal sus
     const unsubGlobal = subscribeAgentPortalUpdates("host-remote", "agent-1");
     const unsubFrame = subscribePortalFrames("host-remote", "ptl-1", { fps: 4 });
     try {
-      const before = getPortalWatcherSnapshotForTest("host-remote");
-      assert.equal(before?.frameSubs, 1);
-      assert.equal(before?.suspendedFrameSubs, 0);
+      const before = getPortalFrameSubsSnapshotForTest("host-remote");
+      assert.equal(before.frameSubs, 1);
+      assert.equal(before.suspendedFrameSubs, 0);
 
       const resume = suspendHostPortalWatcher("host-remote");
       assert.equal(isHostPortalSuspended("host-remote"), true);
-      const during = getPortalWatcherSnapshotForTest("host-remote");
-      assert.equal(during?.suspended, true);
-      assert.equal(during?.frameSubs, 1);
-      assert.equal(during?.suspendedFrameSubs, 1);
+      assert.equal(getPortalWatcherSnapshotForTest("host-remote")?.suspended, true);
+      const during = getPortalFrameSubsSnapshotForTest("host-remote");
+      assert.equal(during.frameSubs, 1);
+      assert.equal(during.suspendedFrameSubs, 1);
 
       resume();
       assert.equal(isHostPortalSuspended("host-remote"), false);
-      const after = getPortalWatcherSnapshotForTest("host-remote");
-      assert.equal(Boolean(after?.suspended), false);
-      assert.equal(after?.frameSubs, 1);
-      assert.equal(after?.suspendedFrameSubs, 0);
+      assert.equal(Boolean(getPortalWatcherSnapshotForTest("host-remote")?.suspended), false);
+      const after = getPortalFrameSubsSnapshotForTest("host-remote");
+      assert.equal(after.frameSubs, 1);
+      assert.equal(after.suspendedFrameSubs, 0);
     } finally {
       unsubFrame();
       unsubGlobal();

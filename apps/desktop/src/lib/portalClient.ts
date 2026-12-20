@@ -569,14 +569,20 @@ export function markHostPortalUnsupported(hostId: string): void {
 
 export function getPortalWatcherSnapshotForTest(
   hostId: string,
-): {
-  refs: number;
-  hasDisposeTimer: boolean;
-  suspended?: boolean;
+): { refs: number; hasDisposeTimer: boolean; suspended?: boolean } | null {
+  const cur = hostPortalWatchers.get(hostId);
+  if (!cur) return null;
+  return {
+    refs: cur.refs,
+    hasDisposeTimer: cur.disposeTimer !== undefined,
+    ...(cur.suspended ? { suspended: true } : {}),
+  };
+}
+
+export function getPortalFrameSubsSnapshotForTest(hostId: string): {
   frameSubs: number;
   suspendedFrameSubs: number;
-} | null {
-  const cur = hostPortalWatchers.get(hostId);
+} {
   const frameSet = activePortalFrameSubscriptions.get(hostId);
   const frameSubs = frameSet?.size ?? 0;
   let suspendedFrameSubs = 0;
@@ -585,14 +591,7 @@ export function getPortalWatcherSnapshotForTest(
       if (sub.isSuspended()) suspendedFrameSubs += 1;
     }
   }
-  if (!cur) return null;
-  return {
-    refs: cur.refs,
-    hasDisposeTimer: cur.disposeTimer !== undefined,
-    ...(cur.suspended ? { suspended: true } : {}),
-    frameSubs,
-    suspendedFrameSubs,
-  };
+  return { frameSubs, suspendedFrameSubs };
 }
 
 export function isHostPortalSuspended(hostId: string): boolean {
