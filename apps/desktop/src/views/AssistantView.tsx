@@ -2679,7 +2679,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
       className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`}
       data-streaming={showCaret ? "true" : undefined}
     >
-      <RichMarkdown text={displayedText || "…"} onOpenFile={onOpenFile} />
+      <RichMarkdown text={displayedText || "…"} streaming={showCaret} onOpenFile={onOpenFile} />
       {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
     </div>
   );

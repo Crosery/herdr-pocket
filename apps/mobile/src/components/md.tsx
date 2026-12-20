@@ -15,6 +15,8 @@ import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markd
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isSafeMarkdownLink, parseClickableFileTarget, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
+import { isMermaidFenceInfo } from "../lib/mermaidOffline";
+import { MobileMermaidBlock } from "./MobileMermaidBlock";
 import { installMarkdownImageRule, markdownImageKind } from "../lib/markdownImages";
 import {
   decodeHtmlEntities,
@@ -475,12 +477,20 @@ const RULES = {
   image: (node: MarkdownDisplay.ASTNode) => (
     <MdImage key={node.key} src={node.attributes.src ?? ""} alt={node.attributes.alt || node.content || ""} />
   ),
-  fence: (node: MdAstNode) => (
-    <CodeFenceBlock key={node.key} content={node.content ?? ""} info={node.sourceInfo ?? node.info} />
-  ),
-  code_block: (node: MdAstNode) => (
-    <CodeFenceBlock key={node.key} content={node.content ?? ""} info={node.sourceInfo ?? node.info} />
-  ),
+  fence: (node: MdAstNode) => {
+    const info = node.sourceInfo ?? node.info;
+    if (isMermaidFenceInfo(info)) {
+      return <MobileMermaidBlock key={node.key} content={node.content ?? ""} />;
+    }
+    return <CodeFenceBlock key={node.key} content={node.content ?? ""} info={info} />;
+  },
+  code_block: (node: MdAstNode) => {
+    const info = node.sourceInfo ?? node.info;
+    if (isMermaidFenceInfo(info)) {
+      return <MobileMermaidBlock key={node.key} content={node.content ?? ""} />;
+    }
+    return <CodeFenceBlock key={node.key} content={node.content ?? ""} info={info} />;
+  },
   blockquote: (
     node: MdAstNode,
     children: React.ReactNode,

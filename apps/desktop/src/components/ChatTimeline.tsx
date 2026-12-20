@@ -1219,11 +1219,11 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
         <div className="chat-stream-md">
           {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
           <div className="chat-stream-tail">
-            <RichMarkdown text={split.tail} onOpenFile={onOpenFile} />
+            <RichMarkdown text={split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
           </div>
         </div>
       ) : (
-        <RichMarkdown text={normalizedText} onOpenFile={onOpenFile} />
+        <RichMarkdown text={normalizedText} streaming={showCaret} onOpenFile={onOpenFile} />
       )}
       {showCaret ? <span className="chat-stream-caret" aria-hidden="true" /> : null}
     </div>
@@ -2332,7 +2332,12 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
         <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
           {parsedInline.segments.map((seg, idx) =>
             seg.kind === "text" ? (
-              <RichMarkdown key={`t-${idx}`} text={seg.text} onOpenFile={onOpenFile} />
+              <RichMarkdown
+                key={`t-${idx}`}
+                text={seg.text}
+                streaming={showCaret && idx === parsedInline.segments.length - 1}
+                onOpenFile={onOpenFile}
+              />
             ) : (
               <InlineImageStrip
                 key={`img-${idx}`}
@@ -2360,7 +2365,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
       <div className="chat-stream-md">
         {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
         <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
-          <RichMarkdown text={split.tail} onOpenFile={onOpenFile} />
+          <RichMarkdown text={split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
         </div>
       </div>
       {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}

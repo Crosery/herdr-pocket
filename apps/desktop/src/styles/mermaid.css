@@ -1,0 +1,323 @@
+/* ==========================================================================
+   MermaidDiagramBlock — Real-Time Zero-Flicker Diagram Renderer
+   Uses Herdr Pocket design tokens from tokens.css (Light & Dark synced).
+   ========================================================================== */
+
+.md-mermaid-card {
+  margin: 8px 0;
+  border: 1px solid var(--divider);
+  border-radius: 13px;
+  background: var(--surface-2);
+  overflow: hidden;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.md-mermaid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.md-mermaid-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 130px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.md-mermaid-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mint-text);
+  flex: none;
+}
+
+.md-mermaid-dot.is-streaming {
+  background: var(--accent-text);
+  animation: mdMermaidPulse 1.1s ease-in-out infinite;
+}
+
+.md-mermaid-dot.is-fallback {
+  background: var(--faint);
+}
+
+@keyframes mdMermaidPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.md-mermaid-title {
+  font-weight: 700;
+  color: var(--ink);
+  flex: none;
+  letter-spacing: -0.01em;
+}
+
+.md-mermaid-status {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-mermaid-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.md-mermaid-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  gap: 2px;
+  flex: none;
+}
+
+.md-mermaid-seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.md-mermaid-seg-btn:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.md-mermaid-seg-btn.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+
+.md-mermaid-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.md-mermaid-seg-btn:focus-visible,
+.md-mermaid-action-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.md-mermaid-action-btn {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 4px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.md-mermaid-action-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--ink);
+  border-color: var(--line-pink);
+}
+
+.md-mermaid-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.md-mermaid-action-btn.is-copied {
+  color: var(--accent-text);
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.md-mermaid-stage {
+  position: relative;
+  padding: 16px 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  box-sizing: border-box;
+  min-height: 72px;
+}
+
+.md-mermaid-svg-slot {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.md-mermaid-svg-slot svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.md-mermaid-placeholder {
+  width: 100%;
+  min-height: 92px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--faint);
+  font-size: calc(12px * var(--ts, 1));
+  text-align: center;
+}
+
+.md-mermaid-fallback-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.45;
+}
+
+.md-mermaid-code-wrap {
+  background: var(--surface-2);
+  overflow-x: auto;
+}
+
+.md-mermaid-code-wrap .md-pre {
+  margin: 0;
+  padding: 12px 14px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.6;
+}
+
+/* Zoom Lightbox Modal (built on PocketModal / Radix Dialog) */
+.pk-dialog.md-mermaid-zoom-dialog {
+  width: min(1080px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 32px);
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-radius: 16px;
+}
+
+.md-mermaid-zoom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.md-mermaid-zoom-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.md-mermaid-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.md-mermaid-zoom-readout {
+  min-width: 44px;
+  text-align: center;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.md-mermaid-zoom-body {
+  flex: 1 1 auto;
+  min-height: 220px;
+  max-height: calc(100vh - 110px);
+  overflow: auto;
+  padding: 20px;
+  background: var(--surface-2);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.md-mermaid-zoom-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+
+.md-mermaid-zoom-inner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: width 140ms ease;
+}
+
+.md-mermaid-zoom-inner svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
