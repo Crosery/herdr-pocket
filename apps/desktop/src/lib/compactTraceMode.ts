@@ -476,7 +476,10 @@ export function buildDeepSeekFooterPhase(
   groupActive: boolean,
   elapsedSeconds: number,
 ): DeepSeekFooterPhase {
-  const stepCount = Math.max(row.entries.length, row.tools.length + row.thoughts.length + row.notes.length);
+  const stepCount = Math.max(
+    row.entries?.length ?? 0,
+    (row.tools?.length ?? 0) + (row.thoughts?.length ?? 0) + (row.notes?.length ?? 0),
+  );
 
   if (groupActive) {
     const dur = formatCompactDuration(Math.max(1, elapsedSeconds));
