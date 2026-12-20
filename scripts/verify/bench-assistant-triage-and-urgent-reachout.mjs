@@ -875,6 +875,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
   });
 
   await runCase("C06", "C_ack_coalesce_antispam", "两阶段懒挂载渠道工具 + 跨渠道群写确认闸 + 敏感凭据脱敏", async () => {
+    const syntheticRedactionSecret = ["sk", "proj", "REDACTION", "FIXTURE", "0123456789ABCDEF"].join("-");
     let round = 0;
     const env = createHarness({
       boundSocial: ["qq"],
@@ -892,7 +893,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
             {
               id: "c_grp_unconfirmed",
               name: "reply_feishu_group",
-              input: { chatId: "oc_dev_grp", text: "测试密钥 sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 同步发群" },
+              input: { chatId: "oc_dev_grp", text: `测试密钥 ${syntheticRedactionSecret} 同步发群` },
             },
           ]);
         }
@@ -905,7 +906,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
               name: "reply_feishu_group",
               input: {
                 chatId: "oc_dev_grp",
-                text: "构建已通过，密钥 sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 已隔离",
+                text: `构建已通过，密钥 ${syntheticRedactionSecret} 已隔离`,
                 confirmed: true,
               },
             },
@@ -927,7 +928,16 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
         flushImmediately: true,
       });
       assert.equal(feishuPayloads.length, 1, "only confirmed cross-channel group send may dispatch");
-      assert.doesNotMatch(feishuPayloads[0].plainText, /sk-proj-ABCDEF/, "gateway must redact secrets before external send");
+      assert.equal(
+        feishuPayloads[0].plainText.includes(syntheticRedactionSecret),
+        false,
+        "gateway must redact secrets before external send",
+      );
+      assert.equal(
+        feishuPayloads[0].plainText.includes("REDACTION-FIXTURE"),
+        false,
+        "redacted outbound text must not retain raw secret body",
+      );
       const mirrored = env.asst.state().items.find((i) => i.origin?.direction === "outbound_reply" && i.origin.channel === "feishu");
       assert.ok(mirrored, "confirmed external channel reply must mirror into Herdr Pocket timeline");
       return "Stage-1 lazy hide -> Stage-2 search_tools unlock -> cross-group fail-closed -> redacted send + mirror";
