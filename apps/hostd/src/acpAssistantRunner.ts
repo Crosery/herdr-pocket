@@ -551,6 +551,29 @@ const RETRYABLE = new Set<AcpFailureReason>([
   "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
   "process_exit", "auth_required", "upstream_unavailable", "tool_loop",
 ]);
+/** Per-turn runaway loop aborts close & reset the session cleanly without locking single-harness users out for 5 minutes. */
+const NO_COOLDOWN_RETRYABLE_REASONS: ReadonlySet<AcpFailureReason> = new Set(["tool_loop"]);
+/**
+ * ACP harnesses known to enter runaway conflicting native-tool loops during Relay-owned JSON tool loops.
+ * Only these harnesses isolate native tools; all other harnesses (Claude Code, Codex, OMP, Antigravity,
+ * Pi, OpenCode, etc.) retain native tools under `acpToolPolicy` so local skills (`lark-cli`, `gh`, `git`) keep working.
+ */
+export const HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION: ReadonlySet<string> = new Set([
+  "workbuddy",
+  "codebuddy",
+]);
+export function shouldIsolateNativeToolsForHarness(
+  harness: string | undefined,
+  requested?: boolean,
+): boolean {
+  return (
+    requested === true &&
+    Boolean(harness && HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION.has(harness.trim().toLowerCase()))
+  );
+}
+/** Concise reminder sent on subsequent turns of the same live ACP session once the full inline system prompt was already delivered. */
+const INLINE_SYSTEM_PROMPT_REMINDER =
+  "[系统指令沿用本会话首轮设定，请继续遵守上述角色与工具协议。]";
 
 function findTrustedExecutable(bin: string, env: NodeJS.ProcessEnv, includeDefaultSystemBins: boolean): string | undefined {
   if (isAbsolute(bin)) {
@@ -2263,6 +2286,8 @@ class AcpSession {
   private defaultModel?: string;
   private defaultEffort?: string;
   private system?: string;
+  private inlineSystemPromptHash?: string;
+  private inlineSystemPromptSent = false;
   private readonly cliInjectedSystem?: string;
   private readonly cliPinnedModel?: string;
   private readonly cliPinnedEffort?: string;
@@ -2537,7 +2562,7 @@ class AcpSession {
       const locations = list(tool.locations)
         .map((loc) => string(object(loc).path))
         .filter((p): p is string => Boolean(p));
-      if (this.nativeToolsDisabled || turn?.request.disableNativeTools) {
+      if (this.nativeToolsDisabled || shouldIsolateNativeToolsForHarness(this.harness, turn?.request.disableNativeTools)) {
         const rejectOpt = permOptions.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
         this.wire.send({
           id,
@@ -2739,7 +2764,17 @@ class AcpSession {
     turn.signal = signal;
     this.turn = turn;
     const { limits } = this.wire;
-    const prompt: Json[] = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
+    const prompt: Json[] = [];
+    let pendingInlineSystemHash: string | undefined;
+    if (request.system && !this.system) {
+      const nextSystemHash = createHash("sha256").update(request.system).digest("hex");
+      if (this.inlineSystemPromptSent && this.inlineSystemPromptHash === nextSystemHash) {
+        prompt.push({ type: "text", text: INLINE_SYSTEM_PROMPT_REMINDER });
+      } else {
+        prompt.push({ type: "text", text: request.system });
+        pendingInlineSystemHash = nextSystemHash;
+      }
+    }
     const validImages = (request.images ?? []).filter(
       (img) => img && typeof img.mimeType === "string" && /^image\/[a-z0-9.+-]+$/i.test(img.mimeType.trim()) && typeof img.data === "string" && img.data.trim().length > 0,
     );
@@ -2760,6 +2795,10 @@ class AcpSession {
       const reason = string(response.stopReason);
       if (!reason) throw new Failure("protocol_error");
       if (reason === "cancelled") throw new Failure("cancelled");
+      if (pendingInlineSystemHash !== undefined) {
+        this.inlineSystemPromptHash = pendingInlineSystemHash;
+        this.inlineSystemPromptSent = true;
+      }
       return reason;
     } finally {
       clearTimeout(turn.firstToken);
@@ -3378,12 +3417,13 @@ export class AcpAssistantRunner {
     if (!config) throw new Failure("harness_unavailable");
     const key = savedKey({ cwd, sessionKey, harness });
     const sessionId = request.sessionId ?? this.sessions.get(key)?.sessionId;
+    const isolateNativeTools = shouldIsolateNativeToolsForHarness(harness, request.disableNativeTools);
     let session = slot.session;
     if (
       session &&
       (session.closed ||
         session.needsSystemChange(request.system) ||
-        session.needsNativeToolsChange(request.disableNativeTools) ||
+        session.needsNativeToolsChange(isolateNativeTools) ||
         session.needsCliModelChange(request.model, request.effort) ||
         session.needsEffortResetRestart(request.effort) ||
         session.harness !== harness ||
@@ -3405,7 +3445,7 @@ export class AcpAssistantRunner {
         request.system,
         undefined,
         { model: request.model, effort: request.effort },
-        request.disableNativeTools === true,
+        isolateNativeTools,
       );
       session = new AcpSession(
         config,
@@ -3515,9 +3555,11 @@ export class AcpAssistantRunner {
             }
             const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
             if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
-            const cooldownUntil = this.now() + this.limits.cooldownMs;
-            attempt.cooldownUntil = cooldownUntil;
-            remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
+            if (!NO_COOLDOWN_RETRYABLE_REASONS.has(reason)) {
+              const cooldownUntil = this.now() + this.limits.cooldownMs;
+              attempt.cooldownUntil = cooldownUntil;
+              remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
+            }
             fallbackReason ??= reason;
           }
         }

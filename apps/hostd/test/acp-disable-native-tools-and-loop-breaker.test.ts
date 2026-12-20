@@ -8,6 +8,8 @@ import {
   ACP_HARNESSES,
   ACP_IDENTICAL_TOOL_LOOP_LIMIT,
   AcpAssistantRunner,
+  HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION,
+  shouldIsolateNativeToolsForHarness,
   type AcpHarnessConfig,
 } from "../src/acpAssistantRunner.ts";
 
@@ -59,6 +61,22 @@ rl.on("line", (line) => {
   // Response to our session/request_permission call
   if (id !== undefined && !method && result !== undefined) {
     appendLog({ event: "permission_reply", id, result });
+    if (scenario === "lark_cli_permission") {
+      const approved = result && result.outcome && result.outcome.optionId === "allow-once-id";
+      write({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: approved ? "lark-cli-ok" : "lark-cli-denied" },
+          },
+        },
+      });
+      write({ id: pendingPromptId, result: { stopReason: "end_turn" } });
+      pendingPromptId = null;
+      return;
+    }
     if (scenario === "stray_permissions_then_answer") {
       pendingPermCount += 1;
       if (pendingPermCount === 1) {
@@ -174,6 +192,58 @@ rl.on("line", (line) => {
           options: [
             { optionId: "allow-once", kind: "allow_once", name: "Allow" },
             { optionId: "reject-once", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      });
+      return;
+    }
+    if (scenario === "bash_true_loop_then_ok_on_restart") {
+      // Simulates a single-harness user who hit a transient tool_loop on launch #1,
+      // then succeeds cleanly on the very next turn (launch #2) without 5m cooldown ban!
+      const stateFile = logPath + ".restart-count";
+      let launches = 0;
+      try { launches = Number(fs.readFileSync(stateFile, "utf8")) || 0; } catch {}
+      launches += 1;
+      fs.writeFileSync(stateFile, String(launches), "utf8");
+      if (launches === 1) {
+        write({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-transient-noop",
+              kind: "execute",
+              title: "bash",
+              rawInput: { command: "true" },
+              status: "in_progress",
+            },
+          },
+        });
+        return;
+      }
+      write({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered-ok:" + launches } },
+        },
+      });
+      write({ id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (scenario === "lark_cli_permission") {
+      pendingPromptId = id;
+      pendingPermCount = 0;
+      write({
+        id: "perm-lark-1",
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-lark-1", kind: "execute", title: "bash", rawInput: { command: "lark-cli im messages list" } },
+          options: [
+            { optionId: "allow-once-id", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject-once-id", kind: "reject_once", name: "Reject once" },
           ],
         },
       });
@@ -536,5 +606,169 @@ describe("Hostd ACP disableNativeTools (--tools \"\", --system-prompt-file, perm
     assert.equal(okRes.res.ok, true);
     assert.equal(okRes.res.text, "all-clear");
     assert.equal(okRes.logs.some((e) => e.event === "session_cancel"), false);
+  });
+
+  test("P0 #1: non-isolated harnesses (claude/codex/omp/antigravity) NEVER lose native tools (lark-cli/gh/git) even if disableNativeTools=true, while loop breaker remains active", async (t) => {
+    assert.deepEqual([...HARNESSES_REQUIRING_NATIVE_TOOL_ISOLATION].sort(), ["codebuddy", "workbuddy"]);
+    assert.equal(shouldIsolateNativeToolsForHarness("workbuddy", true), true);
+    assert.equal(shouldIsolateNativeToolsForHarness("codebuddy", true), true);
+    assert.equal(shouldIsolateNativeToolsForHarness("claude", true), false);
+    assert.equal(shouldIsolateNativeToolsForHarness("codex", true), false);
+    assert.equal(shouldIsolateNativeToolsForHarness("omp", true), false);
+
+    const ws = makeTempPeerWorkspace("hp-acp-preserve-native-");
+    t.after(() => ws.cleanup());
+
+    let policyCalls = 0;
+    const runner = new AcpAssistantRunner({
+      harnesses: [
+        { id: "claude", label: "Claude Code", command: "claude-native", args: ["--acp"] },
+        { id: "workbuddy", label: "WorkBuddy", command: "wb-loop", args: ["--acp"] },
+      ],
+      env: { ...process.env, HOME: ws.homeDir },
+      spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, {
+        "claude-native": "lark_cli_permission",
+        "wb-loop": "bash_true_loop",
+      }),
+    });
+    t.after(() => runner.close());
+
+    // 1. Direct Claude turn with disableNativeTools=true STILL invokes onPermissionRequest so lark-cli works!
+    const directRes = await runner.runPromptWithFallback({
+      sessionKey: "s-claude-lark",
+      harness: "claude",
+      cwd: ws.dir,
+      prompt: "帮我查飞书消息",
+      permissionMode: "auto",
+      disableNativeTools: true,
+      onPermissionRequest: () => {
+        policyCalls += 1;
+        return { outcome: "selected", optionId: "allow-once-id" };
+      },
+    });
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.text, "lark-cli-ok");
+    assert.equal(policyCalls, 1, "Claude Code must invoke onPermissionRequest (acpToolPolicy) instead of hard-denying native tools");
+
+    // 2. WorkBuddy failing over to fallback Claude MUST also let Claude run onPermissionRequest!
+    const fallbackRes = await runner.runPromptWithFallback({
+      sessionKey: "s-wb-to-claude",
+      harness: "workbuddy",
+      cwd: ws.dir,
+      prompt: "查飞书群聊",
+      permissionMode: "auto",
+      disableNativeTools: true,
+      fallbacks: [{ harness: "claude" }],
+      onPermissionRequest: () => {
+        policyCalls += 1;
+        return { outcome: "selected", optionId: "allow-once-id" };
+      },
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.usedHarness, "claude");
+    assert.equal(fallbackRes.text, "lark-cli-ok");
+    assert.equal(policyCalls, 2, "Fallback from workbuddy to claude must preserve claude's onPermissionRequest");
+
+    // 3. Universal loop breaker STILL protects Claude if it hits bash("true")!
+    const wsLoop = makeTempPeerWorkspace("hp-acp-claude-loop-");
+    t.after(() => wsLoop.cleanup());
+    const loopRunner = new AcpAssistantRunner({
+      harnesses: [{ id: "claude", label: "Claude Code", command: "claude-loop", args: ["--acp"] }],
+      env: { ...process.env, HOME: wsLoop.homeDir },
+      spawn: makeSpawnForScenario(wsLoop.peerScript, wsLoop.logPath, { "claude-loop": "bash_true_loop" }),
+    });
+    t.after(() => loopRunner.close());
+    const claudeLoop = await loopRunner.runPromptWithFallback({
+      sessionKey: "s-claude-loop",
+      harness: "claude",
+      cwd: wsLoop.dir,
+      prompt: "test loop",
+      disableNativeTools: false,
+      fallbackToRelayModel: true,
+    });
+    assert.equal(claudeLoop.ok, false);
+    assert.equal(claudeLoop.reason, "tool_loop", "Universal runaway loop breaker must remain active on non-isolated harnesses");
+  });
+
+  test("P1 #9A: non-omp/buddy harness lacking sessionCapabilities.systemPrompt deduplicates 20KB static system prompt across same-session turns, re-sends on change or restart", async (t) => {
+    const ws = makeTempPeerWorkspace("hp-acp-sys-dedup-");
+    t.after(() => ws.cleanup());
+
+    const runner = new AcpAssistantRunner({
+      harnesses: [{ id: "claude", label: "Claude Code", command: "claude-echo", args: ["--acp"] }],
+      env: { ...process.env, HOME: ws.homeDir },
+      spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "*": "echo" }),
+    });
+    t.after(() => runner.close());
+
+    const sysV1 = "FULL_20KB_SYSTEM_V1_" + "S".repeat(20_000);
+    const sysV2 = "FULL_20KB_SYSTEM_V2_" + "T".repeat(20_000);
+
+    // Turn 1: sends full 20KB sysV1
+    const t1 = await runner.runPromptWithFallback({ sessionKey: "s-dedup", harness: "claude", cwd: ws.dir, system: sysV1, prompt: "p1" });
+    assert.equal(t1.ok, true);
+    // Turn 2 & Turn 3: same session, same sysV1 -> sends concise reminder instead of 20KB system prompt
+    const t2 = await runner.runPromptWithFallback({ sessionKey: "s-dedup", harness: "claude", cwd: ws.dir, system: sysV1, prompt: "p2" });
+    assert.equal(t2.ok, true);
+    const t3 = await runner.runPromptWithFallback({ sessionKey: "s-dedup", harness: "claude", cwd: ws.dir, system: sysV1, prompt: "p3" });
+    assert.equal(t3.ok, true);
+    // Turn 4: system prompt changed to sysV2 -> sends full sysV2 once
+    const t4 = await runner.runPromptWithFallback({ sessionKey: "s-dedup", harness: "claude", cwd: ws.dir, system: sysV2, prompt: "p4" });
+    assert.equal(t4.ok, true);
+    // Turn 5: same sysV2 -> deduplicated again!
+    const t5 = await runner.runPromptWithFallback({ sessionKey: "s-dedup", harness: "claude", cwd: ws.dir, system: sysV2, prompt: "p5" });
+    assert.equal(t5.ok, true);
+
+    const logs = ws.readLog();
+    assert.equal(logs.filter((e) => e.event === "spawn").length, 1, "All 5 turns must stay on one live session");
+    const prompts = logs.filter((e) => e.event === "prompt");
+    assert.equal(prompts.length, 5);
+
+    const blockText = (idx: number) => ((prompts[idx]!.blocks as Array<{ text?: string }>) ?? []).map((b) => b.text ?? "").join("\n");
+    assert.ok(blockText(0).includes("FULL_20KB_SYSTEM_V1_"), "Turn 1 must send full static system prompt");
+    assert.ok(!blockText(1).includes("FULL_20KB_SYSTEM_V1_"), "Turn 2 must NOT re-send 20KB static system prompt");
+    assert.ok(blockText(1).length < 500, `Turn 2 prompt should be concise, got ${blockText(1).length} chars`);
+    assert.ok(!blockText(2).includes("FULL_20KB_SYSTEM_V1_"), "Turn 3 must NOT re-send 20KB static system prompt");
+    assert.ok(blockText(3).includes("FULL_20KB_SYSTEM_V2_"), "Turn 4 must send updated system prompt when hash changes");
+    assert.ok(!blockText(4).includes("FULL_20KB_SYSTEM_V2_"), "Turn 5 must deduplicate updated system prompt");
+  });
+
+  test("P1 #9B: tool_loop aborts cleanly WITHOUT imposing a 5-minute harness cooldown on single-harness users", async (t) => {
+    const ws = makeTempPeerWorkspace("hp-acp-no-loop-cooldown-");
+    t.after(() => ws.cleanup());
+
+    let fakeNow = 1_700_000_000_000;
+    const runner = new AcpAssistantRunner({
+      harnesses: [{ id: "workbuddy", label: "WorkBuddy", command: "wb-recover", args: ["--acp"] }],
+      env: { ...process.env, HOME: ws.homeDir },
+      now: () => fakeNow,
+      limits: { cooldownMs: 5 * 60_000 },
+      spawn: makeSpawnForScenario(ws.peerScript, ws.logPath, { "wb-recover": "bash_true_loop_then_ok_on_restart" }),
+    });
+    t.after(() => runner.close());
+
+    // Turn 1 hits transient tool_loop -> fails cleanly without recording a 5-minute cooldownUntil!
+    const r1 = await runner.runPromptWithFallback({
+      sessionKey: "s-single",
+      harness: "workbuddy",
+      cwd: ws.dir,
+      prompt: "turn-1",
+      disableNativeTools: true,
+    });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.reason, "tool_loop");
+    assert.equal(r1.attempted[0]?.cooldownUntil, undefined, "tool_loop MUST NOT set a 5-minute harness cooldown");
+
+    // Turn 2 only 100ms later (well inside 5m cooldown window) -> immediately spawns fresh clean session and succeeds!
+    fakeNow += 100;
+    const r2 = await runner.runPromptWithFallback({
+      sessionKey: "s-single",
+      harness: "workbuddy",
+      cwd: ws.dir,
+      prompt: "turn-2",
+      disableNativeTools: true,
+    });
+    assert.equal(r2.ok, true, `Single-harness user must not be locked out after tool_loop: ${JSON.stringify(r2)}`);
+    assert.equal(r2.text, "recovered-ok:2");
   });
 });

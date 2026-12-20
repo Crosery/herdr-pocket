@@ -146,6 +146,7 @@ import {
   resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
+  stopAgentDriverTurn,
 } from "../lib/assistantDriver";
 import {
   createTaskFromAssistant,
@@ -2302,6 +2303,16 @@ export function AssistantView({
                     aria-label="停止当前回复"
                     title="停止当前回复"
                     onClick={() => {
+                      if (driverMode === "agent") {
+                        const tasks: Array<Promise<unknown>> = [stopAgentDriverTurn(effectiveDriverAgent)];
+                        if (relayBusy) {
+                          tasks.push(stopAssistantTurn());
+                        }
+                        void Promise.all(tasks).catch((e) => {
+                          toast(assistantActionError(e, "停止回复失败"), true);
+                        });
+                        return;
+                      }
                       void stopAssistantTurn().catch((e) => {
                         toast(assistantActionError(e, "停止回复失败"), true);
                       });

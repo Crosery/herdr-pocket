@@ -72,7 +72,10 @@ export interface WebSearchResponse {
   tried: Array<{ provider: WebSearchProviderId; error: string }>;
 }
 
-const USER_AGENT = "HerdrPocketAssistant/1.0 (+https://github.com/Crosery/herdr-pocket)";
+/** Realistic standard browser User-Agent so upstream search engines and documentation sites do not 403 on bare bot headers. */
+export const WEB_SEARCH_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const USER_AGENT = WEB_SEARCH_USER_AGENT;
 const MAX_WEB_SEARCH_RESULTS = 8;
 const DEFAULT_WEB_SEARCH_RESULTS = 5;
 const MAX_SNIPPET_CHARS = 360;
@@ -473,7 +476,8 @@ async function searchDuckDuckGo(
   const res = await safeFetchPublic(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
     method: "GET",
     headers: {
-      Accept: "text/html",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
       "User-Agent": USER_AGENT,
     },
     lookup: io.lookup,

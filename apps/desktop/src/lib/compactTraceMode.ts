@@ -306,11 +306,12 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   if (ACTION_CHAIN_TOOL_NAME_RE.test(name)) {
     return { iconKind: "click", verb: "行动链执行" };
   }
-  // Explicit shell/code-search tools must not be hijacked by keywords inside command arguments.
-  if (SHELL_TOOL_NAME_RE.test(name) && !/(?:OpenCU|桌面操控|操作桌面|computer_act)/i.test(summary)) {
+  // Explicit shell/code-search tools must never be hijacked by keywords inside command arguments
+  // (e.g. `grep -rl "computer_act"` or `rg "OpenCU"` must stay `运行命令`, never `操控桌面`).
+  if (SHELL_TOOL_NAME_RE.test(name)) {
     return { iconKind: "shell", verb: "运行命令" };
   }
-  if (SEARCH_TOOL_NAME_RE.test(name) && !WEB_SEARCH_STEP_RE.test(signal)) {
+  if (SEARCH_TOOL_NAME_RE.test(name) && !/^(?:web_search|search_web|internet_search|google_search)$/i.test(name)) {
     return { iconKind: "search", verb: "搜索代码" };
   }
 
@@ -325,7 +326,12 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   }
   if (CLICK_STEP_RE.test(signal)) {
     if (/批量操作|\bbatch\b/i.test(signal)) return { iconKind: "click", verb: "批量操作" };
-    if (/操作桌面|桌面操控|computer_act/i.test(signal)) return { iconKind: "click", verb: "操控桌面" };
+    if (
+      /^(?:computer_act|computer|desktop_act)$/i.test(name) ||
+      (!SHELL_TOOL_NAME_RE.test(name) && /操作桌面|桌面操控|computer_act/i.test(signal))
+    ) {
+      return { iconKind: "click", verb: "操控桌面" };
+    }
     if (/拖拽|drag/i.test(signal)) return { iconKind: "click", verb: "拖拽元素" };
     return { iconKind: "click", verb: "点击元素" };
   }

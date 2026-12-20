@@ -504,6 +504,7 @@ interface OptimisticBusyTurn {
 
 let optimisticSendSeq = 0;
 let threadResetEpoch = 0;
+let stopEpoch = 0;
 let liveMutationSeq = 0;
 let serverBusy = false;
 let serverBusyLabel: string | null = null;
@@ -591,6 +592,7 @@ function findMatchingPendingSend(
 
 function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   threadResetEpoch += 1;
+  stopEpoch += 1;
   pendingOptimisticSends.clear();
   optimisticBusyTurn = null;
   itemMutationSeqById.clear();
@@ -1106,6 +1108,7 @@ export async function sendToAssistant(text: string): Promise<void> {
   }
   const cleanText = text.slice(0, 4000);
   const sendEpoch = threadResetEpoch;
+  const sendStopEpoch = stopEpoch;
   const optId = `${OPTIMISTIC_ITEM_PREFIX}${Date.now().toString(36)}_${++optimisticSendSeq}`;
   const baselineUserIds = new Set(
     assistantStore
@@ -1151,6 +1154,10 @@ export async function sendToAssistant(text: string): Promise<void> {
       // Thread cleared or server switched while POST was in flight — discard stale reply.
       return;
     }
+    const stoppedWhileInFlight = stopEpoch !== sendStopEpoch;
+    if (stoppedWhileInFlight && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
+      optimisticBusyTurn = null;
+    }
     itemMutationSeqById.set(r.item.id, ++liveMutationSeq);
     assistantStore.set((prev) => {
       const hasCanonical = prev.items.some((x) => x.id === r.item.id);
@@ -1160,6 +1167,17 @@ export async function sendToAssistant(text: string): Promise<void> {
         : [...filtered, r.item];
       if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
         optimisticBusyTurn = null;
+      }
+      if (stoppedWhileInFlight) {
+        // Explicit Stop ran while this POST was in flight: reconcile the item without
+        // ever flipping `busy` back to `true` from the superseded turn.
+        const effective = computeEffectiveBusyState(server, sendEpoch);
+        return {
+          ...prev,
+          items: capAssistantItems(next),
+          busy: prev.busy ? effective.busy : false,
+          busyLabel: prev.busy ? effective.busyLabel : null,
+        };
       }
       const effective = computeEffectiveBusyState(server, sendEpoch);
       return { ...prev, items: capAssistantItems(next), ...effective };
@@ -1171,7 +1189,8 @@ export async function sendToAssistant(text: string): Promise<void> {
       // Server switched or thread cleared while POST was in flight — never mutate active thread or trigger rollback.
       return;
     }
-    if (current?.reconciled) {
+    const stoppedWhileInFlight = stopEpoch !== sendStopEpoch;
+    if (current?.reconciled && !stoppedWhileInFlight) {
       // Server already confirmed delivery via live WS/GET before HTTP reply failed — keep item & real busy state.
       return;
     }
@@ -1183,8 +1202,8 @@ export async function sendToAssistant(text: string): Promise<void> {
       return {
         ...prev,
         items: prev.items.filter((x) => x.id !== optId),
-        busy,
-        busyLabel,
+        busy: stoppedWhileInFlight && !prev.busy ? false : busy,
+        busyLabel: stoppedWhileInFlight && !prev.busy ? null : busyLabel,
       };
     });
     throw err;
@@ -1193,6 +1212,8 @@ export async function sendToAssistant(text: string): Promise<void> {
 
 export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boolean }> {
   const server = settingsStore.get().server;
+  stopEpoch += 1;
+  pendingOptimisticSends.clear();
   optimisticBusyTurn = null;
   serverBusy = false;
   serverBusyLabel = null;

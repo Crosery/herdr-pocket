@@ -18,9 +18,17 @@ import {
   classifyTraceEntry,
 } from "../src/lib/compactTraceMode.ts";
 import {
+  applyAssistantState,
   assistantStore,
+  sendToAssistant,
   stopAssistantTurn,
 } from "../src/lib/assistant.ts";
+import {
+  assistantDriverStore,
+  clearAgentDriverThread,
+  sendViaAgentDriver,
+  stopAgentDriverTurn,
+} from "../src/lib/assistantDriver.ts";
 import { DEMO_URL, mockApi } from "../src/lib/mock.ts";
 import { settingsStore } from "../src/lib/store.ts";
 
@@ -522,37 +530,40 @@ describe("Assistant Stop button (Desktop & Mobile) and strict compactTraceMode c
       browser.pageExceptions.length = 0;
 
       await browser.navigate("about:blank");
-      // Seed demo://local session + theme preference BEFORE page scripts execute so tutorial overlay never boots
+      // Seed demo://local session + theme preference BEFORE React mounts via addScriptToEvaluateOnNewDocument
+      // so tutorial overlay never boots and pagehide prefs flushing cannot reset tutorialStatus back to 0.
       const added = (await browser.send("Page.addScriptToEvaluateOnNewDocument", {
         source: `
           if (location.protocol !== "about:") {
-            localStorage.clear();
-            sessionStorage.clear();
-            localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
-              server: "demo://local",
-              token: "demo-token",
-              deviceId: "demo-viewer",
-              deviceName: "Demo Mac",
-            }));
-            localStorage.setItem("herdr-pocket-client-prefs-v1", JSON.stringify({
-              theme: ${JSON.stringify(theme)},
-              onboarding: "done",
-              tutorialStatus: 2,
-              lastServer: "demo://local",
-            }));
-            localStorage.setItem("herdr-pocket.demo-lifecycle-v1", JSON.stringify({
-              onboardingCompleted: true,
-              onboardingCompletedAt: Date.now(),
-              assistantStageMode: "assistant",
-            }));
-            localStorage.setItem("herdr.assistantOnboardingDismissedByServer.v1", JSON.stringify({
-              "demo://local": { status: "completed", version: 99, updatedAt: Date.now() },
-            }));
+            try {
+              localStorage.clear();
+              sessionStorage.clear();
+              localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
+                server: "demo://local",
+                token: "demo-token",
+                deviceId: "demo-viewer",
+                deviceName: "Demo Mac",
+              }));
+              localStorage.setItem("herdr-pocket-client-prefs-v1", JSON.stringify({
+                theme: ${JSON.stringify(theme)},
+                onboarding: "done",
+                tutorialStatus: 2,
+                lastServer: "demo://local",
+              }));
+              localStorage.setItem("herdr-pocket.demo-lifecycle-v1", JSON.stringify({
+                onboardingCompleted: true,
+                onboardingCompletedAt: Date.now(),
+                assistantStageMode: "assistant",
+              }));
+              localStorage.setItem("herdr.assistantOnboardingDismissedByServer.v1", JSON.stringify({
+                "demo://local": { status: "completed", version: 99, updatedAt: Date.now() },
+              }));
+            } catch {}
           }
         `,
       })) as { identifier?: string };
       try {
-        await browser.navigate(resolvedUrl);
+        await browser.navigate(`${resolvedUrl}?qa-theme=${theme}`);
         await browser.waitFor(`document.readyState === "complete" && document.querySelector("#root")`);
       } finally {
         if (added?.identifier) {
@@ -680,6 +691,213 @@ describe("Assistant Stop button (Desktop & Mobile) and strict compactTraceMode c
 
       assert.deepEqual(browser.pageExceptions, [], `[${theme}] Expected zero uncaught page exceptions`);
       assert.deepEqual(browser.consoleErrors, [], `[${theme}] Expected zero console errors`);
+    }
+  });
+
+  test("P1 #7: compactTraceMode NEVER misclassifies shell commands mentioning computer_act / OpenCU / 操作桌面 as 操控桌面", () => {
+    const shellCases: Array<[string, string]> = [
+      ["bash", 'grep -rl "computer_act" /workspace/demo'],
+      ["run_command", 'rg "OpenCU" apps/hostd/src'],
+      ["shell", 'echo "桌面操控测试"'],
+      ["exec", 'cat docs/操作桌面.md'],
+    ];
+    for (const [toolName, summary] of shellCases) {
+      assert.deepEqual(
+        classifyToolStepAction(makeTool(`sh-${toolName}`, toolName, "run", summary, { command: summary })),
+        { iconKind: "shell", verb: "运行命令" },
+        `${toolName} with "${summary}" must classify as 运行命令, NOT 操控桌面`,
+      );
+    }
+
+    assert.deepEqual(
+      classifyToolStepAction(makeTool("grep-ws", "grep", "search", 'web_search 关键词', { pattern: "web_search" })),
+      { iconKind: "search", verb: "搜索代码" },
+    );
+
+    // Real computer_act and web_search tools still retain exact semantic verbs
+    assert.deepEqual(
+      classifyToolStepAction(makeTool("real-cu", "computer_act", "other", "操作桌面 · Finder")),
+      { iconKind: "click", verb: "操控桌面" },
+    );
+    assert.deepEqual(
+      classifyToolStepAction(makeTool("real-ws", "web_search", "search", "联网搜索 · TypeScript")),
+      { iconKind: "search", verb: "联网搜索" },
+    );
+  });
+
+  test("P1 #5: stopAssistantTurn clears pendingOptimisticSends so interleaved snapshots & late-settling sendToAssistant NEVER re-lock busy=true", async () => {
+    const prevServer = settingsStore.get().server;
+    const prevFetch = globalThis.fetch;
+    settingsStore.set({ server: "https://pocket.example.com" });
+    assistantStore.set({ items: [], busy: false, busyLabel: null, ready: true, loaded: true, error: null });
+
+    let resolveSendFetch: ((res: Response) => void) | null = null;
+    let rejectSendFetch: ((err: Error) => void) | null = null;
+    const seenUrls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/v1/assistant/messages")) {
+        return await new Promise<Response>((resolve, reject) => {
+          resolveSendFetch = resolve;
+          rejectSendFetch = reject;
+        });
+      }
+      if (url.endsWith("/v1/assistant/stop")) {
+        return new Response(JSON.stringify({ ok: true, stopped: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      // Case A: POST in-flight -> click Stop -> interleaved GET snapshot -> late POST resolves -> busy MUST stay false!
+      const sendP1 = sendToAssistant("请帮我查日志");
+      assert.equal(assistantStore.get().busy, true, "Optimistic send sets busy=true");
+
+      const stopRes1 = await stopAssistantTurn();
+      assert.equal(stopRes1.ok, true);
+      assert.equal(assistantStore.get().busy, false, "stopAssistantTurn clears busy immediately");
+
+      // Interleaved GET /v1/assistant snapshot with busy=false must NOT flip busy back to true via stale pendingOptimisticSends!
+      applyAssistantState({
+        items: [],
+        busy: false,
+        ready: true,
+        voice: false,
+        reminders: [],
+        settings: { confirm: "never" },
+      });
+      assert.equal(assistantStore.get().busy, false, "Cleared pendingOptimisticSends must not re-assert busy=true on snapshot");
+
+      // Now let the pre-stop POST resolve late
+      resolveSendFetch!(
+        new Response(
+          JSON.stringify({
+            item: { id: "u-canon-1", ts: Date.now(), role: "user", text: "请帮我查日志", via: "text" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await sendP1;
+      assert.equal(assistantStore.get().busy, false, "Late-resolving pre-stop sendToAssistant MUST NOT flip busy back to true");
+
+      // Case B: POST in-flight -> click Stop -> late POST rejects -> busy stays false & optimistic bubble removed
+      const sendP2 = sendToAssistant("第二条会失败");
+      assert.equal(assistantStore.get().busy, true);
+      await stopAssistantTurn();
+      assert.equal(assistantStore.get().busy, false);
+      rejectSendFetch!(new Error("network aborted"));
+      await assert.rejects(() => sendP2, /连不上|network aborted/);
+      assert.equal(assistantStore.get().busy, false);
+      assert.equal(
+        assistantStore.get().items.some((x) => x.text === "第二条会失败"),
+        false,
+        "Rejected pre-stop optimistic item must be cleaned up",
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      settingsStore.set({ server: prevServer });
+    }
+  });
+
+  test("P1 #6: stopAgentDriverTurn interrupts bound terminal agent (terminal.interrupt), settles streaming drv-a-* draft, and AssistantView Stop routes agent mode cleanly", async () => {
+    const prevServer = settingsStore.get().server;
+    const prevFetch = globalThis.fetch;
+    settingsStore.set({ server: "https://pocket.example.com" });
+    clearAgentDriverThread();
+
+    const rpcCalls: Array<{ to: string; method: string; params: unknown }> = [];
+    const fetchUrls: string[] = [];
+    let resolveOpMsg: ((v: unknown) => void) | null = null;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchUrls.push(url);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const mockRpcCall = (async (to: string, method: string, params: unknown) => {
+      rpcCalls.push({ to, method, params });
+      if (method === "agent.operatorMessage") {
+        return await new Promise((resolve) => {
+          resolveOpMsg = resolve;
+        });
+      }
+      if (method === "terminal.interrupt") {
+        return { ok: true };
+      }
+      return { ok: true };
+    }) as unknown as Parameters<typeof stopAgentDriverTurn>[1] extends { rpcCallImpl?: infer F } ? NonNullable<F> : never;
+
+    const targetAgent = {
+      key: "dev-mac/hc:agent-9",
+      deviceId: "dev-mac",
+      title: "构建终端",
+      localId: "agent-9",
+      harness: "claude-code",
+    };
+
+    try {
+      const sendPromise = sendViaAgentDriver("跑完整测试", targetAgent, { rpcCallImpl: mockRpcCall });
+      assert.equal(assistantDriverStore.get().busy, true);
+      assert.equal(
+        assistantDriverStore.get().messages.some((m) => m.id.startsWith("drv-a-") && m.streaming === true),
+        true,
+        "Streaming drv-a-* draft must exist while agent driver send is active",
+      );
+
+      const stopRes = await stopAgentDriverTurn(targetAgent, { rpcCallImpl: mockRpcCall });
+      assert.equal(stopRes.ok, true);
+      assert.equal(stopRes.stopped, true);
+      assert.equal(assistantDriverStore.get().busy, false, "stopAgentDriverTurn must clear driver busy immediately");
+
+      const draftAfterStop = assistantDriverStore.get().messages.find((m) => m.id.startsWith("drv-a-"));
+      assert.ok(draftAfterStop);
+      assert.equal(draftAfterStop.streaming, false, "Streaming drv-a-* draft must be settled");
+      assert.match(draftAfterStop.text, /已停止当前回复/);
+      assert.equal(
+        draftAfterStop.traceSteps?.some((s) => s.status === "running"),
+        false,
+        "No trace step may remain running after stopAgentDriverTurn",
+      );
+
+      const interruptReq = rpcCalls.find((r) => r.method === "terminal.interrupt");
+      assert.ok(interruptReq, "stopAgentDriverTurn must dispatch terminal.interrupt RPC to bound agent");
+      assert.equal(interruptReq.to, targetAgent.deviceId);
+      assert.deepEqual(interruptReq.params, { agent: targetAgent.key });
+      assert.equal(
+        fetchUrls.some((u) => u.includes("/v1/assistant/stop")),
+        false,
+        "stopAgentDriverTurn must NOT call /v1/assistant/stop",
+      );
+
+      // Late resolution of the superseded agent.operatorMessage RPC must NOT overwrite the stopped draft or flip busy!
+      resolveOpMsg!({ ok: true });
+      await sendPromise;
+      assert.equal(assistantDriverStore.get().busy, false);
+      assert.match(
+        assistantDriverStore.get().messages.find((m) => m.id.startsWith("drv-a-"))?.text ?? "",
+        /已停止当前回复/,
+      );
+
+      // Source contract check: AssistantView Stop button wires driverMode==="agent" -> stopAgentDriverTurn
+      const viewSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
+      assert.match(viewSrc, /if\s*\(\s*driverMode\s*===\s*"agent"\s*\)\s*\{[\s\S]{0,240}stopAgentDriverTurn\s*\(\s*effectiveDriverAgent\s*\)/);
+      assert.match(viewSrc, /if\s*\(\s*relayBusy\s*\)\s*\{[\s\S]{0,120}stopAssistantTurn\s*\(\s*\)/);
+    } finally {
+      clearAgentDriverThread();
+      globalThis.fetch = prevFetch;
+      settingsStore.set({ server: prevServer });
     }
   });
 });

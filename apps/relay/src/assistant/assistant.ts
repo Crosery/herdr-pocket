@@ -815,8 +815,13 @@ const WAKE_ROUNDS = 4;
 const DEFAULT_BLOCKED_DELAY_MS = 4000;
 const WAKE_CONCURRENCY = 2;
 const TOUCH_WINDOW_MS = 10 * 60_000;
-/** Max per-agent wake fingerprints retained in memory to bound long-lived relay usage. */
+/** Max per-agent wake fingerprints retained in memory and persisted in SQLite to bound long-lived relay usage. */
 const MAX_WAKE_FINGERPRINTS = 512;
+/** Max central emit() backstop dedup entries retained in memory and persisted in SQLite. */
+const MAX_NOTICE_DEDUP_ENTRIES = 512;
+/** SQLite settings KV keys for restart-persistent proactive notice delta-gating. */
+const SETTING_WAKE_FINGERPRINTS = "assistant.wake_fingerprints_v1";
+const SETTING_NOTICE_DEDUP_STATE = "assistant.notice_dedup_v1";
 /** Truncated SHA-256 hex digest length (96 bits) used for normalized terminal wake fingerprints. */
 const WAKE_FINGERPRINT_HASH_HEX_LEN = 24;
 /** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
@@ -828,6 +833,12 @@ type WakeFingerprint = {
   terminalHash: string;
   verdict: NoticeVerdict;
   interactionToken: string;
+};
+
+type NoticeDedupEntry = {
+  textHash: string;
+  stateFingerprint: string;
+  noticeId: string;
 };
 
 /**
@@ -867,10 +878,23 @@ export function normalizeTerminalForWakeFingerprint(terminal: string): string {
     .join("\n");
 }
 
+function normalizeNoticeTextForDedup(text: string): string {
+  if (!text) return "";
+  return normalizeTerminalForWakeFingerprint(text)
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, "<DATE>")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hashWakeContent(raw: string): string {
+  if (!raw) return "";
+  return createHash("sha256").update(raw).digest("hex").slice(0, WAKE_FINGERPRINT_HASH_HEX_LEN);
+}
+
 function hashTerminalForWakeFingerprint(terminal: string): string {
   const norm = normalizeTerminalForWakeFingerprint(terminal);
   if (!norm) return "";
-  return createHash("sha256").update(norm).digest("hex").slice(0, WAKE_FINGERPRINT_HASH_HEX_LEN);
+  return hashWakeContent(norm);
 }
 
 const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", omp: "omp", opencode: "OpenCode", gemini: "Gemini" };
@@ -898,10 +922,16 @@ export class Assistant {
   private workingSince = new Map<string, number>();
   /** Last conversation event id processed by wakeFinished for each agent (deterministic run boundary). */
   private lastWakeEventId = new Map<string, string>();
-  /** Bounded per-agent fingerprint of the last emitted proactive notice for deterministic delta gating. */
+  /** Bounded per-agent/scope fingerprint of the last emitted proactive notice for deterministic delta gating (persisted in SQLite). */
   private lastEmittedWakeFingerprint = new Map<string, WakeFingerprint>();
+  /** Bounded central emit() backstop dedup state keyed by scopeKey (persisted in SQLite). */
+  private lastEmittedNoticeDedup = new Map<string, NoticeDedupEntry>();
+  /** Guards against re-entrant/concurrent double-firing of the same time-based reminder. */
+  private firingReminderIds = new Set<string>();
   /** Active in-flight wake signatures per agent to prevent concurrent duplicate LLM wakes on identical state. */
   private inFlightWakeSignatures = new Map<string, Set<string>>();
+  /** Monotonic counter bumped on `clear()` so in-flight foreground turns never write ghost bubbles after thread reset. */
+  private clearSeq = 0;
   /** Frozen core memory prompt snapshot cached by mesh revision to preserve LLM prompt cache prefixes. */
   private coreMemoryPromptCache?: { revision: number; lines: string[]; ids: Set<string> };
   /** Last timestamp automatic idle Sleep-Time consolidation ran (ms). */
@@ -921,7 +951,7 @@ export class Assistant {
     controller: AbortController;
     kind: "chat" | "channel";
     draftId: string;
-    stopReason?: "user_stopped" | "user_steered";
+    stopReason?: "user_stopped" | "user_steered" | "thread_cleared";
   } | null = null;
   private queuedTurnCancelled = false;
   private foregroundExclusiveBusy = false;
@@ -970,6 +1000,8 @@ export class Assistant {
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
     this.reminders = this.store.listReminders<Reminder>();
+    this.loadWakeFingerprints();
+    this.loadNoticeDedupState();
     // An action left pending across a restart is no longer what the person saw.
     for (const it of this.items) {
       if (it.action && (it.action.state === "pending" || it.action.state === "running")) {
@@ -1228,18 +1260,42 @@ export class Assistant {
 
   /** Proactive wake entry used by background sub-assistant ("从助理") for high-signal unaddressed events. */
   emitSideWakeNotice(opts: { topic: string; reason: string; urgency: string; body: string }): void {
-    const now = this.now();
-    const notice: Notice = {
-      id: `side-wake-${now.toString(36)}-${randomUUID().slice(0, 6)}`,
+    const verdict: NoticeVerdict = opts.urgency === "high" ? "decide" : "progress";
+    const normTopic = normName(opts.topic).slice(0, 32) || "general";
+    const sideKey = `side-wake:${normTopic}`;
+    const body = clip(oneLine(opts.body || opts.reason), 180);
+    const details = opts.reason && opts.body && opts.reason !== opts.body ? opts.reason : undefined;
+    const contentHash = hashWakeContent(
+      normalizeNoticeTextForDedup(`${opts.topic}\n${body}\n${details ?? ""}`),
+    );
+    const prevFp = this.lastEmittedWakeFingerprint.get(sideKey);
+    if (prevFp && prevFp.terminalHash === contentHash && prevFp.verdict === verdict) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed duplicate side-wake notice (${sideKey})`,
+        data: { scope: sideKey, verdict },
+      });
+      return;
+    }
+    const notice: Omit<Notice, "id" | "ts"> = {
       kind: opts.urgency === "high" ? "blocked" : "done",
-      ts: now,
       title: `从助理唤醒 · ${clip(oneLine(opts.topic), 28)}`,
-      body: clip(oneLine(opts.body || opts.reason), 180),
-      details: opts.reason && opts.body && opts.reason !== opts.body ? opts.reason : undefined,
-      verdict: opts.urgency === "high" ? "decide" : "progress",
-      targetIdentity: `side-wake:${normName(opts.topic).slice(0, 32)}`,
+      body,
+      details,
+      verdict,
+      targetIdentity: sideKey,
     };
-    this.emit(notice);
+    this.recordWakeFingerprint(sideKey, {
+      lastEventId: "",
+      wants: opts.urgency,
+      terminalHash: contentHash,
+      verdict,
+      interactionToken: "side",
+    });
+    void this.emit(notice, {
+      scopeKey: sideKey,
+      stateFingerprint: `${verdict}:${contentHash}`,
+    });
   }
 
   /** Ingests an external IM / RSS / Webhook connector event into the background sub-assistant queue. */
@@ -2262,7 +2318,8 @@ export class Assistant {
 
 
   clear(): void {
-    this.stopActiveTurn("user_stopped");
+    this.clearSeq += 1;
+    this.stopActiveTurn("thread_cleared");
     this.items = [];
     this.statefulAcpSessions.clear();
     this.store.clearAssistantItems();
@@ -2353,16 +2410,17 @@ export class Assistant {
    * (`actionChain.cancel`), and aborts waiting on `cu.act`/`browser.act` WITHOUT calling `cu.stop`
    * so OpenCU's `stoppedPermanent` latch is never poisoned.
    */
-  stopActiveTurn(reason: "user_stopped" | "user_steered" = "user_stopped"): {
+  stopActiveTurn(reason: "user_stopped" | "user_steered" | "thread_cleared" = "user_stopped"): {
     stopped: boolean;
     hadActiveTurn: boolean;
   } {
     const active = this.activeForegroundTurn;
-    if (reason === "user_stopped" && this.queued) {
+    const isHardStop = reason === "user_stopped" || reason === "thread_cleared";
+    if (isHardStop && this.queued) {
       this.queuedTurnCancelled = true;
     }
     if (!active) {
-      if (reason === "user_stopped" && this.busy) {
+      if (isHardStop && this.busy) {
         this.setBusy(false);
       }
       return { stopped: false, hadActiveTurn: false };
@@ -2371,7 +2429,7 @@ export class Assistant {
     if (!active.controller.signal.aborted) {
       active.controller.abort(reason);
     }
-    if (reason === "user_stopped") {
+    if (isHardStop) {
       this.setBusy(false);
     }
     this.event({
@@ -2386,8 +2444,12 @@ export class Assistant {
   /** Cleanly settles an aborted foreground draft bubble so no viewer stays stuck in streaming state. */
   private finalizeAbortedForegroundDraft(
     draftId: string,
-    reason: "user_stopped" | "user_steered",
+    reason: "user_stopped" | "user_steered" | "thread_cleared",
+    turnClearSeq?: number,
   ): string {
+    if (reason === "thread_cleared" || (turnClearSeq !== undefined && this.clearSeq !== turnClearSeq)) {
+      return "";
+    }
     const existing = this.items.find((x) => x.id === draftId);
     const finalizedTraceSteps = existing?.traceSteps?.map((step) =>
       step.status === "running" ? { ...step, status: "done" as const } : step,
@@ -2471,10 +2533,12 @@ export class Assistant {
     });
     const runTurn = async (): Promise<string> => {
       if (this.closed) return "";
+      const turnClearSeq = this.clearSeq;
       const draftId = newId("a");
       const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
       if (!this.llm && !acpReady) {
         const zeroStateAcp = await this.discoverZeroStateAcpConfig();
+        if (this.clearSeq !== turnClearSeq) return "";
         if (!zeroStateAcp) {
           const errReply = "我还没接上模型或本地助手，现在回不了话。请先在桌面端或手机端的助理设置里配好模型。";
           this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text" });
@@ -2506,7 +2570,7 @@ export class Assistant {
             at: this.now(),
           },
           onDraft: (draftText, steps, meta) => {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
             this.put({
               id: draftId,
               ts: this.now(),
@@ -2521,8 +2585,9 @@ export class Assistant {
             });
           },
         });
+        if (this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
-          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         }
         const said = filterTalk(run.text);
         if (!said) throw new Error("model returned no displayable answer");
@@ -2560,8 +2625,9 @@ export class Assistant {
         });
         return said;
       } catch (e) {
+        if (this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
-          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         }
         this.event({
           kind: "assistant.turn",
@@ -2697,11 +2763,13 @@ export class Assistant {
 
   private async answer(): Promise<void> {
     if (this.closed) return;
+    const turnClearSeq = this.clearSeq;
     const draftId = newId("a");
     let zeroStateAcp: AssistantAcpConfig | null = null;
     const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
     if (!this.llm && !acpReady) {
       zeroStateAcp = await this.discoverZeroStateAcpConfig();
+      if (this.clearSeq !== turnClearSeq) return;
       if (!zeroStateAcp) {
         this.put({
           id: draftId,
@@ -2743,7 +2811,7 @@ export class Assistant {
           at: this.now(),
         },
         onDraft: (text, steps, meta) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
           this.put({
             id: draftId,
             ts: this.now(),
@@ -2758,8 +2826,9 @@ export class Assistant {
           });
         },
       });
+      if (this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
-        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         return;
       }
       const said = filterTalk(run.text);
@@ -2791,8 +2860,9 @@ export class Assistant {
         toolNames: run.tools,
       });
     } catch (e) {
+      if (this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
-        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped");
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         return;
       }
       // The raw error is for the log; the bubble receives a safe, actionable Chinese diagnostic.
@@ -3244,7 +3314,7 @@ export class Assistant {
       thinkingStreaming = false;
     };
     const emitLiveDraft = (force = false) => {
-      if (!opts.onDraft) return;
+      if (!opts.onDraft || opts.signal?.aborted) return;
       const nowTs = this.now();
       if (!force && nowTs - lastLiveDraftPush < 45) return;
       lastLiveDraftPush = nowTs;
@@ -3410,14 +3480,17 @@ export class Assistant {
             ...(senderDeviceContext ? { senderDeviceContext } : {}),
             fallbackLlm: this.llm,
             onBusy: (busyLabel) => {
+              if (opts.signal?.aborted) return;
               if (reportBusy) this.setBusy(true, busyLabel);
             },
             onAcpSteps: (acpSteps) => {
+              if (opts.signal?.aborted) return;
               for (const s of acpSteps) {
                 if (s && !steps.includes(s)) steps.push(s);
               }
             },
             onAcpToolStep: (step) => {
+              if (opts.signal?.aborted) return;
               const isNewToolStep = !traceSteps.some((s) => s.id === step.id);
               if (step.status === "running" || isNewToolStep) {
                 closeActiveThinkingStep();
@@ -5623,6 +5696,8 @@ export class Assistant {
     const ranMs = Math.max(0, t - (this.workingSince.get(a.key) ?? t));
     if (!this.worthLooking(a, t, ranMs)) return;
     const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle" };
+    // Deduplicate queued stops for the same agent so rapid working<->done flickers never pile up duplicate wakes.
+    this.stops = this.stops.filter((s) => s.key !== a.key);
     this.stops.push(stop);
     this.later(this.opts.doneDelayMs ?? 10_000, () => this.onStopped(stop));
   }
@@ -5665,29 +5740,146 @@ export class Assistant {
     return true;
   }
 
-  /** Deterministic token capturing explicit user interactions with an agent (`send`/`keys`/`interrupt`/`close`/`create`). */
+  /** Restores persisted bounded LRU wake fingerprints & event watermarks from SQLite across relay restarts. */
+  private loadWakeFingerprints(): void {
+    try {
+      const raw = this.store.getSetting<unknown>(SETTING_WAKE_FINGERPRINTS);
+      if (!Array.isArray(raw)) return;
+      for (const entry of raw) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, val] = entry;
+        if (typeof key !== "string" || !key || !val || typeof val !== "object") continue;
+        const fp = val as Partial<WakeFingerprint>;
+        if (
+          typeof fp.lastEventId !== "string" ||
+          typeof fp.wants !== "string" ||
+          typeof fp.terminalHash !== "string" ||
+          typeof fp.verdict !== "string" ||
+          typeof fp.interactionToken !== "string"
+        ) {
+          continue;
+        }
+        const normalized: WakeFingerprint = {
+          lastEventId: fp.lastEventId,
+          wants: fp.wants,
+          terminalHash: fp.terminalHash,
+          verdict: fp.verdict as NoticeVerdict,
+          interactionToken: fp.interactionToken,
+        };
+        this.lastEmittedWakeFingerprint.set(key, normalized);
+        if (
+          normalized.lastEventId &&
+          !key.startsWith("cal:") &&
+          !key.startsWith("batch:") &&
+          !key.startsWith("side-wake:") &&
+          !key.startsWith("rem:")
+        ) {
+          this.lastWakeEventId.set(key, normalized.lastEventId);
+        }
+      }
+      while (this.lastEmittedWakeFingerprint.size > MAX_WAKE_FINGERPRINTS) {
+        const oldest = this.lastEmittedWakeFingerprint.keys().next().value;
+        if (oldest === undefined) break;
+        this.lastEmittedWakeFingerprint.delete(oldest);
+      }
+    } catch {
+      // Non-fatal: corrupt or inaccessible KV never blocks boot.
+    }
+  }
+
+  private persistWakeFingerprints(): void {
+    try {
+      this.store.putSetting(SETTING_WAKE_FINGERPRINTS, [...this.lastEmittedWakeFingerprint.entries()]);
+    } catch {
+      // Non-fatal during shutdown / closed DB.
+    }
+  }
+
+  /** Restores persisted central emit() backstop dedup entries from SQLite across relay restarts. */
+  private loadNoticeDedupState(): void {
+    try {
+      const raw = this.store.getSetting<unknown>(SETTING_NOTICE_DEDUP_STATE);
+      if (!Array.isArray(raw)) return;
+      for (const entry of raw) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [scopeKey, val] = entry;
+        if (typeof scopeKey !== "string" || !scopeKey || !val || typeof val !== "object") continue;
+        const rec = val as Partial<NoticeDedupEntry>;
+        if (
+          typeof rec.textHash !== "string" ||
+          typeof rec.stateFingerprint !== "string" ||
+          typeof rec.noticeId !== "string"
+        ) {
+          continue;
+        }
+        this.lastEmittedNoticeDedup.set(scopeKey, {
+          textHash: rec.textHash,
+          stateFingerprint: rec.stateFingerprint,
+          noticeId: rec.noticeId,
+        });
+      }
+      while (this.lastEmittedNoticeDedup.size > MAX_NOTICE_DEDUP_ENTRIES) {
+        const oldest = this.lastEmittedNoticeDedup.keys().next().value;
+        if (oldest === undefined) break;
+        this.lastEmittedNoticeDedup.delete(oldest);
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  private persistNoticeDedupState(): void {
+    try {
+      this.store.putSetting(SETTING_NOTICE_DEDUP_STATE, [...this.lastEmittedNoticeDedup.entries()]);
+    } catch {
+      // Non-fatal during shutdown / closed DB.
+    }
+  }
+
+  private recordNoticeDedupEntry(scopeKey: string, entry: NoticeDedupEntry): void {
+    this.lastEmittedNoticeDedup.delete(scopeKey);
+    this.lastEmittedNoticeDedup.set(scopeKey, entry);
+    while (this.lastEmittedNoticeDedup.size > MAX_NOTICE_DEDUP_ENTRIES) {
+      const oldest = this.lastEmittedNoticeDedup.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastEmittedNoticeDedup.delete(oldest);
+    }
+    this.persistNoticeDedupState();
+  }
+
+  /**
+   * Restart-safe deterministic token capturing explicit user interactions with an agent
+   * (`send`/`keys`/`interrupt`/`close`/`create`). Persisted completed action IDs survive
+   * relay restarts so restarts never falsely clear wake fingerprints.
+   */
   private agentInteractionToken(key: string): string {
-    const touchedAt = this.touched.get(key) ?? 0;
-    let lastActionId = "";
     for (let i = this.items.length - 1; i >= 0; i -= 1) {
       const act = this.items[i]?.action;
       if (act && act.agent === key && act.state === "done") {
-        lastActionId = act.id;
-        break;
+        return `act:${act.id}`;
       }
     }
-    return `${touchedAt}:${lastActionId}`;
+    const touchedAt = this.touched.get(key);
+    if (touchedAt !== undefined) {
+      return `touch:${touchedAt}`;
+    }
+    return "none";
   }
 
-  /** Returns the active fingerprint for `key`, clearing it if the user explicitly interacted with the agent since emission. */
+  /** Returns the active fingerprint for `key`, clearing it ONLY when `interactionToken` genuinely advances. */
   private activeWakeFingerprint(
     key: string,
     interactionToken: string,
   ): { fp?: WakeFingerprint; userInteracted: boolean } {
     const fp = this.lastEmittedWakeFingerprint.get(key);
     if (!fp) return { fp: undefined, userInteracted: false };
-    if (fp.interactionToken !== interactionToken) {
+    if (interactionToken !== "none" && fp.interactionToken !== interactionToken) {
       this.lastEmittedWakeFingerprint.delete(key);
+      this.persistWakeFingerprints();
+      const agentScope = `agent:${key}`;
+      if (this.lastEmittedNoticeDedup.delete(agentScope)) {
+        this.persistNoticeDedupState();
+      }
       return { fp: undefined, userInteracted: true };
     }
     return { fp, userInteracted: false };
@@ -5701,10 +5893,13 @@ export class Assistant {
       if (oldest === undefined) break;
       this.lastEmittedWakeFingerprint.delete(oldest);
     }
+    this.persistWakeFingerprints();
   }
 
   private clearWakeFingerprint(key: string): void {
-    this.lastEmittedWakeFingerprint.delete(key);
+    if (this.lastEmittedWakeFingerprint.delete(key)) {
+      this.persistWakeFingerprints();
+    }
   }
 
   private isExactWakeFingerprintMatch(
@@ -5722,8 +5917,12 @@ export class Assistant {
     lastEventId: string,
     wants: string,
     terminalHash: string,
+    allowDowngradeFallback = false,
   ): boolean {
-    if (!NON_PROGRESS_WAKE_VERDICTS.has(verdict) || priorFp.verdict !== verdict) {
+    if (!NON_PROGRESS_WAKE_VERDICTS.has(priorFp.verdict)) {
+      return false;
+    }
+    if (!allowDowngradeFallback && (!NON_PROGRESS_WAKE_VERDICTS.has(verdict) || priorFp.verdict !== verdict)) {
       return false;
     }
     const hasStructuredIdentity = Boolean(lastEventId || wants);
@@ -5749,6 +5948,25 @@ export class Assistant {
     if (!set) return;
     set.delete(sig);
     if (set.size === 0) this.inFlightWakeSignatures.delete(key);
+  }
+
+  /** Computes a deterministic hash of currently observed devices, non-shell agents, and task spec for calendar delta gating. */
+  private computeCalendarObservedSnapshotHash(task: WorkspaceTask): string {
+    const devices = this.host
+      .devices()
+      .map((d) => `${d.id}:${d.online ? "1" : "0"}`)
+      .sort();
+    const agents = this.host
+      .agents()
+      .filter((a) => !a.isShell)
+      .map((a) => {
+        const normPrev = normalizeTerminalForWakeFingerprint(a.preview ?? "");
+        const evId = this.lastWakeEventId.get(a.key) ?? "";
+        return `${a.key}|${a.status}|${a.sessionKey ?? ""}|${evId}|${a.subagentsWorking ?? 0}|${normPrev}`;
+      })
+      .sort();
+    const spec = `${task.id}\0${task.title}\0${task.goal ?? ""}\0${task.notes ?? ""}\0${task.sourceUrl ?? ""}\0${task.assigneeAgentKey ?? ""}`;
+    return hashWakeContent(`${spec}\nD:${devices.join(",")}\nA:${agents.join("\n")}`);
   }
 
   /** An agent has been waiting for the person for a few seconds: say what it wants. */
@@ -5777,12 +5995,32 @@ export class Assistant {
       });
       return;
     }
-    if (!watching.length && !blocked && !this.gapPassed(key, "blocked")) return;
+    const fallbackTerminalHash = !blocked
+      ? hashWakeContent(`no-material:blocked:${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`)
+      : "";
+    const allowBlindFallbackRepeat = this.opts.noticeGapMs === 0;
+    if (!watching.length && !blocked) {
+      const priorHadObservedState = Boolean(prevFp && (prevFp.lastEventId || prevFp.wants));
+      if (
+        prevFp &&
+        NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) &&
+        (priorHadObservedState || (!allowBlindFallbackRepeat && prevFp.terminalHash === fallbackTerminalHash))
+      ) {
+        this.event({
+          kind: "wake",
+          msg: `suppressed unchanged blind blocked fallback for ${handle}`,
+          data: { agent: key, verdict: prevFp.verdict },
+        });
+        return;
+      }
+      if (!this.gapPassed(key, "blocked")) return;
+    }
 
     const priorFp = prevFp;
-    if (prevFp && blocked) this.clearWakeFingerprint(key);
+    // NEVER clear `lastEmittedWakeFingerprint` before `look()` completes: if `look()` throws or times out,
+    // keeping the prior fingerprint prevents the next poll from losing dedup and re-spamming.
 
-    const inFlightSig = blocked ? `${blocked.lastEventId}\0${blocked.wants}\0${blocked.terminalHash}` : "";
+    const inFlightSig = blocked ? `${blocked.lastEventId}\0${blocked.wants}\0${blocked.terminalHash}` : `no-material:${fallbackTerminalHash}`;
     if (!watching.length && inFlightSig && !this.acquireInFlightWake(key, inFlightSig)) {
       this.event({
         kind: "wake",
@@ -5836,7 +6074,8 @@ export class Assistant {
         ? told.verdict
         : "decide";
 
-    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict when lastEventId & wants are unchanged.
+    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
+    // when lastEventId & wants (or terminal-only hash) have not advanced.
     const latestPriorFp = this.activeWakeFingerprint(key, interactionToken).fp ?? priorFp;
     if (
       !watching.length &&
@@ -5848,15 +6087,18 @@ export class Assistant {
         blocked.lastEventId,
         blocked.wants,
         blocked.terminalHash,
+        told === null,
       )
     ) {
-      this.recordWakeFingerprint(key, {
-        lastEventId: blocked.lastEventId,
-        wants: blocked.wants,
-        terminalHash: blocked.terminalHash,
-        verdict: latestPriorFp.verdict,
-        interactionToken,
-      });
+      if (told !== null) {
+        this.recordWakeFingerprint(key, {
+          lastEventId: blocked.lastEventId,
+          wants: blocked.wants,
+          terminalHash: blocked.terminalHash,
+          verdict: latestPriorFp.verdict,
+          interactionToken,
+        });
+      }
       this.event({
         kind: "wake",
         msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`,
@@ -5869,20 +6111,40 @@ export class Assistant {
     const say = told?.say ?? `${handle}在等你。`;
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
     this.lastNotice.set(`${key}:blocked`, this.now());
-    const emitted = await this.emit({
-      kind: watching.length ? "reminder" : "blocked",
-      targetIdentity: noticeIdentity(a),
-      title,
-      body: say,
-      verdict,
-      details: told?.details || undefined,
-      agent: key,
-    });
+    const stateFingerprint = blocked
+      ? `${interactionToken}:${blocked.lastEventId}:${blocked.wants}:${blocked.terminalHash}`
+      : allowBlindFallbackRepeat
+        ? `${interactionToken}:no-material:${fallbackTerminalHash}:${this.workingSince.get(key) ?? 0}`
+        : `${interactionToken}:no-material:${fallbackTerminalHash}`;
+    const emitted = await this.emit(
+      {
+        kind: watching.length ? "reminder" : "blocked",
+        targetIdentity: noticeIdentity(a),
+        title,
+        body: say,
+        verdict,
+        details: told?.details || undefined,
+        agent: key,
+      },
+      {
+        scopeKey: `agent:${key}`,
+        stateFingerprint,
+        bypassBackstop: watching.length > 0,
+      },
+    );
     if (blocked) {
       this.recordWakeFingerprint(key, {
         lastEventId: blocked.lastEventId,
         wants: blocked.wants,
         terminalHash: blocked.terminalHash,
+        verdict,
+        interactionToken,
+      });
+    } else {
+      this.recordWakeFingerprint(key, {
+        lastEventId: this.lastWakeEventId.get(key) ?? "",
+        wants: "",
+        terminalHash: fallbackTerminalHash,
         verdict,
         interactionToken,
       });
@@ -5949,12 +6211,35 @@ export class Assistant {
       });
       return;
     }
-    if (!watching.length && !finished && !this.gapPassed(stop.key, "done")) return;
+    const fallbackLastEv = this.lastWakeEventId.get(stop.key) ?? "";
+    const fallbackTerminalHash = !finished
+      ? hashWakeContent(`no-material:stopped:${a.status}:${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`)
+      : "";
+    const allowBlindFallbackRepeat = this.opts.noticeGapMs === 0;
+    if (!watching.length && !finished) {
+      const priorHadObservedState = Boolean(prevFp && (prevFp.lastEventId || prevFp.wants));
+      if (
+        prevFp &&
+        NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) &&
+        (priorHadObservedState
+          ? prevFp.lastEventId === fallbackLastEv
+          : !allowBlindFallbackRepeat && prevFp.terminalHash === fallbackTerminalHash)
+      ) {
+        this.event({
+          kind: "wake",
+          msg: `suppressed unchanged fallback stop poll for ${handle}`,
+          data: { agent: stop.key, lastEventId: fallbackLastEv, verdict: prevFp.verdict },
+        });
+        return;
+      }
+      if (!this.gapPassed(stop.key, "done")) return;
+    }
 
     const priorFp = prevFp;
-    if (prevFp && finished) this.clearWakeFingerprint(stop.key);
+    // NEVER clear `lastEmittedWakeFingerprint` before `look()` completes: on throw/timeout the prior
+    // fingerprint remains intact so subsequent polls cannot bypass dedup.
 
-    const inFlightSig = finished ? `${finished.lastEventId}\0${finished.wants}\0${finished.terminalHash}` : "";
+    const inFlightSig = finished ? `${finished.lastEventId}\0${finished.wants}\0${finished.terminalHash}` : `no-material:${fallbackTerminalHash}`;
     if (!watching.length && inFlightSig && !this.acquireInFlightWake(stop.key, inFlightSig)) {
       this.event({
         kind: "wake",
@@ -5997,7 +6282,8 @@ export class Assistant {
     // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known.
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
 
-    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict when lastEventId & wants are unchanged.
+    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
+    // when lastEventId & wants (or terminal-only hash) have not advanced.
     const latestPriorFp = this.activeWakeFingerprint(stop.key, interactionToken).fp ?? priorFp;
     if (
       !watching.length &&
@@ -6009,15 +6295,18 @@ export class Assistant {
         finished.lastEventId,
         finished.wants,
         finished.terminalHash,
+        told === null,
       )
     ) {
-      this.recordWakeFingerprint(stop.key, {
-        lastEventId: finished.lastEventId,
-        wants: finished.wants,
-        terminalHash: finished.terminalHash,
-        verdict: latestPriorFp.verdict,
-        interactionToken,
-      });
+      if (told !== null) {
+        this.recordWakeFingerprint(stop.key, {
+          lastEventId: finished.lastEventId,
+          wants: finished.wants,
+          terminalHash: finished.terminalHash,
+          verdict: latestPriorFp.verdict,
+          interactionToken,
+        });
+      }
       this.event({
         kind: "wake",
         msg: `suppressed repeat ${verdict} stop notice for ${handle} (state unchanged)`,
@@ -6029,20 +6318,40 @@ export class Assistant {
     const say = told?.say ?? `${handle}停了。`;
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
     this.lastNotice.set(`${stop.key}:done`, this.now());
-    const emitted = await this.emit({
-      kind: watching.length ? "reminder" : "done",
-      targetIdentity: noticeIdentity(a),
-      title: `${handle} · ${VERDICT_TITLE[verdict]}`,
-      body: say,
-      verdict,
-      details: told?.details || undefined,
-      agent: stop.key,
-    });
+    const stateFingerprint = finished
+      ? `${interactionToken}:${finished.lastEventId}:${finished.wants}:${finished.terminalHash}`
+      : allowBlindFallbackRepeat
+        ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.workingSince.get(stop.key) ?? 0}`
+        : `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}`;
+    const emitted = await this.emit(
+      {
+        kind: watching.length ? "reminder" : "done",
+        targetIdentity: noticeIdentity(a),
+        title: `${handle} · ${VERDICT_TITLE[verdict]}`,
+        body: say,
+        verdict,
+        details: told?.details || undefined,
+        agent: stop.key,
+      },
+      {
+        scopeKey: `agent:${stop.key}`,
+        stateFingerprint,
+        bypassBackstop: watching.length > 0,
+      },
+    );
     if (finished) {
       this.recordWakeFingerprint(stop.key, {
         lastEventId: finished.lastEventId,
         wants: finished.wants,
         terminalHash: finished.terminalHash,
+        verdict,
+        interactionToken,
+      });
+    } else {
+      this.recordWakeFingerprint(stop.key, {
+        lastEventId: fallbackLastEv,
+        wants: "",
+        terminalHash: fallbackTerminalHash,
         verdict,
         interactionToken,
       });
@@ -6059,27 +6368,155 @@ export class Assistant {
   }
 
   private async lookAtMany(group: Stop[]): Promise<void> {
-    const agents = group.map((s) => this.agentByKey(s.key)).filter((a): a is Agent => !!a);
-    const handles = agents.map((a) => this.handleOf(a));
-    for (const a of agents) this.lastNotice.set(`${a.key}:done`, this.now());
-    const said: Array<{ handle: string; text: string }> = [];
-    for (const a of agents) {
-      if (said.length >= 3) break;
-      const text = await this.lastWords(a);
-      if (text) said.push({ handle: this.handleOf(a), text: clip(oneLine(text), 300) });
+    if (this.closed) return;
+    const seenKeys = new Set<string>();
+    const agents: Agent[] = [];
+    for (const s of group) {
+      if (seenKeys.has(s.key)) continue;
+      seenKeys.add(s.key);
+      const a = this.agentByKey(s.key);
+      if (a) agents.push(a);
     }
-    const looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000) : null;
-    const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
-    const say = told?.say ?? `${agents.length} 个停了：${handles.slice(0, 3).join("、")}。`;
+    if (agents.length === 0) return;
+
+    type BatchEntry = {
+      agent: Agent;
+      handle: string;
+      lastEventId: string;
+      text: string;
+      terminalHash: string;
+      interactionToken: string;
+    };
+
+    const changedEntries: BatchEntry[] = [];
+    for (const a of agents) {
+      const handle = this.handleOf(a);
+      const interactionToken = this.agentInteractionToken(a.key);
+      const { fp: prevFp } = this.activeWakeFingerprint(a.key, interactionToken);
+      const events = await this.recentEvents(a, 20);
+      const lastEventId = events.length > 0 ? events[events.length - 1]!.id : (this.lastWakeEventId.get(a.key) ?? "");
+      let text = "";
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!;
+        if (ev.kind === "assistant_message" && ev.text.trim()) {
+          text = stripMd(ev.text);
+          break;
+        }
+      }
+      if (!text) {
+        try {
+          const r = await this.host.call(a.deviceId, "terminal.read", { agent: a.key, lines: 15 }, 5000);
+          const clean = (r.text ?? "").split("\n").map((l) => l.trimEnd()).filter(Boolean).slice(-6).join("\n");
+          if (clean) text = clip(clean, 300);
+        } catch {
+          /* host offline or unsupported */
+        }
+      }
+      const terminalHash = hashTerminalForWakeFingerprint(text || a.preview || "");
+      if (
+        prevFp &&
+        (this.isExactWakeFingerprintMatch(prevFp, lastEventId, "", terminalHash) ||
+          (NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) && Boolean(lastEventId) && prevFp.lastEventId === lastEventId))
+      ) {
+        continue;
+      }
+      changedEntries.push({ agent: a, handle, lastEventId, text, terminalHash, interactionToken });
+    }
+    if (this.closed) return;
+    if (changedEntries.length === 0) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed unchanged batch stop poll (${agents.length} agents)`,
+      });
+      return;
+    }
+
+    const sortedEntries = [...changedEntries].sort((x, y) => x.agent.key.localeCompare(y.agent.key));
+    const batchKey = `batch:${hashWakeContent(sortedEntries.map((e) => e.agent.key).join(","))}`;
+    const batchInteractionToken = hashWakeContent(
+      sortedEntries.map((e) => `${e.agent.key}:${e.interactionToken}`).join("|"),
+    );
+    const batchStateHash = hashWakeContent(
+      sortedEntries.map((e) => `${e.agent.key}|${e.lastEventId}|${e.terminalHash}`).join("\n"),
+    );
+    const { fp: prevBatchFp } = this.activeWakeFingerprint(batchKey, batchInteractionToken);
+    if (prevBatchFp && prevBatchFp.terminalHash === batchStateHash) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed unchanged batch wake (${sortedEntries.length} agents)`,
+      });
+      return;
+    }
+    if (!this.acquireInFlightWake(batchKey, batchStateHash)) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed concurrent duplicate batch wake (${sortedEntries.length} agents)`,
+      });
+      return;
+    }
+
+    const handles = sortedEntries.map((e) => e.handle);
+    for (const e of sortedEntries) this.lastNotice.set(`${e.agent.key}:done`, this.now());
+    const said: Array<{ handle: string; text: string }> = [];
+    for (const e of sortedEntries) {
+      if (said.length >= 3) break;
+      if (e.text) said.push({ handle: e.handle, text: clip(oneLine(e.text), 300) });
+    }
+    let looked: ParsedWakeWithMemories | null = null;
+    try {
+      looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000) : null;
+    } finally {
+      this.releaseInFlightWake(batchKey, batchStateHash);
+    }
+    if (this.closed) return;
+    if (looked?.verdict === "skip") {
+      for (const e of sortedEntries) {
+        if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
+      }
+      this.event({ kind: "wake", msg: `looked at batch (${sortedEntries.length}): nothing to tell` });
+      return;
+    }
+    const told = looked?.say ? looked : null;
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
-    for (const a of agents) if (this.stillStopped(a.key)) this.reasons.set(a.key, say);
-    await this.emit({
-      kind: "done",
-      title: told && verdict !== "stopped" ? `${agents.length} 个 · ${VERDICT_TITLE[verdict]}` : `${agents.length} 个停了`,
-      body: say,
+    if (told === null && prevBatchFp && NON_PROGRESS_WAKE_VERDICTS.has(prevBatchFp.verdict)) {
+      this.event({ kind: "wake", msg: `suppressed repeat fallback batch notice (${sortedEntries.length} agents)` });
+      return;
+    }
+    const say = told?.say ?? `${sortedEntries.length} 个停了：${handles.slice(0, 3).join("、")}。`;
+    for (const e of sortedEntries) {
+      if (this.stillStopped(e.agent.key)) this.reasons.set(e.agent.key, say);
+    }
+    await this.emit(
+      {
+        kind: "done",
+        targetIdentity: batchKey,
+        title: told && verdict !== "stopped" ? `${sortedEntries.length} 个 · ${VERDICT_TITLE[verdict]}` : `${sortedEntries.length} 个停了`,
+        body: say,
+        verdict,
+        details: told?.details || `停下的：${handles.join("、")}`,
+      },
+      {
+        scopeKey: batchKey,
+        stateFingerprint: batchStateHash,
+      },
+    );
+    this.recordWakeFingerprint(batchKey, {
+      lastEventId: "",
+      wants: "",
+      terminalHash: batchStateHash,
       verdict,
-      details: told?.details || `停下的：${handles.join("、")}`,
+      interactionToken: batchInteractionToken,
     });
+    for (const e of sortedEntries) {
+      if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
+      this.recordWakeFingerprint(e.agent.key, {
+        lastEventId: e.lastEventId,
+        wants: "",
+        terminalHash: e.terminalHash,
+        verdict,
+        interactionToken: e.interactionToken,
+      });
+    }
   }
 
   /** Hourly and daily ceilings on wake-ups; over them the fixed sentence is used. */
@@ -6624,8 +7061,51 @@ export class Assistant {
     return { material, lastEventId, wants, terminalHash };
   }
 
-  private async emit(n: Omit<Notice, "id" | "ts">): Promise<Notice> {
+  private async emit(
+    n: Omit<Notice, "id" | "ts">,
+    dedupOpts?: {
+      scopeKey?: string;
+      stateFingerprint?: string;
+      bypassBackstop?: boolean;
+    },
+  ): Promise<Notice> {
+    const scopeKey =
+      dedupOpts?.scopeKey ??
+      (n.taskId
+        ? `task:${n.taskId}`
+        : n.agent
+          ? `agent:${n.agent}`
+          : n.targetIdentity
+            ? `target:${n.targetIdentity}`
+            : `kind:${n.kind}:${clip(oneLine(n.title), 48)}`);
+    const normalizedTextHash = hashWakeContent(
+      normalizeNoticeTextForDedup(`${n.kind}\0${n.verdict ?? ""}\0${n.title}\0${n.body}\0${n.details ?? ""}`),
+    );
+    const derivedStateFingerprint =
+      dedupOpts?.stateFingerprint ??
+      (n.agent
+        ? `${this.agentInteractionToken(n.agent)}:${this.lastWakeEventId.get(n.agent) ?? ""}:${this.agentByKey(n.agent)?.status ?? ""}:${hashTerminalForWakeFingerprint(this.agentByKey(n.agent)?.preview ?? "")}`
+        : "");
+    const prior = this.lastEmittedNoticeDedup.get(scopeKey);
+    if (
+      !dedupOpts?.bypassBackstop &&
+      prior &&
+      prior.textHash === normalizedTextHash &&
+      prior.stateFingerprint === derivedStateFingerprint
+    ) {
+      this.event({
+        kind: "wake",
+        msg: `suppressed duplicate notice in emit() backstop (${scopeKey})`,
+        data: { scopeKey, agent: n.agent, taskId: n.taskId, noticeId: prior.noticeId },
+      });
+      return { ...n, id: prior.noticeId, ts: this.now() };
+    }
     const notice: Notice = { ...n, id: newId("n"), ts: this.now() };
+    this.recordNoticeDedupEntry(scopeKey, {
+      textHash: normalizedTextHash,
+      stateFingerprint: derivedStateFingerprint,
+      noticeId: notice.id,
+    });
     this.store.putNotice(notice.id, notice.ts, notice);
     this.put({ id: `item-${notice.id}`, ts: notice.ts, role: "notice", text: [notice.body, notice.details].filter(Boolean).join("\n"), notice });
     for (const s of this.sinks) s(notice);
@@ -6651,9 +7131,41 @@ export class Assistant {
     const t = this.now();
     for (const r of [...this.reminders]) {
       if (!r.dueAt || r.dueAt > t) continue;
-      this.cancelReminder(r.id);
-      // A reminder at a time is the person's own sentence: said as it is, nobody looks at anything.
-      void this.emit({ kind: "reminder", title: "提醒", body: `到点了：${clip(r.text, 52)}`, details: r.agent ? `关于 ${this.handleByKey(r.agent)}` : undefined, agent: r.agent });
+      if (this.firingReminderIds.has(r.id)) continue;
+      const occKey = `rem:${r.id}:${r.dueAt}`;
+      if (this.lastEmittedWakeFingerprint.has(occKey)) {
+        // Already fired before a restart/crash — clean up without double-firing.
+        this.cancelReminder(r.id);
+        continue;
+      }
+      this.firingReminderIds.add(r.id);
+      try {
+        const removed = this.cancelReminder(r.id);
+        if (!removed) continue;
+        this.recordWakeFingerprint(occKey, {
+          lastEventId: String(r.dueAt),
+          wants: "",
+          terminalHash: hashWakeContent(normalizeNoticeTextForDedup(r.text)),
+          verdict: "progress",
+          interactionToken: occKey,
+        });
+        // A reminder at a time is the person's own sentence: said as it is, nobody looks at anything.
+        void this.emit(
+          {
+            kind: "reminder",
+            title: "提醒",
+            body: `到点了：${clip(r.text, 52)}`,
+            details: r.agent ? `关于 ${this.handleByKey(r.agent)}` : undefined,
+            agent: r.agent,
+          },
+          {
+            scopeKey: occKey,
+            stateFingerprint: occKey,
+          },
+        );
+      } finally {
+        this.firingReminderIds.delete(r.id);
+      }
     }
     void this.tickCalendarTasks();
     // Deterministic idle Sleep-Time Consolidation (zero LLM tokens, at most once per 6 hours).
@@ -6794,6 +7306,11 @@ export class Assistant {
   ): Promise<void> {
     const titleShort = clip(task.title, 28);
     const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
+    const calFpKey = `cal:${task.id}`;
+    const calendarInteractionToken = (t: WorkspaceTask): string =>
+      t.recurrence
+        ? `cal-rec:${t.title}\0${t.goal ?? ""}\0${t.notes ?? ""}\0${t.sourceUrl ?? ""}`
+        : `cal-once:${fence.dueAt}:${t.title}\0${t.goal ?? ""}\0${t.notes ?? ""}\0${t.sourceUrl ?? ""}`;
     const calSpan = this.telemetryTree.startTrace("calendar", "calendar.trigger", {
       taskId: task.id,
       schedLabel,
@@ -6818,7 +7335,28 @@ export class Assistant {
         const deviceId = targetAgent?.deviceId ?? targetKey.split("/")[0] ?? "";
         if (!targetAgent || !deviceId) {
           const offlineMsg = `定时任务「${task.title}」（${schedLabel}）到点，但目标会话当前离线或不存在，未能自动投递指令。`;
-          await this.emit({ kind: "reminder", taskId: task.id, title: `定时投递未送达 · ${titleShort}`, body: offlineMsg });
+          const snapHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
+          const outHash = hashWakeContent(normalizeNoticeTextForDedup(offlineMsg));
+          const token = calendarInteractionToken(currentCheck.latest);
+          const prevFp = this.activeWakeFingerprint(calFpKey, token).fp;
+          if (!prevFp || prevFp.lastEventId !== snapHash || prevFp.wants !== outHash) {
+            await this.emit(
+              { kind: "reminder", taskId: task.id, title: `定时投递未送达 · ${titleShort}`, body: offlineMsg },
+              { scopeKey: `task:${task.id}`, stateFingerprint: `offline:${targetKey}:${snapHash}` },
+            );
+            this.recordWakeFingerprint(calFpKey, {
+              lastEventId: snapHash,
+              wants: outHash,
+              terminalHash: snapHash,
+              verdict: "paused",
+              interactionToken: token,
+            });
+          } else {
+            this.event({
+              kind: "wake",
+              msg: `suppressed unchanged recurring offline dispatch notice (${task.id})`,
+            });
+          }
           this.appendCalendarTaskResult(fence, offlineMsg, { persistExecutionResult: false });
           dispatchSpan.end("error", new Error("target agent offline"));
           calSpan.end("error", new Error("target agent offline"));
@@ -6831,7 +7369,10 @@ export class Assistant {
           enter: task.scheduledAction.enter !== false,
         });
         const okMsg = `已按时向「${titleOf(targetAgent)}」投递指令：${clip(task.scheduledAction.text, 80)}（${schedLabel}）。`;
-        await this.emit({ kind: "reminder", taskId: task.id, title: `定时指令已送达 · ${titleShort}`, body: okMsg });
+        await this.emit(
+          { kind: "reminder", taskId: task.id, title: `定时指令已送达 · ${titleShort}`, body: okMsg },
+          { scopeKey: `task:${task.id}`, stateFingerprint: `sent:${fence.dueAt}:${targetAgent.key}` },
+        );
         this.appendCalendarTaskResult(fence, okMsg, { persistExecutionResult: true });
         this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
         try {
@@ -6842,7 +7383,11 @@ export class Assistant {
         return;
       } catch (err) {
         const errMsg = `定时任务「${task.title}」投递失败：${(err as Error).message}`;
-        await this.emit({ kind: "reminder", taskId: task.id, title: `定时投递失败 · ${titleShort}`, body: errMsg }).catch(() => {});
+        const snapHash = this.computeCalendarObservedSnapshotHash(task);
+        await this.emit(
+          { kind: "reminder", taskId: task.id, title: `定时投递失败 · ${titleShort}`, body: errMsg },
+          { scopeKey: `task:${task.id}`, stateFingerprint: `err:${snapHash}` },
+        ).catch(() => {});
         this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false });
         dispatchSpan.end("error", err);
         calSpan.end("error", err);
@@ -6852,14 +7397,40 @@ export class Assistant {
 
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
       const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与电脑智能体均未配置，尚未核查。`;
-      if (!this.isCalendarOccurrenceCurrent(fence)) return;
+      const currentCheck = this.isCalendarOccurrenceCurrent(fence);
+      if (!currentCheck) return;
+      const snapHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
+      const outHash = hashWakeContent(normalizeNoticeTextForDedup(fallback));
+      const token = calendarInteractionToken(currentCheck.latest);
+      const prevFp = this.activeWakeFingerprint(calFpKey, token).fp;
+      if (currentCheck.latest.recurrence && prevFp && prevFp.lastEventId === snapHash && prevFp.wants === outHash) {
+        this.event({
+          kind: "wake",
+          msg: `suppressed unchanged no-llm recurring calendar notice (${task.id})`,
+        });
+        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        return;
+      }
       const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
-      await this.emit({
-        kind: "reminder",
-        taskId: task.id,
-        title: `日历任务 · ${titleShort}`,
-        body: splitFallback.body,
-        details: splitFallback.details,
+      await this.emit(
+        {
+          kind: "reminder",
+          taskId: task.id,
+          title: `日历任务 · ${titleShort}`,
+          body: splitFallback.body,
+          details: splitFallback.details,
+        },
+        {
+          scopeKey: `task:${task.id}`,
+          stateFingerprint: currentCheck.latest.recurrence ? `nollm-rec:${snapHash}` : `nollm-once:${fence.dueAt}:${snapHash}`,
+        },
+      );
+      this.recordWakeFingerprint(calFpKey, {
+        lastEventId: snapHash,
+        wants: outHash,
+        terminalHash: snapHash,
+        verdict: "stopped",
+        interactionToken: token,
       });
       this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
       return;
@@ -6912,26 +7483,67 @@ export class Assistant {
       }
       const latestTitleShort = clip(currentCheck.latest.title, 28);
       const rawReply = noEmoji(r.text).trim();
+      const snapshotHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
+      const token = calendarInteractionToken(currentCheck.latest);
       if (!rawReply) {
         const honestEmpty = `日历任务「${currentCheck.latest.title}」已到点触发，但本次模型未返回有效回复，尚未得出核查结论，请手动查看或重试。`;
-        await this.emit({
-          kind: "reminder",
-          taskId: currentCheck.latest.id,
-          title: `日历任务未得出结果 · ${latestTitleShort}`,
-          body: clip(honestEmpty, CALENDAR_NOTICE_BODY_MAX_CHARS),
-        });
+        await this.emit(
+          {
+            kind: "reminder",
+            taskId: currentCheck.latest.id,
+            title: `日历任务未得出结果 · ${latestTitleShort}`,
+            body: clip(honestEmpty, CALENDAR_NOTICE_BODY_MAX_CHARS),
+          },
+          {
+            scopeKey: `task:${currentCheck.latest.id}`,
+            stateFingerprint: currentCheck.latest.recurrence ? `empty-rec:${snapshotHash}` : `empty-once:${fence.dueAt}:${snapshotHash}`,
+          },
+        );
         // Never persist a fabricated all-clear into executionResult on an empty model reply.
         this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
         this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
         return;
       }
+
+      // Deterministic delta gate for periodic calendar patrols: unchanged observed snapshot + unchanged normalized output stays silent.
+      const outputHash = hashWakeContent(normalizeNoticeTextForDedup(rawReply));
+      const prevCalFp = this.activeWakeFingerprint(calFpKey, token).fp;
+      if (prevCalFp && prevCalFp.lastEventId === snapshotHash && prevCalFp.wants === outputHash) {
+        this.event({
+          kind: "wake",
+          msg: `suppressed unchanged periodic calendar patrol notice: ${currentCheck.latest.id} (${latestTitleShort})`,
+          data: { taskId: currentCheck.latest.id, snapshotHash, outputHash },
+        });
+        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        try {
+          this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
+        } catch {
+          // Non-fatal
+        }
+        calSpan.end("ok");
+        return;
+      }
+
       const splitNotice = splitCalendarNoticeBodyAndDetails(rawReply);
-      const emitted = await this.emit({
-        kind: "reminder",
-        taskId: currentCheck.latest.id,
-        title: `日历任务 · ${latestTitleShort}`,
-        body: splitNotice.body,
-        details: splitNotice.details,
+      const emitted = await this.emit(
+        {
+          kind: "reminder",
+          taskId: currentCheck.latest.id,
+          title: `日历任务 · ${latestTitleShort}`,
+          body: splitNotice.body,
+          details: splitNotice.details,
+        },
+        {
+          scopeKey: `task:${currentCheck.latest.id}`,
+          stateFingerprint: currentCheck.latest.recurrence ? `rec:${snapshotHash}` : `once:${fence.dueAt}:${snapshotHash}`,
+        },
+      );
+      this.recordWakeFingerprint(calFpKey, {
+        lastEventId: snapshotHash,
+        wants: outputHash,
+        terminalHash: snapshotHash,
+        verdict: "progress",
+        interactionToken: token,
       });
       const oneOffEval = evaluateOneOffCalendarTriggerCompletion(currentCheck.latest, rawReply);
       this.appendCalendarTaskResult(fence, rawReply, {
