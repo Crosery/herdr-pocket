@@ -857,6 +857,7 @@ a {
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
+  contain: layout paint style;
 }
 
 .status-dot.breathe {
@@ -866,8 +867,32 @@ a {
 /* Save GPU compositor wakeups & battery when window loses focus (hidden tabs already suspend via content-visibility: hidden). */
 html[data-app-focused="false"] *,
 html[data-app-focused="false"] *::before,
-html[data-app-focused="false"] *::after {
+html[data-app-focused="false"] *::after,
+:root[data-window-inactive="true"] *,
+:root[data-window-inactive="true"] *::before,
+:root[data-window-inactive="true"] *::after {
   animation-play-state: paused !important;
+}
+
+/* Linux WebKit2GTK: keep active indicators stepped at low frequency, disable non-critical
+   ambient motion, and detach all animations completely when the window is inactive (#98). */
+html[data-platform="linux-webkit"] .status-dot.breathe {
+  animation: pk-breathe 2.8s steps(4, end) infinite;
+}
+
+html[data-platform="linux-webkit"] .xiaoyang-orb .ring-outer,
+html[data-platform="linux-webkit"] .xiaoyang-orb img,
+html[data-platform="linux-webkit"] .web-ai-dot,
+html[data-platform="linux-webkit"] .usage-vial-wave-front,
+html[data-platform="linux-webkit"] .usage-vial-wave-back,
+html[data-platform="linux-webkit"] .usage-vial-bubble {
+  animation: none !important;
+}
+
+html[data-platform="linux-webkit"][data-window-inactive="true"] *,
+html[data-platform="linux-webkit"][data-window-inactive="true"] *::before,
+html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
+  animation: none !important;
 }
 
 @keyframes pk-breathe {
@@ -2975,7 +3000,11 @@ html[data-app-focused="false"] .update-toast-card,
 :root[data-window-idle="1"] .settings-frame[data-state="open"],
 :root[data-window-idle="1"] .v3-droplet,
 :root[data-window-idle="1"] .v3-chord-hud,
-:root[data-window-idle="1"] .update-toast-card {
+:root[data-window-idle="1"] .update-toast-card,
+:root[data-window-inactive="true"] .settings-frame[data-state="open"],
+:root[data-window-inactive="true"] .v3-droplet,
+:root[data-window-inactive="true"] .v3-chord-hud,
+:root[data-window-inactive="true"] .update-toast-card {
   animation: none !important;
 }
 

@@ -175,6 +175,14 @@ export interface PowerState {
   windowFocused: boolean;
 }
 
+export interface LegacyLinuxWebKitEnvWarning {
+  code: string;
+  envVar: string;
+  detectedValue: string;
+  summary: string;
+  recommendation: string;
+}
+
 /** resource_usage in src-tauri/src/resources.rs. */
 export interface ResourceUsage {
   process: { rssBytes: number; footprintBytes?: number; cpuSeconds: number; wakeups?: number; webviewBytes?: number };
@@ -190,6 +198,7 @@ export interface ResourceUsage {
   browserDataBytes: number;
   windowVisible: boolean;
   warnings: string[];
+  linuxEnvWarnings?: LegacyLinuxWebKitEnvWarning[];
 }
 
 /** config_load / config_set in src-tauri/src/config.rs. */

@@ -1331,6 +1331,11 @@ export const DesktopShell = memo(function DesktopShell({
         isHidden || (focusedOverride !== undefined ? !focusedOverride : !document.hasFocus());
       const isInactive = isHidden || isUnfocused;
       document.documentElement.dataset.appFocused = isInactive ? "false" : "true";
+      if (isInactive) {
+        document.documentElement.dataset.windowInactive = "true";
+      } else {
+        delete document.documentElement.dataset.windowInactive;
+      }
       if (isHidden) {
         document.documentElement.dataset.windowHidden = "1";
       } else {
@@ -1379,7 +1384,8 @@ export const DesktopShell = memo(function DesktopShell({
       if (typeof document === "undefined" || isWindowEffectivelyHidden()) return;
       if (
         document.documentElement.dataset.appFocused === "false" ||
-        document.documentElement.dataset.windowIdle === "1"
+        document.documentElement.dataset.windowIdle === "1" ||
+        document.documentElement.dataset.windowInactive === "true"
       ) {
         syncFocusAttr(true, true);
       }
@@ -1452,6 +1458,7 @@ export const DesktopShell = memo(function DesktopShell({
       if (typeof document !== "undefined") {
         delete document.documentElement.dataset.windowHidden;
         delete document.documentElement.dataset.windowIdle;
+        delete document.documentElement.dataset.windowInactive;
       }
     };
   }, []);

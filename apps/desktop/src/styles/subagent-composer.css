@@ -422,11 +422,12 @@
 }
 
 .swarm-graph-edge.status-working.is-flow {
-  animation: swarmEdgeFlow 1.8s linear infinite;
+  animation: swarmEdgeFlow 1.8s ease-in-out infinite;
 }
 
 @keyframes swarmEdgeFlow {
-  to { stroke-dashoffset: -14; }
+  0%, 100% { opacity: 0.52; }
+  50% { opacity: 1; }
 }
 
 .swarm-graph-edge.is-hot {

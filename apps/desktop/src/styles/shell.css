@@ -180,6 +180,7 @@
   display: inline-grid;
   place-items: center;
   border-radius: 50%;
+  contain: layout paint style;
 }
 
 .v3-spinner::before {
@@ -237,7 +238,22 @@
   will-change: transform;
 }
 
-/* Energy care: no spinning or endless dot pulsing while hidden, blurred, user-idle, or on low power. */
+/* Linux WebKit2GTK low-frequency stepped spinner cadence (Issue #98). */
+html[data-platform="linux-webkit"] .v3-spinner::before {
+  animation: v3-spin 1.6s steps(12, end) infinite;
+  will-change: auto;
+}
+
+html[data-platform="linux-webkit"] .v3-spinner::after {
+  animation: none;
+  opacity: 0.9;
+}
+
+/* Energy care: no spinning or endless dot pulsing while hidden, blurred, inactive, user-idle, or on low power. */
+:root[data-window-inactive="true"] .v3-spinner,
+:root[data-window-inactive="true"] .v3-spinner::before,
+:root[data-window-inactive="true"] .v3-spinner::after,
+:root[data-window-inactive="true"] .v3-ego-dot.working,
 :root[data-idle] .v3-spinner,
 :root[data-calm] .v3-spinner,
 :root[data-blurred] .v3-spinner,
@@ -7845,6 +7861,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   gap: 1.5px;
   height: 10px;
   flex: none;
+  contain: layout paint style;
 }
 
 .v3-asst-status-eq i {
@@ -7877,7 +7894,11 @@ html[data-app-focused="false"] .v3-toolbox-item,
   50% { transform: scaleY(1); opacity: 1; }
 }
 
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle], [data-window-hidden="1"], [data-window-idle="1"]) .v3-asst-status-eq i {
+html[data-platform="linux-webkit"] .v3-asst-status-eq i {
+  animation: v3-asst-eq 1.8s steps(4, end) infinite;
+}
+
+:root:is([data-window-inactive="true"], [data-idle], [data-calm], [data-blurred], [data-user-idle], [data-window-hidden="1"], [data-window-idle="1"]) .v3-asst-status-eq i {
   animation: none;
 }
 

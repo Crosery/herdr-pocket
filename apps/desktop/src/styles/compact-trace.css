@@ -436,6 +436,7 @@
   min-width: 0;
   vertical-align: top;
   color: var(--ctv-shimmer-base);
+  contain: layout paint style;
 }
 
 .ctv-shimmer-root.ctv-ds-summary,
@@ -467,6 +468,7 @@
   overflow: clip;
   pointer-events: none;
   user-select: none;
+  contain: layout paint style;
 }
 
 .ctv-shimmer-sweep {
@@ -488,8 +490,8 @@
     rgba(15, 23, 42, 1) 60%,
     transparent 100%
   );
-  transform: translateX(-100%);
-  animation: ctvShimmerSweep 1.5s steps(48, end) 0.25s infinite;
+  transform: translate3d(-100%, 0, 0);
+  animation: ctvShimmerSweep 1.8s ease-in-out 0.25s infinite;
 }
 
 .ctv-shimmer-hi {
@@ -500,27 +502,27 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: inherit;
-  transform: translateX(100%);
-  animation: ctvShimmerHighlight 1.5s steps(48, end) 0.25s infinite;
+  transform: translate3d(100%, 0, 0);
+  animation: ctvShimmerHighlight 1.8s ease-in-out 0.25s infinite;
 }
 
 @keyframes ctvShimmerSweep {
   0% {
-    transform: translateX(-100%);
+    transform: translate3d(-100%, 0, 0);
   }
   66.6667%,
   100% {
-    transform: translateX(100%);
+    transform: translate3d(100%, 0, 0);
   }
 }
 
 @keyframes ctvShimmerHighlight {
   0% {
-    transform: translateX(100%);
+    transform: translate3d(100%, 0, 0);
   }
   66.6667%,
   100% {
-    transform: translateX(-100%);
+    transform: translate3d(-100%, 0, 0);
   }
 }
 
@@ -530,6 +532,7 @@
   border-radius: 50%;
   background: var(--ctv-faint);
   flex: none;
+  contain: layout paint style;
   animation: ctvLivePulse 1.8s ease-in-out infinite;
 }
 
@@ -730,6 +733,7 @@
   justify-content: center;
   flex: none;
   color: var(--ctv-faint);
+  contain: layout paint style;
 }
 
 .ctv-ds-footer-text {
@@ -987,7 +991,26 @@
   min-width: 0;
 }
 
-/* ── Pause All Trace Animations Under Idle / Hidden / Blur / Reduced Motion ── */
+/* ── Linux WebKit2GTK Low-Frequency & Zero-Shimmer Budget (Issue #98) ── */
+html[data-platform="linux-webkit"] .ctv-shimmer-decor {
+  display: none !important;
+}
+
+html[data-platform="linux-webkit"] .ctv-shimmer-sweep,
+html[data-platform="linux-webkit"] .ctv-shimmer-hi {
+  animation: none !important;
+}
+
+html[data-platform="linux-webkit"] .ctv-ds-row-live-dot {
+  animation: ctvLivePulse 2.4s steps(4, end) infinite;
+}
+
+html[data-platform="linux-webkit"] .ctv-ds-footer.is-live .ctv-ds-footer-ic {
+  animation: ctvPhasePulse 2.6s steps(4, end) infinite;
+}
+
+/* ── Pause All Trace Animations Under Idle / Hidden / Blur / Inactive / Reduced Motion ── */
+:root[data-window-inactive="true"] .ctv-shimmer-decor,
 :root[data-app-focused="false"] .ctv-shimmer-decor,
 :root[data-window-hidden="1"] .ctv-shimmer-decor,
 :root[data-window-idle="1"] .ctv-shimmer-decor,
@@ -1000,6 +1023,11 @@
   display: none !important;
 }
 
+:root[data-window-inactive="true"] .ctv-ds-row-live-dot,
+:root[data-window-inactive="true"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-window-inactive="true"] .ctv-shimmer-sweep,
+:root[data-window-inactive="true"] .ctv-shimmer-hi,
+:root[data-window-inactive="true"] .is-shimmer,
 :root[data-app-focused="false"] .ctv-ds-row-live-dot,
 :root[data-app-focused="false"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-app-focused="false"] .ctv-shimmer-sweep,

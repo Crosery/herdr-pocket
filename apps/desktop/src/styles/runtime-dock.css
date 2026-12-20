@@ -875,6 +875,7 @@
 .rt-todo-ic.spin,
 .inst-btn.port.is-connecting .spin {
   color: var(--accent-text);
+  contain: layout paint style;
   will-change: transform;
   animation: rtPinSpin 900ms linear infinite;
 }
@@ -984,6 +985,7 @@
 
 /* Native-vsync GPU-composited unlimited-FPS vertical roll & spin motion */
 .rt-pin-spin {
+  contain: layout paint style;
   will-change: transform;
   animation: rtPinSpin 900ms linear infinite;
 }
@@ -1040,6 +1042,7 @@
 .rt-pin-bar-progress-fill,
 .rt-pin-progress-fill {
   display: block;
+  contain: layout paint style;
 }
 
 .rt-pin-bar-progress-fill.is-live::after,
@@ -1915,7 +1918,48 @@
   animation-play-state: running !important;
 }
 
-/* Disable infinite runtime-dock animations and release will-change GPU layers when window/tab/pane is hidden. */
+/* Linux WebKit2GTK: disable decorative runtime-dock sheen sweeps and step down spinners (Issue #98). */
+html[data-platform="linux-webkit"] .rt-pin-spin,
+html[data-platform="linux-webkit"] .rt-todo-ic.is-active,
+html[data-platform="linux-webkit"] .rt-todo-ic.spin,
+html[data-platform="linux-webkit"] .inst-btn.port.is-connecting .spin {
+  animation: rtPinSpin 1.4s steps(10, end) infinite;
+  will-change: auto;
+}
+
+html[data-platform="linux-webkit"] .rt-pin-todo-row.is-active::after,
+html[data-platform="linux-webkit"] .rt-todo-row.is-active::after,
+html[data-platform="linux-webkit"] .rt-pin-bar-progress-fill.is-live::after,
+html[data-platform="linux-webkit"] .rt-pin-progress-fill.is-live::after,
+html[data-platform="linux-webkit"] .rt-ic-live-port,
+html[data-platform="linux-webkit"] .rt-ic-live-proc,
+html[data-platform="linux-webkit"] .rt-ic-live-sub,
+html[data-platform="linux-webkit"] .rt-proc-live-dot,
+html[data-platform="linux-webkit"] .inst-dyn-live-dot {
+  animation: none !important;
+  will-change: auto !important;
+}
+
+/* Disable infinite runtime-dock animations and release will-change GPU layers when window/tab/pane is hidden or inactive. */
+:root[data-window-inactive="true"] .rt-radial-spin-layer,
+:root[data-window-inactive="true"] .rt-pin-spin,
+:root[data-window-inactive="true"] .rt-todo-ic.spin,
+:root[data-window-inactive="true"] .rt-todo-ic.is-active,
+:root[data-window-inactive="true"] .rt-pin-pill .spin,
+:root[data-window-inactive="true"] .rt-ic-live-port,
+:root[data-window-inactive="true"] .rt-ic-live-proc,
+:root[data-window-inactive="true"] .rt-ic-live-sub,
+:root[data-window-inactive="true"] .rt-proc-live-dot,
+:root[data-window-inactive="true"] .inst-dyn-live-dot,
+:root[data-window-inactive="true"] .inst-btn.port.is-connecting .spin,
+:root[data-window-inactive="true"] .rt-pin-todo-row.is-active::before,
+:root[data-window-inactive="true"] .rt-pin-todo-row.is-active::after,
+:root[data-window-inactive="true"] .rt-todo-row.is-active::before,
+:root[data-window-inactive="true"] .rt-todo-row.is-active::after,
+:root[data-window-inactive="true"] .rt-pin-bar-progress-fill.is-live::after,
+:root[data-window-inactive="true"] .rt-pin-progress-fill.is-live::after,
+:root[data-window-inactive="true"] .rt-pin-bar-progress-fill.is-indeterminate,
+:root[data-window-inactive="true"] .rt-pin-progress-fill.is-indeterminate,
 :root[data-app-focused="false"] .rt-radial-spin-layer,
 :root[data-app-focused="false"] .rt-pin-spin,
 :root[data-app-focused="false"] .rt-todo-ic.spin,

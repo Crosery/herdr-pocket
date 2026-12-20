@@ -27,7 +27,7 @@ import {
   closeAssistantOnboardingModal,
   shouldAutoOpenDesktopAssistantOnboarding,
 } from "./lib/assistant";
-import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession } from "./lib/bridge";
+import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
 import { initH5Pwa } from "./lib/pwa";
 import {
   fetchIdentityHint,
@@ -402,7 +402,7 @@ function PocketAppShell() {
 
   useEffect(() => {
     const platform = detectPlatform();
-    document.documentElement.setAttribute("data-platform", platform);
+    document.documentElement.setAttribute("data-platform", resolveDocumentPlatformAttr(platform));
     document.documentElement.setAttribute("data-client", isH5Web() ? "h5" : isHarmony() ? "harmony" : "desktop");
     // macOS app: the title bar overlays the window and the traffic lights sit in the sidebar (R36 / N4).
     let offTrafficLights: (() => void) | null = null;
