@@ -399,10 +399,11 @@ pub fn inspect_shell_pty(_shell_pid: u32) -> Option<ShellPtyInfo> {
     None
 }
 
-/// Builds a leading-space shell command used ONLY during explicit user-initiated manual
-/// "Reset Terminal" actions on confirmed bare interactive shells (never on automatic paths
-/// and never while an active TUI owns the foreground). Reseeds legacy shell `shttyinfo`/`otio`
-/// caches so subsequent commands never flip `OPOST` back to 0.
+/// Builds a Ctrl+C-prefixed, leading-space shell command used ONLY during explicit user-initiated
+/// manual "Reset Terminal" actions on confirmed bare interactive shells (never on automatic paths
+/// and never while an active TUI owns the foreground). Leading `\x03` aborts any unsent single-line
+/// or multi-line (`dquote>`) draft cleanly without executing it (after `sanitize` restores `ISIG=1`),
+/// then reseeds legacy shell `shttyinfo`/`otio` caches so subsequent commands never flip `OPOST` to 0.
 pub fn build_manual_shell_tty_reseed_command(fg_argv0: &str) -> Option<&'static str> {
     let base = fg_argv0
         .trim()
@@ -413,9 +414,11 @@ pub fn build_manual_shell_tty_reseed_command(fg_argv0: &str) -> Option<&'static 
         .to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     match stem {
-        "zsh" => Some(" command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r"),
+        "zsh" => Some(
+            "\x03 command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r",
+        ),
         "bash" | "sh" | "dash" | "ksh" | "ash" => {
-            Some(" command stty opost onlcr isig icrnl 2>/dev/null || true\r")
+            Some("\x03 command stty opost onlcr isig icrnl 2>/dev/null || true\r")
         }
         _ => None,
     }
@@ -1302,5 +1305,221 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         unsafe { libc::close(master) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_unix_pty_manual_reseed_aborts_unsent_drafts_without_executing_and_keeps_opost_crlf() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+
+        let reseed = build_manual_shell_tty_reseed_command("/bin/zsh").expect("zsh reseed");
+        assert!(reseed.starts_with('\x03'), "manual reseed must lead with Ctrl+C (\\x03)");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-manual-reseed-draft-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let precious = tmp_dir.join("precious.txt");
+        let sentinel = tmp_dir.join("sentinel_comment");
+        let multi_sentinel = tmp_dir.join("sentinel_dquote");
+        std::fs::write(&precious, "do not delete").unwrap();
+
+        let cases: [(&str, String); 3] = [
+            ("unsent_rm_draft", format!("rm -f {}", precious.display())),
+            ("unsent_comment_draft", format!("touch {} #", sentinel.display())),
+            (
+                "unsent_dquote_multiline_draft",
+                format!("echo \"unclosed\rtouch {}", multi_sentinel.display()),
+            ),
+        ];
+
+        for (label, draft) in cases {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let slave_path = PathBuf::from(
+                unsafe { std::ffi::CStr::from_ptr(libc::ttyname(slave)) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let s_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            let s_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            let s_err = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+            unsafe { libc::close(slave) };
+
+            let drain = |dur: Duration| -> Vec<u8> {
+                let mut out = Vec::new();
+                let deadline = Instant::now() + dur;
+                let mut buf = [0u8; 4096];
+                while Instant::now() < deadline {
+                    let mut pfd = libc::pollfd {
+                        fd: master,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut pfd, 1, 30) } > 0 && (pfd.revents & libc::POLLIN) != 0
+                    {
+                        let n = unsafe {
+                            libc::read(master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                        };
+                        if n > 0 {
+                            out.extend_from_slice(&buf[..n as usize]);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out
+            };
+            let read_tio = || -> libc::termios {
+                let cpath = CString::new(slave_path.as_os_str().as_bytes()).unwrap();
+                let fd = unsafe {
+                    libc::open(
+                        cpath.as_ptr(),
+                        libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                assert!(fd >= 0);
+                let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+                assert_eq!(unsafe { libc::tcgetattr(fd, &mut tio) }, 0);
+                unsafe { libc::close(fd) };
+                tio
+            };
+
+            let mut child = unsafe {
+                Command::new("/bin/zsh")
+                    .args(["-i", "-f"])
+                    .stdin(s_in)
+                    .stdout(s_out)
+                    .stderr(s_err)
+                    .pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    })
+                    .spawn()
+                    .expect("spawn zsh -i -f")
+            };
+            let shell_pid = child.id();
+            let _ = drain(Duration::from_millis(350));
+
+            // Leak OPOST=0 & ISIG=0 via raw child aborted by Ctrl+C
+            let raw_cmd = b"python3 -c \"import tty,os; tty.setraw(0); os.write(1,b'DRF_RAW'); os.read(0,1); os._exit(130)\"\r";
+            unsafe {
+                libc::write(master, raw_cmd.as_ptr().cast::<libc::c_void>(), raw_cmd.len());
+            }
+            assert!(drain(Duration::from_millis(500)).windows(7).any(|w| w == b"DRF_RAW"));
+            let ctrl_c = [0x03u8];
+            unsafe {
+                libc::write(master, ctrl_c.as_ptr().cast::<libc::c_void>(), ctrl_c.len());
+            }
+            let _ = drain(Duration::from_millis(400));
+            assert_eq!(read_tio().c_oflag & libc::OPOST, 0, "{label}: raw exit must leak OPOST=0");
+
+            // Type unsent draft into the prompt (without final Enter)
+            unsafe {
+                libc::write(master, draft.as_ptr().cast::<libc::c_void>(), draft.len());
+            }
+            let _ = drain(Duration::from_millis(250));
+
+            // Run sanitize (restores ISIG=1 + OPOST=1) then manual reseed command (\x03 + stty + ttyctl -f)
+            assert!(matches!(
+                sanitize_pty_termios_for_shell_pid(shell_pid),
+                TermiosSanitizeResult::Restored {
+                    opost_fixed: true,
+                    isig_fixed: true,
+                    ..
+                }
+            ));
+            assert!(is_shell_foreground_pgrp_live(shell_pid));
+            unsafe {
+                libc::write(master, reseed.as_ptr().cast::<libc::c_void>(), 1);
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            unsafe {
+                libc::write(
+                    master,
+                    reseed[1..].as_ptr().cast::<libc::c_void>(),
+                    reseed.len() - 1,
+                );
+            }
+            let _ = drain(Duration::from_millis(450));
+
+            assert!(
+                precious.exists(),
+                "{label}: unsent rm -f draft MUST NOT execute — precious file was deleted!"
+            );
+            assert!(
+                !sentinel.exists(),
+                "{label}: unsent touch # draft MUST NOT execute — sentinel file was created!"
+            );
+            assert!(
+                !multi_sentinel.exists(),
+                "{label}: unsent dquote> draft MUST NOT execute — multi sentinel was created!"
+            );
+
+            // Verify ttyctl -f froze healthy termios and TWO consecutive printf commands keep CRLF + OPOST=1
+            for (idx, cmd, expected) in [
+                (
+                    1,
+                    b"printf 'DRF_A1\\nDRF_B1\\n'\r".as_slice(),
+                    b"DRF_A1\r\nDRF_B1\r\n".as_slice(),
+                ),
+                (
+                    2,
+                    b"printf 'DRF_A2\\nDRF_B2\\n'\r".as_slice(),
+                    b"DRF_A2\r\nDRF_B2\r\n".as_slice(),
+                ),
+            ] {
+                unsafe {
+                    libc::write(master, cmd.as_ptr().cast::<libc::c_void>(), cmd.len());
+                }
+                let out = drain(Duration::from_millis(450));
+                let tio = read_tio();
+                assert!(
+                    out.windows(expected.len()).any(|w| w == expected),
+                    "{label}: command #{idx} must emit CRLF, got: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+                assert_ne!(
+                    tio.c_oflag & libc::OPOST,
+                    0,
+                    "{label}: OPOST must remain 1 after command #{idx}"
+                );
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            unsafe { libc::close(master) };
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

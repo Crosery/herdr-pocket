@@ -447,16 +447,17 @@ export function buildZshTtyctlEnv(
 }
 
 /**
- * Leading-space shell command used ONLY on explicit user-initiated "Reset Terminal" actions
- * for confirmed bare interactive shells (never on automatic paths).
+ * Ctrl+C-prefixed, leading-space shell command used ONLY on explicit user-initiated "Reset Terminal"
+ * actions for confirmed bare interactive shells (never on automatic paths). The leading `\x03`
+ * cleanly aborts any unsent single-line or multi-line (`dquote>`) draft without executing it.
  */
 export function buildManualShellTtyReseedCommand(shellProgram: string): string | null {
   const stem = launcherName(shellProgram).replace(/^-+/, "").toLowerCase();
   if (stem === "zsh") {
-    return " command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r";
+    return "\x03 command stty opost onlcr isig icrnl 2>/dev/null; ttyctl -f 2>/dev/null || true\r";
   }
   if (stem === "bash" || stem === "sh" || stem === "dash" || stem === "ksh" || stem === "ash") {
-    return " command stty opost onlcr isig icrnl 2>/dev/null || true\r";
+    return "\x03 command stty opost onlcr isig icrnl 2>/dev/null || true\r";
   }
   return null;
 }

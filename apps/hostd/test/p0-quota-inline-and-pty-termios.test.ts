@@ -22,6 +22,7 @@ import {
 } from "../src/hc.ts";
 import { Host } from "../src/host.ts";
 import {
+  buildManualShellTtyReseedCommand,
   buildZshTtyctlEnv,
   detectTuiToShellTransition,
   prepareZshTtyctlZdotdir,
@@ -1026,6 +1027,111 @@ describe("P0 Bug B2: hostd ptyTermios transition detection & real Unix PTY recov
       assert.equal(res.helper_ok, true, "custom $ZDOTDIR/.zshenv source \"$ZDOTDIR/helper.zsh\" must load");
       assert.equal(res.zd_restored, true, "ZDOTDIR must be restored to user custom dir");
       assert.equal(res.rc_seen, true, "user .zshrc must observe user custom ZDOTDIR");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P0-R2-1: buildManualShellTtyReseedCommand leads with Ctrl+C (\\x03) so unsent rm/touch/dquote drafts NEVER execute while OPOST=1 + CRLF sticks across 2 commands", {
+    skip: (process.platform === "win32" || !existsSync("/bin/zsh")) && "Unix /bin/zsh only",
+  }, () => {
+    const reseed = buildManualShellTtyReseedCommand("/bin/zsh");
+    assert.ok(reseed && reseed.startsWith("\x03"), "manual reseed must lead with \\x03");
+    assert.ok(buildManualShellTtyReseedCommand("/bin/bash")?.startsWith("\x03"));
+    assert.equal(buildManualShellTtyReseedCommand("/usr/bin/fish"), null);
+
+    try {
+      execFileSync("python3", ["--version"], { stdio: "ignore" });
+    } catch {
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "hp-manual-reseed-draft-"));
+    try {
+      const precious = join(dir, "precious.txt");
+      const sentinel = join(dir, "sentinel_comment");
+      const multiSentinel = join(dir, "sentinel_dquote");
+      writeFileSync(precious, "keep me");
+
+      const probeScript = [
+        "import fcntl, json, os, pty, select, subprocess, sys, termios, time",
+        "reseed = sys.argv[1]",
+        "drafts = json.loads(sys.argv[2])",
+        "results = []",
+        "for label, draft in drafts:",
+        "    m, s = pty.openpty()",
+        "    slave_name = os.ttyname(s)",
+        "    def setup():",
+        "        os.setsid()",
+        "        fcntl.ioctl(0, termios.TIOCSCTTY, 0)",
+        "    proc = subprocess.Popen(['/bin/zsh', '-i', '-f'], stdin=s, stdout=s, stderr=s, preexec_fn=setup, close_fds=True)",
+        "    os.close(s)",
+        "    def drain(dur=0.4):",
+        "        end = time.monotonic() + dur",
+        "        out = bytearray()",
+        "        while time.monotonic() < end:",
+        "            r, _, _ = select.select([m], [], [], 0.03)",
+        "            if r:",
+        "                try:",
+        "                    chunk = os.read(m, 4096)",
+        "                    if not chunk: break",
+        "                    out.extend(chunk)",
+        "                except OSError: break",
+        "        return bytes(out)",
+        "    drain(0.35)",
+        "    os.write(m, b'python3 -c \"import tty,os; tty.setraw(0); os.write(1,b\\'R\\'); os.read(0,1); os._exit(130)\"\\r')",
+        "    drain(0.45)",
+        "    os.write(m, b'\\x03')",
+        "    drain(0.35)",
+        "    os.write(m, draft.encode())",
+        "    drain(0.25)",
+        "    fd = os.open(slave_name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)",
+        "    tio = termios.tcgetattr(fd)",
+        "    tio[0] |= termios.ICRNL",
+        "    tio[1] |= (termios.OPOST | termios.ONLCR)",
+        "    tio[3] |= termios.ISIG",
+        "    termios.tcsetattr(fd, termios.TCSANOW, tio)",
+        "    os.write(m, reseed[:1].encode())",
+        "    time.sleep(0.035)",
+        "    os.write(m, reseed[1:].encode())",
+        "    drain(0.45)",
+        "    os.write(m, b\"printf 'M1_A\\\\nM1_B\\\\n'\\r\")",
+        "    o1 = drain(0.4)",
+        "    opost1 = bool(termios.tcgetattr(fd)[1] & termios.OPOST)",
+        "    os.write(m, b\"printf 'M2_A\\\\nM2_B\\\\n'\\r\")",
+        "    o2 = drain(0.4)",
+        "    opost2 = bool(termios.tcgetattr(fd)[1] & termios.OPOST)",
+        "    os.close(fd)",
+        "    proc.kill(); proc.wait(); os.close(m)",
+        "    results.append({'label': label, 'cmd1_crlf': b'M1_A\\r\\nM1_B\\r\\n' in o1, 'opost1': opost1, 'cmd2_crlf': b'M2_A\\r\\nM2_B\\r\\n' in o2, 'opost2': opost2})",
+        "print(json.dumps(results))",
+      ].join("\n");
+
+      const drafts = [
+        ["rm_draft", `rm -f ${precious}`],
+        ["touch_comment_draft", `touch ${sentinel} #`],
+        ["dquote_multiline_draft", `echo "unclosed\rtouch ${multiSentinel}`],
+      ];
+      const out = execFileSync("python3", ["-c", probeScript, reseed, JSON.stringify(drafts)], {
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      const results = JSON.parse(out.trim()) as Array<{
+        label: string;
+        cmd1_crlf: boolean;
+        opost1: boolean;
+        cmd2_crlf: boolean;
+        opost2: boolean;
+      }>;
+      assert.equal(existsSync(precious), true, "precious file MUST survive unsent rm -f draft");
+      assert.equal(existsSync(sentinel), false, "sentinel MUST NOT be created from unsent touch # draft");
+      assert.equal(existsSync(multiSentinel), false, "multiSentinel MUST NOT be created from unsent dquote> draft");
+      for (const r of results) {
+        assert.equal(r.cmd1_crlf, true, `${r.label}: command #1 must emit CRLF`);
+        assert.equal(r.opost1, true, `${r.label}: OPOST must stay 1 after command #1`);
+        assert.equal(r.cmd2_crlf, true, `${r.label}: command #2 must emit CRLF`);
+        assert.equal(r.opost2, true, `${r.label}: OPOST must stay 1 after command #2`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

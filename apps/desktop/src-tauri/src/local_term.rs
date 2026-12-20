@@ -2903,7 +2903,10 @@ pub async fn local_term_sanitize_shell_termios(
         let mut shell_reseeded = false;
         // Explicit user-initiated "Reset Terminal" ONLY (automatic path strictly injects 0 bytes):
         // reseed legacy pre-upgrade shells without `ttyctl -f` so ZLE's cached `shttyinfo` never
-        // flips `OPOST` back to 0 on the next command.
+        // flips `OPOST` back to 0 on the next command. Send leading `\x03` first (after `ISIG=1`
+        // is restored) with a brief settle window so any unsent prompt draft or `dquote>` continuation
+        // is cleanly aborted without executing and without kernel `TCIFLUSH` dropping the reseed line.
+        const MANUAL_RESEED_INTR_SETTLE_MS: u64 = 35;
         if allow_manual_reseed
             && matches!(
                 res,
@@ -2914,20 +2917,30 @@ pub async fn local_term_sanitize_shell_termios(
             if let Some(reseed_cmd) =
                 crate::pty_termios::build_manual_shell_tty_reseed_command(fg_argv0)
             {
-                if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid) {
+                let write_to_target = |bytes: &[u8]| -> bool {
                     if let Ok(s) = client.state.lock() {
                         if let Some(att) = s.attachments.by_id.values().find(|a| a.terminal == target)
                         {
-                            if s.write_frame(att.channel, KIND_DATA, reseed_cmd.as_bytes()).is_ok()
-                            {
-                                shell_reseeded = true;
-                            }
+                            return s.write_frame(att.channel, KIND_DATA, bytes).is_ok();
                         } else if let Some(pre) = s.preattached.get(&target) {
-                            if s.write_frame(pre.channel, KIND_DATA, reseed_cmd.as_bytes()).is_ok()
+                            return s.write_frame(pre.channel, KIND_DATA, bytes).is_ok();
+                        }
+                    }
+                    false
+                };
+                if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid) {
+                    let raw = reseed_cmd.as_bytes();
+                    if raw.first() == Some(&0x03) {
+                        if write_to_target(&raw[..1]) {
+                            thread::sleep(Duration::from_millis(MANUAL_RESEED_INTR_SETTLE_MS));
+                            if crate::pty_termios::is_shell_foreground_pgrp_live(root_pid)
+                                && write_to_target(&raw[1..])
                             {
                                 shell_reseeded = true;
                             }
                         }
+                    } else if write_to_target(raw) {
+                        shell_reseeded = true;
                     }
                 }
             }
