@@ -59,6 +59,7 @@ import {
   getRewindCapabilityInfo,
   isAntigravityHarness,
   isQuestionToolName,
+  isQuotaOrRateLimitErrorText,
   isKnownAgentHarness,
   parseAgentKey,
   resolveHcSenderAgentKey,
@@ -103,6 +104,7 @@ import {
   HcAdapter,
   endsInPanel,
   demotedFinishedStatus,
+  detectScreenInlineQuotaError,
   detectScreenInteraction,
   hasIdleComposerScreen,
   isFalseAntigravityWorkingState,
@@ -112,6 +114,7 @@ import {
   isFalseBlockedState,
   type AppNames,
   type HcTerminal,
+  type ScreenInlineQuotaError,
 } from "./hc.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
@@ -838,6 +841,8 @@ export class Host {
   private foregroundTurnActiveByAgent = new Map<string, { sessionKey: string; openToolCallIds: Set<string> }>();
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
+  /** Screen-verified active inline quota / rate-limit / credits error bound to its CAS raw state signature. */
+  private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineQuotaError }>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
   private liveQuestionToolByAgent = new Map<string, { callId: string; detectedAt: number; prompt?: string }>();
   /** Tracks last observed raw `hc` status transition per agent so agents that transition to `idle` get scanned for Ask menus. */
@@ -1964,6 +1969,7 @@ export class Host {
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
       this.activeInteractionByAgent.size ||
+      this.inlineQuotaErrorByAgent.size ||
       this.liveQuestionToolByAgent.size ||
       this.lastRawStatusByAgent.size ||
       this.scannedIdleSigByAgent.size ||
@@ -1993,6 +1999,9 @@ export class Host {
       }
       for (const k of [...this.activeInteractionByAgent.keys()]) {
         if (!liveKeys.has(k)) this.activeInteractionByAgent.delete(k);
+      }
+      for (const k of [...this.inlineQuotaErrorByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.inlineQuotaErrorByAgent.delete(k);
       }
       for (const k of [...this.liveQuestionToolByAgent.keys()]) {
         if (!liveKeys.has(k)) this.liveQuestionToolByAgent.delete(k);
@@ -2068,6 +2077,7 @@ export class Host {
           }
         }
         this.activeInteractionByAgent.delete(next.key);
+        this.inlineQuotaErrorByAgent.delete(next.key);
         this.liveQuestionToolByAgent.delete(next.key);
         if (next.status !== "working") {
           return {
@@ -2092,6 +2102,32 @@ export class Host {
         });
       }
       const rawSig = this.rawHcSig(next.localId, next);
+
+      // Priority 0: Screen-verified inline quota / rate-limit / credits error breaks working deadlocks immediately.
+      const inlineQuotaErr = this.inlineQuotaErrorByAgent.get(next.key);
+      if (inlineQuotaErr) {
+        if (inlineQuotaErr.rawSig === rawSig) {
+          this.falseReviewBlockedByAgent.delete(next.key);
+          this.falseWorkingByAgent.delete(next.key);
+          this.activeInteractionByAgent.delete(next.key);
+          this.liveQuestionToolByAgent.delete(next.key);
+          this.foregroundTurnActiveByAgent.delete(next.key);
+          next = {
+            ...next,
+            status: "blocked",
+            errored: true,
+            statusKind: undefined,
+            statusNote: inlineQuotaErr.error.statusNote,
+            interaction: undefined,
+          };
+          return next;
+        }
+        this.inlineQuotaErrorByAgent.delete(next.key);
+      }
+      if (next.errored) {
+        this.foregroundTurnActiveByAgent.delete(next.key);
+        this.falseWorkingByAgent.delete(next.key);
+      }
 
       // Priority 1: Screen-verified active interaction strictly overrides demotion and promotes working/idle Ask menus.
       const activeInter = this.activeInteractionByAgent.get(next.key);
@@ -2335,14 +2371,31 @@ export class Host {
         this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       }
       if (this.todoFor(agent)?.observe(ev)) this.publish();
+      const isLocalNonTurnSlash =
+        ev.kind === "user_message" &&
+        /^\/(?:credits|usage|status|help|model|models|clear|new|reset|login|auth|cost|theme|plan|billing|upgrade)\b/i.test(
+          (ev.text ?? "").trim(),
+        );
+      const isSystemErrorEvent =
+        ev.kind === "system" &&
+        (ev.subtype === "error" ||
+          ev.subtype === "quota" ||
+          ev.subtype === "rate_limit" ||
+          isQuotaOrRateLimitErrorText(ev.text));
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
-        ev.kind === "user_message" ||
+        (ev.kind === "user_message" && !isLocalNonTurnSlash) ||
         ev.kind === "reasoning" ||
         ev.kind === "tool_call" ||
         ev.kind === "tool_result" ||
         (ev.kind === "assistant_message" && ev.partial === true);
-      if (isForegroundWorkEvent) {
+      if (isSystemErrorEvent) {
+        const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key);
+        this.bumpForegroundGen(agent.key);
+        if (clearedFg) {
+          this.scheduleInteractionRescan(150);
+        }
+      } else if (isForegroundWorkEvent) {
         this.bumpForegroundGen(agent.key);
         let entry = this.foregroundTurnActiveByAgent.get(agent.key);
         if (!entry || entry.sessionKey !== sessionKey) {
@@ -2356,7 +2409,8 @@ export class Host {
         }
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
         const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
-        if (clearedFalseWorking || clearedFalseBlock) {
+        const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(agent.key);
+        if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
           this.publish();
           this.scheduleInteractionRescan(300);
         }
@@ -4930,9 +4984,17 @@ export class Host {
         this.falseReviewBlockedByAgent.has(a.key) ||
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
+        this.inlineQuotaErrorByAgent.has(a.key) ||
         this.liveQuestionToolByAgent.has(a.key)
       ) {
         return true;
+      }
+      // Scan newly finished `"done"` turns once per rawSig so inline quota/rate-limit errors
+      // emitted right before a CLI returns to prompt are never missed.
+      if (a.status === "done") {
+        const sig = this.rawHcSig(a.localId, a);
+        const prev = this.scannedIdleSigByAgent.get(a.key);
+        if (!prev || prev.sig !== sig) return true;
       }
       // H2: skip idle subscribed terminals unless they had recent input or an unscanned recent transition.
       if (a.status === "idle") {
@@ -4999,18 +5061,61 @@ export class Host {
           const rawStatusNote = HcAdapter.note(rawTerm);
           const rawErrored = HcAdapter.errored(rawTerm);
 
+          // Priority 0: Inline quota / rate-limit / credits error directly on live screen.
+          // Unconditionally breaks `foregroundTurnActiveByAgent` deadlocks when a quota abort skips `turn_end`.
+          const inlineQuotaErr = detectScreenInlineQuotaError(text, { harness: rawHarness });
+          if (inlineQuotaErr) {
+            if (scanStaleByForeground) {
+              this.scheduleInteractionRescan(300);
+            } else {
+              if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
+              if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+              if (this.falseWorkingByAgent.delete(a.key)) changed = true;
+              this.falseWorkingNotedByAgent.delete(a.key);
+              if (this.activeInteractionByAgent.delete(a.key)) changed = true;
+              if (this.liveQuestionToolByAgent.delete(a.key)) changed = true;
+              if (this.subscreenByAgent.delete(a.key)) changed = true;
+              const prevQuota = this.inlineQuotaErrorByAgent.get(a.key);
+              if (
+                !prevQuota ||
+                prevQuota.rawSig !== beforeRawSig ||
+                prevQuota.error.statusNote !== inlineQuotaErr.statusNote ||
+                prevQuota.error.kind !== inlineQuotaErr.kind
+              ) {
+                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
+                changed = true;
+                this.note(
+                  "warn",
+                  "hc.inline_quota_error",
+                  `detected inline ${inlineQuotaErr.kind} error on ${a.localId} (${rawHarness}): ${inlineQuotaErr.statusNote}`,
+                  { agent: a.key, harness: rawHarness, kind: inlineQuotaErr.kind },
+                );
+              }
+            }
+            if (rawStatus === "idle" || rawStatus === "done") {
+              this.scannedIdleSigByAgent.set(a.key, { sig: beforeRawSig, settled: true, at: Date.now() });
+            }
+            return;
+          }
+          if (this.inlineQuotaErrorByAgent.delete(a.key)) {
+            changed = true;
+          }
+          if (rawErrored) {
+            this.foregroundTurnActiveByAgent.delete(a.key);
+          }
+
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
           const detected = rawErrored
             ? null
             : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind });
           const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
-          if (rawStatus === "idle") {
+          if (rawStatus === "idle" || rawStatus === "done") {
             this.scannedIdleSigByAgent.set(a.key, {
               sig: beforeRawSig,
-              settled: screenSettled,
+              settled: rawStatus === "done" ? true : screenSettled,
               at: Date.now(),
             });
-            if (!screenSettled && !a.sessionKey && (a.turn ?? 0) === 0) {
+            if (rawStatus === "idle" && !screenSettled && !a.sessionKey && (a.turn ?? 0) === 0) {
               this.scheduleInteractionRescan(550);
             }
           }

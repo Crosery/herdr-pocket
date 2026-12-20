@@ -331,10 +331,11 @@ registerMobileSessionResetCleanup((agentKey) => {
  * instances stuck on `status: "working"` long after `turn_end` was recorded in the transcript.
  */
 export function isMobileAgentEffectivelyWorking(
-  agent: Pick<Agent, "key" | "status" | "statusSince">,
+  agent: Pick<Agent, "key" | "status" | "statusSince" | "errored">,
   eventsOverride?: readonly ConvEvent[],
   now = Date.now(),
 ): boolean {
+  if (agent.errored) return false;
   if (agent.status !== "working") return false;
   const events = eventsOverride ?? getMobileSessionEvents(agent.key);
   if (!events || !events.length) return true;
@@ -345,6 +346,7 @@ export function isMobileAgentEffectivelyWorking(
     pendingList.some((p) => p.state !== "failed" && now - p.ts < RECENT_OUTGOING_MS);
   return !isStaleWorkingAfterTurnEnd({
     status: agent.status,
+    errored: agent.errored,
     statusSince: agent.statusSince,
     events,
     now,

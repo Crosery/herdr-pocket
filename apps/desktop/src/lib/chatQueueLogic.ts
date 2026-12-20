@@ -46,6 +46,7 @@ export interface OutgoingSendLike {
 }
 
 export interface AgentTurnBusyContext {
+  errored?: boolean;
   statusSince?: number;
   events?: readonly ConvEvent[];
   now?: number;
@@ -60,12 +61,14 @@ export function isAgentTurnBusy(
   rows: readonly ChatRow[],
   ctx?: AgentTurnBusyContext,
 ): boolean {
+  if (ctx?.errored) return false;
   const now = ctx?.now ?? Date.now();
   if (status === "working") {
     if (
       ctx?.events &&
       isStaleWorkingAfterTurnEnd({
         status,
+        errored: ctx.errored,
         statusSince: ctx.statusSince,
         events: ctx.events,
         now,

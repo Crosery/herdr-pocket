@@ -30,6 +30,7 @@ mod notifications;
 mod perm_companion;
 mod perms;
 mod portal_bridge;
+pub mod pty_termios;
 pub mod qos;
 mod redact;
 mod relaylog;
@@ -1410,6 +1411,7 @@ pub fn run() {
             local_term::local_term_kill,
             local_term::local_term_keys,
             local_term::local_term_interrupt,
+            local_term::local_term_sanitize_shell_termios,
             local_term::local_herdr_doc_get,
             local_term::local_herdr_doc_set,
             local_term::local_term_read_image,

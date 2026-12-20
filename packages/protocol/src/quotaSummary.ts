@@ -818,6 +818,8 @@ const ANTIGRAVITY_SOURCE_RE = /^(?:agy|antigravity)(?:$|[/:_-])/i;
 const ANTIGRAVITY_PROVIDER_RE = /(?:^|[-_/:])(?:agy|antigravity)(?:$|[-_/:])/i;
 const ANTIGRAVITY_SECONDARY_TOKEN_RE = /(?:^|[^a-z0-9])(?:claude|gpt|anthropic|openai|3p|third[\s_-]?party)(?:$|[^a-z0-9])/i;
 const GEMINI_LABEL_RE = /\bgemini\b/i;
+const ANTIGRAVITY_PRIMARY_LABEL_RE =
+  /\b(?:gemini|google\s*ai\s*(?:ultra|pro)|google|antigravity|agy|ultra|argon|neon|carbon|hydrogen)\b/i;
 
 function isStalePostResetExhaustedBar(
   remainPct: number,
@@ -881,7 +883,7 @@ function isLegacySecondaryAntigravityBar(
       return true;
     }
   }
-  if (isAgySourceOrOrigin && !GEMINI_LABEL_RE.test(label)) {
+  if (isAgySourceOrOrigin && !ANTIGRAVITY_PRIMARY_LABEL_RE.test(label)) {
     return true;
   }
   return false;

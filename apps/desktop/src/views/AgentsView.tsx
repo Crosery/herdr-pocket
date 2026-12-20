@@ -1,5 +1,7 @@
 import { canInterruptFocused } from "../lib/interactionScope";
 import { isSplitMotionActive } from "../shell/splitMotion";
+import { openSettingsFrame } from "../shell/shellStore";
+import { ChatAgentErrorCard } from "../components/ChatAgentErrorCard";
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
@@ -2538,11 +2540,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
   const hasOpenQuestionTool = Boolean(openQuestionCall);
   const shouldPollAskChoices =
-    agent.status === "blocked" ||
-    agent.interaction?.kind === "question" ||
-    agent.interaction?.kind === "permission" ||
-    agent.interaction?.kind === "auth" ||
-    (agent.status === "working" && hasOpenQuestionTool);
+    !agent.errored &&
+    (agent.status === "blocked" ||
+      agent.interaction?.kind === "question" ||
+      agent.interaction?.kind === "permission" ||
+      agent.interaction?.kind === "auth" ||
+      (agent.status === "working" && hasOpenQuestionTool));
   const askDismissed = Boolean(
     dismissedAskCallId &&
       (openQuestionCall ? dismissedAskCallId === openQuestionCall.callId : dismissedAskCallId === "__dismissed__"),
@@ -2640,7 +2643,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const choices = useMemo(() => (activeMode === "chat" && choiceLines.length ? parseChoices(choiceLines) : []), [activeMode, choiceLines]);
   const questionDeck = useMemo(
     () =>
-      activeMode === "chat" && !activeSub
+      activeMode === "chat" && !activeSub && !agent.errored
         ? buildAskQuestionDeck({
             events: displayedEvents,
             choiceLines,
@@ -2655,6 +2658,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [
       activeMode,
       activeSub,
+      agent.errored,
       agent.interaction,
       agent.status,
       choiceLines,
@@ -2687,12 +2691,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const isTurnBusy = useMemo(
     () =>
       isAgentTurnBusy(agent.status, foldedRows, {
+        errored: Boolean(agent.errored),
         statusSince: agent.statusSince,
         events: displayedEvents,
         now: nowTick,
         hasRecentOutgoing,
       }),
-    [agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
+    [agent.errored, agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
   useEffect(() => {
     if (activeMode !== "chat" || !visible || agent.status !== "working" || outgoing.length > 0 || sending) return;
@@ -6672,6 +6677,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 className="t3-working-elapsed mono"
               />
             </div>
+          ) : agent.errored ? (
+            <ChatAgentErrorCard
+              statusNote={agent.statusNote}
+              onRetry={() => submitComposerRef.current("继续")}
+              onOpenTerminal={() => selectMode("term")}
+              onOpenQuotas={() => openSettingsFrame("quotas")}
+            />
           ) : hasSending || reconciled.awaitingReply ? (
             <div className="t3-working-row" role="status" aria-live="polite">
               <span className="act-spin" aria-hidden />
