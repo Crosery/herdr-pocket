@@ -3123,9 +3123,14 @@ html[data-app-focused="false"] .asst-think-media-video,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-grok-head,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-grok-gaze,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-grok-blink,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-core,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-text {
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-core {
   animation-play-state: paused;
+}
+
+:root:is([data-app-focused="false"], [data-window-hidden="1"], [data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-text {
+  animation: none !important;
+  opacity: 1 !important;
+  color: var(--muted) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

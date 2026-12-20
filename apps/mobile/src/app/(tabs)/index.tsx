@@ -1837,6 +1837,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
     return (thinking ?? "").trim().slice(0, 48);
   }, [thinking, timeline.entries]);
 
+  const trimmedThinkingPreview = latestThinkingPreview.trim().slice(0, 48);
   const summary = useMemo(
     () =>
       timeline.toolCount > 0
@@ -1847,9 +1848,13 @@ const AssistantExecChain = memo(function AssistantExecChain({
             totalCount: timeline.toolCount,
           })
         : isTurnActive
-          ? `正在深度思考与规划 · ${latestThinkingPreview.slice(0, 48)}`
-          : `已完成深度思考 · ${latestThinkingPreview.slice(0, 48)}`,
-    [busyLabel, isTurnActive, latestThinkingPreview, timeline.runningToolTitle, timeline.toolCount, timeline.toolLabels],
+          ? trimmedThinkingPreview
+            ? `思考中… · ${trimmedThinkingPreview}`
+            : "思考中…"
+          : trimmedThinkingPreview
+            ? `思考过程 · ${trimmedThinkingPreview}`
+            : "思考过程",
+    [busyLabel, isTurnActive, timeline.runningToolTitle, timeline.toolCount, timeline.toolLabels, trimmedThinkingPreview],
   );
 
   if (timeline.entries.length === 0) return null;
@@ -1942,7 +1947,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
                         fontFamily: isRunningThinking ? fonts.bodySemi : fonts.body,
                       }}
                     >
-                      {entry.preview ? `${entry.title} · ${entry.preview}` : entry.title}
+                      {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
                   </Pressable>
                   {isExpanded && entry.fullText ? (

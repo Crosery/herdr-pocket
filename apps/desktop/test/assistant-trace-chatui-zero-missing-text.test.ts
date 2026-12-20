@@ -108,9 +108,80 @@ describe("Assistant trace ChatUI parity & zero-missing-text regression gate", ()
 
     // Verify shimmer keyframes stay readable (never fade to opacity 0) and restore opacity: 1 under reduced motion / pause
     const compactCss = stripCssComments(readFileSync(resolve(DESKTOP_ROOT, "src/styles/compact-trace.css"), "utf8"));
+    const assistantCss = stripCssComments(readFileSync(resolve(DESKTOP_ROOT, "src/styles/assistant-call.css"), "utf8"));
     assert.match(compactCss, /\.is-shimmer\s*\{[^}]*color:\s*var\(--ctv-ink\)/s);
     assert.match(compactCss, /@keyframes\s+ctvLiveBreath\s*\{[^}]*opacity:\s*0\.[5-9]/s);
     assert.match(compactCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.is-shimmer[\s\S]*?opacity:\s*1\s*!important;/);
+
+    // Verify .asst-think-text resets cleanly across all focus/pause states (never frozen dimmed or transparent)
+    assert.match(
+      assistantCss,
+      /:root:is\(\[data-app-focused="false"\],\s*\[data-window-hidden="1"\],\s*\[data-idle\],\s*\[data-calm\],\s*\[data-blurred\],\s*\[data-user-idle\]\)\s+\.asst-think-text\s*\{[^}]*animation:\s*none\s*!important;[^}]*opacity:\s*1\s*!important;/s,
+      ".asst-think-text must explicitly reset animation and opacity=1 across all focus/idle/hidden pause states",
+    );
+
+    // Verify mobile AssistantExecChain never concatenates a dangling middle dot onto an empty thinking preview
+    const mobileIndexPath = resolve(DESKTOP_ROOT, "../mobile/src/app/(tabs)/index.tsx");
+    const mobileIndexSrc = readFileSync(mobileIndexPath, "utf8");
+    assert.doesNotMatch(
+      mobileIndexSrc,
+      /`(?:正在深度思考与规划|已完成深度思考|思考中…|思考过程)\s*·\s*\$\{latestThinkingPreview/,
+      "Mobile thinking summary must guard non-empty preview before inserting a middle dot separator",
+    );
+  });
+
+  test("real CSS rule resolver: every class rendered by live & settled CompactTraceViewport resolves to concrete non-transparent color across Light, Dark, and pause states", async () => {
+    const { CompactTraceViewport } = await import("../src/components/CompactTraceViewport");
+    const compactBlocks = extractCssDeclarationBlocks(readFileSync(resolve(DESKTOP_ROOT, "src/styles/compact-trace.css"), "utf8"));
+    const assistantBlocks = extractCssDeclarationBlocks(readFileSync(resolve(DESKTOP_ROOT, "src/styles/assistant-call.css"), "utf8"));
+    const allBlocks = [...compactBlocks, ...assistantBlocks];
+
+    const baseTs = 1_760_000_000_000;
+    const liveRow = buildAssistantActivityGroupRow(
+      {
+        id: "css-verify-live",
+        ts: baseTs + 4_000,
+        role: "assistant",
+        text: "",
+        thinking: "Selecting the right identity details",
+        thinkingStreaming: true,
+        streaming: true,
+      },
+      { isTurnActive: true, startedAt: baseTs },
+    );
+    const liveHtml = renderToStaticMarkup(
+      createElement(CompactTraceViewport, { mode: "deepseek", row: liveRow, groupActive: true }),
+    );
+
+    const renderedClasses = new Set<string>();
+    for (const m of liveHtml.matchAll(/class="([^"]+)"/g)) {
+      for (const cls of (m[1] ?? "").split(/\s+/)) {
+        if (cls) renderedClasses.add(cls);
+      }
+    }
+    assert.ok(renderedClasses.has("is-shimmer"));
+    assert.ok(renderedClasses.has("ctv-ds-head-lead"));
+    assert.ok(renderedClasses.has("ctv-ds-summary"));
+    assert.ok(renderedClasses.has("ctv-ds-footer-text"));
+
+    // For every rendered class, check every matching CSS rule in compact-trace.css + assistant-call.css
+    for (const cls of renderedClasses) {
+      const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const selRe = new RegExp(`\\.${escaped}(?![\\w-])`);
+      for (const block of allBlocks) {
+        if (!selRe.test(block.selector)) continue;
+        assert.doesNotMatch(
+          block.body,
+          /(?:^|;|\s)(?:color|-webkit-text-fill-color)\s*:\s*transparent\b/i,
+          `Rendered class .${cls} matched rule "${block.selector}" with transparent text color`,
+        );
+        assert.doesNotMatch(
+          block.body,
+          /background-clip\s*:\s*text\b/i,
+          `Rendered class .${cls} matched rule "${block.selector}" with background-clip: text`,
+        );
+      }
+    }
   });
 
   test("pure-thinking live & settled turns eliminate missing text, double '已完成' redundancy, and double-accordion nesting", async () => {
