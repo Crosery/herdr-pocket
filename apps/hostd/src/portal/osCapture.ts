@@ -4,11 +4,13 @@ import { connect as connectSocket, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import { performance } from "node:perf_hooks";
-import type {
-  HostPortalCapabilities,
-  PortalDisplaySession,
-  PortalInputAction,
-  RemoteWindowInfo,
+import {
+  PORTAL_LINUX_WAYLAND_INSTALL_CMD,
+  PORTAL_LINUX_X11_INSTALL_CMD,
+  type HostPortalCapabilities,
+  type PortalDisplaySession,
+  type PortalInputAction,
+  type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { sniffJpegDimensions } from "../jpeg.ts";
@@ -358,6 +360,150 @@ export function detectPortalSession(deps: OsCaptureDeps = {}): {
   return { platform: plat, sessionType: "headless", desktopEnv: desktop || undefined, env, ...(wslg ? { isWslg: true } : {}) };
 }
 
+/** Host install command suggested for Linux X11 remote input support. */
+export const LINUX_X11_INSTALL_INPUT_CMD = PORTAL_LINUX_X11_INSTALL_CMD;
+/** Host install command suggested for Linux Wayland remote input support. */
+export const LINUX_WAYLAND_INSTALL_INPUT_CMD = PORTAL_LINUX_WAYLAND_INSTALL_CMD;
+/** Actionable error returned when Linux X11 input is attempted without `xdotool`. */
+export const LINUX_X11_INPUT_UNAVAILABLE_REASON =
+  `Linux X11 缺少输入注入工具 xdotool，当前仅支持查看画面。请在宿主机安装：${LINUX_X11_INSTALL_INPUT_CMD}`;
+/** Actionable error returned when Linux Wayland input is attempted without `ydotool`. */
+export const LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON =
+  `Linux Wayland 缺少输入注入工具 ydotool（需运行 ydotoold），当前仅支持查看画面。请在宿主机安装：${LINUX_WAYLAND_INSTALL_INPUT_CMD}`;
+/** Actionable error returned when OS input is attempted on a headless Linux host. */
+export const LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON =
+  "当前 Linux 无图形会话（Headless），不支持系统窗口键鼠输入注入";
+
+const XDOTOOL_INPUT_TIMEOUT_MS = 3_000; // Matches existing xdotool one-shot command deadline.
+const YDOTOOL_POINTER_TIMEOUT_MS = 1_500; // Matches X11 one-shot mouse operation deadline.
+const YDOTOOL_TEXT_TIMEOUT_MS = 3_000; // Matches xdotool/osascript text injection deadline.
+const YDOTOOL_DOUBLE_CLICK_DELAY_MS = 60; // Matches X11 DOUBLE_CLICK_DELAY spacing.
+const YDOTOOL_WHEEL_STEP_DIVISOR = 40; // Converts pixel wheel deltas to discrete evdev scroll steps.
+const YDOTOOL_WHEEL_MAX_STEPS = 12; // Caps single wheel event burst sent to ydotoold.
+
+/** Linux evdev `input-event-codes.h` keycodes supported by `ydotool key`. */
+const YDOTOOL_KEYCODES: Readonly<Record<string, number>> = {
+  Escape: 1,
+  "1": 2,
+  "2": 3,
+  "3": 4,
+  "4": 5,
+  "5": 6,
+  "6": 7,
+  "7": 8,
+  "8": 9,
+  "9": 10,
+  "0": 11,
+  "-": 12,
+  "=": 13,
+  Backspace: 14,
+  Tab: 15,
+  q: 16,
+  w: 17,
+  e: 18,
+  r: 19,
+  t: 20,
+  y: 21,
+  u: 22,
+  i: 23,
+  o: 24,
+  p: 25,
+  "[": 26,
+  "]": 27,
+  Enter: 28,
+  Control: 29,
+  a: 30,
+  s: 31,
+  d: 32,
+  f: 33,
+  g: 34,
+  h: 35,
+  j: 36,
+  k: 37,
+  l: 38,
+  ";": 39,
+  "'": 40,
+  "`": 41,
+  Shift: 42,
+  "\\": 43,
+  z: 44,
+  x: 45,
+  c: 46,
+  v: 47,
+  b: 48,
+  n: 49,
+  m: 50,
+  ",": 51,
+  ".": 52,
+  "/": 53,
+  Alt: 56,
+  " ": 57,
+  CapsLock: 58,
+  F1: 59,
+  F2: 60,
+  F3: 61,
+  F4: 62,
+  F5: 63,
+  F6: 64,
+  F7: 65,
+  F8: 66,
+  F9: 67,
+  F10: 68,
+  F11: 87,
+  F12: 88,
+  Home: 102,
+  ArrowUp: 103,
+  PageUp: 104,
+  ArrowLeft: 105,
+  ArrowRight: 106,
+  End: 107,
+  ArrowDown: 108,
+  PageDown: 109,
+  Insert: 110,
+  Delete: 111,
+  Meta: 125,
+};
+
+const YDOTOOL_MODIFIER_KEYCODES: Readonly<Record<string, number>> = {
+  ctrl: 29,
+  shift: 42,
+  alt: 56,
+  meta: 125,
+};
+
+function resolveYdotoolKeycode(key: string): number | undefined {
+  if (Object.hasOwn(YDOTOOL_KEYCODES, key)) return YDOTOOL_KEYCODES[key];
+  if (key.length === 1) {
+    const lower = key.toLowerCase();
+    if (Object.hasOwn(YDOTOOL_KEYCODES, lower)) return YDOTOOL_KEYCODES[lower];
+  }
+  return undefined;
+}
+
+export interface PortalToolCheck {
+  name: string;
+  installed: boolean;
+  role: "input" | "capture" | "window-list";
+  sessions: readonly ("x11" | "wayland")[];
+  note: string;
+}
+
+export interface PortalDependencyReport {
+  platform: NodeJS.Platform;
+  sessionType: PortalDisplaySession;
+  desktopEnv?: string;
+  display?: string;
+  waylandDisplay?: string;
+  isWsl: boolean;
+  isXWayland: boolean;
+  ok: boolean;
+  capabilities: HostPortalCapabilities;
+  tools: PortalToolCheck[];
+  missingInputTools: string[];
+  missingCaptureTools: string[];
+  recommendations: string[];
+}
+
 export function computeCapabilities(opts: {
   deps?: OsCaptureDeps;
   hasCdpBrowser: boolean;
@@ -406,7 +552,8 @@ export function computeCapabilities(opts: {
       hasCmd("ffmpeg") ||
       hasCmd("scrot") ||
       (hasCmd("xwd") && (hasCmd("convert") || hasCmd("ffmpeg")));
-    const canInput = hasCmd("xdotool") || hasCmd("xte");
+    // Only declare input capability when `xdotool` is actually installed (aligns 100% with applyInput).
+    const canInput = hasCmd("xdotool");
     if (!canCapWin) {
       notes.push(
         wsl
@@ -414,7 +561,7 @@ export function computeCapabilities(opts: {
           : "安装 maim、imagemagick(import) 或 ffmpeg 后支持 X11 窗口抓屏",
       );
     }
-    if (!canInput) notes.push("安装 xdotool 后支持 X11 远控鼠标与键盘输入");
+    if (!canInput) notes.push(`安装 xdotool 后支持 X11 远控鼠标与键盘输入（${LINUX_X11_INSTALL_INPUT_CMD}）`);
     return {
       platform: info.platform,
       sessionType: info.sessionType,
@@ -425,6 +572,12 @@ export function computeCapabilities(opts: {
       canInjectInput: canInput,
       hasCdpBrowser: opts.hasCdpBrowser,
       directPort: opts.directPort ?? null,
+      ...(!canInput
+        ? {
+            inputUnavailableReason: LINUX_X11_INPUT_UNAVAILABLE_REASON,
+            inputInstallCommand: LINUX_X11_INSTALL_INPUT_CMD,
+          }
+        : {}),
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -432,9 +585,10 @@ export function computeCapabilities(opts: {
   if (info.sessionType === "wayland-wlroots") {
     const canList = hasCmd("hyprctl") || hasCmd("swaymsg") || (Boolean(info.env.DISPLAY) && (hasCmd("wmctrl") || hasCmd("xdotool")));
     const canCap = hasCmd("grim");
-    const canInput = hasCmd("ydotool") || hasCmd("wlrctl") || (Boolean(info.env.DISPLAY) && hasCmd("xdotool"));
+    // Only declare input capability when a supported injector (`ydotool` or XWayland `xdotool`) is installed.
+    const canInput = hasCmd("ydotool") || (Boolean(info.env.DISPLAY) && hasCmd("xdotool"));
     if (!canCap) notes.push("安装 grim 后支持 Sway/Hyprland 窗口与桌面抓屏");
-    if (!canInput) notes.push("安装 ydotool 或 wlrctl 后支持 Wayland wlroots 远程鼠标键盘输入");
+    if (!canInput) notes.push(`安装 ydotool（与 ydotoold）后支持 Wayland wlroots 远程鼠标键盘输入（${LINUX_WAYLAND_INSTALL_INPUT_CMD}）`);
     return {
       platform: info.platform,
       sessionType: info.sessionType,
@@ -445,6 +599,12 @@ export function computeCapabilities(opts: {
       canInjectInput: canInput,
       hasCdpBrowser: opts.hasCdpBrowser,
       directPort: opts.directPort ?? null,
+      ...(!canInput
+        ? {
+            inputUnavailableReason: LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON,
+            inputInstallCommand: LINUX_WAYLAND_INSTALL_INPUT_CMD,
+          }
+        : {}),
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -454,7 +614,7 @@ export function computeCapabilities(opts: {
     const canCap = hasCmd("spectacle") || hasCmd("grim") || (Boolean(info.env.DISPLAY) && (hasCmd("maim") || hasCmd("import")));
     const canInput = hasCmd("ydotool") || (Boolean(info.env.DISPLAY) && hasCmd("xdotool"));
     if (!canCap) notes.push("安装 spectacle 后支持 KDE Wayland 抓屏");
-    if (!canInput) notes.push("安装 ydotool (与 ydotoold) 后支持 KDE Wayland 原生输入");
+    if (!canInput) notes.push(`安装 ydotool (与 ydotoold) 后支持 KDE Wayland 原生输入（${LINUX_WAYLAND_INSTALL_INPUT_CMD}）`);
     return {
       platform: info.platform,
       sessionType: info.sessionType,
@@ -465,6 +625,12 @@ export function computeCapabilities(opts: {
       canInjectInput: canInput,
       hasCdpBrowser: opts.hasCdpBrowser,
       directPort: opts.directPort ?? null,
+      ...(!canInput
+        ? {
+            inputUnavailableReason: LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON,
+            inputInstallCommand: LINUX_WAYLAND_INSTALL_INPUT_CMD,
+          }
+        : {}),
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -474,7 +640,7 @@ export function computeCapabilities(opts: {
     const canCap = hasCmd("gnome-screenshot") || (Boolean(info.env.DISPLAY) && (hasCmd("maim") || hasCmd("import") || hasCmd("ffmpeg")));
     const canInput = hasCmd("ydotool") || (Boolean(info.env.DISPLAY) && hasCmd("xdotool"));
     if (!canCap) notes.push("安装 gnome-screenshot 或 XWayland 抓屏工具 (maim/import) 后支持 GNOME Wayland 抓屏");
-    if (!canInput) notes.push("安装 ydotool (与 ydotoold) 后支持 GNOME Wayland 原生输入");
+    if (!canInput) notes.push(`安装 ydotool (与 ydotoold) 后支持 GNOME Wayland 原生输入（${LINUX_WAYLAND_INSTALL_INPUT_CMD}）`);
     return {
       platform: info.platform,
       sessionType: info.sessionType,
@@ -485,6 +651,12 @@ export function computeCapabilities(opts: {
       canInjectInput: canInput,
       hasCdpBrowser: opts.hasCdpBrowser,
       directPort: opts.directPort ?? null,
+      ...(!canInput
+        ? {
+            inputUnavailableReason: LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON,
+            inputInstallCommand: LINUX_WAYLAND_INSTALL_INPUT_CMD,
+          }
+        : {}),
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -503,6 +675,12 @@ export function computeCapabilities(opts: {
       canInjectInput: canInput,
       hasCdpBrowser: opts.hasCdpBrowser,
       directPort: opts.directPort ?? null,
+      ...(!canInput
+        ? {
+            inputUnavailableReason: LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON,
+            inputInstallCommand: LINUX_WAYLAND_INSTALL_INPUT_CMD,
+          }
+        : {}),
       notes,
     };
   }
@@ -521,7 +699,122 @@ export function computeCapabilities(opts: {
     canInjectInput: false,
     hasCdpBrowser: opts.hasCdpBrowser,
     directPort: opts.directPort ?? null,
+    inputUnavailableReason: LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON,
     notes,
+  };
+}
+
+/** Alias / convenience helper for probing portal capabilities directly from `OsCaptureDeps`. */
+export function detectPortalCapabilities(
+  input: OsCaptureDeps | { deps?: OsCaptureDeps; hasCdpBrowser?: boolean; directPort?: number | null } = {},
+): HostPortalCapabilities {
+  if ("hasCdpBrowser" in input || "deps" in input || "directPort" in input) {
+    const opts = input as { deps?: OsCaptureDeps; hasCdpBrowser?: boolean; directPort?: number | null };
+    return computeCapabilities({
+      deps: opts.deps,
+      hasCdpBrowser: opts.hasCdpBrowser ?? false,
+      directPort: opts.directPort ?? null,
+    });
+  }
+  return computeCapabilities({ deps: input as OsCaptureDeps, hasCdpBrowser: false, directPort: null });
+}
+
+/**
+ * Inspects Linux X11/Wayland (or macOS/Win32) remote desktop capture & input dependencies
+ * for `hrp portal doctor` / `hrp doctor` diagnostics.
+ */
+export function diagnosePortalDependencies(deps: OsCaptureDeps = {}): PortalDependencyReport {
+  const info = detectPortalSession(deps);
+  const pathExists = deps.pathExists ?? existsSync;
+  const hasCmd = (c: string) => (deps.hasCmd ?? ((cmd) => defaultHasCmd(cmd, info.env)))(c);
+  const isWsl = info.platform === "linux" && isWslEnv(info.env, pathExists);
+  const capabilities = computeCapabilities({ deps, hasCdpBrowser: false, directPort: null });
+
+  const toolSpecs: Array<{
+    name: string;
+    role: PortalToolCheck["role"];
+    sessions: readonly ("x11" | "wayland")[];
+    note: string;
+  }> = [
+    { name: "xdotool", role: "input", sessions: ["x11"], note: "X11 鼠标/键盘输入注入与窗口查询（必需）" },
+    { name: "wmctrl", role: "window-list", sessions: ["x11"], note: "X11 窗口列表枚举" },
+    { name: "maim", role: "capture", sessions: ["x11"], note: "X11 高速窗口/屏幕抓屏（推荐）" },
+    { name: "import", role: "capture", sessions: ["x11"], note: "ImageMagick X11 抓屏备选" },
+    { name: "ffmpeg", role: "capture", sessions: ["x11"], note: "X11 x11grab 连续采集备选" },
+    { name: "ydotool", role: "input", sessions: ["wayland"], note: "Wayland 原生鼠标/键盘输入注入（需运行 ydotoold）" },
+    { name: "wlrctl", role: "input", sessions: ["wayland"], note: "wlroots 辅助工具（当前远控输入请优先安装 ydotool）" },
+    { name: "grim", role: "capture", sessions: ["wayland"], note: "Wayland wlroots (Sway/Hyprland) 抓屏" },
+  ];
+
+  const tools: PortalToolCheck[] =
+    info.platform === "linux"
+      ? toolSpecs.map((spec) => ({
+          ...spec,
+          installed: hasCmd(spec.name),
+        }))
+      : [];
+
+  const missingInputTools: string[] = [];
+  const missingCaptureTools: string[] = [];
+  const recommendations: string[] = [];
+
+  if (info.sessionType === "x11") {
+    if (!capabilities.canInjectInput) {
+      missingInputTools.push("xdotool");
+      recommendations.push(`缺少 X11 输入注入组件 xdotool：${LINUX_X11_INSTALL_INPUT_CMD}`);
+    }
+    if (!capabilities.canCaptureWindow) {
+      missingCaptureTools.push("maim", "import", "ffmpeg");
+      recommendations.push("缺少 X11 抓屏组件：sudo apt install -y maim ffmpeg imagemagick");
+    }
+    if (!capabilities.canListWindows) {
+      recommendations.push("缺少 X11 窗口列表组件：sudo apt install -y wmctrl xdotool");
+    }
+  } else if (info.sessionType.startsWith("wayland")) {
+    if (!capabilities.canInjectInput) {
+      missingInputTools.push("ydotool");
+      recommendations.push(`缺少 Wayland 输入注入组件 ydotool：${LINUX_WAYLAND_INSTALL_INPUT_CMD}（并启动 ydotoold 服务）`);
+    }
+    if (!capabilities.canCaptureWindow) {
+      if (info.sessionType === "wayland-wlroots") {
+        missingCaptureTools.push("grim");
+        recommendations.push("缺少 Wayland wlroots 抓屏组件：sudo apt install -y grim");
+      } else if (info.sessionType === "wayland-kde") {
+        missingCaptureTools.push("spectacle");
+        recommendations.push("缺少 KDE Wayland 抓屏组件：sudo apt install -y kde-spectacle");
+      } else if (info.sessionType === "wayland-gnome") {
+        missingCaptureTools.push("gnome-screenshot");
+        recommendations.push("缺少 GNOME Wayland 抓屏组件：sudo apt install -y gnome-screenshot");
+      } else {
+        missingCaptureTools.push("grim");
+        recommendations.push("缺少 Wayland 抓屏组件：sudo apt install -y grim");
+      }
+    }
+  } else if (info.sessionType === "headless") {
+    recommendations.push("当前为无图形会话（Headless），系统窗口抓屏与输入不可用；可使用内置远端浏览器与文件传输。");
+  }
+
+  const ok =
+    info.sessionType === "macos" || info.sessionType === "win32"
+      ? true
+      : info.sessionType === "headless"
+        ? false
+        : capabilities.canCaptureScreen && capabilities.canInjectInput;
+
+  return {
+    platform: info.platform,
+    sessionType: info.sessionType,
+    ...(info.desktopEnv ? { desktopEnv: info.desktopEnv } : {}),
+    ...(info.env.DISPLAY ? { display: info.env.DISPLAY } : {}),
+    ...(info.env.WAYLAND_DISPLAY ? { waylandDisplay: info.env.WAYLAND_DISPLAY } : {}),
+    isWsl,
+    isXWayland: Boolean(info.isXWayland),
+    ok,
+    capabilities,
+    tools,
+    missingInputTools,
+    missingCaptureTools,
+    recommendations,
   };
 }
 
@@ -4017,9 +4310,14 @@ export class OsCaptureDriver {
 
     // Linux X11 & Wayland
     if (info.sessionType === "x11" || (info.env.DISPLAY && this.hasCmd("xdotool", info.env) && !this.hasCmd("ydotool", info.env))) {
-      if (!this.hasCmd("xdotool", info.env) || !x11) return;
+      if (!this.hasCmd("xdotool", info.env)) {
+        throw new Error(LINUX_X11_INPUT_UNAVAILABLE_REASON);
+      }
+      if (!x11) {
+        throw new Error("Linux X11 输入通道尚未就绪，请检查宿主机 DISPLAY 配置后重试");
+      }
       await x11.input.send(info.env, windowId, input, target?.bounds,
-        (args) => this.exec("xdotool", args, 3000, info.env),
+        (args) => this.exec("xdotool", args, XDOTOOL_INPUT_TIMEOUT_MS, info.env),
         () => {
           // The script's readiness query can straddle a logout or display replacement.
           this.refreshDisplay();
@@ -4029,16 +4327,111 @@ export class OsCaptureDriver {
     }
 
     if (this.hasCmd("ydotool", info.env)) {
-      if (input.type === "pointer") {
-        const { x, y } = absPoint(input.nx, input.ny);
-        await this.exec("ydotool", ["mousemove", "--absolute", "-x", String(x), "-y", String(y)], 1500, info.env).catch(() => {});
-        if (input.action === "click" || input.action === "up") {
-          const btnHex = input.button === "right" ? "0xC1" : "0xC0";
-          await this.exec("ydotool", ["click", btnHex], 1500, info.env).catch(() => {});
-        }
-      } else if (input.type === "text") {
-        await this.exec("ydotool", ["type", input.text], 3000, info.env).catch(() => {});
-      }
+      await this.applyWaylandYdotoolInput(info.env, input, absPoint);
+      return;
     }
+
+    if (info.sessionType.startsWith("wayland")) {
+      throw new Error(LINUX_WAYLAND_INPUT_UNAVAILABLE_REASON);
+    }
+
+    throw new Error(LINUX_HEADLESS_INPUT_UNAVAILABLE_REASON);
+  }
+
+  private async runYdotool(args: string[], timeoutMs: number, env: NodeJS.ProcessEnv): Promise<void> {
+    const res = await this.exec("ydotool", args, timeoutMs, env);
+    if (res.code !== 0) {
+      const detail = res.stderr.trim() || `exit code ${String(res.code)}`;
+      throw new Error(`Linux Wayland ydotool 输入失败（请确认 ydotoold 服务已启动且当前用户有权限）：${detail}`);
+    }
+  }
+
+  private async applyWaylandYdotoolInput(
+    env: NodeJS.ProcessEnv,
+    input: PortalInputAction,
+    absPoint: (nx: number, ny: number) => { x: number; y: number },
+  ): Promise<void> {
+    if (input.type === "pointer") {
+      const { x, y } = absPoint(input.nx, input.ny);
+      await this.runYdotool(["mousemove", "--absolute", "-x", String(x), "-y", String(y)], YDOTOOL_POINTER_TIMEOUT_MS, env);
+      const btnIndex = input.button === "right" ? 1 : input.button === "middle" ? 2 : 0;
+      if (input.action === "move" || input.action === "drag") {
+        return;
+      }
+      if (input.action === "down") {
+        await this.runYdotool(["click", `0x${(0x40 + btnIndex).toString(16).toUpperCase()}`], YDOTOOL_POINTER_TIMEOUT_MS, env);
+        return;
+      }
+      if (input.action === "up") {
+        await this.runYdotool(["click", `0x${(0x80 + btnIndex).toString(16).toUpperCase()}`], YDOTOOL_POINTER_TIMEOUT_MS, env);
+        return;
+      }
+      if (input.action === "click") {
+        await this.runYdotool(["click", `0x${(0xC0 + btnIndex).toString(16).toUpperCase()}`], YDOTOOL_POINTER_TIMEOUT_MS, env);
+        return;
+      }
+      if (input.action === "dblclick") {
+        await this.runYdotool(
+          ["click", "--repeat", "2", "--next-delay", String(YDOTOOL_DOUBLE_CLICK_DELAY_MS), `0x${(0xC0 + btnIndex).toString(16).toUpperCase()}`],
+          YDOTOOL_POINTER_TIMEOUT_MS,
+          env,
+        );
+        return;
+      }
+      throw new Error(`Linux Wayland (ydotool) 暂不支持指针动作：${String(input.action)}`);
+    }
+
+    if (input.type === "wheel") {
+      const { x, y } = absPoint(input.nx, input.ny);
+      await this.runYdotool(["mousemove", "--absolute", "-x", String(x), "-y", String(y)], YDOTOOL_POINTER_TIMEOUT_MS, env);
+      const scaleWheel = (delta: number) => {
+        if (!Number.isFinite(delta) || delta === 0) return 0;
+        const steps = Math.min(YDOTOOL_WHEEL_MAX_STEPS, Math.max(1, Math.round(Math.abs(delta) / YDOTOOL_WHEEL_STEP_DIVISOR)));
+        // Linux evdev REL_WHEEL uses positive = scroll up, whereas DOM deltaY > 0 means scroll down.
+        return delta > 0 ? -steps : steps;
+      };
+      const wy = scaleWheel(input.deltaY);
+      const wx = scaleWheel(input.deltaX);
+      if (wx !== 0 || wy !== 0) {
+        await this.runYdotool(["mousemove", "--wheel", "-x", String(wx), "-y", String(wy)], YDOTOOL_POINTER_TIMEOUT_MS, env);
+      }
+      return;
+    }
+
+    if (input.type === "text") {
+      await this.runYdotool(["type", "--", input.text], YDOTOOL_TEXT_TIMEOUT_MS, env);
+      return;
+    }
+
+    if (input.type === "key") {
+      const mainCode = resolveYdotoolKeycode(input.key);
+      if (mainCode === undefined) {
+        throw new Error(`Linux Wayland (ydotool) 暂不支持按键：${input.key}`);
+      }
+      const modCodes: number[] = [];
+      for (const mod of input.modifiers ?? []) {
+        const mc = YDOTOOL_MODIFIER_KEYCODES[mod];
+        if (mc === undefined) {
+          throw new Error(`Linux Wayland (ydotool) 暂不支持修饰键：${mod}`);
+        }
+        if (!modCodes.includes(mc)) modCodes.push(mc);
+      }
+      const seq: string[] = [];
+      if (input.action === "down") {
+        for (const mc of modCodes) seq.push(`${mc}:1`);
+        seq.push(`${mainCode}:1`);
+      } else if (input.action === "up") {
+        seq.push(`${mainCode}:0`);
+        for (const mc of [...modCodes].reverse()) seq.push(`${mc}:0`);
+      } else {
+        for (const mc of modCodes) seq.push(`${mc}:1`);
+        seq.push(`${mainCode}:1`, `${mainCode}:0`);
+        for (const mc of [...modCodes].reverse()) seq.push(`${mc}:0`);
+      }
+      await this.runYdotool(["key", ...seq], YDOTOOL_TEXT_TIMEOUT_MS, env);
+      return;
+    }
+
+    throw new Error(`Linux Wayland (ydotool) 暂不支持输入类型：${input.type}`);
   }
 }

@@ -78,8 +78,11 @@ import {
   isMobileStreamableMediaPath,
   isMobileVideoPath,
   resolveMobileDirectMediaStreamUrl,
+  resolveMobileMediaStreamSource,
   shouldAutoLoadMobileMediaViaRelay,
+  type MobileMediaStreamSource,
 } from "../lib/videoAttachments";
+import { loadToken } from "../lib/auth";
 import { friendlyError } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -1336,6 +1339,7 @@ export function MobileFileViewerModal({
   const [binaryParseErr, setBinaryParseErr] = useState<string | null>(null);
   const [mediaMeta, setMediaMeta] = useState<{
     streamUrl: string | null;
+    streamSource: MobileMediaStreamSource;
     size: number;
     mime: string;
     cacheKey: string;
@@ -1410,6 +1414,7 @@ export function MobileFileViewerModal({
     async (
       meta: {
         streamUrl: string | null;
+        streamSource: MobileMediaStreamSource;
         size: number;
         mime: string;
         cacheKey: string;
@@ -1569,30 +1574,42 @@ export function MobileFileViewerModal({
           if (ctrl.signal.aborted) return;
 
           const ep = getDirectEndpoint(agent.deviceId);
-          const streamUrl = await resolveMobileDirectMediaStreamUrl({
+          const relayServer = useSettings.getState().server;
+          const relayToken = await loadToken();
+          if (ctrl.signal.aborted) return;
+
+          const resolvedStream = await resolveMobileMediaStreamSource({
             endpoint: ep,
             ticket,
+            server: relayServer,
+            token: relayToken,
+            deviceId: agent.deviceId,
+            agent: agent.key,
+            path: targetPath,
             prefix: DIRECT_PORTAL_FS_PREFIX,
-            timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
+            directTimeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
             signal: ctrl.signal,
             onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
           });
           if (ctrl.signal.aborted) return;
 
-          const resolvedMime = inferMobileMediaMime(targetPath, ticket.mime);
-          const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, ticket.size);
+          const streamUrl = resolvedStream.streamUrl;
+          const resolvedSize = resolvedStream.size ?? ticket.size;
+          const resolvedMime = inferMobileMediaMime(targetPath, resolvedStream.mime || ticket.mime);
+          const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, resolvedSize);
           const hasNativeCache = Boolean(
             PocketNative?.writeMediaCacheChunk &&
               PocketNative?.commitMediaCacheFile &&
               PocketNative?.openCachedMediaFile,
           );
           const alreadyCached = Boolean(
-            hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, ticket.size),
+            hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, resolvedSize),
           );
 
           const meta = {
             streamUrl,
-            size: ticket.size,
+            streamSource: resolvedStream.source,
+            size: resolvedSize,
             mime: resolvedMime,
             cacheKey,
             fileName: targetName,
@@ -1607,7 +1624,7 @@ export function MobileFileViewerModal({
               streamUrl,
               isAudio: targetIsAudio,
               isVideo: targetIsVideo,
-              size: ticket.size,
+              size: resolvedSize,
               hasNativeCache,
             })
           ) {
@@ -2902,12 +2919,14 @@ export function MobileFileViewerModal({
                   {relayCacheError
                     ? `中继加载失败：${relayCacheError}`
                     : mediaMeta.streamUrl
-                      ? "已建立直连流式地址，可直接调用系统播放器按 Range 分段播放，无需整包下载。"
+                      ? mediaMeta.streamSource === "relay-stream"
+                        ? "已建立中继流式播放通道，支持按 Range 边下边播与进度拖拽，无需整包下载。"
+                        : "已建立直连流式地址，可直接调用系统播放器按 Range 分段播放，无需整包下载。"
                       : mediaMeta.cachedReady
                         ? "已通过中继安全缓存到应用缓存目录，可直接调用系统播放器打开。"
                         : mediaMeta.size > MOBILE_RELAY_MEDIA_MAX_BYTES
-                          ? "当前处于非局域网环境，且文件超过中继缓存上限（128 MB）；请在局域网直连下播放。"
-                          : "当前处于非局域网环境（蜂窝/VPN），可通过中继分片缓存后调用系统播放器播放。"}
+                          ? "当前处于非局域网环境且旧版中继不支持流式播放，文件超过本地缓存上限（128 MB）；请升级中继或在局域网直连下播放。"
+                          : "当前处于非局域网环境（蜂窝/VPN），可通过中继并发分片缓存后调用系统播放器播放。"}
                 </Text>
               )}
               <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>

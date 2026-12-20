@@ -1270,6 +1270,7 @@ export class Host {
           }
         }
       },
+      log: (level, msg, data) => this.note(level, "portal", msg, data),
     });
     let managedRoot: string | undefined;
     try {
@@ -8109,8 +8110,17 @@ export class Host {
     "portal.input": async (p, from) => {
       this.writable();
       if (typeof p.portalId !== "string" || !p.portalId || !p.input) throw new RpcFailure("bad_request", "portalId and input are required");
-      const r = await this.portal.sendInput(p.portalId, p.input, from);
-      return { ok: true as const, ...r };
+      try {
+        const r = await this.portal.sendInput(p.portalId, p.input, from);
+        return { ok: true as const, ...r };
+      } catch (err) {
+        if (err instanceof RpcFailure) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/缺少输入注入工具|暂不支持(?:输入类型|按键|指针动作|修饰键)|无图形会话/.test(msg)) {
+          throw new RpcFailure("unsupported", msg);
+        }
+        throw err;
+      }
     },
     "portal.fileTicket": async (p) => {
       const a = p.agent ? this.resolve(p.agent) : undefined;

@@ -139,14 +139,14 @@ import {
   fetchFileChunksConcurrent,
   resolveMediaBlobUrlFromBytes,
 } from "../lib/chunkedMediaFetch";
-import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
-import { getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
+import { buildPortalP2pUrl, fetchPortalFileP2p, requestDesktopRelayPortalStreamUrl } from "../lib/portalClient";
+import { getActiveToken, getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
 import {
   getOptimisticAgentsVersion,
   isOptimisticAgentKey,
   subscribeOptimisticAgents,
 } from "../lib/optimisticAgents";
-import { allAgents, createStore, liveStore, spacedTitle } from "../lib/store";
+import { allAgents, createStore, liveStore, settingsStore, spacedTitle } from "../lib/store";
 import {
   captureNativeSpacePreview,
   controlAiBrowserSpace,
@@ -2578,11 +2578,32 @@ export function FileViewer({
             .then((r) => r.ok)
             .catch(() => false);
           if (!alive) return;
-          setP2pStreamUrl(ok ? candidateUrl : null);
-          setP2pResolvedFor(remoteP2pKey);
-          return;
+          if (ok) {
+            setP2pStreamUrl(candidateUrl);
+            setP2pResolvedFor(remoteP2pKey);
+            return;
+          }
         }
         window.clearTimeout(timeout);
+        if (!ticket.isDir && isDirectStreamMedia) {
+          const relayServer = settingsStore.get().server;
+          const relayToken = getActiveToken(relayServer);
+          const relayStreamUrl = await requestDesktopRelayPortalStreamUrl({
+            server: relayServer,
+            token: relayToken,
+            deviceId: agentDeviceId,
+            agent: agentKey,
+            path: tab.absPath || tab.path,
+            ...(agentCwd ? { cwd: agentCwd } : {}),
+            signal: ctrl.signal,
+          });
+          if (!alive) return;
+          if (relayStreamUrl) {
+            setP2pStreamUrl(relayStreamUrl);
+            setP2pResolvedFor(remoteP2pKey);
+            return;
+          }
+        }
         const link = getDirectLink(agentDeviceId);
         if (!ticket.isDir && link?.open && link.transportKind === "webrtc" && ticket.size <= 128 * 1024 * 1024) {
           if (isDirectStreamMedia) {

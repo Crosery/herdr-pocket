@@ -2931,8 +2931,83 @@ export interface HostPortalCapabilities {
   canInjectInput: boolean;
   hasCdpBrowser: boolean;
   directPort?: number | null;
+  /** macOS Accessibility permission prompt (darwin only). */
   inputPermissionNote?: string;
+  /** Structured explanation when remote OS input injection is unavailable (e.g. missing Linux xdotool/ydotool). */
+  inputUnavailableReason?: string;
+  /** Copyable host install command when an OS input dependency is missing (e.g. `sudo apt install -y xdotool`). */
+  inputInstallCommand?: string;
   notes?: string[];
+}
+
+export type PortalCapabilities = HostPortalCapabilities;
+
+/** Status badge label shown across Mobile & Desktop when the host lacks OS input injection tools. */
+export const PORTAL_VIEW_ONLY_MISSING_INPUT_BADGE = "仅查看（缺少输入组件）";
+
+/** Default install command suggested for Linux X11 hosts missing `xdotool`. */
+export const PORTAL_LINUX_X11_INSTALL_CMD = "sudo apt install -y xdotool";
+
+/** Default install command suggested for Linux Wayland hosts missing `ydotool`. */
+export const PORTAL_LINUX_WAYLAND_INSTALL_CMD = "sudo apt install -y ydotool";
+
+export type PortalInputBannerState =
+  | { kind: "none" }
+  | {
+      kind: "macos_accessibility";
+      message: string;
+      showAuthorizeButton: true;
+      viewOnlyBadge: false;
+    }
+  | {
+      kind: "missing_input_component";
+      message: string;
+      installCommand: string | null;
+      showAuthorizeButton: false;
+      viewOnlyBadge: true;
+      badgeLabel: string;
+    };
+
+/**
+ * Classifies host portal input capabilities for Mobile & Desktop UI banners.
+ * Strictly scopes macOS Accessibility authorization prompts to darwin/macos hosts so Linux hosts
+ * lacking `xdotool`/`ydotool` never display a bogus macOS "授权" button and instead render a
+ * view-only degradation banner with a copyable install command.
+ */
+export function resolvePortalInputBanner(caps?: HostPortalCapabilities | null): PortalInputBannerState {
+  if (!caps) return { kind: "none" };
+  const isMac = caps.platform === "darwin" || caps.sessionType === "macos";
+  if (isMac && caps.inputPermissionNote) {
+    return {
+      kind: "macos_accessibility",
+      message: caps.inputPermissionNote,
+      showAuthorizeButton: true,
+      viewOnlyBadge: false,
+    };
+  }
+  if (caps.canInjectInput === false) {
+    const fallbackNote =
+      caps.notes?.find((n) => /xdotool|ydotool|输入|headless/i.test(n)) ??
+      caps.notes?.[0] ??
+      "当前宿主机缺少远程输入注入组件，当前仅支持查看画面";
+    const message = caps.inputUnavailableReason?.trim() || fallbackNote;
+    const installCommand =
+      caps.inputInstallCommand?.trim() ||
+      (caps.sessionType === "x11"
+        ? PORTAL_LINUX_X11_INSTALL_CMD
+        : caps.sessionType.startsWith("wayland")
+          ? PORTAL_LINUX_WAYLAND_INSTALL_CMD
+          : null);
+    return {
+      kind: "missing_input_component",
+      message,
+      installCommand,
+      showAuthorizeButton: false,
+      viewOnlyBadge: true,
+      badgeLabel: PORTAL_VIEW_ONLY_MISSING_INPUT_BADGE,
+    };
+  }
+  return { kind: "none" };
 }
 
 export interface RemoteWindowInfo {
@@ -3142,6 +3217,25 @@ export type PortalInputAction =
   | { type: "ack"; seq: number };
 
 export const DIRECT_PORTAL_FS_PREFIX = "/v1/portal-fs";
+/** Viewer-authenticated Relay endpoint that mints a short-lived opaque Range streaming URL for one host file. */
+export const RELAY_PORTAL_STREAM_SESSION_PATH = "/v1/portal-fs/stream-session";
+/** Opaque-token HTTP Range file streaming route prefix (`/v1/portal-fs/stream/<token>/<name>`). */
+export const RELAY_PORTAL_STREAM_PREFIX = "/v1/portal-fs/stream";
+
+export interface RelayPortalStreamSessionRequest {
+  deviceId: string;
+  agent?: string;
+  path: string;
+  cwd?: string;
+}
+
+export interface RelayPortalStreamSessionResponse {
+  streamUrl: string;
+  size: number;
+  mime: string;
+  name: string;
+  expiresAt: number;
+}
 
 export type GitFileStatusCode = "M" | "A" | "D" | "R" | "U" | "?";
 

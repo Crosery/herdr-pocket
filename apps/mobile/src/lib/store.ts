@@ -47,6 +47,11 @@ export const safeAsyncStorage: StateStorage = {
 };
 
 export type ThemeMode = "system" | "light" | "dark";
+export type MobilePortalControlMode = "trackpad" | "touch" | "view";
+
+export function normalizeMobilePortalControlMode(raw: unknown): MobilePortalControlMode {
+  return raw === "touch" || raw === "view" ? raw : "trackpad";
+}
 
 export const VOICEPRINT_MODEL_VERSION = "eres2netv2-voxlock-v2";
 
@@ -91,6 +96,10 @@ interface SettingsState {
   textScale: number;
   chatDisplayMode: ChatDisplayMode;
   portalDisplayMode: PortalDisplayMode;
+  /** Persisted remote desktop pointer interaction mode on mobile (`trackpad` | `touch` | `view`). */
+  portalControlMode: MobilePortalControlMode;
+  /** Whether the one-time non-intrusive trackpad gesture tip has been dismissed. */
+  portalTrackpadHintSeen: boolean;
   showShells: boolean;
   /** Agent list device switcher: a host deviceId, or null for all hosts. */
   hostFilter: string | null;
@@ -159,6 +168,8 @@ export const useSettings = create<SettingsState>()(
       textScale: 1,
       chatDisplayMode: "standard",
       portalDisplayMode: "collapsed",
+      portalControlMode: "trackpad",
+      portalTrackpadHintSeen: false,
       showShells: false,
       hostFilter: null,
       foldedGroups: [],
@@ -217,6 +228,9 @@ export const useSettings = create<SettingsState>()(
           ...("agentIconTheme" in patch
             ? { agentIconTheme: normalizeAgentIconThemeId(patch.agentIconTheme) }
             : {}),
+          ...("portalControlMode" in patch
+            ? { portalControlMode: normalizeMobilePortalControlMode(patch.portalControlMode) }
+            : {}),
         }),
       signOut: () =>
         set((s) => ({
@@ -248,6 +262,8 @@ export const useSettings = create<SettingsState>()(
               : null,
           statusIndicatorSkin: normalizeStatusIndicatorSkin(rehydrated?.statusIndicatorSkin),
           agentIconTheme: normalizeAgentIconThemeId(rehydrated?.agentIconTheme),
+          portalControlMode: normalizeMobilePortalControlMode(rehydrated?.portalControlMode),
+          portalTrackpadHintSeen: rehydrated?.portalTrackpadHintSeen === true,
         });
       },
     },

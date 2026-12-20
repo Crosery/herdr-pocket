@@ -60,6 +60,8 @@ export interface PortalManagerDeps {
   openEgoPage?: typeof openEgoPage;
   queryEgoTaskSpaces?: (serverName?: string) => Promise<EgoTaskSpaceEntry[]>;
   stateDir?: string;
+  /** Optional structured logger sink for portal warnings/errors (defaults to stderr warn on failures). */
+  log?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 }
 
 const MAX_PORTAL_ITEMS = 40;
@@ -1032,6 +1034,17 @@ export class PortalManager {
     this.capture.dispose();
   }
 
+  private emitLog(level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>): void {
+    if (this.deps.log) {
+      this.deps.log(level, msg, data);
+      return;
+    }
+    if (level === "warn" || level === "error") {
+      const detail = data ? ` ${JSON.stringify(data)}` : "";
+      console.warn(`[portal] ${msg}${detail}`);
+    }
+  }
+
   private displayKey?: string;
   private refreshDisplay(): void {
     const key = linuxDisplayKey(this.deps.captureDeps);
@@ -1074,7 +1087,7 @@ export class PortalManager {
       ]);
       const full: HostPortalCapabilities = {
         ...caps,
-        ...(inputPermissionNote ? { inputPermissionNote } : {}),
+        ...(caps.platform === "darwin" && inputPermissionNote ? { inputPermissionNote } : {}),
         ...(permNote ? { notes: [...(caps.notes ?? []), permNote] } : {}),
       };
       return full;
@@ -2183,7 +2196,15 @@ export class PortalManager {
     this.inputMoveInFlight.add(portalId);
     void this.capture
       .injectInput(windowId, next)
-      .catch(() => {})
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitLog("warn", "portal.input queued move failed", {
+          portalId,
+          targetWindowId: windowId,
+          inputType: next.type,
+          error: msg,
+        });
+      })
       .finally(() => {
         this.inputMoveInFlight.delete(portalId);
         if (
@@ -2402,6 +2423,16 @@ export class PortalManager {
         this.inputMoveInFlight.add(portalId);
         try {
           await this.capture.injectInput(targetWin, input);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.emitLog("warn", "portal.input failed", {
+            portalId,
+            targetWindowId: targetWin,
+            inputType: input.type,
+            action: input.action,
+            error: msg,
+          });
+          throw err;
         } finally {
           this.inputMoveInFlight.delete(portalId);
           if (
@@ -2416,7 +2447,19 @@ export class PortalManager {
         return { title: item.title };
       }
       this.inputMoveQueued.delete(portalId);
-      await this.capture.injectInput(targetWin, input);
+      try {
+        await this.capture.injectInput(targetWin, input);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitLog("warn", "portal.input failed", {
+          portalId,
+          targetWindowId: targetWin,
+          inputType: input.type,
+          ...(input.type === "pointer" ? { action: input.action } : {}),
+          error: msg,
+        });
+        throw err;
+      }
       if (this.items.get(portalId) === item && this.getControlEpoch(portalId) === dispatchEpoch) {
         item.updatedAt = Date.now();
         this.scheduleInputPoke(portalId);

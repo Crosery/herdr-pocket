@@ -111,6 +111,12 @@ import {
 } from "./identity.ts";
 import { TranscribeError, TranscribeLimiter, audioType, resolveTranscribe, transcribe, transcribeInfo, wavDurationMs, type TranscribeSettings, type TranscribeTarget } from "./transcribe.ts";
 import { ReleaseCache } from "./releases.ts";
+import {
+  PortalStreamManager,
+  RELAY_PORTAL_STREAM_PREFIX,
+  RELAY_PORTAL_STREAM_SESSION_PATH,
+  type PortalStreamManagerDeps,
+} from "./portalStream.ts";
 
 const WEB_APP_CSP =
   "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; connect-src *; frame-src 'self' blob: data:; manifest-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'";
@@ -154,6 +160,23 @@ export interface RelayOptions {
    * (`POCKET_CONN_BUFFER_MB`); `sendVerdict`. Default `DEFAULT_CONN_BUFFER_BYTES`.
    */
   connBufferBytes?: number;
+  /** Optional overrides for authenticated HTTP Range streaming limits & clock (tests). */
+  portalStream?: Partial<
+    Pick<
+      PortalStreamManagerDeps,
+      | "now"
+      | "sessionTtlMs"
+      | "sessionIdleTtlMs"
+      | "blockBytes"
+      | "maxActiveRequests"
+      | "maxActiveRequestsPerDevice"
+      | "maxCacheBytes"
+      | "maxCacheEntries"
+      | "maxSessions"
+      | "maxSessionsPerDevice"
+      | "maxConcurrentHostReadsPerDevice"
+    >
+  >;
 }
 
 interface Conn {
@@ -315,6 +338,7 @@ const JOIN_MAX_PER_IP = 5;
 export class Relay {
   readonly store: Store;
   readonly http: Server;
+  readonly portalStreams: PortalStreamManager;
   private wss: WebSocketServer;
   private readonly connectorTester = new ConnectorTester();
   private feishuBridge!: FeishuBridgeManager;
@@ -542,6 +566,14 @@ export class Relay {
     });
     this.sideAssistant = this.buildSideAssistant();
     this.wireSideAssistant();
+    this.portalStreams = new PortalStreamManager({
+      callHost: (to, method, params, timeoutMs, signal) => this.callHost(to, method, params, timeoutMs, signal),
+      isHostDevice: (deviceId) => this.store.getDevice(deviceId)?.kind === "host",
+      isHostOnline: (deviceId) => this.hostConns.has(deviceId),
+      isViewerValid: (viewerId) => viewerId === "admin" || Boolean(this.store.getDevice(viewerId)),
+      onEvent: (ev) => this.events.record(ev),
+      ...opts.portalStream,
+    });
     this.feishuBridge = new FeishuBridgeManager({
       getSecret: (id) => {
         const rec = this.config.getConnectorSecret(id);
@@ -799,6 +831,7 @@ export class Relay {
     this.closing = true;
     this.syncHeartbeat();
     this.socialProvisioner.close();
+    this.portalStreams.close();
     this.feishuBridge?.close();
     void this.sideAssistant.close().catch(() => undefined);
     this.assistant.close();
@@ -829,8 +862,9 @@ export class Relay {
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Range");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -1003,6 +1037,11 @@ export class Relay {
 
     if ((req.method === "GET" || req.method === "HEAD") && (path === "/v1/releases/latest" || path === "/v1/updates/latest")) {
       await this.releases.handleLatest(req, res, VERSION);
+      return;
+    }
+
+    if (path.startsWith(`${RELAY_PORTAL_STREAM_PREFIX}/`)) {
+      await this.portalStreams.handleStreamRequest(req, res, path);
       return;
     }
 
@@ -1484,6 +1523,11 @@ export class Relay {
         sendJson(res, 200, { entries: this.events.query(this.logQuery(url.searchParams)) });
         return;
       }
+    }
+
+    if (path === RELAY_PORTAL_STREAM_SESSION_PATH) {
+      await this.portalStreams.handleCreateSession(req, res, auth);
+      return;
     }
 
     if (path === "/v1/transcribe" && (req.method === "GET" || req.method === "POST")) {
@@ -2654,9 +2698,21 @@ export class Relay {
     sendError(res, 404, "not_found", "not found");
   }
 
-  /** The relay's own call to a computer (used by the assistant). */
-  callHost<M extends RpcMethod>(to: string, method: M, params: RpcParams<M>, timeoutMs?: number): Promise<RpcResult<M>> {
+  /** The relay's own call to a computer (used by the assistant and range stream proxy). */
+  callHost<M extends RpcMethod>(
+    to: string,
+    method: M,
+    params: RpcParams<M>,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<RpcResult<M>> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+        return;
+      }
       const target = this.hostConns.get(to);
       if (!target || target.device.kind !== "host") {
         this.rpcEvent({ method, from: "relay", target: to, params, t0: Date.now() }, { code: "offline", message: "这台电脑现在不在线" });
@@ -2665,12 +2721,50 @@ export class Relay {
       }
       const id = this.nextRpcId();
       const t0 = Date.now();
+      let onAbort: (() => void) | undefined;
+      const cleanupAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+      };
       const timer = setTimeout(() => {
+        cleanupAbort();
         this.pending.delete(id);
         this.rpcEvent({ method, from: "relay", target: to, params, t0 }, { code: "timeout", message: "电脑端没有及时回应" });
         reject(new HostCallError({ code: "timeout", message: "电脑端没有及时回应" }));
       }, timeoutMs ?? this.opts.rpcTimeoutMs ?? 30_000);
-      this.pending.set(id, { caller: { resolve: resolve as (v: unknown) => void, reject }, callerId: id, target: to, targetConn: target, timer, method, from: "relay", params, t0 });
+      if (signal) {
+        onAbort = () => {
+          cleanupAbort();
+          clearTimeout(timer);
+          this.pending.delete(id);
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          reject(abortErr);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.pending.set(id, {
+        caller: {
+          resolve: (v: unknown) => {
+            cleanupAbort();
+            resolve(v as RpcResult<M>);
+          },
+          reject: (err: unknown) => {
+            cleanupAbort();
+            reject(err);
+          },
+        },
+        callerId: id,
+        target: to,
+        targetConn: target,
+        timer,
+        method,
+        from: "relay",
+        params,
+        t0,
+      });
       this.send(target, { type: "rpc", id, from: "relay", method, params });
     });
   }
@@ -3353,6 +3447,7 @@ export class Relay {
   private removeDevice(id: string, why: string): boolean {
     this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
+    this.portalStreams.revokeDevice(id);
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
     if (hc) {

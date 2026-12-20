@@ -69,7 +69,14 @@ import {
   type StreamSubscription,
 } from "../lib/relay";
 import { friendlyError } from "../lib/session";
-import { useLive, useSettings } from "../lib/store";
+import { useLive, useSettings, type MobilePortalControlMode } from "../lib/store";
+import {
+  MOBILE_TRACKPAD_HINT_COPY,
+  normalizeMobilePortalControlMode,
+  resolveMobilePortalBannerState,
+  resolveMobilePortalControlState,
+  shouldShowMobileTrackpadHint,
+} from "../lib/portalCapabilities";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { PocketButton, PocketSpinner } from "./pocket";
@@ -1780,7 +1787,28 @@ function MobilePortalModalContent({
   // Remote desktop controls, sheets, fullscreen & multi-touch viewport
   const [windows, setWindows] = useState<RemoteWindowInfo[]>([]);
   const [caps, setCaps] = useState<HostPortalCapabilities | null>(null);
-  const [controlMode, setControlMode] = useState<"trackpad" | "touch" | "view">("trackpad");
+  const savedControlMode = useSettings((s) => s.portalControlMode);
+  const trackpadHintSeen = useSettings((s) => s.portalTrackpadHintSeen);
+  const [controlMode, setControlModeState] = useState<MobilePortalControlMode>(() =>
+    normalizeMobilePortalControlMode(savedControlMode),
+  );
+  const setControlMode = useCallback(
+    (next: MobilePortalControlMode | ((prev: MobilePortalControlMode) => MobilePortalControlMode)) => {
+      setControlModeState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        const normalized = normalizeMobilePortalControlMode(resolved);
+        useSettings.getState().set({
+          portalControlMode: normalized,
+          ...(normalized === "touch" ? { portalTrackpadHintSeen: true } : {}),
+        });
+        return normalized;
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    setControlModeState(normalizeMobilePortalControlMode(savedControlMode));
+  }, [savedControlMode]);
   const [presetId, setPresetId] = useState<MobilePortalPreset["id"]>(DEFAULT_MOBILE_PORTAL_PRESET_ID);
   const [viewport, setViewport] = useState<PortalViewportTransform>(INITIAL_VIEWPORT);
   const [fullscreen, setFullscreen] = useState(false);
@@ -2518,8 +2546,25 @@ function MobilePortalModalContent({
   };
 
   const readOnlySpace = Boolean(active?.egoSpace && (!active.canInteract || active.egoSpace.pagePreview));
-  const cuInteractive = !readOnlySpace && (!active?.computerUse || active.computerUse.ownership === "user");
-  const effectiveControlMode: "trackpad" | "touch" | "view" = cuInteractive ? controlMode : "view";
+  const cuOwnedByUser = !active?.computerUse || active.computerUse.ownership === "user";
+  const inputBanner = useMemo(
+    () => resolveMobilePortalBannerState(caps, active?.kind ?? null),
+    [active?.kind, caps],
+  );
+  const portalControlState = useMemo(
+    () =>
+      resolveMobilePortalControlState({
+        caps,
+        activeKind: active?.kind ?? null,
+        preferredMode: controlMode,
+        readOnlySpace,
+        cuOwnedByUser,
+      }),
+    [active?.kind, caps, controlMode, cuOwnedByUser, readOnlySpace],
+  );
+  const cuInteractive = portalControlState.canInteract;
+  const effectiveControlMode: MobilePortalControlMode = portalControlState.effectiveMode;
+  const isMissingInputComponent = portalControlState.isMissingInputComponent;
 
   const stageGeom = useMemo(
     () =>
@@ -3203,16 +3248,32 @@ function MobilePortalModalContent({
     );
   };
 
-  const controlActionLabel = !cuInteractive
-    ? "只读"
-    : controlMode === "trackpad"
-      ? "触控板"
-      : "直点";
+  const controlActionLabel = portalControlState.controlActionLabel;
   const controlActionIcon = !cuInteractive
     ? "eye-outline"
-    : controlMode === "trackpad"
+    : effectiveControlMode === "trackpad"
       ? "gesture-tap-box"
-      : "cursor-default-click-outline";
+      : effectiveControlMode === "touch"
+        ? "cursor-default-click-outline"
+        : "eye-outline";
+  const showTrackpadFirstRunHint = shouldShowMobileTrackpadHint({
+    visible,
+    isRemoteStage: isRemoteStageKind && Boolean(active),
+    effectiveMode: effectiveControlMode,
+    hintSeen: trackpadHintSeen,
+    isMissingInputComponent,
+  });
+  const handleCopyInputInstallCommand = useCallback(async (cmd: string) => {
+    try {
+      await Clipboard.setStringAsync(cmd);
+      setStatusNotice(`已复制安装命令：${cmd}`);
+    } catch {
+      setStatusNotice(`请在宿主机执行：${cmd}`);
+    }
+  }, []);
+  const handleDismissTrackpadHint = useCallback(() => {
+    useSettings.getState().set({ portalTrackpadHintSeen: true });
+  }, []);
 
   return (
     <Modal
@@ -3502,6 +3563,11 @@ function MobilePortalModalContent({
               <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, color: p.ink }}>
                 {active ? active.title : hostName ? `${hostName} · 远程桌面` : "远程桌面"}
               </Text>
+              {portalControlState.statusBadgeLabel ? (
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.error, marginTop: 1 }}>
+                  {portalControlState.statusBadgeLabel}
+                </Text>
+              ) : null}
             </View>
 
             <Pressable
@@ -3619,8 +3685,8 @@ function MobilePortalModalContent({
             </View>
           ) : null}
 
-          {/* Optional Compact Status / Permission / Error Strip */}
-          {caps?.inputPermissionNote ? (
+          {/* Optional Compact Status / Permission / Missing Input Component / First-Run Mode Strip */}
+          {inputBanner.kind === "macos_accessibility" ? (
             <View
               style={{
                 flexDirection: "row",
@@ -3635,7 +3701,7 @@ function MobilePortalModalContent({
               }}
             >
               <Text numberOfLines={2} style={{ flex: 1, color: p.ink, fontSize: 12 }}>
-                {caps.inputPermissionNote}
+                {inputBanner.message}
               </Text>
               <PocketButton
                 size="sm"
@@ -3643,6 +3709,72 @@ function MobilePortalModalContent({
               >
                 授权
               </PocketButton>
+            </View>
+          ) : inputBanner.kind === "missing_input_component" ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                paddingVertical: space.xs,
+                backgroundColor: p.surface2,
+                borderBottomWidth: 1,
+                borderBottomColor: p.divider,
+                gap: space.sm,
+              }}
+            >
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>
+                  {inputBanner.badgeLabel}
+                </Text>
+                <Text numberOfLines={3} style={{ color: p.ink, fontSize: 12 }}>
+                  {inputBanner.message}
+                </Text>
+              </View>
+              {inputBanner.installCommand ? (
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  onPress={() => void handleCopyInputInstallCommand(inputBanner.installCommand!)}
+                >
+                  复制安装命令
+                </PocketButton>
+              ) : null}
+            </View>
+          ) : null}
+
+          {showTrackpadFirstRunHint ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                paddingVertical: 6,
+                backgroundColor: p.surface2,
+                borderBottomWidth: 1,
+                borderBottomColor: p.divider,
+                gap: space.xs,
+              }}
+            >
+              <Text numberOfLines={2} style={{ flex: 1, color: p.muted, fontSize: 11.5 }}>
+                {MOBILE_TRACKPAD_HINT_COPY}
+              </Text>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                onPress={() => setControlMode("touch")}
+              >
+                切换直触
+              </PocketButton>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭触控板模式提示"
+                onPress={handleDismissTrackpadHint}
+              >
+                <MaterialCommunityIcons name="close" size={15} color={p.muted} />
+              </Pressable>
             </View>
           ) : null}
 
@@ -4188,6 +4320,34 @@ function MobilePortalModalContent({
             sub="鼠标辅助、常用快捷键、剪贴板与屏幕切换"
             onDismiss={() => setMoreSheetOpen(false)}
           >
+            {!readOnlySpace && cuOwnedByUser && !isMissingInputComponent ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>远控交互模式</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                  {(
+                    [
+                      { id: "trackpad", label: "触控板", icon: "gesture-tap-box" },
+                      { id: "touch", label: "直触", icon: "cursor-default-click-outline" },
+                      { id: "view", label: "仅查看", icon: "eye-outline" },
+                    ] as const
+                  ).map((opt) => (
+                    <PocketButton
+                      key={opt.id}
+                      size="sm"
+                      variant={controlMode === opt.id ? "primary" : "soft"}
+                      icon={opt.icon}
+                      onPress={() => {
+                        setControlMode(opt.id);
+                        setMoreSheetOpen(false);
+                      }}
+                    >
+                      {opt.label}
+                    </PocketButton>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
             {effectiveControlMode !== "view" ? (
               <View style={{ gap: space.xs }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>鼠标与画面</Text>
