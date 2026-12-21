@@ -322,7 +322,81 @@ export interface FeishuConnectorSecret {
   updatedAt?: number;
 }
 
-export type ConnectorSecretRecord = FeishuConnectorSecret;
+export interface QqConnectorSecret {
+  kind: "qq";
+  appId: string;
+  appSecret: string;
+  ownerOpenId?: string;
+  botName?: string;
+  allowedOpenIds?: string[];
+  updatedAt?: number;
+}
+
+export interface WechatConnectorSecret {
+  kind: "wechat";
+  botToken: string;
+  baseUrl: string;
+  botId?: string;
+  ownerIlinkId?: string;
+  lastContextToken?: string;
+  updatesBuf?: string;
+  botName?: string;
+  allowedIlinkIds?: string[];
+  updatedAt?: number;
+  appSecret?: undefined;
+  ownerOpenId?: undefined;
+}
+
+export interface WecomConnectorSecret {
+  kind: "wecom";
+  botId: string;
+  secret: string;
+  wsUrl?: string;
+  ownerUserId?: string;
+  botName?: string;
+  allowedUserIds?: string[];
+  updatedAt?: number;
+  appSecret?: undefined;
+  ownerOpenId?: undefined;
+}
+
+export interface DingtalkConnectorSecret {
+  kind: "dingtalk";
+  clientId: string;
+  clientSecret: string;
+  ownerStaffId?: string;
+  botName?: string;
+  allowedStaffIds?: string[];
+  updatedAt?: number;
+  appSecret?: undefined;
+  ownerOpenId?: undefined;
+}
+
+export type ConnectorSecretRecord =
+  | FeishuConnectorSecret
+  | QqConnectorSecret
+  | WechatConnectorSecret
+  | WecomConnectorSecret
+  | DingtalkConnectorSecret;
+
+function isValidConnectorSecretRecord(raw: unknown): raw is ConnectorSecretRecord {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  switch (r.kind) {
+    case "feishu":
+      return typeof r.appId === "string" && r.appId.trim().length > 0 && typeof r.appSecret === "string" && r.appSecret.trim().length > 0;
+    case "qq":
+      return typeof r.appId === "string" && r.appId.trim().length > 0 && typeof r.appSecret === "string" && r.appSecret.trim().length > 0;
+    case "wechat":
+      return typeof r.botToken === "string" && r.botToken.trim().length > 0 && typeof r.baseUrl === "string" && r.baseUrl.trim().length > 0;
+    case "wecom":
+      return typeof r.botId === "string" && r.botId.trim().length > 0 && typeof r.secret === "string" && r.secret.trim().length > 0;
+    case "dingtalk":
+      return typeof r.clientId === "string" && r.clientId.trim().length > 0 && typeof r.clientSecret === "string" && r.clientSecret.trim().length > 0;
+    default:
+      return false;
+  }
+}
 
 type SavedConnectorSecrets = Record<string, { sealed: Sealed; updatedAt: number; updatedBy: string }>;
 
@@ -741,6 +815,7 @@ export class ConfigStore {
     const now = Date.now();
     if (change.reset) {
       this.store.putSetting(CONFIG_KEY, { rev: s.rev + 1, providers: {}, updatedAt: now, updatedBy: by } satisfies Saved);
+      this.pruneConnectorSecrets(new Set());
       return "went back to the server's settings";
     }
     const next: Saved = structuredClone(s);
@@ -1122,8 +1197,8 @@ export class ConfigStore {
     const opened = this.sealer.open(entry.sealed);
     if (!opened) return null;
     try {
-      const parsed = JSON.parse(opened) as ConnectorSecretRecord;
-      if (parsed && parsed.kind === "feishu" && typeof parsed.appId === "string" && typeof parsed.appSecret === "string") {
+      const parsed = JSON.parse(opened) as unknown;
+      if (isValidConnectorSecretRecord(parsed)) {
         return parsed;
       }
     } catch {
@@ -1140,8 +1215,8 @@ export class ConfigStore {
       const opened = this.sealer.open(entry.sealed);
       if (!opened) continue;
       try {
-        const parsed = JSON.parse(opened) as ConnectorSecretRecord;
-        if (parsed && parsed.kind === "feishu" && typeof parsed.appId === "string" && typeof parsed.appSecret === "string") {
+        const parsed = JSON.parse(opened) as unknown;
+        if (isValidConnectorSecretRecord(parsed)) {
           out[id] = parsed;
         }
       } catch {

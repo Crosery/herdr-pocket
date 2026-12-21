@@ -9,7 +9,19 @@ import { chmod, lstat, open, readdir, readFile, realpath, rename, rm, rmdir, sta
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { FILES_IGNORED, FILES_LIMITS, type FileEntry, type RpcResult } from "@herdr-pocket/protocol";
+import {
+  FILES_IGNORED,
+  FILES_LIMITS,
+  cutEncodedChunkBoundary,
+  decodeBytesWithEncoding,
+  detectFileEncoding,
+  encodeTextWithEncoding,
+  hasFileEncodingBom,
+  normalizeFileEncoding,
+  type FileEncoding,
+  type FileEntry,
+  type RpcResult,
+} from "@herdr-pocket/protocol";
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { annotateEntriesGitStatus } from "./git.ts";
 
@@ -1232,10 +1244,21 @@ function utf8Cut(buf: Uint8Array, end: number): number {
 
 export async function readFileSlice(
   root: string | undefined,
-  p: { path?: string; maxBytes?: number; offset?: number; thumbnail?: boolean; thumbMaxPx?: number; allowDirectory?: boolean },
+  p: { path?: string; maxBytes?: number; offset?: number; encoding?: string; thumbnail?: boolean; thumbMaxPx?: number; allowDirectory?: boolean },
   o: FilesOptions = {},
 ): Promise<RpcResult<"files.read">> {
   if (typeof p.path !== "string" || !p.path) throw new FilesError("bad_request", "需要 path");
+  let explicitEncoding: FileEncoding | null = null;
+  if (p.encoding !== undefined) {
+    if (typeof p.encoding !== "string" || !p.encoding.trim()) {
+      throw new FilesError("bad_request", "encoding 参数无效");
+    }
+    const normalized = normalizeFileEncoding(p.encoding);
+    if (!normalized) {
+      throw new FilesError("bad_request", `不支持的文件编码：${p.encoding}`);
+    }
+    explicitEncoding = normalized;
+  }
   const resolved = await smartResolveFile(root, p.path, o);
   const { realRoot, real, rel } = resolved;
   const st = await stat(real);
@@ -1387,33 +1410,114 @@ export async function readFileSlice(
     }
     const sniff = Buffer.alloc(Math.min(SNIFF_BYTES, size));
     const sniffed = await readHandleSlice(fh, real, sniff, 0, sniff.length, 0);
-    if (looksBinary(sniff.subarray(0, sniffed))) return { ...base, binary: true, kind: "binary", truncated: false, offset: 0, bytes: 0 };
-    const want = Math.min(maxBytes + 4, size - offset);
+    const sniffSlice = sniff.subarray(0, sniffed);
+
+    let activeEncoding: FileEncoding;
+    let hasBom: boolean;
+    if (explicitEncoding !== null) {
+      if (explicitEncoding !== "utf-16le" && explicitEncoding !== "utf-16be" && sniffSlice.includes(0)) {
+        return { ...base, binary: true, kind: "binary", truncated: false, offset: 0, bytes: 0 };
+      }
+      activeEncoding = explicitEncoding;
+      hasBom =
+        (activeEncoding === "utf-8-bom" && sniffed >= 3 && sniffSlice[0] === 0xef && sniffSlice[1] === 0xbb && sniffSlice[2] === 0xbf) ||
+        (activeEncoding === "utf-16le" && sniffed >= 2 && sniffSlice[0] === 0xff && sniffSlice[1] === 0xfe) ||
+        (activeEncoding === "utf-16be" && sniffed >= 2 && sniffSlice[0] === 0xfe && sniffSlice[1] === 0xff);
+    } else {
+      const detected = detectFileEncoding(sniffSlice, { isTruncatedSniff: sniffed < size, totalSize: size });
+      if (detected.binary) {
+        return { ...base, binary: true, kind: "binary", truncated: false, offset: 0, bytes: 0 };
+      }
+      activeEncoding = detected.encoding;
+      hasBom = detected.bom;
+    }
+
+    const bomLen = hasBom ? (activeEncoding === "utf-8-bom" ? 3 : 2) : 0;
+    if (size === 0 || offset >= size) {
+      return {
+        ...base,
+        binary: false,
+        kind: "text",
+        truncated: false,
+        offset,
+        bytes: 0,
+        text: "",
+        encoding: activeEncoding,
+        bom: hasBom,
+      };
+    }
+
+    const want = Math.min(maxBytes + 6 + (offset === 0 ? bomLen : 0), size - offset);
     const buf = Buffer.alloc(want);
     const got = await readHandleSlice(fh, real, buf, 0, want, offset);
-    // An offset in the middle of a character starts at the next one.
+
+    if (offset === 0 && bomLen > 0) {
+      const rawPayload = buf.subarray(Math.min(got, bomLen), got);
+      const cap = Math.min(rawPayload.length, maxBytes);
+      const payloadBytes =
+        bomLen + cap < size ? cutEncodedChunkBoundary(rawPayload, cap, activeEncoding) : cap;
+      const bytes = Math.min(got, bomLen) + payloadBytes;
+      const text = decodeBytesWithEncoding(rawPayload.subarray(0, payloadBytes), activeEncoding, {
+        stripBom: false,
+      });
+      return {
+        ...base,
+        binary: false,
+        kind: "text",
+        truncated: bytes < size,
+        offset: 0,
+        bytes,
+        text,
+        encoding: activeEncoding,
+        bom: hasBom,
+      };
+    }
+
+    // Align mid-file offset onto a valid character boundary.
     let start = 0;
-    while (start < got && start < 4 && (buf[start]! & 0xc0) === 0x80) start++;
+    if (offset < bomLen) {
+      start = Math.min(got, bomLen - offset);
+    } else if (activeEncoding === "utf-8" || activeEncoding === "utf-8-bom") {
+      while (start < got && start < 4 && (buf[start]! & 0xc0) === 0x80) start++;
+    } else if (activeEncoding === "utf-16le" || activeEncoding === "utf-16be") {
+      if ((offset - bomLen) % 2 !== 0 && got > 0) start = 1;
+      // If aligned position lands on a trailing UTF-16 low surrogate (0xDC00..0xDFFF), skip 2 bytes to the next full scalar.
+      if (start + 2 <= got) {
+        const unit =
+          activeEncoding === "utf-16le"
+            ? buf[start]! | (buf[start + 1]! << 8)
+            : (buf[start]! << 8) | buf[start + 1]!;
+        if (unit >= 0xdc00 && unit <= 0xdfff) {
+          start += 2;
+        }
+      }
+    }
     offset += start;
-    let end = Math.min(got, start + maxBytes);
-    if (offset - start + end < size) end = utf8Cut(buf, end);
-    const bytes = end - start;
-    const text = new TextDecoder("utf-8").decode(buf.subarray(start, end));
-    return { ...base, binary: false, kind: "text", truncated: offset + bytes < size, offset, bytes, text };
+    const rawPayload = buf.subarray(start, got);
+    const cap = Math.min(rawPayload.length, maxBytes);
+    const bytes = offset + cap < size ? cutEncodedChunkBoundary(rawPayload, cap, activeEncoding) : cap;
+    const text = decodeBytesWithEncoding(rawPayload.subarray(0, bytes), activeEncoding, {
+      stripBom: false,
+    });
+    return {
+      ...base,
+      binary: false,
+      kind: "text",
+      truncated: offset + bytes < size,
+      offset,
+      bytes,
+      text,
+      encoding: activeEncoding,
+      bom: hasBom,
+    };
   } finally {
     await fh.close();
   }
 }
 
-/** NUL bytes, or bytes that are not UTF-8, near the start of a file. */
+/** True when `head` is not recognized as valid text in any supported encoding (UTF-8/16/CJK/Latin-1). */
 export function looksBinary(head: Uint8Array): boolean {
-  if (head.includes(0)) return true;
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: true });
-    return false;
-  } catch {
-    return true;
-  }
+  return detectFileEncoding(head, { isTruncatedSniff: head.length >= SNIFF_BYTES }).binary;
 }
 
 function isGitSegment(name: string): boolean {
@@ -1574,25 +1678,40 @@ export async function renameWithTransientRetry(
 }
 
 /**
- * Atomically writes UTF-8 text content to a file inside `root`.
+ * Atomically writes text content to a file inside `root`, preserving the existing file's encoding
+ * by default or transcoding to `p.encoding` when explicitly requested.
  * Strictly confined to `realRoot`: rejects path traversal, external/dangling symlinks,
  * private/credential files (`PRIVATE_NAME`, `.agents/.../credentials`, `hostd.json`, `privateDirs`),
  * directories, payloads > `FILES_LIMITS.writeMax`, and mtime conflicts unless `force: true`.
  */
 export async function writeFileContent(
   root: string | undefined,
-  p: { path?: string; content?: string; expectedMtime?: number; force?: boolean },
+  p: { path?: string; content?: string; encoding?: string; expectedMtime?: number; force?: boolean },
   o: FilesOptions = {},
 ): Promise<RpcResult<"files.write">> {
   if (typeof p.content !== "string") {
     throw new FilesError("bad_request", "content 必须是文字内容");
   }
-  const buf = Buffer.from(p.content, "utf8");
-  if (buf.byteLength > FILES_LIMITS.writeMax) {
-    throw new FilesError(
-      "bad_request",
-      `文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 写入上限`,
-    );
+  const content = p.content;
+  let explicitEncoding: FileEncoding | null = null;
+  if (p.encoding !== undefined) {
+    if (typeof p.encoding !== "string" || !p.encoding.trim()) {
+      throw new FilesError("bad_request", "encoding 参数无效");
+    }
+    const normalized = normalizeFileEncoding(p.encoding);
+    if (!normalized) {
+      throw new FilesError("bad_request", `不支持的文件编码：${p.encoding}`);
+    }
+    explicitEncoding = normalized;
+  }
+  if (explicitEncoding !== null) {
+    const previewEncoded = encodeTextWithEncoding(content, explicitEncoding);
+    if (previewEncoded.byteLength > FILES_LIMITS.writeMax) {
+      throw new FilesError(
+        "bad_request",
+        `文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 写入上限`,
+      );
+    }
   }
 
   const realRoot = await resolveMutationWorkspaceRoot(root);
@@ -1704,6 +1823,36 @@ export async function writeFileContent(
         }
       }
 
+      let targetEncoding: FileEncoding = explicitEncoding ?? "utf-8";
+      const existingSize = existingSt ? Number(existingSt.size) : 0;
+      if (explicitEncoding === null && existingSize > 0) {
+        let sniffFh: FileHandle | null = null;
+        try {
+          sniffFh = await open(realTarget, "r");
+          const sniffBuf = Buffer.alloc(Math.min(SNIFF_BYTES, existingSize));
+          const sniffRead = await readHandleSlice(sniffFh, realTarget, sniffBuf, 0, sniffBuf.length, 0);
+          const detected = detectFileEncoding(sniffBuf.subarray(0, sniffRead), {
+            isTruncatedSniff: sniffRead < existingSize,
+            totalSize: existingSize,
+          });
+          if (!detected.binary) {
+            targetEncoding = detected.encoding;
+          }
+        } catch {
+          // Keep UTF-8 default if existing file header cannot be sniffed.
+        } finally {
+          if (sniffFh) await sniffFh.close().catch(() => {});
+        }
+      }
+
+      const encodedBytes = encodeTextWithEncoding(content, targetEncoding);
+      if (encodedBytes.byteLength > FILES_LIMITS.writeMax) {
+        throw new FilesError(
+          "bad_request",
+          `文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 写入上限`,
+        );
+      }
+
       const targetDir = dirname(realTarget);
       const tmpPath = join(
         targetDir,
@@ -1712,7 +1861,7 @@ export async function writeFileContent(
       let fh: FileHandle | null = null;
       try {
         fh = await open(tmpPath, "wx", existingMode ?? 0o644);
-        await fh.writeFile(buf);
+        await fh.writeFile(encodedBytes);
         await fh.sync().catch(() => {});
         await fh.close();
         fh = null;
@@ -1736,6 +1885,8 @@ export async function writeFileContent(
         path: rel,
         size: afterSt.size,
         mtime: Math.round(afterSt.mtimeMs),
+        encoding: targetEncoding,
+        bom: hasFileEncodingBom(targetEncoding),
       };
     };
 

@@ -14,6 +14,7 @@ import { localHostIdStore } from "../lib/fonts";
 import {
   portalStore,
   resolvePortalTransport,
+  selectPortalFrame,
   stepTrackpadCursor,
   subscribePortalFrameDirect,
 } from "../lib/portalClient";
@@ -31,6 +32,46 @@ export type RemoteControlMode = "pointer" | "trackpad" | "view";
 export interface StageStreamMetrics {
   fps: number;
   kbps: number;
+}
+
+/** Custom window event dispatched after floating PiP FLIP / restore animations settle to re-verify layout geometry. */
+export const PORTAL_STAGE_RECHECK_EVENT = "pocket:portal-stage-recheck";
+/** Debounce before forwarding local stage viewport resize to hostd (fast loopback path). */
+export const LOCAL_VIEWPORT_SYNC_DEBOUNCE_MS = 40;
+/** Debounce before forwarding remote stage viewport resize to hostd (WAN / relay path). */
+export const REMOTE_VIEWPORT_SYNC_DEBOUNCE_MS = 140;
+
+/**
+ * Measures the untransformed CSS layout dimensions of a remote stage element.
+ * CSS `transform: scale(...)` animations (such as FLIP collapse/expand transitions) distort
+ * `getBoundingClientRect()` and previously locked PiP stages to `260x23` slivers.
+ * Prefers `ResizeObserverEntry.contentRect` (untransformed per CSSOM), then `clientWidth/clientHeight`
+ * and `offsetWidth/offsetHeight`, falling back to `getBoundingClientRect()` only for synthetic mock elements.
+ */
+export function measureUntransformedStageSize(
+  el: Pick<HTMLElement, "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight" | "getBoundingClientRect">,
+  entry?: Pick<ResizeObserverEntry, "contentRect">,
+): { width: number; height: number } {
+  const crW = entry?.contentRect?.width ?? 0;
+  const crH = entry?.contentRect?.height ?? 0;
+  if (Number.isFinite(crW) && Number.isFinite(crH) && crW > 0 && crH > 0) {
+    return { width: Math.max(1, Math.round(crW)), height: Math.max(1, Math.round(crH)) };
+  }
+  const clientW = el.clientWidth ?? 0;
+  const clientH = el.clientHeight ?? 0;
+  if (Number.isFinite(clientW) && Number.isFinite(clientH) && clientW > 0 && clientH > 0) {
+    return { width: Math.max(1, Math.round(clientW)), height: Math.max(1, Math.round(clientH)) };
+  }
+  const offsetW = el.offsetWidth ?? 0;
+  const offsetH = el.offsetHeight ?? 0;
+  if (Number.isFinite(offsetW) && Number.isFinite(offsetH) && offsetW > 0 && offsetH > 0) {
+    return { width: Math.max(1, Math.round(offsetW)), height: Math.max(1, Math.round(offsetH)) };
+  }
+  const rect = el.getBoundingClientRect?.();
+  if (rect && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0) {
+    return { width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
+  }
+  return { width: 0, height: 0 };
 }
 
 export function PortalRemoteStage({
@@ -226,11 +267,10 @@ export function PortalRemoteStage({
     const el = stageRef.current;
     if (!el) return;
     let vpTimer: ReturnType<typeof setTimeout> | null = null;
-    const updateSize = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        const w = Math.max(1, Math.round(r.width));
-        const h = Math.max(1, Math.round(r.height));
+    const updateSize = (entries?: ResizeObserverEntry[]) => {
+      const measured = measureUntransformedStageSize(el, entries?.[0]);
+      if (measured.width > 0 && measured.height > 0) {
+        const { width: w, height: h } = measured;
         stageSizeRef.current = { width: w, height: h };
         setStageSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
         if (onViewportChangeRef.current) {
@@ -241,23 +281,31 @@ export function PortalRemoteStage({
           vpTimer = setTimeout(() => {
             vpTimer = null;
             onViewportChangeRef.current?.({ width: w, height: h, dpr: window.devicePixelRatio || 1 });
-          }, isLocal ? 40 : 140);
+          }, isLocal ? LOCAL_VIEWPORT_SYNC_DEBOUNCE_MS : REMOTE_VIEWPORT_SYNC_DEBOUNCE_MS);
         }
       }
     };
+    const handleStageRecheck = () => {
+      updateSize();
+      drawCurrentFrameRef.current();
+    };
     updateSize();
+    window.addEventListener(PORTAL_STAGE_RECHECK_EVENT, handleStageRecheck);
     if (typeof ResizeObserver === "undefined") {
       return () => {
+        window.removeEventListener(PORTAL_STAGE_RECHECK_EVENT, handleStageRecheck);
         if (vpTimer) clearTimeout(vpTimer);
       };
     }
-    const ro = new ResizeObserver(updateSize);
+    const ro = new ResizeObserver((entries) => updateSize(entries));
     ro.observe(el);
     // Moving a window to a different display can change DPR without resizing its CSS box.
     const watchDisplay = Boolean(onViewportChangeRef.current);
-    if (watchDisplay) window.addEventListener("resize", updateSize);
+    const handleWindowResize = () => updateSize();
+    if (watchDisplay) window.addEventListener("resize", handleWindowResize);
     return () => {
-      if (watchDisplay) window.removeEventListener("resize", updateSize);
+      window.removeEventListener(PORTAL_STAGE_RECHECK_EVENT, handleStageRecheck);
+      if (watchDisplay) window.removeEventListener("resize", handleWindowResize);
       if (vpTimer) clearTimeout(vpTimer);
       ro.disconnect();
     };
@@ -529,7 +577,7 @@ export function PortalRemoteStage({
     }
 
     const propFrame = frame && (!frame.portalId || frame.portalId === item.id) ? frame : undefined;
-    const cachedFrame = propFrame ?? portalStore.get().framesById[item.id];
+    const cachedFrame = propFrame ?? selectPortalFrame(portalStore.get(), item.hostId, item.id);
     const hasInitial = Boolean(cachedFrame || (!switchedPortal && latestSourceRef.current));
     hasLiveFrameRef.current = hasInitial;
     setHasLiveFrame(hasInitial);

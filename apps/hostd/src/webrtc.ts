@@ -45,7 +45,27 @@ export const WEBRTC_FAST_RPC_MAX_REPLY_CHARS = 128 * 1024;
 const WEBRTC_FAST_STREAM_EVENT_MAX_CHARS = 16 * 1024;
 // Retain only stream IDs. An evicted ID merely gets another reliable image.
 const MAX_RECENT_PORTAL_STREAMS = 128;
-const PORTAL_MOTION_HIGH_WATER = 220 * 1024;
+/** Hard WebRTC portal frame send-queue ceiling (< 128 KiB) preventing 500 KiB+ backlog from starving control RPCs. */
+export const WEBRTC_PORTAL_QUEUE_BUDGET_BYTES = 128 * 1024;
+/** High-water threshold (96 KiB) above which new motion frames coalesce in the latest-frame-wins slot instead of queuing onto SCTP. */
+export const WEBRTC_PORTAL_MOTION_HIGH_WATER_BYTES = 96 * 1024;
+/** High-water threshold (96 KiB) for reliable portal keyframes/PNGs when a channel is already saturated. */
+export const WEBRTC_PORTAL_RELIABLE_HIGH_WATER_BYTES = 96 * 1024;
+/** Low-water threshold (32 KiB) below which a coalesced latest-frame-wins portal frame flushes onto the DataChannel. */
+export const WEBRTC_PORTAL_LOW_WATER_BYTES = 32 * 1024;
+/** Poll cadence (ms, unref'd) to drain a single coalesced latest-frame-wins portal frame once SCTP drains. */
+const WEBRTC_PORTAL_DRAIN_POLL_MS = 16;
+/** Control-plane RPC methods always prioritized on `hp-fast` so heavy media streams never starve health/quota/session/ACK control traffic. */
+export const WEBRTC_CONTROL_RPC_METHODS = new Set<string>([
+  "host.info",
+  "host.metrics",
+  "host.quotas",
+  "host.usage",
+  "session.events",
+  "portal.input",
+  "terminal.input",
+  "terminal.resize",
+]);
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
@@ -1078,6 +1098,7 @@ interface ActivePeer {
   peer: DirectPeer | null;
   fastRpcIds: Set<string>;
   bulkLane?: BulkLane;
+  disposePortalBackpressure?: () => void;
   lastActiveAt: number;
   closed: boolean;
   cleanup: (reason?: string, graceful?: boolean) => void;
@@ -1218,6 +1239,7 @@ export class WebRtcDirectServer {
     const cleanup = (reason?: string, graceful = false) => {
       if (active.closed) return;
       active.closed = true;
+      active.disposePortalBackpressure?.();
       active.bulkLane?.close();
       this.peers.delete(peerId);
       if (openedEmitted && !closedEmitted && rpcPeer) {
@@ -1528,14 +1550,121 @@ export class WebRtcDirectServer {
     const tag = `webrtc${++this.seq}:`;
     let binSeq = 0;
     const seenPortals = new Set<string>();
+    const pendingPortalFrames = new Map<string, { bytes: Uint8Array; reliable: boolean; seq: number }>();
+    let droppedPortalFrames = 0;
+    let sentPortalFrames = 0;
+    let portalDrainTimer: NodeJS.Timeout | null = null;
+    const portalLowSubs = new WeakSet<RTCDataChannel>();
     const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () => active.cleanup("bulk send budget exceeded or stalled"));
     active.bulkLane = bulkLane;
+
+    const clearPortalBackpressure = () => {
+      pendingPortalFrames.clear();
+      if (portalDrainTimer) {
+        clearInterval(portalDrainTimer);
+        portalDrainTimer = null;
+      }
+    };
+    active.disposePortalBackpressure = clearPortalBackpressure;
 
     const pickOpen = (...dcs: Array<RTCDataChannel | null>): RTCDataChannel | null => {
       for (const candidate of dcs) {
         if (candidate && candidate.readyState === "open") return candidate;
       }
       return null;
+    };
+
+    const resolvePortalTargetDc = (reliable: boolean): RTCDataChannel | null => {
+      const portal = active.portalDc;
+      const reliableMedia =
+        portal?.readyState === "open" &&
+        portal.ordered === false &&
+        portal.maxRetransmits == null &&
+        portal.maxPacketLifeTime == null;
+      return reliable && !reliableMedia
+        ? pickOpen(active.bulkDc, active.rpcDc)
+        : pickOpen(portal, active.bulkDc, active.rpcDc);
+    };
+
+    const writeBinaryToDc = (targetDc: RTCDataChannel, bytes: Uint8Array, streamId?: string, reliable?: boolean): boolean => {
+      if (reliable && streamId) {
+        seenPortals.add(streamId);
+        if (seenPortals.size > MAX_RECENT_PORTAL_STREAMS) seenPortals.delete(seenPortals.values().next().value!);
+      }
+      try {
+        if (bytes.byteLength <= WEBRTC_BIN_CHUNK_BYTES) {
+          const pkt = Buffer.allocUnsafe(4 + bytes.byteLength);
+          pkt[0] = 0x50;
+          pkt[1] = 0x4b;
+          pkt[2] = 0x42;
+          pkt[3] = 0x31; // "PKB1"
+          Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).copy(pkt, 4);
+          targetDc.send(pkt);
+          sentPortalFrames += 1;
+          return true;
+        }
+        const total = Math.ceil(bytes.byteLength / WEBRTC_BIN_CHUNK_BYTES);
+        if (total > 65535) return false;
+        const msgSeq = (++binSeq) >>> 0;
+        const src = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let idx = 0; idx < total; idx++) {
+          const start = idx * WEBRTC_BIN_CHUNK_BYTES;
+          const end = Math.min(bytes.byteLength, start + WEBRTC_BIN_CHUNK_BYTES);
+          const sliceLen = end - start;
+          const pkt = Buffer.allocUnsafe(12 + sliceLen);
+          pkt[0] = 0x50;
+          pkt[1] = 0x4b;
+          pkt[2] = 0x43;
+          pkt[3] = 0x31; // "PKC1"
+          pkt.writeUInt32BE(msgSeq, 4);
+          pkt.writeUInt16BE(idx, 8);
+          pkt.writeUInt16BE(total, 10);
+          src.copy(pkt, 12, start, end);
+          targetDc.send(pkt);
+        }
+        sentPortalFrames += 1;
+        return true;
+      } catch {
+        if (targetDc === active.rpcDc) onDone();
+        return false;
+      }
+    };
+
+    const drainPendingPortalFrames = () => {
+      if (active.closed) {
+        clearPortalBackpressure();
+        return;
+      }
+      for (const [streamKey, entry] of [...pendingPortalFrames.entries()]) {
+        const targetDc = resolvePortalTargetDc(entry.reliable);
+        if (!targetDc) continue;
+        const buffered = targetDc.bufferedAmount ?? 0;
+        if (buffered > WEBRTC_PORTAL_LOW_WATER_BYTES) continue;
+        if (buffered > 0 && buffered + entry.bytes.byteLength > WEBRTC_PORTAL_QUEUE_BUDGET_BYTES) continue;
+        pendingPortalFrames.delete(streamKey);
+        writeBinaryToDc(targetDc, entry.bytes, streamKey === "__raw__" ? undefined : streamKey, entry.reliable);
+      }
+      if (pendingPortalFrames.size === 0 && portalDrainTimer) {
+        clearInterval(portalDrainTimer);
+        portalDrainTimer = null;
+      }
+    };
+
+    const schedulePortalDrain = (dc: RTCDataChannel) => {
+      if (active.closed) return;
+      if (dc.bufferedAmountLow && typeof dc.bufferedAmountLow.subscribe === "function" && !portalLowSubs.has(dc)) {
+        portalLowSubs.add(dc);
+        try {
+          dc.bufferedAmountLowThreshold = WEBRTC_PORTAL_LOW_WATER_BYTES;
+          dc.bufferedAmountLow.subscribe(() => drainPendingPortalFrames());
+        } catch {
+          // ignore mock channels without mutable bufferedAmountLowThreshold
+        }
+      }
+      if (!portalDrainTimer) {
+        portalDrainTimer = setInterval(drainPendingPortalFrames, WEBRTC_PORTAL_DRAIN_POLL_MS);
+        portalDrainTimer.unref?.();
+      }
     };
 
     const isInteractiveFrame = (frame: Record<string, unknown>, jsonLen: number): boolean => {
@@ -1626,51 +1755,46 @@ export class WebRtcDirectServer {
         // and send the final lossless still over a reliable channel. Subsequent
         // motion frames remain independently droppable on hp-portal.
         const frame = decodeBinaryPortalStreamFrame(bytes);
-        const reliable = frame && (!seenPortals.has(frame.id) || frame.meta.mime === "image/png");
-        const portal = active.portalDc;
-        const reliableMedia = portal?.readyState === "open" && portal.ordered === false &&
-          portal.maxRetransmits == null && portal.maxPacketLifeTime == null;
-        const targetDc = reliable && !reliableMedia ? pickOpen(active.bulkDc, active.rpcDc) : pickOpen(portal, active.bulkDc, active.rpcDc);
-        if (!targetDc || targetDc.bufferedAmount > (reliable ? RPC_MAX_TOTAL_PARTIAL_BYTES : PORTAL_MOTION_HIGH_WATER)) return;
-        if (reliable) {
-          seenPortals.add(frame.id);
-          if (seenPortals.size > MAX_RECENT_PORTAL_STREAMS) seenPortals.delete(seenPortals.values().next().value!);
-        }
-        try {
-          if (bytes.byteLength <= WEBRTC_BIN_CHUNK_BYTES) {
-            const pkt = Buffer.allocUnsafe(4 + bytes.byteLength);
-            pkt[0] = 0x50;
-            pkt[1] = 0x4b;
-            pkt[2] = 0x42;
-            pkt[3] = 0x31; // "PKB1"
-            Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).copy(pkt, 4);
-            targetDc.send(pkt);
+        const reliable = Boolean(frame && (!seenPortals.has(frame.id) || frame.meta.mime === "image/png"));
+        const targetDc = resolvePortalTargetDc(reliable);
+        if (!targetDc) return;
+        const streamKey = frame?.id ?? "__raw__";
+        const buffered = targetDc.bufferedAmount ?? 0;
+        const highWater = reliable ? WEBRTC_PORTAL_RELIABLE_HIGH_WATER_BYTES : WEBRTC_PORTAL_MOTION_HIGH_WATER_BYTES;
+        // Single-frame-in-flight latest-frame-wins backpressure: never stack >128 KiB of stale frames
+        // into SCTP (which previously caused 530 KiB backlog and starved control RPCs).
+        const congested =
+          buffered > highWater ||
+          (buffered > 0 && buffered + bytes.byteLength > WEBRTC_PORTAL_QUEUE_BUDGET_BYTES);
+        if (congested) {
+          const prev = pendingPortalFrames.get(streamKey);
+          const incomingSeq = frame?.meta.seq ?? 0;
+          if (prev && incomingSeq > 0 && prev.seq > incomingSeq) {
+            droppedPortalFrames += 1;
             return;
           }
-          const total = Math.ceil(bytes.byteLength / WEBRTC_BIN_CHUNK_BYTES);
-          if (total > 65535) return;
-          const msgSeq = (++binSeq) >>> 0;
-          const src = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          for (let idx = 0; idx < total; idx++) {
-            const start = idx * WEBRTC_BIN_CHUNK_BYTES;
-            const end = Math.min(bytes.byteLength, start + WEBRTC_BIN_CHUNK_BYTES);
-            const sliceLen = end - start;
-            const pkt = Buffer.allocUnsafe(12 + sliceLen);
-            pkt[0] = 0x50;
-            pkt[1] = 0x4b;
-            pkt[2] = 0x43;
-            pkt[3] = 0x31; // "PKC1"
-            pkt.writeUInt32BE(msgSeq, 4);
-            pkt.writeUInt16BE(idx, 8);
-            pkt.writeUInt16BE(total, 10);
-            src.copy(pkt, 12, start, end);
-            targetDc.send(pkt);
+          if (prev) droppedPortalFrames += 1;
+          pendingPortalFrames.set(streamKey, {
+            bytes: Uint8Array.from(bytes),
+            reliable: Boolean(reliable || prev?.reliable),
+            seq: incomingSeq,
+          });
+          while (pendingPortalFrames.size > MAX_RECENT_PORTAL_STREAMS) {
+            const oldestKey = pendingPortalFrames.keys().next().value;
+            if (oldestKey === undefined) break;
+            pendingPortalFrames.delete(oldestKey);
           }
-        } catch {
-          if (targetDc === active.rpcDc) onDone();
+          schedulePortalDrain(targetDc);
+          return;
         }
+        // Channel is clear: discard any older pending frame for this stream and transmit the latest immediately.
+        if (pendingPortalFrames.delete(streamKey)) droppedPortalFrames += 1;
+        writeBinaryToDc(targetDc, bytes, frame?.id, reliable);
       },
-      close: () => active.cleanup("peer requested close", true),
+      close: () => {
+        clearPortalBackpressure();
+        active.cleanup("peer requested close", true);
+      },
       bufferedBytes: () =>
         bulkLane.bytes + Math.max(
           active.rpcDc && active.rpcDc.readyState === "open" ? active.rpcDc.bufferedAmount : 0,
@@ -1678,8 +1802,19 @@ export class WebRtcDirectServer {
           active.bulkDc && active.bulkDc.readyState === "open" ? active.bulkDc.bufferedAmount : 0,
           active.portalDc && active.portalDc.readyState === "open" ? active.portalDc.bufferedAmount : 0,
         ),
-      queueStats: readQueueStats,
+      queueStats: () => ({
+        ...readQueueStats(),
+        ...(pendingPortalFrames.size > 0 ? { pendingPortalFrames: pendingPortalFrames.size } : {}),
+        ...(droppedPortalFrames > 0 ? { droppedPortalFrames } : {}),
+        ...(sentPortalFrames > 0 ? { sentPortalFrames } : {}),
+      }),
     };
+
+    // Expose a non-enumerable drain helper for deterministic stress tests without altering public DirectPeer shape.
+    Object.defineProperty(peer, "flushPendingPortalFrames", {
+      enumerable: false,
+      value: drainPendingPortalFrames,
+    });
 
     active.peer = peer;
     return peer;
@@ -1809,7 +1944,7 @@ export class WebRtcDirectServer {
       if (
         frame.type === "rpc" &&
         typeof frame.id === "string" &&
-        (lane === "fast" || frame.method === "terminal.input" || frame.method === "terminal.resize")
+        (lane === "fast" || (typeof frame.method === "string" && WEBRTC_CONTROL_RPC_METHODS.has(frame.method)))
       ) {
         if (active.fastRpcIds.size > 512) active.fastRpcIds.clear();
         active.fastRpcIds.add(frame.id);

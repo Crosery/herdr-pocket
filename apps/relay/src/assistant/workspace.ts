@@ -21,11 +21,31 @@ const timestamp = (v: unknown) => typeof v === "number" && Number.isSafeInteger(
 const optionalTexts = (obj: Record<string, unknown>, fields: string) => fields.split(" ").every(k => !(k in obj) || text(obj[k]));
 const oneOf = (v: unknown, options: string) => text(v) && options.split(" ").includes(v);
 
+const COMPLETION_RECEIPT_MAX_SUMMARY_CHARS = 1200;
+const COMPLETION_RECEIPT_MAX_META_CHARS = 256;
+
+function validCompletionReceipt(r: unknown): boolean {
+  if (
+    !record(r) ||
+    !only(r, "sourceKind deviceId deviceName agentKey sessionTitle sessionKey spaceName harness summary matchReason completedAt")
+  ) {
+    return false;
+  }
+  if (!oneOf(r.sourceKind, "agent_session owner_chat voice_call agent_notice calendar_trigger")) return false;
+  if (!text(r.summary) || !r.summary.trim() || r.summary.length > COMPLETION_RECEIPT_MAX_SUMMARY_CHARS) return false;
+  if (!timestamp(r.completedAt)) return false;
+  for (const field of ["deviceId", "deviceName", "agentKey", "sessionTitle", "sessionKey", "spaceName", "harness", "matchReason"] as const) {
+    if (field in r && !(text(r[field]) && (r[field] as string).length <= COMPLETION_RECEIPT_MAX_META_CHARS)) return false;
+  }
+  return true;
+}
+
 function validTrace(t: unknown): boolean {
-  if (!record(t) || !only(t, "messages executionResult sessionSnapshot") || !optionalTexts(t, "executionResult")) return false;
+  if (!record(t) || !only(t, "messages executionResult sessionSnapshot completionReceipt") || !optionalTexts(t, "executionResult")) return false;
   const s = t.sessionSnapshot;
   if (s !== undefined && !(record(s) && only(s, "agentKey title harness sessionKey deviceId deviceName spaceName capturedAt") &&
       text(s.agentKey) && text(s.title) && timestamp(s.capturedAt) && optionalTexts(s, "harness sessionKey deviceId deviceName spaceName"))) return false;
+  if (t.completionReceipt !== undefined && !validCompletionReceipt(t.completionReceipt)) return false;
   if (!Array.isArray(t.messages) || t.messages.length > WORKSPACE_LIMITS.messages) return false;
   const seen = new Set<string>();
   return t.messages.every(m => {
@@ -73,11 +93,12 @@ function validChange(p: unknown): p is WorkspaceWrite {
       optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
-  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant recurrence scheduledAction lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
+  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant executor recurrence scheduledAction lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
     text(v.title) && text(v.dateKey) && (v.dateKey === "backlog" || isValidCalendarDateKey(v.dateKey)) &&
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
     (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&
+    (v.executor === undefined || oneOf(v.executor, "human assistant")) &&
     (v.triggerAssistant !== true || timestamp(v.triggerAt) || (v.dateKey !== "backlog" && text(v.scheduledTime) && TASK_SCHEDULED_TIME_RE.test(v.scheduledTime))) &&
     (v.recurrence === undefined || validRecurrence(v.recurrence)) &&
     (v.scheduledAction === undefined || validScheduledAction(v.scheduledAction)) &&

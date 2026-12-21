@@ -730,7 +730,7 @@ export class Host {
   >();
   /** Streams opened over a direct link answer there, not through the relay. */
   private streamReply = new Map<string, (f: ClientFrame) => void>();
-  private streamReplyBinary = new Map<string, { send: (bytes: Uint8Array) => void; wireId: string }>();
+  private streamReplyBinary = new Map<string, { send: (bytes: Uint8Array) => void; wireId: string; coalescing?: boolean }>();
   private streamPeerBufferedBytes = new Map<string, () => number>();
   private streamSentPortalFrame = new Set<string>();
   private agentPortsByKey = new Map<string, AgentListeningPort[]>();
@@ -1506,7 +1506,13 @@ export class Host {
       void this.handleRpc({ type: "rpc", id, from: peer.deviceId, method: f.method as RpcMethod, params: f.params }, (x) => peer.send(x));
     } else if (f.type === "stream_subscribe" && id && (f.stream === "terminal" || f.stream === "session" || f.stream === "portal")) {
       const reply = (x: ClientFrame) => peer.send("id" in x && typeof x.id === "string" ? { ...x, id: x.id.slice(peer.tag.length) } : x);
-      const replyBinary = peer.sendBinary ? { send: (bytes: Uint8Array) => peer.sendBinary!(bytes), wireId: id } : undefined;
+      const replyBinary = peer.sendBinary
+        ? {
+            send: (bytes: Uint8Array) => peer.sendBinary!(bytes),
+            wireId: id,
+            coalescing: peer.transportKind === "webrtc",
+          }
+        : undefined;
       void this.handleStreamSubscribe(
         { type: "stream_subscribe", id: peer.tag + id, from: peer.deviceId, stream: f.stream, params: f.params },
         reply,
@@ -3053,6 +3059,9 @@ export class Host {
     }
   }
 
+  /** Non-coalescing TCP/WS portal stream backpressure ceilings; WebRTC P2P uses `coalescing: true` with strict < 128 KiB single-frame-in-flight backpressure in `webrtc.ts`. */
+  private static readonly PORTAL_JSON_STREAM_BACKPRESSURE_BYTES = 256 * 1024;
+
   private sendStream(id: string, event: unknown): void {
     const ev = event as { kind?: string; seq?: number } | null;
     if (ev?.kind === "portal_frame") {
@@ -3060,7 +3069,7 @@ export class Host {
       const isFirstForStream = this.streamSentPortalFrame ? !this.streamSentPortalFrame.has(id) : (pf.seq ?? 0) <= 1;
       const binTarget = this.streamReplyBinary?.get(id);
       if (binTarget) {
-        if (!isFirstForStream && (pf.seq ?? 0) > 1) {
+        if (!isFirstForStream && (pf.seq ?? 0) > 1 && !binTarget.coalescing) {
           const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? 0;
           if (buffered > 512 * 1024) return;
         }
@@ -3075,7 +3084,7 @@ export class Host {
       }
       if (!isFirstForStream && (pf.seq ?? 0) > 1) {
         const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? (this.ws?.bufferedAmount ?? 0);
-        if (buffered > 256 * 1024) return;
+        if (buffered > Host.PORTAL_JSON_STREAM_BACKPRESSURE_BYTES) return;
       }
       if (pf.rawBytes !== undefined) {
         const { rawBytes, ...jsonEv } = pf;
@@ -3998,7 +4007,7 @@ export class Host {
     f: Extract<ServerFrame, { type: "stream_subscribe" }>,
     reply?: (x: ClientFrame) => void,
     bufferedBytes?: () => number,
-    replyBinary?: { send: (bytes: Uint8Array) => void; wireId: string },
+    replyBinary?: { send: (bytes: Uint8Array) => void; wireId: string; coalescing?: boolean },
   ): Promise<void> {
     const out = reply ?? ((x: ClientFrame) => this.send(x));
     const allow = this.opts.allow ?? [];

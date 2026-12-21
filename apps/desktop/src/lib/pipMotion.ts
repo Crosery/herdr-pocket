@@ -108,17 +108,22 @@ export function computePipFlipTransform(
 export function animatePipFlip(
   el: HTMLElement | null,
   firstRect: PipRectLike | null,
-  opts: { durationMs: number; easing: string; origin: PipFlipOrigin },
+  opts: { durationMs: number; easing: string; origin: PipFlipOrigin; onSettled?: () => void },
 ): () => void {
   if (!el || !firstRect || prefersReducedMotion() || el.dataset.gesturing) {
+    opts.onSettled?.();
     return () => {};
   }
   cancelActivePipMotion(el);
   const lastRect = el.getBoundingClientRect();
   const inv = computePipFlipTransform(firstRect, lastRect, opts.origin);
-  if (!inv) return () => {};
+  if (!inv) {
+    opts.onSettled?.();
+    return () => {};
+  }
 
   if (typeof el.animate !== "function") {
+    opts.onSettled?.();
     return () => {};
   }
 
@@ -140,6 +145,13 @@ export function animatePipFlip(
   const rec: ActivePipMotionRecord = { anim, origOrigin, origPointerEvents };
   activeAnimations.set(el, rec);
 
+  let settledCalled = false;
+  const notifySettled = () => {
+    if (settledCalled) return;
+    settledCalled = true;
+    opts.onSettled?.();
+  };
+
   const cleanup = () => {
     if (activeAnimations.get(el)?.anim !== anim) return;
     activeAnimations.delete(el);
@@ -148,6 +160,7 @@ export function animatePipFlip(
     el.style.transformOrigin = origOrigin;
     el.style.pointerEvents = origPointerEvents;
     delete el.dataset.pipAnimating;
+    notifySettled();
   };
   anim.onfinish = cleanup;
   anim.oncancel = cleanup;
@@ -155,12 +168,18 @@ export function animatePipFlip(
   return () => {
     if (activeAnimations.get(el)?.anim !== anim) return;
     cancelActivePipMotion(el);
+    notifySettled();
   };
 }
 
 /** Runs a GPU-composited spring-deceleration entrance when restoring a PiP from the top bar. */
-export function animatePipRestoreEnter(el: HTMLElement | null, origin: PipFlipOrigin = "top right"): () => void {
+export function animatePipRestoreEnter(
+  el: HTMLElement | null,
+  origin: PipFlipOrigin = "top right",
+  onSettled?: () => void,
+): () => void {
   if (!el || prefersReducedMotion() || el.dataset.gesturing || typeof el.animate !== "function") {
+    onSettled?.();
     return () => {};
   }
   cancelActivePipMotion(el);
@@ -180,6 +199,12 @@ export function animatePipRestoreEnter(el: HTMLElement | null, origin: PipFlipOr
     },
   );
   activeAnimations.set(el, { anim, origOrigin, origPointerEvents });
+  let settledCalled = false;
+  const notifySettled = () => {
+    if (settledCalled) return;
+    settledCalled = true;
+    onSettled?.();
+  };
   const cleanup = () => {
     if (activeAnimations.get(el)?.anim !== anim) return;
     activeAnimations.delete(el);
@@ -188,12 +213,14 @@ export function animatePipRestoreEnter(el: HTMLElement | null, origin: PipFlipOr
     el.style.transformOrigin = origOrigin;
     el.style.pointerEvents = origPointerEvents;
     delete el.dataset.pipAnimating;
+    notifySettled();
   };
   anim.onfinish = cleanup;
   anim.oncancel = cleanup;
   return () => {
     if (activeAnimations.get(el)?.anim !== anim) return;
     cancelActivePipMotion(el);
+    notifySettled();
   };
 }
 

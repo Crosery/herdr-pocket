@@ -120,12 +120,57 @@ export interface AutoCookieSyncTargetRequest {
   target: AutoCookieTarget;
   spaceId?: string;
   isLocalHost?: boolean;
+  /** Local computer's deviceId; required to match `targetHostId` for automatic cookie sync. */
+  localHostId?: string | null;
+  /** Target host's deviceId; automatic cookie sync strictly refuses any remote host (`localHostId !== targetHostId`). */
+  targetHostId?: string | null;
   trigger: AutoCookieSyncTrigger;
   interactive?: boolean;
   reloadPanels?: boolean;
   force?: boolean;
   /** Optional target URL being opened; local/preview URLs (`pocket-local://`, `file://`, `localhost`, `127.0.0.1`, `about:blank`, `blob:`, `data:`) skip Chrome cookie sync with 0 backend calls. */
   targetUrl?: string;
+}
+
+/**
+ * Strict local-host boundary for automatic Chrome cookie sync:
+ * - Any explicit `isLocalHost === false` is always denied.
+ * - An explicitly empty/null `targetHostId` always fails closed.
+ * - For non-`native` targets (`cdp` / `cef`) with `requireExplicitTargetHost` (or when `localHostId`
+ *   context is provided), omitting `targetHostId` fails closed for automatic triggers so unverified
+ *   remote hosts never receive local Chrome cookies.
+ * - Whenever `targetHostId` is provided, automatic triggers (`trigger !== "manual"`) MUST strictly
+ *   verify `localHostId === targetHostId` (both non-empty), preventing silent cross-host cookie floods.
+ */
+export function isStrictLocalHostCookieSyncAllowed(opts: {
+  target?: AutoCookieTarget;
+  isLocalHost?: boolean;
+  localHostId?: string | null;
+  targetHostId?: string | null;
+  trigger: AutoCookieSyncTrigger;
+  requireExplicitTargetHost?: boolean;
+}): boolean {
+  if (opts.isLocalHost === false) return false;
+  if (opts.targetHostId !== undefined && !opts.targetHostId?.trim()) {
+    return false;
+  }
+  const targetHost = opts.targetHostId?.trim();
+  const localHost = opts.localHostId?.trim();
+  if (!targetHost) {
+    if (
+      opts.target &&
+      opts.target !== "native" &&
+      opts.trigger !== "manual" &&
+      (opts.requireExplicitTargetHost || opts.localHostId !== undefined)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (opts.trigger !== "manual") {
+    return Boolean(localHost && localHost === targetHost);
+  }
+  return Boolean(!localHost || localHost === targetHost || opts.isLocalHost === true);
 }
 
 /** Returns true when `url` is a local preview/loopback/data URL that never needs system browser cookies. */
@@ -169,6 +214,8 @@ export interface CreateAutoCookieSyncControllerOptions {
   backoffScheduleMs?: readonly number[];
   /** Optional activity guard: background `focus` syncs defer while the user is actively typing/scrolling. */
   isUserActive?: () => boolean;
+  /** When true, automatic sync for non-`native` targets (`cdp`/`cef`) fails closed if `targetHostId` is omitted. */
+  requireExplicitTargetHost?: boolean;
 }
 
 export const AUTO_COOKIE_SYNC_STORAGE_KEY = "hp-auto-cookie-sync-v1";
@@ -387,8 +434,17 @@ export function createAutoCookieSyncController(
     const reloadPanels = Boolean(req.reloadPanels);
     const force = Boolean(req.force);
 
-    // 1. Remote host boundary: never read or transmit cookies for remote hosts.
-    if (req.isLocalHost === false) {
+    // 1. Strict local-host boundary: never auto-sync local Chrome cookies to a remote computer.
+    if (
+      !isStrictLocalHostCookieSyncAllowed({
+        target: req.target,
+        isLocalHost: req.isLocalHost,
+        localHostId: req.localHostId,
+        targetHostId: req.targetHostId,
+        trigger: req.trigger,
+        requireExplicitTargetHost: opts.requireExplicitTargetHost,
+      })
+    ) {
       return finishImmediate({
         status: "remote_skipped",
         target: req.target,
@@ -849,4 +905,5 @@ export const autoCookieSync: AutoCookieSyncController = createAutoCookieSyncCont
   getConfig: () => readBrowserAutoCookieConfig(clientConfigStore.get().config.browser),
   storage: getDefaultBrowserStorage(),
   isUserActive: () => isAutoCookieUserActive(),
+  requireExplicitTargetHost: true,
 });

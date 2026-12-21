@@ -8,7 +8,7 @@ import {
 } from "../../lib/taskBoardStore";
 import { parseTaskTimeRange, toMinutes } from "../../lib/taskTimeRange";
 
-export type TasksViewMode = "month" | "week" | "agenda";
+export type TasksViewMode = "focus" | "month" | "week" | "agenda";
 export type TaskFilterMode = "all" | "scheduled" | "pending" | "done";
 
 export const WEEKDAY_HEADERS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;

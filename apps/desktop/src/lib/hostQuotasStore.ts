@@ -33,6 +33,7 @@ export interface HostQuotaEntry {
   quotas: AgentQuotaBar[];
   accounts: HostSubscriptionAccount[];
   updatedAt: number;
+  receivedAtWallMs?: number;
   sources: string[];
   loading: boolean;
 }
@@ -249,11 +250,24 @@ function reconcileQuotaAlertCenter(): void {
     return;
   }
   const inputs: MultiHostQuotaInput[] = [];
+  let latestUpdatedAt = 0;
+  let latestReceivedWallMs = 0;
+  let hasStaleEntry = false;
   for (const [hostId, entry] of entriesByHostId) {
     const firstHostName =
       entry.quotas.find((q) => typeof q.hostName === "string" && q.hostName.trim())?.hostName ??
       entry.accounts.find((a) => typeof a.hostName === "string" && a.hostName.trim())?.hostName ??
       hostId;
+    if (entry.quotas.some((q) => q && q.stale === true) || entry.accounts.some((a) => a && a.stale === true)) {
+      hasStaleEntry = true;
+    }
+    if (typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) && entry.updatedAt > latestUpdatedAt) {
+      latestUpdatedAt = entry.updatedAt;
+      latestReceivedWallMs =
+        typeof entry.receivedAtWallMs === "number" && Number.isFinite(entry.receivedAtWallMs)
+          ? entry.receivedAtWallMs
+          : 0;
+    }
     inputs.push({
       hostId,
       hostName: firstHostName,
@@ -263,7 +277,16 @@ function reconcileQuotaAlertCenter(): void {
       sources: entry.sources,
     });
   }
-  const aggregated = aggregateMultiHostQuotas(inputs, { warnRemainingPct: prefs.warnRemainingPct });
+  const effectiveNowMs =
+    !hasStaleEntry && latestUpdatedAt > 0
+      ? latestReceivedWallMs > 0
+        ? latestUpdatedAt + Math.max(0, Date.now() - latestReceivedWallMs)
+        : latestUpdatedAt
+      : undefined;
+  const aggregated = aggregateMultiHostQuotas(inputs, {
+    warnRemainingPct: prefs.warnRemainingPct,
+    ...(effectiveNowMs !== undefined ? { nowMs: effectiveNowMs } : {}),
+  });
   const visible = reconcileActiveQuotaAlerts(
     aggregated.alerts,
     getAcknowledgedQuotaAlerts(),
@@ -492,16 +515,23 @@ export function setHostQuotasSnapshot(
       ? result.updatedAt
       : Date.now();
 
+  const receivedAtWallMs = Date.now();
+  const hasStaleBar =
+    quotas.some((q) => q && q.stale === true) || accounts.some((a) => a && a.stale === true);
   writeHostEntry(hostId, {
     quotas,
     accounts,
     updatedAt,
+    receivedAtWallMs,
     sources,
     loading: false,
   });
 
   const prefs = quotaAlertPrefsStore.get();
-  const alerts = evaluateQuotaAlerts(quotas, { warnRemainingPct: prefs.warnRemainingPct });
+  const alerts = evaluateQuotaAlerts(quotas, {
+    warnRemainingPct: prefs.warnRemainingPct,
+    ...(!hasStaleBar ? { nowMs: updatedAt } : {}),
+  });
   const eligible = reconcileActiveQuotaAlerts(
     alerts,
     getAcknowledgedQuotaAlerts(),
@@ -580,6 +610,7 @@ export function fetchHostQuotas(
           quotas: cur.quotas.map(bar => ({ ...bar, stale: true })),
           accounts: cur.accounts.map(account => ({ ...account, stale: true })),
         });
+        reconcileQuotaAlertCenter();
       }
       return null;
     })

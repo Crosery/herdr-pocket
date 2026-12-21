@@ -30,7 +30,6 @@ import {
   Plus,
   Settings,
   Sparkles,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -93,20 +92,25 @@ import {
   resolveIsAssistantTurnActive,
 } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
+import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
+import { DropRail } from "../components/DropRail";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl, copyToClipboard } from "../lib/bridge";
+import { getActiveToken } from "../lib/relay";
 import { normalizeReasoningText, useSmoothStreamText } from "../lib/smoothStream";
 import {
   ASSISTANT_MAX_ATTACHMENTS,
-  buildAssistantMessageWithAttachments,
-  createAttachmentFromBrowserFile,
+  buildAssistantMultimodalSubmission,
   createAttachmentFromDroppedText,
   createAttachmentFromOsPath,
   createAttachmentFromWorkspaceDrag,
-  formatAttachmentSize,
-  isReferenceOnlyAttachment,
+  evictAssistantAttachmentBlobUrl,
+  getCachedAssistantAttachmentUrl,
+  loadAssistantAttachmentBlobUrl,
+  prepareAssistantBrowserFiles,
   revokeAttachmentPreviews,
+  toDropRailStagedAttachments,
   type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
@@ -130,7 +134,6 @@ import {
   assistantConfigStore,
   assistantMemoryStore,
   assistantStore,
-  clearAssistantThread,
   decideAssistantAction,
   deleteAssistantReminder,
   fetchAcpHarnesses,
@@ -150,7 +153,6 @@ import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
   appendAgentDriverNotice,
   assistantDriverStore,
-  clearAgentDriverThread,
   resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
@@ -856,7 +858,6 @@ export function AssistantView({
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -865,6 +866,7 @@ export function AssistantView({
   const paneRootRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const composerEditSeqRef = useRef(0);
   const composerSelectionEpochRef = useRef(0);
@@ -985,18 +987,19 @@ export function AssistantView({
         captureComposerSelectionSnapshot(el, active, composerSelectionEpochRef.current);
       const startServer = settingsStore.get().server;
       const startResetSeq = assistantStore.get().resetSeq;
-      const built = await Promise.all(files.slice(0, ASSISTANT_MAX_ATTACHMENTS).map(createAttachmentFromBrowserFile));
+      const { added, notice } = await prepareAssistantBrowserFiles(attachmentsRef.current, files);
       if (
         !mountedRef.current ||
         settingsStore.get().server !== startServer ||
         assistantStore.get().resetSeq !== startResetSeq
       ) {
-        revokeAttachmentPreviews(built);
+        revokeAttachmentPreviews(added);
         return;
       }
-      addAttachments(built, initialSnap);
+      if (notice) toast(notice, added.length === 0);
+      if (added.length > 0) addAttachments(added, initialSnap);
     },
-    [addAttachments],
+    [addAttachments, toast],
   );
 
   const attachNativeClipboardItems = useCallback(
@@ -1007,20 +1010,50 @@ export function AssistantView({
       if (items.length === 0) return;
       const startServer = settingsStore.get().server;
       const startResetSeq = assistantStore.get().resetSeq;
-      const built: AssistantAttachment[] = [];
-      for (const item of items.slice(0, ASSISTANT_MAX_ATTACHMENTS)) {
+      const sliced = items.slice(0, ASSISTANT_MAX_ATTACHMENTS);
+      const decodedEntries: Array<{ file: File; path?: string }> = [];
+      const pathOnlyItems: ClipboardAttachmentNative[] = [];
+      for (const item of sliced) {
         if (item.base64) {
-          const decodedFiles = clipboardAttachmentsToFiles([item]);
-          if (decodedFiles.length > 0) {
-            const att = await createAttachmentFromBrowserFile(decodedFiles[0]!);
-            built.push(item.path ? { ...att, path: item.path } : att);
+          const decoded = clipboardAttachmentsToFiles([item]);
+          if (decoded.length > 0) {
+            decodedEntries.push({ file: decoded[0]!, ...(item.path ? { path: item.path } : {}) });
             continue;
           }
+        }
+        if (item.path) {
+          pathOnlyItems.push(item);
+        }
+      }
+
+      const built: AssistantAttachment[] = [];
+      let notice: string | undefined;
+      if (decodedEntries.length > 0) {
+        const prepared = await prepareAssistantBrowserFiles(
+          attachmentsRef.current,
+          decodedEntries.map((entry) => entry.file),
+        );
+        notice = prepared.notice;
+        const pathByFile = new Map<File, string>();
+        for (const entry of decodedEntries) {
+          if (entry.path) pathByFile.set(entry.file, entry.path);
+        }
+        for (const att of prepared.added) {
+          const nativePath = att.file ? pathByFile.get(att.file) : undefined;
+          built.push(nativePath ? { ...att, path: nativePath } : att);
+        }
+      }
+
+      for (const item of pathOnlyItems) {
+        if (attachmentsRef.current.length + built.length >= ASSISTANT_MAX_ATTACHMENTS) {
+          notice = notice ?? `单次最多附带 ${ASSISTANT_MAX_ATTACHMENTS} 个项目`;
+          break;
         }
         if (item.path) {
           built.push(createAttachmentFromOsPath(item.path, item.isDir));
         }
       }
+
       if (
         !mountedRef.current ||
         settingsStore.get().server !== startServer ||
@@ -1029,11 +1062,12 @@ export function AssistantView({
         revokeAttachmentPreviews(built);
         return;
       }
+      if (notice) toast(notice, built.length === 0);
       if (built.length > 0) {
         addAttachments(built, focusSnap);
       }
     },
-    [addAttachments],
+    [addAttachments, toast],
   );
 
   const insertClipboardFallbackText = useCallback(
@@ -1158,6 +1192,11 @@ export function AssistantView({
     e.preventDefault();
     e.stopPropagation();
     void (async () => {
+      const collected = await collectDroppedFilesSafe(snap, { maxFiles: ASSISTANT_MAX_ATTACHMENTS });
+      if (collected.files.length > 0) {
+        await attachBrowserFiles(collected.files);
+        return;
+      }
       if (native.available()) {
         const osItems = await readOsDraggedPaths();
         if (osItems.length > 0) {
@@ -1168,10 +1207,7 @@ export function AssistantView({
           return;
         }
       }
-      const collected = await collectDroppedFilesSafe(snap, { maxFiles: ASSISTANT_MAX_ATTACHMENTS });
-      if (collected.files.length > 0) {
-        await attachBrowserFiles(collected.files);
-      } else if (collected.skippedDirs.length > 0) {
+      if (collected.skippedDirs.length > 0) {
         const dirs = collected.skippedDirs
           .slice(0, ASSISTANT_MAX_ATTACHMENTS)
           .map((d) => createAttachmentFromOsPath(d, true));
@@ -1512,9 +1548,10 @@ export function AssistantView({
 
   const send = async (raw: string) => {
     const activeAttachments = attachmentsRef.current;
-    const composed = buildAssistantMessageWithAttachments(raw, activeAttachments);
-    const t = composed.trim();
-    if (!t || sendLockRef.current) return;
+    const submission = buildAssistantMultimodalSubmission(raw, activeAttachments);
+    const t = submission.text.trim();
+    const hasImages = submission.images.length > 0;
+    if ((!t && !hasImages) || sendLockRef.current) return;
     const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
     setSending(true);
@@ -1544,7 +1581,7 @@ export function AssistantView({
 
     try {
       // Instant task capture directly from Xiaoyang chat (`/task ...` or natural Chinese)
-      const parsedTask = parseAssistantQuickTaskCommand(t);
+      const parsedTask = t ? parseAssistantQuickTaskCommand(t) : null;
       if (parsedTask) {
         const created = createTaskFromAssistant(parsedTask.title, {
           dateKey: parsedTask.dateKey,
@@ -1579,13 +1616,23 @@ export function AssistantView({
           );
           return;
         }
+        const driverText =
+          t ||
+          (hasImages
+            ? `附带图片：${submission.images.map((img) => img.name).join("、")}`
+            : "");
         clearInputs();
         requestAnimationFrame(() => scrollToLatest(false));
-        await sendViaAgentDriver(t, effectiveDriverAgent);
+        await sendViaAgentDriver(driverText, effectiveDriverAgent);
       } else {
         clearInputs();
         requestAnimationFrame(() => scrollToLatest(false));
-        await sendToAssistant(t);
+        await sendToAssistant(
+          t,
+          hasImages
+            ? { images: submission.images, previewAttachments: submission.previewAttachments }
+            : undefined,
+        );
       }
       if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
     } catch (e) {
@@ -1662,6 +1709,10 @@ export function AssistantView({
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
   const hasHeaderActions = true;
   const canSendNow = composer.hasText || attachments.length > 0;
+  const stagedDropRailItems = useMemo(
+    () => toDropRailStagedAttachments(attachments),
+    [attachments],
+  );
   const convoCtx = useMemo(() => selectLatestConversationContext(items), [items]);
   const liveMood = useMemo(
     () =>
@@ -1713,10 +1764,22 @@ export function AssistantView({
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
-      {/* Hidden native file picker triggered via `+` button */}
+      {/* Hidden native file pickers triggered via `+` and image buttons */}
       <input
         ref={fileInputRef}
         type="file"
+        multiple
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) void attachBrowserFiles(picked);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/*"
         multiple
         style={{ display: "none" }}
         onChange={(e) => {
@@ -1784,11 +1847,6 @@ export function AssistantView({
                   <Phone size={14} />
                 </PocketIconButton>
               ) : null}
-              {items.length > 0 ? (
-                <PocketIconButton tooltip="开始新对话" size="sm" onClick={() => setConfirmClear(true)}>
-                  <Trash2 size={14} />
-                </PocketIconButton>
-              ) : null}
             </div>
           </div>
         ) : (
@@ -1852,11 +1910,6 @@ export function AssistantView({
                   <Phone size={13} />
                   <span>语音通话</span>
                 </PocketButton>
-              ) : null}
-              {items.length > 0 ? (
-                <PocketIconButton tooltip="清空对话" size="sm" onClick={() => setConfirmClear(true)}>
-                  <Trash2 size={14} />
-                </PocketIconButton>
               ) : null}
             </div>
           ) : null}
@@ -2048,64 +2101,17 @@ export function AssistantView({
         />
       ) : null}
 
-      {/* Floating composer with full drag-and-drop & attachment chips */}
+      {/* Floating composer with unified ChatUI DropRail & real multimodal image upload */}
       <div className="asst-composer-wrap" ref={composerWrapRef}>
         <div className="composer-card is-dot-pill">
-          {attachments.length > 0 ? (
-            <div className="asst-att-strip" data-testid="assistant-attachments-strip">
-              {attachments.map((att) => {
-                const refOnly = isReferenceOnlyAttachment(att);
-                const subText = [
-                  att.size ? formatAttachmentSize(att.size) : "",
-                  refOnly ? "仅本地预览/文件名参考" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                <div
-                  key={att.id}
-                  className="asst-att-chip"
-                  data-reference-only={refOnly ? "1" : "0"}
-                  title={
-                    att.path ||
-                    (refOnly
-                      ? `${att.name}（仅本地预览与文件名参考，当前文本通道不会上传像素/二进制内容）`
-                      : att.name)
-                  }
-                >
-                  {att.kind === "image" && att.previewUrl ? (
-                    <img src={att.previewUrl} alt={att.name} className="asst-att-thumb" />
-                  ) : (
-                    <span className="asst-att-ic" aria-hidden="true">
-                      {att.kind === "dir" ? (
-                        <Folder size={13} />
-                      ) : att.kind === "image" ? (
-                        <ImageIcon size={13} />
-                      ) : att.kind === "text-file" ? (
-                        <FileCode2 size={13} />
-                      ) : (
-                        <FileText size={13} />
-                      )}
-                    </span>
-                  )}
-                  <span className="asst-att-meta">
-                    <strong className="truncate">{att.name}</strong>
-                    {subText ? <small className="mono truncate">{subText}</small> : null}
-                  </span>
-                  <button
-                    type="button"
-                    className="asst-att-remove"
-                    aria-label={`移除 ${att.name}`}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => removeAttachment(att.id)}
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-                );
-              })}
-            </div>
-          ) : null}
+          <DropRail
+            items={stagedDropRailItems}
+            onRemove={removeAttachment}
+            wrapperClassName="asst-att-strip"
+            itemClassName="asst-att-chip"
+            removeClassName="asst-att-remove"
+            testId="assistant-attachments-strip"
+          />
 
           <div className="composer-input-wrap">
             <textarea
@@ -2143,6 +2149,16 @@ export function AssistantView({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Plus size={14} />
+              </button>
+              <button
+                type="button"
+                className="asst-attach-btn"
+                data-testid="assistant-image-btn"
+                title="上传图片（支持 PNG/JPEG/WebP/GIF，也可直接拖入或粘贴截图）"
+                aria-label="上传图片"
+                onClick={() => imageInputRef.current?.click()}
+              >
+                <ImageIcon size={14} />
               </button>
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
                 <div className="composer-model-combo" data-testid="assistant-composer-model-combo">
@@ -2394,27 +2410,6 @@ export function AssistantView({
       {inCall && callExpanded ? (
         <CallOverlay onMinimize={() => setCallExpanded(false)} duration={callDuration} />
       ) : null}
-
-      <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="开始新对话？" subtitle="聊天记录会清空，已设好的提醒不受影响。" width={380}>
-        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
-          <PocketButton variant="ghost" onClick={() => setConfirmClear(false)}>取消</PocketButton>
-          <PocketButton
-            variant="danger"
-            onClick={async () => {
-              setConfirmClear(false);
-              try {
-                await clearAssistantThread();
-                clearAgentDriverThread();
-                toast("已开始新对话");
-              } catch (e) {
-                toast(assistantActionError(e, "清空对话失败"), true);
-              }
-            }}
-          >
-            清空
-          </PocketButton>
-        </div>
-      </PocketModal>
 
       <PocketModal open={showReminders} onOpenChange={setShowReminders} title="提醒事项" width={460}>
         <div className="stack">
@@ -2886,13 +2881,31 @@ const AssistantBubble = memo(function AssistantBubble({
     );
   }
 
+  const server = settingsStore.use((s) => s.server);
+  const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
+    const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
+    if (imgs.length === 0) return [];
+    return imgs.map((att) => ({
+      id: att.id,
+      name: att.name,
+      mime: att.mime,
+      size: att.size,
+      width: att.width,
+      height: att.height,
+      src: getCachedAssistantAttachmentUrl(att, server) ?? undefined,
+      loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
+      onEvictSrc: () => evictAssistantAttachmentBlobUrl(att, server),
+    }));
+  }, [item.attachments, server]);
+
   const isUser = item.role === "user";
   const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
   const hasProgress = Boolean(
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
   );
-  const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
+  const hasText = Boolean(item.text?.trim());
+  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
       {item.origin ? <AssistantOriginChip origin={item.origin} /> : null}
@@ -2923,6 +2936,9 @@ const AssistantBubble = memo(function AssistantBubble({
             </div>
           )}
         </div>
+      ) : null}
+      {directImageItems.length > 0 ? (
+        <InlineImageStrip targets={[]} directItems={directImageItems} />
       ) : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <AssistantInlineExtras

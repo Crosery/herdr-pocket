@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -660,6 +661,176 @@ export const MAX_BODY_CHARS_HARD_CAP = 16 * 1024 * 1024;
 export const NETWORK_IDLE_QUIET_MS = 500;
 /** Max unused anonymous blank BrowserContext+Target pairs kept pre-warmed for ephemeral spaces. */
 export const MAX_WARM_ANONYMOUS_CONTEXTS = 2;
+/** Compact default timeout for `Runtime.evaluate` so heavy SPA pages fail fast instead of stalling batches 45s+. */
+export const CDP_EVAL_DEFAULT_TIMEOUT_MS = 6_000;
+/** Shorter timeout for auxiliary page probes (auth-gate, scroll hooks, nav checks). */
+export const CDP_EVAL_AUXILIARY_TIMEOUT_MS = 3_500;
+/** Max concurrent `Runtime.evaluate` executions per CDP session so main-thread JS does not pile up. */
+export const CDP_EVAL_MAX_CONCURRENT = 2;
+/** Delay after which a slow `Runtime.evaluate` pauses live screencast to relieve Chromium compositor/main-thread load. */
+export const CDP_EVAL_SLOW_RELIEF_MS = 2_000;
+/** Maximum wait time to acquire an `evalSemaphore` slot before failing fast. */
+export const CDP_EVAL_QUEUE_MAX_WAIT_MS = 4_000;
+/** Compact timeout for `Network.getResponseBody` so unfinished or evicted buffers never hang 12-15s. */
+export const CDP_NET_BODY_TIMEOUT_MS = 4_000;
+/** Max concurrent `Network.getResponseBody` CDP calls per session. */
+export const CDP_NET_BODY_MAX_CONCURRENT = 2;
+/** Compact timeout for lightweight DOM/AX fallback snapshot when `Runtime.evaluate` times out. */
+export const CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS = 3_000;
+/** Hard cap on remembered evicted network request IDs so repeated evicted lookups fail fast in O(1). */
+const MAX_EVICTED_NETWORK_IDS = 1_024;
+/** Maximum cookies dispatched per `Storage.setCookies` CDP batch. */
+export const COOKIE_SYNC_BATCH_CHUNK_SIZE = 200;
+/** Hard cap on tracked per-profile SHA-256 cookie digest caches inside a pool. */
+export const MAX_COOKIE_DIGEST_PROFILES = 32;
+/** Hard cap on remembered per-cookie SHA-256 digests within a single profile cache. */
+export const MAX_COOKIE_DIGEST_ENTRIES_PER_PROFILE = 16_384;
+const STREAMING_NET_RESOURCE_TYPES = new Set(["websocket", "eventsource", "media"]);
+const STREAMING_NET_MIME_RE = /(?:text\/event-stream|multipart\/x-mixed-replace|application\/grpc|^(?:video|audio)\/)/i;
+const NO_BODY_HTTP_STATUSES = new Set([204, 205, 304]);
+
+export interface NetworkBodyEligibility {
+  eligible: boolean;
+  code?: "NETWORK_BODY_FAILED" | "NETWORK_BODY_INFLIGHT" | "NETWORK_BODY_STREAMING" | "NETWORK_BODY_EVICTED";
+  reason?: string;
+}
+
+/**
+ * Pre-validates whether a buffered network request can safely invoke CDP `Network.getResponseBody`.
+ * Rejects unfinished, failed, streaming (SSE/WebSocket/media), and no-content (204/304) entries
+ * immediately with actionable guidance instead of hanging 12-15s inside Chromium.
+ */
+export function classifyNetworkBodyEligibility(
+  meta: Pick<BrowserNetworkEntry, "completed" | "failed" | "errorText" | "resourceType" | "mimeType" | "status"> | undefined,
+): NetworkBodyEligibility {
+  if (!meta) return { eligible: true };
+  if (meta.failed) {
+    return {
+      eligible: false,
+      code: "NETWORK_BODY_FAILED",
+      reason: `该网络请求已失败（${meta.errorText || "failed"}），无响应正文；请改用 network.list 查看状态或重新触发请求`,
+    };
+  }
+  if (!meta.completed) {
+    return {
+      eligible: false,
+      code: "NETWORK_BODY_INFLIGHT",
+      reason: "该网络请求尚未完成（仍在进行中），无法立即读取响应体；请先调用 waitForResponse() 等待完成，或改用 page.fetch() 主动拉取",
+    };
+  }
+  const rtLower = (meta.resourceType ?? "").toLowerCase();
+  const mimeLower = (meta.mimeType ?? "").toLowerCase();
+  if (STREAMING_NET_RESOURCE_TYPES.has(rtLower) || STREAMING_NET_MIME_RE.test(mimeLower)) {
+    return {
+      eligible: false,
+      code: "NETWORK_BODY_STREAMING",
+      reason: `该请求属于流式/媒体通道（${meta.mimeType || meta.resourceType}），不支持 Network.getResponseBody；请改用页面快照、console/events 或对应 JSON 接口`,
+    };
+  }
+  if (typeof meta.status === "number" && NO_BODY_HTTP_STATUSES.has(meta.status)) {
+    return {
+      eligible: false,
+      code: "NETWORK_BODY_STREAMING",
+      reason: `该请求返回 HTTP ${meta.status}（无响应正文）；请检查响应头或改抓包含正文的接口`,
+    };
+  }
+  return { eligible: true };
+}
+
+/** Stable identity tuple key for incremental cookie diffing (never contains cookie values). */
+export function computeCookieDigestKey(cookie: {
+  domain?: string;
+  url?: string;
+  path?: string;
+  name: string;
+}): string {
+  const host = (cookie.domain || cookie.url || "").trim().toLowerCase();
+  const path = cookie.path || "/";
+  return `${host}\u0000${path}\u0000${cookie.name}`;
+}
+
+/** SHA-256 content digest of a normalized CDP cookie payload (stores zero plaintext values in memory). */
+export function computeCookieContentDigest(payload: Record<string, unknown>): string {
+  const hash = createHash("sha256");
+  hash.update(String(payload.domain ?? ""));
+  hash.update("\0");
+  hash.update(String(payload.url ?? ""));
+  hash.update("\0");
+  hash.update(String(payload.path ?? "/"));
+  hash.update("\0");
+  hash.update(String(payload.name ?? ""));
+  hash.update("\0");
+  hash.update(String(payload.value ?? ""));
+  hash.update("\0");
+  hash.update(String(payload.expires ?? ""));
+  hash.update("\0");
+  hash.update(payload.secure ? "1" : "0");
+  hash.update(payload.httpOnly ? "1" : "0");
+  hash.update("\0");
+  hash.update(String(payload.sameSite ?? ""));
+  if (payload.partitionKey && typeof payload.partitionKey === "object") {
+    const pk = payload.partitionKey as { topLevelSite?: string; hasCrossSiteAncestor?: boolean };
+    hash.update("\0");
+    hash.update(String(pk.topLevelSite ?? ""));
+    hash.update(pk.hasCrossSiteAncestor ? "1" : "0");
+  }
+  return hash.digest("hex");
+}
+
+interface BoundedSemaphore {
+  acquire(maxWaitMs: number, label: string): Promise<() => void>;
+  inFlight(): number;
+}
+
+function createBoundedSemaphore(maxConcurrent: number): BoundedSemaphore {
+  const cap = Math.max(1, Math.floor(maxConcurrent));
+  let active = 0;
+  const waiters: Array<{ resolve: (release: () => void) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }> = [];
+
+  const makeRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = waiters.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve(makeRelease());
+        return;
+      }
+      active = Math.max(0, active - 1);
+    };
+  };
+
+  return {
+    inFlight: () => active,
+    acquire(maxWaitMs: number, label: string): Promise<() => void> {
+      if (active < cap) {
+        active += 1;
+        return Promise.resolve(makeRelease());
+      }
+      const waitBudget = Math.max(50, Math.round(maxWaitMs));
+      return new Promise<() => void>((resolve, reject) => {
+        const entry = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const idx = waiters.indexOf(entry);
+            if (idx >= 0) waiters.splice(idx, 1);
+            reject(
+              Object.assign(
+                new Error(`${label} 并发队列繁忙（等待超过 ${waitBudget}ms），已快速降级释放通道`),
+                { code: "CDP_CONCURRENCY_TIMEOUT" },
+              ),
+            );
+          }, waitBudget),
+        };
+        entry.timer.unref?.();
+        waiters.push(entry);
+      });
+    },
+  };
+}
 const BINARY_DISCOVERY_TTL_MS = 15_000;
 const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_token|id_token|refresh_token|auth|authorization|key|api_key|apikey|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|code|secret|password|pwd|session|sid|ticket|jwt|cookie)$/i;
 
@@ -1617,6 +1788,12 @@ export class CdpSession {
   private docWatermarkSeq = 0;
   private networkEntries: BrowserNetworkEntry[] = [];
   private networkById = new Map<string, BrowserNetworkEntry>();
+  private evictedNetworkIds = new Set<string>();
+  private readonly evalSemaphore = createBoundedSemaphore(CDP_EVAL_MAX_CONCURRENT);
+  private readonly netBodySemaphore = createBoundedSemaphore(CDP_NET_BODY_MAX_CONCURRENT);
+  private evalActiveCount = 0;
+  private screencastPausedForEvalRelief = false;
+  private readonly localCookieDigestMap = new Map<string, string>();
   private networkWatchers = new Set<{
     onEntry: (entry: BrowserNetworkEntry) => void;
     onClose: (err: Error) => void;
@@ -2083,18 +2260,68 @@ export class CdpSession {
   clearNetwork(): void {
     this.networkEntries = [];
     this.networkById.clear();
+    this.evictedNetworkIds.clear();
     for (const cb of this.networkChangeListeners) cb();
   }
 
   async getNetworkBody(
     requestId: string,
-    opts?: { maxBytes?: number; saveAs?: string },
+    opts?: { maxBytes?: number; saveAs?: string; timeoutMs?: number },
   ): Promise<BrowserNetworkBodyResult> {
     if (this.authBlackout) {
       throw new Error("当前正处于私密登录/认证交接期间，已暂停读取网络响应体");
     }
     const meta = this.networkById.get(requestId);
-    const res = await this.cdp("Network.getResponseBody", { requestId });
+    if (!meta) {
+      if (this.inflightRequests.has(requestId)) {
+        throw Object.assign(
+          new Error("该网络请求尚未完成（仍在进行中），无法立即读取响应体；请先调用 waitForResponse() 等待完成，或改用 page.fetch() 主动拉取"),
+          { code: "NETWORK_BODY_INFLIGHT" },
+        );
+      }
+      if (this.evictedNetworkIds.has(requestId)) {
+        throw Object.assign(
+          new Error("该请求的响应缓存已从环形缓冲驱逐，无法读取正文；请重新触发请求后尽快读取或改用 waitForResponse({ includeBody: true })"),
+          { code: "NETWORK_BODY_EVICTED" },
+        );
+      }
+    } else {
+      const eligibility = classifyNetworkBodyEligibility(meta);
+      if (!eligibility.eligible) {
+        throw Object.assign(new Error(eligibility.reason || "该网络请求不支持读取响应正文"), {
+          code: eligibility.code ?? "NETWORK_BODY_UNAVAILABLE",
+        });
+      }
+    }
+
+    const effectiveTimeoutMs =
+      typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? Math.min(CDP_NET_BODY_TIMEOUT_MS, Math.round(opts.timeoutMs))
+        : CDP_NET_BODY_TIMEOUT_MS;
+
+    const release = await this.netBodySemaphore.acquire(effectiveTimeoutMs, "Network.getResponseBody");
+    let res: { body?: unknown; base64Encoded?: unknown } | undefined;
+    try {
+      res = await this.cdp("Network.getResponseBody", { requestId }, effectiveTimeoutMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/超时|timeout/i.test(msg)) {
+        throw Object.assign(
+          new Error(`读取网络响应体超时（${effectiveTimeoutMs}ms）：Chromium 响应缓冲繁忙或未落盘；建议改用 page.fetch() 或 waitForResponse({ includeBody: true })`),
+          { code: "NETWORK_BODY_TIMEOUT" },
+        );
+      }
+      if (/no resource with given identifier|evicted|not found/i.test(msg)) {
+        this.evictedNetworkIds.add(requestId);
+        throw Object.assign(
+          new Error("Chromium 已驱逐该请求的响应体缓存，无法读取正文；请重新触发请求并使用 waitForResponse({ includeBody: true })"),
+          { code: "NETWORK_BODY_EVICTED" },
+        );
+      }
+      throw err;
+    } finally {
+      release();
+    }
     const rawBody = typeof res?.body === "string" ? res.body : "";
     const base64Encoded = Boolean(res?.base64Encoded);
     let savedPath: string | undefined;
@@ -2452,11 +2679,21 @@ export class CdpSession {
   }
 
   private recordNetworkEntry(entry: BrowserNetworkEntry): void {
+    this.evictedNetworkIds.delete(entry.requestId);
     this.networkById.set(entry.requestId, entry);
     this.networkEntries.push(entry);
     while (this.networkEntries.length > MAX_NETWORK_ENTRIES) {
       const old = this.networkEntries.shift();
-      if (old) this.networkById.delete(old.requestId);
+      if (old) {
+        this.networkById.delete(old.requestId);
+        this.evictedNetworkIds.delete(old.requestId);
+        this.evictedNetworkIds.add(old.requestId);
+        while (this.evictedNetworkIds.size > MAX_EVICTED_NETWORK_IDS) {
+          const oldestEvicted = this.evictedNetworkIds.values().next().value;
+          if (oldestEvicted === undefined) break;
+          this.evictedNetworkIds.delete(oldestEvicted);
+        }
+      }
     }
     for (const cb of this.networkChangeListeners) cb();
   }
@@ -2825,20 +3062,99 @@ export class CdpSession {
     return this.cdp(method, params, timeoutMs);
   }
 
-  async evalJson<T = unknown>(expression: string, timeoutMs = 15_000): Promise<T> {
-    const res = await this.cdp(
-      "Runtime.evaluate",
-      {
-        expression,
-        returnByValue: true,
-        awaitPromise: true,
-      },
-      timeoutMs,
-    );
-    if (res?.exceptionDetails) {
-      throw new Error(String(res.exceptionDetails.text || res.exceptionDetails.exception?.description || "Page evaluate error"));
+  async evalJson<T = unknown>(expression: string, timeoutMs = CDP_EVAL_DEFAULT_TIMEOUT_MS): Promise<T> {
+    const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : CDP_EVAL_DEFAULT_TIMEOUT_MS;
+    const waitBudget = Math.min(safeTimeoutMs, CDP_EVAL_QUEUE_MAX_WAIT_MS);
+    const release = await this.evalSemaphore.acquire(waitBudget, "Runtime.evaluate");
+    this.evalActiveCount += 1;
+    let reliefTimer: NodeJS.Timeout | null = null;
+    const pauseScreencastForRelief = () => {
+      if (this.closed || !this.screencastActive || this.screencastPausedForEvalRelief) return;
+      this.screencastPausedForEvalRelief = true;
+      this.screencastActive = false;
+      void this.cdp("Page.stopScreencast", {}, CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS).catch(() => {});
+    };
+    const reliefDelayMs = Math.min(CDP_EVAL_SLOW_RELIEF_MS, Math.max(250, Math.floor(safeTimeoutMs / 2)));
+    if (this.screencastActive && !this.screencastPausedForEvalRelief) {
+      reliefTimer = setTimeout(pauseScreencastForRelief, reliefDelayMs);
+      reliefTimer.unref?.();
     }
-    return res?.result?.value as T;
+    try {
+      const res = await this.cdp(
+        "Runtime.evaluate",
+        {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        safeTimeoutMs,
+      );
+      if (res?.exceptionDetails) {
+        throw new Error(String(res.exceptionDetails.text || res.exceptionDetails.exception?.description || "Page evaluate error"));
+      }
+      return res?.result?.value as T;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/超时|timeout/i.test(msg)) {
+        pauseScreencastForRelief();
+      }
+      throw err;
+    } finally {
+      if (reliefTimer) clearTimeout(reliefTimer);
+      this.evalActiveCount = Math.max(0, this.evalActiveCount - 1);
+      if (this.evalActiveCount === 0 && this.screencastPausedForEvalRelief) {
+        this.screencastPausedForEvalRelief = false;
+        if (!this.closed && this.listeners.size > 0 && !this.screencastActive) {
+          void this.startScreencastNow();
+        }
+      }
+      release();
+    }
+  }
+
+  /**
+   * Lightweight CDP-level fallback when `Runtime.evaluate` times out on a saturated SPA main thread.
+   * Reads Accessibility tree / shallow DOM metadata without running JavaScript in the page.
+   */
+  async captureLightweightDomFallback(
+    timeoutMs = CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS,
+  ): Promise<{ url: string; title: string; text: string; lines: string[]; degraded: true }> {
+    const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS;
+    const lines: string[] = [];
+    let rootAxTitle = "";
+    const axRes = await this.cdp("Accessibility.getFullAXTree", { depth: 3 }, budget).catch(() => null);
+    const nodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
+    for (const node of nodes) {
+      if (lines.length >= 60) break;
+      const role = typeof node?.role?.value === "string" ? node.role.value : "";
+      const name = typeof node?.name?.value === "string" ? node.name.value.trim() : "";
+      if (role === "RootWebArea" && name && !rootAxTitle) {
+        rootAxTitle = name.slice(0, 140);
+      }
+      if (!name || role === "none" || role === "generic" || role === "InlineTextBox") continue;
+      lines.push(`[${role || "node"}] ${name.slice(0, 140)}`);
+    }
+    if (lines.length === 0) {
+      const docRes = await this.cdp("DOM.getDocument", { depth: 2 }, budget).catch(() => null);
+      const docUrl = typeof docRes?.root?.documentURL === "string" ? docRes.root.documentURL : "";
+      if (docUrl && !docUrl.startsWith("chrome-error://")) this.url = docUrl;
+    }
+    const resolvedTitle =
+      rootAxTitle && (!this.title || this.title === this.url) ? rootAxTitle : this.title || rootAxTitle || "";
+    const header = [
+      `Title: ${resolvedTitle || "(loading)"}`,
+      `URL: ${this.url || "about:blank"}`,
+      "[degraded: Runtime.evaluate 超时，已自动暂停截屏降压并降级为轻量无障碍/DOM 摘要；如需完整画面请改用 screenshot]",
+    ];
+    const body = lines.length > 0 ? lines : ["(页面主线程繁忙，暂无可提取无障碍节点)"];
+    const allLines = [...header, ...body];
+    return {
+      url: this.url || "about:blank",
+      title: resolvedTitle,
+      text: allLines.join("\n"),
+      lines: allLines,
+      degraded: true,
+    };
   }
 
   async navigateTo(
@@ -3541,17 +3857,29 @@ export class CdpSession {
         hasCrossSiteAncestor?: boolean;
       };
     }>,
-  ): Promise<{ applied: number; rejected: number; domains: number }> {
-    if (!cookies.length) return { applied: 0, rejected: 0, domains: 0 };
+    opts?: { force?: boolean; profileDigestMap?: Map<string, string> },
+  ): Promise<{ applied: number; rejected: number; domains: number; unchanged?: number; chunks?: number }> {
+    const includeDiffMeta = opts !== undefined;
+    if (!cookies.length) {
+      return includeDiffMeta
+        ? { applied: 0, rejected: 0, domains: 0, unchanged: 0, chunks: 0 }
+        : { applied: 0, rejected: 0, domains: 0 };
+    }
 
     type PreparedCookie = {
       payload: Record<string, unknown>;
       baseDomain: string;
+      digestKey: string;
+      digest: string;
     };
 
     const nowSec = Math.floor(Date.now() / 1000);
     const prepared: PreparedCookie[] = [];
+    const appliedDomains = new Set<string>();
     let rejected = 0;
+    let unchanged = 0;
+    const digestMap = opts?.profileDigestMap ?? this.localCookieDigestMap;
+    const forceFull = Boolean(opts?.force);
 
     for (const raw of cookies) {
       if (!raw || typeof raw.name !== "string" || !raw.name.trim() || typeof raw.value !== "string") {
@@ -3656,16 +3984,40 @@ export class CdpSession {
         };
       }
 
-      prepared.push({ payload, baseDomain: bareHost });
+      const digestKey = computeCookieDigestKey({
+        domain: typeof payload.domain === "string" ? payload.domain : undefined,
+        url: typeof payload.url === "string" ? payload.url : undefined,
+        path,
+        name,
+      });
+      const digest = computeCookieContentDigest(payload);
+      if (!forceFull && digestMap.get(digestKey) === digest) {
+        unchanged += 1;
+        appliedDomains.add(bareHost);
+        continue;
+      }
+
+      prepared.push({ payload, baseDomain: bareHost, digestKey, digest });
     }
 
     if (!prepared.length) {
-      return { applied: 0, rejected, domains: 0 };
+      return includeDiffMeta
+        ? { applied: 0, rejected, domains: appliedDomains.size, unchanged, chunks: 0 }
+        : { applied: unchanged, rejected, domains: appliedDomains.size };
     }
 
+    const commitDigest = (item: PreparedCookie) => {
+      digestMap.delete(item.digestKey);
+      digestMap.set(item.digestKey, item.digest);
+      while (digestMap.size > MAX_COOKIE_DIGEST_ENTRIES_PER_PROFILE) {
+        const oldest = digestMap.keys().next().value;
+        if (oldest === undefined) break;
+        digestMap.delete(oldest);
+      }
+    };
+
     let applied = 0;
-    const appliedDomains = new Set<string>();
-    const CHUNK = 200;
+    let chunks = 0;
     const ctxParams = this.browserContextId ? { browserContextId: this.browserContextId } : {};
 
     const applyBatch = async (slice: PreparedCookie[]): Promise<void> => {
@@ -3679,9 +4031,11 @@ export class CdpSession {
           },
           slice.length > 1 ? 15_000 : 5_000,
         );
+        chunks += 1;
         applied += slice.length;
         for (const item of slice) {
           appliedDomains.add(item.baseDomain);
+          commitDigest(item);
         }
         return;
       } catch (err) {
@@ -3700,8 +4054,10 @@ export class CdpSession {
           try {
             const res = await this.cdp("Network.setCookie", slice[0]!.payload, 5_000);
             if (res?.success === true) {
+              chunks += 1;
               applied += 1;
               appliedDomains.add(slice[0]!.baseDomain);
+              commitDigest(slice[0]!);
               return;
             }
           } catch {
@@ -3712,10 +4068,12 @@ export class CdpSession {
       }
     };
 
-    for (let i = 0; i < prepared.length; i += CHUNK) {
-      await applyBatch(prepared.slice(i, i + CHUNK));
+    for (let i = 0; i < prepared.length; i += COOKIE_SYNC_BATCH_CHUNK_SIZE) {
+      await applyBatch(prepared.slice(i, i + COOKIE_SYNC_BATCH_CHUNK_SIZE));
     }
-    return { applied, rejected, domains: appliedDomains.size };
+    return includeDiffMeta
+      ? { applied, rejected, domains: appliedDomains.size, unchanged, chunks }
+      : { applied: applied + unchanged, rejected, domains: appliedDomains.size };
   }
 
   async refreshNavState(): Promise<void> {
@@ -4256,6 +4614,40 @@ export class CdpBrowserPool {
   private readonly isPersistentRuntime: boolean;
   private popupListeners = new Set<(info: PopupTargetInfo) => void>();
   private destroyedListeners = new Set<(targetId: string) => void>();
+  private cookieDigestsByScope = new Map<string, Map<string, string>>();
+
+  /**
+   * Returns a bounded per-profile SHA-256 cookie digest map so persistent spaces sharing a
+   * Chromium profile skip redundant full cookie writes (`unchanged > 0`, `chunks === 0`), while
+   * isolated ephemeral `browserContextId` spaces keep independent digest scopes.
+   */
+  getCookieDigestMap(scopeKey = "default"): Map<string, string> {
+    const cleanKey = scopeKey.trim() || "default";
+    let existing = this.cookieDigestsByScope.get(cleanKey);
+    if (existing) {
+      this.cookieDigestsByScope.delete(cleanKey);
+      this.cookieDigestsByScope.set(cleanKey, existing);
+      return existing;
+    }
+    existing = new Map<string, string>();
+    this.cookieDigestsByScope.set(cleanKey, existing);
+    while (this.cookieDigestsByScope.size > MAX_COOKIE_DIGEST_PROFILES) {
+      const oldest = this.cookieDigestsByScope.keys().next().value;
+      if (oldest === undefined) break;
+      this.cookieDigestsByScope.delete(oldest);
+    }
+    return existing;
+  }
+
+  clearCookieDigestScope(scopeKey: string): void {
+    const cleanKey = scopeKey.trim();
+    if (cleanKey) this.cookieDigestsByScope.delete(cleanKey);
+  }
+
+  /** Clears all cached cookie SHA-256 digests (called on browser crash, shutdown, or relaunch so fresh processes always receive cookies). */
+  clearAllCookieDigestScopes(): void {
+    this.cookieDigestsByScope.clear();
+  }
 
   constructor(
     profileRoot = join(stateDir(), "portal-chrome"),
@@ -4508,6 +4900,7 @@ export class CdpBrowserPool {
       this.idleTimer = null;
     }
     this.disposeStandbySessions(false);
+    this.clearAllCookieDigestScopes();
     this.explicitTargets.clear();
     this.deferredTargets.clear();
     this.cachedBrowserUa = null;
@@ -4877,6 +5270,8 @@ export class CdpBrowserPool {
   }
 
   async disposeBrowserContext(browserContextId: string): Promise<void> {
+    this.clearCookieDigestScope(browserContextId);
+    this.clearCookieDigestScope(`ephemeral:${browserContextId}`);
     if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN) return;
     await this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
   }

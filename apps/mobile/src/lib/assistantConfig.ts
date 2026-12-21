@@ -48,6 +48,8 @@ import { MEMORY_DEFAULT_FETCH_LIMIT, MEMORY_SEARCH_DEFAULT_LIMIT } from "./memor
 import { useLive, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { markLocalAssistantOnboardingDismissed } from "./mobileAssistantOnboarding";
+import { applyMobileOnboardingPresets } from "./assistant";
+import { syncAssistantWorkspace } from "./assistantWorkspace";
 import { isMockServer } from "./mock";
 import { mockConfig } from "./mockConfig";
 
@@ -393,17 +395,33 @@ export async function applyAssistantOnboarding(
   };
   if (demo()) {
     const res = await mockConfig.applyOnboarding(payload);
+    const localSeed =
+      Array.isArray(payload.presets) && payload.presets.length > 0
+        ? await applyMobileOnboardingPresets(payload.presets)
+        : { seededTasks: 0, existingPresets: [] };
     if (gen === generation) {
       useAssistantConfig.setState({ config: res.config, configError: null, configStale: false });
       useLive.setState({ lifecycle: res.lifecycle, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
       applyAppearanceLocally();
     }
-    return res;
+    return {
+      ...res,
+      seededTasks: localSeed.seededTasks,
+      existingPresets: localSeed.existingPresets,
+    };
   }
   if (useLive.getState().lifecycleLegacyFallback) {
     markLocalAssistantOnboardingDismissed(server, "completed");
     applyAppearanceLocally();
-    return { config: useAssistantConfig.getState().config, seededTasks: 0, existingPresets: [] };
+    const localSeed =
+      Array.isArray(payload.presets) && payload.presets.length > 0
+        ? await applyMobileOnboardingPresets(payload.presets).catch(() => ({ seededTasks: 0, existingPresets: [] }))
+        : { seededTasks: 0, existingPresets: [] };
+    return {
+      config: useAssistantConfig.getState().config,
+      seededTasks: localSeed.seededTasks,
+      existingPresets: localSeed.existingPresets,
+    };
   }
   try {
     const res = await request<{
@@ -423,6 +441,9 @@ export async function applyAssistantOnboarding(
       }
       applyAppearanceLocally();
       markLocalAssistantOnboardingDismissed(server, "completed");
+      if (Array.isArray(payload.presets) && payload.presets.length > 0) {
+        void syncAssistantWorkspace();
+      }
     }
     return res;
   } catch (e) {
@@ -431,7 +452,15 @@ export async function applyAssistantOnboarding(
       markLocalAssistantOnboardingDismissed(server, "completed");
       applyAppearanceLocally();
       useLive.setState({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
-      return { config: useAssistantConfig.getState().config, seededTasks: 0, existingPresets: [] };
+      const localSeed =
+        Array.isArray(payload.presets) && payload.presets.length > 0
+          ? await applyMobileOnboardingPresets(payload.presets).catch(() => ({ seededTasks: 0, existingPresets: [] }))
+          : { seededTasks: 0, existingPresets: [] };
+      return {
+        config: useAssistantConfig.getState().config,
+        seededTasks: localSeed.seededTasks,
+        existingPresets: localSeed.existingPresets,
+      };
     }
     throw err;
   }

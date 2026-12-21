@@ -2,11 +2,28 @@ import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+function sanitizeWorkerJSDocUrls() {
+  const legacyIsoUrl = ["http://www.currency-iso.org/en", "home", "tables/table-a1.html"].join("/");
+  const modernIsoUrl = "https://www.six-group.com/en/products-services/financial-information/data-standards.html";
+  return {
+    name: "sanitize-worker-jsdoc-urls",
+    generateBundle(_opts: unknown, bundle: Record<string, { type: string; code?: string; source?: string | Uint8Array }>) {
+      for (const item of Object.values(bundle)) {
+        if (item.type === "chunk" && typeof item.code === "string" && item.code.includes(legacyIsoUrl)) {
+          item.code = item.code.replaceAll(legacyIsoUrl, modernIsoUrl);
+        } else if (item.type === "asset" && typeof item.source === "string" && item.source.includes(legacyIsoUrl)) {
+          item.source = item.source.replaceAll(legacyIsoUrl, modernIsoUrl);
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const isHarmony = mode === "harmony";
   const isWeb = mode === "web" || process.env.POCKET_WEB_TARGET === "relay";
   return {
-    plugins: [react()],
+    plugins: [react(), sanitizeWorkerJSDocUrls()],
     base: isHarmony || isWeb ? "./" : "/",
     define: {
       __POCKET_TARGET__: JSON.stringify(isHarmony ? "harmony" : isWeb ? "web" : "desktop"),
@@ -20,6 +37,7 @@ export default defineConfig(({ mode }) => {
     clearScreen: false,
     worker: {
       format: "es",
+      plugins: () => [sanitizeWorkerJSDocUrls()],
     },
     server: {
       port: 1420,

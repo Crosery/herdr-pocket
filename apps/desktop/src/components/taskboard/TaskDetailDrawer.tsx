@@ -23,7 +23,7 @@ import {
   User,
   X,
 } from "lucide-react";
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import type { Agent, Device, TaskExecutor } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "../../lib/bridge";
 import { RichMarkdown } from "../../lib/markdown";
 import type { BoardSync, TaskCard, TaskPriority, TaskStatus } from "../../lib/taskBoardStore";
@@ -56,9 +56,25 @@ import {
   formatTimestampFull,
   formatTimestampShort,
 } from "./calendarUtils";
+import { formatTaskDetailSourceRef, resolveTaskExecutor } from "./taskCalendarFilter";
 
 const COPY_FEEDBACK_MS = 1600;
 const PRIORITY_LIST: readonly TaskPriority[] = ["p0", "p1", "p2"] as const;
+
+function isRedundantCompletionReceiptText(
+  text: string,
+  receipt: NonNullable<NonNullable<TaskCard["trace"]>["completionReceipt"]> | undefined,
+): boolean {
+  if (!receipt) return false;
+  const cleanText = text.trim();
+  const cleanSummary = receipt.summary.trim();
+  if (!cleanText || !cleanSummary) return false;
+  return (
+    cleanText === cleanSummary ||
+    (cleanText.startsWith("自动核销 · 来自") && cleanText.includes(cleanSummary)) ||
+    (cleanText.startsWith("已划掉日历事项。") && cleanText.includes(cleanSummary))
+  );
+}
 
 export interface TaskDetailDrawerProps {
   task: TaskCard | null;
@@ -77,6 +93,7 @@ export interface TaskDetailDrawerProps {
   scheduleBlock: ReactNode;
   onClose: () => void;
   onUpdateTask: (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => void;
+  onExecutorChange?: (executor: TaskExecutor) => void;
   onReschedule: (targetDateKey: string, label: string) => void;
   onFieldChange: (field: DetailEditableField, value: string) => void;
   onAdoptRemoteField: (field: DetailEditableField) => void;
@@ -106,6 +123,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   scheduleBlock,
   onClose,
   onUpdateTask,
+  onExecutorChange,
   onReschedule,
   onFieldChange,
   onAdoptRemoteField,
@@ -182,8 +200,15 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [task, editingTitle, titleDraft, hasDirtyText, onUpdateTask, onSaveEdits]);
 
+  const visibleCompletionReceipt =
+    task?.status === "done" ? task.trace?.completionReceipt : undefined;
   const quickTargets = useMemo(() => computeQuickRescheduleTargets(todayKey), [todayKey]);
-  const timelineEntries = useMemo(() => (task ? buildTaskTimelineEntries(task) : []), [task]);
+  const timelineEntries = useMemo(() => {
+    if (!task) return [];
+    const all = buildTaskTimelineEntries(task);
+    if (!visibleCompletionReceipt) return all;
+    return all.filter((entry) => !isRedundantCompletionReceiptText(entry.text, visibleCompletionReceipt));
+  }, [task, visibleCompletionReceipt]);
 
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
@@ -304,9 +329,12 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                 <span className={`tb-detail-source src-${task.source}`} data-testid="task-detail-source-badge">
                   {renderSourceIcon(task.source)}
                   <span>{SOURCE_META[task.source].label}</span>
-                  {task.sourceRef && task.sourceRef !== SOURCE_META[task.source].label ? (
-                    <span className="tb-detail-source-ref">· {task.sourceRef}</span>
-                  ) : null}
+                  {(() => {
+                    const detailSourceRef = formatTaskDetailSourceRef(task, SOURCE_META[task.source].label);
+                    return detailSourceRef ? (
+                      <span className="tb-detail-source-ref" data-testid="task-detail-source-ref">· {detailSourceRef}</span>
+                    ) : null;
+                  })()}
                 </span>
 
                 {safeExternalUrl ? (
@@ -432,6 +460,48 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  <div className="tb-detail-prop-row">
+                    <span className="tb-detail-prop-label">执行方</span>
+                    <div
+                      className="tb-executor-seg"
+                      role="group"
+                      aria-label="任务执行方"
+                      data-testid="task-detail-executor-group"
+                    >
+                      {(() => {
+                        const effectiveExecutor = resolveTaskExecutor(task);
+                        const handlePick = (nextExec: TaskExecutor) => {
+                          if (onExecutorChange) onExecutorChange(nextExec);
+                          else onUpdateTask({ executor: nextExec });
+                        };
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              aria-pressed={effectiveExecutor === "human"}
+                              data-testid="task-detail-executor-human"
+                              className={`tb-executor-opt is-human${effectiveExecutor === "human" ? " is-active" : ""}`}
+                              onClick={() => handlePick("human")}
+                            >
+                              <User size={11.5} />
+                              <span>我来做</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={effectiveExecutor === "assistant"}
+                              data-testid="task-detail-executor-assistant"
+                              className={`tb-executor-opt is-assistant${effectiveExecutor === "assistant" ? " is-active" : ""}`}
+                              onClick={() => handlePick("assistant")}
+                            >
+                              <Bot size={11.5} />
+                              <span>助理自动做</span>
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -702,7 +772,31 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   </div>
                 ) : null}
 
-                {/* AI Execution Result sub-card */}
+                {visibleCompletionReceipt ? (
+                  <div className="tb-trace-result-block" data-testid="task-detail-completion-receipt">
+                    <div className="tb-detail-section-head">
+                      <span className="tb-trace-sub-label">完成回执</span>
+                      <PocketBadge tone="mint">
+                        {formatTimestampFull(visibleCompletionReceipt.completedAt)}
+                      </PocketBadge>
+                    </div>
+                    <div className="tb-trace-result-card">
+                      <small className="mono">
+                        来源：
+                        {[visibleCompletionReceipt.deviceName, visibleCompletionReceipt.sessionTitle]
+                          .filter(Boolean)
+                          .join(" / ") || "在线会话"}
+                      </small>
+                      <p style={{ margin: "4px 0 0", overflowWrap: "anywhere" }}>
+                        {visibleCompletionReceipt.summary}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* AI Execution Result sub-card (suppressed when identical to rendered completion receipt) */}
+                {editingResult ||
+                !isRedundantCompletionReceiptText(activeDraft.values.executionResult, visibleCompletionReceipt) ? (
                 <div className="tb-trace-result-block">
                   <div className="tb-detail-section-head">
                     <span className="tb-trace-sub-label">AI 执行结论</span>
@@ -755,6 +849,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   )}
                   {renderRemoteHint("executionResult")}
                 </div>
+                ) : null}
 
                 {/* Chronological Timeline */}
                 {timelineEntries.length > 0 ? (

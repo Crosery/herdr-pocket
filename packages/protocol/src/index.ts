@@ -1,5 +1,7 @@
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
+import type { FileEncoding } from "./fileEncoding.ts";
+export * from "./fileEncoding.ts";
 import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
 import type {
@@ -1732,6 +1734,8 @@ export interface RpcMethods {
       path: string;
       maxBytes?: number;
       offset?: number;
+      /** Explicit text encoding override for re-opening a file with a chosen charset. */
+      encoding?: FileEncoding | string;
       /** Request a downscaled raster thumbnail for fast inline previews; older hosts ignore this. */
       thumbnail?: boolean;
       /** Desired max longest edge in pixels when `thumbnail` is true (clamped by hostd). */
@@ -1753,6 +1757,10 @@ export interface RpcMethods {
       /** Bytes of the file this answer covers. */
       bytes: number;
       text?: string;
+      /** Detected or requested canonical text encoding (e.g. `utf-8`, `utf-8-bom`, `gb18030`, `utf-16le`). */
+      encoding?: FileEncoding;
+      /** True when the file starts with a Byte Order Mark matching its text encoding. */
+      bom?: boolean;
       base64?: string;
       mime?: string;
       /** True when `base64`/`mime` carry a downscaled thumbnail instead of original full-res bytes. */
@@ -1764,14 +1772,15 @@ export interface RpcMethods {
     };
   };
   /**
-   * Atomically writes UTF-8 text content to a file inside the agent's working folder.
+   * Atomically writes text content to a file inside the agent's working folder.
    * Refuses paths outside the folder, symlinks escaping the folder, private/credential files,
    * directories, and payloads over `FILES_LIMITS.writeMax`. When `expectedMtime` is supplied
    * and `force` is not true, rejects with `conflict` if the file's mtime changed on disk.
+   * Preserves existing file encoding by default or transcodes when `encoding` is specified.
    */
   "files.write": {
-    params: { agent: string; path: string; content: string; expectedMtime?: number; force?: boolean };
-    result: { path: string; size: number; mtime: number };
+    params: { agent: string; path: string; content: string; encoding?: FileEncoding | string; expectedMtime?: number; force?: boolean };
+    result: { path: string; size: number; mtime: number; encoding?: FileEncoding; bom?: boolean };
   };
   /**
    * Deletes a file, symlink, or directory inside the agent's working folder.
@@ -4270,8 +4279,74 @@ export interface AssistantSubAssistantConfig {
   debounceMs?: number;
 }
 
-export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "slack", "telegram", "qq", "discord", "email", "rss", "webhook"] as const;
+export const ASSISTANT_CONNECTOR_KINDS = [
+  "feishu",
+  "wechat",
+  "wecom",
+  "dingtalk",
+  "slack",
+  "telegram",
+  "qq",
+  "discord",
+  "email",
+  "rss",
+  "webhook",
+] as const;
 export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
+
+export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "qq", "wecom", "dingtalk"] as const;
+export type SocialQrPlatform = (typeof SOCIAL_QR_PLATFORMS)[number];
+
+export type SocialProvisionStatus =
+  | "starting"
+  | "pending"
+  | "scanned"
+  | "slow_down"
+  | "saving"
+  | "connected"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export type SocialProvisionStage = "qr.begin" | "qr.poll" | "credentials.save";
+
+export type SocialProvisionErrorCode =
+  | "network_error"
+  | "timeout"
+  | "http_error"
+  | "provider_rejected"
+  | "invalid_qr"
+  | "invalid_response"
+  | "access_denied"
+  | "expired"
+  | "verify_required"
+  | "verify_blocked"
+  | "credentials_invalid"
+  | "credentials_save_failed"
+  | "provision_failed";
+
+export interface SocialProvisionAttemptView {
+  id: string;
+  platform: SocialQrPlatform;
+  status: SocialProvisionStatus;
+  /** Verified platform QR target URL; encoded to PNG/SVG locally by the client UI. */
+  qrUrl?: string;
+  /** Human-friendly scanning instruction. */
+  instruction: string;
+  /** Optional status detail shown under the QR code. */
+  statusText?: string;
+  expiresAt: number;
+  createdAt: number;
+  error?: string;
+  errorCode?: SocialProvisionErrorCode;
+  stage?: SocialProvisionStage;
+  hint?: string;
+  httpStatus?: number;
+  providerCode?: string;
+  referenceId?: string;
+  connectorId?: string;
+  connectorLabel?: string;
+}
 
 export interface AssistantConnectorTestResult {
   ok: boolean;
@@ -4285,6 +4360,7 @@ export type AssistantConnectorLiveState =
   | "reconnecting"
   | "needs_pairing"
   | "needs_credentials"
+  | "expired"
   | "failed"
   | "paused";
 
@@ -5057,6 +5133,63 @@ export function formatAssistantSourceDeviceContext(source: AssistantSourceDevice
   return `[当前消息发送设备：${kindLabel} · viewer="${viewerLabel}"（${viewerPlatform}），非电脑主机]`;
 }
 
+/**
+ * Multimodal attachment bounds for Personal Assistant messages (`POST /v1/assistant/messages`
+ * and authenticated `GET /v1/assistant/attachments/:id`).
+ *
+ * Rationale:
+ * - `maxImages` (6) aligns with `PUT_LIMITS.files` while covering 4-image ACP turns plus
+ *   multi-screenshot cloud turns without overflowing WS or vision budgets.
+ * - `maxImageBytes` (5 MiB) aligns with `PUT_LIMITS.fileBytes` and stays below upstream
+ *   vision payload ceilings across Anthropic, OpenAI, and Gemini.
+ * - `maxTotalBytes` (12 MiB) bounds total decoded attachment disk usage per turn.
+ * - `maxRequestBodyBytes` (18 MiB) covers ~12 MiB decoded images after 4/3 base64 expansion
+ *   plus message text and JSON envelope overhead.
+ * - `allowedImageMimes` strictly permits safe raster formats and excludes scriptable types
+ *   such as `image/svg+xml` and `text/html`.
+ */
+export const ASSISTANT_ATTACHMENT_LIMITS = {
+  maxImages: 6,
+  maxImageBytes: 5 * 1024 * 1024,
+  maxTotalBytes: 12 * 1024 * 1024,
+  maxRequestBodyBytes: 18 * 1024 * 1024,
+  maxNameChars: 160,
+  allowedImageMimes: ["image/png", "image/jpeg", "image/webp", "image/gif"] as const,
+} as const;
+
+export type AssistantAttachmentMime = (typeof ASSISTANT_ATTACHMENT_LIMITS.allowedImageMimes)[number];
+
+/** Relative REST prefix for authenticated Personal Assistant attachment downloads. */
+export const ASSISTANT_ATTACHMENTS_PREFIX = "/v1/assistant/attachments";
+
+/** Persisted & wire-visible attachment metadata on an `AssistantItem` (never carries raw multi-MB base64 in SQLite/WS). */
+export interface AssistantItemAttachment {
+  /** Opaque random attachment ID (URL-safe; maps to a controlled random filename on Relay disk). */
+  id: string;
+  kind: "image" | "file";
+  /** Sanitized display basename (no path separators or traversal sequences). */
+  name: string;
+  mime: string;
+  /** Decoded byte length on Relay disk. */
+  size: number;
+  width?: number;
+  height?: number;
+  /** Relative authenticated Relay fetch URL (e.g. `/v1/assistant/attachments/<id>`). */
+  url?: string;
+  /** Ephemeral client-side preview URL for optimistic/mock rendering (never stored by Relay). */
+  previewUrl?: string;
+}
+
+/** Structured image upload item sent inside `POST /v1/assistant/messages`. */
+export interface AssistantImageUploadInput {
+  name: string;
+  mime: string;
+  /** Raw base64 bytes (or `data:<mime>;base64,<payload>` data URI normalized by Relay). */
+  data: string;
+  width?: number;
+  height?: number;
+}
+
 export interface AssistantItem {
   id: string;
   ts: number;
@@ -5064,6 +5197,8 @@ export interface AssistantItem {
   text: string;
   /** How it was said; voice items come from the live call transcript. */
   via?: "text" | "voice";
+  /** Structured multimodal attachments (images/files) stored on Relay disk and served via authenticated REST. */
+  attachments?: AssistantItemAttachment[];
   /** Verified sender-device metadata recorded by Relay for user turns (never injected into visible `text`). */
   sourceDevice?: AssistantSourceDevice;
   /** First-class channel origin metadata for cross-channel bidirectional timeline mirroring. */
@@ -5292,6 +5427,237 @@ export interface AssistantMemoryMeshStats {
   totalUsefulHits?: number;
   effectiveUtilizationPct?: number;
   admissionBlockedCount?: number;
+  /** Unified hit-rate visualization summary (optional for backwards compatibility). */
+  activeNodes?: number;
+  totalRecalls?: number;
+  totalUseful?: number;
+  utilizationRatePct?: number;
+  highHitNodes?: number;
+  needsVerificationNodes?: number;
+  unhitNodes?: number;
+}
+
+/**
+ * Shared thresholds & scaling constants for memory hit-rate classification and sorting.
+ * - `percentScale`: converts [0, 1] ratios to integer 0..100 percentages.
+ * - `highHitRatePctThreshold`: minimum adoption/recall percentage (>= 50%) considered high-hit.
+ * - `attentionTieEpsilon`: float epsilon separating attention scores in canonical ordering.
+ */
+export const ASSISTANT_MEMORY_HIT_RATE = {
+  percentScale: 100,
+  highHitRatePctThreshold: 50,
+  attentionTieEpsilon: 1e-6,
+} as const;
+
+export type AssistantMemoryHitBucket = "high_hit" | "needs_verification" | "never_recalled";
+
+export type AssistantMemorySortKey =
+  | "default"
+  | "hit_rate_desc"
+  | "useful_desc"
+  | "recall_desc"
+  | "updated_desc";
+
+export interface AssistantMemoryHitSummary {
+  totalNodes: number;
+  activeNodes: number;
+  recalledNodes: number;
+  neverRecalledNodes: number;
+  usefulNodes: number;
+  unhitNodes: number;
+  highHitNodes: number;
+  needsVerificationNodes: number;
+  totalRecalls: number;
+  totalUseful: number;
+  utilizationRatePct: number;
+  recalledRatePct: number;
+  effectiveUtilizationPct: number;
+}
+
+export function normalizeMemoryHitCount(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
+/** Overall or per-item adoption/recall percentage bounded cleanly to [0, 100] with zero-recall safety. */
+export function computeMemoryUtilizationRatePct(totalUseful: number, totalRecalls: number): number {
+  const useful = normalizeMemoryHitCount(totalUseful);
+  const recalls = normalizeMemoryHitCount(totalRecalls);
+  if (recalls <= 0) return 0;
+  return Math.min(
+    ASSISTANT_MEMORY_HIT_RATE.percentScale,
+    Math.round((useful / recalls) * ASSISTANT_MEMORY_HIT_RATE.percentScale),
+  );
+}
+
+/** Returns integer hit-rate percentage [0, 100] for recalled nodes, or `null` when never recalled. */
+export function computeMemoryNodeHitRatePct(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): number | null {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  if (recalls <= 0) return null;
+  return computeMemoryUtilizationRatePct(node.usefulCount ?? 0, recalls);
+}
+
+/** Classifies a memory node into one of 3 disjoint hit-efficiency buckets. */
+export function classifyMemoryHitBucket(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): AssistantMemoryHitBucket {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  if (recalls <= 0) {
+    return useful > 0 ? "high_hit" : "never_recalled";
+  }
+  const ratePct = computeMemoryUtilizationRatePct(useful, recalls);
+  return useful > 0 && ratePct >= ASSISTANT_MEMORY_HIT_RATE.highHitRatePctThreshold
+    ? "high_hit"
+    : "needs_verification";
+}
+
+/** Formats canonical per-item usage pair (`采用 N 次 · 召回 M 次`). */
+export function formatMemoryUsagePair(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): string {
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  return `采用 ${useful} 次 · 召回 ${recalls} 次`;
+}
+
+/** Formats honest per-item hit-rate label without `NaN%` or misleading `0%` on never-recalled items. */
+export function formatMemoryHitRateBadge(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): string {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  if (recalls <= 0) {
+    return useful > 0 ? `已采用 ${useful} 次` : "尚未召回";
+  }
+  const pct = computeMemoryUtilizationRatePct(useful, recalls);
+  return `命中率 ${pct}%`;
+}
+
+/** Returns true when a memory node is active (not archived as `historical`). */
+export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity">): boolean {
+  return node.validity !== "historical";
+}
+
+/** Single-source predicate matching hit-efficiency buckets & `unhit` strictly over active nodes. */
+export function matchesMemoryHitFilter(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">,
+  hitFilter: AssistantMemoryHitBucket | "unhit",
+): boolean {
+  if (!isMemoryNodeActive(node)) return false;
+  if (hitFilter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
+  return classifyMemoryHitBucket(node) === hitFilter;
+}
+
+/**
+ * Computes aggregate hit-rate, adoption, recall, and disjoint bucket counts strictly over active
+ * (non-`historical`) memory nodes so archived duplicates never double-count or distort denominators.
+ * Guarantees:
+ * - `highHitNodes + needsVerificationNodes + neverRecalledNodes === activeNodes`
+ * - `usefulNodes + unhitNodes === activeNodes`
+ */
+export function computeMemoryMeshHitSummary(
+  nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">>,
+): AssistantMemoryHitSummary {
+  let totalNodes = 0;
+  let activeNodes = 0;
+  let recalledNodes = 0;
+  let neverRecalledNodes = 0;
+  let usefulNodes = 0;
+  let unhitNodes = 0;
+  let highHitNodes = 0;
+  let needsVerificationNodes = 0;
+  let totalRecalls = 0;
+  let totalUseful = 0;
+
+  for (const node of nodes) {
+    totalNodes += 1;
+    if (!isMemoryNodeActive(node)) continue;
+    activeNodes += 1;
+    const rc = normalizeMemoryHitCount(node.recallCount);
+    const uc = normalizeMemoryHitCount(node.usefulCount);
+    totalRecalls += rc;
+    totalUseful += uc;
+    if (rc > 0) recalledNodes += 1;
+    if (uc > 0) usefulNodes += 1;
+    else unhitNodes += 1;
+    const bucket = classifyMemoryHitBucket(node);
+    if (bucket === "high_hit") highHitNodes += 1;
+    else if (bucket === "needs_verification") needsVerificationNodes += 1;
+    else neverRecalledNodes += 1;
+  }
+
+  const scale = ASSISTANT_MEMORY_HIT_RATE.percentScale;
+  const recalledRatePct = activeNodes > 0 ? Number(((recalledNodes * scale) / activeNodes).toFixed(1)) : 0;
+  const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * scale) / activeNodes).toFixed(1)) : 0;
+  const utilizationRatePct = computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
+
+  return {
+    totalNodes,
+    activeNodes,
+    recalledNodes,
+    neverRecalledNodes,
+    usefulNodes,
+    unhitNodes,
+    highHitNodes,
+    needsVerificationNodes,
+    totalRecalls,
+    totalUseful,
+    utilizationRatePct,
+    recalledRatePct,
+    effectiveUtilizationPct,
+  };
+}
+
+/** Strict deterministic total-order comparator for memory list sorting across Desktop & Mobile. */
+export function compareMemoryNodesBySort(
+  a: AssistantMemoryNode,
+  b: AssistantMemoryNode,
+  sort: AssistantMemorySortKey,
+): number {
+  const usefulA = normalizeMemoryHitCount(a.usefulCount);
+  const usefulB = normalizeMemoryHitCount(b.usefulCount);
+  const recallA = normalizeMemoryHitCount(a.recallCount);
+  const recallB = normalizeMemoryHitCount(b.recallCount);
+  const rateRawA = computeMemoryNodeHitRatePct(a);
+  const rateRawB = computeMemoryNodeHitRatePct(b);
+  const rateRankA = rateRawA !== null ? rateRawA : usefulA > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
+  const rateRankB = rateRawB !== null ? rateRawB : usefulB > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
+
+  if (sort === "hit_rate_desc") {
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (recallA !== recallB) return recallB - recallA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "useful_desc") {
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (recallA !== recallB) return recallB - recallA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "recall_desc") {
+    if (recallA !== recallB) return recallB - recallA;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "updated_desc") {
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    return a.id.localeCompare(b.id);
+  }
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  const attDiff = b.attention - a.attention;
+  if (Math.abs(attDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return attDiff;
+  const confDiff = b.confidence - a.confidence;
+  if (Math.abs(confDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return confDiff;
+  return a.id.localeCompare(b.id);
 }
 
 export interface AssistantMemoryConsolidationResult {
@@ -5870,7 +6236,8 @@ export type LiveRelayEvent =
 // ---------------------------------------------------------------------------
 //
 // GET    /v1/assistant                        -> AssistantState
-// POST   /v1/assistant/messages  {text, sourceDevice?} -> { item }   (answer arrives as assistant_item frames)
+// POST   /v1/assistant/messages  {text?, images?, attachments?, sourceDevice?} -> { item }   (answer arrives as assistant_item frames)
+// GET    /v1/assistant/attachments/:id        -> raw attachment bytes (viewer Bearer auth, CSP sandbox)
 // POST   /v1/assistant/actions/:id {decision: "confirm"|"cancel"} -> { item }
 // DELETE /v1/assistant/thread                 -> { ok: true }  (starts a new conversation)
 // DELETE /v1/assistant/reminders/:id          -> { ok: true }

@@ -1,20 +1,51 @@
-import type {
-  AssistantMemoryAuthority,
-  AssistantMemoryEdge,
-  AssistantMemoryEdgeOrigin,
-  AssistantMemoryEdgeRelation,
-  AssistantMemoryMeshStats,
-  AssistantMemoryNode,
-  AssistantMemorySource,
-  AssistantMemorySourceKind,
-  AssistantMemoryTemporalKind,
-  AssistantMemoryTier,
-  AssistantMemoryValidity,
+import {
+  classifyMemoryHitBucket,
+  compareMemoryNodesBySort,
+  computeMemoryMeshHitSummary,
+  computeMemoryNodeHitRatePct,
+  computeMemoryUtilizationRatePct,
+  formatMemoryHitRateBadge,
+  formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
+  normalizeMemoryHitCount,
+  type AssistantMemoryAuthority,
+  type AssistantMemoryEdge,
+  type AssistantMemoryEdgeOrigin,
+  type AssistantMemoryEdgeRelation,
+  type AssistantMemoryHitBucket,
+  type AssistantMemoryMeshStats,
+  type AssistantMemoryNode,
+  type AssistantMemorySortKey,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
+  type AssistantMemoryTemporalKind,
+  type AssistantMemoryTier,
+  type AssistantMemoryValidity,
 } from "@herdr-pocket/protocol";
 
+export {
+  classifyMemoryHitBucket,
+  compareMemoryNodesBySort,
+  computeMemoryMeshHitSummary,
+  computeMemoryNodeHitRatePct,
+  computeMemoryUtilizationRatePct,
+  formatMemoryHitRateBadge,
+  formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
+  normalizeMemoryHitCount,
+};
+
 export type MemoryBadgeTone = "pink" | "lav" | "mint" | "sky" | "blush" | "warn" | "neutral";
+export type MemorySortKey = AssistantMemorySortKey;
+export type MemoryHitBucket = AssistantMemoryHitBucket;
 export type MemoryFilterKey =
   | "all"
+  | "high_hit"
+  | "needs_verification"
+  | "never_recalled"
+  | "unhit"
   | "hot"
   | "warm"
   | "dormant"
@@ -22,6 +53,14 @@ export type MemoryFilterKey =
   | "needs_review"
   | "from_agent"
   | "from_task";
+
+export const MEMORY_SORT_OPTIONS: ReadonlyArray<{ value: MemorySortKey; label: string }> = [
+  { value: "default", label: "综合排序" },
+  { value: "hit_rate_desc", label: "命中率高优先" },
+  { value: "useful_desc", label: "采用次数高优先" },
+  { value: "recall_desc", label: "召回次数高优先" },
+  { value: "updated_desc", label: "最近更新" },
+];
 
 export const SOURCE_KIND_LABELS: Record<AssistantMemorySourceKind, string> = {
   chat: "对话",
@@ -656,6 +695,11 @@ export function filterMemoryNodes(
   filter: MemoryFilterKey,
 ): AssistantMemoryNode[] {
   switch (filter) {
+    case "high_hit":
+    case "needs_verification":
+    case "never_recalled":
+    case "unhit":
+      return nodes.filter((n) => matchesMemoryHitFilter(n, filter));
     case "hot":
       return nodes.filter((n) => n.tier === "hot");
     case "warm":
@@ -675,6 +719,13 @@ export function filterMemoryNodes(
     default:
       return [...nodes];
   }
+}
+
+export function sortMemoryNodes(
+  nodes: readonly AssistantMemoryNode[],
+  sort: MemorySortKey,
+): AssistantMemoryNode[] {
+  return [...nodes].sort((a, b) => compareMemoryNodesBySort(a, b, sort));
 }
 
 export function compareMemoryNodesCanonically(a: AssistantMemoryNode, b: AssistantMemoryNode): number {

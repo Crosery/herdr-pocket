@@ -28,6 +28,32 @@ function pageContextFields(): Record<string, unknown> {
   };
 }
 
+/**
+ * Extracts readable text from an interactive control while excluding `aria-hidden="true"`
+ * decorative subtrees (e.g. shimmer sweep overlays or icons), preventing duplicate telemetry labels.
+ */
+export function extractAccessibleControlText(el: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const val = node.nodeValue;
+      if (val) parts.push(val);
+      return;
+    }
+    if (node.nodeType === 1) {
+      const elem = node as Element;
+      if (elem.getAttribute("aria-hidden") === "true") return;
+      const children = elem.childNodes;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child) walk(child);
+      }
+    }
+  };
+  walk(el);
+  return parts.join("");
+}
+
 function safeControlLabel(el: Element): string {
   const tag = el.tagName.toLowerCase();
   if (
@@ -41,7 +67,7 @@ function safeControlLabel(el: Element): string {
   }
   const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
   if (aria.trim()) return sanitizeTelemetryLabel(aria, 48) || tag;
-  const raw = el.textContent ?? "";
+  const raw = extractAccessibleControlText(el);
   return sanitizeTelemetryLabel(raw, 48) || tag;
 }
 

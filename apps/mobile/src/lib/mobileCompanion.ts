@@ -198,6 +198,12 @@ export function formatMobileExecFooterPhase(opts: {
 
 export const MOBILE_THINKING_PREVIEW_MAX_CHARS = 96;
 
+/**
+ * Maximum character budget for an optional concise human-readable preview beside a tool
+ * step title on a single 390dp phone row (full args/output stay in the expandable panel).
+ */
+export const MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS = 48;
+
 export interface MobileTraceStepInput {
   id: string;
   title: string;
@@ -223,6 +229,158 @@ export type MobileTraceToolIconName =
   | "wrench-outline";
 
 const MOBILE_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "思考中", "思考"]);
+const TOOL_PARAM_LINE_RE = /^(?:参数|入参|params?|args?|arguments?|input|payload)\s*[:：]\s*/i;
+const TOOL_INLINE_PARAM_SUFFIX_RE =
+  /\s*(?:[·•|]\s*|\s+)(?:参数|入参|params?|args?|arguments?|input|payload)\s*[:：][\s\S]*$/i;
+const TOOL_TRAILING_JSON_RE =
+  /\s*(?:\{\s*"[^"\n]+"\s*:[\s\S]*|\[\s*(?:\{|"[^"\n]*"|-?\d|true\b|false\b|null\b)[\s\S]*)$/;
+const TOOL_RESULT_PREFIX_RE = /^(?:结果|输出|result|output)\s*[:：]\s*/i;
+const TOOL_NOISY_DUMP_RE = /^(?:搜索源\s*[:：]|url\s*[:：]|http\s+\d{3}\b|https?:\/\/)/i;
+const TOOL_JSON_STRUCT_ONLY_RE = /^[\]}\s,;]+$/;
+const TOOL_JSON_KEY_VALUE_RE =
+  /^"[^"\n]+"\s*:|\{\s*"[^"\n]+"\s*:|\[\s*\{|"[^"\n]+"\s*:\s*(?:["\[{0-9-]|true\b|false\b|null\b)/;
+const TOOL_JSON_ARRAY_LITERAL_RE =
+  /^(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)\s*,?$/;
+const TOOL_RAW_URL_RE = /https?:\/\/\S+/i;
+
+function advanceJsonContainerDepth(line: string, startDepth: number): number {
+  let depth = startDepth;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return depth;
+}
+
+/**
+ * Sanitizes a tool step title for compact mobile rows: strips any accidentally appended
+ * raw `· 参数: {...}` / `参数: {...}` / trailing JSON object or array suffix and trims
+ * awkward inner whitespace inside `「...」`.
+ */
+export function sanitizeMobileToolCompactTitle(rawTitle: string): string {
+  const cleaned = rawTitle
+    .replace(TOOL_INLINE_PARAM_SUFFIX_RE, "")
+    .replace(TOOL_TRAILING_JSON_RE, "")
+    .replace(/「\s+/g, "「")
+    .replace(/\s+」/g, "」")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || rawTitle.trim();
+}
+
+/**
+ * Extracts ONLY a clean, human-readable compact preview from a tool trace `detail` string,
+ * strictly suppressing single-line and multiline pretty-printed JSON blocks (tracking `{`/`[`
+ * nesting depth), Chinese/Unicode JSON key-value fragments, standalone array literals, closing
+ * brackets, `参数:` sections, and raw search/URL dumps on the collapsed row (full `detail`
+ * stays accessible when tapped).
+ */
+export function formatMobileToolCompactPreview(rawDetail?: string | null, title?: string): string {
+  const detail = (rawDetail ?? "").trim();
+  if (!detail) return "";
+  const cleanTitle = (title ?? "").trim();
+  const lines = detail
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  let jsonDepth = 0;
+  for (const rawLine of lines) {
+    // Explicit section headers (`参数:` / `结果:`) start a fresh top-level section even if
+    // the preceding JSON block was truncated mid-object before its closing brace.
+    if (TOOL_PARAM_LINE_RE.test(rawLine)) {
+      const rest = rawLine.replace(TOOL_PARAM_LINE_RE, "");
+      jsonDepth = advanceJsonContainerDepth(rest, 0);
+      continue;
+    }
+    const startsResultSection = TOOL_RESULT_PREFIX_RE.test(rawLine);
+    if (startsResultSection) {
+      jsonDepth = 0;
+    } else if (jsonDepth > 0) {
+      jsonDepth = advanceJsonContainerDepth(rawLine, jsonDepth);
+      continue;
+    }
+
+    const inlineParamMatch = TOOL_INLINE_PARAM_SUFFIX_RE.exec(rawLine);
+    const withoutInlineParams = inlineParamMatch
+      ? rawLine.slice(0, inlineParamMatch.index).trim()
+      : rawLine;
+    if (inlineParamMatch) {
+      const tailDepth = advanceJsonContainerDepth(inlineParamMatch[0], 0);
+      if (tailDepth > 0) jsonDepth = tailDepth;
+    }
+    if (!withoutInlineParams) continue;
+
+    const candidate = withoutInlineParams.replace(TOOL_RESULT_PREFIX_RE, "").trim();
+    if (!candidate) continue;
+    if (/^\s*[\[{]/.test(candidate)) {
+      jsonDepth = advanceJsonContainerDepth(candidate, 0);
+      continue;
+    }
+    if (TOOL_JSON_STRUCT_ONLY_RE.test(candidate)) continue;
+    if (TOOL_JSON_KEY_VALUE_RE.test(candidate)) continue;
+    if (TOOL_JSON_ARRAY_LITERAL_RE.test(candidate)) continue;
+    if (TOOL_NOISY_DUMP_RE.test(candidate)) continue;
+    if (TOOL_RAW_URL_RE.test(candidate)) continue;
+    if (cleanTitle && candidate === cleanTitle) continue;
+    return clipMobilePreview(candidate, false, MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS);
+  }
+  return "";
+}
+
+export interface MobileExecLivePresentation {
+  /** Render elapsed timer inline on the active running thinking row (zero stacked footer). */
+  readonly inlineElapsedOnRunningThinking: boolean;
+  /** Render the bottom footer row (hidden when settledCollapsed OR active thinking row already shows live status + elapsed). */
+  readonly showFooter: boolean;
+  /** True ONLY when the footer itself should render an active spinner (never duplicating a spinner already shown inside the list). */
+  readonly footerUsesSpinner: boolean;
+}
+
+/**
+ * Pure presentation contract for Mobile `AssistantExecChain` ensuring at most ONE active
+ * thinking status line and at most ONE spinning `<ActivityIndicator>` are visible at any time.
+ */
+export function resolveMobileExecLivePresentation(opts: {
+  readonly isLive: boolean;
+  readonly open: boolean;
+  readonly settledCollapsed: boolean;
+  readonly hasRunningThinking: boolean;
+  readonly hasRunningTool: boolean;
+}): MobileExecLivePresentation {
+  const inlineElapsedOnRunningThinking = Boolean(opts.isLive && opts.open && opts.hasRunningThinking);
+  const showFooter = !opts.settledCollapsed && !inlineElapsedOnRunningThinking;
+  const footerUsesSpinner = Boolean(
+    opts.isLive &&
+      showFooter &&
+      !opts.hasRunningTool &&
+      !inlineElapsedOnRunningThinking,
+  );
+  return {
+    inlineElapsedOnRunningThinking,
+    showFooter,
+    footerUsesSpinner,
+  };
+}
 
 export function classifyMobileToolIconName(title: string, stepKind?: string): MobileTraceToolIconName {
   const kind = (stepKind ?? "").toLowerCase();
@@ -349,7 +507,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
           expandable: Boolean(fullText),
         });
       } else {
-        const label = formatStep(st.title);
+        const label = sanitizeMobileToolCompactTitle(formatStep(st.title));
         const detail = (st.detail ?? "").trim();
         toolLabels.push(label);
         if (st.status === "running" && !runningToolTitle) {
@@ -360,7 +518,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
           kind: "tool",
           iconName: classifyMobileToolIconName(label, st.kind),
           title: label,
-          preview: detail && detail !== label ? clipMobilePreview(detail, false) : "",
+          preview: detail && detail !== label ? formatMobileToolCompactPreview(detail, label) : "",
           fullText: detail,
           status: st.status,
           expandable: Boolean(detail),
@@ -370,7 +528,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
   } else {
     const grouped: Array<{ label: string; count: number }> = [];
     for (const raw of params.steps) {
-      const label = formatStep(raw);
+      const label = sanitizeMobileToolCompactTitle(formatStep(raw));
       toolLabels.push(label);
       const prev = grouped[grouped.length - 1];
       if (prev && prev.label === label) prev.count += 1;

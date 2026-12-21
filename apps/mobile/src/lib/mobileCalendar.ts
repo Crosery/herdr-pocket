@@ -9,12 +9,15 @@ import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   resolveCalendarWallClockToEpochMs,
+  resolveTaskExecutor,
   type Reminder,
+  type TaskExecutor,
   type TaskPriority,
   type TaskSource,
   type TaskStatus,
   type WorkspaceState,
   type WorkspaceTask,
+  type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 
 export type MobileCalendarViewMode = "week" | "month";
@@ -283,9 +286,12 @@ export interface NewWorkspaceTaskInput {
   scheduledTime?: string;
   priority?: TaskPriority;
   status?: TaskStatus;
+  executor?: TaskExecutor;
   triggerAssistant?: boolean;
   triggerAt?: number;
+  recurrence?: WorkspaceTaskRecurrence;
   source?: TaskSource;
+  sourceRef?: string;
   now?: number;
   timeZone?: string;
 }
@@ -308,7 +314,12 @@ export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTa
   }
   const rawNow = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
   const now = Math.max(0, Math.trunc(rawNow));
-  const triggerAssistant = Boolean(input.triggerAssistant);
+  const isExplicitHuman = input.executor === "human";
+  const triggerAssistant = isExplicitHuman
+    ? false
+    : input.triggerAssistant !== undefined
+      ? Boolean(input.triggerAssistant)
+      : input.executor === "assistant" && dateKey !== "backlog" && Boolean(scheduledTime);
   let triggerAt: number | undefined;
   if (input.triggerAt !== undefined) {
     if (!isValidWorkspaceTimestamp(input.triggerAt)) {
@@ -334,10 +345,13 @@ export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTa
     dateKey,
     ...(scheduledTime ? { scheduledTime } : {}),
     ...(triggerAssistant ? { triggerAssistant: true } : {}),
+    ...(input.executor ? { executor: input.executor } : {}),
     ...(triggerAt !== undefined ? { triggerAt } : {}),
+    ...(input.recurrence ? { recurrence: input.recurrence } : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     source: input.source ?? "manual",
+    ...(input.sourceRef?.trim() ? { sourceRef: input.sourceRef.trim() } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -351,8 +365,10 @@ export interface WorkspaceTaskPatch {
   scheduledTime?: string;
   status?: TaskStatus;
   priority?: TaskPriority;
+  executor?: TaskExecutor;
   triggerAssistant?: boolean;
   triggerAt?: number | null;
+  recurrence?: WorkspaceTaskRecurrence | null;
 }
 
 /**
@@ -393,10 +409,28 @@ export function applyWorkspaceTaskPatch(
     (patch.dateKey !== undefined && nextDateKey !== prevDateKey) ||
     (patch.scheduledTime !== undefined && nextScheduledTime !== prevScheduledTime);
 
+  const lockInferredHumanOnScheduleEdit =
+    scheduleChanged &&
+    patch.executor === undefined &&
+    patch.triggerAssistant === undefined &&
+    resolveTaskExecutor(task) === "human";
+
   const nextGoal = patch.goal !== undefined ? patch.goal.trim() || undefined : task.goal;
   const nextNotes = patch.notes !== undefined ? patch.notes.trim() || undefined : task.notes;
+  const nextExecutor =
+    patch.executor !== undefined
+      ? patch.executor
+      : lockInferredHumanOnScheduleEdit
+        ? "human"
+        : task.executor;
   const nextTriggerAssistant =
-    patch.triggerAssistant !== undefined ? patch.triggerAssistant : Boolean(task.triggerAssistant);
+    nextExecutor === "human"
+      ? false
+      : patch.triggerAssistant !== undefined
+        ? patch.triggerAssistant
+        : patch.executor === "assistant" && nextDateKey !== "backlog" && Boolean(nextScheduledTime)
+          ? true
+          : Boolean(task.triggerAssistant);
   const existingTriggerAt = isValidWorkspaceTimestamp(task.triggerAt) ? task.triggerAt : undefined;
 
   let nextTriggerAt: number | undefined;
@@ -408,7 +442,7 @@ export function applyWorkspaceTaskPatch(
     } else {
       nextTriggerAt = patch.triggerAt;
     }
-  } else if (patch.triggerAssistant === false) {
+  } else if (patch.triggerAssistant === false || nextExecutor === "human") {
     nextTriggerAt = undefined;
   } else if (scheduleChanged) {
     if (nextTriggerAssistant && nextDateKey !== "backlog" && nextScheduledTime) {
@@ -452,7 +486,29 @@ export function applyWorkspaceTaskPatch(
   else delete updated.scheduledTime;
   if (nextTriggerAssistant) updated.triggerAssistant = true;
   else delete updated.triggerAssistant;
+  if (nextExecutor) updated.executor = nextExecutor;
+  else delete updated.executor;
   if (nextTriggerAt !== undefined) updated.triggerAt = nextTriggerAt;
   else delete updated.triggerAt;
+  if (patch.recurrence !== undefined) {
+    if (patch.recurrence === null) delete updated.recurrence;
+    else updated.recurrence = patch.recurrence;
+  } else if (
+    patch.scheduledTime !== undefined &&
+    nextScheduledTime &&
+    nextScheduledTime !== prevScheduledTime &&
+    updated.recurrence &&
+    updated.recurrence.kind !== "cron" &&
+    (!updated.recurrence.times || updated.recurrence.times.length <= 1)
+  ) {
+    const startSlot = nextScheduledTime.split("-")[0]?.trim() || "";
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(startSlot)) {
+      updated.recurrence = { ...updated.recurrence, times: [startSlot] };
+    }
+  }
+  if (task.status === "done" && updated.status !== "done" && updated.trace?.completionReceipt) {
+    const { completionReceipt: _stale, ...restTrace } = updated.trace;
+    updated.trace = restTrace;
+  }
   return updated;
 }

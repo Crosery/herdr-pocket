@@ -197,6 +197,7 @@
 .ctv-ds-stage {
   position: relative;
   min-width: 0;
+  contain: layout style;
 }
 
 .ctv-ds-viewport {
@@ -506,6 +507,17 @@
   animation: ctvShimmerHighlight 1.8s ease-in-out 0.25s infinite;
 }
 
+.ctv-shimmer-hi::before {
+  content: attr(data-text);
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
 @keyframes ctvShimmerSweep {
   0% {
     transform: translate3d(-100%, 0, 0);
@@ -555,6 +567,7 @@
   color: var(--ctv-muted);
   min-width: 0;
   overflow-wrap: anywhere;
+  contain: layout style;
 }
 
 .ctv-ds-detail.is-thinking {

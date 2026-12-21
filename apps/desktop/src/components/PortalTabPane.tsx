@@ -33,8 +33,11 @@ import {
   closePortalSurface,
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
+  makePortalKey,
   portalStore,
   resolvePortalLocalControlPolicy,
+  selectPortalFrame,
+  selectPortalOpenedAt,
   sendPortalInput,
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
@@ -85,9 +88,9 @@ export function PortalTabPane({
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
   const isRemoteHost = !localHostId || hostId !== localHostId;
-  const itemsById = portalStore.use((s) => s.itemsById);
-  const framesById = portalStore.use((s) => s.framesById);
-  const openedAtById = portalStore.use((s) => s.openedAtById);
+  const itemsByKey = portalStore.use((s) => s.itemsByKey);
+  const framesByKey = portalStore.use((s) => s.framesByKey);
+  const openedAtByKey = portalStore.use((s) => s.openedAtByKey);
   const [controlMode, setControlMode] = useState<RemoteControlMode>("view");
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -101,7 +104,7 @@ export function PortalTabPane({
 
   const items = useMemo(() => {
     const cuSessionFromKey = agentKey.startsWith("cu:") ? agentKey.slice(3) : "";
-    return Object.values(itemsById)
+    return Object.values(itemsByKey)
       .filter(
         (it) =>
           it.hostId === hostId &&
@@ -111,16 +114,16 @@ export function PortalTabPane({
       )
       .sort(
         (a, b) =>
-          (openedAtById[b.id] ?? b.updatedAt ?? b.createdAt) -
-            (openedAtById[a.id] ?? a.updatedAt ?? a.createdAt) || a.id.localeCompare(b.id),
+          (openedAtByKey[makePortalKey(b.hostId, b.id)] ?? b.updatedAt ?? b.createdAt) -
+            (openedAtByKey[makePortalKey(a.hostId, a.id)] ?? a.updatedAt ?? a.createdAt) || a.id.localeCompare(b.id),
       );
-  }, [activePortalId, agentKey, hostId, itemsById, openedAtById]);
+  }, [activePortalId, agentKey, hostId, itemsByKey, openedAtByKey]);
 
   const active = useMemo(
     () => (activePortalId ? items.find((i) => i.id === activePortalId) : undefined) ?? items[0],
     [activePortalId, items],
   );
-  const frame = active ? framesById[active.id] : undefined;
+  const frame = active ? (framesByKey[makePortalKey(active.hostId, active.id)] ?? selectPortalFrame(portalStore.get(), active.hostId, active.id)) : undefined;
   const cu = active?.computerUse;
   const cuCursorOwnership: BrowserSpaceOwnership | undefined = cu
     ? cu.ownership === "stoppedByPerson"
@@ -292,7 +295,7 @@ export function PortalTabPane({
       <div className="portal-tab-strip" role="tablist" aria-label="按时间排列的实例预览窗口">
         {items.map((it) => {
           const isOn = active?.id === it.id;
-          const ts = openedAtById[it.id] ?? it.updatedAt ?? it.createdAt;
+          const ts = selectPortalOpenedAt(portalStore.get(), it.hostId, it.id) ?? it.updatedAt ?? it.createdAt;
           return (
             <PocketHintButton
               key={it.id}
@@ -524,16 +527,18 @@ export function PortalTabPane({
               ) : null}
               {fileHead?.editing ? (
                 <>
-                  <button
-                    type="button"
-                    className="file-head-btn"
-                    disabled={Boolean(fileHead.saving)}
-                    title={fileHead.dirty ? "放弃未保存的修改" : "退出编辑模式"}
-                    onClick={() => fileHead.cancelEdit?.()}
-                  >
-                    <X size={12} />
-                    <span>{fileHead.dirty ? "放弃修改" : "退出编辑"}</span>
-                  </button>
+                  {fileHead.dirty ? (
+                    <button
+                      type="button"
+                      className="file-head-btn"
+                      disabled={Boolean(fileHead.saving)}
+                      title="放弃未保存的修改"
+                      onClick={() => fileHead.cancelEdit?.()}
+                    >
+                      <X size={12} />
+                      <span>放弃修改</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="file-head-btn primary"

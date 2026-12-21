@@ -71,6 +71,7 @@ import {
   cancelSocialProvision,
   completeDemoSocialProvision,
   connectFeishuManual,
+  connectSocialManual,
   fetchAcpHarnesses,
   fetchAcpModels,
   fetchSideAssistantAudit,
@@ -211,7 +212,7 @@ export function useAssistantDisplayName() {
   return resolveAssistantDisplayName(customName, name);
 }
 
-type SocialAccountKind = "feishu" | "wechat" | "slack" | "telegram" | "qq" | "discord" | "email" | "webhook";
+type SocialAccountKind = "feishu" | "wechat" | "wecom" | "dingtalk" | "slack" | "telegram" | "qq" | "discord" | "email" | "webhook";
 
 const SOCIAL_ACCOUNT_PRESETS: ReadonlyArray<{
   kind: SocialAccountKind;
@@ -1029,62 +1030,64 @@ const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
     id: "wechat",
     kind: "wechat",
     name: "微信",
-    tagline: "扫码即连，私聊收发消息与提醒",
+    tagline: "扫码一键接入，长轮询双向私聊与提醒",
     qrPlatform: "wechat",
-    qrHint: "打开手机微信扫一扫，确认后自动完成绑定。",
-    endpointLabel: "微信网关或桥接地址",
-    endpointPlaceholder: "https://...",
-    steps: ["若暂不使用扫码，可填写已部署的微信桥接地址", "填写备注名，区分个人号或工作号", "保存后点击测试确认链路连通"],
+    qrHint: "打开手机微信扫一扫，确认后自动绑定并开启长轮询。",
+    endpointLabel: "微信 iLink 地址（可选）",
+    endpointPlaceholder: "https://ilinkai.weixin.qq.com",
+    steps: ["推荐直接使用上方扫码接入自动下发凭证", "若手动接入，请填入 Bot Token 与 iLink 服务地址", "保存后点击测试，未认主时发送认主口令即可绑定"],
   },
   {
     id: "feishu",
     kind: "feishu",
     name: "飞书 / Lark",
-    tagline: "扫码一键初始化机器人，也支持填凭证",
+    tagline: "扫码一键初始化机器人，双向长连接私聊与群 @",
     qrPlatform: "feishu",
     qrHint: "用手机飞书或 Lark 扫一扫，确认创建机器人后自动接入。",
     portalUrl: "https://open.feishu.cn/app",
     portalLabel: "打开飞书开放平台",
     endpointLabel: "Webhook / 机器人地址",
     endpointPlaceholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
-    steps: ["在飞书开放平台或群设置中创建自定义机器人 / 自建应用", "复制机器人 Webhook 或应用地址粘贴到下方", "保存并点击测试，确认机器人可正常推送"],
-  },
-  {
-    id: "wecom",
-    kind: "wechat",
-    name: "企业微信",
-    tagline: "扫码创建智能机器人，同步工作群消息",
-    qrPlatform: "wecom",
-    qrHint: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
-    portalUrl: "https://work.weixin.qq.com/",
-    portalLabel: "打开企业微信管理台",
-    endpointLabel: "群机器人 Webhook 地址",
-    endpointPlaceholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
-    steps: ["在企业微信群中添加群机器人或创建自建应用", "复制 Webhook 地址粘贴到下方", "保存后点击测试确认群内可收到通知"],
-  },
-  {
-    id: "dingtalk",
-    kind: "webhook",
-    name: "钉钉",
-    tagline: "扫码初始化机器人，群内 @ 唤醒助理",
-    qrPlatform: "dingtalk",
-    qrHint: "用手机钉钉扫一扫，确认初始化机器人后自动接入。",
-    portalUrl: "https://open-dev.dingtalk.com/",
-    portalLabel: "打开钉钉开放平台",
-    endpointLabel: "钉钉机器人 Webhook 地址",
-    endpointPlaceholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
-    steps: ["在钉钉开放平台或群设置中新建机器人", "复制 Webhook 地址粘贴到下方", "保存后点击测试验证投递"],
+    steps: ["在飞书开放平台或群设置中创建自定义机器人 / 自建应用", "复制机器人凭证粘贴到下方", "保存并点击测试，确认机器人可正常收发"],
   },
   {
     id: "qq",
     kind: "qq",
     name: "QQ",
-    tagline: "接入 QQ 开放平台机器人或桥接服务",
+    tagline: "扫码一键绑定 QQ 机器人，双向长连接私聊与群聊",
+    qrPlatform: "qq",
+    qrHint: "用手机 QQ 扫一扫，按提示确认创建并绑定 QQ 机器人后自动接入。",
     portalUrl: "https://q.qq.com/",
     portalLabel: "打开 QQ 开放平台",
-    endpointLabel: "机器人桥接地址或 AppID",
-    endpointPlaceholder: "https://... 或 OneBot / 机器人地址",
-    steps: ["登录 QQ 开放平台创建机器人并拿到 AppID / 桥接地址", "将地址粘贴到下方输入框", "保存并点击测试，验证私聊与群聊收发"],
+    endpointLabel: "QQ 机器人 AppID",
+    endpointPlaceholder: "输入 QQ 开放平台机器人 AppID",
+    steps: ["推荐直接使用上方扫码一键创建并绑定 QQ 机器人", "若手动接入，请在 QQ 开放平台复制 AppID 与 AppSecret", "保存并点击测试，自动建立双向长连接"],
+  },
+  {
+    id: "wecom",
+    kind: "wecom",
+    name: "企业微信",
+    tagline: "扫码创建智能机器人，长连接同步工作群与私聊",
+    qrPlatform: "wecom",
+    qrHint: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
+    portalUrl: "https://work.weixin.qq.com/",
+    portalLabel: "打开企业微信管理台",
+    endpointLabel: "智能机器人 Bot ID",
+    endpointPlaceholder: "输入企业微信智能机器人 Bot ID",
+    steps: ["推荐直接使用上方扫码一键创建企业微信智能机器人", "若手动接入，请填入智能机器人 Bot ID 与 Secret", "保存后自动发起长连接认证探活"],
+  },
+  {
+    id: "dingtalk",
+    kind: "dingtalk",
+    name: "钉钉",
+    tagline: "扫码初始化机器人，Stream 长连接群内 @ 与私聊",
+    qrPlatform: "dingtalk",
+    qrHint: "用手机钉钉扫一扫，确认初始化机器人后自动接入。",
+    portalUrl: "https://open-dev.dingtalk.com/",
+    portalLabel: "打开钉钉开放平台",
+    endpointLabel: "钉钉应用 Client ID",
+    endpointPlaceholder: "输入钉钉机器人应用 Client ID",
+    steps: ["推荐直接使用上方扫码一键创建钉钉机器人应用", "若手动接入，请填入应用的 Client ID 与 Client Secret", "保存后自动开启 Stream 模式双向收发"],
   },
   {
     id: "telegram",
@@ -1142,8 +1145,8 @@ const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
 function brandForConnector(c: AssistantConnectorConfig): SocialBrandId {
   const lbl = (c.label || "").toLowerCase();
   const ep = (c.endpoint || "").toLowerCase();
-  if (lbl.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com")) return "wecom";
-  if (lbl.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com")) return "dingtalk";
+  if (c.kind === "wecom" || lbl.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com")) return "wecom";
+  if (c.kind === "dingtalk" || lbl.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com")) return "dingtalk";
   if (c.kind === "wechat") return "wechat";
   if (c.kind === "feishu") return "feishu";
   if (c.kind === "qq") return "qq";
@@ -1162,6 +1165,8 @@ const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
   {
     scopes: {
       tenant: [
+        "im:message",
+        "im:message.group_msg",
         "im:message:send_as_bot",
         "im:message:update",
         "im:message.p2p_msg:readonly",
@@ -1170,6 +1175,7 @@ const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
         "im:message.reactions:write_only",
         "im:resource",
         "im:chat:read",
+        "im:chat:readonly",
         "im:chat.members:read",
         "im:chat.members:bot_access",
       ],
@@ -1180,17 +1186,28 @@ const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
   2,
 );
 
-function feishuLiveBadge(c: AssistantConnectorConfig): {
+function socialLiveBadge(c: AssistantConnectorConfig): {
   tone: "mint" | "sky" | "warn" | "blush" | "neutral";
   label: string;
 } {
   if (!c.enabled || c.liveState === "paused") return { tone: "neutral", label: "已暂停" };
-  if (c.kind !== "feishu") return { tone: "mint", label: "已启用" };
-  switch (c.liveState) {
+  const brand = brandForConnector(c);
+  const isManagedBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
+  if (!isManagedBridge) return { tone: "mint", label: "已启用" };
+  switch (c.liveState as string | undefined) {
     case "connected":
-      return { tone: "mint", label: "长连接在线" };
+      if (c.ownerPaired === false) {
+        return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
+      }
+      if (c.ownerPaired === true) {
+        return { tone: "mint", label: brand === "wechat" ? "长轮询在线 · 已认主" : "长连接在线 · 已认主" };
+      }
+      return { tone: "mint", label: brand === "wechat" ? "长轮询在线" : "长连接在线" };
     case "needs_pairing":
-      return { tone: "warn", label: "待发配对码" };
+    case "awaiting_owner":
+      return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
+    case "expired":
+      return { tone: "blush", label: "已过期需重扫" };
     case "needs_credentials":
       return { tone: "warn", label: "需补全密钥" };
     case "connecting":
@@ -1199,7 +1216,9 @@ function feishuLiveBadge(c: AssistantConnectorConfig): {
     case "failed":
       return { tone: "blush", label: "连接异常" };
     default:
-      return { tone: "mint", label: "已启用" };
+      // Never falsely render green "已启用" for a managed 5-IM connector whose liveState is missing
+      // (e.g. legacy pre-sealed records awaiting re-scan).
+      return { tone: "warn", label: "待重扫接入" };
   }
 }
 
@@ -1216,6 +1235,10 @@ export function AssistantSocialAccountsSpace() {
   const [feishuAppId, setFeishuAppId] = useState("");
   const [feishuAppSecret, setFeishuAppSecret] = useState("");
   const [feishuTargetId, setFeishuTargetId] = useState<string | undefined>(undefined);
+  const [manualIdField, setManualIdField] = useState("");
+  const [manualSecretField, setManualSecretField] = useState("");
+  const [manualExtraField, setManualExtraField] = useState("");
+  const [manualTargetId, setManualTargetId] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
@@ -1361,6 +1384,10 @@ export function AssistantSocialAccountsSpace() {
     setFeishuAppId("");
     setFeishuAppSecret("");
     setFeishuTargetId(undefined);
+    setManualIdField("");
+    setManualSecretField("");
+    setManualExtraField("");
+    setManualTargetId(undefined);
     if (spec.qrPlatform && preferredMode !== "manual") {
       setSetupMode("qr");
       void startQrFor(spec.qrPlatform);
@@ -1371,6 +1398,8 @@ export function AssistantSocialAccountsSpace() {
 
   const leavePlatform = () => {
     stopActiveQr();
+    setFeishuAppSecret("");
+    setManualSecretField("");
     setSelectedBrand(null);
   };
 
@@ -1466,6 +1495,71 @@ export function AssistantSocialAccountsSpace() {
     }
   };
 
+  const handleConnectPlatformManual = async (platform: "qq" | "wechat" | "wecom" | "dingtalk") => {
+    if (saving || !cfg) return;
+    const primary = manualIdField.trim();
+    const secret = manualSecretField.trim();
+    const extra = manualExtraField.trim();
+    if (platform === "wechat") {
+      if (!secret) {
+        toast("请填写微信机器人 Bot Token", true);
+        return;
+      }
+    } else if (!primary || !secret) {
+      toast("请填写完整的机器人标识与密钥", true);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await connectSocialManual(
+        platform === "qq"
+          ? {
+              platform: "qq",
+              appId: primary,
+              appSecret: secret,
+              ...(extra ? { ownerOpenId: extra } : {}),
+              label: connLabel.trim() || undefined,
+              connectorId: manualTargetId,
+            }
+          : platform === "wechat"
+            ? {
+                platform: "wechat",
+                botToken: secret,
+                ...(primary ? { baseUrl: primary } : {}),
+                ...(extra ? { ownerIlinkId: extra } : {}),
+                label: connLabel.trim() || undefined,
+                connectorId: manualTargetId,
+              }
+            : platform === "wecom"
+              ? {
+                  platform: "wecom",
+                  botId: primary,
+                  secret,
+                  label: connLabel.trim() || undefined,
+                  connectorId: manualTargetId,
+                }
+              : {
+                  platform: "dingtalk",
+                  clientId: primary,
+                  clientSecret: secret,
+                  label: connLabel.trim() || undefined,
+                  connectorId: manualTargetId,
+                },
+      );
+      setManualSecretField("");
+      setManualTargetId(undefined);
+      toast(
+        res.connector.ownerPaired
+          ? `已接入「${res.connector.label}」，双向通道已启动`
+          : `凭证验证通过，请把认主配对码发给机器人完成绑定`,
+      );
+    } catch (e) {
+      toast(assistantActionError(e, "验证机器人凭证失败，请核对后重试"), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleCopyText = (text: string, okMsg: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(
@@ -1528,13 +1622,17 @@ export function AssistantSocialAccountsSpace() {
             <span className="v3-social-section-label">已接入账号</span>
             {activePlatformConns.map((c) => {
               const result = testResults[c.id];
-              const badge = feishuLiveBadge(c);
+              const brand = brandForConnector(c);
+              const badge = socialLiveBadge(c);
+              const isBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
               const statusSub =
                 result
                   ? result.message
-                  : c.kind === "feishu" && c.liveState === "connected"
-                    ? `${c.botName ? `${c.botName} · ` : ""}长连接在线，可直接私聊或在群里 @ 机器人`
-                    : c.kind === "feishu" && c.liveError
+                  : isBridge && c.liveState === "connected"
+                    ? brand === "wechat"
+                      ? "长轮询在线，可直接私聊收发消息"
+                      : `${c.botName ? `${c.botName} · ` : ""}长连接在线，可直接私聊或在群里 @ 机器人`
+                    : isBridge && c.liveError
                       ? c.liveError
                       : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待消息"));
               return (
@@ -1543,20 +1641,42 @@ export function AssistantSocialAccountsSpace() {
                     <div className="v3-asst-preset-meta">
                       <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                         <strong>{c.label}</strong>
-                        <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
+                        <PocketBadge tone={badge.tone} data-testid={`social-live-badge-${brand}`}>{badge.label}</PocketBadge>
                       </div>
                       <span className="faint mono">{statusSub}</span>
                     </div>
                     <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      {c.kind === "feishu" && c.liveState === "needs_credentials" ? (
+                      {activeSpec.qrPlatform &&
+                      (c.liveState === "expired" ||
+                        c.liveState === "needs_credentials" ||
+                        c.liveState === "failed" ||
+                        (isBridge && !c.liveState)) ? (
                         <PocketButton
                           size="sm"
                           variant="soft"
-                          data-testid="social-feishu-fill-secret-btn"
+                          data-testid={c.liveState === "expired" ? "social-rescan-expired-btn" : "social-rescan-btn"}
                           onClick={() => {
-                            setFeishuTargetId(c.id);
-                            setFeishuRegion(c.region === "lark" ? "lark" : "feishu");
-                            setFeishuAppId(c.accountHint || "");
+                            setSetupMode("qr");
+                            void startQrFor(activeSpec.qrPlatform!);
+                          }}
+                        >
+                          <span>重新扫码接入</span>
+                        </PocketButton>
+                      ) : null}
+                      {c.liveState === "needs_credentials" && isBridge ? (
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          data-testid={brand === "feishu" ? "social-feishu-fill-secret-btn" : "social-fill-secret-btn"}
+                          onClick={() => {
+                            if (brand === "feishu") {
+                              setFeishuTargetId(c.id);
+                              setFeishuRegion(c.region === "lark" ? "lark" : "feishu");
+                              setFeishuAppId(c.accountHint || "");
+                            } else {
+                              setManualTargetId(c.id);
+                              setManualIdField(brand === "wechat" ? (c.endpoint || "") : (c.accountHint || ""));
+                            }
                             setConnLabel(c.label);
                             switchSetupMode("manual");
                           }}
@@ -1567,6 +1687,7 @@ export function AssistantSocialAccountsSpace() {
                       <PocketButton
                         size="sm"
                         variant="ghost"
+                        data-testid={`social-test-btn-${c.id}`}
                         disabled={testingId === c.id}
                         onClick={() => void handleTestConnector(c)}
                       >
@@ -1600,25 +1721,46 @@ export function AssistantSocialAccountsSpace() {
                       </PocketButton>
                     </div>
                   </div>
-                  {c.kind === "feishu" && c.pairingCode && !c.ownerPaired ? (
-                    <div
-                      className="v3-social-guide-box"
-                      data-testid="social-feishu-pairing-box"
-                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                    >
-                      <div className="stack" style={{ gap: 2 }}>
-                        <strong>主人配对码：<span className="mono">{c.pairingCode}</span></strong>
-                        <span className="faint">打开飞书给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
-                      </div>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                  {isBridge && c.pairingCode && !c.ownerPaired ? (
+                    brand === "feishu" ? (
+                      <div
+                        className="v3-social-guide-box"
+                        data-testid="social-feishu-pairing-box"
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                       >
-                        <Copy size={12} />
-                        <span>复制</span>
-                      </PocketButton>
-                    </div>
+                        <div className="stack" style={{ gap: 2 }}>
+                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
+                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
+                        </div>
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </PocketButton>
+                      </div>
+                    ) : (
+                      <div
+                        className="v3-social-guide-box"
+                        data-testid="social-pairing-box"
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                      >
+                        <div className="stack" style={{ gap: 2 }}>
+                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
+                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
+                        </div>
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </PocketButton>
+                      </div>
+                    )
                   ) : null}
                 </div>
               );
@@ -1803,6 +1945,86 @@ export function AssistantSocialAccountsSpace() {
               </PocketButton>
             </div>
           </div>
+        ) : activeSpec.id === "qq" || activeSpec.id === "wechat" || activeSpec.id === "wecom" || activeSpec.id === "dingtalk" ? (
+          <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
+            <div className="v3-social-guide-box">
+              <strong>{activeSpec.name} 手动凭证接入</strong>
+              <ol>
+                {activeSpec.steps.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ol>
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">显示名称（可选）</label>
+              <PocketInput
+                value={connLabel}
+                onChange={(e) => setConnLabel(e.target.value)}
+                placeholder={`例如：${activeSpec.name}私人助理`}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">
+                {activeSpec.id === "qq"
+                  ? "App ID"
+                  : activeSpec.id === "wechat"
+                    ? "iLink 服务地址（可选，默认官方地址）"
+                    : activeSpec.id === "wecom"
+                      ? "Bot ID"
+                      : "Client ID"}
+              </label>
+              <PocketInput
+                mono
+                data-testid={`social-${activeSpec.id}-id-input`}
+                value={manualIdField}
+                onChange={(e) => setManualIdField(e.target.value)}
+                placeholder={activeSpec.endpointPlaceholder}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">
+                {activeSpec.id === "qq"
+                  ? "App Secret（中继端加密封存，不回传）"
+                  : activeSpec.id === "wechat"
+                    ? "Bot Token（中继端加密封存，不回传）"
+                    : activeSpec.id === "wecom"
+                      ? "Secret（中继端加密封存，不回传）"
+                      : "Client Secret（中继端加密封存，不回传）"}
+              </label>
+              <PocketInput
+                mono
+                type="password"
+                data-testid={`social-${activeSpec.id}-secret-input`}
+                value={manualSecretField}
+                onChange={(e) => setManualSecretField(e.target.value)}
+                placeholder="输入对应平台机器人密钥"
+              />
+            </div>
+            {activeSpec.id === "qq" || activeSpec.id === "wechat" ? (
+              <div className="stack" style={{ gap: 4 }}>
+                <label className="faint">
+                  {activeSpec.id === "qq" ? "主人 QQ OpenID（可选，留空用配对码认主）" : "主人微信标识（可选，留空用认主口令绑定）"}
+                </label>
+                <PocketInput
+                  mono
+                  value={manualExtraField}
+                  onChange={(e) => setManualExtraField(e.target.value)}
+                  placeholder="留空时由机器人生成一次性 6 位认主配对码"
+                />
+              </div>
+            ) : null}
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                data-testid={`social-${activeSpec.id}-connect-btn`}
+                disabled={saving || !cfg}
+                onClick={() => void handleConnectPlatformManual(activeSpec.id as "qq" | "wechat" | "wecom" | "dingtalk")}
+              >
+                {saving ? "验证并连接中…" : activeSpec.id === "wechat" ? "验证并启动长轮询" : "验证并启动长连接"}
+              </PocketButton>
+            </div>
+          </div>
         ) : (
           <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
             <div className="v3-social-guide-box">
@@ -1869,16 +2091,35 @@ export function AssistantSocialAccountsSpace() {
             {socialConnectors.map((c) => {
               const brand = brandForConnector(c);
               const spec = SOCIAL_PLATFORMS.find((p) => p.id === brand) ?? SOCIAL_PLATFORMS[SOCIAL_PLATFORMS.length - 1]!;
+              const badge = socialLiveBadge(c);
               return (
                 <div key={c.id} className="v3-asst-preset-row">
                   <div className="row" style={{ gap: 10, alignItems: "center", minWidth: 0, flex: 1 }}>
                     <SocialBrandIcon brand={brand} size={28} />
                     <div className="v3-asst-preset-meta">
-                      <strong>{c.label}</strong>
-                      <span className="faint mono">{c.note || c.accountHint || spec.name}</span>
+                      <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <strong>{c.label}</strong>
+                        <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
+                      </div>
+                      <span className="faint mono">{c.liveError || c.note || c.accountHint || spec.name}</span>
                     </div>
                   </div>
                   <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                    {spec.qrPlatform &&
+                    c.enabled &&
+                    (c.liveState === "expired" ||
+                      c.liveState === "needs_credentials" ||
+                      c.liveState === "failed" ||
+                      !c.liveState) ? (
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        data-testid={`social-overview-rescan-${brand}`}
+                        onClick={() => openPlatform(spec)}
+                      >
+                        重新扫码接入
+                      </PocketButton>
+                    ) : null}
                     <PocketSwitch
                       disabled={saving}
                       checked={c.enabled}
@@ -1985,7 +2226,7 @@ export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {
             <div key={preset.id} className="v3-asst-preset-row" data-preset={preset.id}>
               <div className="v3-asst-preset-meta">
                 <strong>{preset.title}</strong>
-                <span className="faint">{task ? [task.dateKey, task.scheduledTime].filter(Boolean).join(" ") : preset.schedule} · {preset.desc}</span>
+                <span className="faint">每天 {task?.scheduledTime || preset.schedule} · 自动执行 · {preset.desc}</span>
               </div>
               {onSchedule ? (
                 <PocketSwitch label={preset.title} checked={!!task} disabled={seedingId !== null}

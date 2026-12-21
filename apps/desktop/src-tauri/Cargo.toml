@@ -1,6 +1,6 @@
 [package]
 name = "herdr-pocket-desktop"
-version = "0.3.46-beta.1"
+version = "0.3.46-beta.2"
 description = "Herdr Pocket Desktop Client"
 authors = ["Herdr Pocket <noreply@users.noreply.github.com>"]
 homepage = "https://github.com/Crosery/herdr-pocket"
@@ -38,6 +38,8 @@ nucleo-matcher = "0.3"
 log = "0.4"
 url = "2"
 flate2 = "1"
+# Unified multi-encoding text detection/transcoding for local file reads & writes (MIT OR Apache-2.0).
+encoding_rs = "0.8"
 # OS TLS (Security.framework / SChannel / OpenSSL on Linux) and the system proxy.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

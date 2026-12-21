@@ -5,14 +5,19 @@
  * `assistantStore.settings.teaHouseEnabled !== true`.
  */
 import {
+  LIVE_AVATAR_BUILTIN_PRESET_IDS,
+  LIVE_AVATAR_PRESET_IDS,
   TEA_DEFAULT_ACCOUNT_ID,
   TEA_FALLBACK_DISPLAY_NAME,
   TEA_INVITE_TTL_MS,
   TeaHouseEngine,
   createDemoTeaTransport,
   generateTeaVaultSyncKey,
+  isLiveAvatarId,
+  isTeaProfileAvatarId,
   parseTeaInviteLink,
   type DemoTeaTransportHandle,
+  type LiveAvatarBuiltinPresetId,
   type ServerFrame,
   type TeaDecryptedMessage,
   type TeaEngineSnapshot,
@@ -22,13 +27,19 @@ import {
   type TeaInvitePreview,
   type TeaKeyStorage,
   type TeaPeerView,
+  type TeaProfileAvatarId,
   type TeaProfilePatch,
   type TeaPublicIdentity,
   type TeaRoomSummary,
   type TeaTransport,
 } from "@herdr-pocket/protocol";
 import { assistantStore, registerTeaFrameListener } from "./assistant";
-import { resolveSidebarAssistantAvatarSrc } from "./assistantAvatarStore";
+import {
+  DEFAULT_ASSISTANT_AVATAR_ID,
+  assistantAvatarStore,
+  normalizeLegacyAvatarId,
+  resolveSidebarAssistantAvatarSrc,
+} from "./assistantAvatarStore";
 import { assetUrl } from "./bridge";
 import { isMockServer } from "./mock";
 import { getActiveToken, restRequest } from "./relay";
@@ -132,9 +143,144 @@ const LEGACY_SURFACE_TOKEN = "__legacy__";
 
 const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
 const DEMO_DEFAULT_USER_NAME = "我的茶话会";
-const DEFAULT_TEA_AVATAR_ID = "xiaoyang-color";
+const DEFAULT_TEA_AVATAR_ID: TeaProfileAvatarId = DEFAULT_ASSISTANT_AVATAR_ID;
 const LIVE_ANIMATED_XIAOYANG_ASSET = "companions/color-xiaoyang/working.webp";
+const SAFE_TEA_CUSTOM_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+/** Matches `assistantAvatarStore.ts` max base64 image data URL budget (~260 KB decoded). */
+const MAX_TEA_CUSTOM_IMAGE_DATA_URL_LEN = 350_000;
+const SAFE_LIVE_AVATAR_BUILTIN_PRESET_SET = new Set<string>(LIVE_AVATAR_BUILTIN_PRESET_IDS);
+const SAFE_LIVE_AVATAR_PRESET_SET = new Set<string>(LIVE_AVATAR_PRESET_IDS);
+const DEFAULT_LIVE_AVATAR_PREVIEW_PRESET: LiveAvatarBuiltinPresetId = LIVE_AVATAR_BUILTIN_PRESET_IDS[0];
 let ephemeralDemoVaultSecret: string | null = null;
+
+function isSafeTeaCustomImageDataUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_TEA_CUSTOM_IMAGE_DATA_URL_LEN) return false;
+  return SAFE_TEA_CUSTOM_IMAGE_DATA_URL_RE.test(trimmed);
+}
+
+function resolveSafeLiveAvatarPreviewPreset(presetId: unknown): LiveAvatarBuiltinPresetId {
+  if (
+    typeof presetId === "string" &&
+    SAFE_LIVE_AVATAR_PRESET_SET.has(presetId) &&
+    SAFE_LIVE_AVATAR_BUILTIN_PRESET_SET.has(presetId)
+  ) {
+    return presetId as LiveAvatarBuiltinPresetId;
+  }
+  return DEFAULT_LIVE_AVATAR_PREVIEW_PRESET;
+}
+
+type TeaAvatarSnapshot = ReturnType<typeof assistantAvatarStore.get>;
+
+function isSnapshotLiveAvatarActive(snapshot: TeaAvatarSnapshot): boolean {
+  return (
+    snapshot.liveAvatarDiyEnabled === true &&
+    isLiveAvatarId(snapshot.avatarId) &&
+    snapshot.liveAvatarRig !== null
+  );
+}
+
+function resolveSnapshotFallbackBuiltInId(snapshot: TeaAvatarSnapshot): TeaProfileAvatarId {
+  const normalizedFallback = normalizeLegacyAvatarId(snapshot.lastBuiltInAvatarId);
+  if (isTeaProfileAvatarId(normalizedFallback)) return normalizedFallback;
+  return DEFAULT_TEA_AVATAR_ID;
+}
+
+function resolveEffectiveSnapshotAvatarId(snapshot: TeaAvatarSnapshot): string {
+  const rawId: string = (snapshot.avatarId ?? "").trim();
+  if (!rawId) return resolveSnapshotFallbackBuiltInId(snapshot);
+  if (isLiveAvatarId(rawId)) {
+    return isSnapshotLiveAvatarActive(snapshot)
+      ? rawId
+      : resolveSnapshotFallbackBuiltInId(snapshot);
+  }
+  const nonLiveId = String(rawId);
+  if (nonLiveId.startsWith("custom:")) return nonLiveId;
+  const normalized = normalizeLegacyAvatarId(nonLiveId);
+  return isTeaProfileAvatarId(normalized) ? normalized : resolveSnapshotFallbackBuiltInId(snapshot);
+}
+
+/**
+ * Resolves the protocol-allowlisted built-in avatar ID strictly from the provided snapshot
+ * (zero global store leakage; never hardcodes `xiaoyang-color` when another companion is active).
+ */
+export function resolveSyncedTeaProtocolAvatarId(
+  snapshot: TeaAvatarSnapshot = assistantAvatarStore.get(),
+): TeaProfileAvatarId {
+  const effectiveId = resolveEffectiveSnapshotAvatarId(snapshot);
+  if (isTeaProfileAvatarId(effectiveId)) return effectiveId;
+  return resolveSnapshotFallbackBuiltInId(snapshot);
+}
+
+export interface TeaSelfAvatarResolution {
+  src: string;
+  avatarId: string;
+  sourceKind: "live-diy" | "custom" | "official";
+}
+
+/**
+ * Resolves the user's OWN Tea House avatar strictly from `snapshot` (defaulting to live `assistantAvatarStore`):
+ * 1. Active Live2D DIY rig -> safe snapshot / custom source / allowlisted pure-white preset preview;
+ * 2. Custom uploaded image (`custom:*`) -> validated safe `data:image/*;base64,...` URI
+ *    (strictly rejecting `javascript:`, `data:text/html`, SVG, or untrusted external links);
+ * 3. Active built-in companion -> that companion's portrait (or animated WebP for Slot 1 when `animated: true`).
+ */
+export function resolveTeaSelfAvatar(
+  snapshot: TeaAvatarSnapshot = assistantAvatarStore.get(),
+  opts?: { animated?: boolean },
+): TeaSelfAvatarResolution {
+  const effectiveId = resolveEffectiveSnapshotAvatarId(snapshot);
+  if (isSnapshotLiveAvatarActive(snapshot) && snapshot.liveAvatarRig) {
+    if (isSafeTeaCustomImageDataUrl(snapshot.liveAvatarSnapshotDataUrl)) {
+      return {
+        src: snapshot.liveAvatarSnapshotDataUrl.trim(),
+        avatarId: effectiveId,
+        sourceKind: "live-diy",
+      };
+    }
+    if (
+      snapshot.liveAvatarRig.presetId === "custom-upload" &&
+      isSafeTeaCustomImageDataUrl(snapshot.liveAvatarCustomSourceDataUrl)
+    ) {
+      return {
+        src: snapshot.liveAvatarCustomSourceDataUrl.trim(),
+        avatarId: effectiveId,
+        sourceKind: "live-diy",
+      };
+    }
+    const preset = resolveSafeLiveAvatarPreviewPreset(snapshot.liveAvatarRig.presetId);
+    return {
+      src: assetUrl(`live-rigs/${preset}/preview.webp`),
+      avatarId: effectiveId,
+      sourceKind: "live-diy",
+    };
+  }
+  if (effectiveId.startsWith("custom:")) {
+    const customUrl = snapshot.customAvatars.find((c) => c.id === effectiveId)?.dataUrl ?? null;
+    if (isSafeTeaCustomImageDataUrl(customUrl)) {
+      return {
+        src: customUrl.trim(),
+        avatarId: effectiveId,
+        sourceKind: "custom",
+      };
+    }
+  }
+  const protocolId = resolveSyncedTeaProtocolAvatarId(snapshot);
+  return {
+    src: opts?.animated ? resolveTeaAnimatedAvatarSrc(protocolId) : resolveTeaAvatarSrc(protocolId),
+    avatarId: protocolId,
+    sourceKind: "official",
+  };
+}
+
+export function resolveTeaSelfAvatarSrc(snapshot = assistantAvatarStore.get()): string {
+  return resolveTeaSelfAvatar(snapshot, { animated: false }).src;
+}
+
+export function resolveTeaSelfAnimatedAvatarSrc(snapshot = assistantAvatarStore.get()): string {
+  return resolveTeaSelfAvatar(snapshot, { animated: true }).src;
+}
 
 function vaultSyncKeyStorageKey(serverUrl: string): string {
   const normalized = serverUrl.trim().replace(/\/+$/, "").toLowerCase() || "default";
@@ -220,9 +366,64 @@ let activeDemoHandle: DemoTeaTransportHandle | null = null;
 let unsubWsFrames: (() => void) | null = null;
 let unsubDemoFrames: (() => void) | null = null;
 let unsubLiveLink: (() => void) | null = null;
+let unsubAssistantAvatar: (() => void) | null = null;
+let explicitAvatarOverride: string | null = null;
+let avatarSyncInFlightKey: string | null = null;
+let lastFailedAvatarSyncKey: string | null = null;
+let lastObservedAssistantProtocolId: TeaProfileAvatarId = resolveSyncedTeaProtocolAvatarId();
 let lastLiveStatus: string = liveStore.get().link;
 
-function applyEngineSnapshot(snap: TeaEngineSnapshot): void {
+function reconcileSyncedProtocolAvatar(engineOverride?: TeaHouseEngine | null): void {
+  if (assistantStore.get().settings.teaHouseEnabled !== true) return;
+  const eng = engineOverride ?? activeEngine;
+  if (!eng || eng !== activeEngine) return;
+  const snap = eng.getSnapshot();
+  if (!snap.ready || snap.vaultLocked || !snap.identity) return;
+  if (explicitAvatarOverride !== null) return;
+
+  const targetProtocolId = resolveSyncedTeaProtocolAvatarId();
+  if (snap.identity.avatarId === targetProtocolId) {
+    lastFailedAvatarSyncKey = null;
+    return;
+  }
+
+  const syncKey = `${snap.identity.identityId}:${targetProtocolId}`;
+  if (avatarSyncInFlightKey !== null || lastFailedAvatarSyncKey === syncKey) return;
+  avatarSyncInFlightKey = syncKey;
+
+  void eng
+    .updateProfile({ avatarId: targetProtocolId })
+    .then((updated) => {
+      if (!updated || updated.avatarId !== targetProtocolId) {
+        lastFailedAvatarSyncKey = syncKey;
+      } else if (lastFailedAvatarSyncKey === syncKey) {
+        lastFailedAvatarSyncKey = null;
+      }
+    })
+    .catch(() => {
+      lastFailedAvatarSyncKey = syncKey;
+    })
+    .finally(() => {
+      if (avatarSyncInFlightKey === syncKey) {
+        avatarSyncInFlightKey = null;
+      }
+      if (activeEngine !== eng || explicitAvatarOverride !== null) return;
+      const latestSnap = eng.getSnapshot();
+      if (!latestSnap.ready || latestSnap.vaultLocked || !latestSnap.identity) return;
+      const latestTarget = resolveSyncedTeaProtocolAvatarId();
+      const latestKey = `${latestSnap.identity.identityId}:${latestTarget}`;
+      if (
+        latestSnap.identity.avatarId !== latestTarget &&
+        latestKey !== syncKey &&
+        lastFailedAvatarSyncKey !== latestKey
+      ) {
+        reconcileSyncedProtocolAvatar(eng);
+      }
+    });
+}
+
+function applyEngineSnapshot(snap: TeaEngineSnapshot, sourceEngine?: TeaHouseEngine): void {
+  if (sourceEngine && sourceEngine !== activeEngine) return;
   teaHouseStore.set((prev) => {
     const firstRoomId = snap.rooms[0]?.id ?? null;
     const validActive =
@@ -243,6 +444,9 @@ function applyEngineSnapshot(snap: TeaEngineSnapshot): void {
       sideThreadRoomId: validSideThread,
     };
   });
+  if (snap.ready && !snap.vaultLocked && snap.identity) {
+    reconcileSyncedProtocolAvatar(sourceEngine);
+  }
 }
 
 function capturePendingLocationInvite(): string | null {
@@ -273,6 +477,12 @@ export function stopTeaHouse(): void {
   unsubDemoFrames = null;
   unsubLiveLink?.();
   unsubLiveLink = null;
+  unsubAssistantAvatar?.();
+  unsubAssistantAvatar = null;
+  explicitAvatarOverride = null;
+  avatarSyncInFlightKey = null;
+  lastFailedAvatarSyncKey = null;
+  lastObservedAssistantProtocolId = resolveSyncedTeaProtocolAvatarId();
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
@@ -320,19 +530,21 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
 
   const pairSecret = getOrCreateLocalTeaVaultSyncKey(server, demoMode);
 
-  // Never seed or overwrite the user's Tea House identity with the assistant's name/avatar:
-  // on a real Relay, omit `displayName` so Relay keeps the stored user profile (or falls back
-  // to the paired device name for a brand-new account).
+  // Never overwrite the user's Tea House `displayName` with the assistant's name:
+  // on a real Relay, omit `displayName` & `avatarId` so Relay preserves any stored user profile.
+  // In local demo mode, seed `avatarId` from the user's live synced assistant companion instead of hardcoding.
+  const syncedProtocolAvatarId = resolveSyncedTeaProtocolAvatarId();
+  lastObservedAssistantProtocolId = syncedProtocolAvatarId;
   const engine = new TeaHouseEngine({
     transport,
     deviceId,
     accountId: TEA_DEFAULT_ACCOUNT_ID,
     pairSecret,
-    ...(demoMode ? { displayName: DEMO_DEFAULT_USER_NAME, avatarId: DEFAULT_TEA_AVATAR_ID } : {}),
+    ...(demoMode ? { displayName: DEMO_DEFAULT_USER_NAME, avatarId: syncedProtocolAvatarId } : {}),
     webOrigin,
     ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
     storage: demoMode ? undefined : webKeyStorage,
-    onChange: applyEngineSnapshot,
+    onChange: (snap) => applyEngineSnapshot(snap, engine),
     onIncomingMessage: (msg, room) => {
       const cur = teaHouseStore.get();
       const viewingThisRoom = cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId);
@@ -367,6 +579,18 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
     vaultSyncKey: pairSecret,
   }));
 
+  // Keep built-in Tea House avatar synced with assistant avatar switches (never touches `displayName`).
+  unsubAssistantAvatar = assistantAvatarStore.subscribe(() => {
+    if (assistantStore.get().settings.teaHouseEnabled !== true) return;
+    const nextProtocolId = resolveSyncedTeaProtocolAvatarId();
+    if (nextProtocolId !== lastObservedAssistantProtocolId) {
+      lastObservedAssistantProtocolId = nextProtocolId;
+      explicitAvatarOverride = null;
+      lastFailedAvatarSyncKey = null;
+    }
+    reconcileSyncedProtocolAvatar(engine);
+  });
+
   if (demoMode && activeDemoHandle) {
     unsubDemoFrames = activeDemoHandle.onFrame((f) => {
       if (assistantStore.get().settings.teaHouseEnabled !== true) return;
@@ -390,6 +614,7 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
         lastLiveStatus !== "online" &&
         assistantStore.get().settings.teaHouseEnabled === true
       ) {
+        lastFailedAvatarSyncKey = null;
         void engine.syncAll().catch(() => {});
       }
       lastLiveStatus = nextLink;
@@ -408,6 +633,8 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
     await engine.init();
   }
 
+  reconcileSyncedProtocolAvatar(engine);
+
   // Check if the page was opened via a ?teaInvite=...#k=... link
   const pendingUrl = capturePendingLocationInvite();
   if (pendingUrl) {
@@ -418,7 +645,9 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
 }
 
 export function resolveTeaAvatarSrc(avatarId?: string | null): string {
-  return resolveSidebarAssistantAvatarSrc(avatarId || DEFAULT_TEA_AVATAR_ID, assetUrl);
+  const clean = (avatarId ?? "").trim();
+  const safeId = isTeaProfileAvatarId(clean) ? clean : DEFAULT_TEA_AVATAR_ID;
+  return resolveSidebarAssistantAvatarSrc(safeId, assetUrl);
 }
 
 /**
@@ -548,7 +777,19 @@ export function selectTeaFullRoom(roomId: string): void {
 export async function updateTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
   const eng = await ensureTeaHouseStarted();
   if (!eng) throw new Error("请先在实验性功能中开启茶话会");
-  return eng.updateProfile(patch);
+  const hasExplicitAvatar = patch.avatarId !== undefined;
+  const previousOverride = explicitAvatarOverride;
+  if (hasExplicitAvatar) {
+    explicitAvatarOverride = patch.avatarId ?? null;
+  }
+  try {
+    return await eng.updateProfile(patch);
+  } catch (err) {
+    if (hasExplicitAvatar && explicitAvatarOverride === (patch.avatarId ?? null)) {
+      explicitAvatarOverride = previousOverride;
+    }
+    throw err;
+  }
 }
 
 export async function sendTeaMessage(roomId: string, text: string): Promise<TeaDecryptedMessage> {
@@ -815,7 +1056,11 @@ export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
   const freshSecret = generateTeaVaultSyncKey();
   const identity = await engine.resetAndReinitialize({
     newPairSecret: freshSecret,
+    avatarId: resolveSyncedTeaProtocolAvatarId(),
     onResetConfirmed: () => {
+      explicitAvatarOverride = null;
+      avatarSyncInFlightKey = null;
+      lastFailedAvatarSyncKey = null;
       if (demoMode) {
         ephemeralDemoVaultSecret = freshSecret;
       } else {

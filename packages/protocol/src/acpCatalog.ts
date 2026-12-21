@@ -35,9 +35,9 @@ export const ACP_DISCOVERY_HTTP_TIMEOUT_MS = 28_000;
 export const ACP_DISCOVERY_CLIENT_TIMEOUT_MS = 32_000;
 /** Fast best-effort timeout for `acp.cancel` RPCs fired on caller abort. */
 export const ACP_CANCEL_RPC_TIMEOUT_MS = 5_000;
-/** Upper bounds for image blocks forwarded through `acp.prompt`. */
-export const ACP_MAX_PROMPT_IMAGES = 4;
-export const ACP_MAX_IMAGE_BASE64_CHARS = 1_500_000;
+/** Upper bounds for image blocks forwarded through `acp.prompt` (aligned with `ASSISTANT_ATTACHMENT_LIMITS`: 6 images, 5 MiB raw ≈ 6.99M base64 chars). */
+export const ACP_MAX_PROMPT_IMAGES = 6;
+export const ACP_MAX_IMAGE_BASE64_CHARS = 7_000_000;
 /** Progressive-disclosure bounds for large (>500 model) ACP pickers so UI stays responsive while keeping 100% of models reachable. */
 export const ACP_PICKER_INITIAL_VISIBLE_MODELS = 60;
 export const ACP_PICKER_PAGE_INCREMENT = 120;

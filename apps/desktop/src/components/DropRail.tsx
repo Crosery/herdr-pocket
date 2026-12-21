@@ -130,10 +130,18 @@ export function DropRail({
   items,
   onRemove,
   onOpenFile,
+  wrapperClassName,
+  itemClassName,
+  removeClassName,
+  testId,
 }: {
   items: readonly StagedAttachment[];
   onRemove: (id: string) => void;
   onOpenFile?: (item: StagedAttachment) => void;
+  wrapperClassName?: string;
+  itemClassName?: string;
+  removeClassName?: string;
+  testId?: string;
 }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const overflow = useOverflowControls(items.length);
@@ -152,7 +160,7 @@ export function DropRail({
   if (!items.length) return null;
 
   return (
-    <div className="hp-drop-wrap">
+    <div className={`hp-drop-wrap${wrapperClassName ? ` ${wrapperClassName}` : ""}`} data-testid={testId}>
       <div
         ref={overflow.ref}
         className="hp-drop-rail"
@@ -187,7 +195,7 @@ export function DropRail({
           if (isVisual) {
             const visualTitle = [item.placeholder, item.name, sizeText].filter(Boolean).join(" · ");
             return (
-              <div key={item.id} className="hp-drop-item is-visual">
+              <div key={item.id} className={`hp-drop-item is-visual${itemClassName ? ` ${itemClassName}` : ""}`}>
                 <button
                   type="button"
                   className={`hp-drop-thumb${item.kind === "video" ? " is-video" : ""}`}
@@ -220,7 +228,7 @@ export function DropRail({
                 </button>
                 <button
                   type="button"
-                  className="hp-drop-remove"
+                  className={`hp-drop-remove${removeClassName ? ` ${removeClassName}` : ""}`}
                   aria-label={`移除 ${item.name}`}
                   title="移除附件"
                   onMouseDown={(e) => e.preventDefault()}
@@ -237,7 +245,7 @@ export function DropRail({
           return (
             <div
               key={item.id}
-              className={`hp-drop-pill${isImageRef ? " is-image" : " is-file"}`}
+              className={`hp-drop-pill${isImageRef ? " is-image" : " is-file"}${itemClassName ? ` ${itemClassName}` : ""}`}
               data-kind={isImageRef ? "image" : "file"}
             >
               <button
@@ -264,7 +272,7 @@ export function DropRail({
               </button>
               <button
                 type="button"
-                className="hp-drop-pill-x"
+                className={`hp-drop-pill-x${removeClassName ? ` ${removeClassName}` : ""}`}
                 aria-label={`移除 ${item.name}`}
                 title="移除附件"
                 onMouseDown={(e) => e.preventDefault()}

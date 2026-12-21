@@ -8,6 +8,12 @@ import {
   livePeer,
   matchesSwitchTarget,
   FILES_LIMITS,
+  decodeBytesWithEncoding,
+  detectFileEncoding,
+  encodeTextWithEncoding,
+  hasFileEncodingBom,
+  normalizeFileEncoding,
+  type FileEncoding,
   OPENAI_REALTIME_VOICES,
   STATUS_INDICATOR_SKINS,
   clampThinkingLevel,
@@ -30,7 +36,9 @@ import {
   type AgentThinkingLevel,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantImageUploadInput,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantOnboardingPatch,
   type AssistantSettings,
   type AssistantSourceDevice,
@@ -487,7 +495,7 @@ const DEMO_TERMINALS: Record<string, string[]> = {
   ],
 };
 
-const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?: number; mtime?: number; private?: boolean; ignored?: boolean; hidden?: boolean; gitStatus?: "M" | "A" | "D" | "R" | "U" | "?"; body?: string }> = [
+const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?: number; mtime?: number; private?: boolean; ignored?: boolean; hidden?: boolean; gitStatus?: "M" | "A" | "D" | "R" | "U" | "?"; body?: string; rawBytes?: Uint8Array; encoding?: FileEncoding }> = [
   { dir: "", name: "src", kind: "dir", gitStatus: "M" },
   { dir: "", name: "docs", kind: "dir" },
   { dir: "", name: "node_modules", kind: "dir", ignored: true },
@@ -2010,6 +2018,17 @@ export const mockApi = {
       };
     }
     if (method === "files.read") {
+      let explicitEncoding: FileEncoding | null = null;
+      if (params.encoding !== undefined) {
+        if (typeof params.encoding !== "string" || !params.encoding.trim()) {
+          throw Object.assign(new Error("encoding 参数无效"), { code: "bad_request" });
+        }
+        const normalized = normalizeFileEncoding(params.encoding);
+        if (!normalized) {
+          throw Object.assign(new Error(`不支持的文件编码：${params.encoding}`), { code: "bad_request" });
+        }
+        explicitEncoding = normalized;
+      }
       const fullPath = (f: (typeof DEMO_FILES)[number]) => (f.dir ? `${f.dir}/${f.name}` : f.name);
       const req = String(params.path ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
       let hit = DEMO_FILES.find((f) => fullPath(f) === req);
@@ -2021,8 +2040,15 @@ export const mockApi = {
       }
       if (!hit || hit.kind !== "file") throw Object.assign(new Error("没有这个文件"), { code: "not_found" });
       if (hit.private) throw Object.assign(new Error("这个文件可能含有密钥，不能查看"), { code: "forbidden" });
-      const text = hit.body ?? "";
-      const byteSize = new TextEncoder().encode(text).byteLength;
+      const rawBytes = hit.rawBytes ?? encodeTextWithEncoding(hit.body ?? "", hit.encoding ?? "utf-8");
+      const detected = detectFileEncoding(rawBytes, { isTruncatedSniff: false, totalSize: rawBytes.byteLength });
+      const activeEncoding: FileEncoding = explicitEncoding ?? (detected.binary ? "utf-8" : detected.encoding);
+      const hasBom =
+        (activeEncoding === "utf-8-bom" && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf) ||
+        (activeEncoding === "utf-16le" && rawBytes.length >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) ||
+        (activeEncoding === "utf-16be" && rawBytes.length >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff);
+      const text = decodeBytesWithEncoding(rawBytes, activeEncoding, { stripBom: true });
+      const byteSize = rawBytes.byteLength;
       const resolvedPath = fullPath(hit);
       return {
         path: resolvedPath,
@@ -2034,11 +2060,24 @@ export const mockApi = {
         offset: 0,
         bytes: byteSize,
         text,
+        encoding: activeEncoding,
+        bom: hasBom,
         ...(params.thumbnail ? { thumbnail: false } : {}),
         language: hit.name.split(".").pop(),
       };
     }
     if (method === "files.write") {
+      let explicitEncoding: FileEncoding | null = null;
+      if (params.encoding !== undefined) {
+        if (typeof params.encoding !== "string" || !params.encoding.trim()) {
+          throw Object.assign(new Error("encoding 参数无效"), { code: "bad_request" });
+        }
+        const normalized = normalizeFileEncoding(params.encoding);
+        if (!normalized) {
+          throw Object.assign(new Error(`不支持的文件编码：${params.encoding}`), { code: "bad_request" });
+        }
+        explicitEncoding = normalized;
+      }
       const fullPath = (f: (typeof DEMO_FILES)[number]) => (f.dir ? `${f.dir}/${f.name}` : f.name);
       const raw = String(params.path ?? "").replace(/\\/g, "/");
       if (!raw || raw.includes("\0") || /^(\/|~\/|~|[A-Za-z]:)/.test(raw)) {
@@ -2056,12 +2095,19 @@ export const mockApi = {
       if (typeof params.content !== "string") {
         throw Object.assign(new Error("content 必须是文字内容"), { code: "bad_request" });
       }
-      const byteSize = new TextEncoder().encode(params.content).byteLength;
+      const rel = parts.join("/");
+      const hit = DEMO_FILES.find((f) => fullPath(f) === rel);
+      const targetEncoding: FileEncoding =
+        explicitEncoding ??
+        hit?.encoding ??
+        (hit?.rawBytes
+          ? detectFileEncoding(hit.rawBytes, { isTruncatedSniff: false, totalSize: hit.rawBytes.byteLength }).encoding
+          : "utf-8");
+      const rawBytes = encodeTextWithEncoding(params.content, targetEncoding);
+      const byteSize = rawBytes.byteLength;
       if (byteSize > FILES_LIMITS.writeMax) {
         throw Object.assign(new Error("文件内容超过 5 MB 写入上限"), { code: "bad_request" });
       }
-      const rel = parts.join("/");
-      const hit = DEMO_FILES.find((f) => fullPath(f) === rel);
       if (hit?.kind === "dir") {
         throw Object.assign(new Error("这是一个目录，不能按文件写入"), { code: "bad_request" });
       }
@@ -2077,6 +2123,8 @@ export const mockApi = {
       const nextMtime = Math.max(Date.now(), (curMtime ?? 0) + 1);
       if (hit) {
         hit.body = params.content;
+        hit.rawBytes = rawBytes;
+        hit.encoding = targetEncoding;
         hit.size = byteSize;
         hit.mtime = nextMtime;
         hit.gitStatus = "M";
@@ -2086,9 +2134,25 @@ export const mockApi = {
         if (dir && !DEMO_FILES.some((f) => f.kind === "dir" && fullPath(f) === dir)) {
           throw Object.assign(new Error("目标父目录不存在"), { code: "not_found" });
         }
-        DEMO_FILES.push({ dir, name, kind: "file", size: byteSize, mtime: nextMtime, gitStatus: "?", body: params.content });
+        DEMO_FILES.push({
+          dir,
+          name,
+          kind: "file",
+          size: byteSize,
+          mtime: nextMtime,
+          gitStatus: "?",
+          body: params.content,
+          rawBytes,
+          encoding: targetEncoding,
+        });
       }
-      return { path: rel, size: byteSize, mtime: nextMtime };
+      return {
+        path: rel,
+        size: byteSize,
+        mtime: nextMtime,
+        encoding: targetEncoding,
+        bom: hasFileEncodingBom(targetEncoding),
+      };
     }
     if (method === "files.delete") {
       const fullPath = (f: (typeof DEMO_FILES)[number]) => (f.dir ? `${f.dir}/${f.name}` : f.name);
@@ -4399,7 +4463,11 @@ export const mockApi = {
     items: [...demoAssistantState.items],
     memorySummary: getDemoMemorySummary(),
   }),
-  say(text: string, sourceHint?: AssistantSourceDeviceHint): AssistantItem {
+  say(
+    text: string,
+    sourceHint?: AssistantSourceDeviceHint,
+    images?: readonly AssistantImageUploadInput[],
+  ): AssistantItem {
     const nowTs = Date.now();
     const matchedHost =
       sourceHint?.localHostId
@@ -4420,12 +4488,25 @@ export const mockApi = {
             : {}),
         }
       : undefined;
+    const attachments: AssistantItemAttachment[] | undefined = images?.length
+      ? images.map((img, idx) => ({
+          id: `demo-att-${nowTs}-${idx}`,
+          kind: "image" as const,
+          name: img.name || `image-${idx + 1}.png`,
+          mime: img.mime || "image/png",
+          size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
+          ...(img.width !== undefined ? { width: img.width } : {}),
+          ...(img.height !== undefined ? { height: img.height } : {}),
+          previewUrl: `data:${img.mime || "image/png"};base64,${img.data}`,
+        }))
+      : undefined;
     const userItem: AssistantItem = {
       id: `u-${nowTs}`,
       ts: nowTs,
       role: "user",
       text,
       via: "text",
+      ...(attachments ? { attachments } : {}),
       ...(sourceDevice ? { sourceDevice } : {}),
     };
     const keepInFlight = text.includes("实时巡检家里的电脑与当前浏览器页面");
@@ -4444,7 +4525,21 @@ export const mockApi = {
             { id: "demo_st_2", title: "操作浏览器（家里的 Mac）", kind: "browser", status: "running" },
           ],
         }
-      : {
+      : attachments?.length
+        ? {
+            id: `a-${nowTs + 1}`,
+            ts: nowTs + 1,
+            role: "assistant",
+            text: `已收到你上传的 ${attachments.length} 张图片（${attachments.map((a) => a.name).join("、")}），图片像素已通过多模态通道完整接收。需要我重点分析哪一部分？`,
+            thinking: `读取并检查随消息上传的 ${attachments.length} 张真实图片附件，准备结合上下文回答。`,
+            thinkingStreaming: false,
+            streaming: false,
+            steps: [`解析 ${attachments.length} 张图片附件`],
+            traceSteps: [
+              { id: `demo_img_${nowTs}`, title: `解析 ${attachments.length} 张图片附件`, kind: "read", status: "done", durationMs: 24 },
+            ],
+          }
+        : {
           id: `a-${nowTs + 1}`,
           ts: nowTs + 1,
           role: "assistant",

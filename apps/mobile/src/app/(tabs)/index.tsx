@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -6,6 +6,7 @@ import {
   AppState,
   Easing,
   FlatList,
+  Image,
   Keyboard,
   Platform,
   Pressable,
@@ -15,6 +16,7 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type FlatListProps,
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -26,8 +28,17 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { parseTeaInviteLink, type Agent, type AssistantAction, type AssistantItem, type AssistantTraceStep, type Device } from "@herdr-pocket/protocol";
+import {
+  parseTeaInviteLink,
+  type Agent,
+  type AssistantAction,
+  type AssistantItem,
+  type AssistantItemAttachment,
+  type AssistantTraceStep,
+  type Device,
+} from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
+import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { MobileCalendarTab } from "../../components/MobileCalendarTab";
@@ -41,7 +52,7 @@ import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } f
 import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
-import { PocketButton, PocketDialog } from "../../components/pocket";
+import { PocketButton } from "../../components/pocket";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import {
   clearAssistant,
@@ -55,6 +66,12 @@ import {
   useAssistant,
   useAssistantDraft,
 } from "../../lib/assistant";
+
+/** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
+export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
+  await clearAssistant();
+  useAssistantDraft.getState().clearDraft();
+}
 import {
   ASSISTANT_SEGMENTS,
   computeAlmaWelcomeLayout,
@@ -80,10 +97,12 @@ import {
   formatMobileExecFooterPhase,
   formatMobileExecStepsSummary,
   formatMobileLiveElapsed,
+  formatMobileToolCompactPreview,
   normalizeMobileLivePhaseLabel,
   normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
   resolveMobileAssistantTurnActive,
+  resolveMobileExecLivePresentation,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -92,6 +111,17 @@ import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { pingNow } from "../../lib/relay";
+import { loadToken } from "../../lib/auth";
+import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
+import {
+  MOBILE_ASSISTANT_MAX_IMAGES,
+  addAssistantPictures,
+  buildMobileAssistantImageSubmission,
+  evictMobileAssistantAttachmentUri,
+  getCachedMobileAssistantAttachmentUri,
+  loadMobileAssistantAttachmentUri,
+  toMobileAssistantLightboxItems,
+} from "../../lib/assistantAttachments";
 import {
   createLiveArrivalTracker,
   splitStableMarkdownPrefix,
@@ -100,19 +130,17 @@ import {
   type LiveArrivalItem,
 } from "../../lib/smoothStream";
 import {
-  VIEWPORT_HEIGHT_EPSILON_PX,
-  activateViewportAnchorForTurn,
-  clearViewportAnchor,
-  computeMeasuredTurnHeight,
-  computeViewportAnchorMetrics,
-  createChatViewportAnchorState,
-  createViewportDragReleaseProps,
-  markUserScrolledAway,
-  recordBoundedItemHeight,
-  resolveChronologicalActiveTurnKeys,
-  updateActiveTurnHeight,
-  updateViewportHeight,
-  type ChatViewportAnchorState,
+  createChatScrollDragProps,
+  createChatScrollFlowState,
+  reduceChatMomentumBegin,
+  reduceChatScrollBeginDrag,
+  reduceChatScrollEndDrag,
+  reduceChatScrollMetrics,
+  reduceChatVisibilityHidden,
+  resolveJumpToLatestAction,
+  resolveSendScrollAction,
+  shouldAutoFollowOnContentGrowth,
+  type MobileChatScrollFlowState,
 } from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
@@ -120,37 +148,26 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Pale
 
 const TITLE = "助理";
 const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "帮我把明天上午 10 点的发版加到日历"];
-const ASSISTANT_AT_BOTTOM_OFFSET_PX = 32;
 const ASSISTANT_THINKING_FADE_MS = 140;
 const ASSISTANT_FLATLIST_INITIAL_RENDER = 12;
 const ASSISTANT_FLATLIST_BATCH_SIZE = 8;
 const ASSISTANT_FLATLIST_WINDOW_SIZE = 7;
-const ASSISTANT_MAINTAIN_VISIBLE_POS = { minIndexForVisible: 0 };
+/**
+ * Disabled (`undefined`) on the inverted assistant FlatList so native iOS/Android
+ * `maintainVisibleContentPosition` never fights `scrollToOffset(0)` or pushes new turns
+ * past the top edge. Natural bottom-anchored follow, drag-yield, and 「到最新」 jump
+ * live in `chatViewportAnchor.ts` (aligned with `chat.tsx`).
+ */
+const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<AssistantItem>["maintainVisibleContentPosition"] = undefined;
+const ASSISTANT_JUMP_LATEST_PILL_HEIGHT = 32;
+const ASSISTANT_JUMP_LATEST_PILL_PAD_X = 12;
+const ASSISTANT_JUMP_LATEST_ICON_SIZE = 14;
 
 /** Shared WeakMap cache so every assistant `Bubble` hits `md.tsx`'s compiled style/renderer cache 100%. */
 const assistantMdStyleCache = new WeakMap<Palette, Map<number, ReturnType<typeof mdStyles>>>();
 
 const AssistantRowGap = memo(function AssistantRowGap() {
   return <View style={{ height: space.md }} />;
-});
-
-/** Lightweight per-row `onLayout` reporter feeding real measured heights into the golden viewport anchor. */
-const AssistantMeasuredRow = memo(function AssistantMeasuredRow({
-  itemKey,
-  onMeasure,
-  children,
-}: {
-  itemKey: string;
-  onMeasure: (key: string, height: number) => void;
-  children: ReactNode;
-}) {
-  const handleLayout = useCallback(
-    (e: LayoutChangeEvent) => {
-      onMeasure(itemKey, e.nativeEvent.layout.height);
-    },
-    [itemKey, onMeasure],
-  );
-  return <View onLayout={handleLayout}>{children}</View>;
 });
 
 /** Memoized completed-block Markdown leaf so active streaming never re-parses finished paragraphs. */
@@ -283,9 +300,8 @@ export default function AssistantScreen() {
   }, [teaHouseEnabled, routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const [anchorRequest, setAnchorRequest] = useState<{ seq: number; turnKey: string | null }>({ seq: 0, turnKey: null });
+  const [sendScrollSeq, setSendScrollSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -299,9 +315,11 @@ export default function AssistantScreen() {
   useEffect(() => {
     const opened = screenKeyboardOpen && !prevScreenKbOpen.current;
     prevScreenKbOpen.current = screenKeyboardOpen;
-    if (!opened) return;
+    if (!opened || !atBottomRef.current) return;
     const raf = requestAnimationFrame(() => {
-      list.current?.scrollToOffset({ offset: 0, animated: false });
+      if (atBottomRef.current) {
+        list.current?.scrollToOffset({ offset: 0, animated: false });
+      }
     });
     return () => cancelAnimationFrame(raf);
   }, [screenKeyboardOpen]);
@@ -350,34 +368,42 @@ export default function AssistantScreen() {
   const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const convoSlice = useMemo(() => extractCompanionConversationContext(items), [items]);
 
-  /** Sends `raw`; clears only matching composer text via optimistic generation-fenced assistant store (zero magic throttle). */
-  const send = useCallback(async (raw: string): Promise<boolean> => {
+  /** Sends `raw` (and optional images); clears matching composer state via optimistic generation-fenced assistant store. */
+  const send = useCallback(async (raw: string, pictures: readonly Attachment[] = []): Promise<boolean> => {
     const t = raw.trim();
-    if (!t || sendingRef.current) return false;
+    const stagedPics = pictures.length > 0 ? [...pictures] : [];
+    const hasImages = stagedPics.length > 0;
+    if ((!t && !hasImages) || sendingRef.current) return false;
+    const submission = hasImages ? buildMobileAssistantImageSubmission(stagedPics) : null;
+    if (!t && (!submission || submission.images.length === 0)) {
+      setToast("所选图片格式暂不支持，请换一张 PNG/JPEG/WebP/GIF 图片");
+      return false;
+    }
     sendingRef.current = true;
     setSending(true);
     try {
-      // Clear draft immediately when it still matches the submitted text; on error restore ONLY if user hasn't typed a new draft.
+      // Clear draft & staged pictures immediately when they still match submitted content; on error restore ONLY if untouched.
       useAssistantDraft.getState().applySendResult(raw, true);
-      const sendPromise = sendToAssistant(t);
-      const latestItems = useAssistant.getState().items;
-      let latestUserKey: string | null = null;
-      for (let i = latestItems.length - 1; i >= 0; i -= 1) {
-        const candidate = latestItems[i]!;
-        if (candidate.role === "user") {
-          latestUserKey = getAssistantItemRenderKey(candidate);
-          break;
-        }
+      if (hasImages) {
+        useAssistantDraft.getState().clearPictures();
       }
-      setAnchorRequest((prev) => ({ seq: prev.seq + 1, turnKey: latestUserKey }));
-      list.current?.scrollToOffset({ offset: 0, animated: false });
-      atBottomRef.current = true;
+      const sendPromise = sendToAssistant(
+        t,
+        submission && submission.images.length > 0
+          ? { images: submission.images, previewAttachments: submission.previewAttachments }
+          : undefined,
+      );
+      setSendScrollSeq((prev) => prev + 1);
       await sendPromise;
       return true;
     } catch (e) {
-      // Restore draft ONLY if the user has not already started typing a newer draft while the failed send was in flight.
-      if (useAssistantDraft.getState().draft === "") {
-        useAssistantDraft.getState().setDraft(raw);
+      // Restore draft / pictures ONLY if user has not already edited them while failed send was in flight.
+      const draftState = useAssistantDraft.getState();
+      if (raw && draftState.draft === "") {
+        draftState.setDraft(raw);
+      }
+      if (hasImages && draftState.pictures.length === 0) {
+        draftState.setPictures(stagedPics);
       }
       setToast((e as Error).message);
       return false;
@@ -439,7 +465,7 @@ export default function AssistantScreen() {
 
   return (
     <PageBackground>
-      {/* Editorial monochrome header: simple `助理` title + living companion trigger (zero green dot) + 3-segment switcher (对话 | 今日 | 日历) */}
+      {/* Editorial monochrome header: balanced left spacer + centered living companion trigger + right shortcuts + 3-segment switcher (对话 | 今日 | 日历) */}
       <View
         style={{
           flexShrink: 0,
@@ -452,17 +478,8 @@ export default function AssistantScreen() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
-          {/* Left balanced action */}
-          <View style={{ width: 78, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
-            <IconTile
-              icon="newChat"
-              tone="plain"
-              size={36}
-              iconSize={18}
-              onPress={() => setConfirmClear(true)}
-              a11y="开始新对话"
-            />
-          </View>
+          {/* Left balanced spacer matching right action cluster width so the living companion stays optically centered */}
+          <View style={{ width: 78 }} pointerEvents="none" />
 
           {/* Pure centered living companion avatar (zero right-side title/mood/status text chrome) */}
           <AssistantHeaderCompanion
@@ -675,7 +692,7 @@ export default function AssistantScreen() {
           atBottomRef={atBottomRef}
           scopeKey={server ?? "default"}
           chatVisible={segment === "chat" && focused}
-          anchorRequest={anchorRequest}
+          sendScrollSeq={sendScrollSeq}
           items={items}
           loaded={loaded}
           busy={busy}
@@ -698,6 +715,7 @@ export default function AssistantScreen() {
           onSend={send}
           onStop={handleStopTurn}
           onCall={() => void call_()}
+          onError={setToast}
           busy={busy}
           sending={sending}
           voice={voice || isMockServer(server)}
@@ -707,27 +725,6 @@ export default function AssistantScreen() {
 
       {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
 
-      <PocketDialog
-        visible={confirmClear}
-        onDismiss={() => setConfirmClear(false)}
-        title="开始新对话？"
-        body="聊天记录会清空，提醒与日历任务不受影响。"
-        actions={[
-          { label: "取消", onPress: () => setConfirmClear(false), tone: "ghost" },
-          {
-            label: "清空",
-            onPress: async () => {
-              setConfirmClear(false);
-              try {
-                await clearAssistant();
-                useAssistantDraft.getState().clearDraft();
-              } catch (e) {
-                setToast((e as Error).message);
-              }
-            },
-          },
-        ]}
-      />
       {showReminders ? (
         <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />
       ) : null}
@@ -826,7 +823,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef,
   scopeKey,
   chatVisible,
-  anchorRequest,
+  sendScrollSeq,
   items,
   loaded,
   busy,
@@ -846,7 +843,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
-  anchorRequest: { seq: number; turnKey: string | null };
+  sendScrollSeq: number;
   items: readonly AssistantItem[];
   loaded: boolean;
   busy: boolean;
@@ -864,16 +861,18 @@ const AssistantChatBody = memo(function AssistantChatBody({
 }) {
   const p = usePalette();
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
-  const [anchorState, setAnchorState] = useState<ChatViewportAnchorState>(() =>
-    createChatViewportAnchorState({ baseBottomInsetPx: space.md }),
-  );
-  const anchorStateRef = useRef(anchorState);
-  anchorStateRef.current = anchorState;
-  const itemHeightsRef = useRef<Map<string, number>>(new Map());
-  const thinkingHeightRef = useRef(0);
-  const lastScrollOffsetRef = useRef(0);
+  const scrollFlowRef = useRef<MobileChatScrollFlowState>(createChatScrollFlowState());
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const lastHandledSendSeqRef = useRef(0);
-  const prevSpacerHeightRef = useRef(0);
+
+  const syncScrollFlow = useCallback(
+    (next: MobileChatScrollFlowState) => {
+      scrollFlowRef.current = next;
+      atBottomRef.current = next.stickToBottom;
+      setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
+    },
+    [atBottomRef],
+  );
 
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
@@ -897,7 +896,6 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
-  const orderedRenderKeys = useMemo(() => items.map((it) => getAssistantItemRenderKey(it)), [items]);
   const data = useMemo(() => [...items].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
@@ -922,124 +920,113 @@ const AssistantChatBody = memo(function AssistantChatBody({
     );
   }, [busy, items]);
   const showStandaloneThinking = busy && !latestOwnsLiveProgress;
-  const showStandaloneThinkingRef = useRef(showStandaloneThinking);
-  showStandaloneThinkingRef.current = showStandaloneThinking;
-
-  const activeTurnKeys = useMemo(
-    () => resolveChronologicalActiveTurnKeys(orderedRenderKeys, anchorState.activeTurnId),
-    [orderedRenderKeys, anchorState.activeTurnId],
-  );
-  const activeTurnKeysRef = useRef(activeTurnKeys);
-  activeTurnKeysRef.current = activeTurnKeys;
-
-  const recomputeActiveTurnHeight = useCallback(() => {
-    const cur = anchorStateRef.current;
-    if (!cur.activeTurnId || cur.userScrolledAway) return;
-    const keys = activeTurnKeysRef.current;
-    if (!keys) return;
-    const measured = computeMeasuredTurnHeight({
-      activeTurnKeys: keys,
-      heightsByKey: itemHeightsRef.current,
-      rowGapPx: space.md,
-      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
-      pendingTransitionFloorHeight: thinkingHeightRef.current,
-    });
-    setAnchorState((prev) => updateActiveTurnHeight(prev, measured));
-  }, []);
 
   useEffect(() => {
-    if (anchorRequest.seq <= 0 || anchorRequest.seq === lastHandledSendSeqRef.current) return;
-    lastHandledSendSeqRef.current = anchorRequest.seq;
-    let targetKey = anchorRequest.turnKey;
-    if (!targetKey) {
-      for (let i = items.length - 1; i >= 0; i -= 1) {
-        const it = items[i]!;
-        if (it.role === "user") {
-          targetKey = getAssistantItemRenderKey(it);
-          break;
-        }
-      }
+    if (sendScrollSeq <= 0 || sendScrollSeq === lastHandledSendSeqRef.current) return;
+    lastHandledSendSeqRef.current = sendScrollSeq;
+    const action = resolveSendScrollAction(scrollFlowRef.current);
+    syncScrollFlow(action.nextState);
+    if (action.shouldScrollToBottom) {
+      listRef.current?.scrollToOffset({ offset: 0, animated: action.animated });
     }
-    if (!targetKey) return;
-    if (!showStandaloneThinkingRef.current) {
-      thinkingHeightRef.current = 0;
-    }
-    const existingKeys = resolveChronologicalActiveTurnKeys(orderedRenderKeys, targetKey);
-    const initialMeasured = computeMeasuredTurnHeight({
-      activeTurnKeys: existingKeys,
-      heightsByKey: itemHeightsRef.current,
-      rowGapPx: space.md,
-      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
-      pendingTransitionFloorHeight: thinkingHeightRef.current,
-    });
-    setAnchorState((prev) => activateViewportAnchorForTurn(prev, targetKey, initialMeasured));
-  }, [anchorRequest.seq, anchorRequest.turnKey, items, orderedRenderKeys]);
+  }, [listRef, sendScrollSeq, syncScrollFlow]);
 
   useEffect(() => {
-    itemHeightsRef.current.clear();
-    thinkingHeightRef.current = 0;
-    setAnchorState((prev) => clearViewportAnchor(prev));
-  }, [scopeKey]);
+    syncScrollFlow(createChatScrollFlowState());
+  }, [scopeKey, syncScrollFlow]);
 
   useEffect(() => {
-    if (anchorState.activeTurnId && activeTurnKeys === null) {
-      setAnchorState((prev) => clearViewportAnchor(prev));
-      return;
+    if (items.length === 0) {
+      syncScrollFlow(createChatScrollFlowState());
     }
-    recomputeActiveTurnHeight();
-  }, [activeTurnKeys, anchorState.activeTurnId, recomputeActiveTurnHeight, showStandaloneThinking]);
-
-  const anchorMetrics = useMemo(() => computeViewportAnchorMetrics(anchorState), [anchorState]);
-  const anchorMetricsRef = useRef(anchorMetrics);
-  anchorMetricsRef.current = anchorMetrics;
+  }, [items.length, syncScrollFlow]);
 
   useEffect(() => {
-    const prevSpacer = prevSpacerHeightRef.current;
-    prevSpacerHeightRef.current = anchorMetrics.bottomSpacerHeight;
-    if (!anchorMetrics.shouldPinToAnchor) return;
-    if (
-      anchorMetrics.bottomSpacerHeight > prevSpacer + VIEWPORT_HEIGHT_EPSILON_PX ||
-      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
-    ) {
-      const raf = requestAnimationFrame(() => {
-        if (!anchorMetricsRef.current.shouldPinToAnchor) return;
-        listRef.current?.scrollToOffset({ offset: 0, animated: false });
-        atBottomRef.current = true;
-      });
-      return () => cancelAnimationFrame(raf);
+    if (!chatVisible) {
+      syncScrollFlow(reduceChatVisibilityHidden(scrollFlowRef.current));
     }
-  }, [anchorMetrics.bottomSpacerHeight, anchorMetrics.shouldPinToAnchor, anchorState.sendEpoch, atBottomRef, listRef]);
+  }, [chatVisible, syncScrollFlow]);
 
-  const handleListLayout = useCallback((e: LayoutChangeEvent) => {
-    setAnchorState((prev) => updateViewportHeight(prev, e.nativeEvent.layout.height, space.md));
-  }, []);
-
-  const handleItemMeasure = useCallback(
-    (itemKey: string, height: number) => {
-      if (!recordBoundedItemHeight(itemHeightsRef.current, itemKey, height)) return;
-      recomputeActiveTurnHeight();
-    },
-    [recomputeActiveTurnHeight],
-  );
-
-  const handleThinkingLayout = useCallback(
+  const handleListLayout = useCallback(
     (e: LayoutChangeEvent) => {
-      const h = e.nativeEvent.layout.height;
-      if (Math.abs(thinkingHeightRef.current - h) < VIEWPORT_HEIGHT_EPSILON_PX) return;
-      thinkingHeightRef.current = h;
-      recomputeActiveTurnHeight();
+      const nextHeight = e.nativeEvent.layout.height;
+      if (!(nextHeight > 0)) return;
+      syncScrollFlow(
+        reduceChatScrollMetrics(scrollFlowRef.current, {
+          offsetY: scrollFlowRef.current.scrollOffsetY,
+          viewportHeight: nextHeight,
+        }),
+      );
     },
-    [recomputeActiveTurnHeight],
+    [syncScrollFlow],
   );
 
-  const handleReleaseViewportAnchor = useCallback(() => {
-    setAnchorState((prev) => markUserScrolledAway(prev));
-  }, []);
-
-  const viewportDragProps = useMemo(
-    () => createViewportDragReleaseProps(handleReleaseViewportAnchor),
-    [handleReleaseViewportAnchor],
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      syncScrollFlow(
+        reduceChatScrollMetrics(scrollFlowRef.current, {
+          offsetY: contentOffset.y,
+          contentHeight: contentSize.height,
+          viewportHeight: layoutMeasurement.height,
+        }),
+      );
+    },
+    [syncScrollFlow],
   );
+
+  const handleContentSizeChange = useCallback(
+    (_width: number, height: number) => {
+      const next = reduceChatScrollMetrics(scrollFlowRef.current, {
+        offsetY: scrollFlowRef.current.scrollOffsetY,
+        contentHeight: height,
+      });
+      syncScrollFlow(next);
+      if (shouldAutoFollowOnContentGrowth(next)) {
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      }
+    },
+    [listRef, syncScrollFlow],
+  );
+
+  const handleBeginDrag = useCallback(() => {
+    syncScrollFlow(reduceChatScrollBeginDrag(scrollFlowRef.current));
+  }, [syncScrollFlow]);
+
+  const handleEndDragOrMomentum = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      syncScrollFlow(
+        reduceChatScrollEndDrag(scrollFlowRef.current, {
+          offsetY: contentOffset.y,
+          contentHeight: contentSize.height,
+          viewportHeight: layoutMeasurement.height,
+        }),
+      );
+    },
+    [syncScrollFlow],
+  );
+
+  const handleMomentumBegin = useCallback(() => {
+    syncScrollFlow(reduceChatMomentumBegin(scrollFlowRef.current));
+  }, [syncScrollFlow]);
+
+  const scrollDragProps = useMemo(
+    () =>
+      createChatScrollDragProps<NativeSyntheticEvent<NativeScrollEvent>>({
+        onBeginDrag: handleBeginDrag,
+        onEndDrag: handleEndDragOrMomentum,
+        onMomentumBegin: handleMomentumBegin,
+        onMomentumEnd: handleEndDragOrMomentum,
+      }),
+    [handleBeginDrag, handleEndDragOrMomentum, handleMomentumBegin],
+  );
+
+  const handleJumpToLatest = useCallback(() => {
+    const action = resolveJumpToLatestAction(scrollFlowRef.current);
+    syncScrollFlow(action.nextState);
+    listRef.current?.scrollToOffset({ offset: action.offset, animated: action.animated });
+  }, [listRef, syncScrollFlow]);
 
   const renderItem = useCallback(
     ({ item }: { item: AssistantItem }) => {
@@ -1047,54 +1034,25 @@ const AssistantChatBody = memo(function AssistantChatBody({
       const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
       const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
       return (
-        <AssistantMeasuredRow itemKey={renderKey} onMeasure={handleItemMeasure}>
-          <Bubble
-            item={item}
-            streaming={isTurnActive}
-            busyLabel={isTurnActive ? busyLabel : null}
-            freshLive={Boolean(freshLiveIds?.has(item.id))}
-            streamKey={`${scopeKey}:${renderKey}`}
-            onOpenTask={onOpenTask}
-            onPrefillReply={onPrefillReply}
-            onError={onError}
-          />
-        </AssistantMeasuredRow>
+        <Bubble
+          item={item}
+          streaming={isTurnActive}
+          busyLabel={isTurnActive ? busyLabel : null}
+          freshLive={Boolean(freshLiveIds?.has(item.id))}
+          streamKey={`${scopeKey}:${renderKey}`}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
+          onError={onError}
+        />
       );
     },
-    [busy, busyLabel, freshLiveIds, handleItemMeasure, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
-  const headerNode = useMemo(() => {
-    const spacerHeight = anchorMetrics.bottomSpacerHeight;
-    if (!showStandaloneThinking && spacerHeight <= 0) return undefined;
-    return (
-      <View>
-        {showStandaloneThinking ? (
-          <View onLayout={handleThinkingLayout}>
-            <Thinking label={busyLabel} name={companionName} />
-          </View>
-        ) : null}
-        {spacerHeight > 0 ? <View pointerEvents="none" style={{ height: spacerHeight }} /> : null}
-      </View>
-    );
-  }, [anchorMetrics.bottomSpacerHeight, busyLabel, companionName, handleThinkingLayout, showStandaloneThinking]);
-  const handleScroll = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const offsetY = e.nativeEvent.contentOffset.y;
-      lastScrollOffsetRef.current = offsetY;
-      atBottomRef.current = offsetY < ASSISTANT_AT_BOTTOM_OFFSET_PX;
-    },
-    [atBottomRef],
+  const headerNode = useMemo(
+    () => (showStandaloneThinking ? <Thinking label={busyLabel} name={companionName} /> : undefined),
+    [busyLabel, companionName, showStandaloneThinking],
   );
-  const handleContentSizeChange = useCallback(() => {
-    if (
-      anchorMetricsRef.current.shouldPinToAnchor &&
-      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
-    ) {
-      listRef.current?.scrollToOffset({ offset: 0, animated: false });
-      atBottomRef.current = true;
-    }
-  }, [atBottomRef, listRef]);
 
   if (!loaded && !data.length && !busy) {
     return (
@@ -1110,46 +1068,80 @@ const AssistantChatBody = memo(function AssistantChatBody({
   }
 
   return (
-    <FlatList
-      ref={listRef}
-      data={data}
-      inverted
-      keyExtractor={keyExtractor}
-      ItemSeparatorComponent={AssistantRowGap}
-      maintainVisibleContentPosition={ASSISTANT_MAINTAIN_VISIBLE_POS}
-      initialNumToRender={ASSISTANT_FLATLIST_INITIAL_RENDER}
-      maxToRenderPerBatch={ASSISTANT_FLATLIST_BATCH_SIZE}
-      windowSize={ASSISTANT_FLATLIST_WINDOW_SIZE}
-      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
-      keyboardShouldPersistTaps="handled"
-      contentContainerStyle={contentStyle}
-      renderItem={renderItem}
-      ListHeaderComponent={headerNode}
-      onLayout={handleListLayout}
-      onContentSizeChange={handleContentSizeChange}
-      onScroll={handleScroll}
-      scrollEventThrottle={16}
-      removeClippedSubviews={false}
-      {...viewportDragProps}
-    />
+    <View style={{ flex: 1 }}>
+      <FlatList
+        ref={listRef}
+        data={data}
+        inverted
+        keyExtractor={keyExtractor}
+        ItemSeparatorComponent={AssistantRowGap}
+        maintainVisibleContentPosition={ASSISTANT_MAINTAIN_VISIBLE_POS}
+        initialNumToRender={ASSISTANT_FLATLIST_INITIAL_RENDER}
+        maxToRenderPerBatch={ASSISTANT_FLATLIST_BATCH_SIZE}
+        windowSize={ASSISTANT_FLATLIST_WINDOW_SIZE}
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={contentStyle}
+        renderItem={renderItem}
+        ListHeaderComponent={headerNode}
+        onLayout={handleListLayout}
+        onContentSizeChange={handleContentSizeChange}
+        onScroll={handleScroll}
+        scrollEventThrottle={16}
+        removeClippedSubviews={false}
+        {...scrollDragProps}
+      />
+      {showJumpToLatest ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="到最新"
+          onPress={handleJumpToLatest}
+          hitSlop={6}
+          style={({ pressed }) => ({
+            position: "absolute",
+            right: padRight,
+            bottom: space.sm,
+            height: ASSISTANT_JUMP_LATEST_PILL_HEIGHT,
+            paddingHorizontal: ASSISTANT_JUMP_LATEST_PILL_PAD_X,
+            borderRadius: radius.pill,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            backgroundColor: pressed ? p.surface3 : p.surface,
+            borderWidth: 1,
+            borderColor: p.divider,
+            shadowColor: p.shadow,
+            shadowOpacity: p.dark ? 0.22 : 0.08,
+            shadowRadius: 8,
+            shadowOffset: { width: 0, height: 2 },
+            elevation: p.dark ? 0 : 2,
+          })}
+        >
+          <MaterialCommunityIcons name="arrow-down" size={ASSISTANT_JUMP_LATEST_ICON_SIZE} color={p.ink} />
+          <Text style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>到最新</Text>
+        </Pressable>
+      ) : null}
+    </View>
   );
 });
 
-/** Isolated composer container reading `useAssistantDraft` so typing NEVER re-renders AssistantScreen or FlatList. */
+/** Isolated composer container reading `useAssistantDraft` so typing or picking images NEVER re-renders AssistantScreen or FlatList. */
 const AssistantComposerSlot = memo(function AssistantComposerSlot({
   companionName,
   onSend,
   onStop,
   onCall,
+  onError,
   busy,
   sending,
   voice,
   inCall,
 }: {
   companionName: string;
-  onSend: (raw: string) => Promise<boolean>;
+  onSend: (raw: string, pictures?: readonly Attachment[]) => Promise<boolean>;
   onStop: () => void;
   onCall: () => void;
+  onError: (msg: string) => void;
   busy: boolean;
   sending: boolean;
   voice: boolean;
@@ -1157,19 +1149,86 @@ const AssistantComposerSlot = memo(function AssistantComposerSlot({
 }) {
   const draft = useAssistantDraft((s) => s.draft);
   const setDraft = useAssistantDraft((s) => s.setDraft);
+  const pictures = useAssistantDraft((s) => s.pictures);
+  const setPictures = useAssistantDraft((s) => s.setPictures);
+  const [picking, setPicking] = useState(false);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+
+  const handleAttach = useCallback(async () => {
+    if (!canPickImages()) {
+      onError("这个版本的 App 还不能选图片，更新 App 后再试");
+      return;
+    }
+    const room = MOBILE_ASSISTANT_MAX_IMAGES - useAssistantDraft.getState().pictures.length;
+    if (room <= 0) {
+      onError(`一次最多发 ${MOBILE_ASSISTANT_MAX_IMAGES} 张图片`);
+      return;
+    }
+    setPicking(true);
+    try {
+      const picked = await pickImages(room);
+      if (!picked.length) return;
+      let note: string | undefined;
+      setPictures((cur) => {
+        const res = addAssistantPictures(cur, picked);
+        note = res.note;
+        return res.list;
+      });
+      if (note) onError(note);
+    } catch (e) {
+      onError(`图片没读出来：${(e as Error).message}`);
+    } finally {
+      setPicking(false);
+    }
+  }, [onError, setPictures]);
+
+  const handleRemovePicture = useCallback(
+    (id: string) => {
+      setPictures((cur) => cur.filter((x) => x.id !== id));
+    },
+    [setPictures],
+  );
+
+  const lightboxItems = useMemo<MobileLightboxItem[]>(
+    () =>
+      pictures.map((pic) => ({
+        id: pic.id,
+        name: pic.name,
+        uri: `data:${pic.mime};base64,${pic.data}`,
+        mime: pic.mime,
+        sizeBytes: pic.bytes,
+      })),
+    [pictures],
+  );
+
   return (
-    <Composer
-      name={companionName}
-      value={draft}
-      onChangeText={setDraft}
-      onSend={onSend}
-      onStop={onStop}
-      onCall={onCall}
-      busy={busy}
-      sending={sending}
-      voice={voice}
-      inCall={inCall}
-    />
+    <>
+      <Composer
+        name={companionName}
+        value={draft}
+        pictures={pictures}
+        picking={picking}
+        canAttach={canPickImages()}
+        onChangeText={setDraft}
+        onAttach={() => void handleAttach()}
+        onRemovePicture={handleRemovePicture}
+        onPreviewPicture={setPreviewIdx}
+        onSend={(raw) => onSend(raw, pictures)}
+        onStop={onStop}
+        onCall={onCall}
+        busy={busy}
+        sending={sending}
+        voice={voice}
+        inCall={inCall}
+      />
+      <MobileLightboxModal
+        visible={previewIdx !== null && lightboxItems.length > 0}
+        items={lightboxItems}
+        index={previewIdx ?? 0}
+        onIndexChange={setPreviewIdx}
+        onClose={() => setPreviewIdx(null)}
+      />
+    </>
   );
 });
 
@@ -2192,6 +2251,13 @@ const AssistantExecChain = memo(function AssistantExecChain({
     hasRunningStep: false,
     totalCount: totalDisplayedSteps,
   });
+  const livePresentation = resolveMobileExecLivePresentation({
+    isLive,
+    open,
+    settledCollapsed,
+    hasRunningThinking: timeline.hasRunningThinking,
+    hasRunningTool: Boolean(timeline.runningToolTitle),
+  });
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
@@ -2293,6 +2359,9 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     >
                       {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
+                    {isRunningThinking && livePresentation.inlineElapsedOnRunningThinking ? (
+                      <AssistantLiveElapsed active={isLive} startedAt={startedAt} color={p.faint} />
+                    ) : null}
                     {entry.expandable ? (
                       <MaterialCommunityIcons
                         name={isExpanded ? "chevron-down" : "chevron-right"}
@@ -2320,7 +2389,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
               );
             }
             const toolIcon = entry.iconName ?? classifyMobileToolIconName(entry.title);
-            const toolPreview = entry.preview?.trim() ?? "";
+            const toolPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
             return (
               <View key={entry.id} style={{ gap: 3 }}>
                 <Pressable
@@ -2385,40 +2454,39 @@ const AssistantExecChain = memo(function AssistantExecChain({
               </View>
             );
           })}
-          {timeline.showTailPlanning ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 1 }}>
-              <ActivityIndicator size={11} color={p.accentText} />
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12, lineHeight: 17, fontFamily: fonts.bodySemi }}
-              >
-                思考中… · {planningLabel}
-              </Text>
-            </View>
-          ) : null}
         </ScrollView>
       ) : null}
-      {!settledCollapsed ? (
+      {livePresentation.showFooter ? (
         <View
           accessibilityLiveRegion={isLive ? "polite" : "none"}
           style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
         >
-          <MaterialCommunityIcons
-            name={
-              isLive
-                ? timeline.runningToolTitle
-                  ? "wrench-outline"
-                  : "head-lightbulb-outline"
-                : "check-circle-outline"
-            }
-            size={13}
-            color={isLive ? p.muted : p.faint}
-          />
+          {livePresentation.footerUsesSpinner ? (
+            <ActivityIndicator size={11} color={p.accentText} />
+          ) : (
+            <MaterialCommunityIcons
+              name={
+                isLive
+                  ? timeline.runningToolTitle
+                    ? "wrench-outline"
+                    : "head-lightbulb-outline"
+                  : "check-circle-outline"
+              }
+              size={13}
+              color={isLive ? p.muted : p.faint}
+            />
+          )}
           {isLive ? (
             <AssistantLiveElapsed
               active={isLive}
               startedAt={startedAt}
-              prefix={timeline.runningToolTitle ? "调用工具中，用时 " : "深度推演中，用时 "}
+              prefix={
+                timeline.runningToolTitle
+                  ? "调用工具中，用时 "
+                  : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
+                    ? `${planningLabel.replace(/[…\.]+$/, "")} · 用时 `
+                    : "深度推演中，用时 "
+              }
               suffix=" …"
               color={p.muted}
             />
@@ -2483,11 +2551,244 @@ const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
 
   if (!active) return null;
   return (
-    <Text style={{ color: color ?? p.faint, fontSize: prefix ? 12 : 11, fontFamily: prefix ? fonts.bodySemi : fonts.mono }}>
+    <Text
+      numberOfLines={1}
+      style={{
+        flexShrink: 1,
+        color: color ?? p.faint,
+        fontSize: prefix ? 12 : 11,
+        fontFamily: prefix ? fonts.bodySemi : fonts.mono,
+      }}
+    >
       {prefix}
       {formatMobileLiveElapsed(elapsedMs)}
       {suffix}
     </Text>
+  );
+});
+
+const MOBILE_BUBBLE_SOLO_IMG_WIDTH = 216;
+const MOBILE_BUBBLE_SOLO_IMG_HEIGHT = 152;
+const MOBILE_BUBBLE_PAIR_IMG_WIDTH = 112;
+const MOBILE_BUBBLE_PAIR_IMG_HEIGHT = 96;
+const MOBILE_BUBBLE_GRID_IMG_SIZE = 78;
+
+const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
+  attachments,
+}: {
+  attachments: readonly AssistantItemAttachment[];
+}) {
+  const p = usePalette();
+  const server = useSettings((s) => s.server);
+  const imageAtts = useMemo(
+    () => attachments.filter((att) => att.kind === "image"),
+    [attachments],
+  );
+  const [resolvedMap, setResolvedMap] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const att of imageAtts) {
+      const cached = getCachedMobileAssistantAttachmentUri(att, server);
+      if (cached) initial[att.id] = cached;
+    }
+    return initial;
+  });
+  const [failedIds, setFailedIds] = useState<Record<string, true>>({});
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const resolvedRef = useRef(resolvedMap);
+  resolvedRef.current = resolvedMap;
+  const failedRef = useRef(failedIds);
+  failedRef.current = failedIds;
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setResolvedMap(() => {
+      const initial: Record<string, string> = {};
+      for (const att of imageAtts) {
+        const cached = getCachedMobileAssistantAttachmentUri(att, server);
+        if (cached) initial[att.id] = cached;
+      }
+      return initial;
+    });
+    setFailedIds({});
+    inFlightIdsRef.current.clear();
+  }, [server]);
+
+  useEffect(() => {
+    let alive = true;
+    const pending = imageAtts.filter(
+      (att) =>
+        !att.previewUrl &&
+        Boolean(att.url) &&
+        !resolvedRef.current[att.id] &&
+        !failedRef.current[att.id] &&
+        !inFlightIdsRef.current.has(att.id),
+    );
+    if (pending.length === 0) return;
+    for (const att of pending) inFlightIdsRef.current.add(att.id);
+    void loadToken()
+      .then(async (token) => {
+        for (const att of pending) {
+          if (!alive) break;
+          const uri = await loadMobileAssistantAttachmentUri(att, server, token);
+          inFlightIdsRef.current.delete(att.id);
+          if (!alive) break;
+          if (uri) {
+            setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+            setFailedIds((prev) => {
+              if (!prev[att.id]) return prev;
+              const next = { ...prev };
+              delete next[att.id];
+              return next;
+            });
+          } else {
+            setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+          }
+        }
+      })
+      .catch(() => {
+        for (const att of pending) inFlightIdsRef.current.delete(att.id);
+        if (!alive) return;
+        setFailedIds((prev) => {
+          const next = { ...prev };
+          for (const att of pending) next[att.id] = true;
+          return next;
+        });
+      });
+    return () => {
+      alive = false;
+      for (const att of pending) inFlightIdsRef.current.delete(att.id);
+    };
+  }, [imageAtts, retryNonce, server]);
+
+  const retryAttachment = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictMobileAssistantAttachmentUri(att, server);
+      inFlightIdsRef.current.delete(att.id);
+      setResolvedMap((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setFailedIds((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setRetryNonce((n) => n + 1);
+    },
+    [server],
+  );
+
+  const lightboxItems = useMemo<MobileLightboxItem[]>(
+    () => toMobileAssistantLightboxItems(imageAtts, resolvedMap),
+    [imageAtts, resolvedMap],
+  );
+
+  if (imageAtts.length === 0) return null;
+  const tileWidth =
+    imageAtts.length === 1
+      ? MOBILE_BUBBLE_SOLO_IMG_WIDTH
+      : imageAtts.length === 2
+        ? MOBILE_BUBBLE_PAIR_IMG_WIDTH
+        : MOBILE_BUBBLE_GRID_IMG_SIZE;
+  const tileHeight =
+    imageAtts.length === 1
+      ? MOBILE_BUBBLE_SOLO_IMG_HEIGHT
+      : imageAtts.length === 2
+        ? MOBILE_BUBBLE_PAIR_IMG_HEIGHT
+        : MOBILE_BUBBLE_GRID_IMG_SIZE;
+
+  const activeAtt = openIndex !== null ? imageAtts[openIndex] : undefined;
+  const activeUri = activeAtt ? (resolvedMap[activeAtt.id] ?? activeAtt.previewUrl) : undefined;
+  const activeFailed = activeAtt ? Boolean(failedIds[activeAtt.id]) : false;
+
+  return (
+    <>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          justifyContent: "flex-end",
+          gap: 6,
+          maxWidth: imageAtts.length >= 3 ? MOBILE_BUBBLE_GRID_IMG_SIZE * 3 + 12 : undefined,
+        }}
+      >
+        {imageAtts.map((att, idx) => {
+          const uri = resolvedMap[att.id] ?? att.previewUrl;
+          const isFailed = Boolean(failedIds[att.id]);
+          return (
+            <Pressable
+              key={att.id}
+              accessibilityRole="button"
+              accessibilityLabel={isFailed ? `重新加载图片 ${att.name}` : `查看图片 ${att.name}`}
+              onPress={() => {
+                if (isFailed) {
+                  retryAttachment(att);
+                  return;
+                }
+                setOpenIndex(idx);
+              }}
+              style={({ pressed }) => ({
+                width: tileWidth,
+                height: tileHeight,
+                borderRadius: radius.md,
+                overflow: "hidden",
+                backgroundColor: p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: pressed ? 0.84 : 1,
+                paddingHorizontal: isFailed ? 6 : 0,
+              })}
+            >
+              {uri && !isFailed ? (
+                <Image
+                  source={{ uri }}
+                  resizeMode="cover"
+                  style={{ width: "100%", height: "100%" }}
+                  onError={() => {
+                    evictMobileAssistantAttachmentUri(att, server);
+                    setResolvedMap((prev) => {
+                      if (!prev[att.id]) return prev;
+                      const next = { ...prev };
+                      delete next[att.id];
+                      return next;
+                    });
+                    setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+                  }}
+                />
+              ) : isFailed ? (
+                <View style={{ alignItems: "center", justifyContent: "center", gap: 4 }}>
+                  <MaterialCommunityIcons name="image-broken-variant" size={20} color={p.muted} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: p.muted, fontFamily: fonts.bodySemi }}
+                  >
+                    点击重试
+                  </Text>
+                </View>
+              ) : (
+                <ActivityIndicator size="small" color={p.muted} />
+              )}
+            </Pressable>
+          );
+        })}
+      </View>
+      <MobileLightboxModal
+        visible={openIndex !== null && lightboxItems.length > 0}
+        items={lightboxItems}
+        index={openIndex ?? 0}
+        onIndexChange={setOpenIndex}
+        loadingItem={Boolean(activeAtt && !activeUri && !activeFailed)}
+        loadingLabel="正在加载图片…"
+        errorText={activeFailed ? "图片加载失败，关闭后可点击缩略图重试" : null}
+        onClose={() => setOpenIndex(null)}
+      />
+    </>
   );
 });
 
@@ -2572,9 +2873,11 @@ const Bubble = memo(function Bubble({
 
   if (item.role === "user") {
     const originLabel = formatMobileOriginBadge(item.origin);
+    const hasImages = Boolean(item.attachments?.some((att) => att.kind === "image"));
+    const hasText = Boolean(item.text?.trim());
     return (
       <View
-        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
+        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 4, alignItems: "flex-end" }}
       >
         {originLabel ? (
           <View
@@ -2590,19 +2893,22 @@ const Bubble = memo(function Bubble({
             <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{originLabel}</Text>
           </View>
         ) : null}
-        <View
-          style={{
-            backgroundColor: p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.divider,
-            borderRadius: 18,
-            borderBottomRightRadius: 6,
-            paddingHorizontal: 14,
-            paddingVertical: 9,
-          }}
-        >
-          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
-        </View>
+        {hasText || !hasImages ? (
+          <View
+            style={{
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+              borderRadius: 18,
+              borderBottomRightRadius: 6,
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+            }}
+          >
+            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
+          </View>
+        ) : null}
+        {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
         <Meta item={item} />
       </View>
     );
@@ -2846,11 +3152,20 @@ function SaidLine({ said }: { said: string }) {
   );
 }
 
+const COMPOSER_THUMB_SIZE_PX = 60;
+const COMPOSER_THUMB_REMOVE_SIZE_PX = 22;
+
 /** Controlled composer isolated from AssistantScreen via AssistantComposerSlot. */
 function Composer({
   name,
   value,
+  pictures,
+  picking,
+  canAttach,
   onChangeText,
+  onAttach,
+  onRemovePicture,
+  onPreviewPicture,
   onSend,
   onStop,
   onCall,
@@ -2861,7 +3176,13 @@ function Composer({
 }: {
   name: string;
   value: string;
+  pictures: readonly Attachment[];
+  picking: boolean;
+  canAttach: boolean;
   onChangeText: (text: string) => void;
+  onAttach: () => void;
+  onRemovePicture: (id: string) => void;
+  onPreviewPicture: (index: number) => void;
   onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
   onCall: () => void;
@@ -2878,98 +3199,163 @@ function Composer({
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
-  const inputFocusedRef = useRef(false);
-  const empty = !value.trim();
+  const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
-    inputFocusedRef.current = false;
     inputRef.current?.blur?.();
     void onSend(value);
   };
   return (
-    <View
-      style={{
-        flexShrink: 0,
-        flexDirection: "row",
-        alignItems: "flex-end",
-        gap: space.sm,
-        marginLeft: padLeft,
-        marginRight: padRight,
-        marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
-        backgroundColor: p.surface,
-        borderWidth: 1,
-        borderColor: p.divider,
-        borderRadius: radius.xl,
-        paddingLeft: space.lg,
-        paddingRight: 5,
-        paddingVertical: 5,
-        shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0.2 : 0.06,
-        shadowRadius: 12,
-        shadowOffset: { width: 0, height: 4 },
-        elevation: p.dark ? 0 : 2,
-      }}
-    >
-      <TextInput
-        ref={inputRef}
-        value={value}
-        onChangeText={onChangeText}
-        onFocus={() => {
-          inputFocusedRef.current = true;
-          bumpKeyboardShowSeq();
-        }}
-        onBlur={() => {
-          inputFocusedRef.current = false;
-        }}
-        blurOnSubmit={false}
-        placeholder={`和${name}说点什么…`}
-        placeholderTextColor={p.faint}
-        multiline
+    <View style={{ flexShrink: 0 }}>
+      {pictures.length > 0 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", marginBottom: space.xs }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              gap: space.md,
+              paddingLeft: padLeft,
+              paddingRight: space.sm,
+              paddingTop: 8,
+              paddingBottom: 2,
+            }}
+            keyboardShouldPersistTaps="always"
+          >
+            {pictures.map((x, i) => (
+              <View key={x.id} style={{ width: COMPOSER_THUMB_SIZE_PX, height: COMPOSER_THUMB_SIZE_PX }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
+                  onPress={() => onPreviewPicture(i)}
+                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
+                >
+                  <Image
+                    source={{ uri: `data:${x.mime};base64,${x.data}` }}
+                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
+                    style={{
+                      width: COMPOSER_THUMB_SIZE_PX,
+                      height: COMPOSER_THUMB_SIZE_PX,
+                      borderRadius: radius.sm,
+                      backgroundColor: p.surface2,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                    }}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => onRemovePicture(x.id)}
+                  hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel={`移除第 ${i + 1} 张图片`}
+                  style={({ pressed }) => ({
+                    position: "absolute",
+                    top: -7,
+                    right: -7,
+                    width: COMPOSER_THUMB_REMOVE_SIZE_PX,
+                    height: COMPOSER_THUMB_REMOVE_SIZE_PX,
+                    borderRadius: COMPOSER_THUMB_REMOVE_SIZE_PX / 2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: pressed ? p.primaryPressed : p.primary,
+                    borderWidth: 2,
+                    borderColor: p.surface,
+                  })}
+                >
+                  <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>
+            {`${pictures.length}/${MOBILE_ASSISTANT_MAX_IMAGES}`}
+          </Text>
+        </View>
+      ) : null}
+      <View
         style={{
-          flex: 1,
-          minWidth: 0,
-          fontFamily: fonts.body,
-          fontSize: 15.5 * textScale,
-          color: p.ink,
-          maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
-          paddingVertical: 9,
+          flexShrink: 0,
+          flexDirection: "row",
+          alignItems: "flex-end",
+          gap: space.sm,
+          marginLeft: padLeft,
+          marginRight: padRight,
+          marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
+          backgroundColor: p.surface,
+          borderWidth: 1,
+          borderColor: p.divider,
+          borderRadius: radius.xl,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingVertical: 5,
+          shadowColor: p.shadow,
+          shadowOpacity: p.dark ? 0.2 : 0.06,
+          shadowRadius: 12,
+          shadowOffset: { width: 0, height: 4 },
+          elevation: p.dark ? 0 : 2,
         }}
-        accessibilityLabel={`发给${name}的消息`}
-      />
-      {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-        {busy ? (
-          <>
-            {!empty ? (
-              <SendPill
-                width={metrics.sendWidth}
-                height={metrics.actionHeight}
-                disabled={sending}
-                a11y="发送并切换指令"
-                onPress={handlePressSend}
+      >
+        <IconTile
+          icon="image"
+          size={metrics.actionHeight}
+          disabled={!canAttach || picking || sending}
+          onPress={onAttach}
+          a11y="添加图片，和消息一起发给助理"
+        />
+        <TextInput
+          ref={inputRef}
+          value={value}
+          onChangeText={onChangeText}
+          onFocus={bumpKeyboardShowSeq}
+          blurOnSubmit={false}
+          placeholder={`和${name}说点什么…`}
+          placeholderTextColor={p.faint}
+          multiline
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontFamily: fonts.body,
+            fontSize: 15.5 * textScale,
+            color: p.ink,
+            maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
+            paddingVertical: 9,
+          }}
+          accessibilityLabel={`发给${name}的消息`}
+        />
+        {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+          {busy ? (
+            <>
+              {!empty ? (
+                <SendPill
+                  width={metrics.sendWidth}
+                  height={metrics.actionHeight}
+                  disabled={sending}
+                  a11y="发送并切换指令"
+                  onPress={handlePressSend}
+                />
+              ) : null}
+              <IconTile
+                icon="stop"
+                tone="danger"
+                size={metrics.actionHeight}
+                onPress={onStop}
+                a11y="停止当前回复"
               />
-            ) : null}
-            <IconTile
-              icon="stop"
-              tone="danger"
-              size={metrics.actionHeight}
-              onPress={onStop}
-              a11y="停止当前回复"
+            </>
+          ) : empty && voice && !inCall ? (
+            <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
+          ) : (
+            <SendPill
+              width={metrics.sendWidth}
+              height={metrics.actionHeight}
+              disabled={empty || sending}
+              onPress={handlePressSend}
             />
-          </>
-        ) : empty && voice && !inCall ? (
-          <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
-        ) : (
-          <SendPill
-            width={metrics.sendWidth}
-            height={metrics.actionHeight}
-            disabled={empty || sending}
-            onPress={handlePressSend}
-          />
-        )}
+          )}
+        </View>
       </View>
     </View>
   );

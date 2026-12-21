@@ -298,6 +298,14 @@ impl CookieSyncDiffCache {
             .insert(target_key.to_string(), (source_id.to_string(), hashes));
     }
 
+    pub fn cached_count(&self, target_key: &str, source_id: &str) -> usize {
+        self.by_target
+            .get(target_key)
+            .filter(|(sid, _)| sid == source_id)
+            .map(|(_, m)| m.len())
+            .unwrap_or(0)
+    }
+
     pub fn invalidate_prefix(&mut self, prefix: &str) {
         self.by_target
             .retain(|k, _| k != prefix && !k.starts_with(&format!("{prefix}:")));
@@ -3095,15 +3103,19 @@ pub async fn cookie_auto_sync(
         .map(str::trim)
         .is_some_and(|prev| !prev.is_empty() && prev == fingerprint)
     {
+        let cached_unchanged = sync_diff_cache()
+            .lock()
+            .map(|guard| guard.cached_count(&target_key, &src.source_id))
+            .unwrap_or(0);
         return Ok(CookieAutoSyncResult {
             status: "unchanged",
             source_id: Some(src.source_id),
             source_label: Some(src.label),
             fingerprint: Some(fingerprint),
-            imported: None,
-            domains: None,
-            skipped: None,
-            unchanged: Some(0),
+            imported: Some(0),
+            domains: Some(0),
+            skipped: Some(0),
+            unchanged: Some(cached_unchanged),
             duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
             chunks: Some(0),
             reason: None,
@@ -3148,11 +3160,11 @@ pub async fn cookie_auto_sync(
         }),
     );
 
-    let has_prev_fingerprint = last_fingerprint
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|prev| !prev.is_empty());
-    let force_full = interactive || force || !has_prev_fingerprint;
+    // Only bypass the incremental content-hash diff cache on explicit interactive or forced syncs.
+    // On a cold first sync where `sync_diff_cache` has no entry for `target_key`, `diff_for_target`
+    // naturally sends all cookies; on subsequent syncs (even if `last_fingerprint` changed due to
+    // Chrome WAL mtime churn or was omitted), unchanged cookies stay skipped (`chunks === 0`).
+    let force_full = interactive || force;
 
     let diff_target_key = target_key.clone();
     let diff_source_id = src.source_id.clone();
@@ -4368,5 +4380,42 @@ mod tests {
                 "Expected remote/empty URL NOT to skip auto cookie sync: {sync_url}"
             );
         }
+    }
+
+    #[test]
+    fn cookie_sync_diff_cache_skips_unchanged_second_sync_and_reports_cached_count() {
+        let mut cache = CookieSyncDiffCache::new();
+        let make_plain = |name: &str, value: &str| Plain {
+            host_key: ".pocket.example.com".to_string(),
+            name: name.to_string(),
+            value: value.to_string(),
+            path: "/".to_string(),
+            expires: Some(1_900_000_000),
+            secure: true,
+            http_only: true,
+            same_site: 1,
+            partition_key: None,
+        };
+
+        // Pass 1: cold cache transmits all cookies even when force_full=false
+        let p1 = vec![make_plain("sid", "v1"), make_plain("csrf", "t1")];
+        let plan1 = cache.diff_for_target("cdp:ai-1", "chrome:Default", p1, false);
+        assert_eq!(plan1.changed.len(), 2);
+        assert_eq!(plan1.unchanged_count, 0);
+        cache.commit("cdp:ai-1", "chrome:Default", plan1.next_hashes);
+        assert_eq!(cache.cached_count("cdp:ai-1", "chrome:Default"), 2);
+
+        // Pass 2: identical cookie set skips all writes (changed=0, unchanged=2)
+        let p2 = vec![make_plain("sid", "v1"), make_plain("csrf", "t1")];
+        let plan2 = cache.diff_for_target("cdp:ai-1", "chrome:Default", p2, false);
+        assert!(plan2.changed.is_empty());
+        assert_eq!(plan2.unchanged_count, 2);
+
+        // Pass 3: mutating 1 cookie transmits only that delta
+        let p3 = vec![make_plain("sid", "v2"), make_plain("csrf", "t1")];
+        let plan3 = cache.diff_for_target("cdp:ai-1", "chrome:Default", p3, false);
+        assert_eq!(plan3.changed.len(), 1);
+        assert_eq!(plan3.changed[0].name, "sid");
+        assert_eq!(plan3.unchanged_count, 1);
     }
 }

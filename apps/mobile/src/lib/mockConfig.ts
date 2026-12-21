@@ -8,6 +8,7 @@ import {
   ASSISTANT_MEMORY_LIMITS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   applyAssistantOnboardingPatch,
+  computeMemoryMeshHitSummary,
   createDefaultUserLifecycleState,
   isNonReasoningModelName,
   voiceCatalogFor,
@@ -621,6 +622,7 @@ export const mockConfig = {
       pinned,
       version: 1,
       recallCount: 0,
+      usefulCount: 0,
       createdAt: now,
       updatedAt: now,
       ...(input.sourceQuote?.trim() ? { sourceQuote: input.sourceQuote.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) } : {}),
@@ -823,7 +825,9 @@ function ensureDemoMemories(): void {
       pinned: true,
       version: 2,
       recallCount: 14,
+      usefulCount: 12,
       lastRecalledAt: now - 2 * h,
+      lastUsedAt: now - 2 * h,
       createdAt: now - 14 * d,
       updatedAt: now - 3 * d,
       sourceQuote: "以后每次只要我说了，你才发正式版本；没说的话，默认只发测试版本就行了。",
@@ -860,7 +864,9 @@ function ensureDemoMemories(): void {
       pinned: true,
       version: 1,
       recallCount: 19,
+      usefulCount: 16,
       lastRecalledAt: now - h,
+      lastUsedAt: now - h,
       createdAt: now - 20 * d,
       updatedAt: now - 5 * d,
     },
@@ -880,7 +886,9 @@ function ensureDemoMemories(): void {
       pinned: true,
       version: 1,
       recallCount: 11,
+      usefulCount: 8,
       lastRecalledAt: now - 4 * h,
+      lastUsedAt: now - 4 * h,
       createdAt: now - 12 * d,
       updatedAt: now - 2 * d,
     },
@@ -900,7 +908,9 @@ function ensureDemoMemories(): void {
       pinned: true,
       version: 1,
       recallCount: 9,
+      usefulCount: 7,
       lastRecalledAt: now - 6 * h,
+      lastUsedAt: now - 6 * h,
       createdAt: now - 16 * d,
       updatedAt: now - 4 * d,
     },
@@ -933,7 +943,9 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 6,
+      usefulCount: 4,
       lastRecalledAt: now - 30 * 60_000,
+      lastUsedAt: now - 30 * 60_000,
       createdAt: now - 6 * h,
       updatedAt: now - 30 * 60_000,
     },
@@ -953,7 +965,9 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 4,
+      usefulCount: 1,
       lastRecalledAt: now - 10 * h,
+      lastUsedAt: now - 10 * h,
       createdAt: now - 4 * d,
       updatedAt: now - 12 * h,
     },
@@ -973,7 +987,9 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 3,
+      usefulCount: 2,
       lastRecalledAt: now - 8 * h,
+      lastUsedAt: now - 8 * h,
       createdAt: now - 2 * d,
       updatedAt: now - 1 * d,
     },
@@ -993,7 +1009,9 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 7,
+      usefulCount: 5,
       lastRecalledAt: now - 2 * d,
+      lastUsedAt: now - 2 * d,
       createdAt: now - 10 * d,
       updatedAt: now - 3 * d,
     },
@@ -1013,6 +1031,7 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 2,
+      usefulCount: 0,
       lastRecalledAt: now - 3 * d,
       createdAt: now - 7 * d,
       updatedAt: now - 2 * d,
@@ -1033,8 +1052,8 @@ function ensureDemoMemories(): void {
       tier: "warm",
       pinned: false,
       version: 1,
-      recallCount: 2,
-      lastRecalledAt: now - 1 * d,
+      recallCount: 0,
+      usefulCount: 0,
       createdAt: now - 1 * d,
       updatedAt: now - 1 * d,
     },
@@ -1054,6 +1073,7 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 1,
+      usefulCount: 0,
       lastRecalledAt: now - 18 * h,
       createdAt: now - 2 * d,
       updatedAt: now - 18 * h,
@@ -1074,6 +1094,7 @@ function ensureDemoMemories(): void {
       pinned: false,
       version: 1,
       recallCount: 1,
+      usefulCount: 0,
       lastRecalledAt: now - 25 * d,
       createdAt: now - 30 * d,
       updatedAt: now - 25 * d,
@@ -1174,13 +1195,38 @@ function computeDemoMemoryStats(lastQueryMs: number): AssistantMemoryMeshStats {
     historical: 0,
   };
   let pinnedCount = 0;
+  let durableNodes = 0;
+  let transientNodes = 0;
+  let coreNodes = 0;
+  let archivalNodes = 0;
   for (const n of demoMemories) {
     byTier[n.tier] += 1;
     byValidity[n.validity] += 1;
     if (n.pinned) pinnedCount += 1;
+    const isDurable =
+      n.pinned ||
+      n.authority === "owner" ||
+      n.temporalKind === "stable_preference" ||
+      n.temporalKind === "commitment" ||
+      n.temporalKind === "understanding";
+    if (n.validity !== "historical") {
+      if (isDurable) {
+        durableNodes += 1;
+        coreNodes += 1;
+      } else {
+        archivalNodes += 1;
+      }
+      const isTransient =
+        !n.pinned &&
+        n.authority === "inferred" &&
+        (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
+        Boolean(n.sources?.some((s) => s.kind === "agent_turn"));
+      if (isTransient) transientNodes += 1;
+    }
   }
+  const hitSummary = computeMemoryMeshHitSummary(demoMemories);
   return {
-    totalNodes: demoMemories.length,
+    totalNodes: hitSummary.totalNodes,
     totalEdges: demoMemoryEdges.length,
     byTier,
     byValidity,
@@ -1189,6 +1235,24 @@ function computeDemoMemoryStats(lastQueryMs: number): AssistantMemoryMeshStats {
     engine: "rust-wasm",
     indexBuildMs: 0.32,
     lastQueryMs,
+    recalledNodes: hitSummary.recalledNodes,
+    neverRecalledNodes: hitSummary.neverRecalledNodes,
+    durableNodes,
+    transientNodes,
+    totalRecallHits: hitSummary.totalRecalls,
+    recalledRatePct: hitSummary.recalledRatePct,
+    coreNodes,
+    archivalNodes,
+    usefulNodes: hitSummary.usefulNodes,
+    totalUsefulHits: hitSummary.totalUseful,
+    effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
+    activeNodes: hitSummary.activeNodes,
+    totalRecalls: hitSummary.totalRecalls,
+    totalUseful: hitSummary.totalUseful,
+    utilizationRatePct: hitSummary.utilizationRatePct,
+    highHitNodes: hitSummary.highHitNodes,
+    needsVerificationNodes: hitSummary.needsVerificationNodes,
+    unhitNodes: hitSummary.unhitNodes,
   };
 }
 

@@ -33,7 +33,17 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { FILES_LIMITS, type Agent, type FileEntry, type RpcResult } from "@herdr-pocket/protocol";
+import {
+  FILES_LIMITS,
+  estimateEncodedByteLength,
+  getFileEncodingMeta,
+  hasFileEncodingBom,
+  normalizeFileEncoding,
+  type Agent,
+  type FileEncoding,
+  type FileEntry,
+  type RpcResult,
+} from "@herdr-pocket/protocol";
 import "../styles/file-editor.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
@@ -2599,9 +2609,15 @@ export function FileViewer({
   const [textComplete, setTextComplete] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [fileEncoding, setFileEncoding] = useState<FileEncoding>("utf-8");
+  const [detectedEncoding, setDetectedEncoding] = useState<FileEncoding>("utf-8");
+  const [fileBom, setFileBom] = useState<boolean>(false);
+  const [pendingReopenEncoding, setPendingReopenEncoding] = useState<FileEncoding | null>(null);
+  const [reopeningEncoding, setReopeningEncoding] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveRev, setSaveRev] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
+  const pendingConflictEncodingRef = useRef<FileEncoding | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [reloadingConflict, setReloadingConflict] = useState(false);
   const [mdSplitPreview, setMdSplitPreview] = useState(false);
@@ -2623,6 +2639,7 @@ export function FileViewer({
     setMdSplitPreview(false);
     autoEditAppliedKeyRef.current = null;
     userExitedEditKeyRef.current = null;
+    pendingConflictEncodingRef.current = null;
   }, [tab.absPath, tab.path]);
   useEffect(() => {
     if (!editing) {
@@ -3207,7 +3224,7 @@ export function FileViewer({
   }, [isPdfExt, rawBinaryBytes]);
 
   const read = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, overrideEncoding?: FileEncoding) => {
       const curAgent = agentRef.current;
       const isRelWorkspace = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
       const localPathTarget = curAgent?.cwd && isRelWorkspace ? tab.path : tab.absPath || tab.path;
@@ -3253,18 +3270,27 @@ export function FileViewer({
       };
 
       let usedLocalRead = false;
+      let chunkEncoding: FileEncoding | undefined = overrideEncoding;
+      const rememberChunkEncoding = (slice: ReadResult): ReadResult => {
+        if (!chunkEncoding && slice.encoding) {
+          chunkEncoding = normalizeFileEncoding(slice.encoding) ?? undefined;
+        }
+        return slice;
+      };
       const full = await loadFileFull(
         async ({ offset, maxBytes }) => {
+          const encOpt = chunkEncoding ? { encoding: chunkEncoding } : {};
           if (isLocalDevice) {
             if (!curAgent && tab.absPath) {
               const localRes = await native.localReadFile({
                 path: tab.absPath,
                 offset,
                 maxBytes,
+                ...encOpt,
               });
               if (localRes) {
                 usedLocalRead = true;
-                return localRes;
+                return rememberChunkEncoding(localRes);
               }
             } else if (curAgent) {
               const localRes = await native
@@ -3273,6 +3299,7 @@ export function FileViewer({
                   path: localPathTarget,
                   offset,
                   maxBytes,
+                  ...encOpt,
                 })
                 .catch((localErr) => {
                   logger.warn("files", "files.read.local.fallback", {
@@ -3283,18 +3310,21 @@ export function FileViewer({
                 });
               if (localRes) {
                 usedLocalRead = true;
-                return localRes;
+                return rememberChunkEncoding(localRes);
               }
             }
           }
           if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
           try {
-            return await rpcCall(curAgent.deviceId, "files.read", {
-              agent: curAgent.key,
-              path: tab.path,
-              offset,
-              maxBytes,
-            });
+            return rememberChunkEncoding(
+              await rpcCall(curAgent.deviceId, "files.read", {
+                agent: curAgent.key,
+                path: tab.path,
+                offset,
+                maxBytes,
+                ...encOpt,
+              }),
+            );
           } catch (rpcErr) {
             if (offset === 0 && isDirectoryReadError(rpcErr)) {
               return listDirAsReadResult(tab.path);
@@ -3306,12 +3336,15 @@ export function FileViewer({
               tab.absPath !== tab.path
             ) {
               try {
-                return await rpcCall(curAgent.deviceId, "files.read", {
-                  agent: curAgent.key,
-                  path: tab.absPath,
-                  offset,
-                  maxBytes,
-                });
+                return rememberChunkEncoding(
+                  await rpcCall(curAgent.deviceId, "files.read", {
+                    agent: curAgent.key,
+                    path: tab.absPath,
+                    offset,
+                    maxBytes,
+                    ...encOpt,
+                  }),
+                );
               } catch (absErr) {
                 if (isDirectoryReadError(absErr)) {
                   return listDirAsReadResult(tab.absPath);
@@ -3377,8 +3410,17 @@ export function FileViewer({
       if (curAgent && res.path && res.path !== tab.path && isRelWorkspace) {
         updateResolvedFilePanePath(curAgent.key, tab.path, res.path, curAgent.cwd);
       }
+      const resolvedEncoding: FileEncoding =
+        normalizeFileEncoding(res.encoding) ?? overrideEncoding ?? "utf-8";
+      const resolvedBom =
+        typeof res.bom === "boolean" ? res.bom : hasFileEncodingBom(resolvedEncoding);
       mtimeSourceRef.current = usedLocalRead ? "local" : "rpc";
       lastFullTextRef.current = full.text;
+      setFileEncoding(resolvedEncoding);
+      setFileBom(resolvedBom);
+      if (!overrideEncoding) {
+        setDetectedEncoding(resolvedEncoding);
+      }
       setData(res);
       setText(full.text);
       setTextComplete(!res.binary && full.complete);
@@ -3415,11 +3457,16 @@ export function FileViewer({
     setTextComplete(false);
     setEditing(false);
     setDraft("");
+    setFileEncoding("utf-8");
+    setDetectedEncoding("utf-8");
+    setFileBom(false);
+    setPendingReopenEncoding(null);
     setMdSplitPreview(false);
     autoEditAppliedKeyRef.current = null;
     userExitedEditKeyRef.current = null;
     setSaving(false);
     savingRef.current = false;
+    pendingConflictEncodingRef.current = null;
     setConflictOpen(false);
     setDiscardOpen(false);
     pendingExitPreviewRef.current = null;
@@ -3574,6 +3621,7 @@ export function FileViewer({
     setDraft(text);
     setInitialEditCursor(tab.line ? { lineNumber: tab.line, column: 1 } : null);
     setEditing(true);
+    pendingConflictEncodingRef.current = null;
     setConflictOpen(false);
     setDiscardOpen(false);
     pendingExitPreviewRef.current = null;
@@ -3597,6 +3645,7 @@ export function FileViewer({
       setDraft(text);
       setInitialEditCursor(cursor);
       setEditing(true);
+      pendingConflictEncodingRef.current = null;
       setConflictOpen(false);
       setDiscardOpen(false);
       pendingExitPreviewRef.current = null;
@@ -3637,15 +3686,18 @@ export function FileViewer({
 
   const commitDiscardExit = useCallback(() => {
     setDiscardOpen(false);
-    userExitedEditKeyRef.current = fileLoadKey;
-    setEditing(false);
-    setInitialEditCursor(null);
     setDraft(text);
     const pendingPreview = pendingExitPreviewRef.current;
     pendingExitPreviewRef.current = null;
     if (pendingPreview !== null) {
+      userExitedEditKeyRef.current = fileLoadKey;
+      setEditing(false);
+      setInitialEditCursor(null);
       setPreview(pendingPreview);
     } else if (canPreviewText && defaultPreview) {
+      userExitedEditKeyRef.current = fileLoadKey;
+      setEditing(false);
+      setInitialEditCursor(null);
       setPreview(true);
     }
   }, [canPreviewText, defaultPreview, fileLoadKey, text]);
@@ -3657,11 +3709,11 @@ export function FileViewer({
       setDiscardOpen(true);
       return;
     }
-    userExitedEditKeyRef.current = fileLoadKey;
-    setEditing(false);
-    setInitialEditCursor(null);
-    setDraft(text);
     if (canPreviewText && defaultPreview) {
+      userExitedEditKeyRef.current = fileLoadKey;
+      setEditing(false);
+      setInitialEditCursor(null);
+      setDraft(text);
       setPreview(true);
     }
   }, [canPreviewText, defaultPreview, dirty, editing, fileLoadKey, text]);
@@ -3687,7 +3739,7 @@ export function FileViewer({
   );
 
   const saveEdit = useCallback(
-    async (force = false): Promise<boolean> => {
+    async (force = false, targetEncoding?: FileEncoding): Promise<boolean> => {
       if (savingRef.current) return false;
       const curAgent = agentRef.current;
       const writePath = editability.writePath;
@@ -3696,7 +3748,8 @@ export function FileViewer({
         toast(editability.reason || "当前文件不支持在线保存", true);
         return false;
       }
-      const bytes = utf8ByteLength(draft);
+      const saveEncoding: FileEncoding = targetEncoding ?? fileEncoding;
+      const bytes = estimateEncodedByteLength(draft, saveEncoding);
       if (bytes > FILES_LIMITS.writeMax) {
         toast(`文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 保存上限`, true);
         return false;
@@ -3706,7 +3759,14 @@ export function FileViewer({
       try {
         const curData = dataRef.current;
         let expectedMtime = !force ? curData?.mtime : undefined;
-        let saved: { path: string; size: number; mtime: number; resolvedPath?: string };
+        let saved: {
+          path: string;
+          size: number;
+          mtime: number;
+          resolvedPath?: string;
+          encoding?: FileEncoding;
+          bom?: boolean;
+        };
         if (transport === "local") {
           // Symmetrically reconcile Node Math.round(mtimeMs) vs Rust floor(mtimeMs) when opened via RPC and saved locally.
           if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "rpc") {
@@ -3736,6 +3796,7 @@ export function FileViewer({
             cwd: curAgent?.cwd,
             path: writePath,
             content: draft,
+            encoding: saveEncoding,
             ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
           });
           if (!localSaved) {
@@ -3774,11 +3835,18 @@ export function FileViewer({
             agent: curAgent!.key,
             path: writePath,
             content: draft,
+            encoding: saveEncoding,
             ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
           });
           sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent!.deviceId, curAgent!.cwd, parentDirOfPath(writePath));
           mtimeSourceRef.current = "rpc";
         }
+        const savedEncoding: FileEncoding = normalizeFileEncoding(saved.encoding) ?? saveEncoding;
+        const savedBom = typeof saved.bom === "boolean" ? saved.bom : hasFileEncodingBom(savedEncoding);
+        const encodingChanged = Boolean(targetEncoding && savedEncoding !== fileEncoding);
+        setFileEncoding(savedEncoding);
+        setDetectedEncoding(savedEncoding);
+        setFileBom(savedBom);
         setText(draft);
         setTextComplete(true);
         setLoadWarning(null);
@@ -3793,6 +3861,8 @@ export function FileViewer({
                 bytes: saved.size,
                 truncated: false,
                 text: draft,
+                encoding: savedEncoding,
+                bom: savedBom,
               }
             : {
                 path: saved.path,
@@ -3805,15 +3875,19 @@ export function FileViewer({
                 offset: 0,
                 bytes: saved.size,
                 text: draft,
+                encoding: savedEncoding,
+                bom: savedBom,
               },
         );
         setSaveRev((v) => v + 1);
+        pendingConflictEncodingRef.current = null;
         setConflictOpen(false);
-        toast("已保存");
+        toast(encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存");
         return true;
       } catch (e) {
         const err = e as RelayError;
         if (err?.code === "conflict") {
+          pendingConflictEncodingRef.current = targetEncoding ?? (force ? pendingConflictEncodingRef.current : null);
           setConflictOpen(true);
         } else {
           toast(fileError(e), true);
@@ -3824,7 +3898,47 @@ export function FileViewer({
         setSaving(false);
       }
     },
-    [draft, editability.reason, editability.writePath, editability.writeTransport, toast],
+    [draft, editability.reason, editability.writePath, editability.writeTransport, fileEncoding, toast],
+  );
+
+  const performReopenWithEncoding = useCallback(
+    async (targetEncoding: FileEncoding) => {
+      if (reopeningEncoding) return;
+      setReopeningEncoding(true);
+      try {
+        const fresh = await read(undefined, targetEncoding);
+        if (fresh) {
+          setDraft(lastFullTextRef.current);
+          setPendingReopenEncoding(null);
+          pendingConflictEncodingRef.current = null;
+          setConflictOpen(false);
+          toast(`已通过 ${getFileEncodingMeta(targetEncoding).label} 重新打开`);
+        }
+      } catch (e) {
+        toast(fileError(e), true);
+      } finally {
+        setReopeningEncoding(false);
+      }
+    },
+    [read, reopeningEncoding, toast],
+  );
+
+  const handleReopenWithEncoding = useCallback(
+    (targetEncoding: FileEncoding) => {
+      if (dirty) {
+        setPendingReopenEncoding(targetEncoding);
+        return;
+      }
+      void performReopenWithEncoding(targetEncoding);
+    },
+    [dirty, performReopenWithEncoding],
+  );
+
+  const handleSaveWithEncoding = useCallback(
+    (targetEncoding: FileEncoding) => {
+      void saveEdit(false, targetEncoding);
+    },
+    [saveEdit],
   );
 
   const reloadLatestFromConflict = useCallback(async () => {
@@ -3834,6 +3948,7 @@ export function FileViewer({
       const fresh = await read();
       if (fresh) {
         setDraft(lastFullTextRef.current);
+        pendingConflictEncodingRef.current = null;
         setConflictOpen(false);
         toast("已重新加载最新内容");
       }
@@ -4365,16 +4480,25 @@ export function FileViewer({
           ) : null}
           {editing ? (
             <>
-              <PocketButton size="sm" variant="ghost" disabled={saving} onClick={cancelEdit}>
-                <X size={12} />
-                <span>{dirty ? "放弃修改" : "退出编辑"}</span>
-              </PocketButton>
+              {dirty ? (
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={cancelEdit}
+                  data-testid="file-discard-btn"
+                >
+                  <X size={12} />
+                  <span>放弃修改</span>
+                </PocketButton>
+              ) : null}
               <PocketButton
                 size="sm"
                 variant="primary"
                 disabled={saving || !dirty}
                 onClick={() => void saveEdit(false)}
                 title={`保存（${platform === "macos" ? "⌘S" : "Ctrl+S"}）`}
+                data-testid="file-save-btn"
               >
                 <Save size={12} />
                 <span>{saving ? "保存中…" : "保存"}</span>
@@ -4778,7 +4902,7 @@ export function FileViewer({
                 </span>
               ) : null}
               <span className="viewer-editor-hint">
-                {platform === "macos" ? "⌘S 保存 · ⌘F 查找 · ⌘D 多光标 · F1 命令 · Esc 退出" : "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+D 多光标 · F1 命令 · Esc 退出"}
+                {platform === "macos" ? "⌘S 保存 · ⌘F 查找 · ⌘D 多光标 · Ctrl+G 跳行 · F1 命令" : "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+D 多光标 · Ctrl+G 跳行 · F1 命令"}
               </span>
             </div>
             <div
@@ -4801,6 +4925,12 @@ export function FileViewer({
                   onDocStatsChange={setEditorDocStats}
                   initialCursor={initialEditCursor}
                   autoFocus={editAutoFocusRef.current}
+                  encoding={fileEncoding}
+                  detectedEncoding={detectedEncoding}
+                  bom={fileBom}
+                  onReopenWithEncoding={handleReopenWithEncoding}
+                  onSaveWithEncoding={handleSaveWithEncoding}
+                  statusBarMenuMode="popover"
                   dirty={dirty}
                   saving={saving}
                   active={active}
@@ -5169,7 +5299,10 @@ export function FileViewer({
       <PocketModal
         open={conflictOpen}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !saving && !reloadingConflict) setConflictOpen(false);
+          if (!nextOpen && !saving && !reloadingConflict) {
+            pendingConflictEncodingRef.current = null;
+            setConflictOpen(false);
+          }
         }}
         title="文件已被外部修改"
         subtitle="在你编辑期间，磁盘上的文件已被 Agent 或其他程序更新。请选择重新加载最新内容，或使用当前内容强制覆盖保存。"
@@ -5185,14 +5318,26 @@ export function FileViewer({
           </div>
         </div>
         <div className="file-modal-actions">
-          <PocketButton variant="ghost" disabled={saving || reloadingConflict} onClick={() => setConflictOpen(false)}>
+          <PocketButton
+            variant="ghost"
+            disabled={saving || reloadingConflict}
+            onClick={() => {
+              pendingConflictEncodingRef.current = null;
+              setConflictOpen(false);
+            }}
+          >
             取消
           </PocketButton>
           <PocketButton variant="soft" disabled={saving || reloadingConflict} onClick={() => void reloadLatestFromConflict()}>
             <RotateCw size={13} />
             <span>{reloadingConflict ? "重新加载中…" : "重新加载最新内容"}</span>
           </PocketButton>
-          <PocketButton variant="danger" disabled={saving || reloadingConflict} onClick={() => void saveEdit(true)}>
+          <PocketButton
+            variant="danger"
+            disabled={saving || reloadingConflict}
+            data-testid="conflict-force-save-btn"
+            onClick={() => void saveEdit(true, pendingConflictEncodingRef.current ?? undefined)}
+          >
             <Save size={13} />
             <span>{saving ? "覆盖保存中…" : "强制覆盖保存"}</span>
           </PocketButton>
@@ -5207,7 +5352,7 @@ export function FileViewer({
           }
         }}
         title="放弃未保存的修改？"
-        subtitle="当前文件包含尚未保存的改动，退出编辑模式将丢失这些更改。"
+        subtitle="当前文件包含尚未保存的改动，放弃修改将丢弃这些未保存的更改。"
         width={420}
       >
         <div className="file-modal-actions">
@@ -5222,6 +5367,41 @@ export function FileViewer({
           </PocketButton>
           <PocketButton variant="danger" onClick={commitDiscardExit}>
             放弃修改
+          </PocketButton>
+        </div>
+      </PocketModal>
+      <PocketModal
+        open={pendingReopenEncoding !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !reopeningEncoding) {
+            setPendingReopenEncoding(null);
+          }
+        }}
+        title={
+          pendingReopenEncoding
+            ? `通过 ${getFileEncodingMeta(pendingReopenEncoding).label} 重新打开？`
+            : "重新打开文件？"
+        }
+        subtitle="当前文件包含尚未保存的修改，按新编码重新打开将丢弃这些未保存的更改。"
+        width={440}
+      >
+        <div className="file-modal-actions">
+          <PocketButton
+            variant="ghost"
+            disabled={reopeningEncoding}
+            onClick={() => setPendingReopenEncoding(null)}
+          >
+            取消
+          </PocketButton>
+          <PocketButton
+            variant="danger"
+            disabled={reopeningEncoding || !pendingReopenEncoding}
+            data-testid="encoding-reopen-confirm-btn"
+            onClick={() => {
+              if (pendingReopenEncoding) void performReopenWithEncoding(pendingReopenEncoding);
+            }}
+          >
+            {reopeningEncoding ? "重新打开中…" : "确认重新打开"}
           </PocketButton>
         </div>
       </PocketModal>

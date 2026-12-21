@@ -1,13 +1,15 @@
 import { memo, type DragEvent } from "react";
 import {
   AlertTriangle,
+  Bot,
+  CalendarArrowUp,
   Check,
   ChevronRight,
   Clock,
   Cloud,
   CloudOff,
+  Repeat,
   Sparkles,
-  Target,
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import type { BoardSync, TaskCard, TaskStatus } from "../../lib/taskBoardStore";
@@ -22,16 +24,24 @@ import {
   TOGGLE_DONE_STATUS,
   formatShortDateChip,
 } from "./calendarUtils";
+import {
+  formatTaskDisplayTitle,
+  formatTaskRecurrenceBadge,
+  formatTaskSourceBadge,
+  isGroupExtractedTask,
+  resolveTaskExecutor,
+} from "./taskCalendarFilter";
 
 export interface TaskRowCardProps {
   task: TaskCard;
   todayKey: string;
+  tomorrowKey?: string;
   liveAgent?: Agent;
   sync?: BoardSync;
   isDemo: boolean;
   isDragging?: boolean;
   isSelected?: boolean;
-  variant?: "side" | "week" | "agenda";
+  variant?: "side" | "week" | "agenda" | "focus";
   showDateChip?: boolean;
   onSelect: (taskId: string) => void;
   onStatusChange: (taskId: string, nextStatus: TaskStatus) => void;
@@ -43,6 +53,7 @@ export interface TaskRowCardProps {
 export const TaskRowCard = memo(function TaskRowCard({
   task,
   todayKey,
+  tomorrowKey,
   liveAgent,
   sync,
   isDemo,
@@ -58,10 +69,18 @@ export const TaskRowCard = memo(function TaskRowCard({
 }: TaskRowCardProps) {
   const isDone = task.status === "done";
   const isOverdue = !isDone && task.dateKey !== "backlog" && task.dateKey < todayKey;
+  const executor = resolveTaskExecutor(task);
+  const isAssistant = executor === "assistant";
+  const isGroup = isGroupExtractedTask(task);
+  const displayTitle = formatTaskDisplayTitle(task);
   const traceUi = deriveTaskTraceSyncState({ task, sync, isDemo });
   const priMeta = PRIORITY_META[task.priority];
   const srcMeta = SOURCE_META[task.source];
   const nextCycleStatus = CYCLE_NEXT_STATUS[task.status];
+  const recurrenceBadge = isAssistant ? formatTaskRecurrenceBadge(task) : null;
+  const displaySourceLabel = formatTaskSourceBadge(task, srcMeta.label);
+  const showTomorrowAction =
+    variant === "focus" && !isAssistant && !isDone && Boolean(tomorrowKey) && task.dateKey === todayKey;
 
   return (
     <div
@@ -70,7 +89,8 @@ export const TaskRowCard = memo(function TaskRowCard({
       data-task-id={task.id}
       data-status={task.status}
       data-priority={task.priority}
-      className={`tb-day-item variant-${variant} status-${task.status} pri-${task.priority}${isDragging ? " is-dragging" : ""}${isSelected ? " is-active" : ""}${traceUi.hasConflict ? " is-conflict" : ""}${isOverdue ? " is-overdue" : ""}`}
+      data-executor={executor}
+      className={`tb-day-item variant-${variant} status-${task.status} pri-${task.priority}${isAssistant ? " is-assistant" : " is-human"}${isDragging ? " is-dragging" : ""}${isSelected ? " is-active" : ""}${traceUi.hasConflict ? " is-conflict" : ""}${isOverdue ? " is-overdue" : ""}`}
       onDragStart={onDragStart ? (e) => onDragStart(e, task.id) : undefined}
       onDragEnd={onDragEnd}
       onClick={() => onSelect(task.id)}
@@ -82,46 +102,60 @@ export const TaskRowCard = memo(function TaskRowCard({
       }}
       role="button"
       tabIndex={0}
-      aria-label={`查看任务详情：${task.title}`}
+      aria-label={`查看任务详情：${displayTitle}`}
     >
-      <span className={`tb-item-rail pri-${task.priority}`} aria-hidden="true" />
+      <div className="tb-day-item-head">
+        <button
+          type="button"
+          className={`tb-check-btn pri-${task.priority}${isDone ? " is-done" : ""}${isAssistant ? " is-assistant" : ""}`}
+          aria-label={isDone ? "标记为未完成" : "标记为已完成"}
+          data-testid={`task-toggle-done-${task.id}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
+          }}
+        >
+          {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
+        </button>
 
-      <button
-        type="button"
-        className={`tb-check-btn${isDone ? " is-done" : ""}`}
-        aria-label={isDone ? "标记为未完成" : "标记为已完成"}
-        data-testid={`task-toggle-done-${task.id}`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
-        }}
-      >
-        {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
-      </button>
+        <strong className="tb-day-item-title truncate" data-testid={`task-card-title-${task.id}`}>
+          {displayTitle}
+        </strong>
 
-      <div className="tb-day-item-body">
-        <div className="tb-day-item-title-row">
-          <strong className="truncate">{task.title}</strong>
-          <div className="tb-day-item-actions" onClick={(e) => e.stopPropagation()}>
-            <QuickReschedulePopover
-              currentDateKey={task.dateKey}
-              todayKey={todayKey}
-              testId={`task-resched-${task.id}`}
-              onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
-            />
-            <span className="tb-row-open-cue" aria-hidden="true">
-              <ChevronRight size={12.5} />
-            </span>
-          </div>
+        <div className="tb-day-item-actions" onClick={(e) => e.stopPropagation()}>
+          {showTomorrowAction && tomorrowKey ? (
+            <button
+              type="button"
+              className="tb-row-tomorrow-btn"
+              data-testid={`task-focus-tomorrow-${task.id}`}
+              title="改期到明天"
+              onClick={() => onReschedule(task.id, tomorrowKey, "明天")}
+            >
+              <CalendarArrowUp size={11} />
+              <span>改到明天</span>
+            </button>
+          ) : null}
+          <QuickReschedulePopover
+            currentDateKey={task.dateKey}
+            todayKey={todayKey}
+            testId={`task-resched-${task.id}`}
+            onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
+          />
+          <span className="tb-row-open-cue" aria-hidden="true">
+            <ChevronRight size={12.5} />
+          </span>
         </div>
+      </div>
 
+      <div className="tb-day-item-content">
         {task.goal ? (
-          <div className="tb-day-item-goal truncate">
-            <Target size={10.5} />
-            <span className="truncate">{task.goal}</span>
+          <div className="tb-day-item-goal truncate" title={task.goal}>
+            {task.goal}
           </div>
         ) : task.notes ? (
-          <div className="tb-day-item-notes truncate">{task.notes}</div>
+          <div className="tb-day-item-notes truncate" title={task.notes}>
+            {task.notes}
+          </div>
         ) : null}
 
         <div className="tb-day-item-meta">
@@ -148,15 +182,46 @@ export const TaskRowCard = memo(function TaskRowCard({
             </span>
           ) : null}
 
-          {task.scheduledTime || task.triggerAssistant ? (
+          {isAssistant ? (
+            <>
+              <span
+                className="tb-exec-badge is-assistant"
+                data-testid="task-card-executor-badge"
+                title="由助理按计划或到点自动执行"
+              >
+                <Bot size={10} />
+                <span>助理定时</span>
+              </span>
+
+              {recurrenceBadge ? (
+                <span
+                  className={`tb-sched-mini is-routine${task.triggerAssistant !== false && !task.recurrence?.paused ? " is-auto" : ""}`}
+                  data-testid="task-card-recurrence-badge"
+                  title={recurrenceBadge}
+                >
+                  <Repeat size={10} />
+                  <span>{recurrenceBadge}</span>
+                </span>
+              ) : (
+                <span
+                  className="tb-sched-mini is-auto"
+                  data-testid="task-card-schedule-pill"
+                  title="到点由助理自动执行并汇报"
+                >
+                  <Sparkles size={10} />
+                  <span className="mono">{task.scheduledTime || "定时"}</span>
+                  <span>· 助理自动执行</span>
+                </span>
+              )}
+            </>
+          ) : task.scheduledTime ? (
             <span
-              className={`tb-sched-mini${task.triggerAssistant ? " is-auto" : ""}`}
+              className="tb-sched-mini is-human-time"
               data-testid="task-card-schedule-pill"
-              title={task.triggerAssistant ? "到点自动唤醒小羊主动查看、分析并回复" : "排期时段"}
+              title="日程提醒时段"
             >
-              {task.triggerAssistant ? <Sparkles size={10} /> : <Clock size={10} />}
-              <span className="mono">{task.scheduledTime || "定时"}</span>
-              {task.triggerAssistant ? <span>· 小羊</span> : null}
+              <Clock size={10} />
+              <span className="mono">{task.scheduledTime}</span>
             </span>
           ) : null}
 
@@ -169,8 +234,8 @@ export const TaskRowCard = memo(function TaskRowCard({
               />
               <span className="truncate">{task.assigneeLabel}</span>
             </span>
-          ) : task.source === "assistant" || task.source === "upstream" ? (
-            <span className="tb-src-mini truncate">{task.sourceRef || srcMeta.label}</span>
+          ) : !isAssistant && (isGroup || task.source === "upstream") ? (
+            <span className="tb-src-mini truncate">{displaySourceLabel}</span>
           ) : null}
 
           {traceUi.hasConflict ? (
