@@ -335,6 +335,8 @@ export interface AssistantInlineBrowserContextValue {
   openInline: (item: PortalItem, opts?: { takeover?: boolean }) => void;
   /** True while an inline browser viewer is currently expanded inside the Assistant page. */
   suspended: boolean;
+  /** Optional synchronous gate when a parent drawer/overlay sheet is currently open. */
+  drawerOpen?: boolean;
 }
 
 export const AssistantInlineBrowserContext = createContext<AssistantInlineBrowserContextValue | null>(null);
@@ -349,8 +351,9 @@ export interface AiBrowserFloatingPiPProps {
 }
 
 export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
-  const { scopeAgentKeys, strictScopeOnly = false, drawerOpen = false } = props;
+  const { scopeAgentKeys, strictScopeOnly = false } = props;
   const inlineBrowserCtx = useContext(AssistantInlineBrowserContext);
+  const drawerOpen = Boolean(props.drawerOpen || inlineBrowserCtx?.drawerOpen);
   const suspendedByInline = Boolean(inlineBrowserCtx?.suspended);
   const toast = useToast();
   const itemsByKey = portalStore.use((s) => s.itemsByKey);
@@ -689,7 +692,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       }
       return;
     }
-    if (effectiveModalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
+    if (modalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
+    if (drawerOpen || modalStackCount > 0) return;
     if (registeredDock.current && (!activeItem || registeredDock.current !== dockAgentKey)) {
       clearFloatingAiBrowserLayer(registeredDock.current);
       registeredDock.current = null;
@@ -1197,7 +1201,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // Mirror `.aib-pip:not(.is-docked):not([style*="left:"])` onto `.v3-main` via explicit class
   // instead of a costly `.v3-main:has(> .aib-pip...)` ancestor selector in terminal.css.
   const isFloatingTopRightPip = Boolean(
-    canDisplayPip && !isDocked && (box.x === null || box.y === null),
+    canDisplayPip && !isTucked && !suspendedByInline && !isDocked && (box.x === null || box.y === null),
   );
 
   const pendingFlipRef = useRef<{ rect: PipRectLike; durationMs: number; easing: string } | null>(null);
@@ -1270,7 +1274,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
   }, [isFloatingTopRightPip]);
 
-  if (!canDisplayPip || !activeItem) return null;
+  if (!activeItem || isTucked || suspendedByInline) return null;
+  if (!canDisplayPip) return null;
 
   const cu = activeItem.computerUse;
   const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;

@@ -55,7 +55,6 @@ import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoid
 import { PocketButton } from "../../components/pocket";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import {
-  clearAssistant,
   decideAction,
   getAssistantItemRenderKey,
   hydrateWarmAssistantSnapshot,
@@ -456,17 +455,6 @@ export default function AssistantScreen() {
       }),
     [busy, busyLabel, convoSlice.hasError, convoSlice.lastConversationRole, convoSlice.lastConversationText, convoSlice.lastNoticeText, error, inCall, needsYouCount],
   );
-
-  // Retained non-UI thread reset maintenance handler (no manual "new chat" UI button — continuous Handoff loop owns lifecycle).
-  const handleMaintenanceThreadReset = useCallback(async () => {
-    try {
-      await clearAssistant();
-      useAssistantDraft.getState().clearDraft();
-    } catch (e) {
-      setToast((e as Error).message);
-    }
-  }, []);
-  void handleMaintenanceThreadReset;
 
   return (
     <PageBackground>
@@ -3204,14 +3192,12 @@ function Composer({
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
-  const inputFocusedRef = useRef(false);
   const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
-    inputFocusedRef.current = false;
     inputRef.current?.blur?.();
     void onSend(value);
   };
@@ -3315,13 +3301,7 @@ function Composer({
           ref={inputRef}
           value={value}
           onChangeText={onChangeText}
-          onFocus={() => {
-            inputFocusedRef.current = true;
-            bumpKeyboardShowSeq();
-          }}
-          onBlur={() => {
-            inputFocusedRef.current = false;
-          }}
+          onFocus={bumpKeyboardShowSeq}
           blurOnSubmit={false}
           placeholder={`和${name}说点什么…`}
           placeholderTextColor={p.faint}

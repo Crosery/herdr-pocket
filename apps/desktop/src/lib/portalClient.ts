@@ -904,7 +904,32 @@ export function normalizePortalCursorClock(
     return undefined;
   }
   const sig = rawCursorSignature(cursor);
-  const cached = lastRawCursorByKey.get(cacheKey);
+  let cached = lastRawCursorByKey.get(cacheKey);
+  if (
+    !cached &&
+    prevNormalizedCursor &&
+    prevNormalizedCursor.x === cursor.x &&
+    prevNormalizedCursor.y === cursor.y &&
+    prevNormalizedCursor.op === cursor.op &&
+    prevNormalizedCursor.label === cursor.label
+  ) {
+    const suffix = `:${cacheKey}`;
+    let matched: { sig: string; normalizedAt: number } | undefined;
+    let ambiguous = false;
+    for (const [k, entry] of lastRawCursorByKey.entries()) {
+      if (!k.endsWith(suffix)) continue;
+      if (entry.sig === sig && entry.normalizedAt === prevNormalizedCursor.at) {
+        if (matched) {
+          ambiguous = true;
+          break;
+        }
+        matched = entry;
+      }
+    }
+    if (matched && !ambiguous) {
+      cached = matched;
+    }
+  }
   if (cached && cached.sig === sig) {
     return cursor.at === cached.normalizedAt ? cursor : { ...cursor, at: cached.normalizedAt };
   }

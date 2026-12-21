@@ -290,5 +290,32 @@
     "apps/mobile/test/ui-state-sync-store-compat-and-zero-alloc.test.ts",
     "apps/mobile/test/usage-and-peer-touch.test.ts",
     "apps/mobile/test/v0346-mobile-direct-edit-readonly.test.ts"
-  ]
+  ],
+  "legacyDeadVoidCounts": {
+    "apps/desktop/src/components/AcpHarnessGridPicker.tsx": 1,
+    "apps/desktop/src/components/AssistantInlineWorkspace.tsx": 2,
+    "apps/desktop/src/components/PureAssistantStage.tsx": 5,
+    "apps/desktop/src/components/SessionRecoveryModal.tsx": 1,
+    "apps/desktop/src/components/UpdatePrompt.tsx": 1,
+    "apps/desktop/src/lib/accountRegistryStore.ts": 1,
+    "apps/desktop/src/lib/useBrowserParityController.ts": 1,
+    "apps/desktop/src/shell/ShellWork.tsx": 14,
+    "apps/desktop/src/views/AssistantView.tsx": 2,
+    "apps/desktop/src/views/TaskBoardView.tsx": 1,
+    "apps/desktop/src/views/WorkbenchView.tsx": 3,
+    "apps/desktop/src/views/settings/FramePanes.tsx": 2,
+    "apps/desktop/test/media-folder-fast-read.test.ts": 1,
+    "apps/desktop/test/onboarding-launch-trigger-and-animated-diy.test.ts": 1,
+    "apps/hostd/src/spatialLayout.ts": 1,
+    "apps/hostd/test/hrpIndexSkillLogs.test.ts": 1,
+    "apps/mobile/test/mobile-portal-perf-and-ux-0328.test.ts": 1,
+    "apps/relay/src/assistant/assistant.ts": 2,
+    "apps/relay/test/assistant-actions.test.ts": 1,
+    "apps/relay/test/assistant.test.ts": 1,
+    "apps/relay/test/memory-v2-admission-consolidation-reset.test.ts": 1,
+    "apps/relay/test/p0-context-handoff-compression.test.ts": 1,
+    "packages/protocol/src/teaEngine.ts": 3,
+    "scripts/verify/pr.mjs": 1,
+    "tests/simulation/slash-session-rotation-chaos.test.ts": 3
+  }
 }

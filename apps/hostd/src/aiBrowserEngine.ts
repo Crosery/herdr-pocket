@@ -4807,7 +4807,7 @@ export class AiBrowserEngine {
         try {
           setRes = await curSess.setCookies(
             rawCookies,
-            profileDigestMap ? { profileDigestMap } : undefined,
+            profileDigestMap ? { profileDigestMap } : {},
           );
         } catch (err) {
           const rawMsg = err instanceof Error ? err.message : String(err);
@@ -4815,16 +4815,17 @@ export class AiBrowserEngine {
           const code = (err as { code?: string })?.code;
           throw code ? makeEngineError(code, safeMsg) : new Error(safeMsg);
         }
-        const applied = typeof setRes === "number" ? setRes : (setRes?.applied ?? 0);
+        const appliedDelta = typeof setRes === "number" ? setRes : (setRes?.applied ?? 0);
         const rejected = typeof setRes === "number" ? 0 : (setRes?.rejected ?? 0);
         const unchanged = typeof setRes === "number" ? 0 : (setRes?.unchanged ?? 0);
-        const chunks = typeof setRes === "number" ? (applied > 0 ? 1 : 0) : (setRes?.chunks ?? (applied > 0 ? 1 : 0));
+        const applied = appliedDelta + unchanged;
+        const chunks = typeof setRes === "number" ? (appliedDelta > 0 ? 1 : 0) : (setRes?.chunks ?? (appliedDelta > 0 ? 1 : 0));
         const domains =
           typeof setRes === "object" && setRes !== null && typeof setRes.domains === "number"
             ? setRes.domains
             : countDistinctCookieDomains(rawCookies);
         const srcLabel = params.sourceLabel?.trim();
-        if (srcLabel && (applied > 0 || unchanged > 0)) {
+        if (srcLabel && applied > 0) {
           sp.profileLabel = srcLabel.includes("登录态") ? srcLabel : `${srcLabel} 登录态`;
           sp.revision += 1;
           sp.updatedAt = Date.now();
@@ -4843,17 +4844,18 @@ export class AiBrowserEngine {
           profileLabel: sp.profileLabel,
           documentGeneration: curPg.documentGeneration,
           applied,
+          appliedDelta,
           rejected,
           unchanged,
           chunks,
           domains,
           note:
-            applied === 0 && unchanged > 0 && rejected === 0
+            appliedDelta === 0 && unchanged > 0 && rejected === 0
               ? `Cookie 均无变化（已跳过 ${unchanged} 条重复写入）`
               : rejected > 0
                 ? `已导入 ${applied} 条 Cookie（${domains} 个站点，跳过 ${rejected} 条无效项${unchanged > 0 ? `，未变化 ${unchanged} 条` : ""}）`
                 : `已导入 ${applied} 条 Cookie（${domains} 个站点${unchanged > 0 ? `，未变化 ${unchanged} 条` : ""}）`,
-        } as RpcResult<"browser.act"> & { applied: number; rejected: number; unchanged: number; chunks: number; domains: number };
+        } as RpcResult<"browser.act"> & { applied: number; appliedDelta: number; rejected: number; unchanged: number; chunks: number; domains: number };
       }
 
       if (op === "navigate") {

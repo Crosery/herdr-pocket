@@ -1007,7 +1007,7 @@ export default function PluginsScreen() {
 
         {showSocialSection ? (
           <>
-            {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码一键接入）" /> : null}
+            {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码快速接入）" /> : null}
             {filteredSocialPlatforms.length === 0 ? (
               <Card style={{ padding: space.lg }}>
                 <Text style={{ color: p.muted, textAlign: "center" }}>无匹配社交平台</Text>

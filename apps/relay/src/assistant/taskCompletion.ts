@@ -1233,7 +1233,9 @@ export async function judgeTaskCompletionsWithLlm(
   ctx: AgentCompletionContext,
   opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<MatchedTaskCompletion[]> {
-  if (ctx.verdict !== "ok") return [];
+  if (ctx.verdict !== "ok") {
+    return [];
+  }
   if (ctx.wakeSummary && INCOMPLETE_WAKE_SUMMARY_RE.test(ctx.wakeSummary)) return [];
 
   const evidenceBody = [ctx.wakeSummary, ctx.wakeDetails, ctx.saidText, ctx.previewText]

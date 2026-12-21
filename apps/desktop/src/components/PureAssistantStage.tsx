@@ -217,7 +217,7 @@ const ASSISTANT_SECTIONS = [
 ] as const;
 
 export const AssistantHeader = memo(function AssistantHeader({
-  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall, onClear,
+  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall,
   tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
   teaHouseEnabled, teaStageOpen, teaUnread, onSelectTeaHouse,
 }: {
@@ -243,7 +243,6 @@ export const AssistantHeader = memo(function AssistantHeader({
   void working;
   void blocked;
   void openSources;
-  void onClear;
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -624,9 +623,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const teaSideSubView = teaHouseStore.use((s) => s.sideSubView);
   const teaSideExpanded = teaHouseStore.use((s) => s.sideExpanded);
   const teaVaultLocked = teaHouseStore.use((s) => s.vaultLocked);
-  const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
+  const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSheet] = useState<null>(null);
   void activeSheet;
   type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
@@ -872,8 +871,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     () => ({
       openInline: openInlineBrowser,
       suspended: Boolean(inlineBrowser),
+      drawerOpen: Boolean(drawer),
     }),
-    [inlineBrowser, openInlineBrowser],
+    [drawer, inlineBrowser, openInlineBrowser],
   );
   const lastBrowserRef = useRef<AssistantInlineBrowserTarget | null>(null);
   if (inlineBrowser) lastBrowserRef.current = inlineBrowser;
@@ -1142,7 +1142,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
-        <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly drawerOpen={Boolean(drawer)} />
+        <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main
           className="v3-asst-center"
           style={showTeaFullStage ? { display: "none" } : undefined}

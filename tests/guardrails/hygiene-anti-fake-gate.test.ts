@@ -12,9 +12,12 @@ import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  LEGACY_DEAD_VOID_COUNTS,
   LEGACY_DYNAMIC_FS_ALLOWLIST,
   LEGACY_UI_SOURCE_GREP_ALLOWLIST,
+  auditDeadVoidIdentifiers,
   auditTestFileContent,
+  scanDeadVoidIdentifiers,
   scanProtocolRpcParity,
   scanTestQuality,
 } from "../../scripts/verify/hygiene.mjs";
@@ -67,6 +70,9 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       'import assert from "node:assert/strict";\ntest("c12", async () => { const s = String.fromCodePoint(0x6e, 0x6f, 0x64, 0x65, 0x3a, 0x66, 0x73); const m = await import(s); assert.ok(m); });',
       'import assert from "node:assert/strict";\ntest("c13", async () => { const m = await import("node:" + String.fromCharCode(102, 115)); assert.ok(m); });',
       'import assert from "node:assert/strict";\ntest("c14", async () => { const m = await import(atob("bm9kZTpmcw==")); assert.ok(m); });',
+      'import assert from "node:assert/strict";\nimport { createRequire } from "node:module";\ntest("c15_p9_require_alias_concat", () => { const r = createRequire(import.meta.url); const m = r("node:" + "fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\nimport { createRequire } from "node:module";\ntest("c16_p9_require_alias_var", () => { const r = createRequire(import.meta.url); const spec = "node:fs"; const m = r(spec); assert.ok(m); });',
+      'import assert from "node:assert/strict";\nimport { createRequire as cr } from "node:module";\ntest("c17_p9_require_chained", () => { const m = cr(import.meta.url)("node:" + "fs/promises"); assert.ok(m); });',
     ];
     for (const [idx, variant] of evasionVariants.entries()) {
       const r = auditTestFileContent(`apps/desktop/test/p0-evasion-${idx}.test.ts`, variant);
@@ -250,6 +256,65 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
 
     const res = scanTestQuality({ rootDir: tmpRoot });
     assert.deepEqual(res.violations, [], `Clean control suite must produce 0 violations, got ${JSON.stringify(res.violations)}`);
+  });
+
+  test("Poison 5: standalone dead-code silencer 'void <id>;' triggers anti-fake-void-dead-identifier while 'void fn()' / 'void obj.run()' / 'void await p' pass", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-p5-void-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const srcDir = join(tmpRoot, "apps/desktop/src/components");
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(
+      join(srcDir, "BadDeadVoid.tsx"),
+      [
+        "export function BadDeadVoid({ onClear }: { onClear?: () => void }) {",
+        "  const handleMaintenanceThreadReset = () => {};",
+        "  void onClear;",
+        "  void handleMaintenanceThreadReset;",
+        "  return null;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const cleanDir = join(tmpRoot, "apps/desktop/src/lib");
+    mkdirSync(cleanDir, { recursive: true });
+    writeFileSync(
+      join(cleanDir, "GoodAsyncVoid.ts"),
+      [
+        "export async function run(obj: { sync: () => Promise<void> }, fn: () => Promise<void>) {",
+        "  void fn();",
+        "  void obj.sync();",
+        "  void await Promise.resolve(1);",
+        "  const literal = 'void onClear;';",
+        "  // void commentedOut;",
+        "  return literal || void 0;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const poisonScan = scanDeadVoidIdentifiers({ rootDir: tmpRoot });
+    const badViolations = poisonScan.violations.filter((v) => v.file.endsWith("BadDeadVoid.tsx"));
+    assert.equal(badViolations.length, 2, `Must catch both standalone void <id>; lines, got ${JSON.stringify(poisonScan.violations)}`);
+    assert.ok(badViolations.every((v) => v.rule === "anti-fake-void-dead-identifier"));
+
+    const goodAudit = auditDeadVoidIdentifiers(
+      "apps/desktop/src/lib/GoodAsyncVoid.ts",
+      readFileSync(join(cleanDir, "GoodAsyncVoid.ts"), "utf8"),
+      { ignoreAllowlist: true },
+    );
+    assert.deepEqual(goodAudit.violations, [], `Valid void calls/literals must produce 0 violations, got ${JSON.stringify(goodAudit.violations)}`);
+
+    // Also verify scanTestQuality catches standalone void <id>; in poisoned temp root
+    const tqScan = scanTestQuality({ rootDir: tmpRoot });
+    assert.ok(
+      tqScan.violations.some((v) => v.rule === "anti-fake-void-dead-identifier"),
+      `scanTestQuality must surface anti-fake-void-dead-identifier, got ${JSON.stringify(tqScan.violations)}`,
+    );
+
+    // Ensure beta.2 index.tsx is never in LEGACY_DEAD_VOID_COUNTS
+    assert.equal(LEGACY_DEAD_VOID_COUNTS.has("apps/mobile/src/app/(tabs)/index.tsx"), false);
   });
 
   test("shrinking-only legacy ratchet integrity: every allowlisted entry exists, actively triggers, and contains 0 v0.3.46-beta.2 files", () => {

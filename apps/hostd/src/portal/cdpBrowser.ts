@@ -3875,6 +3875,7 @@ export class CdpSession {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const prepared: PreparedCookie[] = [];
+    const appliedDomains = new Set<string>();
     let rejected = 0;
     let unchanged = 0;
     const digestMap = opts?.profileDigestMap ?? this.localCookieDigestMap;
@@ -3992,6 +3993,7 @@ export class CdpSession {
       const digest = computeCookieContentDigest(payload);
       if (!forceFull && digestMap.get(digestKey) === digest) {
         unchanged += 1;
+        appliedDomains.add(bareHost);
         continue;
       }
 
@@ -4000,8 +4002,8 @@ export class CdpSession {
 
     if (!prepared.length) {
       return includeDiffMeta
-        ? { applied: 0, rejected, domains: 0, unchanged, chunks: 0 }
-        : { applied: 0, rejected, domains: 0 };
+        ? { applied: 0, rejected, domains: appliedDomains.size, unchanged, chunks: 0 }
+        : { applied: unchanged, rejected, domains: appliedDomains.size };
     }
 
     const commitDigest = (item: PreparedCookie) => {
@@ -4016,7 +4018,6 @@ export class CdpSession {
 
     let applied = 0;
     let chunks = 0;
-    const appliedDomains = new Set<string>();
     const ctxParams = this.browserContextId ? { browserContextId: this.browserContextId } : {};
 
     const applyBatch = async (slice: PreparedCookie[]): Promise<void> => {
@@ -4072,7 +4073,7 @@ export class CdpSession {
     }
     return includeDiffMeta
       ? { applied, rejected, domains: appliedDomains.size, unchanged, chunks }
-      : { applied, rejected, domains: appliedDomains.size };
+      : { applied: applied + unchanged, rejected, domains: appliedDomains.size };
   }
 
   async refreshNavState(): Promise<void> {

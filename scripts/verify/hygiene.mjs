@@ -1128,6 +1128,16 @@ export const LEGACY_UI_SOURCE_GREP_ALLOWLIST = new Set(
   ANTI_FAKE_RATCHET.legacyUiSourceGrepAllowlist ?? [],
 );
 
+/**
+ * Frozen shrinking-only count map of pre-v0.3.46-beta.2 files (`origin/main@1c1ef567`)
+ * that historically contained standalone `void <identifier>;` statements.
+ * ZERO new files or increased counts may ever enter; any new `void <id>;` triggers
+ * `anti-fake-void-dead-identifier` HARD FAIL exit 1.
+ */
+export const LEGACY_DEAD_VOID_COUNTS = new Map(
+  Object.entries(ANTI_FAKE_RATCHET.legacyDeadVoidCounts ?? {}).map(([k, v]) => [k, Number(v)]),
+);
+
 const FS_MODULE_SPEC_RE = /^(?:node:)?fs(?:\/promises)?$/;
 
 function evalSimpleStringExpr(expr, stringVars = null, depth = 0) {
@@ -1234,13 +1244,35 @@ function detectDynamicFsEvasion(code, inString) {
   const indirectHits = [];
   const fsLiteralVars = new Set();
   const stringVars = new Map();
+  const createRequireAliases = new Set(["createRequire"]);
+  const requireAliases = new Set(["import", "require", "dynImport"]);
+
+  // Capture destructured/aliased createRequire imports: `import { createRequire as cr } from "node:module"`
+  const importCrRe = /\bcreateRequire\s+as\s+([A-Za-z_$][\w$]*)/g;
+  let m;
+  while ((m = importCrRe.exec(code)) !== null) {
+    if (!inString[m.index]) createRequireAliases.add(m[1]);
+  }
+  const destructCrRe = /\bcreateRequire\s*:\s*([A-Za-z_$][\w$]*)/g;
+  while ((m = destructCrRe.exec(code)) !== null) {
+    if (!inString[m.index]) createRequireAliases.add(m[1]);
+  }
 
   const varDeclRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g;
-  let m;
   while ((m = varDeclRe.exec(code)) !== null) {
     if (inString[m.index]) continue;
     const name = m[1];
     const rhs = m[2].trim();
+    // Track aliases of createRequire(...), require, or dynImport: e.g. `const r = createRequire(import.meta.url)`
+    const crAliasPattern = [...createRequireAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    if (new RegExp(`^(?:[A-Za-z_$][\\w$]*\\.)?(?:${crAliasPattern})\\s*\\(`).test(rhs)) {
+      requireAliases.add(name);
+      continue;
+    }
+    if (/^(?:globalThis\.)?(?:require|dynImport)$/.test(rhs) || requireAliases.has(rhs)) {
+      requireAliases.add(name);
+      continue;
+    }
     const litM = /^["'`]([^"'`\n\\]+)["'`]$/.exec(rhs);
     if (litM) {
       stringVars.set(name, litM[1]);
@@ -1259,27 +1291,50 @@ function detectDynamicFsEvasion(code, inString) {
     }
   }
 
-  const dynCallRe = /\b(?:import|require|dynImport)\s*\(/g;
+  const inspectModuleArg = (arg, line, calleeLabel) => {
+    const trimmedArg = arg.trim();
+    const evaluated = evalSimpleStringExpr(trimmedArg, stringVars);
+    if (evaluated && FS_MODULE_SPEC_RE.test(evaluated)) {
+      concatHits.push({
+        line,
+        message: `Dynamic string assembly for "${evaluated}" inside ${calleeLabel} evades static fs import scanning`,
+      });
+      return;
+    }
+    if (fsLiteralVars.has(trimmedArg)) {
+      indirectHits.push({
+        line,
+        message: `Variable-indirected dynamic ${calleeLabel}(${trimmedArg}) smuggling node:fs (move loader hooks to a .mjs helper module)`,
+      });
+    }
+  };
+
+  const reqAliasPattern = [...requireAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const dynCallRe = new RegExp(`(?<![.\\w$])(?:${reqAliasPattern})\\s*\\(`, "g");
   while ((m = dynCallRe.exec(code)) !== null) {
     if (inString[m.index]) continue;
     const openParen = m.index + m[0].length - 1;
     const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
     if (closeParen < 0) continue;
-    const arg = code.slice(openParen + 1, closeParen).trim();
-    const evaluated = evalSimpleStringExpr(arg, stringVars);
-    if (evaluated && FS_MODULE_SPEC_RE.test(evaluated)) {
-      concatHits.push({
-        line: lineNumberAt(code, m.index),
-        message: `Dynamic string assembly for "${evaluated}" inside ${m[0].trim()} evades static fs import scanning`,
-      });
-      continue;
-    }
-    if (fsLiteralVars.has(arg)) {
-      indirectHits.push({
-        line: lineNumberAt(code, m.index),
-        message: `Variable-indirected dynamic import/require(${arg}) smuggling node:fs (move loader hooks to a .mjs helper module)`,
-      });
-    }
+    const arg = code.slice(openParen + 1, closeParen);
+    inspectModuleArg(arg, lineNumberAt(code, m.index), m[0].replace(/\s*\($/, "").trim());
+  }
+
+  // Also catch direct chained calls: `createRequire(import.meta.url)("node:" + "fs")` or `createRequire(...)(fsSpec)`
+  const crCallPattern = [...createRequireAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const chainedCrRe = new RegExp(`(?<![\\w$])(?:${crCallPattern})\\s*\\(`, "g");
+  while ((m = chainedCrRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const firstOpen = m.index + m[0].length - 1;
+    const firstClose = findMatchingCloseMasked(code, inString, firstOpen, "(", ")");
+    if (firstClose < 0) continue;
+    let cursor = firstClose + 1;
+    while (cursor < code.length && /\s/.test(code[cursor])) cursor++;
+    if (code[cursor] !== "(") continue;
+    const secondClose = findMatchingCloseMasked(code, inString, cursor, "(", ")");
+    if (secondClose < 0) continue;
+    const arg = code.slice(cursor + 1, secondClose);
+    inspectModuleArg(arg, lineNumberAt(code, m.index), "createRequire(...)");
   }
 
   const newFnRe = /\bnew\s+Function\s*\(/g;
@@ -1868,6 +1923,137 @@ export function auditTestFileContent(rel, content, options = {}) {
  *   - `anti-fake-tautology`: tautological constant assertions & empty `test()`/`it()` shells
  *   - `anti-fake-protocol-rpc`: fabricated WebRTC RPC method names missing from protocol SSOT
  */
+const DEAD_VOID_IDENTIFIER_RE = /^[ \t]*void[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*;[ \t]*$/gm;
+
+/**
+ * Detects standalone `void <identifier>;` statements (dead-code compiler-silencing patterns)
+ * while strictly distinguishing and allowing legitimate `void fn(...)`, `void obj.m(...)`,
+ * `void await ...`, `void 0`, and string/comment occurrences.
+ */
+function detectDeadVoidIdentifiers(commentFree, inString) {
+  const hits = [];
+  DEAD_VOID_IDENTIFIER_RE.lastIndex = 0;
+  let m;
+  while ((m = DEAD_VOID_IDENTIFIER_RE.exec(commentFree)) !== null) {
+    const keywordOffset = m.index + m[0].indexOf("void");
+    if (inString[keywordOffset]) continue;
+    const ident = m[1];
+    if (ident === "undefined" || ident === "null" || ident === "true" || ident === "false") continue;
+    hits.push({
+      line: lineNumberAt(commentFree, keywordOffset),
+      identifier: ident,
+      message: `Standalone dead-code silencer "void ${ident};" is forbidden (wire real UI/runtime behavior or delete unused code; valid async discards like "void fn()" remain allowed)`,
+    });
+  }
+  return hits;
+}
+
+export function auditDeadVoidIdentifiers(rel, content, options = {}) {
+  const { ignoreAllowlist = false } = options;
+  const normalizedRel = toPosixPath(rel);
+  const { code: commentFree, inString } = stripJsCommentsWithMask(content);
+  const hits = detectDeadVoidIdentifiers(commentFree, inString);
+  const allowedCount = ignoreAllowlist ? 0 : (LEGACY_DEAD_VOID_COUNTS.get(normalizedRel) ?? 0);
+  const violations = [];
+  if (hits.length > allowedCount) {
+    for (const h of hits) {
+      violations.push({
+        file: normalizedRel,
+        line: h.line,
+        rule: "anti-fake-void-dead-identifier",
+        message: h.message,
+      });
+    }
+  }
+  return { hits, allowedCount, violations };
+}
+
+export function scanDeadVoidIdentifiers(options = {}) {
+  const { files, rootDir = REPO_ROOT } = options;
+  const resolvedRoot = resolve(rootDir);
+  const isRealRepo = resolvedRoot === resolve(REPO_ROOT) && !files;
+
+  const targetFiles = [];
+  const seenAbs = new Set();
+
+  const shouldIncludeCodeFile = (abs, rel) => {
+    if (!/\.[cm]?[jt]sx?$/i.test(abs)) return false;
+    if (rel.includes("/dist/") || rel.includes("/rawfile/") || rel.includes("/node_modules/")) return false;
+    return true;
+  };
+
+  if (Array.isArray(files)) {
+    for (const entry of files) {
+      const abs =
+        typeof entry === "string"
+          ? isAbsolute(entry)
+            ? resolve(entry)
+            : resolve(resolvedRoot, entry)
+          : resolve(entry.abs);
+      const rel =
+        typeof entry === "object" && entry.rel
+          ? toPosixPath(entry.rel)
+          : abs.startsWith(`${resolvedRoot}/`)
+            ? toPosixPath(abs.slice(resolvedRoot.length + 1))
+            : toPosixPath(abs);
+      if (shouldIncludeCodeFile(abs, rel) && !seenAbs.has(abs)) {
+        seenAbs.add(abs);
+        targetFiles.push({ abs, rel });
+      }
+    }
+  } else {
+    const dirsToScan = isRealRepo
+      ? [
+          join(resolvedRoot, "apps"),
+          join(resolvedRoot, "packages"),
+          join(resolvedRoot, "scripts"),
+          join(resolvedRoot, "tests"),
+        ]
+      : [resolvedRoot];
+    for (const base of dirsToScan) {
+      for (const abs of walkCodeFiles(base)) {
+        const rel = toPosixPath(abs.slice(resolvedRoot.length + 1));
+        if (shouldIncludeCodeFile(abs, rel) && !seenAbs.has(abs)) {
+          seenAbs.add(abs);
+          targetFiles.push({ abs, rel });
+        }
+      }
+    }
+  }
+  targetFiles.sort((a, b) => a.rel.localeCompare(b.rel));
+
+  const violations = [];
+  const observedCounts = new Map();
+  for (const { abs, rel } of targetFiles) {
+    let content;
+    try {
+      content = readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+    const res = auditDeadVoidIdentifiers(rel, content, { ignoreAllowlist: !isRealRepo });
+    if (res.hits.length > 0) observedCounts.set(rel, res.hits.length);
+    violations.push(...res.violations);
+  }
+
+  if (isRealRepo) {
+    for (const [entry, expectedCount] of LEGACY_DEAD_VOID_COUNTS.entries()) {
+      const abs = join(REPO_ROOT, entry);
+      const actualCount = observedCounts.get(entry) ?? 0;
+      if (!existsSync(abs) || actualCount < expectedCount) {
+        violations.push({
+          file: "scripts/verify/anti-fake-legacy-ratchet.json",
+          line: 1,
+          rule: "anti-fake-stale-allowlist",
+          message: `Stale LEGACY_DEAD_VOID_COUNTS entry "${entry}" (ratchet=${expectedCount}, actual=${actualCount}) must be shrunk/removed`,
+        });
+      }
+    }
+  }
+
+  return { scannedFiles: targetFiles.length, violations };
+}
+
 export function scanTestQuality(options = {}) {
   const { files, rootDir = REPO_ROOT } = options;
   const resolvedRoot = resolve(rootDir);
@@ -1977,6 +2163,10 @@ export function scanTestQuality(options = {}) {
       }
     }
   }
+
+  // Rule 5: anti-fake-void-dead-identifier (forbid standalone `void <id>;` silencers in src/test files)
+  const deadVoidScan = scanDeadVoidIdentifiers({ files, rootDir: resolvedRoot });
+  violations.push(...deadVoidScan.violations);
 
   // Rule 4: anti-fake-protocol-rpc cross-check whenever scanning the real repo or a rootDir/file set containing WebRTC RPC registries
   let protocolRpcParity = null;
