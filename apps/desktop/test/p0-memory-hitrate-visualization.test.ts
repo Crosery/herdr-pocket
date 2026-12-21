@@ -360,7 +360,7 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       import "/src/styles/assistant-memory.css";
       import { ToastProvider } from "/src/components/PocketUI.tsx";
       import { AssistantMemoryPane } from "/src/views/settings/AssistantMemoryPane.tsx";
-      import { clearAssistantMemorySearch, loadAssistantMemories } from "/src/lib/assistant.ts";
+      import { assistantMemoryStore, clearAssistantMemorySearch, loadAssistantMemories } from "/src/lib/assistant.ts";
       import { DEMO_URL, mockApi } from "/src/lib/mock.ts";
       import { settingsStore } from "/src/lib/store.ts";
 
@@ -380,6 +380,7 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
           const w = window as unknown as {
             __setTheme: (theme: "light" | "dark") => void;
             __setMode: (nextMode: "full" | "drawer") => void;
+            __setCustomNodes: (nodes: unknown[]) => void;
             __isReady: () => boolean;
           };
           w.__setTheme = (theme) => {
@@ -389,6 +390,18 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
           w.__setMode = (nextMode) => {
             setMode(nextMode);
             setMountKey((k) => k + 1);
+          };
+          w.__setCustomNodes = (nodes) => {
+            assistantMemoryStore.set((prev) => ({
+              ...prev,
+              nodes: nodes as typeof prev.nodes,
+              edges: [],
+              stats: null,
+              searchQuery: "",
+              searchHits: [],
+              loading: false,
+              error: null,
+            }));
           };
           w.__isReady = () => ready;
         }, [ready]);
@@ -587,8 +600,13 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
         const tag = `[full ${cfg.theme} ${cfg.width}x${cfg.height}]`;
         assert.equal(audit.bodyText.includes("NaN"), false, `${tag} must never display NaN`);
         assert.match(audit.hitRateHeroText, /整体命中率/);
-        assert.match(audit.hitRateHeroText, /69%/, `${tag} must show aggregate 69% utilizationRatePct`);
-        assert.match(audit.hitRateHeroText, /采用 72 次 · 召回 105 次/);
+        // Exact active-node numerator/denominator math (11 active + 1 historical mem-12 => 72/103 = 70%, 9/11 = 81.8%, 10/11 = 90.9%)
+        assert.match(audit.hitRateHeroText, /70%/, `${tag} must show exact active utilizationRatePct 70%`);
+        assert.match(audit.hitRateHeroText, /采用 72 次 · 召回 103 次/);
+        assert.match(audit.hitRateHeroText, /7 \/ 11/);
+        assert.match(audit.hitRateHeroText, /实际采用 9\/11 条（81\.8%）/);
+        assert.match(audit.hitRateHeroText, /曾被召回 90\.9%（10\/11）/);
+        assert.equal(audit.hitRateHeroText.includes("9/12"), false, `${tag} must NEVER mix active numerator with historical-inclusive denominator`);
         assert.match(audit.detailUsageText, /采用 \d+ 次 · 召回 \d+ 次/);
         assert.match(audit.detailUsageText, /最近采用：/);
         assert.match(audit.detailUsageText, /最近召回：/);
@@ -625,13 +643,14 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       assert.equal(highIds.includes("mem-11"), false);
       assert.equal(highIds.includes("mem-07"), false);
 
-      // Filter: needs_verification
+      // Filter: needs_verification (3 active nodes: mem-07, mem-08, mem-10; excludes historical mem-12!)
       await cdp.eval(`document.querySelector('[data-testid="memory-filter-needs_verification"]').click(); true`);
       const verifyIds = await cdp.eval<string[]>(
         `[...document.querySelectorAll('[data-testid^="memory-list-item-"]')].map((e) => e.getAttribute('data-testid').replace('memory-list-item-', ''))`,
       );
-      assert.equal(verifyIds.length, 4, `needs_verification filter must match 4 demo nodes, got ${JSON.stringify(verifyIds)}`);
-      assert.ok(verifyIds.includes("mem-07") && verifyIds.includes("mem-08"));
+      assert.equal(verifyIds.length, 3, `needs_verification filter must match exact 3 active demo nodes, got ${JSON.stringify(verifyIds)}`);
+      assert.ok(verifyIds.includes("mem-07") && verifyIds.includes("mem-08") && verifyIds.includes("mem-10"));
+      assert.equal(verifyIds.includes("mem-12"), false, "historical mem-12 must not appear in active hit-rate filter");
 
       // Filter: never_recalled
       await cdp.eval(`document.querySelector('[data-testid="memory-filter-never_recalled"]').click(); true`);
@@ -747,9 +766,10 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
         assert.equal(drawerAudit.hasPortrait, true, `[drawer ${theme}] portrait hero must render`);
         assert.equal(drawerAudit.hasHitSummary, true, `[drawer ${theme}] memory-drawer-hit-summary must render`);
         assert.equal(drawerAudit.hasUtilBar, false, `[drawer ${theme}] memory-utilization-bar MUST stay absent in drawerMode`);
-        assert.match(drawerAudit.summaryText, /69%/);
-        assert.match(drawerAudit.summaryText, /实际命中/);
-        assert.match(drawerAudit.summaryText, /曾被召回/);
+        assert.match(drawerAudit.summaryText, /70%/);
+        assert.match(drawerAudit.summaryText, /实际命中 81\.8%（9\/11 条）/);
+        assert.match(drawerAudit.summaryText, /曾被召回 90\.9%（10\/11 条）/);
+        assert.equal(drawerAudit.summaryText.includes("9/12"), false, `[drawer ${theme}] must show 9/11, NEVER 9/12`);
         assert.equal(drawerAudit.summaryText.includes("NaN"), false);
         assert.ok(drawerAudit.shellOverflowX <= 1, `[drawer ${theme}] shell horizontal overflow: ${drawerAudit.shellOverflowX}px`);
         assert.ok(drawerAudit.paneOverflowX <= 1, `[drawer ${theme}] pane horizontal overflow: ${drawerAudit.paneOverflowX}px`);
@@ -799,7 +819,7 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       await cdp.eval(`document.querySelector('[data-testid="memory-dir-back-btn"]').click(); true`);
       await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-drawer-jump-unhit\"]'))", "back to level 1");
 
-      // Click 「从未命中」 -> verifies ONLY usefulCount === 0 cards ordered descending by recallCount
+      // Click 「从未命中」 -> verifies ONLY active usefulCount === 0 cards ordered descending by recallCount (2 active: mem-07, mem-11)
       await cdp.eval(`document.querySelector('[data-testid="memory-drawer-jump-unhit"]').click(); true`);
       await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"assistant-memory-list\"]'))", "unhit list");
       const unhitCards = await cdp.eval<CardUsageReadout[]>(`[...document.querySelectorAll('[data-testid^="memory-list-item-"]')].map((el) => {
@@ -812,10 +832,149 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
           hitRateText: (el.querySelector('[data-testid="memory-item-hitrate-' + id + '"]')?.textContent || '').trim(),
         };
       })`);
-      assert.equal(unhitCards.length, 3);
+      assert.equal(unhitCards.length, 2, "unhit filter must show exact 2 active unhit nodes (mem-07, mem-11)");
       for (const c of unhitCards) assert.equal(c.usefulCount, 0);
       assert.equal(unhitCards[0]?.id, "mem-07", "highest wasted recalls (mem-07, 4 recalls / 0 adoptions) should lead unhit list");
       assert.equal(unhitCards.find((c) => c.id === "mem-11")?.hitRateText, "尚未召回");
+
+      // P2-2 Regression: while active filter "unhit" is on in drawerMode, searching "Beta" (a high-hit memory)
+      // MUST surface visible active-filter bar + 1-click "显示全部结果" button instead of silently reporting empty!
+      await cdp.eval(`(() => {
+        const input = document.querySelector('[data-testid="memory-search-input"]');
+        if (!input) throw new Error('memory-search-input missing');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'Beta');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-drawer-search-filter-bar\"]'))", "drawer search active filter bar");
+      const searchFilterAudit = await cdp.eval<{
+        barText: string;
+        clearBtnHitSelf: boolean;
+        clearBtnClipped: boolean;
+        shellOverflowX: number;
+      }>(`(() => {
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const bar = document.querySelector('[data-testid="memory-drawer-search-filter-bar"]');
+        const btn = document.querySelector('[data-testid="memory-drawer-clear-filter-btn"]');
+        const shell = document.querySelector('[data-testid="harness-drawer-shell"]');
+        const r = btn.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          barText: bar?.textContent || '',
+          clearBtnHitSelf: Boolean(hit && (hit === btn || btn.contains(hit))),
+          clearBtnClipped: r.left < -0.5 || r.top < -0.5 || r.right > vw + 0.5 || r.bottom > vh + 0.5,
+          shellOverflowX: shell ? Math.max(0, shell.scrollWidth - shell.clientWidth) : 999,
+        };
+      })()`);
+      assert.match(searchFilterAudit.barText, /未命中/);
+      assert.equal(searchFilterAudit.clearBtnHitSelf, true, "drawer clear-filter button must not be occluded");
+      assert.equal(searchFilterAudit.clearBtnClipped, false, "drawer clear-filter button must not be clipped");
+      assert.ok(searchFilterAudit.shellOverflowX <= 1);
+
+      // Click 1-click "显示全部结果" -> mem-03 immediately appears in search hits!
+      await cdp.eval(`document.querySelector('[data-testid="memory-drawer-clear-filter-btn"]').click(); true`);
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-list-item-mem-03\"]'))", "mem-03 visible after clearing drawer search filter");
+
+      // P1-1 & P1-2 Regression in real Chrome: 1 active node (recall=0, useful=2) + 3 archived historical nodes
+      await cdp.eval(`window.__setMode("full"); true`);
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-hitrate-hero\"]'))", "full mode remounted");
+      await cdp.eval(`(() => {
+        const now = Date.now();
+        window.__setCustomNodes([
+          {
+            id: "adv-active-direct",
+            fact: "直接采纳未计召回的核心规则",
+            summary: "直接采纳规则",
+            category: "规则",
+            tags: [],
+            temporalKind: "stable_preference",
+            authority: "owner",
+            validity: "current",
+            confidence: 0.95,
+            sourceCount: 1,
+            attention: 0.9,
+            tier: "hot",
+            pinned: true,
+            version: 1,
+            recallCount: 0,
+            usefulCount: 2,
+            lastUsedAt: now - 1000,
+            createdAt: now - 10000,
+            updatedAt: now - 1000,
+          },
+          {
+            id: "adv-hist-1",
+            fact: "归档历史 1",
+            summary: "归档历史 1",
+            category: "历史",
+            tags: [],
+            temporalKind: "episodic",
+            authority: "inferred",
+            validity: "historical",
+            confidence: 0.5,
+            sourceCount: 1,
+            attention: 0.1,
+            tier: "dormant",
+            pinned: false,
+            version: 1,
+            recallCount: 5,
+            usefulCount: 4,
+            createdAt: now - 20000,
+            updatedAt: now - 20000,
+          },
+          {
+            id: "adv-hist-2",
+            fact: "归档历史 2",
+            summary: "归档历史 2",
+            category: "历史",
+            tags: [],
+            temporalKind: "episodic",
+            authority: "inferred",
+            validity: "historical",
+            confidence: 0.5,
+            sourceCount: 1,
+            attention: 0.1,
+            tier: "dormant",
+            pinned: false,
+            version: 1,
+            recallCount: 3,
+            usefulCount: 0,
+            createdAt: now - 30000,
+            updatedAt: now - 30000,
+          },
+          {
+            id: "adv-hist-3",
+            fact: "归档历史 3",
+            summary: "归档历史 3",
+            category: "历史",
+            tags: [],
+            temporalKind: "episodic",
+            authority: "inferred",
+            validity: "historical",
+            confidence: 0.5,
+            sourceCount: 1,
+            attention: 0.1,
+            tier: "dormant",
+            pinned: false,
+            version: 1,
+            recallCount: 0,
+            usefulCount: 0,
+            createdAt: now - 40000,
+            updatedAt: now - 40000,
+          },
+        ]);
+        return true;
+      })()`);
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-list-item-adv-active-direct\"]'))", "adversarial dataset mounted");
+      const advHeroText = await cdp.eval<string>(`document.querySelector('[data-testid="memory-hitrate-hero"]')?.textContent || ''`);
+      assert.match(advHeroText, /1 \/ 1/, "highHit / activeNodes must be 1 / 1, NEVER 1 / 4");
+      assert.match(advHeroText, /实际采用 1\/1 条（100%）/);
+      assert.match(advHeroText, /高命中1/);
+      assert.match(advHeroText, /待验证0/);
+      assert.match(advHeroText, /尚未召回0/, "recall===0 && useful>0 must NOT be counted as 尚未召回 1");
+      assert.equal(advHeroText.includes("1/4"), false);
+      assert.equal(advHeroText.includes("NaN"), false);
 
       assert.deepEqual(cdp.consoleErrors, [], `unexpected console errors: ${cdp.consoleErrors.join("; ")}`);
       assert.deepEqual(cdp.pageErrors, [], `unexpected page errors: ${cdp.pageErrors.join("; ")}`);

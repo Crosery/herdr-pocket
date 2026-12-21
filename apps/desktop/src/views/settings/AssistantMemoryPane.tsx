@@ -234,8 +234,16 @@ export function AssistantMemoryPane({
     const s = state.stats;
     const computed = computeMemoryMeshHitSummary(state.nodes);
     const total = s?.totalNodes ?? computed.totalNodes;
-    const recalled = s?.recalledNodes ?? computed.recalledNodes;
-    const neverRecalled = s?.neverRecalledNodes ?? Math.max(0, total - recalled);
+    const activeNodes = s?.activeNodes ?? computed.activeNodes;
+    const hasConsistentStats =
+      Boolean(s) &&
+      typeof s?.activeNodes === "number" &&
+      typeof s?.highHitNodes === "number" &&
+      typeof s?.needsVerificationNodes === "number" &&
+      typeof s?.neverRecalledNodes === "number" &&
+      typeof s?.unhitNodes === "number";
+    const recalled = hasConsistentStats ? (s!.recalledNodes ?? computed.recalledNodes) : computed.recalledNodes;
+    const neverRecalled = hasConsistentStats ? s!.neverRecalledNodes! : computed.neverRecalledNodes;
     const durable =
       s?.durableNodes ??
       state.nodes.filter(
@@ -258,19 +266,29 @@ export function AssistantMemoryPane({
           Boolean(n.sources?.some((src) => src.kind === "agent_turn")),
       ).length;
     const coreNodes = s?.coreNodes ?? durable;
-    const archivalNodes = s?.archivalNodes ?? Math.max(0, total - coreNodes);
-    const usefulNodes = s?.usefulNodes ?? computed.usefulNodes;
-    const unhitNodes = s?.unhitNodes ?? computed.unhitNodes;
-    const highHitNodes = s?.highHitNodes ?? computed.highHitNodes;
-    const needsVerificationNodes = s?.needsVerificationNodes ?? computed.needsVerificationNodes;
-    const totalRecalls = s?.totalRecalls ?? s?.totalRecallHits ?? computed.totalRecalls;
-    const totalUseful = s?.totalUseful ?? s?.totalUsefulHits ?? computed.totalUseful;
-    const utilizationRatePct =
-      s?.utilizationRatePct ?? computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
-    const effectivePct = s?.effectiveUtilizationPct ?? computed.effectiveUtilizationPct;
-    const ratePct = s?.recalledRatePct ?? computed.recalledRatePct;
+    const archivalNodes = s?.archivalNodes ?? Math.max(0, activeNodes - coreNodes);
+    const usefulNodes = hasConsistentStats ? (s!.usefulNodes ?? computed.usefulNodes) : computed.usefulNodes;
+    const unhitNodes = hasConsistentStats ? s!.unhitNodes! : computed.unhitNodes;
+    const highHitNodes = hasConsistentStats ? s!.highHitNodes! : computed.highHitNodes;
+    const needsVerificationNodes = hasConsistentStats ? s!.needsVerificationNodes! : computed.needsVerificationNodes;
+    const totalRecalls = hasConsistentStats
+      ? (s!.totalRecalls ?? s!.totalRecallHits ?? computed.totalRecalls)
+      : computed.totalRecalls;
+    const totalUseful = hasConsistentStats
+      ? (s!.totalUseful ?? s!.totalUsefulHits ?? computed.totalUseful)
+      : computed.totalUseful;
+    const utilizationRatePct = hasConsistentStats
+      ? (s!.utilizationRatePct ?? computeMemoryUtilizationRatePct(totalUseful, totalRecalls))
+      : computed.utilizationRatePct;
+    const effectivePct = hasConsistentStats
+      ? (s!.effectiveUtilizationPct ?? computed.effectiveUtilizationPct)
+      : computed.effectiveUtilizationPct;
+    const ratePct = hasConsistentStats
+      ? (s!.recalledRatePct ?? computed.recalledRatePct)
+      : computed.recalledRatePct;
     return {
       total,
+      activeNodes,
       recalled,
       neverRecalled,
       durable,
@@ -784,10 +802,10 @@ export function AssistantMemoryPane({
               <div className="amm-hitrate-card" data-testid="memory-stat-effective">
                 <span className="amm-hitrate-label">高效采用</span>
                 <strong className="amm-hitrate-value mono">
-                  {utilizationStats.highHitNodes} / {utilizationStats.total}
+                  {utilizationStats.highHitNodes} / {utilizationStats.activeNodes}
                 </strong>
                 <span className="amm-hitrate-sub">
-                  实际采用 {utilizationStats.usefulNodes} 条（{utilizationStats.effectivePct}%） · 曾被召回 {utilizationStats.ratePct}%
+                  实际采用 {utilizationStats.usefulNodes}/{utilizationStats.activeNodes} 条（{utilizationStats.effectivePct}%） · 曾被召回 {utilizationStats.ratePct}%（{utilizationStats.recalled}/{utilizationStats.activeNodes}）
                 </span>
               </div>
               <div className="amm-hitrate-card" data-testid="memory-stat-distribution">
@@ -886,7 +904,7 @@ export function AssistantMemoryPane({
                 <span className="amm-util-sep" aria-hidden="true">·</span>
                 <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
                 <span className="amm-util-sep" aria-hidden="true">·</span>
-                <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total}）</span>
+                <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.activeNodes}）</span>
                 <span className="amm-util-sep" aria-hidden="true">·</span>
                 <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
               </div>
@@ -979,11 +997,11 @@ export function AssistantMemoryPane({
                   </div>
                   <div className="amm-drawer-hit-metrics">
                     <span>
-                      实际命中 <strong className="mono">{utilizationStats.effectivePct}%</strong>（{utilizationStats.usefulNodes}/{utilizationStats.total} 条）
+                      实际命中 <strong className="mono">{utilizationStats.effectivePct}%</strong>（{utilizationStats.usefulNodes}/{utilizationStats.activeNodes} 条）
                     </span>
                     <span className="amm-util-sep" aria-hidden="true">·</span>
                     <span>
-                      曾被召回 <strong className="mono">{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total} 条）
+                      曾被召回 <strong className="mono">{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.activeNodes} 条）
                     </span>
                     <span className="amm-util-sep" aria-hidden="true">·</span>
                     <span className="mono">
@@ -1200,18 +1218,39 @@ export function AssistantMemoryPane({
               </div>
             </>
           ) : null}
+          {drawerMode && !drawerDetailOpen && isSearchingActive && filter !== "all" ? (
+            <div className="amm-drawer-search-filter-bar" data-testid="memory-drawer-search-filter-bar">
+              <span className="amm-drawer-search-filter-text">
+                当前搜索叠加了「
+                {drawerHitFilterItems.find((item) => item.id === filter)?.label ??
+                  filterItems.find((item) => item.id === filter)?.label ??
+                  filter}
+                」筛选
+              </span>
+              <button
+                type="button"
+                className="amm-drawer-search-clear-btn"
+                data-testid="memory-drawer-clear-filter-btn"
+                onClick={() => setFilter("all")}
+              >
+                显示全部结果
+              </button>
+            </div>
+          ) : null}
           {filteredNodes.length === 0 ? (
             <div className="amm-empty-card" data-testid="assistant-memory-list">
               <span>
                 {isSearchingActive
-                  ? "没有找到相关记忆"
+                  ? filter !== "all" && state.searchHits.length > 0
+                    ? `当前命中筛选下暂无搜索结果（共搜到 ${state.searchHits.length} 条）`
+                    : "没有找到相关记忆"
                   : filter !== "all"
                     ? "当前命中筛选下暂无记忆"
                     : "还没有记录，点右上角「新建」或聊天时让小羊记下"}
               </span>
               {filter !== "all" ? (
                 <PocketButton size="sm" variant="soft" onClick={() => setFilter("all")}>
-                  查看全部
+                  {isSearchingActive ? "显示全部结果" : "查看全部"}
                 </PocketButton>
               ) : null}
             </div>

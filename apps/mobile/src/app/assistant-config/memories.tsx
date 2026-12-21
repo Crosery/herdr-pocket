@@ -371,16 +371,24 @@ export default function AssistantMemoriesScreen() {
             }}
           >
             <View testID="mobile-memory-hitrate-card" style={{ gap: space.sm }}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "baseline",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 6,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink, flexShrink: 1, minWidth: 0 }}>
                 整体命中率 {hitSummary.utilizationRatePct}%
               </Text>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted, flexShrink: 1, minWidth: 0 }}>
                 采用 {hitSummary.totalUseful} 次 · 召回 {hitSummary.totalRecalls} 次
               </Text>
             </View>
             <Text style={{ fontSize: 12, color: p.muted }}>
-              实际命中 {hitSummary.effectiveUtilizationPct}%（采用 {hitSummary.usefulNodes}/{hitSummary.totalNodes}） · 曾被召回 {hitSummary.recalledRatePct}%
+              实际命中 {hitSummary.effectiveUtilizationPct}%（采用 {hitSummary.usefulNodes}/{hitSummary.activeNodes}） · 曾被召回 {hitSummary.recalledRatePct}%（{hitSummary.recalledNodes}/{hitSummary.activeNodes}）
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               <Pressable
@@ -550,7 +558,7 @@ export default function AssistantMemoriesScreen() {
                 );
               })}
             </PocketChips>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <View style={{ gap: 4 }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.faint }}>排序</Text>
               <PocketChips>
                 {MEMORY_SORT_CHIPS.map((opt) => (
@@ -790,8 +798,19 @@ function MemoryRowCard({
       ) : null}
 
       {/* Row 3: per-item adoption & recall hit-rate readout */}
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 4,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted, flexShrink: 1, minWidth: 0 }}
+        >
           {usageLine}
         </Text>
         <Text
@@ -799,6 +818,7 @@ function MemoryRowCard({
           style={{
             fontFamily: fonts.mono,
             fontSize: 11,
+            flexShrink: 0,
             color:
               hitBucket === "high_hit"
                 ? p.ink
@@ -919,11 +939,19 @@ function MemoryDetailSheet({
               gap: 3,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.ink }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 6,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.ink, flexShrink: 1, minWidth: 0 }}>
                 {formatMemoryUsagePair(node)}
               </Text>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted, flexShrink: 0 }}>
                 {formatMemoryHitRateBadge(node)}
               </Text>
             </View>

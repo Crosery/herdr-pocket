@@ -5293,6 +5293,7 @@ export interface AssistantMemoryMeshStats {
   effectiveUtilizationPct?: number;
   admissionBlockedCount?: number;
   /** Unified hit-rate visualization summary (optional for backwards compatibility). */
+  activeNodes?: number;
   totalRecalls?: number;
   totalUseful?: number;
   utilizationRatePct?: number;
@@ -5400,13 +5401,35 @@ export function formatMemoryHitRateBadge(
   return `命中率 ${pct}%`;
 }
 
-/** Computes aggregate hit-rate, adoption, recall, and bucket counts across a set of memory nodes. */
+/** Returns true when a memory node is active (not archived as `historical`). */
+export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity">): boolean {
+  return node.validity !== "historical";
+}
+
+/** Single-source predicate matching hit-efficiency buckets & `unhit` strictly over active nodes. */
+export function matchesMemoryHitFilter(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">,
+  hitFilter: AssistantMemoryHitBucket | "unhit",
+): boolean {
+  if (!isMemoryNodeActive(node)) return false;
+  if (hitFilter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
+  return classifyMemoryHitBucket(node) === hitFilter;
+}
+
+/**
+ * Computes aggregate hit-rate, adoption, recall, and disjoint bucket counts strictly over active
+ * (non-`historical`) memory nodes so archived duplicates never double-count or distort denominators.
+ * Guarantees:
+ * - `highHitNodes + needsVerificationNodes + neverRecalledNodes === activeNodes`
+ * - `usefulNodes + unhitNodes === activeNodes`
+ */
 export function computeMemoryMeshHitSummary(
   nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">>,
 ): AssistantMemoryHitSummary {
   let totalNodes = 0;
   let activeNodes = 0;
   let recalledNodes = 0;
+  let neverRecalledNodes = 0;
   let usefulNodes = 0;
   let unhitNodes = 0;
   let highHitNodes = 0;
@@ -5416,24 +5439,23 @@ export function computeMemoryMeshHitSummary(
 
   for (const node of nodes) {
     totalNodes += 1;
+    if (!isMemoryNodeActive(node)) continue;
+    activeNodes += 1;
     const rc = normalizeMemoryHitCount(node.recallCount);
     const uc = normalizeMemoryHitCount(node.usefulCount);
     totalRecalls += rc;
     totalUseful += uc;
     if (rc > 0) recalledNodes += 1;
-    if (uc <= 0) unhitNodes += 1;
-    if (node.validity !== "historical") {
-      activeNodes += 1;
-      if (uc > 0) usefulNodes += 1;
-    }
+    if (uc > 0) usefulNodes += 1;
+    else unhitNodes += 1;
     const bucket = classifyMemoryHitBucket(node);
     if (bucket === "high_hit") highHitNodes += 1;
     else if (bucket === "needs_verification") needsVerificationNodes += 1;
+    else neverRecalledNodes += 1;
   }
 
-  const neverRecalledNodes = Math.max(0, totalNodes - recalledNodes);
   const scale = ASSISTANT_MEMORY_HIT_RATE.percentScale;
-  const recalledRatePct = totalNodes > 0 ? Number(((recalledNodes * scale) / totalNodes).toFixed(1)) : 0;
+  const recalledRatePct = activeNodes > 0 ? Number(((recalledNodes * scale) / activeNodes).toFixed(1)) : 0;
   const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * scale) / activeNodes).toFixed(1)) : 0;
   const utilizationRatePct = computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
 

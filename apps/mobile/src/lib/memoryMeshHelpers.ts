@@ -14,6 +14,8 @@ import {
   computeMemoryUtilizationRatePct,
   formatMemoryHitRateBadge,
   formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
   type AssistantMemoryAuthority,
   type AssistantMemoryEdge,
@@ -37,6 +39,8 @@ export {
   computeMemoryUtilizationRatePct,
   formatMemoryHitRateBadge,
   formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
 };
 
@@ -240,20 +244,30 @@ export function countReviewMemories(stats: AssistantMemoryMeshStats | null, node
   return count;
 }
 
-/** Resolves complete hit-rate summary from server stats with exact client fallback. */
+/** Resolves complete hit-rate summary from server stats with exact active-node client fallback. */
 export function resolveMobileMemoryHitSummary(
   stats: AssistantMemoryMeshStats | null,
   nodes: readonly AssistantMemoryNode[],
 ): AssistantMemoryHitSummary {
   const computed = computeMemoryMeshHitSummary(nodes);
-  if (!stats) return computed;
+  if (
+    !stats ||
+    typeof stats.activeNodes !== "number" ||
+    typeof stats.highHitNodes !== "number" ||
+    typeof stats.needsVerificationNodes !== "number" ||
+    typeof stats.neverRecalledNodes !== "number" ||
+    typeof stats.unhitNodes !== "number"
+  ) {
+    return computed;
+  }
   const totalNodes = stats.totalNodes ?? computed.totalNodes;
+  const activeNodes = stats.activeNodes;
   const recalledNodes = stats.recalledNodes ?? computed.recalledNodes;
-  const neverRecalledNodes = stats.neverRecalledNodes ?? Math.max(0, totalNodes - recalledNodes);
+  const neverRecalledNodes = stats.neverRecalledNodes;
   const usefulNodes = stats.usefulNodes ?? computed.usefulNodes;
-  const unhitNodes = stats.unhitNodes ?? computed.unhitNodes;
-  const highHitNodes = stats.highHitNodes ?? computed.highHitNodes;
-  const needsVerificationNodes = stats.needsVerificationNodes ?? computed.needsVerificationNodes;
+  const unhitNodes = stats.unhitNodes;
+  const highHitNodes = stats.highHitNodes;
+  const needsVerificationNodes = stats.needsVerificationNodes;
   const totalRecalls = stats.totalRecalls ?? stats.totalRecallHits ?? computed.totalRecalls;
   const totalUseful = stats.totalUseful ?? stats.totalUsefulHits ?? computed.totalUseful;
   const utilizationRatePct =
@@ -262,7 +276,7 @@ export function resolveMobileMemoryHitSummary(
   const effectiveUtilizationPct = stats.effectiveUtilizationPct ?? computed.effectiveUtilizationPct;
   return {
     totalNodes,
-    activeNodes: computed.activeNodes,
+    activeNodes,
     recalledNodes,
     neverRecalledNodes,
     usefulNodes,
@@ -284,10 +298,14 @@ export function filterMemoryNodes(
   sort: MemorySortKey = "default",
 ): AssistantMemoryNode[] {
   const filtered = nodes.filter((node) => {
-    if (filter === "high_hit") return classifyMemoryHitBucket(node) === "high_hit";
-    if (filter === "needs_verification") return classifyMemoryHitBucket(node) === "needs_verification";
-    if (filter === "never_recalled") return classifyMemoryHitBucket(node) === "never_recalled";
-    if (filter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
+    if (
+      filter === "high_hit" ||
+      filter === "needs_verification" ||
+      filter === "never_recalled" ||
+      filter === "unhit"
+    ) {
+      return matchesMemoryHitFilter(node, filter);
+    }
     if (filter === "hot") return node.tier === "hot";
     if (filter === "pinned") return node.pinned;
     if (filter === "review") return node.validity === "needs_review" || node.validity === "disputed";

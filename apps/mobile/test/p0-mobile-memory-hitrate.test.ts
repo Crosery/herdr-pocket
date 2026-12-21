@@ -491,14 +491,22 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
       const hitCard = findNodes(tree, (n) => n.props.testID === "mobile-memory-hitrate-card")[0];
       assert.ok(hitCard, `dark=${dark} must render first-screen mobile-memory-hitrate-card`);
       const hitCardText = collectText([hitCard]);
-      assert.match(hitCardText, /整体命中率 \d+%/);
-      assert.match(hitCardText, /采用 \d+ 次 · 召回 \d+ 次/);
-      assert.match(hitCardText, /实际命中/);
-      assert.match(hitCardText, /曾被召回/);
-      assert.match(hitCardText, /高命中 \d+/);
-      assert.match(hitCardText, /待验证 \d+/);
-      assert.match(hitCardText, /尚未召回 \d+/);
-      assert.match(hitCardText, /未命中 \d+/);
+      // Exact active-node numerator/denominator math (11 active + 1 historical = 12 total; NEVER 8/12!)
+      assert.match(hitCardText, /整体命中率 72%/);
+      assert.match(hitCardText, /采用 55 次 · 召回 76 次/);
+      assert.match(hitCardText, /实际命中 72\.7%（采用 8\/11）/);
+      assert.match(hitCardText, /曾被召回 90\.9%（10\/11）/);
+      assert.match(hitCardText, /高命中 7/);
+      assert.match(hitCardText, /待验证 3/);
+      assert.match(hitCardText, /尚未召回 1/);
+      assert.match(hitCardText, /未命中 3/);
+
+      // Narrow-screen 360px wrap/flex guardrails on hit-rate header & collapsed card usage row
+      const hitHeaderView = findNodes(hitCard.children, (n) => {
+        const s = n.props.style as Record<string, unknown> | undefined;
+        return n.tag === "View" && s?.flexDirection === "row" && s?.flexWrap === "wrap";
+      })[0];
+      assert.ok(hitHeaderView, "hit-rate header row must enable flexWrap for 360px phones");
 
       // Every collapsed MemoryRowCard Pressable directly renders `采用 N 次 · 召回 M 次`
       const memoryRows = findNodes(
@@ -510,12 +518,12 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
           (n.props.accessibilityLabel as string).includes("召回 "),
       );
       assert.equal(memoryRows.length, 12, `dark=${dark} must render all 12 collapsed memory rows with usage counts`);
-      const dormantRow = memoryRows.find((r) => collectText([r]).includes("语音模型分片下载历史经验"));
-      assert.ok(dormantRow, "never-recalled dormant row must be rendered");
-      const dormantText = collectText([dormantRow]);
-      assert.match(dormantText, /采用 0 次 · 召回 0 次/);
-      assert.match(dormantText, /尚未召回/);
-      assert.equal(dormantText.includes("0%"), false, "never-recalled row must NOT show misleading 0%");
+      const virginRow = memoryRows.find((r) => collectText([r]).includes("iOS 原生 ImageIO 动图落地方案"));
+      assert.ok(virginRow, "never-recalled active row must be rendered");
+      const virginText = collectText([virginRow]);
+      assert.match(virginText, /采用 0 次 · 召回 0 次/);
+      assert.match(virginText, /尚未召回/);
+      assert.equal(virginText.includes("0%"), false, "never-recalled row must NOT show misleading 0%");
 
       // 2. Press real `按采用` sort chip -> re-render -> verify strictly descending usefulCount order!
       const sortUsefulChip = findNodes(tree, (n) => n.tag === "PocketChip" && n.props.label === "按采用")[0];
@@ -542,7 +550,7 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
         assert.ok(usefulCounts[i - 1]! >= usefulCounts[i]!, `按采用 order violated: ${JSON.stringify(usefulCounts)}`);
       }
 
-      // 3. Press real `mobile-memory-quick-never-recalled` -> re-render -> only 0-recall items shown
+      // 3. Press real `mobile-memory-quick-never-recalled` -> re-render -> exact 1 active 0-recall item shown
       const neverBtn = findNodes(afterSortTree, (n) => n.props.testID === "mobile-memory-quick-never-recalled")[0];
       assert.ok(neverBtn && typeof neverBtn.props.onPress === "function");
       (neverBtn.props.onPress as () => void)();
@@ -555,11 +563,25 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
           typeof n.props.accessibilityLabel === "string" &&
           (n.props.accessibilityLabel as string).includes("采用 "),
       );
-      assert.equal(neverRows.length, 1);
+      assert.equal(neverRows.length, 1, "尚未召回 1 badge must render exactly 1 row");
       assert.match(collectText([neverRows[0]!]), /尚未召回/);
 
-      // 4. Press `mobile-memory-quick-high-hit` -> press first row -> real MemoryDetailSheet opens with lastUsedAt!
-      const highBtn = findNodes(neverTree, (n) => n.props.testID === "mobile-memory-quick-high-hit")[0];
+      // 4. Press `mobile-memory-quick-unhit` -> exact 3 active unhit rows (excluding historical mem-dormant-audio!)
+      const unhitBtn = findNodes(neverTree, (n) => n.props.testID === "mobile-memory-quick-unhit")[0];
+      assert.ok(unhitBtn && typeof unhitBtn.props.onPress === "function");
+      (unhitBtn.props.onPress as () => void)();
+      const unhitTree = renderScreen();
+      const unhitRows = findNodes(
+        unhitTree,
+        (n) =>
+          n.tag === "Pressable" &&
+          typeof n.props.accessibilityLabel === "string" &&
+          (n.props.accessibilityLabel as string).includes("采用 "),
+      );
+      assert.equal(unhitRows.length, 3, "未命中 3 badge must render exactly 3 active unhit rows");
+
+      // 5. Press `mobile-memory-quick-high-hit` -> exact 7 rows -> press first row -> real MemoryDetailSheet opens with lastUsedAt!
+      const highBtn = findNodes(unhitTree, (n) => n.props.testID === "mobile-memory-quick-high-hit")[0];
       assert.ok(highBtn && typeof highBtn.props.onPress === "function");
       (highBtn.props.onPress as () => void)();
 
@@ -571,7 +593,7 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
           typeof n.props.accessibilityLabel === "string" &&
           (n.props.accessibilityLabel as string).includes("采用 "),
       );
-      assert.ok(highRows.length >= 6);
+      assert.equal(highRows.length, 7, "高命中 7 badge must render exactly 7 active high-hit rows");
       assert.equal(typeof highRows[0]!.props.onPress, "function");
       (highRows[0]!.props.onPress as () => void)();
 
@@ -586,7 +608,61 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
     }
   });
 
-  test("200-round seeded PBT verifies mobile hit-rate filters and deterministic sorting across all 5 sort modes", () => {
+  test("regression: real <AssistantMemoriesScreen /> with recall===0 & useful>0 + 3 archived historical nodes preserves exact 1/1 denominator & 0 phantom never_recalled", () => {
+    const prevState = configMod.useAssistantConfig.getState();
+    try {
+      const mkNode = (id: string, patch: Partial<AssistantMemoryNode>): AssistantMemoryNode => ({
+        id,
+        fact: `fact-${id}`,
+        summary: `summary-${id}`,
+        category: "规则",
+        tags: [],
+        temporalKind: "stable_preference",
+        authority: "owner",
+        validity: "current",
+        confidence: 0.9,
+        sourceCount: 1,
+        attention: 0.8,
+        tier: "hot",
+        pinned: false,
+        version: 1,
+        recallCount: 0,
+        usefulCount: 0,
+        createdAt: BASE_TS - 10_000,
+        updatedAt: BASE_TS - 1_000,
+        ...patch,
+      });
+      const adversarialNodes: AssistantMemoryNode[] = [
+        mkNode("active-direct", { recallCount: 0, usefulCount: 2, lastUsedAt: BASE_TS - 500 }),
+        mkNode("hist-1", { validity: "historical", recallCount: 5, usefulCount: 4 }),
+        mkNode("hist-2", { validity: "historical", recallCount: 3, usefulCount: 0 }),
+        mkNode("hist-3", { validity: "historical", recallCount: 0, usefulCount: 0 }),
+      ];
+      configMod.useAssistantConfig.setState({
+        memories: adversarialNodes,
+        memoryEdges: [],
+        memoryStats: null,
+        memoriesError: null,
+      });
+      hookHost.reset();
+      hookHost.setDark(false);
+
+      const tree = renderScreen();
+      const card = findNodes(tree, (n) => n.props.testID === "mobile-memory-hitrate-card")[0];
+      assert.ok(card);
+      const text = collectText([card]);
+      assert.match(text, /实际命中 100%（采用 1\/1）/, "must show 1/1 (100%), NEVER 1/4");
+      assert.match(text, /高命中 1/);
+      assert.match(text, /待验证 0/);
+      assert.match(text, /尚未召回 0/, "recall===0 && useful>0 must NOT inflate 尚未召回");
+      assert.match(text, /未命中 0/);
+      assert.equal(text.includes("1/4"), false);
+    } finally {
+      configMod.useAssistantConfig.setState(prevState);
+    }
+  });
+
+  test("200-round unconstrained seeded PBT (including recall===0 & useful>0 + historical) verifies mobile hit-rate filters and deterministic sorting", () => {
     const rand = makePrng(PBT_SEED);
     const sortModes = helpers.MEMORY_SORT_CHIPS.map((c) => c.key);
 
@@ -594,8 +670,8 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
       const count = 1 + Math.floor(rand() * 24);
       const nodes: AssistantMemoryNode[] = [];
       for (let i = 0; i < count; i += 1) {
-        const recallCount = rand() < 0.25 ? 0 : 1 + Math.floor(rand() * 30);
-        const usefulCount = recallCount === 0 ? 0 : Math.floor(rand() * (recallCount + 1));
+        const recallCount = rand() < 0.3 ? 0 : 1 + Math.floor(rand() * 30);
+        const usefulCount = rand() < 0.25 ? 0 : Math.floor(rand() * (Math.max(recallCount, 5) + 1));
         const updatedAt = BASE_TS - Math.floor(rand() * 500_000);
         nodes.push({
           id: `mob-pbt-${round}-${i}`,
@@ -603,7 +679,7 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
           tags: [],
           temporalKind: "stable_preference",
           authority: rand() < 0.5 ? "owner" : "assistant",
-          validity: rand() < 0.85 ? "current" : "historical",
+          validity: rand() < 0.75 ? "current" : "historical",
           confidence: Number(rand().toFixed(2)),
           sourceCount: 1,
           attention: Number(rand().toFixed(3)),
@@ -619,13 +695,20 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
         });
       }
 
+      const summary = helpers.resolveMobileMemoryHitSummary(null, nodes);
       const high = helpers.filterMemoryNodes(nodes, "high_hit", "useful_desc");
       const verify = helpers.filterMemoryNodes(nodes, "needs_verification", "recall_desc");
       const never = helpers.filterMemoryNodes(nodes, "never_recalled", "default");
-      assert.equal(high.length + verify.length + never.length, nodes.length);
-
       const unhit = helpers.filterMemoryNodes(nodes, "unhit", "recall_desc");
-      for (const n of unhit) assert.equal(helpers.normalizeMemoryHitCount(n.usefulCount), 0);
+      assert.equal(high.length, summary.highHitNodes);
+      assert.equal(verify.length, summary.needsVerificationNodes);
+      assert.equal(never.length, summary.neverRecalledNodes);
+      assert.equal(unhit.length, summary.unhitNodes);
+      assert.equal(high.length + verify.length + never.length, summary.activeNodes);
+      for (const n of unhit) {
+        assert.equal(helpers.normalizeMemoryHitCount(n.usefulCount), 0);
+        assert.notEqual(n.validity, "historical");
+      }
 
       const shuffled = [...nodes].reverse();
       for (const sort of sortModes) {
@@ -642,8 +725,12 @@ describe("P0 Mobile Memory Hit-Rate Visualization (Real Rendered Component Tree 
           } else if (sort === "recall_desc") {
             assert.ok(a[i - 1]!.recallCount >= a[i]!.recallCount);
           } else if (sort === "hit_rate_desc") {
-            const pRate = helpers.computeMemoryNodeHitRatePct(a[i - 1]!) ?? -1;
-            const cRate = helpers.computeMemoryNodeHitRatePct(a[i]!) ?? -1;
+            const pRate =
+              helpers.computeMemoryNodeHitRatePct(a[i - 1]!) ??
+              (helpers.normalizeMemoryHitCount(a[i - 1]!.usefulCount) > 0 ? 100 : -1);
+            const cRate =
+              helpers.computeMemoryNodeHitRatePct(a[i]!) ??
+              (helpers.normalizeMemoryHitCount(a[i]!.usefulCount) > 0 ? 100 : -1);
             assert.ok(pRate >= cRate);
           } else if (sort === "updated_desc") {
             assert.ok(a[i - 1]!.updatedAt >= a[i]!.updatedAt);

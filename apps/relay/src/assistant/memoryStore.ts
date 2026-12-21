@@ -18,9 +18,9 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ASSISTANT_MEMORY_LIMITS,
-  classifyMemoryHitBucket,
   compareMemoryNodesBySort,
   computeMemoryMeshHitSummary,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
   type AssistantMemoryAuthority,
   type AssistantMemoryConsolidationResult,
@@ -653,6 +653,7 @@ export class MemoryMeshStore {
       totalUsefulHits: hitSummary.totalUseful,
       effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
       admissionBlockedCount: this.admissionBlockedCount,
+      activeNodes: hitSummary.activeNodes,
       totalRecalls: hitSummary.totalRecalls,
       totalUseful: hitSummary.totalUseful,
       utilizationRatePct: hitSummary.utilizationRatePct,
@@ -757,11 +758,7 @@ export class MemoryMeshStore {
       list = list.filter((n) => n.sources?.some((s) => (s.spaceName ?? "").toLowerCase() === wantSpace));
     }
     if (filter.hitBucket && VALID_HIT_BUCKETS.has(filter.hitBucket)) {
-      if (filter.hitBucket === "unhit") {
-        list = list.filter((n) => normalizeMemoryHitCount(n.usefulCount) === 0);
-      } else {
-        list = list.filter((n) => classifyMemoryHitBucket(n) === filter.hitBucket);
-      }
+      list = list.filter((n) => matchesMemoryHitFilter(n, filter.hitBucket!));
     }
     if (!query && filter.sort && VALID_SORT_KEYS.has(filter.sort) && filter.sort !== "default") {
       list.sort((a, b) => compareMemoryNodesBySort(a, b, filter.sort!));
@@ -1631,11 +1628,24 @@ export class MemoryMeshStore {
           const mergedTags = normalizeTags([...latestKeep.tags, ...dup.tags]);
           const { merged: mergedSources, addedCount } = mergeMemorySources(latestKeep.sources, dup.sources);
           const mergedTaskIds = normalizeLinkedTaskIds([...(latestKeep.linkedTaskIds ?? []), ...(dup.linkedTaskIds ?? [])]);
+          const mergedRecallCount = normalizeMemoryHitCount(latestKeep.recallCount) + normalizeMemoryHitCount(dup.recallCount);
+          const mergedUsefulCount = normalizeMemoryHitCount(latestKeep.usefulCount) + normalizeMemoryHitCount(dup.usefulCount);
+          const mergedLastRecalledAt =
+            latestKeep.lastRecalledAt !== undefined && dup.lastRecalledAt !== undefined
+              ? Math.max(latestKeep.lastRecalledAt, dup.lastRecalledAt)
+              : (latestKeep.lastRecalledAt ?? dup.lastRecalledAt);
+          const mergedLastUsedAt =
+            latestKeep.lastUsedAt !== undefined && dup.lastUsedAt !== undefined
+              ? Math.max(latestKeep.lastUsedAt, dup.lastUsedAt)
+              : (latestKeep.lastUsedAt ?? dup.lastUsedAt);
           const nextKeep: StoredMemoryNode = {
             ...latestKeep,
             tags: mergedTags,
             sourceCount: latestKeep.sourceCount + addedCount,
-            usefulCount: (latestKeep.usefulCount ?? 0) + (dup.usefulCount ?? 0),
+            recallCount: mergedRecallCount,
+            usefulCount: mergedUsefulCount,
+            ...(mergedLastRecalledAt !== undefined ? { lastRecalledAt: mergedLastRecalledAt } : {}),
+            ...(mergedLastUsedAt !== undefined ? { lastUsedAt: mergedLastUsedAt } : {}),
             ...(mergedSources.length ? { sources: mergedSources } : {}),
             ...(mergedTaskIds.length ? { linkedTaskIds: mergedTaskIds } : {}),
             updatedAt: Math.max(latestKeep.updatedAt, dup.updatedAt),

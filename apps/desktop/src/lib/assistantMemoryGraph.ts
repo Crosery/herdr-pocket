@@ -6,6 +6,8 @@ import {
   computeMemoryUtilizationRatePct,
   formatMemoryHitRateBadge,
   formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
   type AssistantMemoryAuthority,
   type AssistantMemoryEdge,
@@ -30,6 +32,8 @@ export {
   computeMemoryUtilizationRatePct,
   formatMemoryHitRateBadge,
   formatMemoryUsagePair,
+  isMemoryNodeActive,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
 };
 
@@ -692,13 +696,10 @@ export function filterMemoryNodes(
 ): AssistantMemoryNode[] {
   switch (filter) {
     case "high_hit":
-      return nodes.filter((n) => classifyMemoryHitBucket(n) === "high_hit");
     case "needs_verification":
-      return nodes.filter((n) => classifyMemoryHitBucket(n) === "needs_verification");
     case "never_recalled":
-      return nodes.filter((n) => classifyMemoryHitBucket(n) === "never_recalled");
     case "unhit":
-      return nodes.filter((n) => normalizeMemoryHitCount(n.usefulCount) === 0);
+      return nodes.filter((n) => matchesMemoryHitFilter(n, filter));
     case "hot":
       return nodes.filter((n) => n.tier === "hot");
     case "warm":

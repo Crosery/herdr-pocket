@@ -24,6 +24,7 @@ import {
   computeMemoryUtilizationRatePct,
   formatMemoryHitRateBadge,
   formatMemoryUsagePair,
+  matchesMemoryHitFilter,
   normalizeMemoryHitCount,
   type AssistantMemoryListResponse,
   type AssistantMemoryMeshStats,
@@ -306,7 +307,114 @@ test("HITRATE-03: Relay REST /v1/assistant/memories (hitBucket/sort) & /stats ex
   assert.deepEqual(byUpdated.nodes.map((n) => n.id), [nC.id, nB.id, nA.id]);
 });
 
-test("HITRATE-04: 200-round seeded PBT verifies aggregate bounds, disjoint bucket partition & permutation-invariant sorting", () => {
+test("HITRATE-04: consolidate() merges recallCount+usefulCount, excludes historical nodes from active stats, and preserves disjoint buckets even when recall===0 & useful>0", (t) => {
+  const { mesh } = makeFixture(t);
+
+  // 1. Consolidate near-duplicate nodes where survivor had 0 recall/useful and duplicate had 4 recalls + 3 useful.
+  const survivor = mesh.create(
+    {
+      fact: "团队代码规范要求所有接口都补充完整参数说明文档",
+      category: "规范",
+      temporalKind: "understanding",
+      authority: "assistant",
+    },
+    { nowMs: BASE_NOW - 20_000, skipAutoLinks: true },
+  ).node;
+  const dup = mesh.create(
+    {
+      fact: "团队代码规范要求全部接口都补充完整参数说明文档",
+      category: "规范",
+      temporalKind: "understanding",
+      authority: "inferred",
+    },
+    { nowMs: BASE_NOW - 19_000, skipAutoLinks: true },
+  ).node;
+  const virgin = mesh.create(
+    {
+      fact: "冬天喜欢手冲浅烘咖啡",
+      category: "偏好",
+      temporalKind: "stable_preference",
+      authority: "assistant",
+    },
+    { nowMs: BASE_NOW - 18_000, skipAutoLinks: true },
+  ).node;
+
+  for (let i = 0; i < 4; i += 1) mesh.recordFilteredRecall([dup.id], BASE_NOW - 10_000 + i * 100);
+  for (let i = 0; i < 3; i += 1) mesh.recordUsefulHits([dup.id], BASE_NOW - 9_000 + i * 100);
+
+  const consolidated = mesh.consolidate({ nowMs: BASE_NOW - 5_000 });
+  assert.equal(consolidated.merged, 1);
+
+  const afterSurvivor = mesh.get(survivor.id, BASE_NOW)!;
+  const afterDup = mesh.get(dup.id, BASE_NOW)!;
+  assert.equal(afterDup.validity, "historical");
+  assert.equal(afterSurvivor.recallCount, 4, "consolidate() MUST merge duplicate recallCount into survivor");
+  assert.equal(afterSurvivor.usefulCount, 3, "consolidate() MUST merge duplicate usefulCount into survivor");
+  assert.equal(afterSurvivor.lastRecalledAt, BASE_NOW - 9_700);
+  assert.equal(afterSurvivor.lastUsedAt, BASE_NOW - 8_800);
+
+  // Active stats must exclude archived historical dup (ZERO double-counting!)
+  const listedAfterCons = mesh.list({ nowMs: BASE_NOW });
+  assert.equal(listedAfterCons.stats.totalNodes, 3);
+  assert.equal(listedAfterCons.stats.activeNodes, 2);
+  assert.equal(listedAfterCons.stats.totalRecalls, 4, "archived duplicate recalls must not double-count");
+  assert.equal(listedAfterCons.stats.totalUseful, 3, "archived duplicate usefulCount must not double-count");
+  assert.equal(listedAfterCons.stats.utilizationRatePct, 75);
+  assert.equal(listedAfterCons.stats.usefulNodes, 1);
+  assert.equal(listedAfterCons.stats.effectiveUtilizationPct, 50); // 1/2 active nodes
+  assert.equal(listedAfterCons.stats.recalledNodes, 1);
+  assert.equal(listedAfterCons.stats.recalledRatePct, 50); // 1/2 active nodes
+  assert.equal(listedAfterCons.stats.highHitNodes, 1);
+  assert.equal(listedAfterCons.stats.needsVerificationNodes, 0);
+  assert.equal(listedAfterCons.stats.neverRecalledNodes, 1);
+  assert.equal(
+    listedAfterCons.stats.highHitNodes! +
+      listedAfterCons.stats.needsVerificationNodes! +
+      listedAfterCons.stats.neverRecalledNodes!,
+    listedAfterCons.stats.activeNodes,
+  );
+  assert.deepEqual(
+    mesh.list({ hitBucket: "never_recalled", nowMs: BASE_NOW }).nodes.map((n) => n.id),
+    [virgin.id],
+  );
+
+  // 2. Direct useful hit with recallCount === 0 MUST remain strictly disjoint (ONLY high_hit, NOT never_recalled!)
+  mesh.recordUsefulHits([virgin.id], BASE_NOW - 1_000);
+  const directStats = mesh.stats(BASE_NOW);
+  assert.equal(directStats.activeNodes, 2);
+  assert.equal(directStats.highHitNodes, 2);
+  assert.equal(directStats.needsVerificationNodes, 0);
+  assert.equal(directStats.neverRecalledNodes, 0, "recall===0 && useful>0 must NOT be counted in neverRecalledNodes");
+  assert.equal(mesh.list({ hitBucket: "never_recalled", nowMs: BASE_NOW }).nodes.length, 0);
+  assert.equal(mesh.list({ hitBucket: "high_hit", nowMs: BASE_NOW }).nodes.length, 2);
+
+  // 3. Verify 4-node scenario (3 archived historical + 1 active useful => 1/1 = 100%, NEVER 1/4!)
+  const arch1 = mesh.create(
+    { fact: "历史归档记录 1", category: "历史", authority: "assistant" },
+    { nowMs: BASE_NOW - 15_000, skipAutoLinks: true },
+  ).node;
+  const arch2 = mesh.create(
+    { fact: "历史归档记录 2", category: "历史", authority: "assistant" },
+    { nowMs: BASE_NOW - 14_000, skipAutoLinks: true },
+  ).node;
+  mesh.update(arch1.id, { validity: "historical" }, { nowMs: BASE_NOW - 500 });
+  mesh.update(arch2.id, { validity: "historical" }, { nowMs: BASE_NOW - 500 });
+  mesh.update(virgin.id, { validity: "historical" }, { nowMs: BASE_NOW - 500 });
+  // Now 1 active node (`survivor`) + 4 historical nodes (`dup`, `arch1`, `arch2`, `virgin`)
+  const archStats = mesh.stats(BASE_NOW);
+  assert.equal(archStats.totalNodes, 5);
+  assert.equal(archStats.activeNodes, 1);
+  assert.equal(archStats.usefulNodes, 1);
+  assert.equal(archStats.effectiveUtilizationPct, 100);
+  assert.equal(archStats.recalledNodes, 1);
+  assert.equal(archStats.recalledRatePct, 100);
+  assert.equal(archStats.highHitNodes, 1);
+  assert.equal(archStats.needsVerificationNodes, 0);
+  assert.equal(archStats.neverRecalledNodes, 0);
+  assert.equal(archStats.unhitNodes, 0);
+});
+
+test("HITRATE-05: 200-round unconstrained seeded PBT (including recall===0 & useful>0 + historical mixes) verifies strict partition, filter parity & permutation-invariant sorting", () => {
   const rand = makePrng(PBT_SEED);
   const sortKeys: readonly AssistantMemorySortKey[] = [
     "default",
@@ -321,8 +429,9 @@ test("HITRATE-04: 200-round seeded PBT verifies aggregate bounds, disjoint bucke
     const count = Math.floor(rand() * 32);
     const nodes: AssistantMemoryNode[] = [];
     for (let i = 0; i < count; i += 1) {
-      const recallCount = rand() < 0.25 ? 0 : Math.floor(rand() * 40);
-      const usefulCount = recallCount === 0 ? 0 : Math.floor(rand() * (recallCount + 1));
+      const recallCount = rand() < 0.3 ? 0 : Math.floor(rand() * 40);
+      // Deliberately allow unconstrained recall===0 && useful>0 as well as useful>recall edge cases!
+      const usefulCount = rand() < 0.25 ? 0 : Math.floor(rand() * (Math.max(recallCount, 5) + 1));
       const updatedAt = BASE_NOW - Math.floor(rand() * 1_000_000);
       nodes.push({
         id: `pbt-${round}-${String(i).padStart(2, "0")}`,
@@ -352,10 +461,27 @@ test("HITRATE-04: 200-round seeded PBT verifies aggregate bounds, disjoint bucke
     assert.ok(summary.utilizationRatePct >= 0 && summary.utilizationRatePct <= ASSISTANT_MEMORY_HIT_RATE.percentScale);
     assert.equal(
       summary.highHitNodes + summary.needsVerificationNodes + summary.neverRecalledNodes,
-      summary.totalNodes,
-      `round ${round}: disjoint hit buckets must sum to totalNodes`,
+      summary.activeNodes,
+      `round ${round}: disjoint hit buckets must sum strictly to activeNodes even with recall===0 && useful>0`,
     );
-    assert.equal(summary.recalledNodes + summary.neverRecalledNodes, summary.totalNodes);
+    assert.equal(
+      summary.usefulNodes + summary.unhitNodes,
+      summary.activeNodes,
+      `round ${round}: usefulNodes + unhitNodes must sum strictly to activeNodes`,
+    );
+    // Exact 1:1 parity between summary badge counters and filter predicates!
+    assert.equal(nodes.filter((n) => matchesMemoryHitFilter(n, "high_hit")).length, summary.highHitNodes);
+    assert.equal(nodes.filter((n) => matchesMemoryHitFilter(n, "needs_verification")).length, summary.needsVerificationNodes);
+    assert.equal(nodes.filter((n) => matchesMemoryHitFilter(n, "never_recalled")).length, summary.neverRecalledNodes);
+    assert.equal(nodes.filter((n) => matchesMemoryHitFilter(n, "unhit")).length, summary.unhitNodes);
+
+    const expectedEffective =
+      summary.activeNodes > 0 ? Number(((summary.usefulNodes * 100) / summary.activeNodes).toFixed(1)) : 0;
+    const expectedRecalled =
+      summary.activeNodes > 0 ? Number(((summary.recalledNodes * 100) / summary.activeNodes).toFixed(1)) : 0;
+    assert.equal(summary.effectiveUtilizationPct, expectedEffective);
+    assert.equal(summary.recalledRatePct, expectedRecalled);
+
     if (summary.totalRecalls === 0) {
       assert.equal(summary.utilizationRatePct, 0);
     } else {
@@ -393,8 +519,12 @@ test("HITRATE-04: 200-round seeded PBT verifies aggregate bounds, disjoint bucke
         } else if (key === "updated_desc") {
           assert.ok(prev.updatedAt >= curr.updatedAt);
         } else if (key === "hit_rate_desc") {
-          const rPrev = computeMemoryNodeHitRatePct(prev) ?? -1;
-          const rCurr = computeMemoryNodeHitRatePct(curr) ?? -1;
+          const rPrev =
+            computeMemoryNodeHitRatePct(prev) ??
+            (normalizeMemoryHitCount(prev.usefulCount) > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1);
+          const rCurr =
+            computeMemoryNodeHitRatePct(curr) ??
+            (normalizeMemoryHitCount(curr.usefulCount) > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1);
           assert.ok(rPrev >= rCurr);
         }
       }

@@ -3000,6 +3000,7 @@ export async function resetAssistantMemories(
       usefulNodes: hitSummary.usefulNodes,
       totalUsefulHits: hitSummary.totalUseful,
       effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
+      activeNodes: hitSummary.activeNodes,
       totalRecalls: hitSummary.totalRecalls,
       totalUseful: hitSummary.totalUseful,
       utilizationRatePct: hitSummary.utilizationRatePct,
