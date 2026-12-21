@@ -51,6 +51,85 @@ export function sanitizeInlineDisplayText(input: string): string {
   return out;
 }
 
+/** Collapses consecutive repeated words/phrases (e.g. "VOD开发 VOD开发" -> "VOD开发"). */
+function dedupeConsecutiveAnchorSegments(input: string): string {
+  let text = input.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  for (const sep of [
+    { re: /\s*[·•]\s*/, joiner: " · " },
+    { re: /\s*\/\s*/, joiner: " / " },
+  ]) {
+    const parts = text.split(sep.re).map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 1) {
+      const deduped: string[] = [];
+      for (const part of parts) {
+        const prev = deduped[deduped.length - 1];
+        if (!prev || prev.toLowerCase() !== part.toLowerCase()) {
+          deduped.push(part);
+        }
+      }
+      if (deduped.length < parts.length) {
+        text = deduped.join(sep.joiner);
+      }
+    }
+  }
+  const tokens = text.split(" ").filter(Boolean);
+  if (tokens.length > 1) {
+    let changed = true;
+    let cur = tokens;
+    while (changed) {
+      changed = false;
+      for (let n = Math.min(4, Math.floor(cur.length / 2)); n >= 1; n -= 1) {
+        let collapsed: string[] | null = null;
+        for (let i = 0; i <= cur.length - 2 * n; i += 1) {
+          let match = true;
+          for (let k = 0; k < n; k += 1) {
+            if (cur[i + k]!.toLowerCase() !== cur[i + n + k]!.toLowerCase()) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            collapsed = [...cur.slice(0, i + n), ...cur.slice(i + 2 * n)];
+            break;
+          }
+        }
+        if (collapsed) {
+          cur = collapsed;
+          changed = true;
+          break;
+        }
+      }
+    }
+    text = cur.join(" ");
+  }
+  return text;
+}
+
+/**
+ * Formats a clean inline anchor label for both new and historically persisted notices:
+ * - Sanitizes raw internal IDs first.
+ * - Strips redundant "终端 " / "终端 · " prefixes and trailing "(设备名)" / "（设备名）" tails for terminal/agent anchors.
+ * - Deduplicates consecutive repeated segments ("VOD开发 VOD开发 (Crosery 的 MacBook)" -> "VOD开发").
+ */
+export function formatInlineAnchorLabel(
+  raw: string,
+  channel?: AssistantOrigin["channel"],
+  targetKind?: AssistantInlineAnchor["targetKind"],
+): string {
+  let text = sanitizeInlineDisplayText(raw).replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  const isTerminalLike = channel === "terminal" || channel === "agent" || targetKind === "agent";
+  if (isTerminalLike) {
+    const withoutPrefix = text.replace(/^(?:终端(?:\s*[·•:：\-]\s*|\s+))+/, "").trim();
+    if (withoutPrefix) text = withoutPrefix;
+    const withoutDeviceTail = text.replace(/\s*[（(][^()（）]{2,48}[)）]\s*$/, "").trim();
+    if (withoutDeviceTail) text = withoutDeviceTail;
+  }
+  const deduped = dedupeConsecutiveAnchorSegments(text);
+  return deduped || text;
+}
+
 /** Formats a raw anchor/thread target ID into a human-friendly Chinese context description. */
 export function formatFriendlyInlineTarget(
   targetId: string | undefined,

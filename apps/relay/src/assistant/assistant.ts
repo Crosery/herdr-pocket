@@ -200,6 +200,8 @@ import {
 } from "./channelTools.ts";
 import {
   SingleOutboundGateway,
+  dedupeConsecutiveAnchorSegments,
+  formatInlineAnchorLabel,
   isStructuralGroupThreadId,
   redactOutboundSecrets,
   type OutboundAuditEntry,
@@ -9658,16 +9660,23 @@ export class Assistant {
       kind: n.kind,
     });
     const derivedAnchors: AssistantInlineAnchor[] = n.anchors?.length
-      ? [...n.anchors]
+      ? n.anchors.map((a) => ({
+          ...a,
+          label: formatInlineAnchorLabel(a.label, a.channel, a.targetKind),
+        }))
       : [
           ...(n.origin && n.origin.channel !== "system" && n.origin.channel !== "app"
             ? [
                 {
                   id: "origin",
                   channel: n.origin.channel,
-                  label: n.origin.sender
-                    ? `${channelDisplayLabel(n.origin.channel)} · ${n.origin.sender}`
-                    : channelDisplayLabel(n.origin.channel),
+                  label: formatInlineAnchorLabel(
+                    n.origin.sender
+                      ? `${channelDisplayLabel(n.origin.channel)} · ${n.origin.sender}`
+                      : channelDisplayLabel(n.origin.channel),
+                    n.origin.channel,
+                    n.origin.threadId ? "channel_thread" : "none",
+                  ),
                   status: anchorStatus,
                   targetKind: (n.origin.threadId ? "channel_thread" : "none") as AssistantInlineAnchor["targetKind"],
                   ...(n.origin.threadId ? { targetId: n.origin.threadId } : {}),
@@ -9679,7 +9688,7 @@ export class Assistant {
                 {
                   id: "agent",
                   channel: "terminal" as AssistantOriginChannel,
-                  label: this.handleByKey(n.agent),
+                  label: formatInlineAnchorLabel(this.handleByKey(n.agent), "terminal", "agent"),
                   status: anchorStatus,
                   targetKind: "agent" as const,
                   targetId: n.agent,
@@ -9690,7 +9699,7 @@ export class Assistant {
               ? [
                   {
                     id: "task",
-                    label: n.title.split("·")[0]?.trim() || n.title,
+                    label: formatInlineAnchorLabel(n.title.split("·")[0]?.trim() || n.title, undefined, "task"),
                     status: anchorStatus,
                     targetKind: "task" as const,
                     targetId: n.taskId,
@@ -9713,24 +9722,9 @@ export class Assistant {
             summary: line,
           }));
     const incidentKey = n.incidentKey ?? scopeKey;
-    const derivedActions: AssistantInlineAction[] = n.actions?.length
-      ? [...n.actions]
-      : resolvedUrgent || n.verdict === "decide" || n.verdict === "failed"
-        ? [
-            {
-              id: `ack:${incidentKey}`,
-              label: "知道了",
-              kind: "ack",
-              primary: resolvedUrgent,
-              targetId: incidentKey,
-            },
-            ...(n.agent
-              ? [{ id: `open:${n.agent}`, label: "去处理", kind: "open_agent" as const, targetId: n.agent }]
-              : n.taskId
-                ? [{ id: `task:${n.taskId}`, label: "看任务", kind: "open_task" as const, targetId: n.taskId }]
-                : []),
-          ]
-        : [];
+    // Natural assistant prose: only keep explicit caller-supplied actions (e.g. confirm_action / reply_channel).
+    // Never auto-append redundant "知道了 / 去处理 / 看任务" action buttons; inline anchors & natural replies handle jump + ack.
+    const derivedActions: AssistantInlineAction[] = n.actions?.length ? [...n.actions] : [];
     const notice: Notice = {
       ...n,
       id: newId("n"),
@@ -11772,12 +11766,22 @@ export function handlesFor(agents: Agent[], deviceName: (id: string) => string):
   const candidates = new Map<string, string[]>();
   for (const a of real) {
     const list: string[] = [];
-    if (a.name?.trim()) list.push(oneLine(a.name));
+    if (a.name?.trim()) {
+      const cleanName = dedupeConsecutiveAnchorSegments(oneLine(a.name));
+      if (cleanName) list.push(cleanName);
+    }
     const space = spaceOf(a);
     const tab = a.where?.split(" / ").slice(1).join(" / ").trim();
     if (space && perSpace.get(`${a.deviceId}\u0000${space}`) === 1) list.push(space);
     // A tab that still has its number for a name says nothing to the ear.
-    if (space && tab && !/^\d+$/.test(tab)) list.push(`${space} ${tab}`);
+    // Avoid duplicating identical space/tab names like "VOD开发 VOD开发".
+    if (space && tab && !/^\d+$/.test(tab)) {
+      const nSpace = normName(space);
+      const nTab = normName(tab);
+      if (nSpace === nTab) list.push(space);
+      else if (nSpace && nTab.startsWith(nSpace)) list.push(dedupeConsecutiveAnchorSegments(tab));
+      else list.push(dedupeConsecutiveAnchorSegments(`${space} ${tab}`));
+    }
     const title = oneLine(a.title || a.preview || "");
     if (title) list.push(Array.from(title).slice(0, 8).join(""));
     const folder = a.cwd?.split("/").filter(Boolean).pop();
