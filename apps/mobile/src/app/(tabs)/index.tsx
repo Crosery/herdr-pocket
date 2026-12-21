@@ -86,6 +86,7 @@ import {
   normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
   resolveMobileAssistantTurnActive,
+  resolveMobileExecLivePresentation,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -108,6 +109,7 @@ import {
   reduceChatScrollBeginDrag,
   reduceChatScrollEndDrag,
   reduceChatScrollMetrics,
+  reduceChatVisibilityHidden,
   resolveJumpToLatestAction,
   resolveSendScrollAction,
   shouldAutoFollowOnContentGrowth,
@@ -923,12 +925,20 @@ const AssistantChatBody = memo(function AssistantChatBody({
     }
   }, [items.length, syncScrollFlow]);
 
+  useEffect(() => {
+    if (!chatVisible) {
+      syncScrollFlow(reduceChatVisibilityHidden(scrollFlowRef.current));
+    }
+  }, [chatVisible, syncScrollFlow]);
+
   const handleListLayout = useCallback(
     (e: LayoutChangeEvent) => {
+      const nextHeight = e.nativeEvent.layout.height;
+      if (!(nextHeight > 0)) return;
       syncScrollFlow(
         reduceChatScrollMetrics(scrollFlowRef.current, {
           offsetY: scrollFlowRef.current.scrollOffsetY,
-          viewportHeight: e.nativeEvent.layout.height,
+          viewportHeight: nextHeight,
         }),
       );
     },
@@ -2156,6 +2166,13 @@ const AssistantExecChain = memo(function AssistantExecChain({
     hasRunningStep: false,
     totalCount: totalDisplayedSteps,
   });
+  const livePresentation = resolveMobileExecLivePresentation({
+    isLive,
+    open,
+    settledCollapsed,
+    hasRunningThinking: timeline.hasRunningThinking,
+    hasRunningTool: Boolean(timeline.runningToolTitle),
+  });
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
@@ -2257,6 +2274,9 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     >
                       {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
+                    {isRunningThinking && livePresentation.inlineElapsedOnRunningThinking ? (
+                      <AssistantLiveElapsed active={isLive} startedAt={startedAt} color={p.faint} />
+                    ) : null}
                     {entry.expandable ? (
                       <MaterialCommunityIcons
                         name={isExpanded ? "chevron-down" : "chevron-right"}
@@ -2351,15 +2371,25 @@ const AssistantExecChain = memo(function AssistantExecChain({
           })}
         </ScrollView>
       ) : null}
-      {!settledCollapsed ? (
+      {livePresentation.showFooter ? (
         <View
           accessibilityLiveRegion={isLive ? "polite" : "none"}
           style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
         >
-          {isLive ? (
+          {livePresentation.footerUsesSpinner ? (
             <ActivityIndicator size={11} color={p.accentText} />
           ) : (
-            <MaterialCommunityIcons name="check-circle-outline" size={13} color={p.faint} />
+            <MaterialCommunityIcons
+              name={
+                isLive
+                  ? timeline.runningToolTitle
+                    ? "wrench-outline"
+                    : "head-lightbulb-outline"
+                  : "check-circle-outline"
+              }
+              size={13}
+              color={isLive ? p.muted : p.faint}
+            />
           )}
           {isLive ? (
             <AssistantLiveElapsed

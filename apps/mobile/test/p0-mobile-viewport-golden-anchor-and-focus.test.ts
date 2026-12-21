@@ -25,6 +25,7 @@ import {
   reduceChatScrollBeginDrag,
   reduceChatScrollEndDrag,
   reduceChatScrollMetrics,
+  reduceChatVisibilityHidden,
   resolveJumpToLatestAction,
   resolveSendScrollAction,
   shouldAutoFollowOnContentGrowth,
@@ -33,6 +34,7 @@ import {
   MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS,
   buildMobileInterleavedTraceTimeline,
   formatMobileToolCompactPreview,
+  resolveMobileExecLivePresentation,
   sanitizeMobileToolCompactTitle,
   type MobileTraceStepInput,
 } from "../src/lib/mobileCompanion.ts";
@@ -285,7 +287,85 @@ describe("P0 Mobile Natural ChatUI Flow: chatViewportAnchor scroll state machine
     // Slight sub-threshold displacement while stuck to bottom settles cleanly on growth
     const displaced = reduceChatScrollMetrics(jump.nextState, { offsetY: 18, contentHeight: 6100, viewportHeight: 680 });
     assert.equal(displaced.stickToBottom, true);
+    assert.equal(displaced.scrollingToBottom, false);
     assert.equal(shouldAutoFollowOnContentGrowth(displaced), true);
+  });
+
+  test("[P1-1 & P2-2] animated glide back to bottom (710 -> 400 -> 120 -> 0) never flickers 到最新 or teleports on content growth, and hidden layout (height=0) never poisons state", () => {
+    // 1. Scrolled up at 800px on overflowing conversation
+    let state = createChatScrollFlowState();
+    state = reduceChatScrollBeginDrag(state);
+    state = reduceChatScrollMetrics(state, { offsetY: 800, contentHeight: 3600, viewportHeight: 680 });
+    state = reduceChatScrollEndDrag(state, { offsetY: 800, contentHeight: 3600, viewportHeight: 680 });
+    assert.equal(state.showJumpToLatest, true);
+    assert.equal(state.scrollingToBottom, false);
+
+    // 2. Tap 「到最新」 -> launches smooth animated glide
+    const jump = resolveJumpToLatestAction(state);
+    state = jump.nextState;
+    assert.equal(jump.offset, 0);
+    assert.equal(jump.animated, true);
+    assert.equal(state.scrollingToBottom, true);
+    assert.equal(state.showJumpToLatest, false);
+
+    // 3. Intermediate scroll frames (710 -> 400 -> 120) interleaved with streaming content growth
+    for (const [idx, midOffset] of [710, 400, 120].entries()) {
+      state = reduceChatScrollMetrics(state, { offsetY: midOffset, contentHeight: 3600 + (idx + 1) * 44, viewportHeight: 680 });
+      assert.equal(state.scrollingToBottom, true, `offset ${midOffset}: glide must remain active`);
+      assert.equal(state.showJumpToLatest, false, `offset ${midOffset}: 到最新 capsule must NOT flicker mid-glide`);
+      assert.equal(
+        shouldAutoFollowOnContentGrowth(state),
+        false,
+        `offset ${midOffset}: onContentSizeChange must NOT abort animated glide with animated:false teleport`,
+      );
+    }
+
+    // 4. Arrival within bottom threshold clears scrollingToBottom cleanly
+    state = reduceChatScrollMetrics(state, { offsetY: 0, contentHeight: 3780, viewportHeight: 680 });
+    assert.equal(state.scrollingToBottom, false);
+    assert.equal(state.stickToBottom, true);
+    assert.equal(state.showJumpToLatest, false);
+
+    // 5. Same invariant when sending while scrolled away at 760px, plus user touch-cancel mid-glide
+    state = reduceChatScrollBeginDrag(state);
+    state = reduceChatScrollMetrics(state, { offsetY: 760, contentHeight: 3780, viewportHeight: 680 });
+    state = reduceChatScrollEndDrag(state, { offsetY: 760, contentHeight: 3780, viewportHeight: 680 });
+    const awaySend = resolveSendScrollAction(state);
+    assert.equal(awaySend.shouldScrollToBottom, true);
+    assert.equal(awaySend.animated, true);
+    state = awaySend.nextState;
+    assert.equal(state.scrollingToBottom, true);
+    state = reduceChatScrollMetrics(state, { offsetY: 520, contentHeight: 3820, viewportHeight: 680 });
+    assert.equal(state.showJumpToLatest, false);
+    assert.equal(shouldAutoFollowOnContentGrowth(state), false);
+
+    // Mid-glide user drag immediately cancels glide and restores drag ownership
+    state = reduceChatScrollBeginDrag(state);
+    assert.equal(state.scrollingToBottom, false);
+    assert.equal(state.dragging, true);
+    assert.equal(state.stickToBottom, false);
+
+    // 6. [P2-2] Tab hide (`chatVisible=false`) clears stranded dragging flag; `display:none` layout (`height=0`) preserves viewportHeight
+    let hiddenShort = createChatScrollFlowState();
+    hiddenShort = reduceChatScrollMetrics(hiddenShort, { offsetY: 0, contentHeight: 320, viewportHeight: 680 });
+    hiddenShort = reduceChatScrollBeginDrag(hiddenShort);
+    assert.equal(hiddenShort.dragging, true);
+    hiddenShort = reduceChatScrollMetrics(hiddenShort, { offsetY: 88, contentHeight: 320, viewportHeight: 0 });
+    assert.equal(hiddenShort.viewportHeight, 680, "non-positive hidden layout height must NOT overwrite positive viewportHeight");
+    assert.equal(hiddenShort.showJumpToLatest, false, "short thread must still hide 到最新 after ignored height=0 layout");
+    hiddenShort = reduceChatVisibilityHidden(hiddenShort);
+    assert.equal(hiddenShort.dragging, false, "tab blur must clear stranded dragging flag");
+    assert.equal(hiddenShort.scrollingToBottom, false);
+
+    // 7. shouldAutoFollowOnContentGrowth NEVER fires beyond MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX
+    const farStuck = {
+      ...createChatScrollFlowState(),
+      stickToBottom: true,
+      dragging: false,
+      scrollingToBottom: false,
+      scrollOffsetY: MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX + 1,
+    };
+    assert.equal(shouldAutoFollowOnContentGrowth(farStuck), false, "must never hard-teleport across large offset");
   });
 
   test("seeded 200-trial PBT enforces universal drag-yield, jump-capsule, and send-scroll invariants", () => {
@@ -416,6 +496,128 @@ describe("P0 Mobile Tool Trace Hygiene: zero raw JSON parameters on compact rows
     assert.equal(formatMobileToolCompactPreview('[{"id":1}]'), "");
     assert.equal(formatMobileToolCompactPreview("出错：请求超时"), "出错：请求超时");
     assert.equal(sanitizeMobileToolCompactTitle("搜索了「推特新闻」"), "搜索了「推特新闻」");
+
+    // [P1-3] Multiline pretty-printed JSON with Chinese keys, array items, closing braces, and truncated blocks
+    const multilinePrettyParamsOnly = [
+      "参数: {",
+      '  "cmd": "pnpm test",',
+      '  "查询": "测试",',
+      '  "tags": [',
+      '    "v1",',
+      '    "v2"',
+      "  ]",
+      "}",
+    ].join("\n");
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyParamsOnly, "运行命令"), "");
+
+    const multilinePrettyParamsWithHumanResult = `${multilinePrettyParamsOnly}\n结果: 已更新 3 条记录`;
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyParamsWithHumanResult, "运行命令"), "已更新 3 条记录");
+
+    const multilinePrettyJsonResult = [
+      "结果: {",
+      '  "状态": "成功",',
+      '  "版本": [',
+      '    "v1"',
+      "  ]",
+      "}",
+    ].join("\n");
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyJsonResult, "查询接口"), "");
+
+    // Orphan JSON lines (e.g. clipped middle/tail fragments) must also be rejected
+    assert.equal(formatMobileToolCompactPreview("}"), "");
+    assert.equal(formatMobileToolCompactPreview("],"), "");
+    assert.equal(formatMobileToolCompactPreview('"查询": "测试",'), "");
+    assert.equal(formatMobileToolCompactPreview('"v1"'), "");
+    assert.equal(formatMobileToolCompactPreview("42,"), "");
+
+    // Truncated multiline params followed by explicit `结果:` still surfaces clean human result
+    const truncatedParamsThenResult = '参数: {\n  "查询": "超长截断内容…\n结果: 校验全部通过';
+    assert.equal(formatMobileToolCompactPreview(truncatedParamsThenResult, "运行检查"), "校验全部通过");
+
+    // [P2-1] Space-separated `参数:` and array payloads in tool titles leave zero trailing `参数:` or `[`
+    assert.equal(sanitizeMobileToolCompactTitle('搜索了「新闻」 参数: {"query":"x"}'), "搜索了「新闻」");
+    assert.equal(sanitizeMobileToolCompactTitle('调用接口 [{"id":1}]'), "调用接口");
+    assert.equal(sanitizeMobileToolCompactTitle('执行查询 {"查询":"测试"}'), "执行查询");
+  });
+
+  test("[P1-2] resolveMobileExecLivePresentation guarantees <= 1 live thinking row and <= 1 spinner across all 6 live/settled states", () => {
+    // 1. 4 done tools + 1 running thinking (open): elapsed goes inline on running thinking row, footer hidden (1 spinner total!)
+    const runningThinkingOpen = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: true,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(runningThinkingOpen, {
+      inlineElapsedOnRunningThinking: true,
+      showFooter: false,
+      footerUsesSpinner: false,
+    });
+
+    // 2. 4 done tools + 1 running thinking (user collapsed): footer shows single spinner + elapsed
+    const runningThinkingCollapsed = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: false,
+      settledCollapsed: false,
+      hasRunningThinking: true,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(runningThinkingCollapsed, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: true,
+    });
+
+    // 3. Running tool (open): tool row owns the single spinner, footer uses static wrench-outline (0 dual spinners!)
+    const runningToolOpen = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: false,
+      hasRunningTool: true,
+    });
+    assert.deepEqual(runningToolOpen, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: false,
+    });
+
+    // 4. Inter-step planning gap (no running tool, no running thinking): footer shows single spinner + unified status/elapsed
+    const interStepGap = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: false,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(interStepGap, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: true,
+    });
+
+    // 5. Settled expanded & collapsed: 0 spinners
+    assert.deepEqual(
+      resolveMobileExecLivePresentation({
+        isLive: false,
+        open: true,
+        settledCollapsed: false,
+        hasRunningThinking: false,
+        hasRunningTool: false,
+      }),
+      { inlineElapsedOnRunningThinking: false, showFooter: true, footerUsesSpinner: false },
+    );
+    assert.deepEqual(
+      resolveMobileExecLivePresentation({
+        isLive: false,
+        open: false,
+        settledCollapsed: true,
+        hasRunningThinking: false,
+        hasRunningTool: false,
+      }),
+      { inlineElapsedOnRunningThinking: false, showFooter: false, footerUsesSpinner: false },
+    );
   });
 
   test("seeded 100-trial PBT guarantees zero raw JSON/params leak on compact tool rows across adversarial payloads", () => {
@@ -479,6 +681,8 @@ describe("P0 Mobile Natural ChatUI Flow: real RN FlatList/FlashList wiring acros
     assert.match(chatBody, /reduceChatScrollBeginDrag\(/);
     assert.match(chatBody, /reduceChatScrollMetrics\(/);
     assert.match(chatBody, /reduceChatScrollEndDrag\(/);
+    assert.match(chatBody, /reduceChatVisibilityHidden\(/);
+    assert.match(chatBody, /if \(!\(nextHeight > 0\)\) return;/);
     assert.match(chatBody, /resolveSendScrollAction\(/);
     assert.match(chatBody, /resolveJumpToLatestAction\(/);
     assert.match(chatBody, /shouldAutoFollowOnContentGrowth\(/);
@@ -507,6 +711,10 @@ describe("P0 Mobile Natural ChatUI Flow: real RN FlatList/FlashList wiring acros
     assert.ok(execStart > 0 && execEnd > execStart);
     const execBody = indexSrc.slice(execStart, execEnd);
     assert.match(execBody, /formatMobileToolCompactPreview\(entry\.preview,\s*entry\.title\)/);
+    assert.match(execBody, /resolveMobileExecLivePresentation\(/);
+    assert.match(execBody, /isRunningThinking && livePresentation\.inlineElapsedOnRunningThinking/);
+    assert.match(execBody, /livePresentation\.showFooter/);
+    assert.match(execBody, /livePresentation\.footerUsesSpinner/);
     assert.match(execBody, /isExpanded && entry\.fullText/);
     assert.equal(
       execBody.includes("思考中… · {planningLabel}"),
@@ -817,6 +1025,7 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
     formatMobileLiveElapsed,
     formatMobileToolCompactPreview,
     normalizeMobileLivePhaseLabel,
+    resolveMobileExecLivePresentation,
   } from "/mobileCompanion.js";
 
   const KEYBOARD_OPEN_HEIGHT_PX = 290;
@@ -899,17 +1108,40 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
 
         const list = document.createElement("div");
         list.className = "trace-list";
+        const livePres = resolveMobileExecLivePresentation({
+          isLive,
+          open: true,
+          settledCollapsed: false,
+          hasRunningThinking: timeline.hasRunningThinking,
+          hasRunningTool: Boolean(timeline.runningToolTitle),
+        });
         for (const entry of timeline.entries) {
           const itemWrap = document.createElement("div");
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "trace-row-btn";
           btn.setAttribute("data-trace-id", entry.id);
-          const cleanPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
+          if (entry.status === "running") {
+            const sp = document.createElement("span");
+            sp.className = "live-spinner";
+            sp.textContent = "◌";
+            btn.appendChild(sp);
+          }
           const span = document.createElement("span");
           span.className = "trace-row-text";
-          span.textContent = cleanPreview ? entry.title + " · " + cleanPreview : entry.title;
+          if (entry.kind === "thinking") {
+            span.textContent = entry.preview ? entry.title + " · " + entry.preview : entry.title;
+          } else {
+            const cleanPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
+            span.textContent = cleanPreview ? entry.title + " · " + cleanPreview : entry.title;
+          }
           btn.appendChild(span);
+          if (entry.kind === "thinking" && entry.status === "running" && livePres.inlineElapsedOnRunningThinking) {
+            const elp = document.createElement("span");
+            elp.className = "trace-inline-elapsed";
+            elp.textContent = formatMobileLiveElapsed(it.elapsedMs ?? 40000);
+            btn.appendChild(elp);
+          }
           if (entry.expandable) {
             const chev = document.createElement("span");
             chev.textContent = expandedIds.has(entry.id) ? "▾" : "›";
@@ -932,20 +1164,30 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
         }
         traceBox.appendChild(list);
 
-        // Single unified live footer (matches Track 8 Red Line 3b — zero stacked showTailPlanning duplicate row)
-        const footer = document.createElement("div");
-        footer.className = "trace-footer";
-        if (isLive) {
-          const prefix = timeline.runningToolTitle
-            ? "调用工具中，用时 "
-            : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
-              ? planningLabel.replace(/[…\\.]+$/, "") + " · 用时 "
-              : "深度推演中，用时 ";
-          footer.textContent = prefix + formatMobileLiveElapsed(it.elapsedMs ?? 40000) + " …";
-        } else {
-          footer.textContent = "已完成，共 " + timeline.entries.length + " 步";
+        // Single unified live footer governed by resolveMobileExecLivePresentation (<= 1 spinner & <= 1 thinking row)
+        if (livePres.showFooter) {
+          const footer = document.createElement("div");
+          footer.className = "trace-footer";
+          if (livePres.footerUsesSpinner) {
+            const sp = document.createElement("span");
+            sp.className = "live-spinner";
+            sp.textContent = "◌";
+            footer.appendChild(sp);
+          }
+          const ft = document.createElement("span");
+          if (isLive) {
+            const prefix = timeline.runningToolTitle
+              ? "调用工具中，用时 "
+              : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
+                ? planningLabel.replace(/[…\\.]+$/, "") + " · 用时 "
+                : "深度推演中，用时 ";
+            ft.textContent = prefix + formatMobileLiveElapsed(it.elapsedMs ?? 40000) + " …";
+          } else {
+            ft.textContent = "已完成，共 " + timeline.entries.length + " 步";
+          }
+          footer.appendChild(ft);
+          traceBox.appendChild(footer);
         }
-        traceBox.appendChild(footer);
         row.appendChild(traceBox);
       }
 
@@ -1117,6 +1359,38 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
       );
       return getInvertedOffsetY();
     },
+    attachRunningThinkingAfterToolsTrace(elapsedMs) {
+      items.push({
+        id: "a-think-" + (items.length + 1),
+        role: "assistant",
+        streaming: true,
+        busyLabel: "正在思考…",
+        elapsedMs,
+        traceSteps: [
+          { id: "d1", title: "搜索了「linux.do 前沿快讯」", kind: "search", status: "done", detail: '参数: {\\n  "查询": "前沿快讯"\\n}' },
+          { id: "d2", title: "读取帖子正文", kind: "browser", status: "done", detail: '参数: {\\n  "tags": [\\n    "v1"\\n  ]\\n}' },
+          { id: "d3", title: "对比发布时间", kind: "read", status: "done" },
+          { id: "d4", title: "校验链接可达", kind: "browser", status: "done" },
+          { id: "th_live", title: "思考过程", kind: "thinking", status: "running", detail: "正在综合 4 条帖子提炼要点", content: "正在综合 4 条帖子提炼要点" },
+        ],
+        paragraphs: [],
+      });
+      renderMessages();
+    },
+    startGlideOnly() {
+      const action = resolveJumpToLatestAction(scrollFlow);
+      syncFlowUI(action.nextState);
+      return scrollFlow.scrollingToBottom;
+    },
+    simulateGlideStep(midOffset) {
+      setInvertedOffsetY(midOffset);
+      syncMetricsFromDom();
+      return {
+        jumpVisible: getComputedStyle(jumpBtn).display !== "none",
+        scrollingToBottom: scrollFlow.scrollingToBottom,
+        wouldTeleport: shouldAutoFollowOnContentGrowth(scrollFlow),
+      };
+    },
     clickJumpLatest() {
       jumpBtn.click();
     },
@@ -1146,6 +1420,8 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
       const lastUserRect = lastUser ? lastUser.getBoundingClientRect() : null;
       const traceRowTexts = Array.from(document.querySelectorAll(".trace-row-text")).map((el) => el.textContent || "");
       const traceFooters = Array.from(document.querySelectorAll(".trace-footer")).map((el) => el.textContent || "");
+      const liveSpinnerCount = document.querySelectorAll(".live-spinner").length;
+      const inlineElapsedTexts = Array.from(document.querySelectorAll(".trace-inline-elapsed")).map((el) => el.textContent || "");
       const expandedFull = Array.from(document.querySelectorAll(".trace-full")).map((el) => ({
         id: el.getAttribute("data-trace-full"),
         text: el.textContent || "",
@@ -1167,6 +1443,8 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
         jumpVisible: getComputedStyle(jumpBtn).display !== "none",
         traceRowTexts,
         traceFooters,
+        liveSpinnerCount,
+        inlineElapsedTexts,
         expandedFull,
       };
     },
@@ -1381,6 +1659,8 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
         jumpVisible: boolean;
         traceRowTexts: string[];
         traceFooters: string[];
+        liveSpinnerCount: number;
+        inlineElapsedTexts: string[];
         expandedFull: Array<{ id: string | null; text: string }>;
       }
 
@@ -1407,10 +1687,24 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
         assert.equal(rowText.includes('{"'), false, `compact tool row leaked raw JSON: ${rowText}`);
       }
       assert.equal(shortSnap.traceFooters.length, 1, "must render exactly ONE unified live footer (no stacked double thinking lines)");
-      assert.equal(shortSnap.traceFooters[0], "正在汇总结果 · 用时 40s …");
+      assert.equal(shortSnap.traceFooters[0], "◌正在汇总结果 · 用时 40s …");
+      assert.equal(shortSnap.liveSpinnerCount, 1, "must render strictly 1 live spinner");
       await snap("mobile-natural-flow-short-light.png");
 
-      // Tap first tool row -> verifies expandable fullText still reveals full params/result on demand
+      // [P1-2 & P1-3] Reasoning model: 4 done tools (with multiline pretty JSON) + 1 running thinking -> strictly 1 spinner & 0 duplicate footer!
+      await evalVal(`window.__harness.resetThread(1, false); window.__harness.sendPrompt("汇总最新进展"); window.__harness.attachRunningThinkingAfterToolsTrace(40000);`);
+      const runningThinkSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(runningThinkSnap.liveSpinnerCount, 1, "4 done tools + 1 running thinking must render strictly 1 spinner (zero dual spinners)");
+      assert.equal(runningThinkSnap.traceFooters.length, 0, "must hide redundant bottom 深度推演中 footer when active thinking row is live");
+      assert.deepEqual(runningThinkSnap.inlineElapsedTexts, ["40s"], "elapsed time must render inline on active thinking row");
+      for (const rowText of runningThinkSnap.traceRowTexts) {
+        assert.equal(rowText.includes('"查询"'), false);
+        assert.equal(rowText.includes('"v1"'), false);
+        assert.equal(rowText.includes("}"), false);
+      }
+
+      // Re-stage short IMG_0377 trace and tap first tool row -> verifies expandable fullText still reveals full params/result on demand
+      await evalVal(`window.__harness.resetThread(1, true); window.__harness.sendPrompt("帮我查一下 linux.do 今天的前沿快讯"); window.__harness.attachLiveImg0377Trace("正在汇总结果…", 40000);`);
       await evalVal(`window.__harness.clickTraceRow("s1")`);
       const expandedSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
       assert.equal(expandedSnap.expandedFull.length, 1);
@@ -1458,6 +1752,17 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
           rowTopNow !== null && Math.abs(rowTopNow - readingAnchor.top) <= 1,
           `chunk ${i}: visible historical row ${readingAnchor.id} drifted from ${readingAnchor.top} to ${rowTopNow}`,
         );
+      }
+
+      // [P1-1] Simulate animated glide back from 560 -> 400 -> 120 -> 0 with mid-glide content growth: 0 flicker, 0 teleport!
+      assert.equal(await evalVal<boolean>("window.__harness.startGlideOnly()"), true);
+      for (const midOffset of [400, 120]) {
+        const glideStep = await evalVal<{ jumpVisible: boolean; scrollingToBottom: boolean; wouldTeleport: boolean }>(
+          `window.__harness.simulateGlideStep(${midOffset})`,
+        );
+        assert.equal(glideStep.scrollingToBottom, true);
+        assert.equal(glideStep.jumpVisible, false, `mid-glide ${midOffset}: 到最新 capsule must NOT flicker`);
+        assert.equal(glideStep.wouldTeleport, false, `mid-glide ${midOffset}: content growth must NOT abort smooth glide`);
       }
 
       // Click floating 「到最新」 capsule -> glides back to bottom and hides capsule

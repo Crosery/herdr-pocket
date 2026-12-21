@@ -10,11 +10,16 @@
  *   white void or pushing the user's own message off the top of the screen).
  * - Historical messages remain immediately visible above the active turn.
  * - Any manual user drag (`reduceChatScrollBeginDrag`) immediately yields auto-follow
- *   (`stickToBottom = false`, `dragging = true`) so incoming stream chunks NEVER hijack
- *   scroll position while reading older history.
+ *   (`stickToBottom = false`, `dragging = true`, `scrollingToBottom = false`) so incoming
+ *   stream chunks NEVER hijack scroll position while reading older history.
  * - Scrolling away from the newest bottom edge surfaces a lightweight floating 「到最新」
  *   capsule button once content overflows and offset crosses
  *   `MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX`.
+ * - Animated return glides (`resolveJumpToLatestAction` / away `resolveSendScrollAction`)
+ *   set `scrollingToBottom = true` until arrival within
+ *   `MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX` (or user touch cancellation), preventing
+ *   mid-glide 「到最新」 capsule flicker and preventing `onContentSizeChange` from aborting
+ *   the smooth glide with an abrupt `animated: false` jump.
  * - Sending a new message while already at bottom needs zero scroll jump (the inverted list
  *   naturally reveals the new row at offset 0); sending while scrolled up in history smoothly
  *   scrolls back to offset 0 (`animated: true`).
@@ -49,11 +54,18 @@ export interface MobileChatScrollFlowState {
   readonly stickToBottom: boolean;
   /** True while the user's finger or momentum fling owns scroll position. */
   readonly dragging: boolean;
+  /**
+   * True while a programmatic `scrollToOffset({ offset: 0, animated: true })` glide
+   * (from 「到最新」 or sending while scrolled up) is in flight toward offset 0.
+   * Suppresses mid-glide 「到最新」 flicker and prevents content-growth callbacks from
+   * interrupting the smooth animation with an abrupt `animated: false` teleport.
+   */
+  readonly scrollingToBottom: boolean;
   /** Latest measured inverted scroll offset (`0` = newest visual bottom). */
   readonly scrollOffsetY: number;
   /** Latest measured scrollable content height (px). */
   readonly contentHeight: number;
-  /** Latest measured viewport height (px). */
+  /** Latest measured positive viewport height (px); non-positive hidden layouts are ignored. */
   readonly viewportHeight: number;
   /** True when the lightweight floating 「到最新」 capsule button should be shown. */
   readonly showJumpToLatest: boolean;
@@ -96,6 +108,11 @@ function sanitizeNonNegativePx(value: number | undefined, fallback = 0): number 
   return value > 0 ? value : 0;
 }
 
+function sanitizePositiveViewportPx(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return value;
+}
+
 function computeShowJumpToLatest(
   offsetY: number,
   contentHeight: number,
@@ -116,6 +133,7 @@ export function createChatScrollFlowState(): MobileChatScrollFlowState {
   return {
     stickToBottom: true,
     dragging: false,
+    scrollingToBottom: false,
     scrollOffsetY: 0,
     contentHeight: 0,
     viewportHeight: 0,
@@ -124,23 +142,41 @@ export function createChatScrollFlowState(): MobileChatScrollFlowState {
 }
 
 /**
- * Immediately yields auto-follow ownership the instant the user starts dragging the list
- * so streaming replies never pull scroll position away from the user's finger.
+ * Immediately yields auto-follow and cancels any in-flight programmatic glide the instant
+ * the user starts dragging the list so streaming replies never pull scroll away from touch.
  */
 export function reduceChatScrollBeginDrag(
   state: MobileChatScrollFlowState,
 ): MobileChatScrollFlowState {
-  if (!state.stickToBottom && state.dragging) return state;
+  if (!state.stickToBottom && state.dragging && !state.scrollingToBottom) return state;
   return {
     ...state,
     stickToBottom: false,
     dragging: true,
+    scrollingToBottom: false,
+  };
+}
+
+/**
+ * Clears transient gesture/glide flags when the chat tab becomes hidden (`display: "none"`
+ * or tab blur) so an interrupted drag can never leave `dragging: true` stranded on return.
+ */
+export function reduceChatVisibilityHidden(
+  state: MobileChatScrollFlowState,
+): MobileChatScrollFlowState {
+  if (!state.dragging && !state.scrollingToBottom) return state;
+  return {
+    ...state,
+    dragging: false,
+    scrollingToBottom: false,
   };
 }
 
 /**
  * Updates scroll offset and viewport/content dimensions from real scroll or layout events.
- * Re-engages `stickToBottom` only when the user scrolls back within the bottom threshold.
+ * - Ignores non-positive `viewportHeight` (e.g. `height: 0` when hidden with `display: "none"`).
+ * - While `scrollingToBottom` is active, keeps `showJumpToLatest = false` until arriving
+ *   within `MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX`, at which point `scrollingToBottom` clears.
  */
 export function reduceChatScrollMetrics(
   state: MobileChatScrollFlowState,
@@ -154,17 +190,26 @@ export function reduceChatScrollMetrics(
   const viewportHeight =
     input.viewportHeight === undefined
       ? state.viewportHeight
-      : sanitizeNonNegativePx(input.viewportHeight, state.viewportHeight);
+      : sanitizePositiveViewportPx(input.viewportHeight, state.viewportHeight);
 
   const atBottom = offsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
-  const stickToBottom = state.dragging ? atBottom : atBottom ? true : state.stickToBottom;
-  const showJumpToLatest = !atBottom && computeShowJumpToLatest(offsetY, contentHeight, viewportHeight);
+  const scrollingToBottom = state.scrollingToBottom && !atBottom;
+  const stickToBottom = scrollingToBottom
+    ? true
+    : state.dragging
+      ? atBottom
+      : atBottom
+        ? true
+        : state.stickToBottom;
+  const showJumpToLatest =
+    !scrollingToBottom && !atBottom && computeShowJumpToLatest(offsetY, contentHeight, viewportHeight);
 
   if (
     state.scrollOffsetY === offsetY &&
     state.contentHeight === contentHeight &&
     state.viewportHeight === viewportHeight &&
     state.stickToBottom === stickToBottom &&
+    state.scrollingToBottom === scrollingToBottom &&
     state.showJumpToLatest === showJumpToLatest
   ) {
     return state;
@@ -175,6 +220,7 @@ export function reduceChatScrollMetrics(
     contentHeight,
     viewportHeight,
     stickToBottom,
+    scrollingToBottom,
     showJumpToLatest,
   };
 }
@@ -185,16 +231,17 @@ export function reduceChatScrollMetrics(
 export function reduceChatMomentumBegin(
   state: MobileChatScrollFlowState,
 ): MobileChatScrollFlowState {
-  if (state.dragging) return state;
+  if (state.dragging && !state.scrollingToBottom) return state;
   return {
     ...state,
     dragging: true,
+    scrollingToBottom: false,
   };
 }
 
 /**
- * Finalizes a user drag or momentum fling, releasing `dragging` while preserving
- * `stickToBottom = (scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX)`.
+ * Finalizes a user drag or momentum fling, releasing `dragging` and any finished glide
+ * while preserving `stickToBottom = (scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX)`.
  */
 export function reduceChatScrollEndDrag(
   state: MobileChatScrollFlowState,
@@ -207,6 +254,7 @@ export function reduceChatScrollEndDrag(
     computeShowJumpToLatest(updated.scrollOffsetY, updated.contentHeight, updated.viewportHeight);
   if (
     !updated.dragging &&
+    !updated.scrollingToBottom &&
     updated.stickToBottom === atBottom &&
     updated.showJumpToLatest === showJumpToLatest
   ) {
@@ -215,6 +263,7 @@ export function reduceChatScrollEndDrag(
   return {
     ...updated,
     dragging: false,
+    scrollingToBottom: false,
     stickToBottom: atBottom,
     showJumpToLatest,
   };
@@ -222,43 +271,50 @@ export function reduceChatScrollEndDrag(
 
 /**
  * Determines whether sending a new message should gently scroll to the newest bottom edge:
- * - Already at bottom (`stickToBottom && scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX`):
+ * - Already at bottom (`stickToBottom && !scrollingToBottom && scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX`):
  *   returns `shouldScrollToBottom: false` so the inverted list reveals the new turn with 0 jump.
  * - Scrolled away reading older history:
- *   returns `shouldScrollToBottom: true, animated: true` to glide smoothly back to offset 0.
+ *   returns `shouldScrollToBottom: true, animated: true` and sets `scrollingToBottom: true`
+ *   so mid-glide scroll events never flicker 「到最新」 or trigger an abrupt teleport.
  */
 export function resolveSendScrollAction(
   state: MobileChatScrollFlowState,
 ): ChatSendScrollAction {
   const alreadyAtBottom =
-    state.stickToBottom && state.scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+    state.stickToBottom &&
+    !state.scrollingToBottom &&
+    state.scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+  const shouldScrollToBottom = !alreadyAtBottom;
+  const needsAnimatedGlide =
+    shouldScrollToBottom && state.scrollOffsetY > MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
   const nextState: MobileChatScrollFlowState = {
     ...state,
     stickToBottom: true,
     dragging: false,
-    scrollOffsetY: alreadyAtBottom ? state.scrollOffsetY : 0,
+    scrollingToBottom: needsAnimatedGlide,
     showJumpToLatest: false,
   };
   return {
     nextState,
-    shouldScrollToBottom: !alreadyAtBottom,
-    animated: !alreadyAtBottom,
+    shouldScrollToBottom,
+    animated: shouldScrollToBottom,
   };
 }
 
 /**
- * Resolves tapping the floating 「到最新」 capsule button: re-engages bottom auto-follow
- * and smoothly returns to inverted offset 0 (`animated: true`).
+ * Resolves tapping the floating 「到最新」 capsule button: re-engages bottom auto-follow,
+ * arms `scrollingToBottom` during the smooth glide, and returns to inverted offset 0 (`animated: true`).
  */
 export function resolveJumpToLatestAction(
   state: MobileChatScrollFlowState,
 ): ChatJumpToLatestAction {
+  const needsAnimatedGlide = state.scrollOffsetY > MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
   return {
     nextState: {
       ...state,
       stickToBottom: true,
       dragging: false,
-      scrollOffsetY: 0,
+      scrollingToBottom: needsAnimatedGlide,
       showJumpToLatest: false,
     },
     offset: 0,
@@ -267,12 +323,18 @@ export function resolveJumpToLatestAction(
 }
 
 /**
- * Returns true ONLY when content grew while the user is stuck to bottom (`stickToBottom`),
- * NOT dragging, and slightly displaced from inverted offset 0 (`scrollOffsetY > 0`).
- * At offset 0, inverted lists naturally grow upward without any programmatic scroll call.
+ * Returns true ONLY for small sub-threshold micro-displacements (`0 < scrollOffsetY <= 48px`)
+ * when genuinely stuck to bottom (`stickToBottom`), NOT dragging, and NOT mid-glide
+ * (`!scrollingToBottom`). Never teleports across hundreds of pixels or aborts an animated glide.
  */
 export function shouldAutoFollowOnContentGrowth(state: MobileChatScrollFlowState): boolean {
-  return state.stickToBottom && !state.dragging && state.scrollOffsetY > 0;
+  return (
+    state.stickToBottom &&
+    !state.dragging &&
+    !state.scrollingToBottom &&
+    state.scrollOffsetY > 0 &&
+    state.scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX
+  );
 }
 
 /**
