@@ -24,7 +24,7 @@ import {
   normalizePairingCandidate,
   splitFeishuReplyChunks,
 } from "./feishuBridge.ts";
-import { pinHttpsHost } from "./socialProvision.ts";
+import { pinHttpsOriginOnly } from "./socialProvision.ts";
 
 // ---------------------------------------------------------------------------
 // Documented Named Constants
@@ -54,6 +54,7 @@ const WECHAT_MAX_CONCURRENT_INBOUND = 8;
 const WECHAT_MAX_QUEUED_INBOUND = 64;
 const WECHAT_MAX_REPLY_CHARS = 2_000;
 const WECHAT_NOTICE_COOLDOWN_MS = 60 * 60_000;
+const WECHAT_MAX_NOTICE_COOLDOWNS = 1_024;
 const WECHAT_MAX_CONTEXT_TOKENS = 512;
 
 export function normalizeWechatBaseUrl(raw: string | undefined, allowOverride = false): string {
@@ -62,9 +63,9 @@ export function normalizeWechatBaseUrl(raw: string | undefined, allowOverride = 
   if (allowOverride) {
     return trimmed.replace(/\/+$/, "");
   }
-  const verified = pinHttpsHost(trimmed, WECHAT_ALLOWED_HOSTS, { allowSubdomains: true });
+  const verified = pinHttpsOriginOnly(trimmed, WECHAT_ALLOWED_HOSTS, { allowSubdomains: true });
   if (!verified) {
-    throw new Error("微信 iLink 服务地址不在官方域名白名单内");
+    throw new Error("微信 iLink 服务地址必须在官方 HTTPS 域名白名单内且不可携带额外路径或查询参数");
   }
   return verified.replace(/\/+$/, "");
 }
@@ -138,6 +139,7 @@ export interface WechatBridgeDeps {
   longPollTimeoutMs?: number;
   probeTimeoutMs?: number;
   reconnectBaseMs?: number;
+  expiredRetryDelayMs?: number;
   now?: () => number;
 }
 
@@ -201,7 +203,6 @@ export class WechatBridgeManager {
       if (!this.isWechatConnector(conn) || !conn.enabled) continue;
       const secret = this.getWechatSecret(conn.id);
       if (!secret || !secret.botToken) continue;
-      activeIds.add(conn.id);
 
       let resolvedBase: string;
       try {
@@ -209,8 +210,10 @@ export class WechatBridgeManager {
           ? normalizeWechatBaseUrl(this.deps.baseUrlOverride, true)
           : normalizeWechatBaseUrl(secret.baseUrl, false);
       } catch {
+        // Invalid/corrupted URL: omit from activeIds so any stale worker is stopped below.
         continue;
       }
+      activeIds.add(conn.id);
       const fp = `${resolvedBase}:${secret.botToken}:${secret.ownerIlinkId ?? ""}`;
       const existing = this.runtimes.get(conn.id);
       if (existing && existing.secretFingerprint === fp) {
@@ -257,9 +260,12 @@ export class WechatBridgeManager {
   enrichConnector(conn: AssistantConnectorConfig): AssistantConnectorConfig {
     if (!this.isWechatConnector(conn)) return conn;
     const secret = this.getWechatSecret(conn.id);
+    // Any WeChat IM connector (including beta.1 legacy QR records with ilinkai/weixin endpoints
+    // or role==="im" without a custom third-party webhook URL) is managed by this bridge.
     const isIlinkConnector =
       Boolean(secret) ||
-      Boolean(conn.endpoint && /ilinkai\.weixin\.qq\.com|weixin\.qq\.com/i.test(conn.endpoint));
+      Boolean(conn.endpoint && /ilinkai\.weixin\.qq\.com|weixin\.qq\.com/i.test(conn.endpoint)) ||
+      (conn.role === "im" && !conn.endpoint);
     if (!isIlinkConnector) return conn;
 
     const rt = this.runtimes.get(conn.id);
@@ -401,17 +407,30 @@ export class WechatBridgeManager {
     }
   }
 
+  lastProactiveError?: string;
+
   async sendProactiveToOwners(text: string): Promise<number> {
     const clean = text.trim();
-    if (!clean) return 0;
+    this.lastProactiveError = undefined;
+    if (!clean) {
+      this.lastProactiveError = "empty_text";
+      return 0;
+    }
     let sent = 0;
     for (const rt of this.runtimes.values()) {
       if (!rt.secret.ownerIlinkId || rt.pollState === "expired" || rt.pollState === "failed") continue;
       const ctx = rt.peerContextTokens.get(rt.secret.ownerIlinkId) ?? rt.secret.lastContextToken ?? "";
       const res = await this.sendTextChunks(rt, rt.secret.ownerIlinkId, clean, ctx);
       if (res.ok) sent += 1;
+      else if (res.error) this.lastProactiveError = res.error;
     }
+    if (sent > 0) this.lastProactiveError = undefined;
     return sent;
+  }
+
+  async sendProactiveToOwnersDetailed(text: string): Promise<{ sent: number; error?: string }> {
+    const sent = await this.sendProactiveToOwners(text);
+    return sent > 0 ? { sent } : { sent: 0, ...(this.lastProactiveError ? { error: this.lastProactiveError } : {}) };
   }
 
   async sendOutbound(opts: {
@@ -489,12 +508,16 @@ export class WechatBridgeManager {
           };
         }
         if (!res.ok || (errcode !== undefined && errcode !== 0) || (ret !== undefined && ret !== 0)) {
+          const rawReason = String(body?.errmsg || errcode || ret || `HTTP ${res.status}`);
+          const error = !contextToken.trim()
+            ? `尚未收到你在微信发给机器人的首条私聊（缺少会话 context_token，上游返回：${rawReason}），请先在微信给机器人发一句任意消息，随后即可随时主动推送`
+            : rawReason;
           return {
             ok: false,
             sentChunks,
             totalChunks: chunks.length,
             ...(firstClientId ? { externalMessageId: firstClientId } : {}),
-            error: String(body?.errmsg || errcode || ret || `HTTP ${res.status}`),
+            error,
           };
         }
         if (i === 0) firstClientId = clientId;
@@ -599,8 +622,12 @@ export class WechatBridgeManager {
           rt.pollState = "connected";
           rt.pollError = undefined;
           backoff = baseBackoff;
-          if (typeof body?.get_updates_buf === "string" && body.get_updates_buf) {
+          if (typeof body?.get_updates_buf === "string" && body.get_updates_buf && body.get_updates_buf !== rt.updatesBuf) {
             rt.updatesBuf = body.get_updates_buf;
+            rt.secret.updatesBuf = body.get_updates_buf;
+            if ((body.msgs?.length ?? 0) > 0) {
+              this.deps.saveSecret(rt.connectorId, rt.secret, "wechat-cursor");
+            }
           }
           if (becameConnected) {
             this.deps.onStateChanged?.();
@@ -619,7 +646,8 @@ export class WechatBridgeManager {
           rt.pollError = "微信登录态已过期（-14），请重新扫码接入";
           this.deps.onStateChanged?.();
           this.deps.onEvent?.("warn", "wechat session expired (-14)", { connectorId: rt.connectorId });
-          const cont = await this.waitRetry(rt, gen, Math.min(WECHAT_EXPIRED_RETRY_DELAY_MS, Math.max(baseBackoff * 4, baseBackoff)));
+          const expiredDelay = this.deps.expiredRetryDelayMs ?? WECHAT_EXPIRED_RETRY_DELAY_MS;
+          const cont = await this.waitRetry(rt, gen, expiredDelay);
           if (!cont) return;
           continue;
         }
@@ -694,6 +722,7 @@ export class WechatBridgeManager {
       if (rt.pairingCode && normalizePairingCandidate(text) === rt.pairingCode) {
         rt.secret.ownerIlinkId = fromUserId;
         if (ctxTok) rt.secret.lastContextToken = ctxTok;
+        if (rt.updatesBuf) rt.secret.updatesBuf = rt.updatesBuf;
         rt.secretFingerprint = `${rt.baseUrl}:${rt.secret.botToken}:${fromUserId}`;
         rt.pairingCode = undefined;
         rt.lastInboundAt = this.now();
@@ -735,6 +764,7 @@ export class WechatBridgeManager {
 
     if (fromUserId === rt.secret.ownerIlinkId && ctxTok && ctxTok !== rt.secret.lastContextToken) {
       rt.secret.lastContextToken = ctxTok;
+      if (rt.updatesBuf) rt.secret.updatesBuf = rt.updatesBuf;
       this.deps.saveSecret(rt.connectorId, rt.secret, "wechat-context");
     }
 
@@ -767,7 +797,13 @@ export class WechatBridgeManager {
     const now = this.now();
     const prev = this.noticeCooldowns.get(key) ?? 0;
     if (now - prev < WECHAT_NOTICE_COOLDOWN_MS) return;
+    this.noticeCooldowns.delete(key);
     this.noticeCooldowns.set(key, now);
+    while (this.noticeCooldowns.size > WECHAT_MAX_NOTICE_COOLDOWNS) {
+      const oldest = this.noticeCooldowns.keys().next().value;
+      if (oldest) this.noticeCooldowns.delete(oldest);
+      else break;
+    }
     await this.sendTextChunks(rt, toUserId, text, contextToken).catch(() => {});
   }
 
@@ -814,6 +850,10 @@ export class WechatBridgeManager {
             "现在同时处理的消息太多了，稍等几秒再发给我试试。",
             turn.contextToken,
           ).catch(() => {});
+          return;
+        }
+        if (this.closed) {
+          this.releaseSlot();
           return;
         }
         try {

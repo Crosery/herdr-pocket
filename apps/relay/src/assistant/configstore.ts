@@ -815,6 +815,7 @@ export class ConfigStore {
     const now = Date.now();
     if (change.reset) {
       this.store.putSetting(CONFIG_KEY, { rev: s.rev + 1, providers: {}, updatedAt: now, updatedBy: by } satisfies Saved);
+      this.pruneConnectorSecrets(new Set());
       return "went back to the server's settings";
     }
     const next: Saved = structuredClone(s);

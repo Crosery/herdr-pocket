@@ -474,25 +474,31 @@ describe("Track 7 Real Chrome Acceptance: 5-IM Official QR UI, Live Badges, Manu
         await cdp.waitFor(`document.querySelector('[data-testid="social-platform-list"]') !== null`);
       }
 
-      // 3. Seed live status badges across platforms (长轮询在线 / 已过期需重扫 / 长连接在线 / 待认主)
+      // 3. Seed all 5 live status states across platforms (expired / needs_pairing / failed / connected+ownerPaired / needs_credentials)
       await cdp.evalJson(`window.__socialHarness.seedConnectors([
         { id: "c_wx", kind: "wechat", role: "im", label: "微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "expired", liveError: "微信登录态已过期（-14），请重新扫码接入", ownerPaired: true },
         { id: "c_qq", kind: "qq", role: "im", label: "QQ", enabled: true, endpoint: "qq://bot/102998877", liveState: "needs_pairing", ownerPaired: false, pairingCode: "HP-QQ4299" },
-        { id: "c_fs", kind: "feishu", role: "im", label: "飞书", enabled: true, endpoint: "feishu://feishu/cli_1", liveState: "connected", ownerPaired: true, botName: "小羊助理" }
+        { id: "c_fs", kind: "feishu", role: "im", label: "飞书", enabled: true, endpoint: "feishu://feishu/cli_1", liveState: "connected", ownerPaired: true, botName: "小羊助理" },
+        { id: "c_wc", kind: "wecom", role: "im", label: "企业微信", enabled: true, endpoint: "wecom://bot/wc1", liveState: "failed", liveError: "企业微信密钥已失效，请重新扫码接入" },
+        { id: "c_wx_ok", kind: "wechat", role: "im", label: "微信主号", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "connected", ownerPaired: true }
       ])`);
 
-      // Verify overview list displays live badges
+      // Verify overview list displays all live badges including connected+ownerPaired & failed rescan CTA
       const overviewText = await cdp.evalJson<string>(`document.body.innerText`);
       assert.match(overviewText, /已过期需重扫/);
       assert.match(overviewText, /待认主/);
-      assert.match(overviewText, /长连接在线/);
+      assert.match(overviewText, /长连接在线 · 已认主/);
+      assert.match(overviewText, /长轮询在线 · 已认主/);
+      assert.match(overviewText, /连接异常/);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-overview-rescan-wecom"]') !== null`);
 
-      // Open QQ detail -> verify pairing box + badge
+      // Open QQ detail -> verify pairing box + copy button + badge
       await cdp.evalJson(`document.querySelector('[data-testid="social-platform-qq"]')?.click()`);
       await cdp.waitFor(`document.querySelector('[data-testid="social-pairing-box"]') !== null`);
       const qqDetailText = await cdp.evalJson<string>(`document.querySelector('[data-testid="social-platform-detail"]').innerText`);
       assert.match(qqDetailText, /HP-QQ4299/);
       assert.match(qqDetailText, /待认主/);
+      assert.match(qqDetailText, /复制/);
 
       // Check Light & Dark themes across wide (1280x800) and narrow (420x780) viewports: 0 clip & 0 occlusion
       for (const theme of ["light", "dark"] as const) {
@@ -533,6 +539,24 @@ describe("Track 7 Real Chrome Acceptance: 5-IM Official QR UI, Live Badges, Manu
       await cdp.waitFor(`document.querySelector('[data-testid="social-platform-wechat"]') !== null`);
       await cdp.evalJson(`document.querySelector('[data-testid="social-platform-wechat"]')?.click()`);
       await cdp.waitFor(`document.querySelector('[data-testid="social-rescan-expired-btn"]') !== null`);
+
+      // 4. #502 Legacy beta.1 WeChat upgrade guard: needs_credentials & undefined liveState NEVER show green "已启用"
+      await cdp.evalJson(`document.querySelector('[data-testid="social-detail-back"]')?.click()`);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-platform-list"]') !== null`);
+      await cdp.evalJson(`window.__socialHarness.seedConnectors([
+        { id: "c_wx_legacy", kind: "wechat", role: "im", label: "旧微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "needs_credentials", liveError: "尚未保存微信机器人凭证，请重新扫码接入。" },
+        { id: "c_wx_nolive", kind: "wechat", role: "im", label: "无状态微信", enabled: true }
+      ])`);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-overview-rescan-wechat"]') !== null`);
+      const legacyOverview = await cdp.evalJson<string>(`document.body.innerText`);
+      assert.match(legacyOverview, /需补全密钥/);
+      assert.match(legacyOverview, /待重扫接入/);
+      assert.match(legacyOverview, /重新扫码接入/);
+      assert.equal(legacyOverview.includes("已启用"), false, "legacy unsealed WeChat must NEVER render green 已启用");
+
+      // Enter WeChat detail -> rescan CTA is directly clickable
+      await cdp.evalJson(`document.querySelector('[data-testid="social-overview-rescan-wechat"]')?.click()`);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-rescan-btn"]') !== null`);
 
       assert.deepEqual(cdp.pageErrors, [], `Zero uncaught page errors: ${cdp.pageErrors.join("; ")}`);
       assert.deepEqual(cdp.consoleErrors, [], `Zero console errors: ${cdp.consoleErrors.join("; ")}`);

@@ -76,6 +76,9 @@ export class ConnectorTester {
     if (/^(?:feishu|qq|wecom|dingtalk):\/\//i.test(target)) {
       return result(false, "尚未保存该平台机器人密钥，请通过扫码接入或手动填写完整凭证后再测试连通性");
     }
+    if (kind === "wechat" && /^https?:\/\/(?:[a-z0-9-]+\.)?(?:ilinkai\.weixin\.qq\.com|weixin\.qq\.com)(?:\/|$)/i.test(target)) {
+      return result(false, "尚未保存微信机器人凭证，请通过扫码接入或手动填写完整凭证后再测试连通性");
+    }
     if (this.active >= MAX_ACTIVE_PROBES) return result(false, "检测请求较多，请稍后再试");
     const controller = new AbortController();
     let timer: NodeJS.Timeout;

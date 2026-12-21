@@ -35,14 +35,19 @@ const DINGTALK_ROBOT_TOPIC = "/v1.0/im/bot/messages/get";
 const DINGTALK_STREAM_UA = "herdr-pocket-dingtalk-stream/1.0";
 const DINGTALK_API_TIMEOUT_MS = 12_000;
 const DINGTALK_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DINGTALK_WS_PING_INTERVAL_MS = 30_000;
+const DINGTALK_LIVENESS_TIMEOUT_MS = 90_000;
 const DINGTALK_DEFAULT_RECONNECT_BASE_MS = 3_000;
 const DINGTALK_MAX_RECONNECT_DELAY_MS = 60_000;
 const DINGTALK_BACKOFF_JITTER_CAP_MS = 1_500;
+const DINGTALK_MAX_BACKOFF_EXP = 5;
+const DINGTALK_SUSTAINED_HEALTHY_MS = 10_000;
 const DINGTALK_MAX_SEEN_MESSAGES = 4_096;
 const DINGTALK_MAX_CONCURRENT_INBOUND = 8;
 const DINGTALK_MAX_QUEUED_INBOUND = 64;
 const DINGTALK_MAX_REPLY_CHARS = 3_500;
 const DINGTALK_NOTICE_COOLDOWN_MS = 60 * 60_000;
+const DINGTALK_MAX_NOTICE_COOLDOWNS = 1_024;
 const DINGTALK_MAX_WEBHOOK_CACHE = 512;
 
 export interface DingtalkStreamFrame {
@@ -100,6 +105,9 @@ export interface DingtalkBridgeDeps {
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   apiBaseOverride?: string;
   allowLocalTestWebhook?: boolean;
+  allowTestStreamUrl?: boolean;
+  pingIntervalMs?: number;
+  livenessTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocket;
   reconnectBaseMs?: number;
@@ -121,7 +129,11 @@ interface ManagedDingtalkRuntime {
   wsError?: string;
   pairingCode?: string;
   generation: number;
+  reconnectAttempt: number;
+  pingTimer: ReturnType<typeof setTimeout> | null;
+  livenessTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
+  healthyResetTimer: ReturnType<typeof setTimeout> | null;
   sessionWebhooks: Map<string, StoredSessionWebhook>;
   ownerConversationId?: string;
   lastInboundAt?: number;
@@ -197,12 +209,16 @@ export class DingtalkBridgeManager {
     this.chatQueues.clear();
   }
 
+  private clearTimers(rt: ManagedDingtalkRuntime): void {
+    if (rt.pingTimer) { clearTimeout(rt.pingTimer); rt.pingTimer = null; }
+    if (rt.livenessTimer) { clearTimeout(rt.livenessTimer); rt.livenessTimer = null; }
+    if (rt.reconnectTimer) { clearTimeout(rt.reconnectTimer); rt.reconnectTimer = null; }
+    if (rt.healthyResetTimer) { clearTimeout(rt.healthyResetTimer); rt.healthyResetTimer = null; }
+  }
+
   private stopRuntime(rt: ManagedDingtalkRuntime): void {
     rt.generation += 1;
-    if (rt.reconnectTimer) {
-      clearTimeout(rt.reconnectTimer);
-      rt.reconnectTimer = null;
-    }
+    this.clearTimers(rt);
     const ws = rt.ws;
     rt.ws = null;
     if (ws) {
@@ -374,10 +390,20 @@ export class DingtalkBridgeManager {
         };
       }
       const target = new URL(endpoint);
-      if (!this.deps.apiBaseOverride && !this.deps.fetchImpl) {
-        const host = target.hostname.toLowerCase().replace(/\.$/, "");
+      const allowTestUrl = this.deps.allowTestStreamUrl === true || Boolean(this.deps.apiBaseOverride);
+      const host = target.hostname.toLowerCase().replace(/\.$/, "");
+      const isLoopback = host === "127.0.0.1" || host === "localhost";
+      if (allowTestUrl && isLoopback && (target.protocol === "ws:" || target.protocol === "wss:") && !target.username && !target.password) {
+        // Explicit test loopback override allowed.
+      } else {
         const trusted = host === "dingtalk.com" || host.endsWith(".dingtalk.com");
-        if (target.protocol !== "wss:" || !trusted || target.username || target.password) {
+        if (
+          target.protocol !== "wss:" ||
+          (target.port !== "" && target.port !== "443") ||
+          !trusted ||
+          target.username ||
+          target.password
+        ) {
           return { ok: false, error: "钉钉 Stream 网关地址不在官方域名白名单内" };
         }
       }
@@ -477,6 +503,11 @@ export class DingtalkBridgeManager {
       return this.postSessionWebhook(rt, cachedHook.url, clean);
     }
 
+    // Never silently misroute a group reply into a 1:1 owner DM when the group webhook is missing/expired.
+    if (opts.chatType === "group") {
+      return { ok: false, sentChunks: 0, totalChunks: 0, error: "dingtalk_group_webhook_unavailable" };
+    }
+
     // Fallback to proactive 1:1 robot API if ownerStaffId is paired.
     if (rt.secret.ownerStaffId) {
       const tokenRes = await this.fetchAccessToken(rt.secret.clientId, rt.secret.clientSecret);
@@ -530,7 +561,11 @@ export class DingtalkBridgeManager {
       wsState: "connecting",
       pairingCode: secret.ownerStaffId ? undefined : generatePairingCode(),
       generation: 1,
+      reconnectAttempt: 0,
+      pingTimer: null,
+      livenessTimer: null,
       reconnectTimer: null,
+      healthyResetTimer: null,
       sessionWebhooks: new Map(),
     };
     this.runtimes.set(connectorId, rt);
@@ -553,7 +588,7 @@ export class DingtalkBridgeManager {
   }
 
   private async connectLoop(rt: ManagedDingtalkRuntime, gen: number, initial: boolean): Promise<void> {
-    if (rt.reconnectTimer) { clearTimeout(rt.reconnectTimer); rt.reconnectTimer = null; }
+    this.clearTimers(rt);
     const oldWs = rt.ws;
     rt.ws = null;
     if (oldWs) {
@@ -566,16 +601,18 @@ export class DingtalkBridgeManager {
     this.deps.onStateChanged?.();
 
     const base = this.deps.reconnectBaseMs ?? DINGTALK_DEFAULT_RECONNECT_BASE_MS;
-    let attempt = 0;
+    let waitFirst = !initial;
 
     while (!this.closed && rt.generation === gen && this.runtimes.get(rt.connectorId) === rt) {
-      if (attempt > 0) {
-        const exp = Math.min(DINGTALK_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, Math.min(attempt - 1, 4)));
+      if (waitFirst) {
+        const expPower = Math.min(rt.reconnectAttempt, DINGTALK_MAX_BACKOFF_EXP);
+        const exp = Math.min(DINGTALK_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, expPower));
         const jitter = Math.floor(Math.random() * Math.min(exp, DINGTALK_BACKOFF_JITTER_CAP_MS));
+        rt.reconnectAttempt = Math.min(rt.reconnectAttempt + 1, DINGTALK_MAX_BACKOFF_EXP);
         const ok = await this.waitReconnect(rt, gen, exp + jitter);
         if (!ok) return;
       }
-      attempt += 1;
+      waitFirst = true;
 
       const ep = await this.openStreamConnection(rt.secret);
       if (this.closed || rt.generation !== gen) return;
@@ -636,7 +673,16 @@ export class DingtalkBridgeManager {
         rt.ws = ws;
         rt.wsState = "connected";
         rt.wsError = undefined;
+        if (rt.healthyResetTimer) clearTimeout(rt.healthyResetTimer);
+        rt.healthyResetTimer = setTimeout(() => {
+          if (!this.closed && rt.generation === gen && rt.ws === ws && rt.wsState === "connected") {
+            rt.reconnectAttempt = 0;
+          }
+        }, DINGTALK_SUSTAINED_HEALTHY_MS);
+        rt.healthyResetTimer.unref?.();
         this.attachLiveSocket(rt, ws, gen);
+        this.resetLiveness(rt, ws, gen);
+        this.startWsPing(rt, ws, gen);
         this.deps.onStateChanged?.();
         this.deps.onEvent?.("info", "dingtalk stream connected", { connectorId: rt.connectorId });
         finish(true);
@@ -649,6 +695,38 @@ export class DingtalkBridgeManager {
     });
   }
 
+  private resetLiveness(rt: ManagedDingtalkRuntime, ws: WebSocket, gen: number): void {
+    if (rt.livenessTimer) clearTimeout(rt.livenessTimer);
+    const livenessMs = this.deps.livenessTimeoutMs ?? DINGTALK_LIVENESS_TIMEOUT_MS;
+    rt.livenessTimer = setTimeout(() => {
+      if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      this.deps.onEvent?.("warn", "dingtalk stream liveness timeout, reconnecting", { connectorId: rt.connectorId });
+      void this.connectLoop(rt, gen, false);
+    }, livenessMs);
+    rt.livenessTimer.unref?.();
+  }
+
+  private startWsPing(rt: ManagedDingtalkRuntime, ws: WebSocket, gen: number): void {
+    if (rt.pingTimer) { clearTimeout(rt.pingTimer); rt.pingTimer = null; }
+    const pingMs = this.deps.pingIntervalMs ?? DINGTALK_WS_PING_INTERVAL_MS;
+    const schedulePing = () => {
+      rt.pingTimer = setTimeout(() => {
+        if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.ping();
+          } catch {
+            void this.connectLoop(rt, gen, false);
+            return;
+          }
+        }
+        schedulePing();
+      }, pingMs);
+      rt.pingTimer.unref?.();
+    };
+    schedulePing();
+  }
+
   private attachLiveSocket(rt: ManagedDingtalkRuntime, ws: WebSocket, gen: number): void {
     const triggerReconnect = () => {
       if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
@@ -656,8 +734,13 @@ export class DingtalkBridgeManager {
     };
     ws.on("close", triggerReconnect);
     ws.on("error", triggerReconnect);
+    ws.on("pong", () => {
+      if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      this.resetLiveness(rt, ws, gen);
+    });
     ws.on("message", (raw: WebSocket.RawData) => {
       if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      this.resetLiveness(rt, ws, gen);
       const str = Buffer.isBuffer(raw)
         ? raw.toString("utf8")
         : Array.isArray(raw)
@@ -735,7 +818,8 @@ export class DingtalkBridgeManager {
     if (!conversationId || !text || !senderId) return;
 
     const isGroup = payload.conversationType === "2";
-    if (isGroup && payload.isInAtList === false) return;
+    // Fail closed: group messages only trigger when the bot is explicitly in the @ list.
+    if (isGroup && payload.isInAtList !== true) return;
 
     const messageId =
       typeof payload.msgId === "string" && payload.msgId.trim()
@@ -836,7 +920,13 @@ export class DingtalkBridgeManager {
     const now = this.now();
     const prev = this.noticeCooldowns.get(key) ?? 0;
     if (now - prev < DINGTALK_NOTICE_COOLDOWN_MS) return;
+    this.noticeCooldowns.delete(key);
     this.noticeCooldowns.set(key, now);
+    while (this.noticeCooldowns.size > DINGTALK_MAX_NOTICE_COOLDOWNS) {
+      const oldest = this.noticeCooldowns.keys().next().value;
+      if (oldest) this.noticeCooldowns.delete(oldest);
+      else break;
+    }
     await this.postSessionWebhook(rt, webhookUrl, text).catch(() => {});
   }
 
@@ -887,6 +977,10 @@ export class DingtalkBridgeManager {
               "现在同时处理的消息太多了，稍等几秒再发给我试试。",
             ).catch(() => {});
           }
+          return;
+        }
+        if (this.closed) {
+          this.releaseSlot();
           return;
         }
         try {

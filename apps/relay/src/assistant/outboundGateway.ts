@@ -401,6 +401,11 @@ export class SingleOutboundGateway {
     this.adapters[channel] = adapter;
   }
 
+  /** Removes a previously registered outbound delivery adapter when its connector is disabled or removed. */
+  unregisterAdapter(channel: AssistantReachoutChannel): void {
+    delete this.adapters[channel];
+  }
+
   /** Returns all channels currently capable of outbound delivery (bound connectors + registered adapters). */
   availableChannels(): AssistantReachoutChannel[] {
     const out = new Set<AssistantReachoutChannel>(DEFAULT_ADAPTER_CHANNELS);

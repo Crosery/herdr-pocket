@@ -1832,7 +1832,8 @@ export function formatMobileSocialLiveState(c: AssistantConnectorConfig): {
     case "failed":
       return { label: "连接异常", tone: "plain" };
     default:
-      return { label: "已启用", tone: "good" };
+      // Never falsely render green "已启用" for a managed 5-IM connector without an active liveState.
+      return brand ? { label: "需重新扫码", tone: "plain" } : { label: "已启用", tone: "good" };
   }
 }
 

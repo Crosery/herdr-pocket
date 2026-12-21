@@ -74,6 +74,17 @@ import { fonts, radius, space } from "../../theme/tokens";
 
 type MarketTab = "all" | "social" | "themes" | "plugins" | "installed" | "sources";
 
+/** Per-tab minimum pill width (px) so 6-tab bar scrolls cleanly on 360px phones instead of clipping labels. */
+const MARKET_TAB_MIN_ITEM_WIDTH_PX = 74;
+const MARKET_TABS: Array<{ value: MarketTab; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "social", label: "社交账号" },
+  { value: "themes", label: "主题" },
+  { value: "plugins", label: "插件" },
+  { value: "installed", label: "已安装" },
+  { value: "sources", label: "扩展源" },
+];
+
 const SOCIAL_QR_POLL_FAST_MS = 800;
 const SOCIAL_QR_POLL_NORMAL_MS = 1_800;
 const SOCIAL_QR_POLL_SLOW_MS = 4_000;
@@ -972,19 +983,19 @@ export default function PluginsScreen() {
     <PageBackground>
       <Stack.Screen options={{ title: "扩展市场" }} />
       <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
-        <PocketSegmented
-          compact
-          segments={[
-            { value: "all", label: "全部" },
-            { value: "social", label: "社交账号" },
-            { value: "themes", label: "主题" },
-            { value: "plugins", label: "插件" },
-            { value: "installed", label: "已安装" },
-            { value: "sources", label: "扩展源" },
-          ]}
-          value={tab}
-          onChange={(v) => setTab(v as MarketTab)}
-        />
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ flexGrow: 1 }}
+        >
+          <PocketSegmented
+            compact
+            style={{ minWidth: MARKET_TABS.length * MARKET_TAB_MIN_ITEM_WIDTH_PX, flexGrow: 1 }}
+            segments={MARKET_TABS}
+            value={tab}
+            onChange={(v) => setTab(v as MarketTab)}
+          />
+        </ScrollView>
 
         {!showSources ? (
           <Input
@@ -995,32 +1006,38 @@ export default function PluginsScreen() {
           />
         ) : null}
 
-        {showSocial ? (
+        {showSocial && (filteredSocialPlatforms.length > 0 || tab === "social") ? (
           <>
             {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码一键接入）" /> : null}
-            <Card style={{ paddingVertical: space.xs }}>
-              {filteredSocialPlatforms.map((spec, idx) => {
-                const linked = allConnectors.find((c) => c.enabled && brandForMobileConnector(c) === spec.id);
-                const live = linked ? formatMobileSocialLiveState(linked) : null;
-                return (
-                  <View key={spec.id}>
-                    {idx > 0 ? <RowDivider /> : null}
-                    <Row
-                      icon={spec.icon as RowIcon}
-                      title={spec.name}
-                      sub={linked?.liveError || spec.tagline}
-                      right={
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Pill text={live ? live.label : "扫码接入"} tone={live ? live.tone : "soft"} />
-                          <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} />
-                        </View>
-                      }
-                      onPress={() => openSocialSheet(spec)}
-                    />
-                  </View>
-                );
-              })}
-            </Card>
+            {filteredSocialPlatforms.length === 0 ? (
+              <Card style={{ padding: space.lg }}>
+                <Text style={{ color: p.muted, textAlign: "center" }}>无匹配社交平台</Text>
+              </Card>
+            ) : (
+              <Card style={{ paddingVertical: space.xs }}>
+                {filteredSocialPlatforms.map((spec, idx) => {
+                  const linked = allConnectors.find((c) => c.enabled && brandForMobileConnector(c) === spec.id);
+                  const live = linked ? formatMobileSocialLiveState(linked) : null;
+                  return (
+                    <View key={spec.id}>
+                      {idx > 0 ? <RowDivider /> : null}
+                      <Row
+                        icon={spec.icon as RowIcon}
+                        title={spec.name}
+                        sub={linked?.liveError || spec.tagline}
+                        right={
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Pill text={live ? live.label : "扫码接入"} tone={live ? live.tone : "soft"} />
+                            <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} />
+                          </View>
+                        }
+                        onPress={() => openSocialSheet(spec)}
+                      />
+                    </View>
+                  );
+                })}
+              </Card>
+            )}
           </>
         ) : null}
 
@@ -1833,7 +1850,10 @@ export default function PluginsScreen() {
                         >
                           <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>测试连通</Text>
                         </PocketButton>
-                        {c.liveState === "expired" ? (
+                        {c.liveState === "expired" ||
+                        c.liveState === "needs_credentials" ||
+                        c.liveState === "failed" ||
+                        !c.liveState ? (
                           <PocketButton
                             size="sm"
                             variant="primary"
@@ -1842,7 +1862,9 @@ export default function PluginsScreen() {
                               void beginSocialQr(activeSocial.id);
                             }}
                           >
-                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12 }}>重新扫码</Text>
+                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                              重新扫码接入
+                            </Text>
                           </PocketButton>
                         ) : null}
                       </View>

@@ -22,11 +22,15 @@ export const NOTIFY_OWNER_TOOL_NAME = "notify_owner";
 export const SEARCH_TOOLS_TOOL_NAME = "search_tools";
 export const ACK_INCIDENT_TOOL_NAME = "ack_incident";
 
-export const CHANNEL_REPLY_TOOL_MAP: Readonly<Record<"wechat" | "feishu_dm" | "feishu_group" | "qq", string>> = {
+export const CHANNEL_REPLY_TOOL_MAP: Readonly<
+  Record<"wechat" | "feishu_dm" | "feishu_group" | "qq" | "wecom" | "dingtalk", string>
+> = {
   wechat: "reply_wechat",
   feishu_dm: "reply_feishu_dm",
   feishu_group: "reply_feishu_group",
   qq: "reply_qq",
+  wecom: "reply_wecom",
+  dingtalk: "reply_dingtalk",
 };
 
 export const CHANNEL_TOOL_NAMES = new Set<string>([
@@ -115,11 +119,11 @@ const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
 const SEARCH_TOOLS_TOOL_DEF: ToolDef = {
   name: SEARCH_TOOLS_TOOL_NAME,
   description:
-    "按关键词按需检索并挂载当前休眠的社交渠道回复与协作工具（如 微信、飞书、QQ、已读止推）。平时保持上下文精简，需要跨渠道发消息时先检索挂载。",
+    "按关键词按需检索并挂载当前休眠的社交渠道回复与协作工具（如 微信、飞书、QQ、企业微信、钉钉、已读止推）。平时保持上下文精简，需要跨渠道发消息时先检索挂载。",
   input_schema: {
     type: "object",
     properties: {
-      query: { type: "string", description: "要查找的渠道或能力关键词，如「飞书」「微信」「QQ」「已读止推」" },
+      query: { type: "string", description: "要查找的渠道或能力关键词，如「飞书」「微信」「QQ」「企业微信」「钉钉」「已读止推」" },
     },
     required: ["query"],
   },
@@ -205,6 +209,44 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   },
   {
     def: {
+      name: CHANNEL_REPLY_TOOL_MAP.wecom,
+      description: "经由唯一出站总闸向企业微信会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      input_schema: {
+        type: "object",
+        properties: {
+          chatId: { type: "string", description: "目标企业微信会话 ID 或用户标识" },
+          chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
+          isGroup: { type: "boolean", description: "是否为企业微信群聊" },
+          text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔）" },
+          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
+        },
+        required: ["text"],
+      },
+    },
+    channels: ["wecom"],
+    keywords: ["企业微信", "企微", "wecom", "私聊", "群聊", "回复"],
+  },
+  {
+    def: {
+      name: CHANNEL_REPLY_TOOL_MAP.dingtalk,
+      description: "经由唯一出站总闸向钉钉会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      input_schema: {
+        type: "object",
+        properties: {
+          chatId: { type: "string", description: "目标钉钉会话 ID" },
+          chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
+          isGroup: { type: "boolean", description: "是否为钉钉群聊" },
+          text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔）" },
+          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
+        },
+        required: ["text"],
+      },
+    },
+    channels: ["dingtalk"],
+    keywords: ["钉钉", "dingtalk", "私聊", "群聊", "回复"],
+  },
+  {
+    def: {
       name: ACK_INCIDENT_TOOL_NAME,
       description: "标记某条紧急事件已被主人知晓或处理（Ack-Stop），立刻终止后续多渠道升级提醒。",
       input_schema: {
@@ -216,7 +258,7 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
         required: ["incidentKey"],
       },
     },
-    channels: ["app", "wechat", "feishu", "qq"],
+    channels: ["app", "wechat", "feishu", "qq", "wecom", "dingtalk"],
     keywords: ["ack", "已读", "止推", "确认", "停止提醒", "incident"],
     requiresActiveIncident: true,
   },
@@ -239,7 +281,11 @@ export function resolveLazyChannelToolDefs(opts: {
   hasActiveIncidents?: boolean;
 }): ToolDef[] {
   const externalImOrigin =
-    opts.origin?.channel === "wechat" || opts.origin?.channel === "feishu" || opts.origin?.channel === "qq"
+    opts.origin?.channel === "wechat" ||
+    opts.origin?.channel === "feishu" ||
+    opts.origin?.channel === "qq" ||
+    opts.origin?.channel === "wecom" ||
+    opts.origin?.channel === "dingtalk"
       ? opts.origin.channel
       : undefined;
   const activeChannels = new Set<string>(

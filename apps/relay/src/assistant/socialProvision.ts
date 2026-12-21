@@ -217,6 +217,28 @@ export function pinHttpsHost(
   }
 }
 
+/**
+ * Strict HTTPS origin-only allowlist for API base URLs carrying Bearer credentials.
+ * Rejects any non-root path, query string, or fragment so tokens can never leak to tampered paths.
+ */
+export function pinHttpsOriginOnly(
+  value: string | undefined,
+  allowedHosts: readonly string[],
+  opts: { allowSubdomains?: boolean } = {},
+): string | undefined {
+  const pinned = pinHttpsHost(value, allowedHosts, opts);
+  if (!pinned) return undefined;
+  try {
+    const url = new URL(pinned);
+    if ((url.pathname !== "" && url.pathname !== "/") || url.search !== "" || url.hash !== "") {
+      return undefined;
+    }
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function safeProviderCode(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   const text = String(value).trim();
@@ -724,10 +746,10 @@ export class SocialProvisioner {
       const st = statusRes?.status;
       if (st === "confirmed") {
         const rawBase = typeof statusRes?.baseurl === "string" ? statusRes.baseurl.trim() : "";
-        const verifiedBase = rawBase
-          ? pinHttpsHost(rawBase, ["weixin.qq.com", "wechat.com"], { allowSubdomains: true })
-          : base;
-        if (!verifiedBase) {
+        const verifiedOrigin = rawBase
+          ? pinHttpsOriginOnly(rawBase, ["weixin.qq.com", "wechat.com"], { allowSubdomains: true })
+          : base.replace(/\/+$/, "");
+        if (!verifiedOrigin) {
           throw new ProvisionFailure(
             "invalid_qr",
             "qr.poll",
@@ -744,7 +766,8 @@ export class SocialProvisioner {
             "请点击「刷新二维码」重新确认授权。",
           );
         }
-        const normalizedBase = verifiedBase.replace(/\/+$/, "");
+        const normalizedBase = verifiedOrigin.replace(/\/+$/, "");
+        const verifiedBase = `${normalizedBase}/`;
         const botId = (statusRes?.ilink_bot_id || statusRes?.bot_id || "").trim() || undefined;
         const ownerIlinkId = (statusRes?.ilink_user_id || "").trim() || undefined;
         const hint = (ownerIlinkId || botId || "微信扫码账号").slice(0, ACCOUNT_HINT_MAX_CHARS);
@@ -766,10 +789,10 @@ export class SocialProvisioner {
       if (st === "scaned" || st === "scaned_but_redirect" || st === "binded_redirect") {
         attempt.status = "scanned";
         attempt.statusText = "已扫码，请在手机微信上点击确认";
-        const redirected = pinHttpsHost(statusRes?.baseurl, ["weixin.qq.com", "wechat.com"], {
+        const redirected = pinHttpsOriginOnly(statusRes?.baseurl, ["weixin.qq.com", "wechat.com"], {
           allowSubdomains: true,
         });
-        if (redirected) pollBase = redirected.endsWith("/") ? redirected : `${redirected}/`;
+        if (redirected) pollBase = `${redirected}/`;
       } else if (st === "need_verifycode") {
         throw new ProvisionFailure(
           "verify_required",

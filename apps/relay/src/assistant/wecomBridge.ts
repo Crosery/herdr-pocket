@@ -45,7 +45,13 @@ export function normalizeWecomWsUrl(raw: string | undefined, allowOverride = fal
   }
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   const allowed = WECOM_ALLOWED_WS_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
-  if (parsed.protocol !== "wss:" || !allowed || parsed.username || parsed.password) {
+  if (
+    parsed.protocol !== "wss:" ||
+    (parsed.port !== "" && parsed.port !== "443") ||
+    !allowed ||
+    parsed.username ||
+    parsed.password
+  ) {
     throw new Error("企业微信长连接地址必须在官方 wss://openws.work.weixin.qq.com 白名单内");
   }
   return parsed.href;
@@ -58,11 +64,16 @@ const WECOM_LIVENESS_TIMEOUT_MS = 75_000;
 const WECOM_DEFAULT_RECONNECT_BASE_MS = 3_000;
 const WECOM_MAX_RECONNECT_DELAY_MS = 60_000;
 const WECOM_BACKOFF_JITTER_CAP_MS = 1_500;
+const WECOM_MAX_BACKOFF_EXP = 5;
+const WECOM_SUSTAINED_HEALTHY_MS = 10_000;
 const WECOM_MAX_SEEN_MESSAGES = 4_096;
 const WECOM_MAX_CONCURRENT_INBOUND = 8;
 const WECOM_MAX_QUEUED_INBOUND = 64;
 const WECOM_MAX_REPLY_CHARS = 3_500;
+const WECOM_MAX_STREAM_TOTAL_CHARS = 20_000;
+const WECOM_REPLY_HANDLE_TTL_MS = 5 * 60_000;
 const WECOM_NOTICE_COOLDOWN_MS = 60 * 60_000;
+const WECOM_MAX_NOTICE_COOLDOWNS = 1_024;
 const WECOM_MAX_REPLY_FRAMES = 512;
 
 export interface WecomSocketFrame {
@@ -129,10 +140,12 @@ interface ManagedWecomRuntime {
   pendingSubscribeReqId: string | null;
   pairingCode?: string;
   generation: number;
+  reconnectAttempt: number;
   heartbeatTimer: ReturnType<typeof setTimeout> | null;
   livenessTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   authTimer: ReturnType<typeof setTimeout> | null;
+  healthyResetTimer: ReturnType<typeof setTimeout> | null;
   replyHandles: Map<string, { reqId: string; chatId: string; isGroup: boolean; at: number }>;
   ownerChatId?: string;
   lastInboundAt?: number;
@@ -174,7 +187,6 @@ export class WecomBridgeManager {
       if (!this.isWecomConnector(conn) || !conn.enabled) continue;
       const secret = this.getWecomSecret(conn.id);
       if (!secret || !secret.botId || !secret.secret) continue;
-      activeIds.add(conn.id);
 
       let wsUrl: string;
       try {
@@ -182,8 +194,10 @@ export class WecomBridgeManager {
           ? normalizeWecomWsUrl(this.deps.wsUrlOverride, true)
           : normalizeWecomWsUrl(secret.wsUrl, false);
       } catch {
+        // Invalid/corrupted URL: omit from activeIds so any stale worker is stopped below.
         continue;
       }
+      activeIds.add(conn.id);
       const fp = `${wsUrl}:${secret.botId}:${secret.secret}:${secret.ownerUserId ?? ""}`;
       const existing = this.runtimes.get(conn.id);
       if (existing && existing.secretFingerprint === fp) {
@@ -217,6 +231,7 @@ export class WecomBridgeManager {
     if (rt.livenessTimer) { clearTimeout(rt.livenessTimer); rt.livenessTimer = null; }
     if (rt.reconnectTimer) { clearTimeout(rt.reconnectTimer); rt.reconnectTimer = null; }
     if (rt.authTimer) { clearTimeout(rt.authTimer); rt.authTimer = null; }
+    if (rt.healthyResetTimer) { clearTimeout(rt.healthyResetTimer); rt.healthyResetTimer = null; }
   }
 
   private dropSocket(rt: ManagedWecomRuntime): void {
@@ -401,12 +416,12 @@ export class WecomBridgeManager {
         } catch {
           return;
         }
-        if (frame.headers?.req_id && frame.headers.req_id !== reqId) return;
+        if (typeof frame.headers?.req_id !== "string" || frame.headers.req_id !== reqId) return;
         const code = frame.errcode ?? frame.body?.errcode;
-        if (code === undefined || code === 0) {
+        if (code === 0) {
           finish({ ok: true, message: "企业微信长连接认证探活通过" });
         } else {
-          const msg = frame.errmsg || frame.body?.errmsg || `errcode=${code}`;
+          const msg = frame.errmsg || frame.body?.errmsg || (code !== undefined ? `errcode=${code}` : "未返回有效认证确认");
           finish({ ok: false, message: `企业微信认证被拒绝：${msg}` });
         }
       });
@@ -422,7 +437,10 @@ export class WecomBridgeManager {
     let sent = 0;
     for (const rt of this.runtimes.values()) {
       if (!rt.authenticated || rt.ws?.readyState !== WebSocket.OPEN) continue;
-      const res = await this.sendOutbound({ text: clean, connectorId: rt.connectorId });
+      const targetChatId = (rt.ownerChatId || rt.secret.ownerUserId || "").trim();
+      if (!targetChatId) continue;
+      // Always use aibot_send_msg for proactive pushes — never reuse an inbound callback req_id.
+      const res = this.sendProactiveFrame(rt, targetChatId, clean);
       if (res.ok) sent += 1;
     }
     return sent;
@@ -448,7 +466,10 @@ export class WecomBridgeManager {
     const targetChatId = (opts.threadId || rt.ownerChatId || rt.secret.ownerUserId || "").trim();
     const handle = targetChatId ? rt.replyHandles.get(targetChatId) : undefined;
     if (handle) {
-      return this.sendRespondStream(rt, handle.reqId, clean);
+      if (this.now() - handle.at <= WECOM_REPLY_HANDLE_TTL_MS) {
+        return this.sendRespondStream(rt, handle.reqId, clean, targetChatId);
+      }
+      rt.replyHandles.delete(targetChatId);
     }
     if (!targetChatId) {
       return { ok: false, sentChunks: 0, totalChunks: 0, error: "wecom_owner_not_paired" };
@@ -460,16 +481,21 @@ export class WecomBridgeManager {
     rt: ManagedWecomRuntime,
     reqId: string,
     text: string,
+    chatId?: string,
   ): { ok: boolean; externalMessageId?: string; sentChunks: number; totalChunks: number; error?: string } {
     if (!rt.ws || rt.ws.readyState !== WebSocket.OPEN || !rt.authenticated) {
       return { ok: false, sentChunks: 0, totalChunks: 1, error: "wecom_not_connected" };
     }
-    const chunks = splitFeishuReplyChunks(text, WECOM_MAX_REPLY_CHARS);
+    const boundedText = text.length > WECOM_MAX_STREAM_TOTAL_CHARS ? text.slice(0, WECOM_MAX_STREAM_TOTAL_CHARS) : text;
+    const chunks = splitFeishuReplyChunks(boundedText, WECOM_MAX_REPLY_CHARS);
     const streamId = `stream_${randomUUID().slice(0, 12)}`;
     let sentChunks = 0;
+    let cumulative = "";
     try {
       for (let i = 0; i < chunks.length; i += 1) {
         const isLast = i === chunks.length - 1;
+        // WeCom stream frames replace the active stream buffer, so emit cumulative content on each frame.
+        cumulative = cumulative ? `${cumulative}\n${chunks[i]!}` : chunks[i]!;
         rt.ws.send(
           JSON.stringify({
             cmd: "aibot_respond_msg",
@@ -478,13 +504,22 @@ export class WecomBridgeManager {
               msgtype: "stream",
               stream: {
                 id: streamId,
-                content: chunks[i]!,
+                content: cumulative,
                 finish: isLast,
               },
             },
           }),
         );
         sentChunks += 1;
+      }
+      // Once finish=true is emitted, consume/invalidate this req_id so future sends never reuse it.
+      if (chatId) {
+        const cur = rt.replyHandles.get(chatId);
+        if (cur?.reqId === reqId) rt.replyHandles.delete(chatId);
+      } else {
+        for (const [k, h] of rt.replyHandles) {
+          if (h.reqId === reqId) rt.replyHandles.delete(k);
+        }
       }
       rt.lastOutboundAt = this.now();
       this.deps.onStateChanged?.();
@@ -558,10 +593,12 @@ export class WecomBridgeManager {
       pendingSubscribeReqId: null,
       pairingCode: secret.ownerUserId ? undefined : generatePairingCode(),
       generation: 1,
+      reconnectAttempt: 0,
       heartbeatTimer: null,
       livenessTimer: null,
       reconnectTimer: null,
       authTimer: null,
+      healthyResetTimer: null,
       replyHandles: new Map(),
     };
     this.runtimes.set(connectorId, rt);
@@ -591,16 +628,18 @@ export class WecomBridgeManager {
     this.deps.onStateChanged?.();
 
     const base = this.deps.reconnectBaseMs ?? WECOM_DEFAULT_RECONNECT_BASE_MS;
-    let attempt = 0;
+    let waitFirst = !initial;
 
     while (!this.closed && rt.generation === gen && this.runtimes.get(rt.connectorId) === rt) {
-      if (attempt > 0) {
-        const exp = Math.min(WECOM_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, Math.min(attempt - 1, 4)));
+      if (waitFirst) {
+        const expPower = Math.min(rt.reconnectAttempt, WECOM_MAX_BACKOFF_EXP);
+        const exp = Math.min(WECOM_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, expPower));
         const jitter = Math.floor(Math.random() * Math.min(exp, WECOM_BACKOFF_JITTER_CAP_MS));
+        rt.reconnectAttempt = Math.min(rt.reconnectAttempt + 1, WECOM_MAX_BACKOFF_EXP);
         const ok = await this.waitReconnect(rt, gen, exp + jitter);
         if (!ok) return;
       }
-      attempt += 1;
+      waitFirst = true;
 
       const opened = await this.openSocket(rt, gen);
       if (opened) return;
@@ -678,19 +717,25 @@ export class WecomBridgeManager {
     });
   }
 
-  private armHeartbeatAndLiveness(rt: ManagedWecomRuntime, ws: WebSocket, gen: number): void {
+  private resetLiveness(rt: ManagedWecomRuntime, ws: WebSocket, gen: number): void {
     const beatMs = this.deps.heartbeatIntervalMs ?? WECOM_HEARTBEAT_INTERVAL_MS;
-    const resetLiveness = () => {
-      if (rt.livenessTimer) clearTimeout(rt.livenessTimer);
-      rt.livenessTimer = setTimeout(() => {
-        if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
-        this.deps.onEvent?.("warn", "wecom ws liveness timeout, reconnecting", { connectorId: rt.connectorId });
-        void this.connectLoop(rt, gen, false);
-      }, Math.max(beatMs * 2.5, WECOM_LIVENESS_TIMEOUT_MS));
-      rt.livenessTimer.unref?.();
-    };
+    if (rt.livenessTimer) clearTimeout(rt.livenessTimer);
+    rt.livenessTimer = setTimeout(() => {
+      if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      this.deps.onEvent?.("warn", "wecom ws liveness timeout, reconnecting", { connectorId: rt.connectorId });
+      void this.connectLoop(rt, gen, false);
+    }, Math.max(beatMs * 2.5, WECOM_LIVENESS_TIMEOUT_MS));
+    rt.livenessTimer.unref?.();
+  }
+
+  /** Fixed-cadence ping loop; never cancelled or starved by inbound messages. */
+  private startHeartbeat(rt: ManagedWecomRuntime, ws: WebSocket, gen: number): void {
+    if (rt.heartbeatTimer) {
+      clearTimeout(rt.heartbeatTimer);
+      rt.heartbeatTimer = null;
+    }
+    const beatMs = this.deps.heartbeatIntervalMs ?? WECOM_HEARTBEAT_INTERVAL_MS;
     const schedulePing = () => {
-      if (rt.heartbeatTimer) clearTimeout(rt.heartbeatTimer);
       rt.heartbeatTimer = setTimeout(() => {
         if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
         if (ws.readyState === WebSocket.OPEN) {
@@ -705,7 +750,6 @@ export class WecomBridgeManager {
       }, beatMs);
       rt.heartbeatTimer.unref?.();
     };
-    resetLiveness();
     schedulePing();
   }
 
@@ -732,22 +776,30 @@ export class WecomBridgeManager {
       }
       if (!frame || typeof frame !== "object") return;
 
-      // Subscribe response handling.
-      if (!rt.authenticated && rt.pendingSubscribeReqId && frame.headers?.req_id === rt.pendingSubscribeReqId) {
+      // Subscribe response handling: require matching req_id and explicit errcode === 0.
+      if (!rt.authenticated && rt.pendingSubscribeReqId && typeof frame.headers?.req_id === "string" && frame.headers.req_id === rt.pendingSubscribeReqId) {
         if (rt.authTimer) { clearTimeout(rt.authTimer); rt.authTimer = null; }
         rt.pendingSubscribeReqId = null;
         const code = frame.errcode ?? frame.body?.errcode;
-        if (code === undefined || code === 0) {
+        if (code === 0) {
           rt.authenticated = true;
           rt.wsState = "connected";
           rt.wsError = undefined;
-          this.armHeartbeatAndLiveness(rt, ws, gen);
+          if (rt.healthyResetTimer) clearTimeout(rt.healthyResetTimer);
+          rt.healthyResetTimer = setTimeout(() => {
+            if (!this.closed && rt.generation === gen && rt.ws === ws && rt.authenticated) {
+              rt.reconnectAttempt = 0;
+            }
+          }, WECOM_SUSTAINED_HEALTHY_MS);
+          rt.healthyResetTimer.unref?.();
+          this.resetLiveness(rt, ws, gen);
+          this.startHeartbeat(rt, ws, gen);
           this.deps.onStateChanged?.();
           this.deps.onEvent?.("info", "wecom ws authenticated", { connectorId: rt.connectorId });
         } else {
           rt.authenticated = false;
           rt.wsState = "failed";
-          rt.wsError = `企业微信认证失败：${frame.errmsg || frame.body?.errmsg || `errcode=${code}`}`;
+          rt.wsError = `企业微信认证失败：${frame.errmsg || frame.body?.errmsg || (code !== undefined ? `errcode=${code}` : "未返回有效认证确认")}`;
           this.deps.onStateChanged?.();
           this.deps.onEvent?.("warn", "wecom ws auth rejected", {
             connectorId: rt.connectorId,
@@ -760,7 +812,7 @@ export class WecomBridgeManager {
       }
 
       if (!rt.authenticated) return;
-      this.armHeartbeatAndLiveness(rt, ws, gen);
+      this.resetLiveness(rt, ws, gen);
 
       if (frame.cmd === "pong") return;
       if (frame.cmd === "aibot_msg_callback" || frame.cmd === "message.text" || frame.cmd === "message") {
@@ -823,6 +875,7 @@ export class WecomBridgeManager {
             rt,
             reqId,
             "配对成功！我是你的 Herdr Pocket 私人助理，以后直接在企业微信给我发消息就能聊。",
+            chatId,
           );
         }
         this.deps.onEvent?.("info", "wecom owner paired", { connectorId: rt.connectorId });
@@ -832,6 +885,7 @@ export class WecomBridgeManager {
         this.sendRateLimitedNotice(
           rt,
           reqId,
+          chatId,
           `pair:${rt.connectorId}:${senderUserId}`,
           "还没有完成主人配对，请在 Herdr Pocket「社交账号 → 企业微信」复制配对码发给我即可绑定。",
         );
@@ -847,6 +901,7 @@ export class WecomBridgeManager {
         this.sendRateLimitedNotice(
           rt,
           reqId,
+          chatId,
           `unauth:${rt.connectorId}:${senderUserId}`,
           "当前仅对已绑定的主人开放对话权限。",
         );
@@ -873,14 +928,21 @@ export class WecomBridgeManager {
   private sendRateLimitedNotice(
     rt: ManagedWecomRuntime,
     reqId: string,
+    chatId: string,
     key: string,
     text: string,
   ): void {
     const now = this.now();
     const prev = this.noticeCooldowns.get(key) ?? 0;
     if (now - prev < WECOM_NOTICE_COOLDOWN_MS) return;
+    this.noticeCooldowns.delete(key);
     this.noticeCooldowns.set(key, now);
-    this.sendRespondStream(rt, reqId, text);
+    while (this.noticeCooldowns.size > WECOM_MAX_NOTICE_COOLDOWNS) {
+      const oldest = this.noticeCooldowns.keys().next().value;
+      if (oldest) this.noticeCooldowns.delete(oldest);
+      else break;
+    }
+    this.sendRespondStream(rt, reqId, text, chatId);
   }
 
   private async acquireSlot(): Promise<boolean> {
@@ -924,8 +986,12 @@ export class WecomBridgeManager {
         const acquired = await this.acquireSlot();
         if (!acquired) {
           if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, "现在同时处理的消息太多了，稍等几秒再发给我试试。");
+            this.sendRespondStream(rt, turn.reqId, "现在同时处理的消息太多了，稍等几秒再发给我试试。", turn.chatId);
           }
+          return;
+        }
+        if (this.closed) {
+          this.releaseSlot();
           return;
         }
         try {
@@ -953,7 +1019,7 @@ export class WecomBridgeManager {
           });
           const reply = replyText || "收到，但这次没生成可显示的回复。";
           if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, reply);
+            this.sendRespondStream(rt, turn.reqId, reply, turn.chatId);
           } else {
             this.sendProactiveFrame(rt, turn.chatId, reply);
           }
@@ -967,7 +1033,7 @@ export class WecomBridgeManager {
             error: (err as Error).message,
           });
           if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, "消息收到了，但助理暂时没能回复，请稍后再试。");
+            this.sendRespondStream(rt, turn.reqId, "消息收到了，但助理暂时没能回复，请稍后再试。", turn.chatId);
           }
         } finally {
           this.releaseSlot();

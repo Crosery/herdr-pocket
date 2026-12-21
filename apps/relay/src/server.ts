@@ -54,6 +54,7 @@ import {
   type NotifyFrame,
   type AssistantConfirm,
   type AssistantConfigChange,
+  type AssistantConnectorConfig,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdgeInput,
   type AssistantMemoryPatchInput,
@@ -88,6 +89,7 @@ import {
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
 import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
@@ -99,7 +101,7 @@ import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
-import { ConfigError, ConfigStore, Sealer, type EffectiveConfig } from "./assistant/configstore.ts";
+import { ConfigError, ConfigStore, Sealer, type ConnectorSecretRecord, type EffectiveConfig } from "./assistant/configstore.ts";
 import { isPromptId, promptView, promptViews, setPromptEdits } from "./assistant/prompts.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
 import type { WebSearchConfig } from "./assistant/websearch.ts";
@@ -364,19 +366,17 @@ export class Relay {
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
       const existing = this.eff.view.connectors ?? [];
+      const payloadEpNorm = payload.endpoint ? payload.endpoint.replace(/\/+$/, "") : "";
       const matchIdx = existing.findIndex(
         (c) =>
           (c.kind === payload.kind ||
             (payload.kind === "wecom" && c.endpoint?.startsWith("wecom://")) ||
             (payload.kind === "dingtalk" && c.endpoint?.startsWith("dingtalk://"))) &&
-          ((payload.endpoint && c.endpoint === payload.endpoint) ||
+          ((payloadEpNorm && (c.endpoint ?? "").replace(/\/+$/, "") === payloadEpNorm) ||
             (payload.accountHint && c.accountHint === payload.accountHint)),
       );
       const base = matchIdx >= 0 ? existing[matchIdx]! : null;
       const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
-      if (payload.credentials) {
-        this.config.setConnectorSecret(savedId, payload.credentials, actor);
-      }
       const ownerPaired =
         payload.credentials?.kind === "feishu"
           ? Boolean(payload.credentials.ownerOpenId)
@@ -419,10 +419,7 @@ export class Relay {
       };
       const nextConnectors =
         matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-      const said = this.config.apply(
-        { rev: this.eff.view.rev, connectors: nextConnectors },
-        actor,
-      );
+      const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
       this.reconfigure("config", actor, `social provision: ${said}`, {
         welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials ? new Set([savedId]) : undefined,
       });
@@ -583,6 +580,7 @@ export class Relay {
       acp: this.eff.acp,
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
+      getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       configuredEffort: this.primaryConfiguredEffort(),
       name: this.eff.name,
@@ -667,24 +665,13 @@ export class Relay {
       },
       onStateChanged: () => {
         if (!this.closing) {
+          this.syncSocialOutboundAdapters();
           this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" });
         }
       },
       onEvent: (level, msg, data) => {
         this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) });
       },
-    });
-    this.assistant.registerOutboundAdapter("feishu", async (payload) => {
-      if (payload.threadId || payload.replyToMessageId) {
-        return this.feishuBridge.sendOutbound({
-          text: payload.plainText,
-          threadId: payload.threadId,
-          replyToMessageId: payload.replyToMessageId,
-          chatType: payload.chatType,
-        });
-      }
-      const sent = await this.feishuBridge.sendProactiveToOwners(payload.plainText);
-      return sent > 0 ? { ok: true } : { ok: false, error: "feishu_owner_not_connected" };
     });
 
     const patchConnectorMetadata = (
@@ -714,6 +701,7 @@ export class Relay {
 
     const notifyBridgeState = (by: string) => {
       if (!this.closing) {
+        this.syncSocialOutboundAdapters();
         this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by, what: "config" });
       }
     };
@@ -736,18 +724,6 @@ export class Relay {
         this.events.record({ kind: "assistant.wechat", level, msg, ...(data ? { data } : {}) });
       },
     });
-    this.assistant.registerOutboundAdapter("wechat", async (payload) => {
-      if (payload.threadId || payload.replyToMessageId) {
-        return this.wechatBridge.sendOutbound({
-          text: payload.plainText,
-          threadId: payload.threadId,
-          replyToMessageId: payload.replyToMessageId,
-          chatType: payload.chatType,
-        });
-      }
-      const sent = await this.wechatBridge.sendProactiveToOwners(payload.plainText);
-      return sent > 0 ? { ok: true } : { ok: false, error: "wechat_owner_not_connected" };
-    });
 
     this.qqBridge = new QqBridgeManager({
       getSecret: (id) => this.config.getConnectorSecret(id),
@@ -766,18 +742,6 @@ export class Relay {
       onEvent: (level, msg, data) => {
         this.events.record({ kind: "assistant.qq", level, msg, ...(data ? { data } : {}) });
       },
-    });
-    this.assistant.registerOutboundAdapter("qq", async (payload) => {
-      if (payload.threadId || payload.replyToMessageId) {
-        return this.qqBridge.sendOutbound({
-          text: payload.plainText,
-          threadId: payload.threadId,
-          replyToMessageId: payload.replyToMessageId,
-          chatType: payload.chatType,
-        });
-      }
-      const sent = await this.qqBridge.sendProactiveToOwners(payload.plainText);
-      return sent > 0 ? { ok: true } : { ok: false, error: "qq_owner_not_connected" };
     });
 
     this.dingtalkBridge = new DingtalkBridgeManager({
@@ -798,18 +762,6 @@ export class Relay {
         this.events.record({ kind: "assistant.dingtalk", level, msg, ...(data ? { data } : {}) });
       },
     });
-    this.assistant.registerOutboundAdapter("dingtalk", async (payload) => {
-      if (payload.threadId || payload.replyToMessageId) {
-        return this.dingtalkBridge.sendOutbound({
-          text: payload.plainText,
-          threadId: payload.threadId,
-          replyToMessageId: payload.replyToMessageId,
-          chatType: payload.chatType,
-        });
-      }
-      const sent = await this.dingtalkBridge.sendProactiveToOwners(payload.plainText);
-      return sent > 0 ? { ok: true } : { ok: false, error: "dingtalk_owner_not_connected" };
-    });
 
     this.wecomBridge = new WecomBridgeManager({
       getSecret: (id) => this.config.getConnectorSecret(id),
@@ -829,20 +781,114 @@ export class Relay {
         this.events.record({ kind: "assistant.wecom", level, msg, ...(data ? { data } : {}) });
       },
     });
-    this.assistant.registerOutboundAdapter("wecom", async (payload) => {
-      if (payload.threadId || payload.replyToMessageId) {
-        return this.wecomBridge.sendOutbound({
+
+    this.syncAllSocialBridges();
+  }
+
+  private applyConnectorWithSecretRollback(
+    savedId: string,
+    secret: ConnectorSecretRecord | undefined,
+    nextConnectors: readonly AssistantConnectorConfig[],
+    actor: string,
+  ): string {
+    const prevSecret = secret ? this.config.getConnectorSecret(savedId) : undefined;
+    if (secret) {
+      this.config.setConnectorSecret(savedId, secret, actor);
+    }
+    try {
+      return this.config.apply({ rev: this.eff.view.rev, connectors: [...nextConnectors] }, actor);
+    } catch (err) {
+      if (secret) {
+        if (prevSecret) {
+          this.config.setConnectorSecret(savedId, prevSecret, actor);
+        } else {
+          this.config.deleteConnectorSecret(savedId);
+        }
+      }
+      throw err;
+    }
+  }
+
+  private createSocialOutboundAdapter(
+    channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom",
+    bridge: {
+      sendOutbound: (opts: {
+        text: string;
+        threadId?: string;
+        replyToMessageId?: string;
+        chatType?: "dm" | "group" | "thread" | "system";
+      }) => Promise<{ ok: boolean; error?: string; externalMessageId?: string }>;
+      sendProactiveToOwners: (text: string) => Promise<number>;
+      lastProactiveError?: string;
+    },
+  ): OutboundChannelAdapter {
+    return async (payload) => {
+      // Proactive notices (`payload.notice`) and cross-channel escalations MUST ALWAYS go to
+      // the owner via `sendProactiveToOwners()` so foreign/group `threadId`s never poison target
+      // channels. Reserve `sendOutbound()` strictly for same-channel explicit replies.
+      const isCrossChannel = Boolean(payload.sourceChannel && payload.sourceChannel !== payload.channel);
+      if (!payload.notice && !isCrossChannel && (payload.threadId || payload.replyToMessageId)) {
+        return bridge.sendOutbound({
           text: payload.plainText,
           threadId: payload.threadId,
           replyToMessageId: payload.replyToMessageId,
           chatType: payload.chatType,
         });
       }
-      const sent = await this.wecomBridge.sendProactiveToOwners(payload.plainText);
-      return sent > 0 ? { ok: true } : { ok: false, error: "wecom_owner_not_connected" };
-    });
+      const sent = await bridge.sendProactiveToOwners(payload.plainText);
+      return sent > 0
+        ? { ok: true }
+        : { ok: false, error: bridge.lastProactiveError || `${channel}_owner_not_connected` };
+    };
+  }
 
-    this.syncAllSocialBridges();
+  private getSocialChannelSnapshots(): AssistantConnectorConfig[] {
+    const raw = this.eff?.view?.connectors ?? this.eff?.connectors ?? [];
+    if (!raw.length) return [];
+    return raw.map((c) => this.enrichConnector(c));
+  }
+
+  private syncSocialOutboundAdapters(): void {
+    const liveChannels = new Set<"feishu" | "wechat" | "qq" | "dingtalk" | "wecom">();
+    for (const conn of this.getSocialChannelSnapshots()) {
+      if (!conn.enabled) continue;
+      if (
+        conn.liveState === "needs_credentials" ||
+        conn.liveState === "expired" ||
+        conn.liveState === "failed" ||
+        conn.liveState === "paused"
+      ) {
+        continue;
+      }
+      const ep = (conn.endpoint ?? "").toLowerCase();
+      if (conn.kind === "wecom" || ep.startsWith("wecom://")) {
+        liveChannels.add("wecom");
+      } else if (conn.kind === "dingtalk" || ep.startsWith("dingtalk://")) {
+        liveChannels.add("dingtalk");
+      } else if (conn.kind === "feishu") {
+        liveChannels.add("feishu");
+      } else if (conn.kind === "wechat") {
+        liveChannels.add("wechat");
+      } else if (conn.kind === "qq") {
+        liveChannels.add("qq");
+      }
+    }
+
+    const channelBridges = [
+      ["feishu", this.feishuBridge],
+      ["wechat", this.wechatBridge],
+      ["qq", this.qqBridge],
+      ["dingtalk", this.dingtalkBridge],
+      ["wecom", this.wecomBridge],
+    ] as const;
+
+    for (const [channel, bridge] of channelBridges) {
+      if (bridge && liveChannels.has(channel)) {
+        this.assistant.registerOutboundAdapter(channel, this.createSocialOutboundAdapter(channel, bridge));
+      } else {
+        this.assistant.unregisterOutboundAdapter(channel);
+      }
+    }
   }
 
   private syncAllSocialBridges(opts: { welcomeFeishuConnectorIds?: ReadonlySet<string> } = {}): void {
@@ -853,6 +899,7 @@ export class Relay {
     this.qqBridge?.sync(this.eff.connectors);
     this.dingtalkBridge?.sync(this.eff.connectors);
     this.wecomBridge?.sync(this.eff.connectors);
+    this.syncSocialOutboundAdapters();
   }
 
   private enrichConnector<T extends EffectiveConfig["connectors"][number]>(c: T): T {
@@ -2944,19 +2991,6 @@ export class Relay {
           const prevSecret = this.config.getConnectorSecret(savedId);
           const preservedOwner = prevSecret?.kind === "feishu" && prevSecret.appId === appId ? prevSecret.ownerOpenId : undefined;
           const botName = info.appName || base?.botName;
-          this.config.setConnectorSecret(
-            savedId,
-            {
-              kind: "feishu",
-              region,
-              appId,
-              appSecret,
-              ...(info.openId ? { botOpenId: info.openId } : {}),
-              ...(botName ? { botName } : {}),
-              ...(preservedOwner ? { ownerOpenId: preservedOwner } : {}),
-            },
-            actorName,
-          );
           const saved = {
             id: savedId,
             kind: "feishu" as const,
@@ -2974,7 +3008,20 @@ export class Relay {
             lastTestMessage: preservedOwner ? "凭证验证通过，长连接已启动" : "凭证验证通过，待发送配对码绑定",
           };
           const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-          const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+          const said = this.applyConnectorWithSecretRollback(
+            savedId,
+            {
+              kind: "feishu",
+              region,
+              appId,
+              appSecret,
+              ...(info.openId ? { botOpenId: info.openId } : {}),
+              ...(botName ? { botName } : {}),
+              ...(preservedOwner ? { ownerOpenId: preservedOwner } : {}),
+            },
+            nextConnectors,
+            actorName,
+          );
           this.reconfigure("config", actorName, `feishu manual connect: ${said}`);
           const view = this.enrichedConfigView();
           const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.enrichConnector(saved);
@@ -2994,11 +3041,6 @@ export class Relay {
           const prevSecret = this.config.getConnectorSecret(savedId);
           const resolvedOwner =
             ownerOpenId ?? (prevSecret?.kind === "qq" && prevSecret.appId === appId ? prevSecret.ownerOpenId : undefined);
-          this.config.setConnectorSecret(
-            savedId,
-            { kind: "qq", appId, appSecret, ...(resolvedOwner ? { ownerOpenId: resolvedOwner } : {}) },
-            actorName,
-          );
           const saved = {
             id: savedId,
             kind: "qq" as const,
@@ -3014,7 +3056,12 @@ export class Relay {
             lastTestMessage: resolvedOwner ? "QQ 凭证验证通过，长连接已启动" : "QQ 凭证验证通过，待在 QQ 发送配对码绑定",
           };
           const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-          const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+          const said = this.applyConnectorWithSecretRollback(
+            savedId,
+            { kind: "qq", appId, appSecret, ...(resolvedOwner ? { ownerOpenId: resolvedOwner } : {}) },
+            nextConnectors,
+            actorName,
+          );
           this.reconfigure("config", actorName, `qq manual connect: ${said}`);
           const view = this.enrichedConfigView();
           const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.enrichConnector(saved);
@@ -3026,28 +3073,25 @@ export class Relay {
           const rawBaseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : undefined;
           const ownerIlinkId = typeof body.ownerIlinkId === "string" && body.ownerIlinkId.trim() ? body.ownerIlinkId.trim() : undefined;
           const { baseUrl } = await this.wechatBridge.verifyManualCredentials(botToken, rawBaseUrl);
-          const matchIdx = existing.findIndex((c) => (reqId && c.id === reqId) || (c.kind === "wechat" && !c.endpoint?.startsWith("wecom://") && c.endpoint === baseUrl));
+          const normalizedBase = baseUrl.replace(/\/+$/, "");
+          const matchIdx = existing.findIndex(
+            (c) =>
+              (reqId && c.id === reqId) ||
+              (c.kind === "wechat" &&
+                !c.endpoint?.startsWith("wecom://") &&
+                (c.endpoint ?? "").replace(/\/+$/, "") === normalizedBase),
+          );
           const base = matchIdx >= 0 ? existing[matchIdx]! : null;
           const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
           const prevSecret = this.config.getConnectorSecret(savedId);
           const resolvedOwner = ownerIlinkId ?? (prevSecret?.kind === "wechat" ? prevSecret.ownerIlinkId : undefined);
-          this.config.setConnectorSecret(
-            savedId,
-            {
-              kind: "wechat",
-              botToken,
-              baseUrl,
-              ...(resolvedOwner ? { ownerIlinkId: resolvedOwner } : {}),
-            },
-            actorName,
-          );
           const saved = {
             id: savedId,
             kind: "wechat" as const,
             role: "im" as const,
             label: customLabel || "微信",
             enabled: true,
-            endpoint: `${baseUrl}/`,
+            endpoint: `${normalizedBase}/`,
             accountHint: resolvedOwner || "微信机器人",
             ownerPaired: Boolean(resolvedOwner),
             note: "微信机器人 · iLink 长轮询双向收发",
@@ -3056,7 +3100,17 @@ export class Relay {
             lastTestMessage: resolvedOwner ? "微信凭证有效，长轮询已启动" : "微信凭证有效，待在微信发送认主口令绑定",
           };
           const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-          const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+          const said = this.applyConnectorWithSecretRollback(
+            savedId,
+            {
+              kind: "wechat",
+              botToken,
+              baseUrl: normalizedBase,
+              ...(resolvedOwner ? { ownerIlinkId: resolvedOwner } : {}),
+            },
+            nextConnectors,
+            actorName,
+          );
           this.reconfigure("config", actorName, `wechat manual connect: ${said}`);
           const view = this.enrichedConfigView();
           const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.enrichConnector(saved);
@@ -3075,17 +3129,6 @@ export class Relay {
           const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
           const prevSecret = this.config.getConnectorSecret(savedId);
           const preservedOwner = prevSecret?.kind === "wecom" && prevSecret.botId === botId ? prevSecret.ownerUserId : undefined;
-          this.config.setConnectorSecret(
-            savedId,
-            {
-              kind: "wecom",
-              botId,
-              secret,
-              ...(wsUrl ? { wsUrl } : {}),
-              ...(preservedOwner ? { ownerUserId: preservedOwner } : {}),
-            },
-            actorName,
-          );
           const saved = {
             id: savedId,
             kind: "wecom" as const,
@@ -3101,7 +3144,18 @@ export class Relay {
             lastTestMessage: preservedOwner ? "企业微信长连接认证通过" : "企业微信认证通过，待在企业微信发送配对码绑定",
           };
           const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-          const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+          const said = this.applyConnectorWithSecretRollback(
+            savedId,
+            {
+              kind: "wecom",
+              botId,
+              secret,
+              ...(wsUrl ? { wsUrl } : {}),
+              ...(preservedOwner ? { ownerUserId: preservedOwner } : {}),
+            },
+            nextConnectors,
+            actorName,
+          );
           this.reconfigure("config", actorName, `wecom manual connect: ${said}`);
           const view = this.enrichedConfigView();
           const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.enrichConnector(saved);
@@ -3119,16 +3173,6 @@ export class Relay {
           const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
           const prevSecret = this.config.getConnectorSecret(savedId);
           const preservedOwner = prevSecret?.kind === "dingtalk" && prevSecret.clientId === clientId ? prevSecret.ownerStaffId : undefined;
-          this.config.setConnectorSecret(
-            savedId,
-            {
-              kind: "dingtalk",
-              clientId,
-              clientSecret,
-              ...(preservedOwner ? { ownerStaffId: preservedOwner } : {}),
-            },
-            actorName,
-          );
           const saved = {
             id: savedId,
             kind: "dingtalk" as const,
@@ -3144,7 +3188,17 @@ export class Relay {
             lastTestMessage: preservedOwner ? "钉钉凭证有效，Stream 长连接已启动" : "钉钉凭证有效，待在钉钉发送配对码绑定",
           };
           const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-          const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+          const said = this.applyConnectorWithSecretRollback(
+            savedId,
+            {
+              kind: "dingtalk",
+              clientId,
+              clientSecret,
+              ...(preservedOwner ? { ownerStaffId: preservedOwner } : {}),
+            },
+            nextConnectors,
+            actorName,
+          );
           this.reconfigure("config", actorName, `dingtalk manual connect: ${said}`);
           const view = this.enrichedConfigView();
           const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.enrichConnector(saved);
@@ -3153,7 +3207,8 @@ export class Relay {
         }
         sendError(res, 400, "bad_request", "暂不支持该平台的手动机器人凭证接入");
       } catch (err) {
-        sendError(res, 400, "bad_request", (err as Error).message || "凭证验证失败");
+        if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);
+        else sendError(res, 400, "bad_request", (err as Error).message || "凭证验证失败");
       }
       return;
     }
@@ -3179,19 +3234,6 @@ export class Relay {
         const preservedOwner =
           prevSecret?.kind === "feishu" && prevSecret.appId === appId ? prevSecret.ownerOpenId : undefined;
         const botName = info.appName || base?.botName;
-        this.config.setConnectorSecret(
-          savedId,
-          {
-            kind: "feishu",
-            region,
-            appId,
-            appSecret,
-            ...(info.openId ? { botOpenId: info.openId } : {}),
-            ...(botName ? { botName } : {}),
-            ...(preservedOwner ? { ownerOpenId: preservedOwner } : {}),
-          },
-          actorName,
-        );
         const saved = {
           id: savedId,
           kind: "feishu" as const,
@@ -3210,13 +3252,27 @@ export class Relay {
         };
         const nextConnectors =
           matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-        const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+        const said = this.applyConnectorWithSecretRollback(
+          savedId,
+          {
+            kind: "feishu",
+            region,
+            appId,
+            appSecret,
+            ...(info.openId ? { botOpenId: info.openId } : {}),
+            ...(botName ? { botName } : {}),
+            ...(preservedOwner ? { ownerOpenId: preservedOwner } : {}),
+          },
+          nextConnectors,
+          actorName,
+        );
         this.reconfigure("config", actorName, `feishu manual connect: ${said}`);
         const view = this.enrichedConfigView();
         const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.feishuBridge.enrichConnector(saved);
         sendJson(res, 200, { config: view, connector: enriched });
       } catch (err) {
-        sendError(res, 400, "bad_request", (err as Error).message || "飞书凭证验证失败");
+        if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);
+        else sendError(res, 400, "bad_request", (err as Error).message || "飞书凭证验证失败");
       }
       return;
     }

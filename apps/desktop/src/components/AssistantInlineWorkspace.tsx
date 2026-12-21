@@ -1194,11 +1194,18 @@ function socialLiveBadge(c: AssistantConnectorConfig): {
   const brand = brandForConnector(c);
   const isManagedBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
   if (!isManagedBridge) return { tone: "mint", label: "已启用" };
-  switch (c.liveState) {
+  switch (c.liveState as string | undefined) {
     case "connected":
+      if (c.ownerPaired === false) {
+        return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
+      }
+      if (c.ownerPaired === true) {
+        return { tone: "mint", label: brand === "wechat" ? "长轮询在线 · 已认主" : "长连接在线 · 已认主" };
+      }
       return { tone: "mint", label: brand === "wechat" ? "长轮询在线" : "长连接在线" };
     case "needs_pairing":
-      return { tone: "warn", label: "待认主" };
+    case "awaiting_owner":
+      return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
     case "expired":
       return { tone: "blush", label: "已过期需重扫" };
     case "needs_credentials":
@@ -1209,7 +1216,9 @@ function socialLiveBadge(c: AssistantConnectorConfig): {
     case "failed":
       return { tone: "blush", label: "连接异常" };
     default:
-      return { tone: "mint", label: "已启用" };
+      // Never falsely render green "已启用" for a managed 5-IM connector whose liveState is missing
+      // (e.g. legacy pre-sealed records awaiting re-scan).
+      return { tone: "warn", label: "待重扫接入" };
   }
 }
 
@@ -1637,17 +1646,21 @@ export function AssistantSocialAccountsSpace() {
                       <span className="faint mono">{statusSub}</span>
                     </div>
                     <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      {c.liveState === "expired" && activeSpec.qrPlatform ? (
+                      {activeSpec.qrPlatform &&
+                      (c.liveState === "expired" ||
+                        c.liveState === "needs_credentials" ||
+                        c.liveState === "failed" ||
+                        (isBridge && !c.liveState)) ? (
                         <PocketButton
                           size="sm"
                           variant="soft"
-                          data-testid="social-rescan-expired-btn"
+                          data-testid={c.liveState === "expired" ? "social-rescan-expired-btn" : "social-rescan-btn"}
                           onClick={() => {
                             setSetupMode("qr");
                             void startQrFor(activeSpec.qrPlatform!);
                           }}
                         >
-                          <span>重新扫码</span>
+                          <span>重新扫码接入</span>
                         </PocketButton>
                       ) : null}
                       {c.liveState === "needs_credentials" && isBridge ? (
@@ -1709,24 +1722,45 @@ export function AssistantSocialAccountsSpace() {
                     </div>
                   </div>
                   {isBridge && c.pairingCode && !c.ownerPaired ? (
-                    <div
-                      className="v3-social-guide-box"
-                      data-testid={brand === "feishu" ? "social-feishu-pairing-box" : "social-pairing-box"}
-                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                    >
-                      <div className="stack" style={{ gap: 2 }}>
-                        <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
-                        <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
-                      </div>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                    brand === "feishu" ? (
+                      <div
+                        className="v3-social-guide-box"
+                        data-testid="social-feishu-pairing-box"
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                       >
-                        <Copy size={12} />
-                        <span>复制</span>
-                      </PocketButton>
-                    </div>
+                        <div className="stack" style={{ gap: 2 }}>
+                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
+                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
+                        </div>
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </PocketButton>
+                      </div>
+                    ) : (
+                      <div
+                        className="v3-social-guide-box"
+                        data-testid="social-pairing-box"
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                      >
+                        <div className="stack" style={{ gap: 2 }}>
+                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
+                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
+                        </div>
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </PocketButton>
+                      </div>
+                    )
                   ) : null}
                 </div>
               );
@@ -2071,6 +2105,21 @@ export function AssistantSocialAccountsSpace() {
                     </div>
                   </div>
                   <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                    {spec.qrPlatform &&
+                    c.enabled &&
+                    (c.liveState === "expired" ||
+                      c.liveState === "needs_credentials" ||
+                      c.liveState === "failed" ||
+                      !c.liveState) ? (
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        data-testid={`social-overview-rescan-${brand}`}
+                        onClick={() => openPlatform(spec)}
+                      >
+                        重新扫码接入
+                      </PocketButton>
+                    ) : null}
                     <PocketSwitch
                       disabled={saving}
                       checked={c.enabled}

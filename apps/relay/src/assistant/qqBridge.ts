@@ -44,15 +44,57 @@ const QQ_LIVENESS_MULTIPLIER = 2.5;
 const QQ_DEFAULT_RECONNECT_BASE_MS = 3_000;
 const QQ_MAX_RECONNECT_DELAY_MS = 60_000;
 const QQ_BACKOFF_JITTER_CAP_MS = 1_500;
+const QQ_MAX_BACKOFF_EXP = 5;
+/** Minimum sustained READY uptime before resetting reconnect backoff attempt counter. */
+const QQ_SUSTAINED_HEALTHY_MS = 10_000;
 /** QQ passive reply window (~5 min); keep a 30s safety margin before falling back to proactive push. */
 const QQ_PASSIVE_WINDOW_MS = 4.5 * 60_000;
+const QQ_MAX_PASSIVE_REPLIES = 512;
 const QQ_MAX_SEEN_MESSAGES = 4_096;
 const QQ_MAX_CONCURRENT_INBOUND = 8;
 const QQ_MAX_QUEUED_INBOUND = 64;
 const QQ_MAX_REPLY_CHARS = 2_000;
 const QQ_NOTICE_COOLDOWN_MS = 60 * 60_000;
-const QQ_TOKEN_INVALID_CODES = new Set([11242, 11243, 11244, 304002]);
-const SAFE_OPENID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const QQ_MAX_NOTICE_COOLDOWNS = 1_024;
+const QQ_TOKEN_INVALID_CODES = new Set([11242, 11243, 11244, 11251, 11252, 11253, 304002]);
+const QQ_WS_AUTH_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014, 4914, 4915]);
+const SAFE_OPENID_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/;
+
+export function isSafeQqOpenId(value: string): boolean {
+  const id = value.trim();
+  if (!id || id === "." || id === ".." || id.includes("..")) return false;
+  return SAFE_OPENID_RE.test(id);
+}
+
+export function validateQqGatewayUrl(rawUrl: unknown, allowTestLoopback = false): string {
+  const candidate = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!candidate) return QQ_DEFAULT_WS_URL;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) return QQ_DEFAULT_WS_URL;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (allowTestLoopback && (parsed.protocol === "ws:" || parsed.protocol === "wss:") && (host === "127.0.0.1" || host === "localhost")) {
+      return parsed.href;
+    }
+    if (
+      parsed.protocol === "wss:" &&
+      (parsed.port === "" || parsed.port === "443") &&
+      (host === "qq.com" || host.endsWith(".qq.com"))
+    ) {
+      return parsed.href;
+    }
+    return QQ_DEFAULT_WS_URL;
+  } catch {
+    return QQ_DEFAULT_WS_URL;
+  }
+}
+
+class QqPermanentAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QqPermanentAuthError";
+  }
+}
 
 export function cleanQqInboundText(raw: string): string {
   return raw
@@ -69,6 +111,7 @@ export interface QqApiClientOptions {
   appSecret: string;
   tokenUrlOverride?: string;
   apiBaseOverride?: string;
+  allowTestGatewayUrl?: boolean;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -78,6 +121,7 @@ export class QqApiClient {
   private readonly appSecret: string;
   private readonly tokenUrl: string;
   private readonly apiBase: string;
+  private readonly allowTestGatewayUrl: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private cachedToken: { token: string; expiresAt: number } | null = null;
@@ -88,6 +132,10 @@ export class QqApiClient {
     this.appSecret = opts.appSecret;
     this.tokenUrl = opts.tokenUrlOverride ?? QQ_TOKEN_ENDPOINT;
     this.apiBase = (opts.apiBaseOverride ?? QQ_API_BASE).replace(/\/+$/, "");
+    this.allowTestGatewayUrl =
+      opts.allowTestGatewayUrl === true ||
+      this.apiBase.startsWith("http://127.0.0.1") ||
+      this.apiBase.startsWith("http://localhost");
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.now = opts.now ?? Date.now;
   }
@@ -114,8 +162,16 @@ export class QqApiClient {
       } | null;
       const tok = typeof body?.access_token === "string" ? body.access_token.trim() : "";
       if (!res.ok || !tok) {
-        if (forceRefresh) this.cachedToken = null;
-        throw new Error(`QQ 鉴权失败：${body?.message || body?.msg || `HTTP ${res.status}`}`);
+        this.cachedToken = null;
+        const msg = `QQ 鉴权失败：${body?.message || body?.msg || `HTTP ${res.status}`}`;
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          (typeof body?.code === "number" && QQ_TOKEN_INVALID_CODES.has(body.code))
+        ) {
+          throw new QqPermanentAuthError(msg);
+        }
+        throw new Error(msg);
       }
       const ttlS = Math.max(QQ_MIN_TOKEN_TTL_S, Number(body?.expires_in ?? 7200));
       this.cachedToken = {
@@ -140,7 +196,6 @@ export class QqApiClient {
       redirect: "error",
       signal: AbortSignal.timeout(QQ_API_TIMEOUT_MS),
     });
-    const body = (await res.json().catch(() => null)) as { url?: string } | null;
     if (res.status === 401) {
       const fresh = await this.getAccessToken(true);
       const retry = await this.fetchImpl(`${this.apiBase}/gateway`, {
@@ -150,23 +205,10 @@ export class QqApiClient {
         signal: AbortSignal.timeout(QQ_API_TIMEOUT_MS),
       });
       const retryBody = (await retry.json().catch(() => null)) as { url?: string } | null;
-      return typeof retryBody?.url === "string" && retryBody.url.trim()
-        ? retryBody.url.trim()
-        : QQ_DEFAULT_WS_URL;
+      return validateQqGatewayUrl(retryBody?.url, this.allowTestGatewayUrl);
     }
-    const rawUrl = typeof body?.url === "string" && body.url.trim() ? body.url.trim() : QQ_DEFAULT_WS_URL;
-    if (this.fetchImpl === fetch && !this.apiBase.startsWith("http://127.0.0.1") && !this.apiBase.startsWith("http://localhost")) {
-      try {
-        const parsed = new URL(rawUrl);
-        const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-        if (parsed.protocol !== "wss:" || (host !== "qq.com" && !host.endsWith(".qq.com")) || parsed.username || parsed.password) {
-          return QQ_DEFAULT_WS_URL;
-        }
-      } catch {
-        return QQ_DEFAULT_WS_URL;
-      }
-    }
-    return rawUrl;
+    const body = (await res.json().catch(() => null)) as { url?: string } | null;
+    return validateQqGatewayUrl(body?.url, this.allowTestGatewayUrl);
   }
 
   async sendText(opts: {
@@ -177,7 +219,7 @@ export class QqApiClient {
     msgSeq?: number;
   }): Promise<{ ok: boolean; id?: string; error?: string }> {
     const targetId = opts.targetId.trim();
-    if (!SAFE_OPENID_RE.test(targetId)) {
+    if (!isSafeQqOpenId(targetId)) {
       return { ok: false, error: "QQ 目标标识格式不合法" };
     }
     const path =
@@ -251,8 +293,10 @@ export interface QqBridgeDeps {
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   tokenUrlOverride?: string;
   apiBaseOverride?: string;
+  allowTestGatewayUrl?: boolean;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocket;
+  heartbeatIntervalOverrideMs?: number;
   reconnectBaseMs?: number;
   now?: () => number;
 }
@@ -273,6 +317,9 @@ interface ManagedQqRuntime {
   heartbeatTimer: ReturnType<typeof setTimeout> | null;
   livenessTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
+  healthyResetTimer: ReturnType<typeof setTimeout> | null;
+  reconnectAttempt: number;
+  forceRefreshNextToken: boolean;
   generation: number;
   passiveReplies: Map<string, { scope: "c2c" | "group"; targetId: string; msgId: string; at: number; nextSeq: number }>;
   lastInboundAt?: number;
@@ -341,6 +388,7 @@ export class QqBridgeManager {
     if (rt.heartbeatTimer) { clearTimeout(rt.heartbeatTimer); rt.heartbeatTimer = null; }
     if (rt.livenessTimer) { clearTimeout(rt.livenessTimer); rt.livenessTimer = null; }
     if (rt.reconnectTimer) { clearTimeout(rt.reconnectTimer); rt.reconnectTimer = null; }
+    if (rt.healthyResetTimer) { clearTimeout(rt.healthyResetTimer); rt.healthyResetTimer = null; }
   }
 
   private dropSocket(rt: ManagedQqRuntime): void {
@@ -560,6 +608,7 @@ export class QqBridgeManager {
       appSecret: secret.appSecret,
       tokenUrlOverride: this.deps.tokenUrlOverride,
       apiBaseOverride: this.deps.apiBaseOverride,
+      allowTestGatewayUrl: this.deps.allowTestGatewayUrl,
       fetchImpl: this.deps.fetchImpl,
       now: this.now,
     });
@@ -578,6 +627,9 @@ export class QqBridgeManager {
       heartbeatTimer: null,
       livenessTimer: null,
       reconnectTimer: null,
+      healthyResetTimer: null,
+      reconnectAttempt: 0,
+      forceRefreshNextToken: false,
       generation: 1,
       passiveReplies: new Map(),
     };
@@ -608,25 +660,39 @@ export class QqBridgeManager {
     this.deps.onStateChanged?.();
 
     const base = this.deps.reconnectBaseMs ?? QQ_DEFAULT_RECONNECT_BASE_MS;
-    let attempt = 0;
+    let waitFirst = !initial;
 
     while (!this.closed && rt.generation === gen && this.runtimes.get(rt.connectorId) === rt) {
-      if (attempt > 0) {
-        const exp = Math.min(QQ_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, Math.min(attempt - 1, 4)));
+      if (waitFirst) {
+        const expPower = Math.min(rt.reconnectAttempt, QQ_MAX_BACKOFF_EXP);
+        const exp = Math.min(QQ_MAX_RECONNECT_DELAY_MS, base * Math.pow(2, expPower));
         const jitter = Math.floor(Math.random() * Math.min(exp, QQ_BACKOFF_JITTER_CAP_MS));
+        rt.reconnectAttempt = Math.min(rt.reconnectAttempt + 1, QQ_MAX_BACKOFF_EXP);
         const ok = await this.scheduleReconnectDelay(rt, gen, exp + jitter);
         if (!ok) return;
       }
-      attempt += 1;
+      waitFirst = true;
 
       try {
-        const token = await rt.api.getAccessToken(attempt > 1);
+        const mustRefresh = rt.forceRefreshNextToken;
+        rt.forceRefreshNextToken = false;
+        const token = await rt.api.getAccessToken(mustRefresh);
         const wsUrl = await rt.api.getGatewayUrl();
         if (this.closed || rt.generation !== gen) return;
         const opened = await this.openSocket(rt, wsUrl, token, gen);
         if (opened) return;
       } catch (err) {
         if (this.closed || rt.generation !== gen) return;
+        if (err instanceof QqPermanentAuthError) {
+          rt.wsState = "failed";
+          rt.wsError = err.message.slice(0, 200);
+          this.deps.onStateChanged?.();
+          this.deps.onEvent?.("warn", "qq permanent auth failure", {
+            connectorId: rt.connectorId,
+            error: rt.wsError,
+          });
+          return;
+        }
         rt.wsState = "reconnecting";
         rt.wsError = (err as Error).message?.slice(0, 200) || "QQ 网关连接失败";
         this.deps.onStateChanged?.();
@@ -682,19 +748,24 @@ export class QqBridgeManager {
     });
   }
 
-  private armHeartbeatAndLiveness(rt: ManagedQqRuntime, ws: WebSocket, gen: number): void {
-    const resetLiveness = () => {
-      if (rt.livenessTimer) clearTimeout(rt.livenessTimer);
-      const livenessMs = Math.max(QQ_MIN_HEARTBEAT_MS, Math.round(rt.heartbeatMs * QQ_LIVENESS_MULTIPLIER));
-      rt.livenessTimer = setTimeout(() => {
-        if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
-        this.deps.onEvent?.("warn", "qq ws liveness timeout, reconnecting", { connectorId: rt.connectorId });
-        void this.connectLoop(rt, gen, false);
-      }, livenessMs);
-      rt.livenessTimer.unref?.();
-    };
+  private resetLiveness(rt: ManagedQqRuntime, ws: WebSocket, gen: number): void {
+    if (rt.livenessTimer) clearTimeout(rt.livenessTimer);
+    const livenessMs = Math.max(QQ_MIN_HEARTBEAT_MS, Math.round(rt.heartbeatMs * QQ_LIVENESS_MULTIPLIER));
+    rt.livenessTimer = setTimeout(() => {
+      if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      this.deps.onEvent?.("warn", "qq ws liveness timeout, reconnecting", { connectorId: rt.connectorId });
+      void this.connectLoop(rt, gen, false);
+    }, livenessMs);
+    rt.livenessTimer.unref?.();
+  }
+
+  /** Fixed-cadence heartbeat loop; never starved or reset by inbound chat traffic. */
+  private startHeartbeat(rt: ManagedQqRuntime, ws: WebSocket, gen: number): void {
+    if (rt.heartbeatTimer) {
+      clearTimeout(rt.heartbeatTimer);
+      rt.heartbeatTimer = null;
+    }
     const scheduleBeat = () => {
-      if (rt.heartbeatTimer) clearTimeout(rt.heartbeatTimer);
       rt.heartbeatTimer = setTimeout(() => {
         if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
         if (ws.readyState === WebSocket.OPEN) {
@@ -709,17 +780,17 @@ export class QqBridgeManager {
       }, rt.heartbeatMs);
       rt.heartbeatTimer.unref?.();
     };
-    resetLiveness();
     scheduleBeat();
   }
 
   private attachLiveSocket(rt: ManagedQqRuntime, ws: WebSocket, token: string, gen: number): void {
-    const triggerReconnect = () => {
+    const triggerReconnect = (forceRefreshToken = false) => {
       if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
+      if (forceRefreshToken) rt.forceRefreshNextToken = true;
       void this.connectLoop(rt, gen, false);
     };
-    ws.on("close", triggerReconnect);
-    ws.on("error", triggerReconnect);
+    ws.on("close", (code: number) => triggerReconnect(QQ_WS_AUTH_CLOSE_CODES.has(code)));
+    ws.on("error", () => triggerReconnect(false));
     ws.on("message", (raw: WebSocket.RawData) => {
       if (this.closed || rt.generation !== gen || rt.ws !== ws) return;
       const text = Buffer.isBuffer(raw)
@@ -739,8 +810,13 @@ export class QqBridgeManager {
       }
       const op = frame.op;
       if (op === 10) {
-        const hbMs = Number((frame.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval ?? QQ_DEFAULT_HEARTBEAT_MS);
-        rt.heartbeatMs = Number.isFinite(hbMs) && hbMs > 0 ? Math.max(QQ_MIN_HEARTBEAT_MS, hbMs) : QQ_DEFAULT_HEARTBEAT_MS;
+        const hbMs = this.deps.heartbeatIntervalOverrideMs ??
+          Number((frame.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval ?? QQ_DEFAULT_HEARTBEAT_MS);
+        rt.heartbeatMs = this.deps.heartbeatIntervalOverrideMs
+          ? Math.max(20, this.deps.heartbeatIntervalOverrideMs)
+          : Number.isFinite(hbMs) && hbMs > 0
+            ? Math.max(QQ_MIN_HEARTBEAT_MS, hbMs)
+            : QQ_DEFAULT_HEARTBEAT_MS;
         try {
           ws.send(
             JSON.stringify({
@@ -753,19 +829,27 @@ export class QqBridgeManager {
             }),
           );
         } catch {
-          triggerReconnect();
+          triggerReconnect(false);
           return;
         }
-        this.armHeartbeatAndLiveness(rt, ws, gen);
+        this.resetLiveness(rt, ws, gen);
+        this.startHeartbeat(rt, ws, gen);
       } else if (op === 11) {
-        this.armHeartbeatAndLiveness(rt, ws, gen);
+        this.resetLiveness(rt, ws, gen);
       } else if (op === 0) {
-        this.armHeartbeatAndLiveness(rt, ws, gen);
+        this.resetLiveness(rt, ws, gen);
         const evType = typeof frame.t === "string" ? frame.t : "";
         const evData = frame.d && typeof frame.d === "object" ? frame.d : {};
         if (evType === "READY") {
           rt.wsState = "connected";
           rt.wsError = undefined;
+          if (rt.healthyResetTimer) clearTimeout(rt.healthyResetTimer);
+          rt.healthyResetTimer = setTimeout(() => {
+            if (!this.closed && rt.generation === gen && rt.ws === ws && rt.wsState === "connected") {
+              rt.reconnectAttempt = 0;
+            }
+          }, QQ_SUSTAINED_HEALTHY_MS);
+          rt.healthyResetTimer.unref?.();
           const userObj = evData.user as { username?: string } | undefined;
           if (typeof userObj?.username === "string" && userObj.username.trim() && userObj.username.trim() !== rt.botName) {
             rt.botName = userObj.username.trim().slice(0, 64);
@@ -783,6 +867,7 @@ export class QqBridgeManager {
         }
       } else if (op === 7 || op === 9) {
         this.deps.onEvent?.("info", `qq ws reconnect requested (op=${op})`, { connectorId: rt.connectorId });
+        if (op === 9) rt.forceRefreshNextToken = true;
         void this.connectLoop(rt, gen, false);
       }
     });
@@ -824,6 +909,7 @@ export class QqBridgeManager {
     }
 
     const scope: "c2c" | "group" = isGroup ? "group" : "c2c";
+    rt.passiveReplies.delete(chatId);
     rt.passiveReplies.set(chatId, {
       scope,
       targetId: chatId,
@@ -831,6 +917,11 @@ export class QqBridgeManager {
       at: this.now(),
       nextSeq: 1,
     });
+    while (rt.passiveReplies.size > QQ_MAX_PASSIVE_REPLIES) {
+      const oldest = rt.passiveReplies.keys().next().value;
+      if (oldest) rt.passiveReplies.delete(oldest);
+      else break;
+    }
 
     if (!rt.secret.ownerOpenId) {
       if (!isGroup && rt.pairingCode && normalizePairingCandidate(text) === rt.pairingCode) {
@@ -902,7 +993,13 @@ export class QqBridgeManager {
     const now = this.now();
     const prev = this.noticeCooldowns.get(key) ?? 0;
     if (now - prev < QQ_NOTICE_COOLDOWN_MS) return;
+    this.noticeCooldowns.delete(key);
     this.noticeCooldowns.set(key, now);
+    while (this.noticeCooldowns.size > QQ_MAX_NOTICE_COOLDOWNS) {
+      const oldest = this.noticeCooldowns.keys().next().value;
+      if (oldest) this.noticeCooldowns.delete(oldest);
+      else break;
+    }
     await this.sendChunks(rt, "c2c", targetId, text, msgId, 1).catch(() => {});
   }
 
@@ -955,6 +1052,10 @@ export class QqBridgeManager {
           ).catch(() => {});
           return;
         }
+        if (this.closed) {
+          this.releaseSlot();
+          return;
+        }
         try {
           const replyText = await this.deps.askAssistant({
             connectorId: rt.connectorId,
@@ -977,14 +1078,19 @@ export class QqBridgeManager {
               direction: "inbound",
             },
           });
-          await this.sendChunks(
+          const passive = rt.passiveReplies.get(turn.chatId);
+          const startSeq = passive && passive.msgId === turn.messageId ? passive.nextSeq : 1;
+          const sendRes = await this.sendChunks(
             rt,
             turn.scope,
             turn.chatId,
             replyText || "收到，但这次没生成可显示的回复。",
             turn.messageId,
-            1,
+            startSeq,
           );
+          if (passive && passive.msgId === turn.messageId) {
+            passive.nextSeq = startSeq + Math.max(1, sendRes.sentChunks);
+          }
           this.deps.onEvent?.("info", "qq turn replied", {
             connectorId: rt.connectorId,
             chatId: turn.chatId.slice(-8),

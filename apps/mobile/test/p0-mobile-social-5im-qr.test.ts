@@ -238,13 +238,31 @@ test("Mobile 5-IM demo QR start -> poll -> complete and manual credential bindin
   assert.equal(testRes.ok, true);
 });
 
-test("Mobile plugins screen wires 5-IM QRCode sheet, pairing code copy, and stays brand-clean", () => {
+test("Legacy unsealed WeChat & failed connectors never falsely render green 已启用 in Mobile live state", () => {
+  const legacyCases: AssistantConnectorConfig[] = [
+    { id: "leg1", kind: "wechat", label: "旧微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "needs_credentials" },
+    { id: "leg2", kind: "wechat", label: "无状态微信", enabled: true },
+    { id: "leg3", kind: "wechat", label: "过期微信", enabled: true, liveState: "expired" },
+    { id: "leg4", kind: "qq", label: "异常QQ", enabled: true, liveState: "failed" },
+  ];
+  for (const conn of legacyCases) {
+    const badge = mobileAssistant.formatMobileSocialLiveState(conn);
+    assert.notEqual(badge.tone, "good", `${conn.id} must NEVER render green good tone`);
+    assert.notEqual(badge.label, "已启用", `${conn.id} must NEVER render 已启用`);
+  }
+});
+
+test("Mobile plugins screen wires 5-IM QRCode sheet, horizontal 6-tab bar, empty search guard, rescan CTA, and stays brand-clean", () => {
   const pluginsPath = nodeUrl.fileURLToPath(new URL("../src/app/assistant-config/plugins.tsx", import.meta.url));
   const src = nodeFs.readFileSync(pluginsPath, "utf8");
   assert.match(src, /MOBILE_SOCIAL_PLATFORMS/);
   assert.match(src, /<QRCode\s+value=\{socialQr\.qrUrl\}/);
   assert.match(src, /formatMobileSocialLiveState/);
   assert.match(src, /扫码一键接入/);
-  assert.match(src, /重新扫码/);
+  assert.match(src, /重新扫码接入/);
+  assert.match(src, /MARKET_TAB_MIN_ITEM_WIDTH_PX/);
+  assert.match(src, /horizontal[\s\S]*showsHorizontalScrollIndicator=\{false\}[\s\S]*<PocketSegmented/);
+  assert.match(src, /showSocial && \(filteredSocialPlatforms\.length > 0 \|\| tab === "social"\)/);
+  assert.match(src, /无匹配社交平台/);
   assert.doesNotMatch(src, /xc-reminder|omp-im|ibuki|小吹/i);
 });
