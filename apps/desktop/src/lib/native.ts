@@ -1295,6 +1295,37 @@ export const native = {
           offset: params.offset ?? null,
         })
       : null,
+  localWriteFile: async (params: {
+    cwd?: string;
+    path: string;
+    content: string;
+    expectedMtime?: number;
+    force?: boolean;
+  }): Promise<(RpcResult<"files.write"> & { resolvedPath?: string }) | null> => {
+    if (!inTauri()) return null;
+    try {
+      return await invoke<RpcResult<"files.write"> & { resolvedPath?: string }>("local_write_file", {
+        cwd: params.cwd?.trim() || null,
+        path: params.path,
+        content: params.content,
+        expectedMtime:
+          typeof params.expectedMtime === "number" && Number.isFinite(params.expectedMtime)
+            ? Math.trunc(params.expectedMtime)
+            : null,
+        force: Boolean(params.force),
+      });
+    } catch (err) {
+      const raw = typeof err === "string" ? err : (err as Error)?.message || String(err);
+      if (raw.startsWith("CONFLICT:")) {
+        const conflictErr = new Error(raw.slice("CONFLICT:".length).trim() || "文件已被外部修改") as Error & {
+          code?: string;
+        };
+        conflictErr.code = "conflict";
+        throw conflictErr;
+      }
+      throw new Error(raw);
+    }
+  },
   localSearchFiles: async (params: {
     root: string;
     query: string;

@@ -432,6 +432,27 @@
   white-space: nowrap;
 }
 
+.cv-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 340px;
+  min-width: 0;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 24%, transparent);
+  color: var(--warn-text);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cv-readonly-badge > svg {
+  flex: none;
+}
+
 .cv-footer-btn {
   display: inline-flex;
   align-items: center;

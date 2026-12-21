@@ -19,6 +19,7 @@ import {
   ChevronUp,
   Copy,
   Hash,
+  Lock,
   Search,
   WrapText,
   X,
@@ -107,6 +108,8 @@ export interface VirtualizedCodeViewerProps {
   highlightEndLine?: number;
   /** Optional double-click handler to seamlessly switch from read-only source into editing at exact line/col. */
   onDoubleClickLine?: (target: { lineNumber: number; column: number; scrollTop: number }) => void;
+  /** Optional explicit read-only explanation shown in the status bar when inline editing is unavailable. */
+  readOnlyReason?: string | null;
 }
 
 /**
@@ -327,6 +330,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   highlightStartLine,
   highlightEndLine,
   onDoubleClickLine,
+  readOnlyReason,
 }: VirtualizedCodeViewerProps) {
   const toast = useToast();
   const findRegId = useId();
@@ -1291,6 +1295,16 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       <div className="cv-footer">
         <div className="cv-footer-group">
           <span className="cv-lang-badge">{LANG_DISPLAY[codeLang]}</span>
+          {readOnlyReason ? (
+            <span
+              className="cv-readonly-badge truncate"
+              data-testid="cv-readonly-badge"
+              title={`只读：${readOnlyReason}`}
+            >
+              <Lock size={10.5} aria-hidden="true" />
+              <span className="truncate">只读 · {readOnlyReason}</span>
+            </span>
+          ) : null}
           <button
             type="button"
             className="cv-footer-btn mono"
