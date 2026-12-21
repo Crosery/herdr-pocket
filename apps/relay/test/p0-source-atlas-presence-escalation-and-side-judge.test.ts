@@ -1298,6 +1298,7 @@ describe("Track 2: Unified Source Atlas, Live Owner Activity, Permanent Social T
 
     const aliceDev = relay.store.createDevice({ kind: "viewer", name: "AliceMac", platform: "darwin" });
     const bobDev = relay.store.createDevice({ kind: "viewer", name: "BobMac", platform: "darwin" });
+    const carolDev = relay.store.createDevice({ kind: "viewer", name: "CarolMac", platform: "darwin" });
     const alice = new TeaHouseEngine({
       transport: makeTeaTransport(aliceDev.token),
       deviceId: aliceDev.device.id,
@@ -1312,12 +1313,28 @@ describe("Track 2: Unified Source Atlas, Live Owner Activity, Permanent Social T
       pairSecret: generateTeaVaultSyncKey(),
       displayName: "Bob",
     });
-    const [aliceId] = await Promise.all([alice.init(), bob.init()]);
-    const inv = await alice.createInvite("dm");
-    await bob.acceptInvite(inv.url);
+    const carol = new TeaHouseEngine({
+      transport: makeTeaTransport(carolDev.token),
+      deviceId: carolDev.device.id,
+      accountId: "carol",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Carol",
+    });
+    // Register primary owner Alice first so `tea.getPrimaryIdentity()` deterministically resolves to Alice
+    // even when multiple identities are created within the same millisecond.
+    const aliceId = await alice.init();
+    const bobId = await bob.init();
+    const carolId = await carol.init();
+    assert.equal(relay.tea.getPrimaryIdentity()?.identityId, aliceId.identityId);
+    const invAb = await alice.createInvite("dm");
+    const abAccepted = await bob.acceptInvite(invAb.url);
     await alice.syncAll();
+    const invBc = await bob.createInvite("dm");
+    await carol.acceptInvite(invBc.url);
+    await bob.syncAll();
 
-    // P0-3: With default teaPeerConsultHandler === null, Bob POST /v1/tea/consults routes through assistant.handleInboundTeaPeerMessage!
+    // P0-3 + R2-P1-1 + R2-P2-1:
+    // 1. Bob -> Alice (inbound to primary owner) auto-answers cleanly AND Bob's request MUST NOT pollute ownerActivity!
     const consultRes = await fetch(`${base}/v1/tea/consults`, {
       method: "POST",
       headers: {
@@ -1334,10 +1351,59 @@ describe("Track 2: Unified Source Atlas, Live Owner Activity, Permanent Social T
     const consultJson = (await consultRes.json()) as {
       consult: { status: string; reply?: string; consultId: string };
     };
-    assert.equal(consultJson.consult.status, "answered", "P0-3: live POST /v1/tea/consults must auto-answer via assistant.handleInboundTeaPeerMessage");
+    assert.equal(consultJson.consult.status, "answered", "P0-3: Bob -> Alice consult must auto-answer via assistant.handleInboundTeaPeerMessage");
     assert.ok(consultJson.consult.reply?.includes("journalctl"));
     assert.equal(consultJson.consult.reply?.includes("TEACONSULTLEAK"), false, "P0-3: outbound consult reply must redact secrets");
     assert.equal(sideLlmInvocations, 1);
+
+    // R2-P2-1: Bob sending a Tea House room message or consult must NEVER pollute owner's OwnerActivityTracker
+    await bob.sendMessage(abAccepted.room.id, "Bob 外部茶话会消息");
+    const ownerSnapAfterBob = relay.ownerActivity.snapshot();
+    assert.equal(
+      ownerSnapAfterBob.recentSignals.some((s) => s.deviceName === "BobMac"),
+      false,
+      "R2-P2-1: non-owner Tea House activity must NEVER pollute ownerActivity",
+    );
+
+    // R2-P1-1: Owner Alice -> friend Bob consult MUST remain `pending` (NEVER hijack or impersonate Bob!)
+    const aliceToBobRes = await fetch(`${base}/v1/tea/consults`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceDev.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerIdentityId: bobId.identityId,
+        question: "Bob 你那边怎么打包？",
+        waitMs: 0,
+      }),
+    });
+    assert.equal(aliceToBobRes.status, 200);
+    const aliceToBobJson = (await aliceToBobRes.json()) as { consult: { status: string } };
+    assert.equal(aliceToBobJson.consult.status, "pending", "R2-P1-1: Alice -> Bob consult must stay pending (never impersonate Bob)");
+    assert.equal(sideLlmInvocations, 1, "R2-P1-1: Alice -> Bob consult must not invoke local side judge");
+    assert.ok(
+      relay.ownerActivity.snapshot().recentSignals.some((s) => s.surface === "tea" && s.deviceName === "AliceMac"),
+      "R2-P2-1: owner Alice's own Tea House activity IS recorded in ownerActivity",
+    );
+
+    // R2-P1-1: Peer Bob -> peer Carol consult MUST also remain `pending` (NEVER hijack Carol!)
+    const bobToCarolRes = await fetch(`${base}/v1/tea/consults`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobDev.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerIdentityId: carolId.identityId,
+        question: "Carol 请教一下前端问题",
+        waitMs: 0,
+      }),
+    });
+    assert.equal(bobToCarolRes.status, 200);
+    const bobToCarolJson = (await bobToCarolRes.json()) as { consult: { status: string } };
+    assert.equal(bobToCarolJson.consult.status, "pending", "R2-P1-1: Bob -> Carol consult must stay pending (never hijack Carol)");
+    assert.equal(sideLlmInvocations, 1, "R2-P1-1: Bob -> Carol consult must not invoke local side judge");
 
     // P1-4: Disable subAssistant via /v1/assistant/config -> sideLlm MUST NOT be called!
     const cfgBeforeRes = await fetch(`${base}/v1/assistant/config`, {

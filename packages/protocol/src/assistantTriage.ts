@@ -510,7 +510,7 @@ const ACTIVITY_SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: st
   { pattern: /\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, replacement: "***" },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: "jwt***" },
   {
-    pattern: /(?<![A-Za-z0-9])([A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|private[_-]?key|cookie))\b\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?/gi,
+    pattern: /(?<![A-Za-z0-9])([A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|private[_-]?key|cookie))\b["']?\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?/gi,
     replacement: "$1=***",
   },
   { pattern: /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, replacement: "$1***@" },

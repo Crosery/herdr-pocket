@@ -1793,7 +1793,7 @@ export class TeaStore {
 
   getPrimaryIdentity(): TeaPublicIdentity | null {
     const row = this.db
-      .prepare("SELECT * FROM tea_identities ORDER BY created_at ASC LIMIT 1")
+      .prepare("SELECT * FROM tea_identities ORDER BY created_at ASC, rowid ASC LIMIT 1")
       .get() as IdentityRow | undefined;
     return row ? this.mapIdentity(row) : null;
   }

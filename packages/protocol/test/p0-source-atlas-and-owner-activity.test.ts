@@ -280,5 +280,11 @@ describe("Track 2 Protocol: Tea House Origin, Owner Activity Frames, and Unified
     assert.ok(frame);
     assert.equal(frame.label?.includes("frame_cs_1122"), false);
     assert.equal(frame.agentKey?.includes("frame_pk_3344"), false);
+
+    // R2-P2-2: JSON-quoted keys (`{"access_token":"json_tok_777"}`) must also be redacted
+    const cleanJsonSecret = sanitizeOwnerActivityLabel('payload {"access_token":"json_tok_777","client_secret": "json_cs_888"}');
+    assert.ok(cleanJsonSecret);
+    assert.equal(cleanJsonSecret.includes("json_tok_777"), false, "JSON-quoted access_token must be redacted");
+    assert.equal(cleanJsonSecret.includes("json_cs_888"), false, "JSON-quoted client_secret must be redacted");
   });
 });

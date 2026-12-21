@@ -4041,13 +4041,16 @@ export class Relay {
             question: safeQ,
             waitMs,
           });
-          this.ownerActivity.record({
-            surface: "tea",
-            kind: "im_message",
-            label: "茶话会请教",
-            deviceId: auth.id,
-            deviceName: auth.name,
-          });
+          const primaryOwnerId = this.tea.getPrimaryIdentity()?.identityId ?? null;
+          if (primaryOwnerId && caller.identityId === primaryOwnerId) {
+            this.ownerActivity.record({
+              surface: "tea",
+              kind: "im_message",
+              label: "茶话会请教",
+              deviceId: auth.id,
+              deviceName: auth.name,
+            });
+          }
           sendJson(res, 200, { consult: result });
           return;
         }
@@ -4247,13 +4250,16 @@ export class Relay {
             aad: String(body.aad ?? ""),
           });
           if (!deduplicated) {
-            this.ownerActivity.record({
-              surface: "tea",
-              kind: "im_message",
-              label: "茶话会消息",
-              deviceId: auth.id,
-              deviceName: auth.name,
-            });
+            const primaryOwnerId = this.tea.getPrimaryIdentity()?.identityId ?? null;
+            if (primaryOwnerId && message.senderIdentityId === primaryOwnerId) {
+              this.ownerActivity.record({
+                surface: "tea",
+                kind: "im_message",
+                label: "茶话会消息",
+                deviceId: auth.id,
+                deviceName: auth.name,
+              });
+            }
             const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
             this.sendToViewerDevices(targetDevices, {
               type: "tea_message",
@@ -4413,40 +4419,52 @@ export class Relay {
       } catch {
         // Fall through to bounded poll wait for remote peer reply.
       }
-    } else if (!params.fromLocalAssistantTool && (this.assistant.state().ready || Boolean(this.opts.sideLlm))) {
-      // Production Tea House first-class source routing (P0-3): when no custom consult handler is
-      // installed, route inbound external peer consults through the Assistant Layer 1 -> Layer 2
-      // pipeline with strict bidirectional `redactTeaConsultSecrets` privacy wall.
-      try {
-        const routed = await this.assistant.handleInboundTeaPeerMessage({
-          text: record.question,
-          peerName: record.requesterDisplayName,
-          peerIdentityId: record.requesterIdentityId,
-          roomId: record.roomId,
-          consultId: record.consultId,
-          chatType: "dm",
-          flushImmediately: true,
-        });
-        if (typeof routed.reply === "string" && routed.reply.trim()) {
-          const safeReply = redactTeaConsultSecrets(routed.reply);
-          const answered = this.tea.answerPeerConsult(record.consultId, record.targetIdentityId, safeReply);
-          this.sendToViewerDevices(answered.notifyDevices, {
-            type: "tea_event",
-            event: {
-              kind: "peer_consult_reply",
-              consultId: answered.record.consultId,
-              roomId: answered.record.roomId,
-              requesterIdentityId: answered.record.requesterIdentityId,
-              responderIdentityId: answered.record.targetIdentityId,
-              responderDisplayName: answered.record.targetDisplayName,
-              reply: answered.record.reply ?? "",
-              repliedAt: answered.record.repliedAt ?? Date.now(),
-            },
+    } else {
+      const primaryOwnerId = this.tea.getPrimaryIdentity()?.identityId ?? null;
+      const isInboundToOwner = Boolean(
+        primaryOwnerId &&
+          record.targetIdentityId === primaryOwnerId &&
+          record.requesterIdentityId !== primaryOwnerId,
+      );
+      if (
+        !params.fromLocalAssistantTool &&
+        isInboundToOwner &&
+        (this.assistant.state().ready || Boolean(this.opts.sideLlm))
+      ) {
+        // Production Tea House first-class source routing (P0-3 / R2-P1-1): strictly only route
+        // inbound peer consults targeting this Relay's primary owner to the local assistant
+        // (never hijacking owner->peer or peer->peer consults), with bidirectional secret redaction.
+        try {
+          const routed = await this.assistant.handleInboundTeaPeerMessage({
+            text: record.question,
+            peerName: record.requesterDisplayName,
+            peerIdentityId: record.requesterIdentityId,
+            roomId: record.roomId,
+            consultId: record.consultId,
+            chatType: "dm",
+            flushImmediately: true,
           });
-          return mapConsultRecordToResult(answered.record);
+          if (typeof routed.reply === "string" && routed.reply.trim()) {
+            const safeReply = redactTeaConsultSecrets(routed.reply);
+            const answered = this.tea.answerPeerConsult(record.consultId, record.targetIdentityId, safeReply);
+            this.sendToViewerDevices(answered.notifyDevices, {
+              type: "tea_event",
+              event: {
+                kind: "peer_consult_reply",
+                consultId: answered.record.consultId,
+                roomId: answered.record.roomId,
+                requesterIdentityId: answered.record.requesterIdentityId,
+                responderIdentityId: answered.record.targetIdentityId,
+                responderDisplayName: answered.record.targetDisplayName,
+                reply: answered.record.reply ?? "",
+                repliedAt: answered.record.repliedAt ?? Date.now(),
+              },
+            });
+            return mapConsultRecordToResult(answered.record);
+          }
+        } catch {
+          // Fall through to bounded poll wait for remote peer reply.
         }
-      } catch {
-        // Fall through to bounded poll wait for remote peer reply.
       }
     }
 
