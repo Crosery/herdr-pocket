@@ -325,4 +325,63 @@ describe("P0 Track B Relay: Generalized Stale Recurring Task Self-Healing", () =
       rmSync(dir, { recursive: true, force: true, maxRetries: CLEANUP_MAX_RETRIES, retryDelay: CLEANUP_RETRY_DELAY_MS });
     }
   });
+
+  it("[P1-1] checking a today recurring task done BEFORE its scheduled slot advances strictly to tomorrow (never resurrects today's slot)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-p0-early-done-recur-"));
+    try {
+      // Now is 20:00, and the user manually checks off today's 21:30 daily task as "done" early.
+      const nowMs = cnTime("2026-12-21T20:00");
+      const store = new Store(join(dir, "relay.db"));
+      const sealer = new Sealer(join(dir, "relay.key"));
+      const workspace = store.workspace(sealer);
+
+      workspace.upsertTask({
+        id: "early-done-daily-2130",
+        title: "晚报：刷推特 + linux.do 热帖",
+        dateKey: "2026-12-21",
+        scheduledTime: "21:30",
+        triggerAt: cnTime("2026-12-21T21:30"),
+        triggerAssistant: true,
+        executor: "assistant",
+        recurrence: { kind: "daily", times: ["21:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+        status: "done",
+        priority: "p2",
+        source: "assistant",
+        createdAt: cnTime("2026-12-14T20:00"),
+        updatedAt: nowMs,
+      });
+
+      const assistant = new Assistant({
+        store,
+        workspace,
+        now: () => nowMs,
+        reminderTickMs: REMINDER_TIMER_IDLE_MS,
+        host: makeStubHost(() => nowMs),
+      });
+
+      try {
+        const advanced = workspace.getTask("early-done-daily-2130")?.task;
+        assert.ok(advanced);
+        assert.equal(
+          advanced.dateKey,
+          "2026-12-22",
+          "early done at 20:00 for today's 21:30 slot MUST advance to tomorrow 2026-12-22, NEVER resurrect 2026-12-21 21:30",
+        );
+        assert.equal(advanced.scheduledTime, "21:30");
+        assert.equal(advanced.triggerAt, cnTime("2026-12-22T21:30"));
+        assert.equal(advanced.status, "todo");
+
+        // Subsequent heal / tick before tomorrow 21:30 must be a 0-write no-op
+        const token = workspace.changeToken();
+        assert.deepEqual(assistant.healStaleRecurringTasks(), { healed: 0, revived: 0 });
+        assert.equal(assistant.tickCalendarTasks().length, 0);
+        assert.equal(workspace.changeToken(), token);
+      } finally {
+        assistant.close();
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: CLEANUP_MAX_RETRIES, retryDelay: CLEANUP_RETRY_DELAY_MS });
+    }
+  });
 });

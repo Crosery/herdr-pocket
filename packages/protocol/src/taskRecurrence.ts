@@ -429,6 +429,7 @@ export function projectCalendarTasksForDate<T extends WorkspaceTask>(
 
   if (!isValidCalendarDateKey(cleanTarget)) return [];
   const validToday = isValidCalendarDateKey(cleanToday);
+  const tomorrowKey = validToday ? addCalendarDaysUtc(cleanToday, 1) : null;
   const out: ProjectedCalendarTask<T>[] = [];
 
   for (const task of tasks) {
@@ -448,7 +449,11 @@ export function projectCalendarTasksForDate<T extends WorkspaceTask>(
     if (!recurringActive) continue;
     if (!isValidCalendarDateKey(task.dateKey)) continue;
 
-    const isCompletedTodayCarryover = cleanTarget === cleanToday && task.dateKey > cleanToday;
+    const hasRanBefore = typeof task.lastTriggeredAt === "number" && task.lastTriggeredAt > 0;
+    const isCompletedTodayCarryover =
+      cleanTarget === cleanToday &&
+      task.dateKey > cleanToday &&
+      (hasRanBefore || task.dateKey === tomorrowKey);
     const isFutureProjection = cleanTarget > task.dateKey;
     if (!isCompletedTodayCarryover && !isFutureProjection) continue;
 
@@ -491,6 +496,7 @@ export function formatProjectedTaskOccurrenceBadge(
     WorkspaceTask,
     | "dateKey"
     | "status"
+    | "lastTriggeredAt"
     | "executor"
     | "title"
     | "source"
@@ -516,16 +522,20 @@ export function formatProjectedTaskOccurrenceBadge(
   }
 
   if (isActiveRecurringTask(task)) {
+    const tomorrowKey = isValidCalendarDateKey(cleanToday) ? addCalendarDaysUtc(cleanToday, 1) : null;
+    const hasRanBefore = typeof task.lastTriggeredAt === "number" && task.lastTriggeredAt > 0;
     const effectiveState: TaskRecurrenceOccurrenceState =
       occurrenceState ??
-      (cleanTarget === cleanToday && isValidCalendarDateKey(task.dateKey) && task.dateKey > cleanToday
+      (cleanTarget === cleanToday &&
+      isValidCalendarDateKey(task.dateKey) &&
+      task.dateKey > cleanToday &&
+      (hasRanBefore || task.dateKey === tomorrowKey)
         ? "completed_today"
         : cleanTarget > cleanToday
           ? "projected_future"
           : "scheduled");
 
     if (effectiveState === "completed_today") {
-      const tomorrowKey = addCalendarDaysUtc(cleanToday, 1);
       const nextDayText =
         task.dateKey === tomorrowKey
           ? "明天"

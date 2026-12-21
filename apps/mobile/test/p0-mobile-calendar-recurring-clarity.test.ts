@@ -26,8 +26,11 @@ import {
 } from "./_tsxRenderHelper.mjs";
 
 const HOST_KEY = "__HP_MOBILE_TB_RECUR_HOST__";
+const WRITE_LOG_KEY = "__HP_MOBILE_TB_RECUR_WRITES__";
 const host = createInteractiveReactHost();
+const writeLog: Array<{ id: string; value: WorkspaceTask | null }> = [];
 (globalThis as Record<string, unknown>)[HOST_KEY] = host;
+(globalThis as Record<string, unknown>)[WRITE_LOG_KEY] = writeLog;
 
 installMobileTsxHooks({
   namespace: "hp-tb-recur",
@@ -89,7 +92,9 @@ installMobileTsxHooks({
       useAssistantWorkspace.getState = () => state;
       useAssistantWorkspace.setState = (patch) => { Object.assign(state, typeof patch === "function" ? patch(state) : patch); };
       export async function syncAssistantWorkspace() {}
-      export async function updateWorkspaceItem() {}
+      export async function updateWorkspaceItem(id, doc) {
+        globalThis.${WRITE_LOG_KEY}.push({ id, value: doc?.value ?? null });
+      }
     `,
     "../theme/theme": `
       import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}";
@@ -268,6 +273,7 @@ describe("P0 Track B Mobile UI: Real <MobileCalendarTab /> Recurring Projection 
     };
 
     for (const dark of [false, true]) {
+      writeLog.length = 0;
       host.reset();
       host.setDark(dark);
       const palette = makePalette(dark);
@@ -345,6 +351,39 @@ describe("P0 Track B Mobile UI: Real <MobileCalendarTab /> Recurring Projection 
       const sheetNodes = findNodes(tree, (n) => n.tag === "PocketSheet");
       assert.ok(sheetNodes.length >= 1, `dark=${dark}: tapping projected future card must open TaskDetailSheet`);
       assert.match(collectText(sheetNodes), /每日早间待办与项目速览/);
+
+      // [P2-1] Switching to 助理定时 filter renders read-only left indicator on projected cards (0 mutations on press, opens TaskDetailSheet!)
+      const routineFilterPill = findNodes(
+        tree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按助理定时筛选",
+      )[0];
+      assert.ok(routineFilterPill && typeof routineFilterPill.props.onPress === "function");
+      (routineFilterPill.props.onPress as () => void)();
+      tree = host.render(MobileCalendarTab, tabProps);
+      const projectedIndicator = findNodes(
+        tree,
+        (n) => n.props.testID === "mobile-projected-indicator-mob-daily-0930",
+      )[0];
+      assert.ok(
+        projectedIndicator && typeof projectedIndicator.props.onPress === "function",
+        `dark=${dark}: projected card in routine filter must render read-only indicator instead of mutable checkbox`,
+      );
+      assert.notEqual(projectedIndicator.props.accessibilityRole, "checkbox");
+      (projectedIndicator.props.onPress as (e: { stopPropagation: () => void }) => void)({ stopPropagation() {} });
+      tree = host.render(MobileCalendarTab, tabProps);
+      assert.equal(writeLog.length, 0, `dark=${dark}: tapping projected indicator must NEVER mutate tomorrow's task`);
+      assert.ok(
+        findNodes(tree, (n) => n.tag === "PocketSheet").length >= 1,
+        `dark=${dark}: tapping projected indicator must open TaskDetailSheet directly`,
+      );
+      // Restore 全部 filter before past-date check
+      const allFilterPill = findNodes(
+        tree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按全部筛选",
+      )[0];
+      assert.ok(allFilterPill && typeof allFilterPill.props.onPress === "function");
+      (allFilterPill.props.onPress as () => void)();
+      tree = host.render(MobileCalendarTab, tabProps);
 
       // 3. Select past date (-3 days): ZERO ghost recurring tasks
       const pastKey = addDaysToDateKey(todayKey, -3);

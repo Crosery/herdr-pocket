@@ -1227,6 +1227,20 @@
   background: var(--primary);
 }
 
+.tb-check-btn.is-projected-indicator {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--lav) 54%, var(--divider));
+  background: color-mix(in srgb, var(--lav-soft) 55%, var(--surface));
+  color: var(--lav-text);
+}
+
+.tb-check-btn.is-projected-indicator.is-completed-today {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
 .tb-day-item-title {
   flex: 1 1 auto;
   min-width: 0;

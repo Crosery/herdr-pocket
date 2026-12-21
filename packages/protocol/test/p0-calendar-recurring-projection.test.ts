@@ -270,6 +270,11 @@ describe("P0 Track B Protocol: Recurring Calendar Projection SSOT", () => {
     assert.equal(byIdToday.get("paused-daily")?.occurrenceState, "scheduled");
     assert.equal(byIdToday.has("backlog-rec"), false, "backlog task must never project onto today");
     assert.equal(byIdToday.has("past-real-1217"), false);
+    assert.equal(
+      byIdToday.has("future-start-1225"),
+      false,
+      "future-starting daily task without lastTriggeredAt must NEVER falsely project as completed_today on today",
+    );
 
     // 2. Tomorrow (2026-12-22): all 5 daily tasks (3 scheduled + 2 projected_future), ZERO once-today / paused / backlog / future-start-1225
     const tomorrowProjected = projectCalendarTasksForDate(tasks, "2026-12-22", todayKey);
@@ -411,5 +416,76 @@ describe("P0 Track B Protocol: Recurring Calendar Projection SSOT", () => {
 
     const oneOffOnlyMix = summarizeAssistantScheduleMix([oneOff]);
     assert.equal(oneOffOnlyMix.headerLabel, "仅此一次 1 项");
+  });
+
+  test("[P1-2] future-starting recurring task (lastTriggeredAt unset) never falsely claims completed_today, while a weekly task that genuinely ran today (lastTriggeredAt > 0) does", () => {
+    const todayKey = "2026-12-21"; // Monday
+    const nextMondayKey = "2026-12-28";
+    const followingMondayKey = "2027-01-04";
+
+    const brandNewNextWeekDaily = makeTask({
+      id: "new-future-daily-1228",
+      title: "下周一生效的新每日巡检",
+      dateKey: nextMondayKey,
+      scheduledTime: "09:00",
+      recurrence: { kind: "daily", times: ["09:00"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET },
+    });
+
+    const brandNewNextWeekWeekly = makeTask({
+      id: "new-future-weekly-1228",
+      title: "下周一生效的新每周复盘",
+      dateKey: nextMondayKey,
+      scheduledTime: "10:00",
+      recurrence: { kind: "weekly", daysOfWeek: [1], times: ["10:00"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET },
+    });
+
+    const ranTodayWeekly = makeTask({
+      id: "ran-today-weekly-mon",
+      title: "每周一例会汇总（今日已跑完顺延下周一）",
+      dateKey: nextMondayKey,
+      scheduledTime: "10:30",
+      lastTriggeredAt: Date.parse("2026-12-21T10:30:05+08:00"),
+      recurrence: { kind: "weekly", daysOfWeek: [1], times: ["10:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET },
+    });
+
+    const all = [brandNewNextWeekDaily, brandNewNextWeekWeekly, ranTodayWeekly];
+
+    // 1. Today (2026-12-21): ONLY ranTodayWeekly carries over as completed_today; brand-new 12-28 tasks MUST NOT appear!
+    const todayRows = projectCalendarTasksForDate(all, todayKey, todayKey);
+    assert.deepEqual(todayRows.map((t) => t.id), ["ran-today-weekly-mon"]);
+    assert.equal(todayRows[0]!.occurrenceState, "completed_today");
+    assert.deepEqual(
+      formatProjectedTaskOccurrenceBadge(todayRows[0]!, todayKey, todayKey, todayRows[0]!.occurrenceState),
+      { state: "completed_today", label: "今日已执行（下次 12/28 10:30）" },
+    );
+
+    // 2. Intermediate days (2026-12-22..2026-12-27): strictly 0 premature projections!
+    for (const midDate of ["2026-12-22", "2026-12-23", "2026-12-25", "2026-12-27"]) {
+      assert.deepEqual(
+        projectCalendarTasksForDate(all, midDate, todayKey),
+        [],
+        `intermediate date ${midDate} before 12-28 must have 0 premature projections`,
+      );
+    }
+
+    // 3. On start date 2026-12-28: all 3 appear as scheduled
+    const startRows = projectCalendarTasksForDate(all, nextMondayKey, todayKey);
+    assert.deepEqual(
+      startRows.map((t) => t.id).sort(),
+      ["new-future-daily-1228", "new-future-weekly-1228", "ran-today-weekly-mon"],
+    );
+    assert.equal(startRows.every((t) => t.recurrenceProjection === "scheduled" && t.occurrenceState === "scheduled"), true);
+
+    // 4. On 2026-12-29: daily projects; weekly Mondays wait until 2027-01-04
+    const dec29Rows = projectCalendarTasksForDate(all, "2026-12-29", todayKey);
+    assert.deepEqual(dec29Rows.map((t) => t.id), ["new-future-daily-1228"]);
+    assert.equal(dec29Rows[0]!.occurrenceState, "projected_future");
+
+    const jan4Rows = projectCalendarTasksForDate(all, followingMondayKey, todayKey);
+    assert.deepEqual(
+      jan4Rows.map((t) => t.id).sort(),
+      ["new-future-daily-1228", "new-future-weekly-1228", "ran-today-weekly-mon"],
+    );
+    assert.equal(jan4Rows.every((t) => t.occurrenceState === "projected_future"), true);
   });
 });

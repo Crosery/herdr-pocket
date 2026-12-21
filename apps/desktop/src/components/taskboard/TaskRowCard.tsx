@@ -122,18 +122,34 @@ export const TaskRowCard = memo(function TaskRowCard({
       aria-label={`查看任务详情：${displayTitle}`}
     >
       <div className="tb-day-item-head">
-        <button
-          type="button"
-          className={`tb-check-btn pri-${task.priority}${isDone ? " is-done" : ""}${isAssistant ? " is-assistant" : ""}`}
-          aria-label={isDone ? "标记为未完成" : "标记为已完成"}
-          data-testid={`task-toggle-done-${task.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
-          }}
-        >
-          {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
-        </button>
+        {isProjectedCopy ? (
+          <button
+            type="button"
+            className={`tb-check-btn is-projected-indicator pri-${task.priority}${isCompletedToday ? " is-completed-today" : " is-projected-future"}`}
+            aria-label={isCompletedToday ? "今日已执行，点击查看任务详情" : "循环投影排期，点击查看任务详情"}
+            title={isCompletedToday ? "今日已执行，点击查看或调整排期" : "循环投影排期，点击查看或调整排期"}
+            data-testid={`task-projected-indicator-${task.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(task.id);
+            }}
+          >
+            {isCompletedToday ? <Check size={10.5} strokeWidth={2.75} /> : <Repeat size={9.5} strokeWidth={2.3} />}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`tb-check-btn pri-${task.priority}${isDone ? " is-done" : ""}${isAssistant ? " is-assistant" : ""}`}
+            aria-label={isDone ? "标记为未完成" : "标记为已完成"}
+            data-testid={`task-toggle-done-${task.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
+            }}
+          >
+            {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
+          </button>
+        )}
 
         <strong className="tb-day-item-title truncate" data-testid={`task-card-title-${task.id}`}>
           {displayTitle}
@@ -152,12 +168,14 @@ export const TaskRowCard = memo(function TaskRowCard({
               <span>改到明天</span>
             </button>
           ) : null}
-          <QuickReschedulePopover
-            currentDateKey={task.dateKey}
-            todayKey={todayKey}
-            testId={`task-resched-${task.id}`}
-            onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
-          />
+          {!isProjectedCopy ? (
+            <QuickReschedulePopover
+              currentDateKey={task.dateKey}
+              todayKey={todayKey}
+              testId={`task-resched-${task.id}`}
+              onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
+            />
+          ) : null}
           <span className="tb-row-open-cue" aria-hidden="true">
             <ChevronRight size={12.5} />
           </span>
@@ -176,18 +194,20 @@ export const TaskRowCard = memo(function TaskRowCard({
         ) : null}
 
         <div className="tb-day-item-meta">
-          <button
-            type="button"
-            className={`tb-status-mini status-${task.status}`}
-            data-testid={`task-status-cycle-${task.id}`}
-            title={`当前：${STATUS_LABEL[task.status]}，点击切换为「${STATUS_LABEL[nextCycleStatus]}」`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onStatusChange(task.id, nextCycleStatus);
-            }}
-          >
-            {STATUS_LABEL[task.status]}
-          </button>
+          {!isProjectedCopy ? (
+            <button
+              type="button"
+              className={`tb-status-mini status-${task.status}`}
+              data-testid={`task-status-cycle-${task.id}`}
+              title={`当前：${STATUS_LABEL[task.status]}，点击切换为「${STATUS_LABEL[nextCycleStatus]}」`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onStatusChange(task.id, nextCycleStatus);
+              }}
+            >
+              {STATUS_LABEL[task.status]}
+            </button>
+          ) : null}
 
           {task.priority !== "p1" ? (
             <span className={`tb-pri-chip pri-${task.priority} mono`}>{priMeta.code}</span>

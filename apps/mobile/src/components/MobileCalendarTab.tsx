@@ -862,6 +862,8 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     const occurrenceBadge = isAssistant
                       ? formatProjectedTaskOccurrenceBadge(task, selectedDateKey, todayKey, task.occurrenceState)
                       : null;
+                    const isProjectedCopy = task.occurrenceState !== "scheduled";
+                    const isCompletedToday = task.occurrenceState === "completed_today";
                     const sourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
                     return (
                       <Pressable
@@ -884,29 +886,61 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                               : "transparent",
                         })}
                       >
-                        <Pressable
-                          accessibilityRole="checkbox"
-                          accessibilityState={{ checked: done }}
-                          accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            void handleToggleDone(task);
-                          }}
-                          hitSlop={10}
-                          style={{
-                            width: 22,
-                            height: 22,
-                            marginTop: 1,
-                            borderRadius: 11,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            backgroundColor: done ? p.primary : "transparent",
-                            borderWidth: done ? 0 : 1.5,
-                            borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
-                          }}
-                        >
-                          {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
-                        </Pressable>
+                        {isProjectedCopy ? (
+                          <Pressable
+                            testID={`mobile-projected-indicator-${task.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              isCompletedToday ? `今日已执行，查看「${displayTitle}」详情` : `循环投影排期，查看「${displayTitle}」详情`
+                            }
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              setDetailTaskId(task.id);
+                            }}
+                            hitSlop={10}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              marginTop: 1,
+                              borderRadius: 11,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: isCompletedToday ? p.surface2 : p.surface,
+                              borderWidth: 1.25,
+                              borderColor: isCompletedToday ? p.divider : p.accentBorder,
+                            }}
+                          >
+                            <MaterialCommunityIcons
+                              name={isCompletedToday ? "check" : "repeat"}
+                              size={13}
+                              color={isCompletedToday ? p.muted : p.accentText}
+                            />
+                          </Pressable>
+                        ) : (
+                          <Pressable
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: done }}
+                            accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void handleToggleDone(task);
+                            }}
+                            hitSlop={10}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              marginTop: 1,
+                              borderRadius: 11,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: done ? p.primary : "transparent",
+                              borderWidth: done ? 0 : 1.5,
+                              borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
+                            }}
+                          >
+                            {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
+                          </Pressable>
+                        )}
 
                         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                           <Text

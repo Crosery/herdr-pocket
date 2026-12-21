@@ -761,9 +761,43 @@ describe("P0 Track B Desktop: Calendar Recurring Clarity, Multi-Day Projection &
       assert.equal(todayAudit.occBadgesById["daily-2130-evening-news"], "今日待执行");
       assert.equal(todayAudit.occBadgesById["daily-2230-memory"], "今日待执行");
 
+      // [P2-1] Today's completed_today projected card uses read-only left indicator (no toggle-done, no resched, no status-cycle)
+      // and clicking its left indicator opens TaskDetailDrawer without mutating tomorrow's stored task status!
+      const completedTodayGuard = await browser!.eval<{
+        hasIndicator: boolean;
+        hasToggleDone: boolean;
+        hasResched: boolean;
+        hasStatusCycle: boolean;
+      }>(`(() => {
+        const card = document.querySelector('[data-testid="task-side-routine-group"] [data-task-id="daily-0930-brief"]');
+        return {
+          hasIndicator: Boolean(card?.querySelector('[data-testid="task-projected-indicator-daily-0930-brief"]')),
+          hasToggleDone: Boolean(card?.querySelector('[data-testid="task-toggle-done-daily-0930-brief"]')),
+          hasResched: Boolean(card?.querySelector('[data-testid="task-resched-daily-0930-brief"]')),
+          hasStatusCycle: Boolean(card?.querySelector('[data-testid="task-status-cycle-daily-0930-brief"]')),
+        };
+      })()`);
+      assert.equal(completedTodayGuard.hasIndicator, true, `${label}: completed_today card must render read-only indicator`);
+      assert.equal(completedTodayGuard.hasToggleDone, false, `${label}: completed_today card must NOT render mutable checkbox`);
+      assert.equal(completedTodayGuard.hasResched, false, `${label}: completed_today card must NOT render quick reschedule button`);
+      assert.equal(completedTodayGuard.hasStatusCycle, false, `${label}: completed_today card must NOT render status cycle button`);
+
       await verifyGeometryWithPip(`${label} Month Today`, [`[data-testid="task-month-cell-routine-${todayKey}"]`]);
 
       if (!runFullFlow) return;
+
+      // Clicking completed_today left indicator opens TaskDetailDrawer directly without changing status to done
+      await browser!.eval(`document.querySelector('[data-testid="task-side-routine-group"] [data-testid="task-projected-indicator-daily-0930-brief"]').click()`);
+      await browser!.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="task-detail-drawer"]'))`, "drawer opened from completed_today left indicator");
+      assert.equal(
+        await browser!.eval<string>(
+          `document.querySelector('[data-testid="task-side-routine-group"] [data-task-id="daily-0930-brief"]')?.getAttribute("data-status") || ""`,
+        ),
+        "todo",
+        "clicking completed_today left indicator must NOT mark tomorrow's real task done",
+      );
+      await browser!.eval(`document.querySelector('[data-testid="task-detail-close-btn"]').click()`);
+      await browser!.waitUntil<boolean>(`!document.querySelector('[data-testid="task-detail-drawer"]')`, "drawer closed after indicator check");
 
       // 2. Future 4 consecutive days (+2..+5, matching 12/23~12/26) consistently project strictly the 5 daily routines!
       const futureDays = [2, 3, 4, 5].map((d) => addDaysToDateKey(todayKey, d));
@@ -799,13 +833,40 @@ describe("P0 Track B Desktop: Calendar Recurring Clarity, Multi-Day Projection &
       assert.equal(futureSideAudit.ids.includes("paused-daily-yesterday"), false, "paused task must NEVER project onto future dates");
       assert.equal(futureSideAudit.occLabels.every((s) => s === "每日固定执行"), true, `expected all future cards to say 每日固定执行, got ${JSON.stringify(futureSideAudit.occLabels)}`);
 
-      // Click projected future card -> MUST open TaskDetailDrawer for the REAL underlying task!
-      await browser!.eval(`document.querySelector('[data-testid="task-side-routine-group"] [data-task-id="daily-0930-brief"]').click()`);
-      await browser!.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="task-detail-drawer"]'))`, "drawer opened from projected future card");
+      // [P2-1] Projected future card has read-only Repeat indicator, 0 quick-resched / status-cycle / checkbox mutations,
+      // and clicking its left indicator opens TaskDetailDrawer directly for the REAL underlying task!
+      const futureCardGuard = await browser!.eval<{
+        hasIndicator: boolean;
+        hasToggleDone: boolean;
+        hasResched: boolean;
+        hasStatusCycle: boolean;
+      }>(`(() => {
+        const card = document.querySelector('[data-testid="task-side-routine-group"] [data-task-id="daily-0930-brief"]');
+        return {
+          hasIndicator: Boolean(card?.querySelector('[data-testid="task-projected-indicator-daily-0930-brief"]')),
+          hasToggleDone: Boolean(card?.querySelector('[data-testid="task-toggle-done-daily-0930-brief"]')),
+          hasResched: Boolean(card?.querySelector('[data-testid="task-resched-daily-0930-brief"]')),
+          hasStatusCycle: Boolean(card?.querySelector('[data-testid="task-status-cycle-daily-0930-brief"]')),
+        };
+      })()`);
+      assert.equal(futureCardGuard.hasIndicator, true, "projected_future card must render read-only indicator");
+      assert.equal(futureCardGuard.hasToggleDone, false, "projected_future card must NOT render mutable checkbox");
+      assert.equal(futureCardGuard.hasResched, false, "projected_future card must NOT render quick reschedule popover");
+      assert.equal(futureCardGuard.hasStatusCycle, false, "projected_future card must NOT render status cycle button");
+
+      await browser!.eval(`document.querySelector('[data-testid="task-side-routine-group"] [data-testid="task-projected-indicator-daily-0930-brief"]').click()`);
+      await browser!.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="task-detail-drawer"]'))`, "drawer opened from projected future indicator");
       const drawerTitle = await browser!.eval<string>(
         `(document.querySelector('[data-testid="task-detail-title"]')?.value || document.querySelector('[data-testid="task-detail-title"]')?.textContent || "").trim()`,
       );
-      assert.equal(drawerTitle, "每日早间待办与项目速览", "clicking projected card must open real task detail drawer");
+      assert.equal(drawerTitle, "每日早间待办与项目速览", "clicking projected card indicator must open real task detail drawer");
+      assert.equal(
+        await browser!.eval<string>(
+          `document.querySelector('[data-testid="task-side-routine-group"] [data-task-id="daily-0930-brief"]')?.getAttribute("data-status") || ""`,
+        ),
+        "todo",
+        "clicking projected future indicator must NOT mutate real task status to done",
+      );
       await browser!.eval(`document.querySelector('[data-testid="task-detail-close-btn"]').click()`);
       await browser!.waitUntil<boolean>(`!document.querySelector('[data-testid="task-detail-drawer"]')`, "drawer closed");
 

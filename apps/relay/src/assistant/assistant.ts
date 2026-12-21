@@ -2019,6 +2019,9 @@ export class Assistant {
 
       if (!needsAdvance) continue;
 
+      const advanceAfterMs =
+        task.status === "done" && dueAt !== null ? Math.max(now, dueAt) : now;
+
       const rawTime =
         rec.times?.find((t) => Boolean(normalizeHHMM(t))) ??
         task.scheduledTime?.split("-")[0]?.trim() ??
@@ -2042,7 +2045,7 @@ export class Assistant {
 
       const nextOcc = computeNextScheduledOccurrence(
         targetRecurrence,
-        now,
+        advanceAfterMs,
         effectiveTime,
         isValidCalendarDateKey(task.dateKey) ? task.dateKey : undefined,
       );
