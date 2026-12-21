@@ -41,11 +41,14 @@ import {
   activeMobileUpdateChannel,
   buildRelayLatestUrl,
   manifestToAndroidRelease,
+  resolveAppBuild,
   selectAndroidReleaseFromGithubList,
   shortReleaseNotes,
   shouldAcceptMobilePushNotification,
   type GithubReleaseListItem,
 } from "./updateChannel";
+
+export { resolveAppBuild };
 
 export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "permission" | "conflict";
 
@@ -80,9 +83,24 @@ export const updatesSupported = Platform.OS === "android";
 const CHECK_EVERY_MS = 30 * 60_000;
 const set = (patch: Partial<UpdateState>) => useUpdate.setState(patch);
 
-/** The installed version (the APK's versionName), e.g. "0.1.0". */
+/** The installed version (the APK's versionName / iOS CFBundleShortVersionString), e.g. "0.3.46". */
 export function currentVersion(): string {
   return PocketNative?.appVersion?.() ?? Constants.expoConfig?.version ?? "0.0.0";
+}
+
+/** The installed native build identifier (iOS CFBundleVersion / Android versionCode), or undefined in web/test runtimes. */
+export function currentBuild(): string | undefined {
+  const constantsAny = Constants as unknown as {
+    nativeBuildVersion?: string | null;
+    expoConfig?: { ios?: { buildNumber?: string }; android?: { versionCode?: number } };
+  };
+  return resolveAppBuild({
+    nativeBuild: PocketNative?.appBuild?.(),
+    expoNativeBuild: constantsAny?.nativeBuildVersion,
+    iosBuildNumber: constantsAny?.expoConfig?.ios?.buildNumber,
+    androidVersionCode: constantsAny?.expoConfig?.android?.versionCode,
+    platformOs: Platform?.OS,
+  });
 }
 
 /** Active mobile update channel (`"beta"` if opted in or running a pre-release build, else `"stable"`). */

@@ -83,6 +83,8 @@ export interface Device {
   /** Agent sources a host can bridge, e.g. ["hc", "herdr", "uniflo"]. */
   sources?: AgentSource[];
   version?: string;
+  /** Native app build identifier (e.g. iOS CFBundleVersion / Android versionCode), distinguishing builds with the same version. */
+  appBuild?: string;
   /** Live version inventory only. Query host.info for update policy and handoff receipts. */
   tools?: Omit<HostTools, "guard">;
   /** True when the browser/viewer has registered a hardware Passkey or persistent key anchor. */
@@ -5683,8 +5685,8 @@ export type StreamEvent =
 
 /** Client (host or viewer) -> relay. */
 export type ClientFrame =
-  /** First frame from a host: what it can do. */
-  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; tools?: Device["tools"] }
+  /** First frame from a host or viewer: what it can do and which build it runs. */
+  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; appBuild?: string; tools?: Device["tools"] }
   /** Host publishes its whole agent list (replaces the previous one). */
   | { type: "agents"; agents: Agent[] }
   /** Call a method on a host. `to` is the target deviceId. */

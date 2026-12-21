@@ -105,6 +105,8 @@ interface PocketNativeModule {
   requestNotificationPermission?(): Promise<boolean>;
   /** In-app update (absent in builds before it existed). */
   appVersion?(): string | null;
+  /** Native build number (iOS CFBundleVersion / Android versionCode), absent in older builds. */
+  appBuild?(): string | null;
   /** `sha256`: the APK's expected hash, or "" when unknown. */
   downloadUpdate?(url: string, fileName: string, size: number, sha256: string): Promise<string>;
   downloadUpdateUrls?(urls: string[], fileName: string, size: number, sha256: string): Promise<string>;

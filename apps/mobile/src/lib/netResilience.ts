@@ -36,6 +36,8 @@ export interface MobileHeartbeatConfig {
 
 export interface MobileHeartbeatController {
   ping: () => void;
+  /** Single-shot fast liveness probe used right after foreground resume to catch half-open sockets quickly. */
+  probeFast: (waitMs: number) => void;
   onInboundActivity: () => void;
   clearPending: () => void;
   reset: () => void;
@@ -76,7 +78,8 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
   };
 
   const ping = () => {
-    if (!cfg.sendPing() || pongTimer !== null) return;
+    if (pongTimer !== null) return;
+    if (!cfg.sendPing()) return;
     pongTimer = setTimer(() => {
       pongTimer = null;
       missedPongs += 1;
@@ -89,8 +92,26 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
     }, pongWaitMs);
   };
 
+  const probeFast = (waitMs: number) => {
+    const hadInFlightProbe = pongTimer !== null;
+    clearPending();
+    missedPongs = 0;
+    // Reuse an already in-flight ping by tightening its deadline instead of emitting a duplicate ping frame.
+    if (!hadInFlightProbe && !cfg.sendPing()) {
+      cfg.onDead();
+      return;
+    }
+    const boundedWaitMs = Math.max(250, Math.round(waitMs));
+    pongTimer = setTimer(() => {
+      pongTimer = null;
+      missedPongs = 0;
+      cfg.onDead();
+    }, boundedWaitMs);
+  };
+
   return {
     ping,
+    probeFast,
     onInboundActivity,
     clearPending,
     reset,
