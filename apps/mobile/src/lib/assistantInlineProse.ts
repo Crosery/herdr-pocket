@@ -15,6 +15,58 @@ import {
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
 const MOBILE_INLINE_MD_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
 
+const MOBILE_INTERNAL_ID_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bfeishu-group:[^\s，。；、）】」"']+/gi, "飞书群聊"],
+  [/\bfeishu-dm:[^\s，。；、）】」"']+/gi, "飞书私聊"],
+  [/\bfeishu:oc_[^\s，。；、）】」"']+/gi, "飞书群聊"],
+  [/\bfeishu:(?:ou_|on_|om_)[^\s，。；、）】」"']+/gi, "飞书私聊"],
+  [/\bfeishu:[a-z0-9_-]{6,}/gi, "飞书会话"],
+  [/\bwechat-group:[^\s，。；、）】」"']+/gi, "微信群聊"],
+  [/\bwechat-dm:[^\s，。；、）】」"']+/gi, "微信私聊"],
+  [/\bwechat:[^\s，。；、）】」"']+/gi, "微信会话"],
+  [/\bqq-group:[^\s，。；、）】」"']+/gi, "QQ 群聊"],
+  [/\bqq-dm:[^\s，。；、）】」"']+/gi, "QQ 私聊"],
+  [/\bqq:[a-z0-9_-]{4,}/gi, "QQ 会话"],
+  [/\bwecom-group:[^\s，。；、）】」"']+/gi, "企业微信群聊"],
+  [/\bwecom(?:-dm)?:[^\s，。；、）】」"']+/gi, "企业微信会话"],
+  [/\bdingtalk-group:[^\s，。；、）】」"']+/gi, "钉钉群聊"],
+  [/\bdingtalk(?:-dm)?:[^\s，。；、）】」"']+/gi, "钉钉会话"],
+  [/\bslack:[^\s，。；、）】」"']+/gi, "Slack 会话"],
+  [/\btelegram:[^\s，。；、）】」"']+/gi, "Telegram 会话"],
+  [/\b[a-z0-9][a-z0-9._-]{1,48}\/hc:[a-z0-9._-]+/gi, "Agent 会话"],
+  [/\bhc:[a-z0-9._-]+/gi, "Agent 会话"],
+  [/\bdesktop:[a-z0-9._/-]+/gi, "桌面端"],
+  [/\b(?:host|device):[a-z0-9._/-]+/gi, "主机节点"],
+  [/\b(?:agent|session|thread|node):[a-z0-9._/-]+/gi, "Agent 会话"],
+  [/\boc_[a-z0-9_-]{6,}\b/gi, "飞书群聊"],
+  [/\bou_[a-z0-9_-]{6,}\b/gi, "飞书私聊"],
+  [/\bwx_[a-z0-9_-]{4,}\b/gi, "微信会话"],
+];
+
+/** Replaces raw internal IDs (`feishu-group:oc_*`, `<host>/hc:*`, `hc:*`, `desktop:*`, `host:*`) with friendly labels. */
+export function sanitizeMobileInlineText(input: string): string {
+  if (!input) return "";
+  let out = input;
+  for (const [pattern, label] of MOBILE_INTERNAL_ID_PATTERNS) {
+    out = out.replace(pattern, label);
+  }
+  return out;
+}
+
+/** Formats a raw target ID into a user-friendly Chinese label for source peek rows. */
+export function formatMobileFriendlyTarget(
+  targetId: string | undefined,
+  channel?: AssistantOrigin["channel"],
+): string | null {
+  if (!targetId?.trim()) return null;
+  const cleaned = sanitizeMobileInlineText(targetId.trim());
+  if (cleaned !== targetId.trim()) return cleaned;
+  if (channel && channel !== "app" && channel !== "system") {
+    return `${channelDisplayLabel(channel)}会话`;
+  }
+  return "已关联会话";
+}
+
 export interface MobileProseSegment {
   kind: "text" | "anchor";
   text?: string;
@@ -102,12 +154,17 @@ export function splitMobileProseWithAnchors(
 export function formatMobileOriginBadge(origin: AssistantOrigin | undefined | null): string | null {
   if (!origin) return null;
   if (origin.channel === "app" && origin.direction !== "outbound_reachout") return null;
-  const chLabel = origin.channelLabel || channelDisplayLabel(origin.channel);
+  const rawLabel = origin.channelLabel ? sanitizeMobileInlineText(origin.channelLabel) : "";
+  const chLabel = rawLabel || channelDisplayLabel(origin.channel);
   const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
+  const baseChannel = `${chLabel}${groupSuffix}`;
   if (origin.direction === "outbound_reply") {
-    return `已通过${chLabel}${groupSuffix}回复`;
+    return `已通过${baseChannel}回复`;
   }
-  return origin.sender ? `来自 ${chLabel}${groupSuffix} · ${origin.sender}` : `来自 ${chLabel}${groupSuffix}`;
+  const cleanSender = origin.sender ? sanitizeMobileInlineText(origin.sender).trim() : "";
+  const redundantSender =
+    !cleanSender || cleanSender === baseChannel || cleanSender === `${baseChannel}聊` || cleanSender === chLabel;
+  return redundantSender ? `来自 ${baseChannel}` : `来自 ${baseChannel} · ${cleanSender}`;
 }
 
 export function formatMobileDeliveredChannels(
