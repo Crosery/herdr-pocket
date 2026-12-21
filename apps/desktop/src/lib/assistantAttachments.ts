@@ -750,6 +750,29 @@ export async function loadAssistantAttachmentBlobUrl(
             contentType === "video/webm" ||
             contentType.startsWith("audio/")));
       if (!allowedMediaMime) return null;
+      // Security isolation (P0-2): NEVER mount `image/svg+xml` as a same-origin `blob:` URL
+      // (which can be opened as a top-level SVG document). Encode as a base64 data URI instead
+      // so `<img src="data:image/svg+xml;base64,...">` renders with zero script/DOM access.
+      if (contentType === "image/svg+xml") {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength === 0) return null;
+        const dataUri = `data:image/svg+xml;base64,${bytesToBase64(bytes)}`;
+        attachmentBlobCache.set(key, dataUri);
+        while (attachmentBlobCache.size > ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX) {
+          const oldestKey = attachmentBlobCache.keys().next().value;
+          if (!oldestKey) break;
+          const oldestUrl = attachmentBlobCache.get(oldestKey);
+          attachmentBlobCache.delete(oldestKey);
+          if (oldestUrl?.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(oldestUrl);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return dataUri;
+      }
       const blob = await res.blob();
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
       const objectUrl = URL.createObjectURL(blob);

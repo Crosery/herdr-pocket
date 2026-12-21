@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import { Film, Image as ImageIcon, Smile, Volume2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Film, Image as ImageIcon, RefreshCw, Smile, Volume2 } from "lucide-react";
 import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
 import {
+  evictAssistantAttachmentBlobUrl,
   getCachedAssistantAttachmentUrl,
   loadAssistantAttachmentBlobUrl,
 } from "../lib/assistantAttachments";
 import { getActiveToken } from "../lib/relay";
-import { PocketBadge } from "./PocketUI";
+import { PocketBadge, PocketButton } from "./PocketUI";
 
 const RICH_MEDIA_KINDS = new Set<AssistantItemAttachment["kind"]>(["sticker", "video", "audio", "svg"]);
 
@@ -42,29 +43,134 @@ export function AssistantMediaAttachments({
     }
     return initial;
   });
+  const [failedIds, setFailedIds] = useState<Record<string, true>>({});
+  const [retryNonce, setRetryNonce] = useState(0);
+  const resolvedRef = useRef(resolvedUrls);
+  resolvedRef.current = resolvedUrls;
+  const failedRef = useRef(failedIds);
+  failedRef.current = failedIds;
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+
+  // Reset cached URLs & error state cleanly whenever active Relay server switches.
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    for (const att of mediaItems) {
+      const hit = getCachedAssistantAttachmentUrl(att, server);
+      if (hit) next[att.id] = hit;
+    }
+    resolvedRef.current = next;
+    failedRef.current = {};
+    setResolvedUrls(next);
+    setFailedIds({});
+    inFlightIdsRef.current.clear();
+  }, [server]);
 
   useEffect(() => {
     let alive = true;
-    const pending = mediaItems.filter((att) => !att.previewUrl && Boolean(att.url) && !resolvedUrls[att.id]);
+    const pending = mediaItems.filter(
+      (att) =>
+        !att.previewUrl &&
+        Boolean(att.url) &&
+        !resolvedRef.current[att.id] &&
+        !failedRef.current[att.id] &&
+        !inFlightIdsRef.current.has(att.id),
+    );
     if (pending.length === 0) return;
     const token = server ? getActiveToken(server) : null;
     for (const att of pending) {
-      void loadAssistantAttachmentBlobUrl(att, server, token).then((blobUrl) => {
-        if (!alive || !blobUrl) return;
-        setResolvedUrls((prev) => (prev[att.id] === blobUrl ? prev : { ...prev, [att.id]: blobUrl }));
-      });
+      inFlightIdsRef.current.add(att.id);
+      void loadAssistantAttachmentBlobUrl(att, server, token)
+        .then((resolvedUrl) => {
+          inFlightIdsRef.current.delete(att.id);
+          if (!alive) return;
+          if (resolvedUrl) {
+            setResolvedUrls((prev) => (prev[att.id] === resolvedUrl ? prev : { ...prev, [att.id]: resolvedUrl }));
+            setFailedIds((prev) => {
+              if (!prev[att.id]) return prev;
+              const next = { ...prev };
+              delete next[att.id];
+              return next;
+            });
+          } else {
+            setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+          }
+        })
+        .catch(() => {
+          inFlightIdsRef.current.delete(att.id);
+          if (!alive) return;
+          setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+        });
     }
     return () => {
       alive = false;
+      for (const att of pending) inFlightIdsRef.current.delete(att.id);
     };
-  }, [mediaItems, resolvedUrls, server]);
+  }, [mediaItems, retryNonce, server]);
+
+  const handleRetry = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictAssistantAttachmentBlobUrl(att, server);
+      inFlightIdsRef.current.delete(att.id);
+      setResolvedUrls((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setFailedIds((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setRetryNonce((n) => n + 1);
+    },
+    [server],
+  );
+
+  const markMediaError = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictAssistantAttachmentBlobUrl(att, server);
+      setResolvedUrls((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+    },
+    [server],
+  );
 
   if (mediaItems.length === 0) return null;
+
+  const renderErrorFallback = (att: AssistantItemAttachment) => (
+    <div
+      className="asst-media-placeholder asst-media-error"
+      data-testid={`media-error-${att.id}`}
+      style={{ flexDirection: "column", gap: 6, padding: 10 }}
+    >
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "calc(11.5px * var(--ts, 1))" }}>
+        <AlertCircle size={15} />
+        媒体加载失败
+      </span>
+      <PocketButton
+        size="sm"
+        variant="ghost"
+        data-testid={`media-retry-${att.id}`}
+        onClick={() => handleRetry(att)}
+      >
+        <RefreshCw size={12} />
+        <span>点击重试</span>
+      </PocketButton>
+    </div>
+  );
 
   return (
     <div className="asst-media-rail" data-testid="assistant-media-attachments">
       {mediaItems.map((att) => {
         const src = att.previewUrl || resolvedUrls[att.id] || undefined;
+        const isFailed = Boolean(failedIds[att.id]);
 
         if (att.kind === "sticker") {
           return (
@@ -73,14 +179,17 @@ export function AssistantMediaAttachments({
               className="asst-sticker-tile"
               data-testid={`media-sticker-${att.id}`}
             >
-              {src ? (
+              {src && !isFailed ? (
                 <img
                   className="asst-sticker-img"
                   src={src}
                   alt={att.caption || att.name}
                   loading="lazy"
                   decoding="async"
+                  onError={() => markMediaError(att)}
                 />
+              ) : isFailed ? (
+                renderErrorFallback(att)
               ) : (
                 <div className="asst-media-placeholder">
                   <Smile size={20} style={{ marginRight: 6 }} />
@@ -110,14 +219,17 @@ export function AssistantMediaAttachments({
               className="asst-media-video-card"
               data-testid={`media-video-${att.id}`}
             >
-              {src ? (
+              {src && !isFailed ? (
                 <video
                   className="asst-media-video"
                   src={src}
                   controls
                   playsInline
                   preload="metadata"
+                  onError={() => markMediaError(att)}
                 />
+              ) : isFailed ? (
+                renderErrorFallback(att)
               ) : (
                 <div className="asst-media-placeholder">
                   <Film size={18} style={{ marginRight: 6 }} />
@@ -146,8 +258,16 @@ export function AssistantMediaAttachments({
                 </span>
                 {att.durationSec ? <span className="mono">{att.durationSec}s</span> : null}
               </div>
-              {src ? (
-                <audio className="asst-media-audio" src={src} controls preload="metadata" />
+              {src && !isFailed ? (
+                <audio
+                  className="asst-media-audio"
+                  src={src}
+                  controls
+                  preload="metadata"
+                  onError={() => markMediaError(att)}
+                />
+              ) : isFailed ? (
+                renderErrorFallback(att)
               ) : (
                 <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }}>
                   正在加载音频…
@@ -164,14 +284,17 @@ export function AssistantMediaAttachments({
             className="asst-media-svg-card"
             data-testid={`media-${att.kind}-${att.id}`}
           >
-            {src ? (
+            {src && !isFailed ? (
               <img
                 className="asst-media-svg-img"
                 src={src}
                 alt={att.caption || att.name}
                 loading="lazy"
                 decoding="async"
+                onError={() => markMediaError(att)}
               />
+            ) : isFailed ? (
+              renderErrorFallback(att)
             ) : (
               <div className="asst-media-placeholder">
                 <ImageIcon size={18} style={{ marginRight: 6 }} />

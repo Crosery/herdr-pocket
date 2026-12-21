@@ -119,8 +119,10 @@ export function SdkPluginCenterSection({
       .then((res) => {
         if (!alive) return;
         const merged: Record<string, AssistantPluginConfigView> = {};
-        for (const [id, cfg] of Object.entries(res.configs)) {
-          merged[id] = { ...cfg, ...(res.health[id] ? { health: res.health[id] } : {}) };
+        const allIds = new Set([...Object.keys(res.configs), ...Object.keys(res.health)]);
+        for (const id of allIds) {
+          const base = res.configs[id] ?? { values: {}, secrets: {} };
+          merged[id] = { ...base, ...(res.health[id] ? { health: res.health[id] } : {}) };
         }
         setLoadedConfigs(merged);
       })
@@ -234,6 +236,23 @@ export function SdkPluginCenterSection({
       toast(`已保存「${entry.nameZh}」参数`);
     } catch (err) {
       toast((err as Error).message || "保存参数失败", true);
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleClearSecret = async (entry: OfficialAssistantPluginCatalogEntry, fieldKey: string) => {
+    setBusyPluginId(entry.id);
+    try {
+      const res = await saveAssistantPluginConfig(entry.id, {
+        secrets: { [fieldKey]: null },
+      });
+      setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
+      setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
+      setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
+      toast(`已清除「${entry.nameZh}」密钥`);
+    } catch (err) {
+      toast((err as Error).message || "清除密钥失败", true);
     } finally {
       setBusyPluginId(null);
     }
@@ -416,9 +435,20 @@ export function SdkPluginCenterSection({
                                 <div className="sdk-plugin-field-label">
                                   <span>{field.label}</span>
                                   {secretView?.set ? (
-                                    <PocketBadge tone="mint">
-                                      已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
-                                    </PocketBadge>
+                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                      <PocketBadge tone="mint">
+                                        已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
+                                      </PocketBadge>
+                                      <PocketButton
+                                        size="sm"
+                                        variant="ghost"
+                                        disabled={busyPluginId === entry.id}
+                                        data-testid={`sdk-plugin-clear-secret-${entry.id}-${field.key}`}
+                                        onClick={() => void handleClearSecret(entry, field.key)}
+                                      >
+                                        清除密钥
+                                      </PocketButton>
+                                    </span>
                                   ) : null}
                                 </div>
                                 <PocketInput

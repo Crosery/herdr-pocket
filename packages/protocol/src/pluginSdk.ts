@@ -993,6 +993,9 @@ export function resolveAssistantPluginReadiness(
     }
     return { state: "needs_dep", label: "需联动启用", tone: "blush" };
   }
+  if (configView?.health?.state === "error") {
+    return { state: "needs_config", label: "连接异常", tone: "blush" };
+  }
   const requiredFields = (entry.configFields ?? []).filter((f) => f.required);
   if (requiredFields.length > 0) {
     const missingRequired = requiredFields.some((f) => {
@@ -1007,9 +1010,6 @@ export function resolveAssistantPluginReadiness(
     }
   }
   if (configView?.health) {
-    if (configView.health.state === "error") {
-      return { state: "needs_config", label: "连接异常", tone: "blush" };
-    }
     if (configView.health.state === "needs_config") {
       return entry.supportsLocalFallback
         ? { state: "fallback", label: "本地兜底就绪", tone: "sky" }

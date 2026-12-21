@@ -442,6 +442,14 @@ function isSameWebhooks(a: readonly AssistantWebhookTool[], b: readonly Assistan
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function isSamePluginConfigs(
+  a: Readonly<Record<string, AssistantPluginConfigView>>,
+  b: Readonly<Record<string, AssistantPluginConfigView>>,
+): boolean {
+  if (a === b) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function warmSnapshotStorageKey(server: string): string {
   return `${WARM_SNAPSHOT_STORAGE_PREFIX}${server}`;
 }
@@ -941,6 +949,10 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const nextReminders = isSameReminderList(prev.reminders, s.reminders) ? prev.reminders : s.reminders;
     const resolvedPlugins = resolveAssistantPlugins(s.settings?.plugins);
     const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+    const incomingPluginConfigs = s.settings?.pluginConfigs !== undefined ? s.settings.pluginConfigs : prev.pluginConfigs;
+    const nextPluginConfigs = isSamePluginConfigs(prev.pluginConfigs, incomingPluginConfigs)
+      ? prev.pluginConfigs
+      : incomingPluginConfigs;
     const incomingWebhooks = s.settings?.webhooks ?? [];
     const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
     const isStaleTeaSnapshot =
@@ -961,6 +973,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextReminders === prev.reminders &&
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
+      nextPluginConfigs === prev.pluginConfigs &&
       nextWebhooks === prev.webhooks &&
       nextTeaHouseEnabled === prev.teaHouseEnabled &&
       nextActionChainEnabled === prev.actionChainEnabled &&
@@ -981,6 +994,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       reminders: nextReminders,
       confirm: nextConfirm,
       plugins: nextPlugins,
+      pluginConfigs: nextPluginConfigs,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTeaHouseEnabled,
       actionChainEnabled: nextActionChainEnabled,
@@ -1141,6 +1155,11 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         const resolvedPlugins =
           f.settings.plugins !== undefined ? resolveAssistantPlugins(f.settings.plugins) : prev.plugins;
         const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+        const incomingPluginConfigs =
+          f.settings.pluginConfigs !== undefined ? f.settings.pluginConfigs : prev.pluginConfigs;
+        const nextPluginConfigs = isSamePluginConfigs(prev.pluginConfigs, incomingPluginConfigs)
+          ? prev.pluginConfigs
+          : incomingPluginConfigs;
         const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
         const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
         const nextTeaHouseEnabled = incomingTeaHouse !== undefined ? incomingTeaHouse : prev.teaHouseEnabled;
@@ -1150,6 +1169,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         if (
           nextConfirm === prev.confirm &&
           nextPlugins === prev.plugins &&
+          nextPluginConfigs === prev.pluginConfigs &&
           nextWebhooks === prev.webhooks &&
           nextTeaHouseEnabled === prev.teaHouseEnabled &&
           nextActionChainEnabled === prev.actionChainEnabled &&
@@ -1160,6 +1180,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         return {
           confirm: nextConfirm,
           plugins: nextPlugins,
+          pluginConfigs: nextPluginConfigs,
           webhooks: nextWebhooks,
           teaHouseEnabled: nextTeaHouseEnabled,
           actionChainEnabled: nextActionChainEnabled,
@@ -1652,6 +1673,10 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
     const nextConfirm = r.confirm ?? prev.confirm;
     const resolvedPlugins = r.plugins !== undefined ? resolveAssistantPlugins(r.plugins) : prev.plugins;
     const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+    const incomingPluginConfigs = r.pluginConfigs !== undefined ? r.pluginConfigs : prev.pluginConfigs;
+    const nextPluginConfigs = isSamePluginConfigs(prev.pluginConfigs, incomingPluginConfigs)
+      ? prev.pluginConfigs
+      : incomingPluginConfigs;
     const incomingWebhooks = r.webhooks !== undefined ? r.webhooks : prev.webhooks;
     const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
     const incomingTea = normalizeTeaHouseEnabled(r.teaHouseEnabled);
@@ -1665,6 +1690,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
     if (
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
+      nextPluginConfigs === prev.pluginConfigs &&
       nextWebhooks === prev.webhooks &&
       nextTea === prev.teaHouseEnabled &&
       nextActionChainEnabled === prev.actionChainEnabled &&
@@ -1675,7 +1701,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
     return {
       confirm: nextConfirm,
       plugins: nextPlugins,
-      ...(r.pluginConfigs ? { pluginConfigs: r.pluginConfigs } : {}),
+      pluginConfigs: nextPluginConfigs,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTea,
       actionChainEnabled: nextActionChainEnabled,
@@ -2178,7 +2204,13 @@ export async function loadMobilePluginConfigs(): Promise<{
     configs: Record<string, AssistantPluginConfigView>;
     health: Record<string, AssistantPluginHealth>;
   }>("/v1/assistant/plugins/configs");
-  useAssistant.setState({ pluginConfigs: res.configs });
+  const merged: Record<string, AssistantPluginConfigView> = {};
+  const allIds = new Set([...Object.keys(res.configs), ...Object.keys(res.health)]);
+  for (const id of allIds) {
+    const base = res.configs[id] ?? { values: {}, secrets: {} };
+    merged[id] = { ...base, ...(res.health[id] ? { health: res.health[id] } : {}) };
+  }
+  useAssistant.setState({ pluginConfigs: merged });
   return res;
 }
 

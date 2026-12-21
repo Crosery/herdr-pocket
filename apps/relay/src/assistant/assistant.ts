@@ -16,6 +16,7 @@ import {
   ACP_ZERO_STATE_CACHE_TTL_MS,
   ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
   ASSISTANT_ATTACHMENT_LIMITS,
+  ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEMORY_LIMITS,
   CHANNEL_COALESCE_WINDOW_MS,
   HERDR_COMMANDS,
@@ -7274,7 +7275,56 @@ export class Assistant {
       case CHANNEL_REPLY_TOOL_MAP.wecom:
       case CHANNEL_REPLY_TOOL_MAP.dingtalk: {
         const text = typeof input.text === "string" ? input.text.trim() : "";
-        if (!text) throw new Error(`${name} 需要提供 text`);
+        const rawMediaAssetId =
+          (typeof input.mediaAssetId === "string" && input.mediaAssetId.trim()) ||
+          (typeof input.assetId === "string" && input.assetId.trim()) ||
+          "";
+        if (!text && !rawMediaAssetId) {
+          throw new Error(`${name} 需要提供 text 或 mediaAssetId`);
+        }
+        let mediaPayload:
+          | Array<{
+              assetId: string;
+              url: string;
+              kind: import("@herdr-pocket/protocol").AssistantMediaKind;
+              mimeType: string;
+              bytes: Uint8Array;
+              size: number;
+              label: string;
+              caption?: string;
+              tags?: string[];
+              width?: number;
+              height?: number;
+              durationSec?: number;
+              pluginId?: string;
+            }>
+          | undefined;
+        if (rawMediaAssetId) {
+          if (!ASSISTANT_MEDIA_ASSET_ID_RE.test(rawMediaAssetId)) {
+            throw new Error(`无效的媒体资产 ID：${rawMediaAssetId}`);
+          }
+          const found = this.pluginRuntime?.mediaStore.readForDownload(rawMediaAssetId);
+          if (!found) {
+            throw new Error(`未找到媒体资产 ${rawMediaAssetId}（可能已过期或尚未生成）`);
+          }
+          mediaPayload = [
+            {
+              assetId: found.record.assetId,
+              url: found.record.url,
+              kind: found.record.kind,
+              mimeType: found.record.mimeType,
+              bytes: found.bytes,
+              size: found.record.bytes,
+              label: found.record.label,
+              ...(found.record.caption ? { caption: found.record.caption } : {}),
+              ...(found.record.tags.length > 0 ? { tags: [...found.record.tags] } : {}),
+              ...(found.record.width ? { width: found.record.width } : {}),
+              ...(found.record.height ? { height: found.record.height } : {}),
+              ...(found.record.durationSec ? { durationSec: found.record.durationSec } : {}),
+              ...(found.record.pluginId ? { pluginId: found.record.pluginId } : {}),
+            },
+          ];
+        }
         const targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk" =
           name === CHANNEL_REPLY_TOOL_MAP.wechat
             ? "wechat"
@@ -7305,6 +7355,7 @@ export class Assistant {
           threadId,
           replyToMessageId,
           text,
+          ...(mediaPayload ? { media: mediaPayload } : {}),
           originChannel: turn.origin?.channel,
           confirmed: input.confirmed === true,
         });
@@ -7320,8 +7371,11 @@ export class Assistant {
             step: `${channelDisplayLabel(targetChannel)}发送失败`,
           };
         }
+        const mediaNote = mediaPayload?.[0]
+          ? `（附带媒体资产 ${mediaPayload[0].assetId} · ${mediaPayload[0].kind}）`
+          : "";
         return {
-          out: `已通过唯一出站总闸发送至${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}并同步镜像至时间线。`,
+          out: `已通过唯一出站总闸发送至${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}${mediaNote}并同步镜像至时间线。`,
           step: `已回复${channelDisplayLabel(targetChannel)}`,
         };
       }

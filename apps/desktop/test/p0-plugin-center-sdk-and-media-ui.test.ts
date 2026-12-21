@@ -315,6 +315,10 @@ describe("Track 3 Real Chrome Acceptance: 15-Plugin SDK Center, Schema Form & In
       );
     const samplePngUri =
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const sampleMp4Uri =
+      "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMwbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAMgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlt0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAMgAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAADIAAAAAAABAAAAAAHTbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAACABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABfm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAT5zdGJsAAAAvnN0c2QAAAAAAAAAAQAAAK5hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABFExhdmM2My4xLjEwMiBsaWJ4MjY0AAAAAAAAAAAAAAAAGP//AAAANGF2Y0MBZAAK/+EAF2dkAAqs2V7ARAAAAwAEAAADAFA8SJZYAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAHFIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAAAEAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAACyQAAAAwAAAAUc3RjbwAAAAAAAAABAAADYAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjMuMS4xMDIAAAAIZnJlZQAAAt1tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSByMzIyMiBiMzU2MDVhIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNSAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTEwIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAE2WIhAA7//7jq/gU1rqSa1ESALUAAAAIQZohbEN//uA=";
+    const sampleWavUri =
+      "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
 
     const harnessEntry = `
       import React, { useState } from "react";
@@ -373,16 +377,16 @@ describe("Track 3 Real Chrome Acceptance: 15-Plugin SDK Center, Schema Form & In
           mime: "video/mp4",
           size: 2048,
           durationSec: 6,
-          previewUrl: "blob:demo-video",
+          previewUrl: ${JSON.stringify(sampleMp4Uri)},
         },
         {
           id: "med_aud_01",
           kind: "audio",
           name: "晨报语音播报",
-          mime: "audio/mpeg",
+          mime: "audio/wav",
           size: 1024,
           durationSec: 12,
-          previewUrl: "blob:demo-audio",
+          previewUrl: ${JSON.stringify(sampleWavUri)},
         },
       ];
 
@@ -555,6 +559,14 @@ describe("Track 3 Real Chrome Acceptance: 15-Plugin SDK Center, Schema Form & In
       assert.match(afterSave.bannerText, /就绪|通过/);
       assert.match(afterSave.stickerCardText, /已就绪/, "Enabling image-gen must transition sticker-studio to 已就绪");
 
+      // P2-3: Click 清除密钥 button -> removes sealed secret badge
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-clear-secret-image-gen-apiKey"]')?.click()`);
+      await cdp.waitFor("!document.querySelector('[data-testid=\"sdk-plugin-clear-secret-image-gen-apiKey\"]')");
+      const afterClearText = await cdp.evalJson<string>(
+        `document.querySelector('[data-testid="sdk-plugin-form-image-gen"]')?.textContent || ''`,
+      );
+      assert.equal(afterClearText.includes("已封存"), false, "Cleared secret must remove 已封存 badge");
+
       // 3. Verify inline media rendering (sticker 160-220px + caption, image, svg, <video controls playsInline>, <audio controls>)
       const mediaAudit = await cdp.evalJson<{
         stickerWidth: number;
@@ -639,6 +651,258 @@ describe("Track 3 Real Chrome Acceptance: 15-Plugin SDK Center, Schema Form & In
 
       assert.deepEqual(cdp.pageErrors, [], `Unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
       assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${JSON.stringify(cdp.consoleErrors)}`);
+    } finally {
+      if (cdp) await cdp.close();
+      if (vite) await vite.close();
+      fs.rmSync(viteCacheDir, { recursive: true, force: true });
+    }
+  });
+
+  test("P0-2 SVG data-URI isolation, P2-2 error+retry & server-switch reset, P2-3 unsaved health hydration & P2-4 authenticated fetch without previewUrl", async (t) => {
+    const chromeBin = findHeadlessChromeBinary();
+    if (!chromeBin) {
+      t.skip("Headless Chromium binary unavailable in this environment");
+      return;
+    }
+
+    const expectedToken = "desktop-r2-auth-token";
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="220" height="140"><rect width="220" height="140" rx="18" fill="#FFF5F8"/><text x="110" y="76" text-anchor="middle" font-size="20" fill="#1F2937">SAFE-SVG</text></svg>`;
+    let retryMediaHits = 0;
+    const seenAuthHeaders: string[] = [];
+
+    const harnessEntry = `
+      import React, { useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import "./src/styles/tokens.css";
+      import "./src/styles/app.css";
+      import "./src/styles/plugin-media.css";
+      import { ToastProvider } from "./src/components/PocketUI";
+      import { SdkPluginCenterSection } from "./src/components/SdkPluginCenterSection";
+      import { AssistantMediaAttachments } from "./src/components/AssistantMediaAttachments";
+      import { resolveAssistantPlugins } from "./src/lib/assistant";
+      import { startRelayLink } from "./src/lib/relay";
+      import { settingsStore } from "./src/lib/store";
+      import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
+
+      // Prevent background WS reconnect noise while keeping real HTTP fetch + Bearer token auth intact.
+      class DummySocket {
+        readyState = 1;
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+        send() {}
+      }
+      (window as unknown as Record<string, unknown>).WebSocket = DummySocket;
+
+      const ORIGIN = window.location.origin;
+      settingsStore.set({ server: ORIGIN });
+      startRelayLink(ORIGIN, ${JSON.stringify(expectedToken)});
+
+      const AUTH_ONLY_ATTACHMENTS: AssistantItemAttachment[] = [
+        {
+          id: "med_aaaaaaaaaaaaaaaaaaaaaaaa",
+          kind: "sticker",
+          name: "无预览贴纸",
+          caption: "鉴权拉取贴纸",
+          mime: "image/png",
+          size: ${pngBytes.length},
+          url: "/v1/assistant/media/med_aaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        {
+          id: "med_bbbbbbbbbbbbbbbbbbbbbbbb",
+          kind: "svg",
+          name: "矢量图表",
+          caption: "安全隔离 SVG",
+          mime: "image/svg+xml",
+          size: ${Buffer.byteLength(svgText, "utf8")},
+          url: "/v1/assistant/media/med_bbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+        {
+          id: "med_cccccccccccccccccccccccc",
+          kind: "image",
+          name: "首刷失败图",
+          caption: "重试恢复图",
+          mime: "image/png",
+          size: ${pngBytes.length},
+          url: "/v1/assistant/media/med_cccccccccccccccccccccccc",
+        },
+      ];
+
+      function AuthHarness() {
+        const [activeServer, setActiveServer] = useState(ORIGIN);
+        const [plugins] = useState(() => resolveAssistantPlugins({ "video-gen": true, "sticker-studio": true }));
+        return (
+          <ToastProvider>
+            <main style={{ padding: 16 }}>
+              <button
+                type="button"
+                data-testid="switch-server-btn"
+                onClick={() => setActiveServer("https://switched.example.com")}
+              >
+                切换服务器
+              </button>
+              <SdkPluginCenterSection
+                plugins={plugins}
+                serverConnected={true}
+                savingKey={null}
+                queryWords={[]}
+                onTogglePlugin={() => {}}
+              />
+              <AssistantMediaAttachments
+                attachments={AUTH_ONLY_ATTACHMENTS}
+                server={activeServer}
+                includeImages={true}
+              />
+            </main>
+          </ToastProvider>
+        );
+      }
+
+      createRoot(document.getElementById("root")!).render(<AuthHarness />);
+      (window as unknown as Record<string, unknown>).__AUTH_HARNESS_READY__ = true;
+    `;
+
+    const virtualHarnessFile = path.join(DESKTOP_ROOT, "__track3_auth_media_harness.tsx");
+    const virtualPlugin: Plugin = {
+      name: "hp-plugin-sdk-auth-media-harness",
+      resolveId(id) {
+        if (id === "/__track3_auth_media_harness.tsx" || id === virtualHarnessFile) return virtualHarnessFile;
+        return null;
+      },
+      load(id) {
+        if (id === virtualHarnessFile) return harnessEntry;
+        return null;
+      },
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          const urlPath = (req.url || "").split("?")[0] || "";
+          if (urlPath === "/__track3_auth_media_harness.html") {
+            const rawHtml = `<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0"><div id="root"></div><script type="module" src="/__track3_auth_media_harness.tsx"></script></body></html>`;
+            void server
+              .transformIndexHtml("/__track3_auth_media_harness.html", rawHtml)
+              .then((html) => {
+                res.setHeader("content-type", "text/html; charset=utf-8");
+                res.end(html);
+              })
+              .catch((err) => {
+                res.statusCode = 500;
+                res.end(String(err));
+              });
+            return;
+          }
+          if (urlPath === "/v1/assistant/plugins/configs") {
+            res.setHeader("content-type", "application/json");
+            // Intentionally return empty `configs` with unsaved plugin `health` to test P2-3 hydration
+            res.end(
+              JSON.stringify({
+                configs: {},
+                health: {
+                  "video-gen": { ok: false, state: "error", message: "未填写接口凭据" },
+                },
+              }),
+            );
+            return;
+          }
+          if (urlPath.startsWith("/v1/assistant/media/")) {
+            const authHeader = String(req.headers.authorization || "");
+            seenAuthHeaders.push(authHeader);
+            if (authHeader !== `Bearer ${expectedToken}`) {
+              res.statusCode = 401;
+              res.end("unauthorized");
+              return;
+            }
+            if (urlPath.endsWith("med_aaaaaaaaaaaaaaaaaaaaaaaa")) {
+              res.setHeader("content-type", "image/png");
+              res.end(pngBytes);
+              return;
+            }
+            if (urlPath.endsWith("med_bbbbbbbbbbbbbbbbbbbbbbbb")) {
+              res.setHeader("content-type", "image/svg+xml");
+              res.end(svgText);
+              return;
+            }
+            if (urlPath.endsWith("med_cccccccccccccccccccccccc")) {
+              retryMediaHits += 1;
+              if (retryMediaHits === 1) {
+                res.statusCode = 404;
+                res.end("not found yet");
+                return;
+              }
+              res.setHeader("content-type", "image/png");
+              res.end(pngBytes);
+              return;
+            }
+          }
+          next();
+        });
+      },
+    };
+
+    const port = await reserveLoopbackPort();
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-plugin-auth-"));
+    let vite: ViteDevServer | null = null;
+    let cdp: HeadlessCdpSession | null = null;
+
+    try {
+      vite = await createViteServer({
+        root: DESKTOP_ROOT,
+        cacheDir: viteCacheDir,
+        configFile: false,
+        plugins: [react(), virtualPlugin],
+        resolve: {
+          dedupe: ["react", "react-dom"],
+          alias: {
+            "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts"),
+          },
+        },
+        server: { host: "127.0.0.1", port, strictPort: true },
+        logLevel: "silent",
+      });
+      await vite.listen();
+
+      cdp = await HeadlessCdpSession.launch(chromeBin);
+      await cdp.setViewport(1280, 900);
+      await cdp.goto(`http://127.0.0.1:${port}/__track3_auth_media_harness.html`);
+      await cdp.waitFor(
+        "window.__AUTH_HARNESS_READY__ === true && Boolean(document.querySelector('[data-testid=\"media-sticker-med_aaaaaaaaaaaaaaaaaaaaaaaa\"] img')) && Boolean(document.querySelector('[data-testid=\"media-svg-med_bbbbbbbbbbbbbbbbbbbbbbbb\"] img')) && Boolean(document.querySelector('[data-testid=\"media-error-med_cccccccccccccccccccccccc\"]'))",
+      );
+
+      // Verify Bearer header was actually sent for all 3 auth-only media fetches
+      assert.ok(seenAuthHeaders.length >= 3);
+      assert.equal(seenAuthHeaders.every((h) => h === `Bearer ${expectedToken}`), true);
+
+      const mediaCheck = await cdp.evalJson<{
+        stickerSrc: string;
+        svgSrc: string;
+        videoGenCardText: string;
+      }>(`(() => ({
+        stickerSrc: document.querySelector('[data-testid="media-sticker-med_aaaaaaaaaaaaaaaaaaaaaaaa"] img')?.getAttribute('src') || '',
+        svgSrc: document.querySelector('[data-testid="media-svg-med_bbbbbbbbbbbbbbbbbbbbbbbb"] img')?.getAttribute('src') || '',
+        videoGenCardText: document.querySelector('[data-testid="sdk-plugin-card-video-gen"]')?.textContent || '',
+      }))()`);
+
+      // P2-4: PNG fetched with Bearer renders via blob:
+      assert.match(mediaCheck.stickerSrc, /^blob:/);
+      // P0-2: SVG MUST render via data:image/svg+xml;base64,... and NEVER blob:
+      assert.match(mediaCheck.svgSrc, /^data:image\/svg\+xml;base64,/);
+      assert.equal(mediaCheck.svgSrc.startsWith("blob:"), false, "SVG must NEVER be mounted as same-origin blob: URL");
+      // P2-3: Unsaved plugin health from /configs hydrated on card
+      assert.match(mediaCheck.videoGenCardText, /异常|待填写/);
+
+      // P2-2: Click retry button on failed media -> recovers cleanly into real <img>
+      await cdp.evalJson(`document.querySelector('[data-testid="media-retry-med_cccccccccccccccccccccccc"]')?.click()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"media-image-med_cccccccccccccccccccccccc\"] img'))");
+      assert.equal(retryMediaHits, 2);
+
+      // P2-2: Switching server resets previous server's cached resolved URLs cleanly
+      await cdp.evalJson(`document.querySelector('[data-testid="switch-server-btn"]')?.click()`);
+      await cdp.waitFor("!document.querySelector('[data-testid=\"media-sticker-med_aaaaaaaaaaaaaaaaaaaaaaaa\"] img')");
+
+      assert.deepEqual(cdp.pageErrors, [], `Unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
     } finally {
       if (cdp) await cdp.close();
       if (vite) await vite.close();

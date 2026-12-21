@@ -121,6 +121,7 @@ import {
   evictMobileAssistantAttachmentUri,
   getCachedMobileAssistantAttachmentUri,
   loadMobileAssistantAttachmentUri,
+  requestMobileMediaSignedUrl,
   toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
@@ -2814,6 +2815,36 @@ const Bubble = memo(function Bubble({
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
+  const server = useSettings((s) => s.server);
+  const getCachedMediaUri = useCallback(
+    (att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server),
+    [server],
+  );
+  const loadMediaUri = useCallback(
+    async (att: AssistantItemAttachment) => {
+      const token = await loadToken();
+      return loadMobileAssistantAttachmentUri(att, server, token);
+    },
+    [server],
+  );
+  const retryMediaUri = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictMobileAssistantAttachmentUri(att, server);
+    },
+    [server],
+  );
+  const openSignedMedia = useCallback(
+    async (att: AssistantItemAttachment) => {
+      const token = await loadToken();
+      const signedUrl = await requestMobileMediaSignedUrl(att, server, token);
+      if (!signedUrl) {
+        onError("无法获取媒体播放链接，请稍后重试");
+        return;
+      }
+      await Linking.openURL(signedUrl);
+    },
+    [onError, server],
+  );
   const styles = useMemo(() => {
     let byScale = assistantMdStyleCache.get(p);
     if (!byScale) {
@@ -2983,7 +3014,12 @@ const Bubble = memo(function Bubble({
         <MobileAssistantMediaAttachments
           attachments={item.attachments}
           palette={p}
+          server={server}
           includeImages
+          getCachedUri={getCachedMediaUri}
+          loadMediaUri={loadMediaUri}
+          onRetryMedia={retryMediaUri}
+          onOpenMedia={openSignedMedia}
         />
       ) : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (

@@ -18,6 +18,15 @@ import {
 } from "../../../packages/protocol/src/index.ts";
 import { installMobileTsxHooks, renderToStaticMarkup } from "./_tsxRenderHelper.mjs";
 
+/** Valid minimal 1x1 PNG binary payload (real PNG signature + IHDR + IDAT + IEND). */
+const VALID_1X1_PNG_BYTES = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x50,
+  0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+  0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
 const storeState = {
   server: "demo://herdr-pocket",
   set: () => {},
@@ -101,6 +110,7 @@ installMobileTsxHooks({
 });
 
 const mobileAssistant = await import("../src/lib/assistant.ts");
+const mobileAttachments = await import("../src/lib/assistantAttachments.ts");
 const { MobileSdkPluginCenter } = await import("../src/components/MobileSdkPluginCenter.tsx");
 const { MobileAssistantMediaAttachments } = await import("../src/components/MobileAssistantMediaAttachments.tsx");
 
@@ -225,4 +235,175 @@ test("Mobile plugin config save/test in demo mode seals secrets (masked hint onl
   const tested = await mobileAssistant.testMobilePluginConfig("image-gen");
   assert.equal(tested.ok, true);
   assert.equal(tested.state, "ready");
+});
+
+test("P0-1 & P2-4: Mobile fetches auth-only media without previewUrl using Bearer token & exchanges signed playback ticket without leaking token", async () => {
+  const expectedToken = "mobile-r2-secret-token";
+  const origin = "https://pocket.example.com";
+  const seenRequests: Array<{ method: string; url: string; auth?: string }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headersMap = new Headers(init?.headers);
+    const auth = headersMap.get("authorization") ?? undefined;
+    seenRequests.push({ method, url: reqUrl, auth });
+    if (auth !== `Bearer ${expectedToken}`) {
+      return new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (method === "GET" && reqUrl === `${origin}/v1/assistant/media/med_111111111111111111111111`) {
+      return new Response(VALID_1X1_PNG_BYTES, {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      });
+    }
+    if (method === "POST" && reqUrl === `${origin}/v1/assistant/media/med_222222222222222222222222/ticket`) {
+      return new Response(
+        JSON.stringify({
+          assetId: "med_222222222222222222222222",
+          url: "/v1/assistant/media/med_222222222222222222222222?t=9999999999999.0123456789abcdef.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          expiresAt: Date.now() + 120_000,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    mobileAttachments.clearMobileAssistantAttachmentCache();
+
+    // Sticker WITHOUT previewUrl: fetched with Authorization: Bearer header
+    const stickerAtt: AssistantItemAttachment = {
+      id: "med_111111111111111111111111",
+      kind: "sticker",
+      name: "鉴权贴纸",
+      caption: "无预览直拉",
+      mime: "image/png",
+      size: VALID_1X1_PNG_BYTES.length,
+      url: "/v1/assistant/media/med_111111111111111111111111",
+    };
+
+    const unauthUri = await mobileAttachments.loadMobileAssistantAttachmentUri(stickerAtt, origin, "wrong-tok");
+    assert.equal(unauthUri, null);
+
+    const resolvedUri = await mobileAttachments.loadMobileAssistantAttachmentUri(stickerAtt, origin, expectedToken);
+    assert.ok(resolvedUri && resolvedUri.startsWith("data:image/png;base64,"));
+
+    // Verify rendered component uses cached/resolved URI without needing previewUrl
+    const html = renderToStaticMarkup(
+      React.createElement(MobileAssistantMediaAttachments, {
+        attachments: [stickerAtt],
+        palette: LIGHT_PALETTE,
+        server: origin,
+        getCachedUri: (att) => mobileAttachments.getCachedMobileAssistantAttachmentUri(att, origin),
+      }),
+    );
+    assert.ok(html.includes('data-testid="mobile-media-img-med_111111111111111111111111"'));
+    assert.ok(html.includes('src="data:image/png;base64,'));
+
+    // Video attachment WITHOUT previewUrl exchanges Bearer auth for a short-lived signed ?t= URL
+    const videoAtt: AssistantItemAttachment = {
+      id: "med_222222222222222222222222",
+      kind: "video",
+      name: "生成短片.mp4",
+      mime: "video/mp4",
+      size: 2048,
+      durationSec: 6,
+      url: "/v1/assistant/media/med_222222222222222222222222",
+    };
+    const signedUrl = await mobileAttachments.requestMobileMediaSignedUrl(videoAtt, origin, expectedToken);
+    assert.ok(signedUrl);
+    assert.ok(signedUrl.startsWith(`${origin}/v1/assistant/media/med_222222222222222222222222?t=`));
+    assert.equal(signedUrl.includes(expectedToken), false, "Signed playback URL must NEVER contain Bearer token");
+    assert.equal(
+      seenRequests.some((r) => r.method === "POST" && r.url.endsWith("/ticket") && r.auth === `Bearer ${expectedToken}`),
+      true,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    mobileAttachments.clearMobileAssistantAttachmentCache();
+  }
+});
+
+test("P1-5: Mobile syncs pluginConfigs in applyAssistantState, onAssistantFrame(assistant_settings), and loadAssistantSettings()", async () => {
+  // 1. applyAssistantState hydrates settings.pluginConfigs
+  mobileAssistant.applyAssistantState({
+    items: [],
+    busy: false,
+    ready: true,
+    voice: false,
+    reminders: [],
+    settings: {
+      confirm: "never",
+      pluginConfigs: {
+        "image-gen": {
+          values: { provider: "openai_compat", baseUrl: "https://state.example.com/v1" },
+          secrets: { apiKey: { set: true, hint: "1111" } },
+        },
+      },
+    },
+  });
+  assert.equal(
+    mobileAssistant.useAssistant.getState().pluginConfigs["image-gen"]?.values?.baseUrl,
+    "https://state.example.com/v1",
+  );
+
+  // 2. Real-time WS frame `assistant_settings` updates pluginConfigs even when plugins/confirm are unchanged
+  const handled = mobileAssistant.onAssistantFrame({
+    type: "assistant_settings",
+    settings: {
+      confirm: "never",
+      pluginConfigs: {
+        "video-gen": {
+          values: { provider: "openai_compat", baseUrl: "https://ws.example.com/v1" },
+          secrets: { apiKey: { set: true, hint: "2222" } },
+        },
+      },
+    },
+  });
+  assert.equal(handled, true);
+  assert.equal(
+    mobileAssistant.useAssistant.getState().pluginConfigs["video-gen"]?.values?.baseUrl,
+    "https://ws.example.com/v1",
+  );
+
+  // 3. HTTP loadAssistantSettings() updates pluginConfigs even when every other settings field is unchanged
+  const origFetch = globalThis.fetch;
+  const origin = "https://pocket.example.com";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (reqUrl === `${origin}/v1/assistant/settings`) {
+      return new Response(
+        JSON.stringify({
+          confirm: "never",
+          pluginConfigs: {
+            "audio-tts": {
+              values: { provider: "openai_compat", baseUrl: "https://http.example.com/v1" },
+              secrets: { apiKey: { set: true, hint: "3333" } },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const prevServer = storeState.server;
+  storeState.server = origin;
+  try {
+    await mobileAssistant.loadAssistantSettings();
+    assert.equal(
+      mobileAssistant.useAssistant.getState().pluginConfigs["audio-tts"]?.values?.baseUrl,
+      "https://http.example.com/v1",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    storeState.server = prevServer;
+  }
 });

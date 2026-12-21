@@ -11,6 +11,7 @@
  */
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import {
   ASSISTANT_CONNECTOR_KINDS,
   ASSISTANT_ONBOARDING_STATUSES,
@@ -55,6 +56,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { RESERVED, urlOk } from "../config.ts";
 import type { Store } from "../store.ts";
+import { isBlockedIp } from "./plugins.ts";
 import type { LlmTarget } from "./llm.ts";
 import type { LiveConfig } from "./live.ts";
 import type { PromptEdit } from "./prompts.ts";
@@ -829,6 +831,7 @@ export class ConfigStore {
     if (change.reset) {
       this.store.putSetting(CONFIG_KEY, { rev: s.rev + 1, providers: {}, updatedAt: now, updatedBy: by } satisfies Saved);
       this.pruneConnectorSecrets(new Set());
+      this.store.putSetting(PLUGIN_CONFIGS_KEY, {});
       return "went back to the server's settings";
     }
     const next: Saved = structuredClone(s);
@@ -1363,6 +1366,43 @@ export class ConfigStore {
           const trimmed = rawVal.trim().replace(/\/+$/, "");
           if (!urlOk(trimmed, ["http:", "https:"])) {
             throw new ConfigError(400, "bad_request", `${field.label}必须以 http:// 或 https:// 开头`);
+          }
+          let parsedUrl: URL;
+          try {
+            parsedUrl = new URL(trimmed);
+          } catch {
+            throw new ConfigError(400, "bad_request", `${field.label}格式无效`);
+          }
+          if (parsedUrl.username || parsedUrl.password) {
+            throw new ConfigError(400, "bad_request", `${field.label}禁止内嵌用户名或密码凭据`);
+          }
+          const host = parsedUrl.hostname.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+          if (
+            host === "localhost" ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".localhost") ||
+            (isIP(host) !== 0 && isBlockedIp(host))
+          ) {
+            throw new ConfigError(400, "bad_request", `${field.label}不允许使用内网、回环或保留地址（${host}）`);
+          }
+          // If origin changed relative to saved or default origin, drop previously sealed secrets unless re-supplied
+          const prevRawUrl =
+            typeof prev?.values?.[key] === "string"
+              ? String(prev.values[key])
+              : typeof field.defaultValue === "string"
+                ? field.defaultValue
+                : "";
+          if (prevRawUrl) {
+            try {
+              if (new URL(prevRawUrl).origin !== parsedUrl.origin) {
+                for (const sf of fields) {
+                  if (sf.type === "secret") delete nextSecrets[sf.key];
+                }
+              }
+            } catch {
+              // ignore unparseable legacy value
+            }
           }
           nextValues[key] = trimmed.slice(0, 400);
         } else if (field.type === "select") {

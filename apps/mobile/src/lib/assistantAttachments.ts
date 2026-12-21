@@ -480,3 +480,48 @@ export function clearMobileAssistantAttachmentCache(): void {
   mobileAttachmentCacheBytes = 0;
   mobileAttachmentInFlight.clear();
 }
+
+/**
+ * Exchanges viewer Bearer auth for a short-lived, asset-scoped HMAC-signed playback URL
+ * (`POST /v1/assistant/media/:assetId/ticket`) so native Mobile `<video>` / `<audio>` players
+ * and `Linking.openURL` can stream media without exposing Bearer tokens in URLs.
+ */
+export async function requestMobileMediaSignedUrl(
+  att: AssistantItemAttachment,
+  server: string | null | undefined,
+  token: string | null | undefined,
+): Promise<string | null> {
+  if (!att.url || !server) return null;
+  const fullUrl = resolveSafeMobileAttachmentUrl(att.url, server);
+  if (!fullUrl) return null;
+  let parsedAsset: URL;
+  try {
+    parsedAsset = new URL(fullUrl);
+  } catch {
+    return null;
+  }
+  if (!parsedAsset.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) {
+    return null;
+  }
+  const ticketEndpoint = `${parsedAsset.origin}${parsedAsset.pathname.replace(/\/+$/, "")}/ticket`;
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(ticketEndpoint, { method: "POST", headers });
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
+    if (!body || typeof body.url !== "string" || !body.url.trim()) return null;
+    const base = server.trim().replace(/\/+$/, "");
+    const rawSigned =
+      body.url.startsWith("http://") || body.url.startsWith("https://")
+        ? body.url
+        : `${base}${body.url.startsWith("/") ? body.url : `/${body.url}`}`;
+    const signedUrl = new URL(rawSigned);
+    if (signedUrl.origin !== parsedAsset.origin) return null;
+    if (!signedUrl.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) return null;
+    if (!signedUrl.searchParams.get("t")) return null;
+    return signedUrl.toString();
+  } catch {
+    return null;
+  }
+}

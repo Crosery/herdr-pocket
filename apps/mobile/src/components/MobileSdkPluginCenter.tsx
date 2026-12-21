@@ -209,6 +209,23 @@ export function MobileSdkPluginCenter({
     }
   };
 
+  const handleClearSecret = async (entry: OfficialAssistantPluginCatalogEntry, fieldKey: string) => {
+    if (!onSavePluginConfig) return;
+    setSavingCfgId(entry.id);
+    try {
+      const res = await onSavePluginConfig(entry.id, {
+        secrets: { [fieldKey]: null },
+      });
+      setHealthById((prev) => ({ ...prev, [entry.id]: res.health }));
+      setDrafts((prev) => ({ ...prev, [entry.id]: makeInitialDraft(entry, res.config) }));
+      onToast?.(`已清除「${entry.nameZh}」密钥`);
+    } catch (e) {
+      onToast?.((e as Error).message || "清除密钥失败");
+    } finally {
+      setSavingCfgId(null);
+    }
+  };
+
   const handleTest = async (entry: OfficialAssistantPluginCatalogEntry) => {
     if (!onTestPluginConfig) return;
     const draft = drafts[entry.id] ?? makeInitialDraft(entry, pluginConfigs?.[entry.id]);
@@ -493,12 +510,24 @@ export function MobileSdkPluginCenter({
                             : String(draft.values[field.key] ?? "");
                           return (
                             <View key={field.key} style={{ gap: 4 }}>
-                              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                                 <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
                                 {secretView?.set ? (
-                                  <Text style={{ fontSize: 10.5, color: "#15803D", fontWeight: "600" }}>
-                                    {`已封存${secretView.hint ? ` · ••••${secretView.hint}` : ""}`}
-                                  </Text>
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                    <Text style={{ fontSize: 10.5, color: "#15803D", fontWeight: "600" }}>
+                                      {`已封存${secretView.hint ? ` · ••••${secretView.hint}` : ""}`}
+                                    </Text>
+                                    {onSavePluginConfig ? (
+                                      <Pressable
+                                        testID={`mobile-sdk-clear-secret-${entry.id}-${field.key}`}
+                                        onPress={() => void handleClearSecret(entry, field.key)}
+                                      >
+                                        <Text style={{ fontSize: 10.5, color: p.accentText, fontWeight: "700" }}>
+                                          清除密钥
+                                        </Text>
+                                      </Pressable>
+                                    ) : null}
+                                  </View>
                                 ) : null}
                               </View>
                               {ui?.renderInput ? (

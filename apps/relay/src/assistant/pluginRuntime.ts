@@ -4,14 +4,18 @@
  * Security & reliability invariants:
  * - Strict SDK v1 schema validation + globally unique tool names across plugins.
  * - Recursion/cycle depth guard (`MAX_PLUGIN_CALL_DEPTH = 4`) on `ctx.invokePluginTool`.
- * - Secrets read via `ctx.getSecret` are scrubbed from all outputs, errors, and steps.
+ * - Secrets read via `ctx.getSecret` are deeply scrubbed from `out`, `step`, `data`,
+ *   `media`, and thrown errors.
  * - `ctx.fetchSafe` enforces SSRF protection (blocking loopback, RFC1918, link-local
- *   `169.254.169.254`, IPv6 loopback/ULA, non-HTTP schemes, and private redirect hops).
- * - Bounded media store with opaque `med_<24hex>` IDs, strict MIME allowlist, SVG XSS
- *   sanitization/rejection, and authenticated download serving headers.
+ *   `169.254.169.254`, IPv6 loopback/ULA, non-HTTP schemes, embedded URL credentials,
+ *   and private redirect hops), strips/rejects cross-origin auth redirects, and streams
+ *   responses under a strict byte ceiling to prevent OOM bombs.
+ * - Bounded media store with opaque `med_<24hex>` IDs, strict MIME allowlist, dual
+ *   count + total-byte LRU eviction, and entity-decoded SVG XSS rejection.
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
@@ -34,13 +38,14 @@ import {
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
 import type { ToolDef } from "./llm.ts";
-import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
+import { assertPublicHttpUrl, isBlockedIp, type LookupFn } from "./plugins.ts";
 
 const MEDIA_STORE_SETTING_KEY = "assistant.pluginMediaIndex.v1";
 const MEDIA_ID_RANDOM_BYTES = 12;
 const MEDIA_DIR_MODE = 0o700;
 const MEDIA_FILE_MODE = 0o600;
-const MAX_MEDIA_ASSETS = 500;
+export const MAX_MEDIA_ASSETS = 500;
+export const MAX_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_IMAGE_MEDIA_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_MEDIA_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_MEDIA_BYTES = 15 * 1024 * 1024;
@@ -48,8 +53,18 @@ const MAX_SVG_MEDIA_BYTES = 2 * 1024 * 1024;
 const DEFAULT_PLUGIN_FETCH_TIMEOUT_MS = 15_000;
 const MAX_PLUGIN_FETCH_TIMEOUT_MS = 60_000;
 const MAX_PLUGIN_FETCH_REDIRECTS = 3;
+export const DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES = 25 * 1024 * 1024;
 const MIN_REDACT_SECRET_LEN = 4;
 const REDACT_TOKEN = "[REDACTED]";
+const SVG_ENTITY_DECODE_MAX_PASSES = 3;
+
+const SENSITIVE_AUTH_HEADER_NAMES = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-goog-api-key",
+  "x-api-key",
+  "cookie",
+]);
 
 export const ASSISTANT_MEDIA_SECURITY_HEADERS = {
   csp: "default-src 'none'; sandbox",
@@ -81,15 +96,86 @@ const EXT_BY_MIME: Readonly<Record<string, string>> = {
   "audio/webm": "webm",
 };
 
-const DANGEROUS_SVG_PATTERNS = [
-  /<script\b/i,
-  /<foreignObject\b/i,
-  /<iframe\b/i,
-  /<object\b/i,
-  /<embed\b/i,
-  /\bon[a-z]+\s*=/i,
+const NAMED_XML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  colon: ":",
+  tab: "\t",
+  newline: "\n",
+};
+
+const DANGEROUS_SVG_ELEMENT_RE =
+  /<(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set|handler|style|use|applet|meta|link|base|form|input|textarea|button|audio|video)\b/i;
+
+const DANGEROUS_SVG_DIRECTIVES_AND_SCHEMES = [
+  /<\?xml-stylesheet\b/i,
+  /<!doctype\b/i,
+  /<!entity\b/i,
+  /(?:^|[\s/"'<>])on[a-z0-9_-]+\s*=/i,
   /javascript\s*:/i,
+  /vbscript\s*:/i,
+  /data\s*:\s*(?:text\/html|image\/svg|application\/)/i,
 ] as const;
+
+const SVG_HREF_ATTR_RE = /(?:^|[\s"'<>])(?:[a-z0-9_-]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+function decodeXmlEntitiesRepeated(raw: string): string {
+  let cur = raw;
+  for (let pass = 0; pass < SVG_ENTITY_DECODE_MAX_PASSES; pass += 1) {
+    const next = cur
+      .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&#(\d+);?/g, (_m, dec: string) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&([a-z]+);/gi, (all, name: string) => NAMED_XML_ENTITIES[name.toLowerCase()] ?? all);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * Hardened SVG XSS gate: decodes hex/decimal/named XML entities and strips control
+ * characters before checking dangerous elements (incl. namespace prefixes and SMIL),
+ * DTD/entity/xml-stylesheet directives, inline `on*` handlers, scriptable schemes,
+ * and external `href` references.
+ */
+export function assertSafeSvgPayload(svgRaw: string): void {
+  if (!/<svg\b/i.test(svgRaw)) {
+    throw new Error("无效的 SVG 内容：缺少 <svg> 根节点");
+  }
+  const decoded = decodeXmlEntitiesRepeated(svgRaw);
+  const strippedDecoded = decoded
+    .replace(/[\x00-\x1f\x7f\u200b-\u200f\u2060\ufeff]+/g, "")
+    .normalize("NFKC");
+  const candidates = [svgRaw, decoded, strippedDecoded];
+
+  for (const text of candidates) {
+    if (DANGEROUS_SVG_ELEMENT_RE.test(text)) {
+      throw new Error("SVG 内容包含不安全脚本、动画或嵌套标签，已拦截");
+    }
+    for (const bad of DANGEROUS_SVG_DIRECTIVES_AND_SCHEMES) {
+      if (bad.test(text)) {
+        throw new Error("SVG 内容包含不安全脚本、实体指令或事件属性，已拦截");
+      }
+    }
+    SVG_HREF_ATTR_RE.lastIndex = 0;
+    let hrefMatch: RegExpExecArray | null;
+    while ((hrefMatch = SVG_HREF_ATTR_RE.exec(text)) !== null) {
+      const target = (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "").trim();
+      if (target && !target.startsWith("#")) {
+        throw new Error("SVG 内容包含外部或危险 href 引用，已拦截");
+      }
+    }
+  }
+}
 
 function maxBytesForKind(kind: AssistantMediaKind): number {
   switch (kind) {
@@ -113,6 +199,10 @@ export interface AssistantMediaStoreOptions {
   store?: Store;
   dbPath?: string;
   mediaDir?: string;
+  /** Maximum retained media entries (defaults to `MAX_MEDIA_ASSETS = 500`). */
+  maxAssets?: number;
+  /** Maximum total on-disk byte quota across retained assets (defaults to `MAX_MEDIA_TOTAL_BYTES = 256 MiB`). */
+  maxTotalBytes?: number;
 }
 
 /**
@@ -123,10 +213,21 @@ export class AssistantMediaStore {
   private readonly store?: Store;
   private readonly dir: string;
   private readonly ephemeral: boolean;
+  private readonly maxAssets: number;
+  private readonly maxTotalBytes: number;
   private readonly entries = new Map<string, StoredMediaEntry>();
+  private totalBytes = 0;
 
   constructor(opts: AssistantMediaStoreOptions = {}) {
     this.store = opts.store;
+    this.maxAssets =
+      typeof opts.maxAssets === "number" && Number.isFinite(opts.maxAssets) && opts.maxAssets >= 1
+        ? Math.floor(opts.maxAssets)
+        : MAX_MEDIA_ASSETS;
+    this.maxTotalBytes =
+      typeof opts.maxTotalBytes === "number" && Number.isFinite(opts.maxTotalBytes) && opts.maxTotalBytes >= 1
+        ? Math.floor(opts.maxTotalBytes)
+        : MAX_MEDIA_TOTAL_BYTES;
     const isMem = !opts.dbPath || opts.dbPath === ":memory:" || opts.dbPath.startsWith("file::memory:");
     if (opts.mediaDir) {
       this.dir = resolve(opts.mediaDir);
@@ -153,16 +254,16 @@ export class AssistantMediaStore {
       if (typeof e.storageKey !== "string" || !/^[a-z0-9_]+\.[a-z0-9]+$/.test(e.storageKey)) continue;
       const full = this.safePath(e.storageKey);
       if (!full || !existsSync(full)) continue;
-      this.entries.set(e.record.assetId, {
-        record: e.record as AssistantMediaAssetRecord,
-        storageKey: e.storageKey,
-      });
+      const rec = e.record as AssistantMediaAssetRecord;
+      this.entries.set(rec.assetId, { record: rec, storageKey: e.storageKey });
+      this.totalBytes += Math.max(0, Number(rec.bytes) || 0);
     }
+    this.evictToBounds();
   }
 
   private persistIndex(): void {
     if (!this.store) return;
-    const arr = [...this.entries.values()].slice(-MAX_MEDIA_ASSETS);
+    const arr = [...this.entries.values()].slice(-this.maxAssets);
     this.store.putSetting(MEDIA_STORE_SETTING_KEY, arr);
   }
 
@@ -172,6 +273,30 @@ export class AssistantMediaStore {
     const rootWithSep = this.dir.endsWith(sep) ? this.dir : `${this.dir}${sep}`;
     if (!full.startsWith(rootWithSep)) return null;
     return full;
+  }
+
+  private evictToBounds(): void {
+    while (this.entries.size > this.maxAssets || (this.entries.size > 1 && this.totalBytes > this.maxTotalBytes)) {
+      const oldestKey = this.entries.keys().next().value;
+      if (!oldestKey) break;
+      const old = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (old) {
+        this.totalBytes = Math.max(0, this.totalBytes - Math.max(0, Number(old.record.bytes) || 0));
+        const oldPath = this.safePath(old.storageKey);
+        if (oldPath && existsSync(oldPath)) {
+          try {
+            unlinkSync(oldPath);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+    }
+  }
+
+  getTotalBytes(): number {
+    return this.totalBytes;
   }
 
   save(input: SaveMediaAssetInput, pluginId?: string): AssistantMediaAssetRecord {
@@ -198,15 +323,7 @@ export class AssistantMediaStore {
       throw new Error(`媒体资产超过体积上限（${buf.length} > ${maxBytes} bytes）`);
     }
     if (mimeType === "image/svg+xml") {
-      const svgText = buf.toString("utf8");
-      if (!/<svg\b/i.test(svgText)) {
-        throw new Error("无效的 SVG 内容：缺少 <svg> 根节点");
-      }
-      for (const bad of DANGEROUS_SVG_PATTERNS) {
-        if (bad.test(svgText)) {
-          throw new Error("SVG 内容包含不安全脚本或事件属性，已拦截");
-        }
-      }
+      assertSafeSvgPayload(buf.toString("utf8"));
     }
 
     const assetId = `med_${randomBytes(MEDIA_ID_RANDOM_BYTES).toString("hex")}`;
@@ -255,22 +372,8 @@ export class AssistantMediaStore {
     };
 
     this.entries.set(assetId, { record, storageKey });
-    while (this.entries.size > MAX_MEDIA_ASSETS) {
-      const oldestKey = this.entries.keys().next().value;
-      if (!oldestKey) break;
-      const old = this.entries.get(oldestKey);
-      this.entries.delete(oldestKey);
-      if (old) {
-        const oldPath = this.safePath(old.storageKey);
-        if (oldPath && existsSync(oldPath)) {
-          try {
-            unlinkSync(oldPath);
-          } catch {
-            // ignore cleanup errors
-          }
-        }
-      }
-    }
+    this.totalBytes += buf.length;
+    this.evictToBounds();
     this.persistIndex();
     return record;
   }
@@ -304,6 +407,9 @@ export class AssistantMediaStore {
     if (!entry) return null;
     const full = this.safePath(entry.storageKey);
     if (!full || !existsSync(full)) return null;
+    // Touch entry for true LRU recency on access
+    this.entries.delete(assetId);
+    this.entries.set(assetId, entry);
     const bytes = new Uint8Array(readFileSync(full));
     return { record: entry.record, bytes };
   }
@@ -320,6 +426,7 @@ export class AssistantMediaStore {
       }
     }
     this.entries.clear();
+    this.totalBytes = 0;
     this.persistIndex();
   }
 
@@ -352,6 +459,8 @@ export interface AssistantPluginRuntimeOptions {
   fetchImpl?: typeof fetch;
   /** Optional DNS lookup function for SSRF tests. */
   lookup?: LookupFn;
+  /** Maximum response bytes read per `ctx.fetchSafe` request (defaults to 25 MiB). */
+  maxFetchResponseBytes?: number;
   /**
    * Explicit allowlist of exact loopback origins (e.g. `http://127.0.0.1:54321`) permitted
    * ONLY in integration/benchmark tests running real local HTTP stubs. Empty by default so
@@ -376,6 +485,31 @@ export function redactPluginSecrets(raw: string, secrets: readonly string[]): st
   return out;
 }
 
+/** Deeply scrubs every string inside objects/arrays (including `res.data` and `res.media`). */
+export function redactPluginSecretsDeep<T>(
+  value: T,
+  secrets: readonly string[],
+  seen = new WeakSet<object>(),
+): T {
+  if (secrets.length === 0 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return redactPluginSecrets(value, secrets) as unknown as T;
+  }
+  if (typeof value !== "object") return value;
+  if (value instanceof Uint8Array || Buffer.isBuffer(value)) return value;
+  if (seen.has(value as object)) return value;
+  seen.add(value as object);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactPluginSecretsDeep(item, secrets, seen)) as unknown as T;
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[k] = redactPluginSecretsDeep(v, secrets, seen);
+  }
+  return out as T;
+}
+
 export function mediaAssetsToAttachments(
   assets: readonly AssistantMediaAssetRecord[] | undefined,
 ): AssistantItemAttachment[] {
@@ -396,6 +530,96 @@ export function mediaAssetsToAttachments(
   }));
 }
 
+function originOfUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
+function hasSensitiveAuthHeader(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  return Object.keys(headers).some((k) => SENSITIVE_AUTH_HEADER_NAMES.has(k.toLowerCase()));
+}
+
+function stripSensitiveAuthHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (SENSITIVE_AUTH_HEADER_NAMES.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function stripBodyHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const low = k.toLowerCase();
+    if (low === "content-type" || low === "content-length") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const clRaw = res.headers.get("content-length");
+  if (clRaw !== null) {
+    const declared = Number(clRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel failure
+      }
+      throw new Error(`响应体超过最大体积限制（${declared} > ${maxBytes} bytes，已中止读取）`);
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`响应体超过最大体积限制（${buf.byteLength} > ${maxBytes} bytes，已中止读取）`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel("response_too_large");
+        } catch {
+          // ignore cancel failure
+        }
+        throw new Error(`响应体超过最大体积限制（>${maxBytes} bytes，已中止读取）`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 export class AssistantPluginRuntime {
   readonly mediaStore: AssistantMediaStore;
   private readonly ownedMediaStore: boolean;
@@ -404,6 +628,7 @@ export class AssistantPluginRuntime {
   private readonly getPluginConfigFn: (pluginId: string) => PluginRuntimeConfigSlice;
   private readonly fetchImpl?: typeof fetch;
   private readonly lookup?: LookupFn;
+  private readonly maxFetchResponseBytes: number;
   private readonly allowTestLoopbackOrigins: ReadonlySet<string>;
 
   constructor(opts: AssistantPluginRuntimeOptions = {}) {
@@ -421,6 +646,10 @@ export class AssistantPluginRuntime {
     this.getPluginConfigFn = opts.getPluginConfig ?? (() => ({ values: {}, secrets: {} }));
     this.fetchImpl = opts.fetchImpl;
     this.lookup = opts.lookup;
+    this.maxFetchResponseBytes =
+      typeof opts.maxFetchResponseBytes === "number" && Number.isFinite(opts.maxFetchResponseBytes) && opts.maxFetchResponseBytes > 0
+        ? Math.floor(opts.maxFetchResponseBytes)
+        : DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES;
     this.allowTestLoopbackOrigins = opts.allowTestLoopbackOrigins ?? new Set();
 
     const defs = opts.plugins ?? ASSISTANT_SDK_PLUGINS;
@@ -489,7 +718,7 @@ export class AssistantPluginRuntime {
     return secrets;
   }
 
-  private async validateTargetUrl(rawUrl: string): Promise<URL> {
+  validateConfigUrlStatic(rawUrl: string): URL {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl.trim());
@@ -499,6 +728,27 @@ export class AssistantPluginRuntime {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("出于安全限制，仅允许 http:// 或 https:// 协议");
     }
+    if (parsed.username || parsed.password) {
+      throw new Error("出于安全限制，地址中禁止内嵌用户名或密码凭据");
+    }
+    if (this.allowTestLoopbackOrigins.has(parsed.origin)) {
+      return parsed;
+    }
+    const host = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".localhost") ||
+      (isIP(host) !== 0 && isBlockedIp(host))
+    ) {
+      throw new Error(`出于安全限制，不允许访问内网、回环或保留地址（${host}）`);
+    }
+    return parsed;
+  }
+
+  async validateTargetUrl(rawUrl: string): Promise<URL> {
+    const parsed = this.validateConfigUrlStatic(rawUrl);
     if (this.allowTestLoopbackOrigins.has(parsed.origin)) {
       return parsed;
     }
@@ -516,23 +766,59 @@ export class AssistantPluginRuntime {
         : DEFAULT_PLUGIN_FETCH_TIMEOUT_MS;
 
     let current = await this.validateTargetUrl(rawUrl);
+    let currentMethod: NonNullable<AssistantPluginFetchInit["method"]> = init.method ?? "GET";
+    let currentHeaders: Record<string, string> | undefined = init.headers ? { ...init.headers } : undefined;
+    let currentBody: string | Uint8Array | undefined = init.body;
+
     for (let hop = 0; hop <= MAX_PLUGIN_FETCH_REDIRECTS; hop += 1) {
       const res = await fetchFn(current.toString(), {
-        method: init.method ?? "GET",
-        headers: init.headers,
-        body: init.body !== undefined ? (typeof init.body === "string" ? init.body : Buffer.from(init.body)) : undefined,
+        method: currentMethod,
+        headers: currentHeaders,
+        body:
+          currentBody !== undefined
+            ? typeof currentBody === "string"
+              ? currentBody
+              : Buffer.from(currentBody)
+            : undefined,
         redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.status >= 300 && res.status < 400) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
         const loc = res.headers.get("location");
         if (!loc || hop === MAX_PLUGIN_FETCH_REDIRECTS) {
           throw new Error(`请求重定向次数过多或缺少目标地址（HTTP ${res.status}）`);
         }
-        const nextUrl = new URL(loc, current).toString();
-        current = await this.validateTargetUrl(nextUrl);
+        const nextUrlStr = new URL(loc, current).toString();
+        const nextParsed = await this.validateTargetUrl(nextUrlStr);
+        const isCrossOrigin = nextParsed.origin !== current.origin;
+
+        if (isCrossOrigin && hasSensitiveAuthHeader(currentHeaders)) {
+          // Fail-closed for authenticated mutating/307/308 cross-origin redirects; strip auth for GET/HEAD.
+          if (currentMethod !== "GET" && currentMethod !== "HEAD") {
+            throw new Error("出于安全限制，禁止将带鉴权凭据的请求跨源重定向至其他域名");
+          }
+          if (res.status === 307 || res.status === 308) {
+            throw new Error("出于安全限制，禁止将带鉴权凭据的请求跨源重定向至其他域名");
+          }
+          currentHeaders = stripSensitiveAuthHeaders(currentHeaders);
+        }
+
+        // Standard RFC 9110 redirect method/body transitions for 303 and POST 301/302
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+          currentMethod = "GET";
+          currentBody = undefined;
+          currentHeaders = stripBodyHeaders(currentHeaders);
+        }
+
+        current = nextParsed;
         continue;
       }
+
       const headers: Record<string, string> = {};
       res.headers.forEach((v, k) => {
         headers[k.toLowerCase()] = v;
@@ -541,7 +827,7 @@ export class AssistantPluginRuntime {
       let cachedBuf: Uint8Array | null = null;
       const readBytes = async (): Promise<Uint8Array> => {
         if (!cachedBuf) {
-          cachedBuf = new Uint8Array(await res.arrayBuffer());
+          cachedBuf = await readResponseBytesBounded(res, this.maxFetchResponseBytes);
         }
         return cachedBuf;
       };
@@ -571,8 +857,28 @@ export class AssistantPluginRuntime {
       ...(saved.values ?? {}),
       ...(draftOverride?.values ?? {}),
     };
+
+    // Origin isolation: if a draft test changes any URL field's origin away from the saved (or default) origin,
+    // NEVER inherit previously sealed secrets for the old origin.
+    let inheritSavedSecrets = true;
+    if (draftOverride?.values) {
+      for (const field of def?.manifest.configFields ?? []) {
+        if (field.type !== "url") continue;
+        const draftRaw = draftOverride.values[field.key];
+        const savedRaw = saved.values?.[field.key] ?? field.defaultValue;
+        if (draftRaw !== undefined && savedRaw !== undefined) {
+          const draftOrigin = originOfUrl(draftRaw);
+          const savedOrigin = originOfUrl(savedRaw);
+          if (!draftOrigin || !savedOrigin || draftOrigin !== savedOrigin) {
+            inheritSavedSecrets = false;
+            break;
+          }
+        }
+      }
+    }
+
     const secrets: Record<string, string> = {
-      ...(saved.secrets ?? {}),
+      ...(inheritSavedSecrets ? (saved.secrets ?? {}) : {}),
       ...(draftOverride?.secrets ?? {}),
     };
 
@@ -646,11 +952,30 @@ export class AssistantPluginRuntime {
       return { ok: false, state: "error", message: `未找到插件：${pluginId}` };
     }
     const secrets = this.collectAllSecrets(draftOverride);
+    const ctx = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
+
+    // Enforce static SSRF & syntax validation on every declared URL configField before reporting ready
+    // (live DNS-resolved SSRF checks continue to run in `fetchSafe` before every outbound request).
+    for (const field of def.manifest.configFields ?? []) {
+      if (field.type !== "url") continue;
+      const rawVal = ctx.getConfig(field.key);
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") continue;
+      try {
+        this.validateConfigUrlStatic(String(rawVal));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          state: "error",
+          message: redactPluginSecrets(`${field.label}校验失败：${msg}`, secrets),
+        };
+      }
+    }
+
     if (!def.healthCheck) {
       return { ok: true, state: "ready", message: "已就绪" };
     }
     try {
-      const ctx = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
       const res = await def.healthCheck(ctx);
       return {
         ...res,
@@ -701,6 +1026,8 @@ export class AssistantPluginRuntime {
         ...res,
         out: redactPluginSecrets(res.out, secrets),
         ...(res.step ? { step: redactPluginSecrets(res.step, secrets) } : {}),
+        ...(res.data ? { data: redactPluginSecretsDeep(res.data, secrets) } : {}),
+        ...(res.media ? { media: redactPluginSecretsDeep(res.media, secrets) } : {}),
       };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
