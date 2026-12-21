@@ -325,6 +325,18 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
           /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
         );
 
+        // Non-configurable frozen host crypto missing randomUUID must NOT throw TypeError
+        const lockedHostTarget: Record<string, unknown> = {};
+        Object.defineProperty(lockedHostTarget, "crypto", {
+          value: Object.freeze({ getRandomValues: frozenCrypto.getRandomValues }),
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+        const lockedHostRes = installMobileCryptoPolyfill({ target: lockedHostTarget, provider });
+        assert.deepEqual(lockedHostRes, { installed: false, source: "existing" });
+        assert.equal(typeof (lockedHostTarget.crypto as Crypto).getRandomValues, "function");
+
         // Partial existing crypto object (no getRandomValues) gets patched cleanly & enforces W3C guards
         const partialTarget: Record<string, unknown> = { crypto: { existingMarker: true } };
         const patchRes = installMobileCryptoPolyfill({ target: partialTarget, provider });
@@ -563,13 +575,17 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
   });
 
   test("9. ScanScreen strictly rejects bare tracking numbers/UUIDs/tokens and routes valid Tea House QR invites to /(tabs)?segment=teahouse", async () => {
-    // Pure strict QR URL parser checks
+    // Pure strict QR URL parser checks (rejects bare tokens, tracking IDs, tea-shop/blog URLs, and keyless /tea/invite/ URLs)
     for (const nonTeaQr of [
       "SF1234567890123",
       "550e8400-e29b-41d4-a716-446655440000",
       "t_1234567890abcdef",
       "https://example.com/order/SF1234567890123",
       "https://example.com/profile?id=1234567890123",
+      "https://shop.example.com/tea/jasmine-green-tea",
+      "https://blog.example.com/tea/oolong_harvest_2026",
+      "https://example.com/tea/invite/how-to-host-tea",
+      "https://shop.example.com/tea/jasmine-green-tea#k=secret999999",
     ]) {
       assert.equal(
         parseScannedMobileTeaInviteUrl(nonTeaQr),
@@ -598,10 +614,13 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
       clearRouterReplaces();
       renderThemedMobileTeaHouse(ThemeRoot, ScanScreen, {});
 
-      // Non-Tea barcodes MUST NOT queue an invite or hijack navigation
+      // Non-Tea barcodes & tea-shop/blog URLs MUST NOT queue an invite or hijack navigation
       triggerScannedBarcode("SF1234567890123");
       triggerScannedBarcode("550e8400-e29b-41d4-a716-446655440000");
       triggerScannedBarcode("t_1234567890abcdef");
+      triggerScannedBarcode("https://shop.example.com/tea/jasmine-green-tea");
+      triggerScannedBarcode("https://blog.example.com/tea/oolong_harvest_2026");
+      triggerScannedBarcode("https://example.com/tea/invite/how-to-host-tea");
       assert.equal(useTeaHouse.getState().queuedInviteLink, null);
       assert.deepEqual(getRouterReplaces(), []);
 

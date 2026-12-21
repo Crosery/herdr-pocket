@@ -225,11 +225,15 @@ export function installMobileCryptoPolyfill(
       const fallbackRandomUUID = () =>
         formatUuidV4FromBytes(existingGetRandomValues(new Uint8Array(UUID_V4_BYTE_LENGTH)));
       if (!tryAttachCryptoMethod(existingCrypto, "randomUUID", fallbackRandomUUID)) {
-        attachCryptoObject(target, {
-          ...existingCrypto,
-          getRandomValues: existingGetRandomValues,
-          randomUUID: fallbackRandomUUID,
-        });
+        try {
+          attachCryptoObject(target, {
+            ...existingCrypto,
+            getRandomValues: existingGetRandomValues,
+            randomUUID: fallbackRandomUUID,
+          });
+        } catch {
+          // Non-configurable frozen host `crypto` already provides `getRandomValues`; leave intact.
+        }
       }
     }
     return { installed: false, source: "existing" };
