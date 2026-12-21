@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { ArrowUpRight, Check, ChevronRight, CornerDownLeft, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, CornerDownLeft, X } from "lucide-react";
 import {
   channelDisplayLabel,
   verdictToAnchorStatus,
@@ -13,6 +13,7 @@ import {
   anchorStatusLabel,
   formatDeliveredChannelsLabel,
   formatFriendlyInlineTarget,
+  formatInlineAnchorLabel,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
@@ -27,6 +28,7 @@ export {
   anchorStatusLabel,
   formatDeliveredChannelsLabel,
   formatFriendlyInlineTarget,
+  formatInlineAnchorLabel,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
@@ -90,6 +92,38 @@ function isActionExecutable(
   }
 }
 
+function partitionNaturalInlineActions(
+  actions: readonly AssistantInlineAction[] | undefined,
+  opts: {
+    acknowledged: boolean;
+    hasAckHandler: boolean;
+    fallbackIncidentKey?: string;
+    hasPrefill: boolean;
+    coveredAgentIds: ReadonlySet<string>;
+    coveredTaskIds: ReadonlySet<string>;
+  },
+): {
+  ackAction: AssistantInlineAction | null;
+  secondaryActions: AssistantInlineAction[];
+} {
+  if (!actions?.length) return { ackAction: null, secondaryActions: [] };
+  let ackAction: AssistantInlineAction | null = null;
+  const secondaryActions: AssistantInlineAction[] = [];
+  for (const act of actions) {
+    const hasAck = opts.hasAckHandler && Boolean(act.targetId || opts.fallbackIncidentKey);
+    if (!isActionExecutable(act, { hasAck, hasPrefill: opts.hasPrefill })) continue;
+    if (act.kind === "ack") {
+      if (!opts.acknowledged && !ackAction) ackAction = act;
+      continue;
+    }
+    // Silence redundant navigation buttons already covered by clickable inline anchors or notice target.
+    if (act.kind === "open_agent" && act.targetId && opts.coveredAgentIds.has(act.targetId)) continue;
+    if (act.kind === "open_task" && act.targetId && opts.coveredTaskIds.has(act.targetId)) continue;
+    secondaryActions.push(act);
+  }
+  return { ackAction, secondaryActions };
+}
+
 function fmtInlineClock(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -117,11 +151,13 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
   anchor: AssistantInlineAnchor;
   onActivate: (anchor: AssistantInlineAnchor) => void;
 }) {
-  const displayLabel = sanitizeInlineDisplayText(anchor.label);
+  const displayLabel = formatInlineAnchorLabel(anchor.label, anchor.channel, anchor.targetKind);
   const channelPrefix =
     anchor.channel &&
     anchor.channel !== "app" &&
     anchor.channel !== "system" &&
+    anchor.channel !== "terminal" &&
+    anchor.channel !== "agent" &&
     !displayLabel.includes(channelDisplayLabel(anchor.channel))
       ? channelDisplayLabel(anchor.channel)
       : null;
@@ -161,21 +197,21 @@ const InlineActionButtons = memo(function InlineActionButtons({
     <div className="asst-inline-action-row" data-testid="inline-prose-actions">
       {actions.map((act) => {
         const isNav = act.kind === "open_agent" || act.kind === "open_task";
-        const isConfirm = act.kind === "ack" || act.kind === "confirm_action";
+        const isConfirm = act.kind === "confirm_action";
         const isReply = act.kind === "reply_channel";
         return (
           <button
             key={act.id}
             type="button"
             disabled={act.kind === "ack" && acking}
-            className={`asst-inline-action-btn${act.primary ? " is-primary" : ""}`}
+            className="asst-inline-action-btn"
             data-testid={`inline-action-${act.kind}`}
             onClick={() => onTrigger(act)}
           >
-            {isConfirm ? <Check size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
-            {isReply ? <CornerDownLeft size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+            {isConfirm ? <Check size={11} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+            {isReply ? <CornerDownLeft size={11} className="asst-inline-action-icon" aria-hidden="true" /> : null}
             <span>{sanitizeInlineDisplayText(act.label)}</span>
-            {isNav ? <ArrowUpRight size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+            {isNav ? <ArrowUpRight size={11} className="asst-inline-action-icon" aria-hidden="true" /> : null}
           </button>
         );
       })}
@@ -254,23 +290,33 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
   const [acking, setAcking] = useState(false);
   const [ackError, setAckError] = useState<string | null>(null);
 
+  const silentAckOnJump = useCallback(() => {
+    if (!incidentKey || acknowledged || !onAckIncident || acking) return;
+    void Promise.resolve(onAckIncident(incidentKey)).catch(() => {
+      // Background auto-ack on direct navigation is best-effort.
+    });
+  }, [acknowledged, acking, incidentKey, onAckIncident]);
+
   const activateAnchor = useCallback(
     (anchor: AssistantInlineAnchor) => {
       if (anchor.targetKind === "agent" && anchor.targetId) {
+        silentAckOnJump();
         onOpenAgent(anchor.targetId);
         return;
       }
       if (anchor.targetKind === "task") {
+        silentAckOnJump();
         onOpenTask(anchor.targetId);
         return;
       }
       if (anchor.targetKind === "file" && anchor.targetId && onOpenFile) {
+        silentAckOnJump();
         onOpenFile(anchor.targetId);
         return;
       }
       setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
     },
-    [onOpenAgent, onOpenFile, onOpenTask],
+    [onOpenAgent, onOpenFile, onOpenTask, silentAckOnJump],
   );
 
   const handleAction = useCallback(
@@ -293,10 +339,12 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         return;
       }
       if (act.kind === "open_agent" && act.targetId) {
+        silentAckOnJump();
         onOpenAgent(act.targetId);
         return;
       }
       if (act.kind === "open_task") {
+        silentAckOnJump();
         onOpenTask(act.targetId);
         return;
       }
@@ -309,23 +357,30 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply],
+    [acking, incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply, silentAckOnJump],
   );
 
-  const visibleActions = useMemo(() => {
-    if (!actions?.length) return [];
-    const base = acknowledged ? actions.filter((a) => a.kind !== "ack") : actions;
-    return base.filter((a) =>
-      isActionExecutable(a, {
-        hasAck: Boolean(onAckIncident && (a.targetId || incidentKey)),
-        hasPrefill: Boolean(onPrefillReply),
-      }),
-    );
-  }, [acknowledged, actions, incidentKey, onAckIncident, onPrefillReply]);
+  const { ackAction, secondaryActions } = useMemo(() => {
+    const coveredAgentIds = new Set<string>();
+    const coveredTaskIds = new Set<string>();
+    for (const a of anchors ?? []) {
+      if (a.targetKind === "agent" && a.targetId) coveredAgentIds.add(a.targetId);
+      if (a.targetKind === "task" && a.targetId) coveredTaskIds.add(a.targetId);
+    }
+    return partitionNaturalInlineActions(actions, {
+      acknowledged: Boolean(acknowledged),
+      hasAckHandler: Boolean(onAckIncident),
+      fallbackIncidentKey: incidentKey,
+      hasPrefill: Boolean(onPrefillReply),
+      coveredAgentIds,
+      coveredTaskIds,
+    });
+  }, [acknowledged, actions, anchors, incidentKey, onAckIncident, onPrefillReply]);
 
   const hasDetails = Boolean(collapsibleDetails && collapsibleDetails.length > 0);
   const hasAnchors = Boolean(anchors && anchors.length > 0);
-  if (!hasAnchors && !hasDetails && visibleActions.length === 0 && !peekAnchor && !acknowledged && !ackError) return null;
+  const hasMetaRow = hasDetails || Boolean(ackAction) || Boolean(acknowledged);
+  if (!hasAnchors && !hasMetaRow && secondaryActions.length === 0 && !peekAnchor && !ackError) return null;
 
   return (
     <div className="asst-inline-extras">
@@ -340,7 +395,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
       {peekAnchor ? (
         <div className="asst-inline-peek-box" data-testid="inline-prose-anchor-peek">
           <div className="asst-inline-peek-copy">
-            <strong>{sanitizeInlineDisplayText(peekAnchor.label)}</strong>
+            <strong>{formatInlineAnchorLabel(peekAnchor.label, peekAnchor.channel, peekAnchor.targetKind)}</strong>
             <span>
               {peekAnchor.detail
                 ? sanitizeInlineDisplayText(peekAnchor.detail)
@@ -358,27 +413,52 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         </div>
       ) : null}
 
-      {hasDetails || visibleActions.length > 0 ? (
-        <div className="asst-inline-controls-bar" data-testid="inline-prose-controls-bar">
+      {secondaryActions.length > 0 ? (
+        <InlineActionButtons
+          actions={secondaryActions}
+          acking={acking}
+          onTrigger={(act) => {
+            void handleAction(act);
+          }}
+        />
+      ) : null}
+
+      {hasMetaRow ? (
+        <div className="asst-inline-meta">
           {hasDetails ? (
             <button
               type="button"
-              className={`asst-inline-fold-btn${detailsOpen ? " is-open" : ""}`}
+              className={`asst-inline-meta-link asst-inline-fold-link${detailsOpen ? " is-open" : ""}`}
               data-testid="inline-prose-fold-toggle"
               aria-expanded={detailsOpen}
               onClick={() => setDetailsOpen((v) => !v)}
             >
-              <ChevronRight size={12} className="asst-inline-fold-chevron" aria-hidden="true" />
-              <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleDetails!.length} 项）`}</span>
+              <span>{detailsOpen ? "收起" : `${collapsibleDetails!.length} 条参考`}</span>
+              <ChevronDown size={11} className="asst-inline-fold-chevron" aria-hidden="true" />
             </button>
           ) : null}
-          <InlineActionButtons
-            actions={visibleActions}
-            acking={acking}
-            onTrigger={(act) => {
-              void handleAction(act);
-            }}
-          />
+          {hasDetails && (ackAction || acknowledged) ? (
+            <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
+          ) : null}
+          {ackAction && !acknowledged ? (
+            <button
+              type="button"
+              disabled={acking}
+              className="asst-inline-meta-link asst-inline-ack-link"
+              data-testid="inline-action-ack"
+              onClick={() => {
+                void handleAction(ackAction);
+              }}
+            >
+              <span>不再提醒</span>
+            </button>
+          ) : null}
+          {acknowledged ? (
+            <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
+              <Check size={10} aria-hidden="true" />
+              <span>已收到，后续提醒已停止</span>
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -386,23 +466,20 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         <InlineDetailCard
           rows={collapsibleDetails!}
           fallbackStatus="info"
-          onOpenAgent={onOpenAgent}
-          onOpenTask={onOpenTask}
+          onOpenAgent={(key) => {
+            silentAckOnJump();
+            onOpenAgent(key);
+          }}
+          onOpenTask={(id) => {
+            silentAckOnJump();
+            onOpenTask(id);
+          }}
         />
       ) : null}
 
       {ackError ? (
         <div className="asst-inline-ack-error" role="alert" data-testid="inline-prose-ack-error">
           {ackError}
-        </div>
-      ) : null}
-
-      {acknowledged ? (
-        <div className="asst-inline-meta">
-          <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
-            <Check size={10} aria-hidden="true" />
-            <span>已收到，后续提醒已停止</span>
-          </span>
         </div>
       ) : null}
     </div>
@@ -471,7 +548,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
       out.push({
         id: "agent",
         channel: "terminal",
-        label: sanitizeInlineDisplayText(rawTitleHead || notice.agent) || "Agent 会话",
+        label: formatInlineAnchorLabel(rawTitleHead || notice.agent, "terminal", "agent") || "Agent 会话",
         status: leadStatus,
         targetKind: "agent",
         targetId: notice.agent,
@@ -479,7 +556,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     } else if (notice.taskId) {
       out.push({
         id: "task",
-        label: sanitizeInlineDisplayText(notice.title.split("·")[0]?.trim() || notice.title) || "关联任务",
+        label: formatInlineAnchorLabel(notice.title.split("·")[0]?.trim() || notice.title, undefined, "task") || "关联任务",
         status: leadStatus,
         targetKind: "task",
         targetId: notice.taskId,
@@ -510,34 +587,64 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
       }));
   }, [leadStatus, notice.collapsibleDetails, notice.details]);
 
-  const humanActions = useMemo<AssistantInlineAction[]>(() => {
-    const raw = notice.actions ?? [];
-    const base = notice.acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
-    return base.filter((a) =>
-      isActionExecutable(a, {
-        hasAck: Boolean(onAckIncident && (a.targetId || notice.incidentKey || notice.dedupKey || notice.id)),
-        hasPrefill: Boolean(onPrefillReply),
-      }),
-    );
-  }, [notice.acknowledged, notice.actions, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onPrefillReply]);
+  const { ackAction, secondaryActions } = useMemo(() => {
+    const coveredAgentIds = new Set<string>();
+    const coveredTaskIds = new Set<string>();
+    for (const a of effectiveAnchors) {
+      if (a.targetKind === "agent" && a.targetId) coveredAgentIds.add(a.targetId);
+      if (a.targetKind === "task" && a.targetId) coveredTaskIds.add(a.targetId);
+    }
+    if (notice.agent) coveredAgentIds.add(notice.agent);
+    if (notice.taskId) coveredTaskIds.add(notice.taskId);
+    return partitionNaturalInlineActions(notice.actions, {
+      acknowledged: Boolean(notice.acknowledged),
+      hasAckHandler: Boolean(onAckIncident),
+      fallbackIncidentKey: notice.incidentKey || notice.dedupKey || notice.id,
+      hasPrefill: Boolean(onPrefillReply),
+      coveredAgentIds,
+      coveredTaskIds,
+    });
+  }, [
+    effectiveAnchors,
+    notice.acknowledged,
+    notice.actions,
+    notice.agent,
+    notice.dedupKey,
+    notice.id,
+    notice.incidentKey,
+    notice.taskId,
+    onAckIncident,
+    onPrefillReply,
+  ]);
+
+  const silentAckOnJump = useCallback(() => {
+    const key = notice.incidentKey || notice.dedupKey;
+    if (!key || notice.acknowledged || !onAckIncident || acking) return;
+    void Promise.resolve(onAckIncident(key)).catch(() => {
+      // Background auto-ack on direct navigation is best-effort.
+    });
+  }, [acking, notice.acknowledged, notice.dedupKey, notice.incidentKey, onAckIncident]);
 
   const activateAnchor = useCallback(
     (anchor: AssistantInlineAnchor) => {
       if (anchor.targetKind === "agent" && anchor.targetId) {
+        silentAckOnJump();
         onOpenAgent(anchor.targetId);
         return;
       }
       if (anchor.targetKind === "task") {
+        silentAckOnJump();
         onOpenTask(anchor.targetId);
         return;
       }
       if (anchor.targetKind === "file" && anchor.targetId && onOpenFile) {
+        silentAckOnJump();
         onOpenFile(anchor.targetId);
         return;
       }
       setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
     },
-    [onOpenAgent, onOpenFile, onOpenTask],
+    [onOpenAgent, onOpenFile, onOpenTask, silentAckOnJump],
   );
 
   const handleAction = useCallback(
@@ -560,10 +667,12 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         return;
       }
       if (act.kind === "open_agent" && act.targetId) {
+        silentAckOnJump();
         onOpenAgent(act.targetId);
         return;
       }
       if (act.kind === "open_task") {
+        silentAckOnJump();
         onOpenTask(act.targetId);
         return;
       }
@@ -576,7 +685,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply],
+    [acking, notice.dedupKey, notice.id, notice.incidentKey, onAckIncident, onOpenAgent, onOpenTask, onPrefillReply, silentAckOnJump],
   );
 
   const deliveredSummary = useMemo(
@@ -651,7 +760,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         {peekAnchor ? (
           <div className="asst-inline-peek-box" data-testid="inline-prose-anchor-peek">
             <div className="asst-inline-peek-copy">
-              <strong>{sanitizeInlineDisplayText(peekAnchor.label)}</strong>
+              <strong>{formatInlineAnchorLabel(peekAnchor.label, peekAnchor.channel, peekAnchor.targetKind)}</strong>
               <span>
                 {peekAnchor.detail
                   ? sanitizeInlineDisplayText(peekAnchor.detail)
@@ -669,36 +778,78 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
           </div>
         ) : null}
 
-        {collapsibleRows.length > 0 || humanActions.length > 0 ? (
-          <div className="asst-inline-controls-bar" data-testid="inline-prose-controls-bar">
-            {collapsibleRows.length > 0 ? (
+        {secondaryActions.length > 0 ? (
+          <InlineActionButtons
+            actions={secondaryActions}
+            acking={acking}
+            onTrigger={(act) => {
+              void handleAction(act);
+            }}
+          />
+        ) : null}
+
+        <div className="asst-inline-meta">
+          <span
+            className="asst-inline-meta-time num"
+            data-testid="inline-prose-meta-time"
+            title={deliveredSummary ?? undefined}
+          >
+            {fmtInlineClock(notice.ts)}
+          </span>
+          {collapsibleRows.length > 0 ? (
+            <>
+              <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
               <button
                 type="button"
-                className={`asst-inline-fold-btn${detailsOpen ? " is-open" : ""}`}
+                className={`asst-inline-meta-link asst-inline-fold-link${detailsOpen ? " is-open" : ""}`}
                 data-testid="inline-prose-fold-toggle"
                 aria-expanded={detailsOpen}
                 onClick={() => setDetailsOpen((v) => !v)}
               >
-                <ChevronRight size={12} className="asst-inline-fold-chevron" aria-hidden="true" />
-                <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleRows.length} 项）`}</span>
+                <span>{detailsOpen ? "收起" : `${collapsibleRows.length} 条参考`}</span>
+                <ChevronDown size={11} className="asst-inline-fold-chevron" aria-hidden="true" />
               </button>
-            ) : null}
-            <InlineActionButtons
-              actions={humanActions}
-              acking={acking}
-              onTrigger={(act) => {
-                void handleAction(act);
-              }}
-            />
-          </div>
-        ) : null}
+            </>
+          ) : null}
+          {ackAction && !notice.acknowledged ? (
+            <>
+              <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
+              <button
+                type="button"
+                disabled={acking}
+                className="asst-inline-meta-link asst-inline-ack-link"
+                data-testid="inline-action-ack"
+                onClick={() => {
+                  void handleAction(ackAction);
+                }}
+              >
+                <span>不再提醒</span>
+              </button>
+            </>
+          ) : null}
+          {notice.acknowledged ? (
+            <>
+              <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
+              <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
+                <Check size={10} aria-hidden="true" />
+                <span>已收到，后续提醒已停止</span>
+              </span>
+            </>
+          ) : null}
+        </div>
 
         {detailsOpen && collapsibleRows.length > 0 ? (
           <InlineDetailCard
             rows={collapsibleRows}
             fallbackStatus={leadStatus}
-            onOpenAgent={onOpenAgent}
-            onOpenTask={onOpenTask}
+            onOpenAgent={(key) => {
+              silentAckOnJump();
+              onOpenAgent(key);
+            }}
+            onOpenTask={(id) => {
+              silentAckOnJump();
+              onOpenTask(id);
+            }}
           />
         ) : null}
 
@@ -707,24 +858,6 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
             {ackError}
           </div>
         ) : null}
-
-        <div className="asst-inline-meta">
-          <span className="asst-inline-meta-telemetry">
-            <span className="num">{fmtInlineClock(notice.ts)}</span>
-            {deliveredSummary ? (
-              <>
-                <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
-                <span className="truncate">{deliveredSummary}</span>
-              </>
-            ) : null}
-          </span>
-          {notice.acknowledged ? (
-            <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
-              <Check size={10} aria-hidden="true" />
-              <span>已收到，后续提醒已停止</span>
-            </span>
-          ) : null}
-        </div>
       </div>
     </div>
   );

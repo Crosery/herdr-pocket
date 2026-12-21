@@ -19,6 +19,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { ackIncident } from "../lib/assistant";
 import {
+  formatMobileAnchorLabel,
   formatMobileDeliveredChannels,
   formatMobileFriendlyTarget,
   isMobileInlineProseNotice,
@@ -87,6 +88,7 @@ function clock(ts: number): string {
 }
 
 const CAPSULE_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
+const META_LINK_HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 } as const;
 
 export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   anchors,
@@ -101,11 +103,13 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
       {anchors.map((a) => {
         const dotColor = p[resolveMobileDotColorKey(a.status)];
-        const displayLabel = sanitizeMobileInlineText(a.label);
+        const displayLabel = formatMobileAnchorLabel(a.label, a.channel, a.targetKind);
         const chPrefix =
           a.channel &&
           a.channel !== "app" &&
           a.channel !== "system" &&
+          a.channel !== "terminal" &&
+          a.channel !== "agent" &&
           !displayLabel.includes(channelDisplayLabel(a.channel))
             ? channelDisplayLabel(a.channel)
             : null;
@@ -165,27 +169,59 @@ function isMobileActionExecutable(
   }
 }
 
-const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
+function partitionMobileInlineActions(
+  actions: readonly AssistantInlineAction[] | undefined,
+  opts: {
+    acknowledged: boolean;
+    fallbackIncidentKey?: string;
+    hasTaskHandler: boolean;
+    hasPrefill: boolean;
+    coveredAgentIds: ReadonlySet<string>;
+    coveredTaskIds: ReadonlySet<string>;
+  },
+): {
+  ackAction: AssistantInlineAction | null;
+  secondaryActions: AssistantInlineAction[];
+} {
+  if (!actions?.length) return { ackAction: null, secondaryActions: [] };
+  let ackAction: AssistantInlineAction | null = null;
+  const secondaryActions: AssistantInlineAction[] = [];
+  for (const act of actions) {
+    if (
+      !isMobileActionExecutable(act, {
+        hasAck: Boolean(act.targetId || opts.fallbackIncidentKey),
+        hasTaskHandler: opts.hasTaskHandler,
+        hasPrefill: opts.hasPrefill,
+      })
+    ) {
+      continue;
+    }
+    if (act.kind === "ack") {
+      if (!opts.acknowledged && !ackAction) ackAction = act;
+      continue;
+    }
+    if (act.kind === "open_agent" && act.targetId && opts.coveredAgentIds.has(act.targetId)) continue;
+    if (act.kind === "open_task" && act.targetId && opts.coveredTaskIds.has(act.targetId)) continue;
+    secondaryActions.push(act);
+  }
+  return { ackAction, secondaryActions };
+}
+
+const MobileInlineSecondaryActions = memo(function MobileInlineSecondaryActions({
   palette: p,
-  detailCount,
-  detailsOpen,
-  onToggleDetails,
   actions,
   acking,
   onAction,
 }: {
   palette: Palette;
-  detailCount: number;
-  detailsOpen: boolean;
-  onToggleDetails: () => void;
   actions: readonly AssistantInlineAction[];
   acking: boolean;
   onAction: (act: AssistantInlineAction) => void;
 }) {
-  if (detailCount <= 0 && actions.length === 0) return null;
+  if (actions.length === 0) return null;
   return (
     <View
-      testID="mobile-inline-controls-bar"
+      testID="mobile-inline-actions"
       style={{
         alignSelf: "stretch",
         maxWidth: "100%",
@@ -196,49 +232,10 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
         paddingTop: 2,
       }}
     >
-      {detailCount > 0 ? (
-        <Pressable
-          testID="mobile-inline-fold-toggle"
-          accessibilityRole="button"
-          accessibilityState={{ expanded: detailsOpen }}
-          hitSlop={CAPSULE_HIT_SLOP}
-          onPress={onToggleDetails}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            minHeight: 32,
-            paddingLeft: 10,
-            paddingRight: 12,
-            paddingVertical: 6,
-            borderRadius: radius.pill,
-            backgroundColor: detailsOpen ? p.accentContainer : pressed ? p.surface3 : p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: detailsOpen ? p.accentBorder : p.divider,
-          })}
-        >
-          <MaterialCommunityIcons
-            name={detailsOpen ? "chevron-down" : "chevron-right"}
-            size={14}
-            color={detailsOpen ? p.accentText : p.muted}
-          />
-          <Text
-            style={{
-              color: detailsOpen ? p.accentText : p.muted,
-              fontSize: 12.5,
-              fontFamily: fonts.bodySemi,
-            }}
-          >
-            {detailsOpen ? "收起明细" : `展开明细（${detailCount} 项）`}
-          </Text>
-        </Pressable>
-      ) : null}
-
       {actions.map((act) => {
         const isNav = act.kind === "open_agent" || act.kind === "open_task";
-        const isConfirm = act.kind === "ack" || act.kind === "confirm_action";
+        const isConfirm = act.kind === "confirm_action";
         const isReply = act.kind === "reply_channel";
-        const fgColor = act.primary ? p.accentText : p.ink;
         return (
           <Pressable
             key={act.id}
@@ -252,27 +249,21 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
               alignItems: "center",
               gap: 4,
               minHeight: 32,
-              paddingHorizontal: 12,
-              paddingVertical: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
               borderRadius: radius.pill,
-              backgroundColor: act.primary
-                ? pressed
-                  ? p.accentPressed
-                  : p.accentContainer
-                : pressed
-                  ? p.surface3
-                  : p.surface2,
+              backgroundColor: pressed ? p.surface2 : "transparent",
               borderWidth: StyleSheet.hairlineWidth,
-              borderColor: act.primary ? p.accentBorder : p.divider,
+              borderColor: p.divider,
               opacity: act.kind === "ack" && acking ? 0.56 : 1,
             })}
           >
-            {isConfirm ? <MaterialCommunityIcons name="check" size={13} color={fgColor} /> : null}
-            {isReply ? <MaterialCommunityIcons name="reply" size={13} color={fgColor} /> : null}
-            <Text style={{ color: fgColor, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+            {isConfirm ? <MaterialCommunityIcons name="check" size={12} color={p.muted} /> : null}
+            {isReply ? <MaterialCommunityIcons name="reply" size={12} color={p.muted} /> : null}
+            <Text style={{ color: p.muted, fontSize: 12, fontFamily: fonts.bodySemi }}>
               {sanitizeMobileInlineText(act.label)}
             </Text>
-            {isNav ? <MaterialCommunityIcons name="arrow-top-right" size={13} color={fgColor} /> : null}
+            {isNav ? <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.muted} /> : null}
           </Pressable>
         );
       })}
@@ -298,13 +289,15 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
       testID="mobile-inline-detail-list"
       style={{
         alignSelf: "stretch",
-        borderRadius: 10,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: p.divider,
-        backgroundColor: p.surface2,
-        paddingHorizontal: 11,
+        marginLeft: 2,
+        paddingLeft: 10,
         paddingVertical: 2,
-        overflow: "hidden",
+        borderLeftWidth: 2,
+        borderLeftColor: p.divider,
+        borderTopWidth: 0,
+        borderRightWidth: 0,
+        borderBottomWidth: 0,
+        backgroundColor: "transparent",
       }}
     >
       {rows.map((row, idx) => {
@@ -318,7 +311,7 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
               flexDirection: "row",
               alignItems: "flex-start",
               gap: 8,
-              paddingVertical: 8,
+              paddingVertical: 6,
               borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
               borderTopColor: p.divider,
             }}
@@ -348,16 +341,14 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
                   alignSelf: "center",
                   justifyContent: "center",
                   gap: 2,
-                  minHeight: 32,
-                  paddingHorizontal: 10,
-                  borderRadius: radius.pill,
-                  backgroundColor: p.surface,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
+                  paddingHorizontal: 4,
+                  paddingVertical: 2,
+                  borderWidth: 0,
+                  backgroundColor: "transparent",
                 }}
               >
-                <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>直达</Text>
-                <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.muted} />
+                <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.body }}>直达</Text>
+                <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.faint} />
               </View>
             ) : null}
           </View>
@@ -367,12 +358,12 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
             key={row.id}
             testID={`mobile-inline-detail-jump-${row.id}`}
             accessibilityRole="button"
-            hitSlop={CAPSULE_HIT_SLOP}
+            hitSlop={META_LINK_HIT_SLOP}
             onPress={() => {
               if (row.targetKind === "agent" && row.targetId) onJumpAgent(row.targetId);
               else if (row.targetKind === "task" && onOpenTask) onOpenTask(row.targetId);
             }}
-            style={({ pressed }) => ({ minHeight: 32, opacity: pressed ? 0.68 : 1 })}
+            style={({ pressed }) => ({ minHeight: 32, opacity: pressed ? 0.65 : 1 })}
           >
             {rowBody}
           </Pressable>
@@ -392,17 +383,13 @@ const MobileAckedPill = memo(function MobileAckedPill({ palette: p }: { palette:
         flexDirection: "row",
         alignItems: "center",
         gap: 3,
-        paddingHorizontal: 8,
-        paddingVertical: 2,
-        borderRadius: radius.pill,
-        backgroundColor: p.mintContainer,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: p.divider,
+        borderWidth: 0,
+        backgroundColor: "transparent",
         opacity: 1,
       }}
     >
       <MaterialCommunityIcons name="check" size={11} color={p.mint} />
-      <Text style={{ color: p.mint, fontSize: 10.5, fontFamily: fonts.bodySemi }}>
+      <Text style={{ color: p.mint, fontSize: 11, fontFamily: fonts.bodySemi }}>
         已收到，后续提醒已停止
       </Text>
     </View>
@@ -434,12 +421,27 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
   const [acking, setAcking] = useState(false);
   const [ackError, setAckError] = useState<string | null>(null);
 
+  const silentAckOnJump = useCallback(() => {
+    if (!incidentKey || acknowledged || acking) return;
+    void ackIncident(incidentKey, "app").catch(() => {});
+  }, [acknowledged, acking, incidentKey]);
+
   const openTargetAgent = useCallback(
     (key: string) => {
+      silentAckOnJump();
       if (onOpenAgent) onOpenAgent(key);
       else router.push({ pathname: "/agent/[key]", params: { key } });
     },
-    [onOpenAgent],
+    [onOpenAgent, silentAckOnJump],
+  );
+
+  const openTargetTask = useCallback(
+    (taskId?: string) => {
+      if (!onOpenTask) return;
+      silentAckOnJump();
+      onOpenTask(taskId);
+    },
+    [onOpenTask, silentAckOnJump],
   );
 
   const activateAnchor = useCallback(
@@ -449,25 +451,30 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         return;
       }
       if (anchor.targetKind === "task" && onOpenTask) {
-        onOpenTask(anchor.targetId);
+        openTargetTask(anchor.targetId);
         return;
       }
       setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
     },
-    [onOpenTask, openTargetAgent],
+    [onOpenTask, openTargetAgent, openTargetTask],
   );
 
-  const visibleActions = useMemo<AssistantInlineAction[]>(() => {
-    const raw = actions ?? [];
-    const base = acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
-    return base.filter((a) =>
-      isMobileActionExecutable(a, {
-        hasAck: Boolean(a.targetId || incidentKey),
-        hasTaskHandler: Boolean(onOpenTask),
-        hasPrefill: Boolean(onPrefillReply),
-      }),
-    );
-  }, [acknowledged, actions, incidentKey, onOpenTask, onPrefillReply]);
+  const { ackAction, secondaryActions } = useMemo(() => {
+    const coveredAgentIds = new Set<string>();
+    const coveredTaskIds = new Set<string>();
+    for (const a of anchors ?? []) {
+      if (a.targetKind === "agent" && a.targetId) coveredAgentIds.add(a.targetId);
+      if (a.targetKind === "task" && a.targetId) coveredTaskIds.add(a.targetId);
+    }
+    return partitionMobileInlineActions(actions, {
+      acknowledged: Boolean(acknowledged),
+      fallbackIncidentKey: incidentKey,
+      hasTaskHandler: Boolean(onOpenTask),
+      hasPrefill: Boolean(onPrefillReply),
+      coveredAgentIds,
+      coveredTaskIds,
+    });
+  }, [acknowledged, actions, anchors, incidentKey, onOpenTask, onPrefillReply]);
 
   const handleAction = useCallback(
     async (act: AssistantInlineAction) => {
@@ -491,7 +498,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         return;
       }
       if (act.kind === "open_task" && onOpenTask) {
-        onOpenTask(act.targetId);
+        openTargetTask(act.targetId);
         return;
       }
       if (act.kind === "confirm_action" && onPrefillReply) {
@@ -503,12 +510,13 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, incidentKey, onOpenTask, onPrefillReply, openTargetAgent],
+    [acking, incidentKey, onOpenTask, onPrefillReply, openTargetAgent, openTargetTask],
   );
 
   const hasAnchors = Boolean(anchors && anchors.length > 0);
   const hasDetails = Boolean(collapsibleDetails && collapsibleDetails.length > 0);
-  if (!hasAnchors && !hasDetails && visibleActions.length === 0 && !peekAnchor && !acknowledged && !ackError) {
+  const hasMetaRow = hasDetails || Boolean(ackAction) || Boolean(acknowledged);
+  if (!hasAnchors && !hasMetaRow && secondaryActions.length === 0 && !peekAnchor && !ackError) {
     return null;
   }
 
@@ -535,7 +543,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {sanitizeMobileInlineText(peekAnchor.label)}
+              {formatMobileAnchorLabel(peekAnchor.label, peekAnchor.channel, peekAnchor.targetKind)}
             </Text>
             <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
               {peekAnchor.detail
@@ -555,18 +563,75 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         </View>
       ) : null}
 
-      {hasDetails || visibleActions.length > 0 ? (
-        <MobileInlineControlsBar
+      {secondaryActions.length > 0 ? (
+        <MobileInlineSecondaryActions
           palette={p}
-          detailCount={collapsibleDetails?.length ?? 0}
-          detailsOpen={detailsOpen}
-          onToggleDetails={() => setDetailsOpen((v) => !v)}
-          actions={visibleActions}
+          actions={secondaryActions}
           acking={acking}
           onAction={(act) => {
             void handleAction(act);
           }}
         />
+      ) : null}
+
+      {hasMetaRow ? (
+        <View
+          testID="mobile-inline-meta"
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, opacity: 1 }}
+        >
+          {hasDetails ? (
+            <Pressable
+              testID="mobile-inline-fold-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ expanded: detailsOpen }}
+              hitSlop={META_LINK_HIT_SLOP}
+              onPress={() => setDetailsOpen((v) => !v)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 2,
+                borderWidth: 0,
+                backgroundColor: "transparent",
+                paddingVertical: 2,
+                opacity: pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: detailsOpen ? p.ink : p.muted, fontSize: 11.5, fontFamily: fonts.body }}>
+                {detailsOpen ? "收起" : `${collapsibleDetails!.length} 条参考`}
+              </Text>
+              <MaterialCommunityIcons
+                name={detailsOpen ? "chevron-up" : "chevron-down"}
+                size={13}
+                color={detailsOpen ? p.ink : p.faint}
+              />
+            </Pressable>
+          ) : null}
+          {hasDetails && (ackAction || acknowledged) ? (
+            <Text style={{ color: p.faint, fontSize: 11.5 }}>·</Text>
+          ) : null}
+          {ackAction && !acknowledged ? (
+            <Pressable
+              testID="mobile-inline-action-ack"
+              accessibilityRole="button"
+              hitSlop={META_LINK_HIT_SLOP}
+              disabled={acking}
+              onPress={() => {
+                void handleAction(ackAction);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                borderWidth: 0,
+                backgroundColor: "transparent",
+                paddingVertical: 2,
+                opacity: acking ? 0.5 : pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.body }}>不再提醒</Text>
+            </Pressable>
+          ) : null}
+          {acknowledged ? <MobileAckedPill palette={p} /> : null}
+        </View>
       ) : null}
 
       {detailsOpen && hasDetails ? (
@@ -575,7 +640,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
           rows={collapsibleDetails!}
           fallbackStatus="info"
           onJumpAgent={openTargetAgent}
-          onOpenTask={onOpenTask}
+          onOpenTask={onOpenTask ? openTargetTask : undefined}
         />
       ) : null}
 
@@ -583,12 +648,6 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         <Text testID="mobile-inline-ack-error" style={{ color: p.error, fontSize: 12, fontFamily: fonts.bodySemi }}>
           {ackError}
         </Text>
-      ) : null}
-
-      {acknowledged ? (
-        <View testID="mobile-inline-meta" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <MobileAckedPill palette={p} />
-        </View>
       ) : null}
     </View>
   );
@@ -639,7 +698,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       out.push({
         id: "agent",
         channel: "terminal",
-        label: sanitizeMobileInlineText(rawTitleHead || notice.agent) || "Agent 会话",
+        label: formatMobileAnchorLabel(rawTitleHead || notice.agent, "terminal", "agent") || "Agent 会话",
         status: leadStatus,
         targetKind: "agent",
         targetId: notice.agent,
@@ -647,7 +706,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     } else if (notice.taskId) {
       out.push({
         id: "task",
-        label: sanitizeMobileInlineText(notice.title.split("·")[0]?.trim() || notice.title) || "关联任务",
+        label: formatMobileAnchorLabel(notice.title.split("·")[0]?.trim() || notice.title, undefined, "task") || "关联任务",
         status: leadStatus,
         targetKind: "task",
         targetId: notice.taskId,
@@ -662,7 +721,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     const merged = segments
       .map((s) =>
         s.kind === "anchor" && s.anchor
-          ? `「${sanitizeMobileInlineText(s.anchor.label)}」`
+          ? `「${formatMobileAnchorLabel(s.anchor.label, s.anchor.channel, s.anchor.targetKind)}」`
           : sanitizeMobileInlineText(s.text ?? ""),
       )
       .join("")
@@ -685,31 +744,57 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       }));
   }, [leadStatus, notice.collapsibleDetails, notice.details]);
 
-  const visibleActions = useMemo<AssistantInlineAction[]>(() => {
-    const raw = notice.actions ?? [];
-    const base = notice.acknowledged ? raw.filter((a) => a.kind !== "ack") : raw;
-    return base.filter((a) =>
-      isMobileActionExecutable(a, {
-        hasAck: Boolean(a.targetId || notice.incidentKey || notice.dedupKey || notice.id),
-        hasTaskHandler: Boolean(onOpenTask),
-        hasPrefill: Boolean(onPrefillReply),
-      }),
-    );
-  }, [notice.acknowledged, notice.actions, notice.dedupKey, notice.id, notice.incidentKey, onOpenTask, onPrefillReply]);
+  const { ackAction, secondaryActions } = useMemo(() => {
+    const coveredAgentIds = new Set<string>();
+    const coveredTaskIds = new Set<string>();
+    for (const a of anchors) {
+      if (a.targetKind === "agent" && a.targetId) coveredAgentIds.add(a.targetId);
+      if (a.targetKind === "task" && a.targetId) coveredTaskIds.add(a.targetId);
+    }
+    if (notice.agent) coveredAgentIds.add(notice.agent);
+    if (notice.taskId) coveredTaskIds.add(notice.taskId);
+    return partitionMobileInlineActions(notice.actions, {
+      acknowledged: Boolean(notice.acknowledged),
+      fallbackIncidentKey: notice.incidentKey || notice.dedupKey || notice.id,
+      hasTaskHandler: Boolean(onOpenTask),
+      hasPrefill: Boolean(onPrefillReply),
+      coveredAgentIds,
+      coveredTaskIds,
+    });
+  }, [
+    anchors,
+    notice.acknowledged,
+    notice.actions,
+    notice.agent,
+    notice.dedupKey,
+    notice.id,
+    notice.incidentKey,
+    notice.taskId,
+    onOpenTask,
+    onPrefillReply,
+  ]);
+
+  const silentAckOnJump = useCallback(() => {
+    const key = notice.incidentKey || notice.dedupKey;
+    if (!key || notice.acknowledged || acking) return;
+    void ackIncident(key, "app").catch(() => {});
+  }, [acking, notice.acknowledged, notice.dedupKey, notice.incidentKey]);
 
   const activateAnchor = useCallback(
     (anchor: AssistantInlineAnchor) => {
       if (anchor.targetKind === "agent" && anchor.targetId) {
+        silentAckOnJump();
         router.push({ pathname: "/agent/[key]", params: { key: anchor.targetId } });
         return;
       }
       if (anchor.targetKind === "task" && onOpenTask) {
+        silentAckOnJump();
         onOpenTask(anchor.targetId);
         return;
       }
       setPeekAnchor((prev) => (prev?.id === anchor.id ? null : anchor));
     },
-    [onOpenTask],
+    [onOpenTask, silentAckOnJump],
   );
 
   const handleAction = useCallback(
@@ -730,10 +815,12 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         return;
       }
       if (act.kind === "open_agent" && act.targetId) {
+        silentAckOnJump();
         router.push({ pathname: "/agent/[key]", params: { key: act.targetId } });
         return;
       }
       if (act.kind === "open_task" && onOpenTask) {
+        silentAckOnJump();
         onOpenTask(act.targetId);
         return;
       }
@@ -746,7 +833,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         onPrefillReply(`帮我回复${ch}：`);
       }
     },
-    [acking, notice.dedupKey, notice.id, notice.incidentKey, onOpenTask, onPrefillReply],
+    [acking, notice.dedupKey, notice.id, notice.incidentKey, onOpenTask, onPrefillReply, silentAckOnJump],
   );
 
   const deliveredLabel = useMemo(
@@ -816,7 +903,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {sanitizeMobileInlineText(peekAnchor.label)}
+              {formatMobileAnchorLabel(peekAnchor.label, peekAnchor.channel, peekAnchor.targetKind)}
             </Text>
             <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
               {peekAnchor.detail
@@ -836,13 +923,10 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         </View>
       ) : null}
 
-      {detailRows.length > 0 || visibleActions.length > 0 ? (
-        <MobileInlineControlsBar
+      {secondaryActions.length > 0 ? (
+        <MobileInlineSecondaryActions
           palette={p}
-          detailCount={detailRows.length}
-          detailsOpen={detailsOpen}
-          onToggleDetails={() => setDetailsOpen((v) => !v)}
-          actions={visibleActions}
+          actions={secondaryActions}
           acking={acking}
           onAction={(act) => {
             void handleAction(act);
@@ -850,13 +934,96 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         />
       ) : null}
 
+      <View
+        testID="mobile-inline-meta"
+        style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, opacity: 1 }}
+      >
+        <Text
+          testID="mobile-inline-meta-time"
+          accessibilityLabel={deliveredLabel ? `${clock(item.ts)}，${deliveredLabel}` : clock(item.ts)}
+          style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}
+        >
+          {clock(item.ts)}
+        </Text>
+        {detailRows.length > 0 ? (
+          <>
+            <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+            <Pressable
+              testID="mobile-inline-fold-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ expanded: detailsOpen }}
+              hitSlop={META_LINK_HIT_SLOP}
+              onPress={() => setDetailsOpen((v) => !v)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 2,
+                borderWidth: 0,
+                backgroundColor: "transparent",
+                paddingVertical: 2,
+                opacity: pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: detailsOpen ? p.ink : p.muted, fontSize: 11.5, fontFamily: fonts.body }}>
+                {detailsOpen ? "收起" : `${detailRows.length} 条参考`}
+              </Text>
+              <MaterialCommunityIcons
+                name={detailsOpen ? "chevron-up" : "chevron-down"}
+                size={13}
+                color={detailsOpen ? p.ink : p.faint}
+              />
+            </Pressable>
+          </>
+        ) : null}
+        {ackAction && !notice.acknowledged ? (
+          <>
+            <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+            <Pressable
+              testID="mobile-inline-action-ack"
+              accessibilityRole="button"
+              hitSlop={META_LINK_HIT_SLOP}
+              disabled={acking}
+              onPress={() => {
+                void handleAction(ackAction);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                borderWidth: 0,
+                backgroundColor: "transparent",
+                paddingVertical: 2,
+                opacity: acking ? 0.5 : pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.body }}>不再提醒</Text>
+            </Pressable>
+          </>
+        ) : null}
+        {notice.acknowledged ? (
+          <>
+            <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+            <MobileAckedPill palette={p} />
+          </>
+        ) : null}
+      </View>
+
       {detailsOpen && detailRows.length > 0 ? (
         <MobileInlineDetailCard
           palette={p}
           rows={detailRows}
           fallbackStatus={leadStatus}
-          onJumpAgent={(key) => router.push({ pathname: "/agent/[key]", params: { key } })}
-          onOpenTask={onOpenTask}
+          onJumpAgent={(key) => {
+            silentAckOnJump();
+            router.push({ pathname: "/agent/[key]", params: { key } });
+          }}
+          onOpenTask={
+            onOpenTask
+              ? (id) => {
+                  silentAckOnJump();
+                  onOpenTask(id);
+                }
+              : undefined
+          }
         />
       ) : null}
 
@@ -865,25 +1032,6 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
           {ackError}
         </Text>
       ) : null}
-
-      <View
-        testID="mobile-inline-meta"
-        style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, opacity: 1 }}
-      >
-        <View
-          testID="mobile-inline-meta-telemetry"
-          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, opacity: 0.72 }}
-        >
-          <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
-          {deliveredLabel ? (
-            <>
-              <Text style={{ color: p.faint, fontSize: 10.5 }}>·</Text>
-              <Text style={{ color: p.faint, fontSize: 10.5 }}>{deliveredLabel}</Text>
-            </>
-          ) : null}
-        </View>
-        {notice.acknowledged ? <MobileAckedPill palette={p} /> : null}
-      </View>
     </View>
   );
 });
