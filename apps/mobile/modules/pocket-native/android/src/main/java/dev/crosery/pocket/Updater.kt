@@ -202,6 +202,15 @@ object Updater {
       null
     }
 
+  fun installedBuild(context: Context): String? =
+    try {
+      val info = context.packageManager.getPackageInfo(context.packageName, 0)
+      val code = PackageInfoCompat.getLongVersionCode(info)
+      if (code > 0L) code.toString() else null
+    } catch (_: Throwable) {
+      null
+    }
+
   /**
    * Pre-verifies the staged APK and opens the system installer safely without throwing across JSI.
    * Returns:

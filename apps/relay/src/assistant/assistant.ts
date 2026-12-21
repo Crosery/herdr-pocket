@@ -146,6 +146,7 @@ import {
   type GoalPhase,
 } from "./goalLoop.ts";
 import { AdaptiveStrategyTracker } from "./adaptiveStrategy.ts";
+import { classifyCloudTurnEffort } from "./adaptiveEffort.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
@@ -359,6 +360,8 @@ export interface AssistantOptions {
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
   model?: string;
+  /** Primary cloud HTTP model's configured reasoning effort (for adaptive turn convergence & latency telemetry). */
+  configuredEffort?: string;
   name?: string;
   voice?: boolean;
   /** Ask before acting, until the app changes it (POCKET_ASSISTANT_CONFIRM). Default `never`. */
@@ -533,6 +536,10 @@ function extractUtilizationTerms(text: string): string[] {
 }
 const RECALL_TOOL_DEFAULT_LIMIT = 8;
 const LIST_MEMORY_DISPLAY_LIMIT = 40;
+/** Minimum interval between non-forced reasoning/draft broadcasts to prevent viewer frame storms. */
+const LIVE_DRAFT_STREAM_THROTTLE_MS = 45;
+/** Coalescing interval for subsequent prose deltas AFTER the 0ms immediate first-text push. */
+const LIVE_TEXT_DELTA_THROTTLE_MS = 60;
 /** Max characters for a calendar task notice lead line before spilling details below. */
 const CALENDAR_NOTICE_BODY_MAX_CHARS = 90;
 /** Max exchanges and character budget for capturing a full running -> done agent turn trajectory. */
@@ -1284,6 +1291,7 @@ export class Assistant {
     llm?: Llm;
     subLlm?: Llm;
     model?: string;
+    configuredEffort?: string;
     name: string;
     voice: boolean;
     executionMode?: AssistantExecutionMode;
@@ -1321,7 +1329,7 @@ export class Assistant {
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
     if (m.connectors !== undefined) this.connectors = m.connectors;
-    this.opts = { ...this.opts, model: m.model, voice: m.voice, name: m.name };
+    this.opts = { ...this.opts, model: m.model, configuredEffort: m.configuredEffort, voice: m.voice, name: m.name };
   }
 
   /** Dispatches live streaming chunks emitted by hostd during an in-flight `acp.prompt` RPC. */
@@ -3075,6 +3083,10 @@ export class Assistant {
       this.activeForegroundTurn = turnHandle;
       this.setBusy(true, `${label}消息`);
       const t0 = Date.now();
+      const turnMetrics: { startedAtMs: number; firstTextAtMs: number | null; configuredEffort?: string; effectiveEffort?: string } = {
+        startedAtMs: t0,
+        firstTextAtMs: null,
+      };
       const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
       const replyOrigin: AssistantOrigin = {
         ...turnOrigin,
@@ -3094,6 +3106,7 @@ export class Assistant {
           signal: controller.signal,
           origin: turnOrigin,
           triage: turnTriage,
+          turnMetrics,
           sourceContext: {
             kind: "chat",
             excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
@@ -3138,13 +3151,20 @@ export class Assistant {
           triageTier: turnTriage.tier,
         });
         this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
+        const totalMs = Math.max(0, Date.now() - t0);
+        const ttftMs = run.ttftMs;
+        const effortSuffix = run.effectiveEffort ? ` effort=${run.effectiveEffort}` : "";
         this.event({
           kind: "assistant.turn",
-          msg: `channel(${who}) ${Date.now() - t0}ms: "${clip(oneLine(clean), 120)}" -> "${clip(oneLine(said), 120)}"`,
+          msg: `channel(${who}) ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix}: "${clip(oneLine(clean), 120)}" -> "${clip(oneLine(said), 120)}"`,
           data: {
             occasion: "text",
             from: who,
-            ms: Date.now() - t0,
+            ms: totalMs,
+            totalMs,
+            ttftMs,
+            ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
+            ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
             tools: run.tools.join(",") || undefined,
             guard: run.guard.join(",") || undefined,
           },
@@ -3163,11 +3183,20 @@ export class Assistant {
         if (controller.signal.aborted) {
           return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         }
+        const totalMs = Math.max(0, Date.now() - t0);
+        const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
         this.event({
           kind: "assistant.turn",
           level: "error",
-          msg: `channel(${who}) failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`,
-          data: { asked: clip(oneLine(clean), 200) },
+          msg: `channel(${who}) failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
+          data: {
+            asked: clip(oneLine(clean), 200),
+            ms: totalMs,
+            totalMs,
+            ttftMs,
+            ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
+            ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
+          },
         });
         const failReply = formatUserFacingAssistantError(e, {
           executionMode: this.executionMode,
@@ -3325,6 +3354,10 @@ export class Assistant {
     this.activeForegroundTurn = turnHandle;
     this.setBusy(true, "在想");
     const t0 = Date.now();
+    const turnMetrics: { startedAtMs: number; firstTextAtMs: number | null; configuredEffort?: string; effectiveEffort?: string } = {
+      startedAtMs: t0,
+      firstTextAtMs: null,
+    };
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
     const asked = latestUser?.text ?? "";
@@ -3338,6 +3371,7 @@ export class Assistant {
         occasion: "text",
         reportBusy: true,
         signal: controller.signal,
+        turnMetrics,
         ...(turnSourceDevice ? { sourceDevice: turnSourceDevice } : {}),
         sourceContext: {
           kind: "chat",
@@ -3380,10 +3414,23 @@ export class Assistant {
         via: "text",
       });
       this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
+      const totalMs = Math.max(0, Date.now() - t0);
+      const ttftMs = run.ttftMs;
+      const effortSuffix = run.effectiveEffort ? ` effort=${run.effectiveEffort}` : "";
       this.event({
         kind: "assistant.turn",
-        msg: `text from ${who} ${Date.now() - t0}ms: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
-        data: { occasion: "text", from: who, ms: Date.now() - t0, tools: run.tools.join(",") || undefined, guard: run.guard.join(",") || undefined },
+        msg: `text from ${who} ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix}: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
+        data: {
+          occasion: "text",
+          from: who,
+          ms: totalMs,
+          totalMs,
+          ttftMs,
+          ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
+          ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
+          tools: run.tools.join(",") || undefined,
+          guard: run.guard.join(",") || undefined,
+        },
       });
       this.sideHook?.({
         sourceKind: "user_chat",
@@ -3399,8 +3446,22 @@ export class Assistant {
         this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         return;
       }
+      const totalMs = Math.max(0, Date.now() - t0);
+      const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
       // The raw error is for the log; the bubble receives a safe, actionable Chinese diagnostic.
-      this.event({ kind: "assistant.turn", level: "error", msg: `text from ${who} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`, data: { asked: clip(oneLine(asked), 200) } });
+      this.event({
+        kind: "assistant.turn",
+        level: "error",
+        msg: `text from ${who} failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
+        data: {
+          asked: clip(oneLine(asked), 200),
+          ms: totalMs,
+          totalMs,
+          ttftMs,
+          ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
+          ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
+        },
+      });
       this.put({
         id: draftId,
         ts: this.now(),
@@ -3648,6 +3709,10 @@ export class Assistant {
       const turnSourceDevice = sourceDevice ?? [...this.items].reverse().find((i) => i.role === "user")?.sourceDevice;
       this.setBusy(true, "语音任务");
       const t0 = Date.now();
+      const turnMetrics: { startedAtMs: number; firstTextAtMs: number | null; configuredEffort?: string; effectiveEffort?: string } = {
+        startedAtMs: t0,
+        firstTextAtMs: null,
+      };
       const mergedAc = new AbortController();
       const onCallerAbort = () => mergedAc.abort();
       signal.addEventListener("abort", onCallerAbort, { once: true });
@@ -3660,6 +3725,7 @@ export class Assistant {
         const run = await this.run(messages, {
           occasion: "call",
           reportBusy: false,
+          turnMetrics,
           ...(turnSourceDevice ? { sourceDevice: turnSourceDevice } : {}),
           sourceContext: {
             kind: "voice",
@@ -3671,19 +3737,58 @@ export class Assistant {
         let script = splitScript(run.text || "好了。");
         // Notes are what the voice answers follow-up questions from: without them it can only ask again.
         if (!script.keep.trim() && run.notes.length) script = { ...script, keep: clip(run.notes.slice(-4).join("\n"), MAX_KEEP) };
+        const totalMs = Math.max(0, Date.now() - t0);
+        const ttftMs = run.ttftMs;
         // 4.11: how long, and how much the voice was given to say.
         this.event({
           kind: "assistant.turn",
-          msg: `call task ${Date.now() - t0}ms say=${Array.from(script.say).length} keep=${Array.from(script.keep).length}: "${clip(oneLine(objective), 120)}" -> "${clip(script.say, 120)}"`,
-          data: { occasion: "call", ms: Date.now() - t0, tools: run.tools.join(",") || undefined, guard: run.guard.join(",") || undefined },
+          msg: `call task ${totalMs}ms ttft=${ttftMs ?? "null"}ms say=${Array.from(script.say).length} keep=${Array.from(script.keep).length}: "${clip(oneLine(objective), 120)}" -> "${clip(script.say, 120)}"`,
+          data: {
+            occasion: "call",
+            ms: totalMs,
+            totalMs,
+            ttftMs,
+            ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
+            ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
+            tools: run.tools.join(",") || undefined,
+            guard: run.guard.join(",") || undefined,
+          },
         });
         return script;
       } catch (e) {
+        const totalMs = Math.max(0, Date.now() - t0);
+        const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
         if (timedOut && !signal.aborted) {
-          this.event({ kind: "assistant.turn", level: "warn", msg: `call task timed out after ${Date.now() - t0}ms`, data: { objective: clip(oneLine(objective), 200) } });
+          this.event({
+            kind: "assistant.turn",
+            level: "warn",
+            msg: `call task timed out after ${totalMs}ms`,
+            data: {
+              objective: clip(oneLine(objective), 200),
+              ms: totalMs,
+              totalMs,
+              ttftMs,
+              ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
+              ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
+            },
+          });
           return { say: "后台这会儿响应有点慢，你稍后再问我一次吧。", keep: "" };
         }
-        if (!signal.aborted) this.event({ kind: "assistant.turn", level: "error", msg: `call task failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`, data: { objective: clip(oneLine(objective), 200) } });
+        if (!signal.aborted) {
+          this.event({
+            kind: "assistant.turn",
+            level: "error",
+            msg: `call task failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
+            data: {
+              objective: clip(oneLine(objective), 200),
+              ms: totalMs,
+              totalMs,
+              ttftMs,
+              ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
+              ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
+            },
+          });
+        }
         throw e;
       } finally {
         clearTimeout(timer);
@@ -3794,6 +3899,13 @@ export class Assistant {
       origin?: AssistantOrigin;
       /** Autonomous-first 3-tier triage assessment for this turn. */
       triage?: TriageAssessment;
+      /** Optional mutable latency & effort tracker shared with caller for both success and failure logs. */
+      turnMetrics?: {
+        startedAtMs: number;
+        firstTextAtMs: number | null;
+        configuredEffort?: string;
+        effectiveEffort?: string;
+      };
     },
   ): Promise<{
     text: string;
@@ -3807,6 +3919,10 @@ export class Assistant {
     memoryContext: TurnMemoryContext;
     goalPhase?: GoalPhase;
     handoffPending: boolean;
+    ttftMs: number | null;
+    totalMs: number;
+    configuredEffort?: string;
+    effectiveEffort?: string;
   }> {
     const steps: string[] = [];
     const traceSteps: AssistantTraceStep[] = [];
@@ -3876,10 +3992,16 @@ export class Assistant {
       activeThinkingStartedAt = 0;
       thinkingStreaming = false;
     };
+    const turnMetrics = opts.turnMetrics ?? {
+      startedAtMs: Date.now(),
+      firstTextAtMs: null as number | null,
+      configuredEffort: undefined as string | undefined,
+      effectiveEffort: undefined as string | undefined,
+    };
     const emitLiveDraft = (force = false) => {
       if (!opts.onDraft || opts.signal?.aborted) return;
       const nowTs = this.now();
-      if (!force && nowTs - lastLiveDraftPush < 45) return;
+      if (!force && nowTs - lastLiveDraftPush < LIVE_DRAFT_STREAM_THROTTLE_MS) return;
       lastLiveDraftPush = nowTs;
       opts.onDraft(currentLiveText, [...steps], {
         ...(fullThinking ? { thinking: fullThinking } : {}),
@@ -4027,7 +4149,23 @@ export class Assistant {
       if (g.fixed.length) {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
       }
-      rootSpan.end("ok", undefined, { steps: steps.length, toolsUsed: used.length, guardFixes: g.fixed.length });
+      const nowEpochMs = Date.now();
+      if (turnMetrics.firstTextAtMs === null && g.text.trim().length > 0) {
+        turnMetrics.firstTextAtMs = nowEpochMs;
+      }
+      const totalMs = Math.max(0, nowEpochMs - turnMetrics.startedAtMs);
+      const ttftMs =
+        turnMetrics.firstTextAtMs !== null
+          ? Math.max(0, Math.min(totalMs, turnMetrics.firstTextAtMs - turnMetrics.startedAtMs))
+          : null;
+      rootSpan.end("ok", undefined, {
+        steps: steps.length,
+        toolsUsed: used.length,
+        guardFixes: g.fixed.length,
+        ttftMs,
+        totalMs,
+        ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
+      });
       return {
         text: g.text,
         steps,
@@ -4040,6 +4178,10 @@ export class Assistant {
         memoryContext,
         ...(goalLedger ? { goalPhase: goalLedger.phase } : {}),
         handoffPending: goalLedger?.handoffPending ?? false,
+        ttftMs,
+        totalMs,
+        ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
+        ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
       };
     };
     // ACP Agent Harness dual-mode: run primary, voice, proactive wake/reminder, calendar task,
@@ -4124,6 +4266,13 @@ export class Assistant {
         : this.llm;
     if (!activeLlm) {
       throw new Error("未配置可用的文字模型");
+    }
+    if (useAcpEngine && effectiveAcpConfig?.effort) {
+      turnMetrics.configuredEffort = effectiveAcpConfig.effort;
+      turnMetrics.effectiveEffort = effectiveAcpConfig.effort;
+    } else if (!useAcpEngine && this.opts.configuredEffort) {
+      turnMetrics.configuredEffort = this.opts.configuredEffort;
+      turnMetrics.effectiveEffort = this.opts.configuredEffort;
     }
 
     const activeModelForBudget = useAcpEngine ? effectiveAcpConfig?.model : this.opts.model;
@@ -4225,11 +4374,53 @@ export class Assistant {
       }
       const dispatchForceNewSession = forceNewSessionNextCall;
       forceNewSessionNextCall = false;
+      const hasPendingAction = this.items.some((it) => it.action?.state === "pending");
+      const hasRecentHandoff = hasRecentAssistantBrowserHandoff(turn.priorHandoffItems ?? []);
+      const effortDecision = !useAcpEngine
+        ? classifyCloudTurnEffort({
+            occasion: opts.occasion,
+            userQuery: currentUserQuery,
+            messages: compacted,
+            round: currentRound,
+            goalMode: Boolean(goalLedger),
+            isBackgroundTask: turn.isBackgroundTask,
+            hasRecentHandoff,
+            hasPendingAction,
+            configuredEffort: this.opts.configuredEffort,
+          })
+        : null;
+      if (effortDecision?.configuredEffort) {
+        turnMetrics.configuredEffort = effortDecision.configuredEffort;
+      }
+      if (effortDecision?.effectiveEffort) {
+        turnMetrics.effectiveEffort = effortDecision.effectiveEffort;
+      }
+      let pendingTextFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearPendingTextFlush = () => {
+        if (pendingTextFlushTimer !== null) {
+          clearTimeout(pendingTextFlushTimer);
+          pendingTextFlushTimer = null;
+        }
+      };
+      const schedulePendingTextFlush = () => {
+        if (!opts.onDraft || pendingTextFlushTimer !== null || opts.signal?.aborted) return;
+        const remainingMs = Math.max(0, LIVE_TEXT_DELTA_THROTTLE_MS - (this.now() - lastDraft));
+        pendingTextFlushTimer = setTimeout(() => {
+          pendingTextFlushTimer = null;
+          if (opts.signal?.aborted || !live) return;
+          lastDraft = this.now();
+          emitLiveDraft(true);
+        }, remainingMs);
+        pendingTextFlushTimer.unref?.();
+      };
       const modelSpan = rootSpan.child("model", "llm.round", {
         round: currentRound,
         ...(goalId ? { goalId } : {}),
         imageCount,
         toolChoice: override?.toolChoice ?? "auto",
+        ...(effortDecision?.reasoningEffortOverride
+          ? { adaptiveEffortOverride: effortDecision.reasoningEffortOverride, adaptiveEffortReason: effortDecision.reason }
+          : {}),
         ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
       });
       try {
@@ -4239,6 +4430,9 @@ export class Assistant {
             messages: compacted,
             tools: resolveCurrentTools(),
             toolChoice: override?.toolChoice,
+            ...(effortDecision?.reasoningEffortOverride
+              ? { reasoningEffortOverride: effortDecision.reasoningEffortOverride }
+              : {}),
             maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
             signal: opts.signal,
             ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
@@ -4304,20 +4498,40 @@ export class Assistant {
               // Suppress leading whitespace-only text deltas so standalone newlines before
               // tool calls or real prose never prematurely close thinking or emit empty bubbles.
               if (!live && !/\S/.test(d)) return;
+              if (turnMetrics.firstTextAtMs === null) {
+                turnMetrics.firstTextAtMs = Date.now();
+              }
+              const isFirstTextDelta = live.length === 0;
               const closedThinking = activeThinkingStepId !== null;
               closeActiveThinkingStep();
               thinkingStreaming = false;
               live += d;
               currentLiveText = live;
               const t = this.now();
-              if (opts.onDraft && (closedThinking || t - lastDraft > 60 || live.length === d.length)) {
-                lastDraft = t;
-                emitLiveDraft(true);
+              if (opts.onDraft) {
+                // First non-empty text delta ALWAYS pushes at 0ms without waiting for the throttle window.
+                if (isFirstTextDelta || closedThinking || t - lastDraft >= LIVE_TEXT_DELTA_THROTTLE_MS) {
+                  clearPendingTextFlush();
+                  lastDraft = t;
+                  emitLiveDraft(true);
+                } else {
+                  schedulePendingTextFlush();
+                }
               }
             },
           }),
           opts.signal,
         );
+        clearPendingTextFlush();
+        if (out.configuredEffort) {
+          turnMetrics.configuredEffort = out.configuredEffort;
+        }
+        if (out.effectiveEffort) {
+          turnMetrics.effectiveEffort = out.effectiveEffort;
+        }
+        if (turnMetrics.firstTextAtMs === null && textOf(out.content).trim().length > 0) {
+          turnMetrics.firstTextAtMs = Date.now();
+        }
         closeActiveThinkingStep();
         thinkingStreaming = false;
         if (!roundStreamedReasoning && typeof out.reasoning === "string" && out.reasoning.trim()) {
@@ -4361,9 +4575,14 @@ export class Assistant {
             emitLiveDraft(true);
           }
         }
-        modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
+        modelSpan.end("ok", undefined, {
+          model: out.model,
+          stopReason: out.stopReason,
+          ...(out.effectiveEffort ? { effectiveEffort: out.effectiveEffort } : {}),
+        });
         return out;
       } catch (err) {
+        clearPendingTextFlush();
         closeActiveThinkingStep();
         thinkingStreaming = false;
         modelSpan.end(opts.signal?.aborted ? "aborted" : "error", err);

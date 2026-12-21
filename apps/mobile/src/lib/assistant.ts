@@ -42,6 +42,7 @@ import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer, mockAssistant } from "./mock";
+import { mobileLinkPriority } from "./mobileLinkPriority";
 import { onAssistantConfigFrame, onAssistantMemoriesFrame } from "./assistantConfig";
 import {
   LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
@@ -228,6 +229,22 @@ const canonicalToRenderKey = new Map<string, string>();
 let warmSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightLoadController: AbortController | null = null;
 let lastObservedServer: string | null = useSettings.getState().server;
+
+function syncAssistantLinkPriority(): void {
+  const s = useAssistant.getState();
+  const hasStreaming = s.items.some(
+    (it) => it.role === "assistant" && (it.streaming === true || it.thinkingStreaming === true),
+  );
+  mobileLinkPriority.setAssistantActivity({
+    pendingSendCount: pendingOptimisticSends.size,
+    busy: s.busy,
+    streaming: hasStreaming,
+  });
+}
+
+useAssistant.subscribe(() => {
+  syncAssistantLinkPriority();
+});
 
 export function isOptimisticAssistantItem(item: AssistantItem): boolean {
   return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
@@ -495,6 +512,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   const activeServer = useSettings.getState().server;
   threadResetEpoch += 1;
   pendingOptimisticSends.clear();
+  syncAssistantLinkPriority();
   itemMutationSeqById.clear();
   canonicalToRenderKey.clear();
   cancelPendingWarmSnapshotSave();
@@ -1173,6 +1191,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     via: "text",
   };
   pendingOptimisticSends.set(optId, sendRecord);
+  syncAssistantLinkPriority();
   liveMutationSeq += 1;
   const prevLatch = optimisticBusyLatch;
   if (stateSnapshot.ready) {
@@ -1197,6 +1216,7 @@ export async function sendToAssistant(text: string): Promise<void> {
       body: { text, sourceDevice },
     });
     pendingOptimisticSends.delete(optId);
+    syncAssistantLinkPriority();
     if (threadResetEpoch !== sendEpoch || useSettings.getState().server !== server) {
       return;
     }
@@ -1226,6 +1246,7 @@ export async function sendToAssistant(text: string): Promise<void> {
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
     pendingOptimisticSends.delete(optId);
+    syncAssistantLinkPriority();
     if (threadResetEpoch !== sendEpoch || useSettings.getState().server !== server) {
       return;
     }

@@ -25,6 +25,7 @@ import {
   type HostMetricSeverity,
 } from "../lib/hostMetricsFormat";
 import { call } from "../lib/relay";
+import { mobileLinkPriority } from "../lib/mobileLinkPriority";
 import { friendlyError } from "../lib/session";
 import { useLive } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -336,12 +337,24 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     [],
   );
 
+  const [metricsDeferred, setMetricsDeferred] = useState(() =>
+    mobileLinkPriority.shouldDeferBackgroundProbe("host.metrics"),
+  );
+  useEffect(
+    () =>
+      mobileLinkPriority.subscribe((snap) => {
+        setMetricsDeferred(snap.deferringBackgroundProbes);
+      }),
+    [],
+  );
+
   useEffect(() => {
     if (
       !shouldPollHostMetrics({
         visible: visible && appActive,
         hostOnline: host.online,
         unsupported,
+        paused: metricsDeferred,
       })
     ) {
       return;
@@ -349,7 +362,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     fetchMetrics(false);
     const timer = setInterval(() => fetchMetrics(false), HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [appActive, fetchMetrics, host.online, unsupported, verKey, visible]);
+  }, [appActive, fetchMetrics, host.online, metricsDeferred, unsupported, verKey, visible]);
 
   if (!host.online) {
     return (

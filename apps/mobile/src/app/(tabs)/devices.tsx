@@ -14,6 +14,7 @@ import { MobilePortalModal } from "../../components/MobilePortalModal";
 import { useLive, useSettings } from "../../lib/store";
 import { loadToken } from "../../lib/auth";
 import { call, revokeDevice } from "../../lib/relay";
+import { mobileLinkPriority } from "../../lib/mobileLinkPriority";
 import { friendlyError } from "../../lib/session";
 import { relTime } from "../../lib/format";
 import {
@@ -310,8 +311,19 @@ export default function DevicesScreen() {
       });
   }, []);
 
-  // Zero-idle polling with bounded concurrency (max 2 hosts at once so 12-host fleets stay jank-free).
-  const canPollSummary = isFocused && appActive && !metricsHost && !remoteHost;
+  // Zero-idle polling with bounded concurrency (max 2 hosts at once so 12-host fleets stay jank-free)
+  // and priority deferral during foreground link recovery or active assistant streaming.
+  const [metricsDeferred, setMetricsDeferred] = useState(() =>
+    mobileLinkPriority.shouldDeferBackgroundProbe("host.metrics"),
+  );
+  useEffect(
+    () =>
+      mobileLinkPriority.subscribe((snap) => {
+        setMetricsDeferred(snap.deferringBackgroundProbes);
+      }),
+    [],
+  );
+  const canPollSummary = isFocused && appActive && !metricsDeferred && !metricsHost && !remoteHost;
   useEffect(() => {
     if (!canPollSummary || onlineHosts.length === 0) return;
     let cancelled = false;

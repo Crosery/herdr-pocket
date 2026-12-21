@@ -553,6 +553,7 @@ export class Relay {
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
+      configuredEffort: this.eff.targets[0]?.reasoningEffort ?? this.eff.fallbackTargets?.[0]?.reasoningEffort,
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
       confirm: opts.assistantConfirm,
@@ -846,6 +847,7 @@ export class Relay {
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
       model: this.opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
+      configuredEffort: this.eff.targets[0]?.reasoningEffort ?? this.eff.fallbackTargets?.[0]?.reasoningEffort,
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
     });
@@ -3960,9 +3962,26 @@ export class Relay {
         conn.device.platform = str(frame.platform, 32) ?? conn.device.platform;
         conn.device.sources = Array.isArray(frame.sources) ? frame.sources.slice(0, 8) : undefined;
         conn.device.version = str(frame.appVersion, 32);
+        conn.device.appBuild = str(frame.appBuild, 32);
         if (conn.device.kind === "host") conn.device.tools = publicVersions(frame.tools);
         this.store.touch(conn.device.id, conn.device.platform);
-        this.events.record({ kind: "device", level: "debug", msg: `hello "${conn.device.name}" ${conn.device.version ?? "?"} ${conn.device.platform ?? ""}`.trim(), device: conn.device.id });
+        const versionLabel = conn.device.appBuild
+          ? `${conn.device.version ?? "?"} (${conn.device.appBuild})`
+          : (conn.device.version ?? "?");
+        this.events.record({
+          kind: "device",
+          level: "debug",
+          msg: `hello "${conn.device.name}" ${versionLabel} ${conn.device.platform ?? ""}`.trim(),
+          device: conn.device.id,
+          ...(conn.device.version || conn.device.appBuild
+            ? {
+                data: {
+                  ...(conn.device.version ? { appVersion: conn.device.version } : {}),
+                  ...(conn.device.appBuild ? { appBuild: conn.device.appBuild } : {}),
+                },
+              }
+            : {}),
+        });
         this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(conn.device) });
         return;
       }
@@ -4265,6 +4284,7 @@ export class Relay {
     const receipt = this.paired.get(d.id);
     if (receipt && receipt.expiresAt <= Date.now()) this.paired.delete(d.id);
     const live = d.kind === "host" ? this.hostConns.get(d.id) : this.latestViewerConn(d.id);
+    const appBuild = live?.device.appBuild ?? d.appBuild;
     return {
       ...d,
       ...(receipt && this.paired.has(d.id) ? { invitationId: receipt.id } : {}),
@@ -4272,6 +4292,7 @@ export class Relay {
       platform: live?.device.platform ?? d.platform,
       sources: live?.device.sources ?? d.sources,
       version: live?.device.version ?? d.version,
+      ...(appBuild ? { appBuild } : {}),
       ...(live?.device.tools ? { tools: live.device.tools } : {}),
       lastSeenAt: live ? Date.now() : d.lastSeenAt,
     };

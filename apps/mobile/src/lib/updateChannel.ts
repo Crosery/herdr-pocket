@@ -178,3 +178,42 @@ export function selectAndroidReleaseFromGithubList(
   }
   return best;
 }
+
+/** Max length accepted for native app build identifiers sent in `hello.appBuild`. */
+export const MAX_APP_BUILD_LENGTH = 32;
+
+/**
+ * Pure resolver for the native app build identifier (iOS `CFBundleVersion` / Android `versionCode`).
+ * Gracefully returns `undefined` in web or Node unit-test runtimes when no build metadata exists.
+ */
+export function resolveAppBuild(sources: {
+  nativeBuild?: string | number | null;
+  expoNativeBuild?: string | number | null;
+  iosBuildNumber?: string | number | null;
+  androidVersionCode?: string | number | null;
+  platformOs?: string;
+}): string | undefined {
+  const platformPrimary =
+    sources.platformOs === "android"
+      ? sources.androidVersionCode
+      : sources.platformOs === "ios"
+        ? sources.iosBuildNumber
+        : undefined;
+  const candidates: Array<string | number | null | undefined> = [
+    sources.nativeBuild,
+    sources.expoNativeBuild,
+    platformPrimary,
+    sources.iosBuildNumber,
+    sources.androidVersionCode,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return String(Math.trunc(raw)).slice(0, MAX_APP_BUILD_LENGTH);
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) return trimmed.slice(0, MAX_APP_BUILD_LENGTH);
+    }
+  }
+  return undefined;
+}

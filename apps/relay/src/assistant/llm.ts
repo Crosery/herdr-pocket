@@ -8,6 +8,7 @@
  * No SDK: the relay keeps its runtime dependency list at `ws` + `qrcode` only.
  */
 import { isNonReasoningModelName, type ModelAuth, type ModelProtocol } from "@herdr-pocket/protocol";
+import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -33,6 +34,8 @@ export interface LlmRequest {
   tools: ToolDef[];
   /** Hint to disallow tool calls on the final synthesis turn while preserving tool declarations. */
   toolChoice?: "auto" | "none";
+  /** Optional single-turn downward reasoning effort convergence for lightweight turns (preserves KV cache). */
+  reasoningEffortOverride?: string;
   maxTokens?: number;
   signal?: AbortSignal;
   /** When true (after context handoff), stateful ACP bridges bypass session resume and open a fresh session. */
@@ -57,6 +60,10 @@ export interface LlmResult {
   model: string;
   reasoning?: string;
   failover?: LlmFailoverInfo;
+  /** Target's configured reasoning effort prior to any per-turn adaptive convergence. */
+  configuredEffort?: string;
+  /** Effective reasoning effort dispatched on the wire for this request. */
+  effectiveEffort?: string;
 }
 
 export type Llm = (req: LlmRequest) => Promise<LlmResult>;
@@ -156,6 +163,7 @@ const GEMINI_THINKING_LEVELS: Readonly<Record<string, string>> = {
 };
 
 const OPENAI_NATIVE_MODEL_LEAF_RE = /^(?:gpt-|o[134](?:$|-)|(?:.*-)?codex)/i;
+const OPENAI_O_SERIES_LEAF_RE = /^o[134](?:$|[-_.@])/i;
 const OPENAI_XHIGH_CAPABLE_LEAF_RE = /^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex)(?:$|[-_.@])/i;
 /** Claude 4.7+ / 5.x native models use adaptive thinking (`thinking: { type: "adaptive" }` + `output_config.effort`, no `budget_tokens`). */
 const ANTHROPIC_ADAPTIVE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i;
@@ -163,6 +171,21 @@ const ANTHROPIC_ADAPTIVE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:
 const ANTHROPIC_OUTPUT_CONFIG_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.][56](?:$|[-_@[])/i;
 const ANTHROPIC_XHIGH_CAPABLE_LEAF_RE = ANTHROPIC_ADAPTIVE_LEAF_RE;
 const GEMINI_LEVEL_API_LEAF_RE = /^gemini-(?:[3-9]|helium)/i;
+/** Only Gemini 3 Flash accepts `thinkingLevel: "MINIMAL"`; Gemini 3 Pro and Gemini 4 start at `"LOW"`. */
+const GEMINI_MINIMAL_LEVEL_LEAF_RE = /^gemini-3(?:\.\d+)?-flash(?:$|[-_.@])/i;
+
+/** Monotonic effort rank for strict downward-only adaptive convergence. */
+const WIRE_EFFORT_RANK: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+};
 
 function modelLeafLower(model: string): string {
   const clean = model.trim().replace(/^custom-local:/i, "");
@@ -182,9 +205,63 @@ export function resolveWireReasoningEffort(t: Pick<LlmTarget, "model" | "reasoni
   return raw;
 }
 
+/**
+ * Resolves the effective wire reasoning effort for one request, applying an optional
+ * single-turn downward convergence ONLY when the target is configured at a high tier
+ * (`high` / `xhigh` / `max` / `ultra`) and the override is strictly lower.
+ */
+export function resolveEffectiveWireReasoningEffort(
+  t: Pick<LlmTarget, "model" | "protocol" | "reasoningEffort" | "effort">,
+  override?: string,
+): { configuredEffort?: string; effectiveEffort?: string } {
+  const configured = resolveWireReasoningEffort(t);
+  if (!configured) return {};
+  const rawOverride = (override ?? "").trim().toLowerCase();
+  let chosen = configured;
+  if (
+    rawOverride &&
+    VALID_WIRE_EFFORT_VALUES.has(rawOverride) &&
+    HIGH_REASONING_EFFORT_TIERS.has(configured) &&
+    (WIRE_EFFORT_RANK[rawOverride] ?? 99) < (WIRE_EFFORT_RANK[configured] ?? 0)
+  ) {
+    chosen = rawOverride;
+  }
+  return {
+    configuredEffort: configured,
+    effectiveEffort: normalizeProtocolWireEffort(t.protocol, t.model, chosen),
+  };
+}
+
+function normalizeProtocolWireEffort(protocol: Protocol, model: string, effort: string): string {
+  const leaf = modelLeafLower(model);
+  if (protocol === "openai" || protocol === "openai-responses") {
+    return normalizeOpenAiWireEffort(effort, model);
+  }
+  if (protocol === "anthropic") {
+    if (effort === "minimal" && ANTHROPIC_ADAPTIVE_LEAF_RE.test(leaf)) {
+      return "low";
+    }
+    return effort;
+  }
+  if (protocol === "gemini") {
+    if (effort === "minimal" && GEMINI_LEVEL_API_LEAF_RE.test(leaf) && !GEMINI_MINIMAL_LEVEL_LEAF_RE.test(leaf)) {
+      return "low";
+    }
+    return effort;
+  }
+  if (protocol === "ollama") {
+    if (effort === "minimal") return "low";
+    return effort;
+  }
+  return effort;
+}
+
 function normalizeOpenAiWireEffort(effort: string, model: string): string {
   if (effort === "off") return "none";
   const leaf = modelLeafLower(model);
+  if (effort === "minimal" && OPENAI_O_SERIES_LEAF_RE.test(leaf)) {
+    return "low";
+  }
   if (OPENAI_NATIVE_MODEL_LEAF_RE.test(leaf)) {
     if (effort === "max" || effort === "ultra") {
       return OPENAI_XHIGH_CAPABLE_LEAF_RE.test(leaf) ? "xhigh" : "high";
@@ -779,7 +856,7 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
       });
     } else {
       const isMimo = base.includes("xiaomimimo.com") || t.provider === "mimo";
-      const explicitEffort = resolveWireReasoningEffort(t);
+      const { effectiveEffort: explicitEffort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
       const autoExtra = isMimo
         ? req.tools.length === 0 || req.toolChoice === "none"
           ? !explicitEffort && (!t.extraBody || t.extraBody.thinking === undefined)
@@ -824,7 +901,12 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
       (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && allowToolUse && b.name.trim()),
     );
     if (!usable) throw new LlmError(r.stopReason === "max_tokens" ? `${label}: empty answer (hit max_tokens)` : `${label}: empty answer`);
-    return r;
+    const resolvedEffort = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+    return {
+      ...r,
+      ...(resolvedEffort.configuredEffort ? { configuredEffort: resolvedEffort.configuredEffort } : {}),
+      ...(resolvedEffort.effectiveEffort ? { effectiveEffort: resolvedEffort.effectiveEffort } : {}),
+    };
   } catch (e) {
     if (e instanceof LlmError) throw e;
     if (ac.signal.aborted && !req.signal?.aborted) throw new LlmError(`${label}: no answer in time`, { cause: e });
@@ -927,7 +1009,7 @@ function toAnthropicContent(content: string | ContentBlock[]): string | Array<Re
 
 function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const requestedMaxTokens = req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS;
-  const effort = resolveWireReasoningEffort(t);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
   let maxTokens = requestedMaxTokens;
   let thinkingFields: Record<string, unknown> | undefined;
 
@@ -1099,13 +1181,13 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
 // ---------------------------------------------------------------------------
 
 function openaiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const effort = resolveWireReasoningEffort(t);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
   return {
     model: t.model,
     stream: true,
     [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
     messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages)],
-    ...(effort ? { reasoning_effort: normalizeOpenAiWireEffort(effort, t.model) } : {}),
+    ...(effort ? { reasoning_effort: effort } : {}),
     ...(req.tools.length
       ? {
           tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })),
@@ -1172,13 +1254,7 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     const ch = Array.isArray(d.choices) ? d.choices[0] : undefined;
     if (!ch) continue;
     const delta = ch.delta ?? {};
-    if (typeof delta.content === "string" && delta.content) {
-      stream.started();
-      if (textGate.push(delta.content)) {
-        text += delta.content;
-      }
-    }
-    // Thinking models reason before they answer: that counts as having started, but is not the answer.
+    // Process reasoning before prose when a single SSE chunk carries both, so thinking never reopens after prose starts.
     if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
       stream.started();
       reasoning += delta.reasoning_content;
@@ -1187,6 +1263,16 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
       stream.started();
       reasoning += delta.reasoning;
       req.onReasoning?.(delta.reasoning);
+    } else if (typeof delta.reasoning_text === "string" && delta.reasoning_text) {
+      stream.started();
+      reasoning += delta.reasoning_text;
+      req.onReasoning?.(delta.reasoning_text);
+    }
+    if (typeof delta.content === "string" && delta.content) {
+      stream.started();
+      if (textGate.push(delta.content)) {
+        text += delta.content;
+      }
     }
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
@@ -1254,14 +1340,14 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const effort = resolveWireReasoningEffort(t);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
   return {
     model: t.model,
     stream: true,
     instructions: req.system,
     max_output_tokens: Math.max(16, req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS),
     input: toResponsesInput(req.messages),
-    ...(effort ? { reasoning: { effort: normalizeOpenAiWireEffort(effort, t.model) } } : {}),
+    ...(effort ? { reasoning: { effort } } : {}),
     ...(req.tools.length
       ? {
           tools: req.tools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })),
@@ -1296,6 +1382,11 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       stream.started();
       if (textGate.push(d.delta)) {
         text += d.delta;
+      }
+    } else if (d.type === "response.output_text.done" && !text && typeof d.text === "string" && d.text) {
+      stream.started();
+      if (textGate.push(d.text)) {
+        text += d.text;
       }
     } else if (d.type === "response.reasoning_summary_text.delta" || d.type === "response.reasoning_text.delta") {
       stream.started();
@@ -1388,7 +1479,7 @@ function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
   };
-  const effort = resolveWireReasoningEffort(t);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
   if (effort) {
     if (effort === "off" || effort === "none") {
       generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -1499,7 +1590,7 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const effort = resolveWireReasoningEffort(t);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
   const thinkField =
     effort === "off" || effort === "none"
       ? { think: false }

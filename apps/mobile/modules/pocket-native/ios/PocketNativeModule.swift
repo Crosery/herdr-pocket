@@ -134,6 +134,11 @@ public class PocketNativeModule: Module {
       Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
 
+    /// The installed build number (CFBundleVersion), e.g. "304601".
+    Function("appBuild") { () -> String? in
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    }
+
     /// iOS apps are not installed from inside an app.
     Function("canInstallUpdates") { false }
 
