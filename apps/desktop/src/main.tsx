@@ -7,6 +7,7 @@ import "./styles/lightbox.css";
 import "./styles/live-avatar.css";
 import "./styles/tea-house.css";
 import "./styles/mermaid.css";
+import "./styles/plugin-media.css";
 import { App } from "./App";
 import { appVersion, detectPlatform, installErrorLogging } from "./lib/bridge";
 import { logger } from "./lib/log";

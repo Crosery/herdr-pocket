@@ -1,0 +1,36 @@
+{
+  "sdkVersion": 1,
+  "id": "sticker-studio",
+  "scope": "assistant",
+  "category": "creative",
+  "name": "Sticker Studio",
+  "nameZh": "智能表情包工坊",
+  "version": "1.0.0",
+  "summary": "Create single stickers, 4-6 expression packs, and search your personal sticker library.",
+  "summaryZh": "联动 AI 生图制作单枚或 4–6 枚统一风格套图，支持本地矢量兜底与个人表情库秒查复用",
+  "icon": "smile",
+  "defaultEnabled": false,
+  "requires": ["image-gen"],
+  "configFields": [
+    {
+      "key": "defaultPackStyle",
+      "label": "默认画风",
+      "type": "select",
+      "defaultValue": "mascot",
+      "options": [
+        { "value": "mascot", "label": "小羊萌宠" },
+        { "value": "chibi", "label": "Q 版卡通" },
+        { "value": "flat", "label": "扁平插画" },
+        { "value": "clay", "label": "黏土立体" },
+        { "value": "pixel", "label": "像素风格" }
+      ]
+    },
+    {
+      "key": "defaultCharacter",
+      "label": "默认角色特征",
+      "type": "string",
+      "placeholder": "例如：圆润白色小羊、粉色围巾、大眼睛"
+    }
+  ],
+  "tools": ["sticker_create", "sticker_pack_create", "sticker_search_library"]
+}

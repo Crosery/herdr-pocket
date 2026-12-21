@@ -10,6 +10,7 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
+  ASSISTANT_MEDIA_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
@@ -346,9 +347,13 @@ export function resolveSafeMobileAttachmentUrl(attUrl: string, server: string): 
   if (resolved.origin !== baseUrl.origin) return null;
   const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
   const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  const expectedMediaSubpathPrefix = `${basePath}${ASSISTANT_MEDIA_PREFIX}/`;
+  const expectedMediaRootPrefix = `${ASSISTANT_MEDIA_PREFIX}/`;
   if (
     !resolved.pathname.startsWith(expectedSubpathPrefix) &&
-    !resolved.pathname.startsWith(expectedRootPrefix)
+    !resolved.pathname.startsWith(expectedRootPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaSubpathPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaRootPrefix)
   ) {
     return null;
   }
@@ -434,7 +439,15 @@ export async function loadMobileAssistantAttachmentUri(
       const res = await fetch(fullUrl, { headers });
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
-      if (!ALLOWED_IMAGE_MIME_SET.has(contentType)) return null;
+      const isMediaAssetUrl = fullUrl.includes(`${ASSISTANT_MEDIA_PREFIX}/`);
+      const allowedMime =
+        ALLOWED_IMAGE_MIME_SET.has(contentType) ||
+        (isMediaAssetUrl &&
+          (contentType === "image/svg+xml" ||
+            contentType === "video/mp4" ||
+            contentType === "video/webm" ||
+            contentType.startsWith("audio/")));
+      if (!allowedMime) return null;
 
       let uri: string | null = null;
       if (typeof FileReader === "function" && typeof res.blob === "function") {
@@ -466,4 +479,49 @@ export function clearMobileAssistantAttachmentCache(): void {
   mobileAttachmentCache.clear();
   mobileAttachmentCacheBytes = 0;
   mobileAttachmentInFlight.clear();
+}
+
+/**
+ * Exchanges viewer Bearer auth for a short-lived, asset-scoped HMAC-signed playback URL
+ * (`POST /v1/assistant/media/:assetId/ticket`) so native Mobile `<video>` / `<audio>` players
+ * and `Linking.openURL` can stream media without exposing Bearer tokens in URLs.
+ */
+export async function requestMobileMediaSignedUrl(
+  att: AssistantItemAttachment,
+  server: string | null | undefined,
+  token: string | null | undefined,
+): Promise<string | null> {
+  if (!att.url || !server) return null;
+  const fullUrl = resolveSafeMobileAttachmentUrl(att.url, server);
+  if (!fullUrl) return null;
+  let parsedAsset: URL;
+  try {
+    parsedAsset = new URL(fullUrl);
+  } catch {
+    return null;
+  }
+  if (!parsedAsset.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) {
+    return null;
+  }
+  const ticketEndpoint = `${parsedAsset.origin}${parsedAsset.pathname.replace(/\/+$/, "")}/ticket`;
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(ticketEndpoint, { method: "POST", headers });
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
+    if (!body || typeof body.url !== "string" || !body.url.trim()) return null;
+    const base = server.trim().replace(/\/+$/, "");
+    const rawSigned =
+      body.url.startsWith("http://") || body.url.startsWith("https://")
+        ? body.url
+        : `${base}${body.url.startsWith("/") ? body.url : `/${body.url}`}`;
+    const signedUrl = new URL(rawSigned);
+    if (signedUrl.origin !== parsedAsset.origin) return null;
+    if (!signedUrl.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) return null;
+    if (!signedUrl.searchParams.get("t")) return null;
+    return signedUrl.toString();
+  } catch {
+    return null;
+  }
 }

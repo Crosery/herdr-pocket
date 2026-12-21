@@ -1,0 +1,6 @@
+{
+  "name": "herdr-pocket-plugins",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module"
+}

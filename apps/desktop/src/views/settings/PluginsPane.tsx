@@ -103,6 +103,7 @@ import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
+import { SdkPluginCenterSection } from "../../components/SdkPluginCenterSection";
 import { SetHeading, SetRow } from "./rows";
 
 export type MarketplaceTab = "all" | "themes" | "icon-themes" | "plugins" | "installed" | "sources";
@@ -1930,33 +1931,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             </div>
           )}
 
+          <SetHeading>助理插件中心（15 个官方插件）</SetHeading>
+          <SdkPluginCenterSection
+            plugins={plugins}
+            pluginConfigs={assistantSettings.pluginConfigs}
+            serverConnected={Boolean(server)}
+            savingKey={savingKey}
+            queryWords={queryWords}
+            onTogglePlugin={toggleAssistantPlugin}
+          />
+
           {filteredBasePlugins.length > 0 ? (
             <>
-              <SetHeading>基础插件</SetHeading>
-              {filteredBasePlugins.map((item) => {
-                const Icon = item.icon;
-                const checked = plugins[item.id];
-                return (
-                  <SetRow
-                    key={item.id}
-                    title={
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        <Icon size={15} style={{ color: "var(--primary)", flex: "none" }} />
-                        <span>{item.title}</span>
-                      </span>
-                    }
-                    about={item.about}
-                  >
-                    <PocketSwitch
-                      checked={checked}
-                      disabled={!server || savingKey === item.id}
-                      label={item.title}
-                      onCheckedChange={(v) => void toggleAssistantPlugin(item.id, v)}
-                    />
-                  </SetRow>
-                );
-              })}
-
               <SetHeading>智能体协同插件</SetHeading>
               <div data-testid="agent-workflow-plugins">
                 {AGENT_WORKFLOW_PLUGINS.filter((item) => matchesQuery(`${item.id} ${item.title} ${item.about}`)).map((item) => {

@@ -51,6 +51,7 @@ import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
+import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
@@ -122,6 +123,7 @@ import {
   evictMobileAssistantAttachmentUri,
   getCachedMobileAssistantAttachmentUri,
   loadMobileAssistantAttachmentUri,
+  requestMobileMediaSignedUrl,
   toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
@@ -2815,6 +2817,45 @@ const Bubble = memo(function Bubble({
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
+  const server = useSettings((s) => s.server);
+  const getCachedMediaUri = useCallback(
+    (att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server),
+    [server],
+  );
+  const loadMediaUri = useCallback(
+    async (att: AssistantItemAttachment) => {
+      const token = await loadToken();
+      return loadMobileAssistantAttachmentUri(att, server, token);
+    },
+    [server],
+  );
+  const retryMediaUri = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictMobileAssistantAttachmentUri(att, server);
+    },
+    [server],
+  );
+  const openSignedMedia = useCallback(
+    async (att: AssistantItemAttachment) => {
+      let targetUrl: string | null = null;
+      if (att.url) {
+        const token = await loadToken();
+        targetUrl = await requestMobileMediaSignedUrl(att, server, token);
+      } else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) {
+        targetUrl = att.previewUrl;
+      }
+      if (!targetUrl) {
+        onError("无法获取媒体播放链接，请稍后重试");
+        return;
+      }
+      try {
+        await Linking.openURL(targetUrl);
+      } catch {
+        onError("无法打开媒体，请稍后重试");
+      }
+    },
+    [onError, server],
+  );
   const styles = useMemo(() => {
     let byScale = assistantMdStyleCache.get(p);
     if (!byScale) {
@@ -2950,6 +2991,18 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
+      ) : null}
+      {item.attachments?.length ? (
+        <MobileAssistantMediaAttachments
+          attachments={item.attachments}
+          palette={p}
+          server={server}
+          includeImages
+          getCachedUri={getCachedMediaUri}
+          loadMediaUri={loadMediaUri}
+          onRetryMedia={retryMediaUri}
+          onOpenMedia={openSignedMedia}
+        />
       ) : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <MobileInlineExtras

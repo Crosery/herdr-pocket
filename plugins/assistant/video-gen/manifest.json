@@ -1,0 +1,47 @@
+{
+  "sdkVersion": 1,
+  "id": "video-gen",
+  "scope": "assistant",
+  "category": "media",
+  "name": "AI Video Studio",
+  "nameZh": "AI 生视频",
+  "version": "1.0.0",
+  "summary": "Text-to-video, image-to-video, and keyframe generation with async polling and storyboard planning.",
+  "summaryZh": "支持文生视频、图生视频与首尾帧任务，可自动联动 AI 生图生成首帧并落盘 MP4",
+  "icon": "film",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "provider",
+      "label": "接口协议",
+      "type": "select",
+      "defaultValue": "openai_compat",
+      "options": [
+        { "value": "openai_compat", "label": "OpenAI 兼容视频接口" },
+        { "value": "async_http", "label": "通用异步任务接口" }
+      ]
+    },
+    {
+      "key": "baseUrl",
+      "label": "服务地址",
+      "type": "url",
+      "required": true,
+      "placeholder": "https://video.example.com/v1"
+    },
+    {
+      "key": "apiKey",
+      "label": "API 密钥",
+      "type": "secret",
+      "required": true,
+      "placeholder": "输入密钥（服务端加密封存）"
+    },
+    {
+      "key": "model",
+      "label": "默认模型",
+      "type": "string",
+      "placeholder": "video-gen-1",
+      "defaultValue": "video-gen-1"
+    }
+  ],
+  "tools": ["video_generate", "video_job_status", "video_storyboard"]
+}

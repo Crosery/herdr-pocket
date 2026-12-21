@@ -26,6 +26,8 @@ import {
   type AssistantInlineAction,
   type AssistantInlineAnchor,
   type AssistantItem,
+  type AssistantItemAttachment,
+  type AssistantMediaKind,
   type AssistantOrigin,
   type AssistantOriginChannel,
   type AssistantReachoutChannel,
@@ -126,6 +128,22 @@ export function formatInlineAnchorLabel(
   return deduped || text;
 }
 
+export interface OutboundMediaAttachment {
+  assetId: string;
+  url: string;
+  kind: AssistantMediaKind;
+  mimeType: string;
+  bytes: Uint8Array;
+  size: number;
+  label: string;
+  caption?: string;
+  tags?: string[];
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  pluginId?: string;
+}
+
 export interface OutboundAdapterPayload {
   channel: AssistantReachoutChannel;
   urgency: "normal" | "urgent";
@@ -146,6 +164,7 @@ export interface OutboundAdapterPayload {
   anchors?: AssistantInlineAnchor[];
   collapsibleDetails?: AssistantCollapsibleDetail[];
   actions?: AssistantInlineAction[];
+  media?: OutboundMediaAttachment[];
   notice?: Notice;
 }
 
@@ -197,6 +216,7 @@ export interface ChannelReplyRequest {
   threadId?: string;
   replyToMessageId?: string;
   text: string;
+  media?: OutboundMediaAttachment[];
   originChannel?: AssistantOriginChannel;
   confirmed?: boolean;
   dedupKey?: string;
@@ -1428,9 +1448,16 @@ export class SingleOutboundGateway {
   async sendChannelReply(req: ChannelReplyRequest): Promise<OutboundDispatchResult> {
     const startedAt = this.now();
     const cleanText = sanitizeOutboundProse(req.text);
+    const mediaList = req.media?.length ? req.media : undefined;
+    const effectiveText =
+      cleanText ||
+      (mediaList
+        ? mediaList.map((m) => `[${m.caption || m.label}]`).join(" ")
+        : "");
+    const mediaFingerprint = mediaList ? mediaList.map((m) => m.assetId).join(",") : "";
     const dedupKey =
       req.dedupKey?.trim() ||
-      `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(normalizeFingerprintInput(cleanText))}`;
+      `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(`${normalizeFingerprintInput(effectiveText)}\0${mediaFingerprint}`)}`;
     const incidentKey = dedupKey;
 
     // Defense-in-depth: structural group thread IDs can NEVER be downgraded to "dm" by caller parameters.
@@ -1473,12 +1500,13 @@ export class SingleOutboundGateway {
           incidentKey,
           dedupKey,
           title: `${channelDisplayLabel(req.targetChannel)}回复`,
-          text: cleanText,
-          plainText: cleanText,
+          text: effectiveText,
+          plainText: effectiveText,
           sourceChannel: req.originChannel,
           threadId: req.threadId,
           replyToMessageId: req.replyToMessageId,
           chatType: effectiveChatType,
+          ...(mediaList ? { media: mediaList } : {}),
         });
         if (res.ok) {
           delivered.push(req.targetChannel);
@@ -1493,15 +1521,31 @@ export class SingleOutboundGateway {
       failed.push({ channel: req.targetChannel, error: "adapter_not_configured" });
     }
 
+    const mirroredAttachments: AssistantItemAttachment[] | undefined = mediaList?.map((m) => ({
+      id: m.assetId,
+      kind: m.kind,
+      name: m.label,
+      mime: m.mimeType,
+      size: m.size,
+      url: m.url,
+      ...(m.width ? { width: m.width } : {}),
+      ...(m.height ? { height: m.height } : {}),
+      ...(m.durationSec ? { durationSec: m.durationSec } : {}),
+      ...(m.caption ? { caption: m.caption } : {}),
+      ...(m.tags?.length ? { tags: [...m.tags] } : {}),
+      ...(m.pluginId ? { pluginId: m.pluginId } : {}),
+    }));
+
     const mirroredItem: AssistantItem | undefined =
       delivered.length > 0
         ? {
             id: `mirror_${randomUUID().slice(0, 10)}`,
             ts: this.now(),
             role: "assistant",
-            text: cleanText,
+            text: effectiveText,
             via: "text",
             triageTier: 1,
+            ...(mirroredAttachments?.length ? { attachments: mirroredAttachments } : {}),
             origin: {
               channel: req.targetChannel,
               chatType: effectiveChatType,
