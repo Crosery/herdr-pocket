@@ -755,8 +755,10 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
             ackRadius: number;
             handleRadius: number;
             replyRadius: number;
+            firstActionTopDeltaY: number;
             sameRowDeltaY: number;
             centerAlignDeltaY: number;
+            actionRowDisplay: string;
             ackHasIcon: boolean;
             handleHasIcon: boolean;
             replyHasIcon: boolean;
@@ -816,6 +818,7 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
               (el) => el.getAttribute('title') || '',
             );
 
+            const actionRow = bar?.querySelector('[data-testid="inline-prose-actions"]');
             return {
               pageBg: getComputedStyle(rootPane).backgroundColor,
               primaryBg: getComputedStyle(ack).backgroundColor,
@@ -823,8 +826,10 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
               ackRadius: parseFloat(getComputedStyle(ack).borderTopLeftRadius),
               handleRadius: parseFloat(getComputedStyle(handle).borderTopLeftRadius),
               replyRadius: parseFloat(getComputedStyle(reply).borderTopLeftRadius),
+              firstActionTopDeltaY: Math.abs(fr.top - ar.top),
               sameRowDeltaY: Math.max(Math.abs(fr.top - ar.top), Math.abs(fr.top - hr.top)),
               centerAlignDeltaY: Math.max(Math.abs(foldMidY - ackMidY), Math.abs(foldMidY - handleMidY)),
+              actionRowDisplay: actionRow ? getComputedStyle(actionRow).display : '',
               ackHasIcon: ack.querySelector('svg') !== null,
               handleHasIcon: handle.querySelector('svg') !== null,
               replyHasIcon: reply.querySelector('svg') !== null,
@@ -846,6 +851,15 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
           assert.ok(barAudit.ackRadius >= 12, `[${tag}] ack pill borderRadius must be >= 12px (got ${barAudit.ackRadius})`);
           assert.ok(barAudit.handleRadius >= 12, `[${tag}] open_agent pill borderRadius must be >= 12px (got ${barAudit.handleRadius})`);
           assert.ok(barAudit.replyRadius >= 12, `[${tag}] reply pill borderRadius must be >= 12px (got ${barAudit.replyRadius})`);
+          assert.equal(
+            barAudit.actionRowDisplay,
+            "contents",
+            `[${tag}] .asst-inline-controls-bar > .asst-inline-action-row must use display: contents so narrow widths wrap per-pill instead of kicking the entire action group to line 2`,
+          );
+          assert.ok(
+            barAudit.firstActionTopDeltaY <= 4,
+            `[${tag}] P1-5: fold pill & first action pill must share row 1 even in 360px sidebar (deltaY=${barAudit.firstActionTopDeltaY})`,
+          );
           if (vp.expectSingleRow) {
             assert.ok(barAudit.sameRowDeltaY <= 4, `[${tag}] fold pill & action pills must share one horizontal row (deltaY=${barAudit.sameRowDeltaY})`);
             assert.ok(barAudit.centerAlignDeltaY <= 2.5, `[${tag}] fold pill & action pills must share center baseline (delta=${barAudit.centerAlignDeltaY})`);
@@ -1130,6 +1144,7 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
       assert.deepEqual(browser.consoleErrors, [], `unexpected console errors: ${browser.consoleErrors.join(" | ")}`);
     } finally {
       await browser?.close();
+      (vite?.httpServer as { closeAllConnections?: () => void } | null)?.closeAllConnections?.();
       await vite?.close();
       try {
         fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: RM_MAX_RETRIES, retryDelay: RM_RETRY_DELAY_MS });

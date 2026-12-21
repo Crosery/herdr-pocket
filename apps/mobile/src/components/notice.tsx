@@ -186,7 +186,15 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
   return (
     <View
       testID="mobile-inline-controls-bar"
-      style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 2 }}
+      style={{
+        alignSelf: "stretch",
+        maxWidth: "100%",
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 8,
+        paddingTop: 2,
+      }}
     >
       {detailCount > 0 ? (
         <Pressable
@@ -226,55 +234,48 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
         </Pressable>
       ) : null}
 
-      {actions.length > 0 ? (
-        <View
-          testID="mobile-inline-actions"
-          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}
-        >
-          {actions.map((act) => {
-            const isNav = act.kind === "open_agent" || act.kind === "open_task";
-            const isConfirm = act.kind === "ack" || act.kind === "confirm_action";
-            const isReply = act.kind === "reply_channel";
-            const fgColor = act.primary ? p.accentText : p.ink;
-            return (
-              <Pressable
-                key={act.id}
-                testID={`mobile-inline-action-${act.kind}`}
-                accessibilityRole="button"
-                hitSlop={CAPSULE_HIT_SLOP}
-                disabled={act.kind === "ack" && acking}
-                onPress={() => onAction(act)}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  minHeight: 32,
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: radius.pill,
-                  backgroundColor: act.primary
-                    ? pressed
-                      ? p.accentPressed
-                      : p.accentContainer
-                    : pressed
-                      ? p.surface3
-                      : p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: act.primary ? p.accentBorder : p.divider,
-                  opacity: act.kind === "ack" && acking ? 0.56 : 1,
-                })}
-              >
-                {isConfirm ? <MaterialCommunityIcons name="check" size={13} color={fgColor} /> : null}
-                {isReply ? <MaterialCommunityIcons name="reply" size={13} color={fgColor} /> : null}
-                <Text style={{ color: fgColor, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-                  {sanitizeMobileInlineText(act.label)}
-                </Text>
-                {isNav ? <MaterialCommunityIcons name="arrow-top-right" size={13} color={fgColor} /> : null}
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
+      {actions.map((act) => {
+        const isNav = act.kind === "open_agent" || act.kind === "open_task";
+        const isConfirm = act.kind === "ack" || act.kind === "confirm_action";
+        const isReply = act.kind === "reply_channel";
+        const fgColor = act.primary ? p.accentText : p.ink;
+        return (
+          <Pressable
+            key={act.id}
+            testID={`mobile-inline-action-${act.kind}`}
+            accessibilityRole="button"
+            hitSlop={CAPSULE_HIT_SLOP}
+            disabled={act.kind === "ack" && acking}
+            onPress={() => onAction(act)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              minHeight: 32,
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: radius.pill,
+              backgroundColor: act.primary
+                ? pressed
+                  ? p.accentPressed
+                  : p.accentContainer
+                : pressed
+                  ? p.surface3
+                  : p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: act.primary ? p.accentBorder : p.divider,
+              opacity: act.kind === "ack" && acking ? 0.56 : 1,
+            })}
+          >
+            {isConfirm ? <MaterialCommunityIcons name="check" size={13} color={fgColor} /> : null}
+            {isReply ? <MaterialCommunityIcons name="reply" size={13} color={fgColor} /> : null}
+            <Text style={{ color: fgColor, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {sanitizeMobileInlineText(act.label)}
+            </Text>
+            {isNav ? <MaterialCommunityIcons name="arrow-top-right" size={13} color={fgColor} /> : null}
+          </Pressable>
+        );
+      })}
     </View>
   );
 });

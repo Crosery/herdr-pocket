@@ -278,19 +278,27 @@ describe("P0 Track 14 Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineE
       });
       assert.equal(stickyOrAbs.length, 0, `dark=${dark}: rendered notice must never use sticky/absolute positioning`);
 
-      // Unified horizontal controls bar with gap >= 8
+      // Unified horizontal controls bar with gap >= 8, stretch width, and DIRECT action children (P1-5: no indivisible action wrapper kicking whole group to line 2)
       const controlsBar = findNodes(tree, (n) => n.props.testID === "mobile-inline-controls-bar")[0];
       assert.ok(controlsBar, `dark=${dark}: missing mobile-inline-controls-bar`);
       const barStyle = flattenStyle(controlsBar.props.style);
       assert.equal(barStyle.flexDirection, "row");
+      assert.equal(barStyle.alignSelf, "stretch");
+      assert.equal(barStyle.maxWidth, "100%");
       assert.ok(Number(barStyle.gap) >= 8, `dark=${dark}: controls bar gap must be >= 8 (got ${barStyle.gap})`);
 
-      const foldBtn = findNodes([controlsBar], (n) => n.props.testID === "mobile-inline-fold-toggle")[0];
-      const ackBtn = findNodes([controlsBar], (n) => n.props.testID === "mobile-inline-action-ack")[0];
-      const handleBtn = findNodes([controlsBar], (n) => n.props.testID === "mobile-inline-action-open_agent")[0];
-      const replyBtn = findNodes([controlsBar], (n) => n.props.testID === "mobile-inline-action-reply_channel")[0];
+      const directChildren = controlsBar.children.filter(
+        (c): c is RenderedNode => typeof c === "object" && c !== null,
+      );
+      const foldBtn = directChildren.find((n) => n.props.testID === "mobile-inline-fold-toggle");
+      const ackBtn = directChildren.find((n) => n.props.testID === "mobile-inline-action-ack");
+      const handleBtn = directChildren.find((n) => n.props.testID === "mobile-inline-action-open_agent");
+      const replyBtn = directChildren.find((n) => n.props.testID === "mobile-inline-action-reply_channel");
       const anchorChip = findNodes(tree, (n) => n.props.testID === "mobile-inline-anchor-a-mon")[0];
-      assert.ok(foldBtn && ackBtn && handleBtn && replyBtn && anchorChip);
+      assert.ok(
+        foldBtn && ackBtn && handleBtn && replyBtn && anchorChip,
+        `dark=${dark}: P1-5 fold toggle and every action Pressable must be direct children of mobile-inline-controls-bar`,
+      );
 
       // Touch targets >= 32 + hitSlop + capsule borderRadius >= 12 on EVERY capsule button
       for (const [label, btn] of [
