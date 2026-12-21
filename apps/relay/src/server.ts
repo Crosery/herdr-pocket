@@ -553,7 +553,7 @@ export class Relay {
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
-      configuredEffort: this.eff.targets[0]?.reasoningEffort ?? this.eff.fallbackTargets?.[0]?.reasoningEffort,
+      configuredEffort: this.primaryConfiguredEffort(),
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
       confirm: opts.assistantConfirm,
@@ -745,6 +745,12 @@ export class Relay {
     });
   }
 
+  /** Primary configured reasoning effort following the active primary target (never leaking fallback effort onto an unconfigured primary). */
+  private primaryConfiguredEffort(): string | undefined {
+    const primary = this.eff.targets[0] ?? this.eff.fallbackTargets?.[0];
+    return primary?.reasoningEffort ?? primary?.effort;
+  }
+
   /** The model client for what is in force (tests inject their own). */
   private buildLlm(): Llm | undefined {
     if (this.opts.llm) return this.opts.llm;
@@ -847,7 +853,7 @@ export class Relay {
       subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors,
       model: this.opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
-      configuredEffort: this.eff.targets[0]?.reasoningEffort ?? this.eff.fallbackTargets?.[0]?.reasoningEffort,
+      configuredEffort: this.primaryConfiguredEffort(),
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
     });

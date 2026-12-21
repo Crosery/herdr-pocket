@@ -230,16 +230,56 @@ let warmSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightLoadController: AbortController | null = null;
 let lastObservedServer: string | null = useSettings.getState().server;
 
+function clearStaleStreamingItems(items: AssistantItem[]): AssistantItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.role === "assistant" && (it.streaming === true || it.thinkingStreaming === true)) {
+      changed = true;
+      return { ...it, streaming: false, thinkingStreaming: false };
+    }
+    return it;
+  });
+  return changed ? next : items;
+}
+
 function syncAssistantLinkPriority(): void {
   const s = useAssistant.getState();
-  const hasStreaming = s.items.some(
-    (it) => it.role === "assistant" && (it.streaming === true || it.thinkingStreaming === true),
+  const tail = s.items.length > 0 ? s.items[s.items.length - 1] : undefined;
+  const tailStreaming =
+    tail?.role === "assistant" && (tail.streaming === true || tail.thinkingStreaming === true);
+  // Bind streaming priority strictly to an active tail turn so historical/orphaned items can never lock priority.
+  const hasStreaming = Boolean(
+    tailStreaming && (s.busy || pendingOptimisticSends.size > 0 || serverBusy || optimisticBusyLatch !== null),
   );
   mobileLinkPriority.setAssistantActivity({
     pendingSendCount: pendingOptimisticSends.size,
     busy: s.busy,
     streaming: hasStreaming,
   });
+}
+
+/**
+ * Called by `relay.ts` when the WebSocket drops or reconnects so a dropped terminal frame
+ * can never leave stale `streaming: true` or `serverBusy` locking out background link recovery.
+ */
+export function onAssistantSocketDisconnected(): void {
+  const activeServer = useSettings.getState().server;
+  const hasPendingSend = hasActiveUnreconciledSend(activeServer, threadResetEpoch);
+  serverBusy = false;
+  serverBusyLabel = null;
+  serverBusyMutationSeq = ++liveMutationSeq;
+  if (!hasPendingSend) {
+    optimisticBusyLatch = null;
+  }
+  useAssistant.setState((prev) => {
+    const nextItems = hasPendingSend ? prev.items : clearStaleStreamingItems(prev.items);
+    const effective = computeEffectiveBusyState(activeServer, threadResetEpoch, prev.ready);
+    if (nextItems === prev.items && effective.busy === prev.busy && effective.busyLabel === prev.busyLabel) {
+      return prev;
+    }
+    return { items: nextItems, ...effective };
+  });
+  syncAssistantLinkPriority();
 }
 
 useAssistant.subscribe(() => {
@@ -982,11 +1022,18 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       serverBusy = f.busy;
       serverBusyLabel = f.busy ? (f.label ?? null) : null;
       serverBusyMutationSeq = ++liveMutationSeq;
-      if (f.busy || !hasActiveUnreconciledSend(activeServer, threadResetEpoch)) {
+      const hasPending = hasActiveUnreconciledSend(activeServer, threadResetEpoch);
+      if (f.busy || !hasPending) {
         optimisticBusyLatch = null;
       }
       const effective = computeEffectiveBusyState(activeServer, threadResetEpoch);
-      useAssistant.setState(effective);
+      useAssistant.setState((prev) => {
+        const nextItems = !f.busy && !hasPending ? clearStaleStreamingItems(prev.items) : prev.items;
+        if (nextItems === prev.items && effective.busy === prev.busy && effective.busyLabel === prev.busyLabel) {
+          return prev;
+        }
+        return { items: nextItems, ...effective };
+      });
       return true;
     }
     case "assistant_workspace":
@@ -1274,7 +1321,12 @@ export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boole
   serverBusy = false;
   serverBusyLabel = null;
   serverBusyMutationSeq = ++liveMutationSeq;
-  useAssistant.setState({ busy: false, busyLabel: null });
+  useAssistant.setState((prev) => ({
+    items: clearStaleStreamingItems(prev.items),
+    busy: false,
+    busyLabel: null,
+  }));
+  syncAssistantLinkPriority();
   if (isMockServer(server)) {
     return mockAssistant.stop();
   }

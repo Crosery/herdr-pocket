@@ -78,7 +78,8 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
   };
 
   const ping = () => {
-    if (!cfg.sendPing() || pongTimer !== null) return;
+    if (pongTimer !== null) return;
+    if (!cfg.sendPing()) return;
     pongTimer = setTimer(() => {
       pongTimer = null;
       missedPongs += 1;
@@ -92,9 +93,11 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
   };
 
   const probeFast = (waitMs: number) => {
+    const hadInFlightProbe = pongTimer !== null;
     clearPending();
     missedPongs = 0;
-    if (!cfg.sendPing()) {
+    // Reuse an already in-flight ping by tightening its deadline instead of emitting a duplicate ping frame.
+    if (!hadInFlightProbe && !cfg.sendPing()) {
       cfg.onDead();
       return;
     }

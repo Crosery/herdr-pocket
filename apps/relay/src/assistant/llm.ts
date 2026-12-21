@@ -7,7 +7,12 @@
  *   - ollama: Ollama native chat (/api/chat, NDJSON)
  * No SDK: the relay keeps its runtime dependency list at `ws` + `qrcode` only.
  */
-import { isNonReasoningModelName, type ModelAuth, type ModelProtocol } from "@herdr-pocket/protocol";
+import {
+  isNonReasoningModelName,
+  resolveHttpModelThinkingLevels,
+  type ModelAuth,
+  type ModelProtocol,
+} from "@herdr-pocket/protocol";
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
 
 export type ContentBlock =
@@ -36,6 +41,8 @@ export interface LlmRequest {
   toolChoice?: "auto" | "none";
   /** Optional single-turn downward reasoning effort convergence for lightweight turns (preserves KV cache). */
   reasoningEffortOverride?: string;
+  /** True when the turn matched the fail-closed lightweight classifier, letting each target pick its SSOT lowest safe effort. */
+  adaptiveLightweightEffort?: boolean;
   maxTokens?: number;
   signal?: AbortSignal;
   /** When true (after context handoff), stateful ACP bridges bypass session resume and open a fresh session. */
@@ -163,7 +170,7 @@ const GEMINI_THINKING_LEVELS: Readonly<Record<string, string>> = {
 };
 
 const OPENAI_NATIVE_MODEL_LEAF_RE = /^(?:gpt-|o[134](?:$|-)|(?:.*-)?codex)/i;
-const OPENAI_O_SERIES_LEAF_RE = /^o[134](?:$|[-_.@])/i;
+const OPENAI_EXPLICIT_MINIMAL_LEAF_RE = /^gpt-5(?:-(?:mini|nano|chat))?(?:$|-\d{4}-\d{2}-\d{2}$)/i;
 const OPENAI_XHIGH_CAPABLE_LEAF_RE = /^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex)(?:$|[-_.@])/i;
 /** Claude 4.7+ / 5.x native models use adaptive thinking (`thinking: { type: "adaptive" }` + `output_config.effort`, no `budget_tokens`). */
 const ANTHROPIC_ADAPTIVE_LEAF_RE = /^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i;
@@ -186,6 +193,34 @@ const WIRE_EFFORT_RANK: Readonly<Record<string, number>> = {
   max: 6,
   ultra: 7,
 };
+
+const EFFORT_UNSUPPORTED_HTTP_STATUS_RE = /\bHTTP\s+(?:400|422)\b/i;
+const EFFORT_UNSUPPORTED_DETAIL_RE =
+  /\b(?:reasoning_effort|reasoning\.effort|thinking_?level|thinking_?budget|thinkingConfig|output_config|unsupported_value|invalid_value)\b|(?:reasoning|effort|thinking)[^\n]{0,48}(?:invalid|unsupported|not\s+supported|must\s+be|unknown|one\s+of|does\s+not\s+support)/i;
+
+/**
+ * Resolves the lowest safe lightweight reasoning effort accepted by `(protocol, model)`
+ * against the shared `modelsMeta.ts` SSOT (`resolveHttpModelThinkingLevels`):
+ * - OpenAI / OpenAI Responses / custom gateways default to `"low"` (matching `gpt-6.1-terra`,
+ *   `gpt-5.4`, `gpt-5.2`, `o3`, `codex`, `deepseek-*`, `qwen3`, `glm-*`, `kimi-*`, `mimo-*`, `grok-*`);
+ *   `"minimal"` is emitted only for models explicitly declaring `"minimal"` support
+ *   (`gemini-2.5-*`, `gemini-3*-flash`, `gpt-oss-*-minimal`, or exact `gpt-5` / `gpt-5-mini` / `gpt-5-nano`).
+ * - Anthropic & Ollama always use `"low"` so wire payload and telemetry `effectiveEffort` match 1:1.
+ */
+export function resolveProtocolLightweightEffort(protocol: Protocol, model: string): "minimal" | "low" {
+  const leaf = modelLeafLower(model);
+  if (protocol === "anthropic" || protocol === "ollama") {
+    return "low";
+  }
+  const ssotLevels = resolveHttpModelThinkingLevels({ modelId: model, protocol });
+  if (protocol === "gemini") {
+    return ssotLevels.includes("minimal") ? "minimal" : "low";
+  }
+  if (ssotLevels.includes("minimal") || OPENAI_EXPLICIT_MINIMAL_LEAF_RE.test(leaf)) {
+    return "minimal";
+  }
+  return "low";
+}
 
 function modelLeafLower(model: string): string {
   const clean = model.trim().replace(/^custom-local:/i, "");
@@ -213,18 +248,22 @@ export function resolveWireReasoningEffort(t: Pick<LlmTarget, "model" | "reasoni
 export function resolveEffectiveWireReasoningEffort(
   t: Pick<LlmTarget, "model" | "protocol" | "reasoningEffort" | "effort">,
   override?: string,
+  adaptiveLightweight?: boolean,
 ): { configuredEffort?: string; effectiveEffort?: string } {
   const configured = resolveWireReasoningEffort(t);
   if (!configured) return {};
-  const rawOverride = (override ?? "").trim().toLowerCase();
+  const requestedOverride = (override ?? "").trim().toLowerCase();
+  const targetOverride = adaptiveLightweight
+    ? resolveProtocolLightweightEffort(t.protocol, t.model)
+    : requestedOverride;
   let chosen = configured;
   if (
-    rawOverride &&
-    VALID_WIRE_EFFORT_VALUES.has(rawOverride) &&
+    targetOverride &&
+    VALID_WIRE_EFFORT_VALUES.has(targetOverride) &&
     HIGH_REASONING_EFFORT_TIERS.has(configured) &&
-    (WIRE_EFFORT_RANK[rawOverride] ?? 99) < (WIRE_EFFORT_RANK[configured] ?? 0)
+    (WIRE_EFFORT_RANK[targetOverride] ?? 99) < (WIRE_EFFORT_RANK[configured] ?? 0)
   ) {
-    chosen = rawOverride;
+    chosen = targetOverride;
   }
   return {
     configuredEffort: configured,
@@ -235,12 +274,14 @@ export function resolveEffectiveWireReasoningEffort(
 function normalizeProtocolWireEffort(protocol: Protocol, model: string, effort: string): string {
   const leaf = modelLeafLower(model);
   if (protocol === "openai" || protocol === "openai-responses") {
-    return normalizeOpenAiWireEffort(effort, model);
+    return normalizeOpenAiWireEffort(effort, model, protocol);
   }
   if (protocol === "anthropic") {
-    if (effort === "minimal" && ANTHROPIC_ADAPTIVE_LEAF_RE.test(leaf)) {
-      return "low";
-    }
+    // Anthropic wire API has no "minimal" effort tier (`output_config.effort` starts at `"low"`),
+    // so normalizing `"minimal"` -> `"low"` keeps wire payload and `effectiveEffort` telemetry 1:1.
+    if (effort === "minimal") return "low";
+    if (effort === "ultra") return "max";
+    if (effort === "xhigh" && !ANTHROPIC_XHIGH_CAPABLE_LEAF_RE.test(leaf)) return "max";
     return effort;
   }
   if (protocol === "gemini") {
@@ -256,10 +297,10 @@ function normalizeProtocolWireEffort(protocol: Protocol, model: string, effort: 
   return effort;
 }
 
-function normalizeOpenAiWireEffort(effort: string, model: string): string {
+function normalizeOpenAiWireEffort(effort: string, model: string, protocol: Protocol = "openai"): string {
   if (effort === "off") return "none";
   const leaf = modelLeafLower(model);
-  if (effort === "minimal" && OPENAI_O_SERIES_LEAF_RE.test(leaf)) {
+  if (effort === "minimal" && resolveProtocolLightweightEffort(protocol, model) !== "minimal") {
     return "low";
   }
   if (OPENAI_NATIVE_MODEL_LEAF_RE.test(leaf)) {
@@ -412,7 +453,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
       try {
         let r: LlmResult;
         try {
-          r = await once(t, cfg, req);
+          r = await onceWithEffortFallback(t, cfg, req, label);
         } catch (firstErr) {
           const firstMsg = (firstErr as Error).message ?? "";
           if (
@@ -422,7 +463,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
             VISION_UNSUPPORTED_DETAIL_RE.test(firstMsg)
           ) {
             cfg.log?.(`${label} rejected image blocks; retrying text-only`);
-            r = await once(t, cfg, { ...req, messages: stripImageBlocks(req.messages) });
+            r = await onceWithEffortFallback(t, cfg, { ...req, messages: stripImageBlocks(req.messages) }, label);
           } else {
             throw firstErr;
           }
@@ -785,6 +826,64 @@ interface Stream {
   started(): void;
 }
 
+/**
+ * Calls `once()` and, if an adaptive effort override triggers HTTP 400/422 unsupported-value
+ * from a strict upstream/custom gateway, retries cleanly (`minimal -> low`, or drops override
+ * back to the user's configured effort) without ever failing the user's turn.
+ */
+async function onceWithEffortFallback(
+  t: LlmTarget,
+  cfg: LlmConfig,
+  req: LlmRequest,
+  label: string,
+): Promise<LlmResult> {
+  const hasOverride = Boolean(req.reasoningEffortOverride || req.adaptiveLightweightEffort);
+  try {
+    return await once(t, cfg, req);
+  } catch (err) {
+    if (req.signal?.aborted || !hasOverride) throw err;
+    const msg = (err as Error).message ?? "";
+    if (!EFFORT_UNSUPPORTED_HTTP_STATUS_RE.test(msg) || !EFFORT_UNSUPPORTED_DETAIL_RE.test(msg)) {
+      throw err;
+    }
+    const attempted = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride, req.adaptiveLightweightEffort);
+    if (attempted.effectiveEffort === "minimal") {
+      cfg.log?.(`${label} rejected effort=minimal (HTTP 400/422); retrying with effort=low`);
+      try {
+        return await once(t, cfg, {
+          ...req,
+          adaptiveLightweightEffort: false,
+          reasoningEffortOverride: "low",
+        });
+      } catch (retryErr) {
+        const retryMsg = (retryErr as Error).message ?? "";
+        if (
+          req.signal?.aborted ||
+          !EFFORT_UNSUPPORTED_HTTP_STATUS_RE.test(retryMsg) ||
+          !EFFORT_UNSUPPORTED_DETAIL_RE.test(retryMsg)
+        ) {
+          throw retryErr;
+        }
+        cfg.log?.(`${label} rejected effort=low (HTTP 400/422); retrying with configured effort`);
+        return once(t, cfg, {
+          ...req,
+          adaptiveLightweightEffort: false,
+          reasoningEffortOverride: undefined,
+        });
+      }
+    }
+    if (attempted.effectiveEffort !== attempted.configuredEffort) {
+      cfg.log?.(`${label} rejected converged effort=${attempted.effectiveEffort} (HTTP 400/422); retrying with configured effort`);
+      return once(t, cfg, {
+        ...req,
+        adaptiveLightweightEffort: false,
+        reasoningEffortOverride: undefined,
+      });
+    }
+    throw err;
+  }
+}
+
 async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmResult> {
   const ac = new AbortController();
   const onAbort = () => ac.abort();
@@ -856,7 +955,11 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
       });
     } else {
       const isMimo = base.includes("xiaomimimo.com") || t.provider === "mimo";
-      const { effectiveEffort: explicitEffort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+      const { effectiveEffort: explicitEffort } = resolveEffectiveWireReasoningEffort(
+        t,
+        req.reasoningEffortOverride,
+        req.adaptiveLightweightEffort,
+      );
       const autoExtra = isMimo
         ? req.tools.length === 0 || req.toolChoice === "none"
           ? !explicitEffort && (!t.extraBody || t.extraBody.thinking === undefined)
@@ -901,7 +1004,11 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
       (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && allowToolUse && b.name.trim()),
     );
     if (!usable) throw new LlmError(r.stopReason === "max_tokens" ? `${label}: empty answer (hit max_tokens)` : `${label}: empty answer`);
-    const resolvedEffort = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+    const resolvedEffort = resolveEffectiveWireReasoningEffort(
+      t,
+      req.reasoningEffortOverride,
+      req.adaptiveLightweightEffort,
+    );
     return {
       ...r,
       ...(resolvedEffort.configuredEffort ? { configuredEffort: resolvedEffort.configuredEffort } : {}),
@@ -1009,7 +1116,11 @@ function toAnthropicContent(content: string | ContentBlock[]): string | Array<Re
 
 function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const requestedMaxTokens = req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS;
-  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
+    t,
+    req.reasoningEffortOverride,
+    req.adaptiveLightweightEffort,
+  );
   let maxTokens = requestedMaxTokens;
   let thinkingFields: Record<string, unknown> | undefined;
 
@@ -1181,7 +1292,11 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
 // ---------------------------------------------------------------------------
 
 function openaiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
+    t,
+    req.reasoningEffortOverride,
+    req.adaptiveLightweightEffort,
+  );
   return {
     model: t.model,
     stream: true,
@@ -1340,7 +1455,11 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
+    t,
+    req.reasoningEffortOverride,
+    req.adaptiveLightweightEffort,
+  );
   return {
     model: t.model,
     stream: true,
@@ -1479,7 +1598,11 @@ function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
   };
-  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
+    t,
+    req.reasoningEffortOverride,
+    req.adaptiveLightweightEffort,
+  );
   if (effort) {
     if (effort === "off" || effort === "none") {
       generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -1590,7 +1713,11 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(t, req.reasoningEffortOverride);
+  const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
+    t,
+    req.reasoningEffortOverride,
+    req.adaptiveLightweightEffort,
+  );
   const thinkField =
     effort === "off" || effort === "none"
       ? { think: false }

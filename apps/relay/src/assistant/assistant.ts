@@ -4418,8 +4418,14 @@ export class Assistant {
         ...(goalId ? { goalId } : {}),
         imageCount,
         toolChoice: override?.toolChoice ?? "auto",
-        ...(effortDecision?.reasoningEffortOverride
-          ? { adaptiveEffortOverride: effortDecision.reasoningEffortOverride, adaptiveEffortReason: effortDecision.reason }
+        ...(effortDecision?.isLightweight
+          ? {
+              adaptiveLightweight: true,
+              ...(effortDecision.reasoningEffortOverride
+                ? { adaptiveEffortOverride: effortDecision.reasoningEffortOverride }
+                : {}),
+              adaptiveEffortReason: effortDecision.reason,
+            }
           : {}),
         ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
       });
@@ -4430,6 +4436,7 @@ export class Assistant {
             messages: compacted,
             tools: resolveCurrentTools(),
             toolChoice: override?.toolChoice,
+            ...(effortDecision?.isLightweight ? { adaptiveLightweightEffort: true } : {}),
             ...(effortDecision?.reasoningEffortOverride
               ? { reasoningEffortOverride: effortDecision.reasoningEffortOverride }
               : {}),

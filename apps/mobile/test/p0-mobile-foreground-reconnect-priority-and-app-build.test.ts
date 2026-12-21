@@ -1,10 +1,12 @@
 /**
  * Permanent regression & high-load chaos tests for Mobile Track B:
- * 1. Immediate foreground AppState -> "active" fast liveness probe & millisecond reconnect.
- * 2. High-frequency foreground/background flapping anti-storm guard (zero timer leaks).
- * 3. Weak-network priority isolation: deferring host.metrics / direct.offer / webrtc.offer
- *    during foreground recovery and active assistant sends/streaming.
- * 4. hello.appBuild resolution & wire transmission (iOS CFBundleVersion / Android versionCode / graceful fallback).
+ * 1. Immediate foreground AppState -> "active" fast liveness probe & millisecond reconnect (including pre-welcome OPEN sockets).
+ * 2. Zero double-ping when heartbeat probe is already in flight (`netResilience.ts`).
+ * 3. High-frequency foreground/background flapping anti-storm guard (zero timer leaks).
+ * 4. Weak-network priority isolation: deferring background host.metrics / direct.offer / webrtc.offer,
+ *    while letting user-opened interactive HostMetricsSheet pass immediately, deducting elapsed wait from timeoutMs,
+ *    and clearing stale streaming/busy flags on stopAssistantTurn / disconnect (zero permanent lockup).
+ * 5. hello.appBuild resolution with strict per-platform isolation (zero iOS buildNumber leak on web).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -98,7 +100,38 @@ function createVirtualClock(startMs = 10_000) {
   };
 }
 
-describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & priority isolation", () => {
+describe("Track B: Mobile foreground instant reconnect, no double-ping, anti-storm flapping & priority isolation", () => {
+  test("P1-2: ping() never sends duplicate ping while in-flight, and probeFast() tightens an in-flight probe without double-pinging", () => {
+    const clock = createVirtualClock();
+    let pings = 0;
+    let dead = 0;
+    const hb = createMobileHeartbeatPolicy({
+      pongWaitMs: 9_000,
+      maxMissedPongs: 2,
+      sendPing: () => {
+        pings += 1;
+        return true;
+      },
+      onDead: () => {
+        dead += 1;
+      },
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+
+    // Repeated ping() calls while a probe is already in flight MUST send strictly 1 ping frame!
+    hb.ping();
+    hb.ping();
+    hb.ping();
+    assert.equal(pings, 1, "in-flight ping() must never emit duplicate ping frames");
+
+    // Calling probeFast() while a slow 9s probe is already in flight tightens deadline to 1.5s without re-pinging
+    hb.probeFast(FOREGROUND_RESUME_PROBE_TIMEOUT_MS);
+    assert.equal(pings, 1, "probeFast() must reuse already in-flight ping instead of double-pinging");
+    clock.advanceBy(FOREGROUND_RESUME_PROBE_TIMEOUT_MS);
+    assert.equal(dead, 1, "tightened probeFast deadline must fire onDead at 1.5s");
+  });
+
   test("AppState -> active triggers fast 1.5s liveness probe on OPEN sockets and 0ms reconnect on CLOSED/stale-CONNECTING sockets", () => {
     const clock = createVirtualClock();
     const priority = createMobileLinkPriorityController({
@@ -123,7 +156,6 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
       clearTimeoutFn: clock.clearTimeoutFn,
     });
 
-    // 1. Healthy socket returns from background -> probe_fast fires -> inbound pong cancels probe in 60ms -> 0 disconnects!
     priority.onSocketConnecting();
     priority.onSocketOpen();
     priority.onSocketWelcome();
@@ -133,7 +165,6 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
     assert.equal(priority.onAppStateChange("background", SOCKET_READY_STATE.OPEN).kind, "suspend");
     const openResume = priority.onAppStateChange("active", SOCKET_READY_STATE.OPEN);
     assert.deepEqual(openResume, { kind: "probe_fast", timeoutMs: FOREGROUND_RESUME_PROBE_TIMEOUT_MS });
-    assert.equal(openResume.kind, "probe_fast");
     assert.equal(priority.getSnapshot().recoveryPhase, "probing");
     assert.equal(priority.shouldDeferBackgroundProbe("direct"), true);
     assert.equal(priority.shouldDeferRpcMethod("host.metrics"), true);
@@ -151,7 +182,7 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
     assert.equal(priority.getSnapshot().recoveryPhase, "ready");
     assert.equal(priority.shouldDeferBackgroundProbe("direct"), false);
 
-    // 2. Half-open silent dead cellular socket returns from background -> detected in 1.5s (not 18s!)
+    // Half-open silent dead cellular socket returns from background -> detected in 1.5s (not 18s!)
     priority.onAppStateChange("background", SOCKET_READY_STATE.OPEN);
     const deadResume = priority.onAppStateChange("active", SOCKET_READY_STATE.OPEN);
     assert.equal(deadResume.kind, "probe_fast");
@@ -159,20 +190,18 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
     clock.advanceBy(FOREGROUND_RESUME_PROBE_TIMEOUT_MS - 1);
     assert.equal(deadEvents, 0);
     clock.advanceBy(1);
-    assert.equal(deadEvents, 1, "silent half-open socket must trigger immediate reconnect at 1.5s deadline");
+    assert.equal(deadEvents, 1);
 
-    // 3. Socket already CLOSED on resume -> 0ms reconnect_now!
+    // Socket already CLOSED on resume -> 0ms reconnect_now!
     clock.advanceBy(FOREGROUND_RECONNECT_COOLDOWN_MS);
     priority.onAppStateChange("background", SOCKET_READY_STATE.CLOSED);
-    const closedResume = priority.onAppStateChange("active", SOCKET_READY_STATE.CLOSED);
-    assert.equal(closedResume.kind, "reconnect_now");
+    assert.equal(priority.onAppStateChange("active", SOCKET_READY_STATE.CLOSED).kind, "reconnect_now");
 
-    // 4. Socket stuck in pre-background CONNECTING handshake -> stale epoch detected deterministically -> reconnect_now!
+    // Socket stuck in pre-background CONNECTING handshake -> stale epoch detected deterministically -> reconnect_now!
     clock.advanceBy(FOREGROUND_RECONNECT_COOLDOWN_MS);
     priority.onSocketConnecting();
     priority.onAppStateChange("background", SOCKET_READY_STATE.CONNECTING);
-    const staleConnectingResume = priority.onAppStateChange("active", SOCKET_READY_STATE.CONNECTING);
-    assert.equal(staleConnectingResume.kind, "reconnect_now");
+    assert.equal(priority.onAppStateChange("active", SOCKET_READY_STATE.CONNECTING).kind, "reconnect_now");
 
     priority.dispose();
     assert.equal(clock.activeTimerCount(), 0);
@@ -197,30 +226,25 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
       if (act.kind === "reconnect_now") immediateReconnects += 1;
       else if (act.kind === "defer_reconnect") deferredReconnects += 1;
 
-      // Duplicate active notification while socket is OPEN must be cleanly ignored
       const dupOpen = priority.onAppStateChange("active", SOCKET_READY_STATE.OPEN);
       if (dupOpen.kind === "ignore") ignoredOpenDuplicates += 1;
-      // Duplicate active notification while socket is still CLOSED within cooldown stays deferred (0 storm)
       const dupClosed = priority.onAppStateChange("active", SOCKET_READY_STATE.CLOSED);
       assert.equal(dupClosed.kind, "defer_reconnect");
       clock.advanceBy(20);
     }
 
-    // 200 cycles × 40ms = 8,000ms total; with 400ms cooldown floor, immediate reconnects stay bounded (<= 22, never 200!)
     assert.equal(ignoredOpenDuplicates, 200);
     assert.ok(immediateReconnects >= 15 && immediateReconnects <= 25, `expected bounded reconnects, got ${immediateReconnects}`);
-    assert.ok(deferredReconnects >= 170, `expected anti-storm deferral on rapid flaps, got ${deferredReconnects}`);
+    assert.ok(deferredReconnects >= 170);
 
-    // Once a replacement socket opens cleanly, a subsequent real drop recovers immediately at 0ms
     priority.onSocketOpen();
-    const afterOpenDrop = priority.onAppStateChange("active", SOCKET_READY_STATE.CLOSED);
-    assert.equal(afterOpenDrop.kind, "reconnect_now");
+    assert.equal(priority.onAppStateChange("active", SOCKET_READY_STATE.CLOSED).kind, "reconnect_now");
 
     priority.dispose();
-    assert.equal(clock.activeTimerCount(), 0, "dispose must clear every scheduled timer");
+    assert.equal(clock.activeTimerCount(), 0);
   });
 
-  test("defers host.metrics & direct/WebRTC probes while assistant sends/streams and resumes cleanly after release grace", () => {
+  test("defers background host.metrics & direct/WebRTC probes while assistant sends/streams and resumes cleanly after release grace", () => {
     const clock = createVirtualClock();
     const priority = createMobileLinkPriorityController({
       now: clock.now,
@@ -234,12 +258,8 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
     });
 
     assert.equal(priority.shouldDeferBackgroundProbe("host.metrics"), false);
-    assert.equal(
-      shouldPollHostMetrics({ visible: true, hostOnline: true, unsupported: false, paused: false }),
-      true,
-    );
+    assert.equal(shouldPollHostMetrics({ visible: true, hostOnline: true, unsupported: false, paused: false }), true);
 
-    // User presses Send -> pending send engages priority immediately
     priority.setAssistantActivity({ pendingSendCount: 1, busy: true, streaming: false });
     assert.equal(priority.isAssistantPriorityActive(), true);
     assert.equal(priority.shouldDeferBackgroundProbe("host.metrics"), true);
@@ -254,23 +274,21 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
       false,
     );
 
-    // HTTP POST settles while assistant stream is still receiving tokens -> stays deferred!
     priority.setAssistantActivity({ pendingSendCount: 0, busy: true, streaming: true });
     assert.equal(priority.shouldDeferBackgroundProbe("direct"), true);
 
-    // Stream completes -> brief release grace prevents immediate probe collision, then wakes cleanly!
     priority.setAssistantActivity({ pendingSendCount: 0, busy: false, streaming: false });
-    assert.equal(priority.shouldDeferBackgroundProbe("host.metrics"), true, "grace hold keeps trailing frames clean");
+    assert.equal(priority.shouldDeferBackgroundProbe("host.metrics"), true);
     clock.advanceBy(ASSISTANT_PRIORITY_RELEASE_GRACE_MS);
     assert.equal(priority.shouldDeferBackgroundProbe("host.metrics"), false);
     assert.equal(priority.shouldDeferBackgroundProbe("direct"), false);
-    assert.ok(wakeCount >= 1, "listeners must wake when priority clears");
+    assert.ok(wakeCount >= 1);
 
     unsub();
     priority.dispose();
   });
 
-  test("resolveAppBuild resolves iOS CFBundleVersion, Android versionCode, Expo fallbacks, and gracefully returns undefined in web/test runtimes", () => {
+  test("P2-1: resolveAppBuild strictly isolates iOS vs Android vs Web (zero ios.buildNumber leak on web)", () => {
     assert.equal(resolveAppBuild({ nativeBuild: "304601", platformOs: "ios" }), "304601");
     assert.equal(resolveAppBuild({ nativeBuild: 304601, platformOs: "android" }), "304601");
     assert.equal(
@@ -285,14 +303,32 @@ describe("Track B: Mobile foreground instant reconnect, anti-storm flapping & pr
       resolveAppBuild({ nativeBuild: null, iosBuildNumber: "304500", androidVersionCode: 304601, platformOs: "android" }),
       "304601",
     );
-    // Web / unit-test runtime with zero native build metadata degrades cleanly to undefined
-    assert.equal(resolveAppBuild({ nativeBuild: null, expoNativeBuild: null, platformOs: "web" }), undefined);
+    // Strict cross-platform isolation: iOS must NOT fall back to androidVersionCode; Android must NOT fall back to iosBuildNumber
+    assert.equal(
+      resolveAppBuild({ nativeBuild: null, iosBuildNumber: null, androidVersionCode: 304601, platformOs: "ios" }),
+      undefined,
+    );
+    assert.equal(
+      resolveAppBuild({ nativeBuild: null, iosBuildNumber: "304601", androidVersionCode: null, platformOs: "android" }),
+      undefined,
+    );
+    // Web runtime with app.json ios.buildNumber + android.versionCode present MUST return undefined (0 leak!)
+    assert.equal(
+      resolveAppBuild({
+        nativeBuild: null,
+        expoNativeBuild: "304599",
+        iosBuildNumber: "304599",
+        androidVersionCode: 304599,
+        platformOs: "web",
+      }),
+      undefined,
+    );
     assert.equal(resolveAppBuild({ nativeBuild: "   ", androidVersionCode: 0 }), undefined);
   });
 });
 
-describe("Track B: Real SocketLink integration — hello.appBuild, foreground probe & host.metrics/direct deferral", () => {
-  test("SocketLink sends hello.appBuild, catches silent half-open foreground sockets quickly, and yields host.metrics/direct.offer while assistant is streaming", async () => {
+describe("Track B: Real SocketLink + Assistant integration — hello.appBuild, pre-welcome fast probe, interactive HostMetricsSheet bypass, timeout deduction & zero streaming lockup", () => {
+  test("SocketLink verifies hello.appBuild, pre-welcome & welcomed 1.5s fast probe, interactive vs background host.metrics priority, timeout deduction & stale streaming cleanup", async () => {
     const modSpec = "node:module";
     const fsSpec = "node:fs";
     const pathSpec = "node:path";
@@ -393,10 +429,11 @@ describe("Track B: Real SocketLink integration — hello.appBuild, foreground pr
             const listeners = new Set();
             const getState = () => state;
             const setState = (partial, replace) => {
+              const prev = state;
               const next = typeof partial === "function" ? partial(state) : partial;
               if (next === state) return;
               state = replace ? next : Object.assign({}, state, next);
-              for (const l of listeners) l(state);
+              for (const l of listeners) l(state, prev);
             };
             const subscribe = (l) => { listeners.add(l); return () => listeners.delete(l); };
             const api = { getState, setState, subscribe };
@@ -489,7 +526,7 @@ describe("Track B: Real SocketLink integration — hello.appBuild, foreground pr
       onopen: (() => void) | null = null;
       onmessage: ((ev: { data: string }) => void) | null = null;
       onclose: ((ev: { code: number; reason: string }) => void) | null = null;
-      onerror: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
       readonly idx: number;
       constructor(_url: string) {
         this.idx = createdSockets.length;
@@ -514,33 +551,48 @@ describe("Track B: Real SocketLink integration — hello.appBuild, foreground pr
     const prevFetch = globalThis.fetch;
     Object.assign(globalThis, {
       WebSocket: FakeMobileWs,
-      fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+      fetch: async () => new Response(JSON.stringify({ ok: true, stopped: true }), { status: 200 }),
     });
 
+    let relayModRef: { stopLink: () => void } | null = null;
     try {
-      const relaySpec = "../src/lib/relay.ts?trackb=1";
+      const relaySpec = "../src/lib/relay.ts?trackb=2";
       const relayMod = (await import(relaySpec)) as typeof import("../src/lib/relay.ts");
+      const assistantMod = (await import("../src/lib/assistant.ts")) as typeof import("../src/lib/assistant.ts");
+      const storeMod = (await import("../src/lib/store.ts")) as typeof import("../src/lib/store.ts");
       const priorityMod = (await import("../src/lib/mobileLinkPriority.ts")) as typeof import("../src/lib/mobileLinkPriority.ts");
+      relayModRef = relayMod;
+      storeMod.useSettings.getState().set({ server: "https://pocket.example.com", deviceId: "v1" });
 
+      // 1. P1-2: Pre-welcome half-open OPEN socket (OPEN && !welcomed && !hasReceivedFrame) MUST also use 1.5s fast probe!
       relayMod.startLink("https://pocket.example.com", "tok_test_1");
       assert.equal(createdSockets.length, 1);
       const ws0 = createdSockets[0]!;
       ws0.openNow();
 
-      // 1. Verify hello frame includes BOTH appVersion AND appBuild
       const helloEntry = sentFrames.find((x) => x.socketIdx === 0 && x.frame.type === "hello");
       assert.ok(helloEntry, "expected hello frame on socket open");
       assert.equal(helloEntry.frame.appVersion, "0.3.46");
       assert.equal(helloEntry.frame.appBuild, "304601");
 
-      // Deliver welcome + snapshot with an online host
-      ws0.deliver({
+      appStateHolder.emit("background");
+      appStateHolder.emit("active");
+      await new Promise((r) => setTimeout(r, FOREGROUND_RESUME_PROBE_TIMEOUT_MS + 150));
+      assert.equal(
+        createdSockets.length,
+        2,
+        "OPEN && !welcomed pre-welcome half-open socket must reconnect via 1.5s fast probe instead of waiting 18s",
+      );
+
+      const ws1 = createdSockets[1]!;
+      ws1.openNow();
+      ws1.deliver({
         type: "welcome",
         version: 1,
         seq: 1,
         device: { id: "v1", name: "Phone", kind: "viewer", online: true, createdAt: 1, lastSeenAt: 1 },
       });
-      ws0.deliver({
+      ws1.deliver({
         type: "snapshot",
         seq: 2,
         devices: [
@@ -550,76 +602,98 @@ describe("Track B: Real SocketLink integration — hello.appBuild, foreground pr
         agents: [],
       });
 
-      // 2. During foreground recovery stabilization, direct.offer / webrtc.offer MUST be deferred!
+      // 2. During foreground recovery stabilization, speculative direct.offer / webrtc.offer MUST be deferred!
       const directOffersDuringStabilize = sentFrames.filter(
         (x) => x.frame.type === "rpc" && (x.frame.method === "direct.offer" || x.frame.method === "webrtc.offer"),
       );
-      assert.equal(
-        directOffersDuringStabilize.length,
-        0,
-        "direct.offer / webrtc.offer must defer during post-welcome recovery stabilization",
-      );
+      assert.equal(directOffersDuringStabilize.length, 0);
 
-      // 3. While assistant is actively streaming, host.metrics MUST stay off the wire until assistant finishes!
-      priorityMod.mobileLinkPriority.setAssistantActivity({ pendingSendCount: 1, busy: true, streaming: true });
-      const metricsPromise = relayMod.call("h1", "host.metrics", {}, 4_000);
-      await new Promise((r) => setTimeout(r, 40));
-      const metricsWhileStreaming = sentFrames.filter(
-        (x) => x.frame.type === "rpc" && x.frame.method === "host.metrics",
-      );
-      assert.equal(metricsWhileStreaming.length, 0, "host.metrics must stay off the wire during active assistant streaming");
+      // 3. P1-1: While assistant is actively streaming:
+      //    - background host.metrics defers off the wire;
+      //    - explicit interactive HostMetricsSheet ({ priority: "interactive" }) bypasses deferral IMMEDIATELY!
+      assistantMod.onAssistantFrame({ type: "assistant_busy", busy: true, label: "思考中" });
+      assistantMod.onAssistantFrame({
+        type: "assistant_item",
+        item: { id: "a_stream_1", ts: Date.now(), role: "assistant", text: "正在输出", streaming: true },
+      });
+      assert.equal(priorityMod.mobileLinkPriority.isAssistantPriorityActive(), true);
 
-      // Release assistant priority & wait for stabilization + release grace -> host.metrics dispatches cleanly!
-      priorityMod.mobileLinkPriority.setAssistantActivity({ pendingSendCount: 0, busy: false, streaming: false });
-      await new Promise((r) => setTimeout(r, FOREGROUND_RECOVERY_DEFER_MS + ASSISTANT_PRIORITY_RELEASE_GRACE_MS + 120));
-
-      const metricsAfterRelease = sentFrames.find(
-        (x) => x.frame.type === "rpc" && x.frame.method === "host.metrics",
+      const bgMetricsPromise = relayMod.call("h1", "host.metrics", {}, 4_000);
+      await new Promise((r) => setTimeout(r, 30));
+      const bgSentWhileStreaming = sentFrames.filter(
+        (x) => x.socketIdx === 1 && x.frame.type === "rpc" && x.frame.method === "host.metrics",
       );
-      assert.ok(metricsAfterRelease, "deferred host.metrics must dispatch once recovery and assistant priority clear");
-      ws0.deliver({
+      assert.equal(bgSentWhileStreaming.length, 0, "background host.metrics must defer while assistant streams");
+
+      // Interactive HostMetricsSheet call MUST dispatch immediately without waiting!
+      const interactivePromise = relayMod.call("h1", "host.metrics", {}, 4_000, { priority: "interactive" });
+      const interactiveFrame = sentFrames.find(
+        (x) => x.socketIdx === 1 && x.frame.type === "rpc" && x.frame.method === "host.metrics",
+      );
+      assert.ok(interactiveFrame, "interactive HostMetricsSheet call must bypass deferral immediately");
+      ws1.deliver({
         type: "rpc_result",
-        id: String(metricsAfterRelease.frame.id),
+        id: String(interactiveFrame.frame.id),
         result: { sampledAt: Date.now(), cpu: { cores: 8 }, memory: { totalBytes: 1, usedBytes: 0, availableBytes: 1 }, disks: [], temperatures: [] },
       });
-      const metricsResult = await metricsPromise;
-      assert.ok(metricsResult && typeof metricsResult === "object");
+      await interactivePromise;
 
-      // 4. AppState background -> active on a silent half-open OPEN socket reconnects in ~1.5s (not 18s!)
-      const beforePings = sentFrames.filter((x) => x.frame.type === "ping").length;
-      (g.__hpTrackBAppState as { emit: (s: string) => void }).emit("background");
-      (g.__hpTrackBAppState as { emit: (s: string) => void }).emit("active");
-      const afterPings = sentFrames.filter((x) => x.frame.type === "ping").length;
-      assert.equal(afterPings, beforePings + 1, "AppState -> active on OPEN socket must fire immediate fast liveness ping");
+      // 4. P1-1: stopAssistantTurn() clears lingering streaming:true so assistantPriorityActive NEVER locks up permanently!
+      await assistantMod.stopAssistantTurn();
+      const settledAfterStop = assistantMod.useAssistant.getState().items.find((it) => it.id === "a_stream_1");
+      assert.equal(settledAfterStop?.streaming, false, "stopAssistantTurn must settle streaming:false");
+      assert.equal(settledAfterStop?.thinkingStreaming, false);
 
-      // Do NOT answer the ping -> fast foreground probe triggers reconnect within ~1.6s!
-      await new Promise((r) => setTimeout(r, FOREGROUND_RESUME_PROBE_TIMEOUT_MS + 150));
-      assert.equal(
-        createdSockets.length,
-        2,
-        "half-open silent socket must reconnect immediately after 1.5s foreground probe timeout",
+      // Wait for stabilization + release grace -> deferred background host.metrics dispatches cleanly and resolves!
+      await new Promise((r) => setTimeout(r, FOREGROUND_RECOVERY_DEFER_MS + ASSISTANT_PRIORITY_RELEASE_GRACE_MS + 120));
+      const allMetricsFrames = sentFrames.filter(
+        (x) => x.socketIdx === 1 && x.frame.type === "rpc" && x.frame.method === "host.metrics",
       );
+      assert.ok(allMetricsFrames.length >= 2, "deferred background host.metrics must dispatch after priority clears");
+      const bgFrame = allMetricsFrames[allMetricsFrames.length - 1]!;
+      ws1.deliver({
+        type: "rpc_result",
+        id: String(bgFrame.frame.id),
+        result: { sampledAt: Date.now(), cpu: { cores: 8 }, memory: { totalBytes: 1, usedBytes: 0, availableBytes: 1 }, disks: [], temperatures: [] },
+      });
+      await bgMetricsPromise;
 
-      // 5. Closing link while host.metrics is waiting in deferral gate rejects cleanly with RelayError("offline")
+      // 5. P1-1: Disconnect with a dropped final streaming frame clears stale streaming:true via onAssistantSocketDisconnected()!
+      assistantMod.onAssistantFrame({ type: "assistant_busy", busy: true, label: "思考中" });
+      assistantMod.onAssistantFrame({
+        type: "assistant_item",
+        item: { id: "a_stream_2", ts: Date.now(), role: "assistant", text: "断连测试", streaming: true },
+      });
+      ws1.readyState = FakeMobileWs.CLOSED;
+      ws1.onclose?.({ code: 1006, reason: "5G drop" });
+      const settledAfterDrop = assistantMod.useAssistant.getState().items.find((it) => it.id === "a_stream_2");
+      assert.equal(settledAfterDrop?.streaming, false, "ws.onclose must clear stale streaming:true to prevent priority deadlock");
+      await new Promise((r) => setTimeout(r, ASSISTANT_PRIORITY_RELEASE_GRACE_MS + 60));
+      assert.equal(priorityMod.mobileLinkPriority.isAssistantPriorityActive(), false);
+
+      // 6. P1-1: waitForBackgroundProbeSlot deducts elapsed wait from timeoutMs and rejects cleanly on close
       priorityMod.mobileLinkPriority.setAssistantActivity({ pendingSendCount: 1, busy: true, streaming: true });
+      const tStart = Date.now();
+      const shortTimeoutCall = relayMod.call("h1", "host.metrics", {}, 180);
+      await assert.rejects(shortTimeoutCall, (err: unknown) => (err as { code?: string })?.code === "timeout");
+      const elapsed = Date.now() - tStart;
+      assert.ok(elapsed < 450, `deferred background call must honor remaining timeoutMs (elapsed=${elapsed}ms)`);
+
       const waitingMetrics = relayMod.call("h1", "host.metrics", {}, 5_000);
       relayMod.stopLink();
-      await assert.rejects(waitingMetrics, (err: unknown) => {
-        const e = err as { code?: string };
-        return e?.code === "offline";
-      });
+      await assert.rejects(waitingMetrics, (err: unknown) => (err as { code?: string })?.code === "offline");
     } finally {
+      relayModRef?.stopLink();
       Object.assign(globalThis, { WebSocket: prevWs, fetch: prevFetch });
       hooks.deregister();
     }
   });
 
-  test("devices.tsx and HostMetricsSheet.tsx subscribe to mobileLinkPriority to defer background host.metrics polling", () => {
+  test("devices.tsx defers background summary polling while HostMetricsSheet uses interactive priority", () => {
     const devicesSrc = readFileSync(new URL("../src/app/(tabs)/devices.tsx", import.meta.url), "utf8");
     const sheetSrc = readFileSync(new URL("../src/components/HostMetricsSheet.tsx", import.meta.url), "utf8");
     assert.match(devicesSrc, /mobileLinkPriority\.subscribe/);
     assert.match(devicesSrc, /!metricsDeferred/);
-    assert.match(sheetSrc, /mobileLinkPriority\.subscribe/);
-    assert.match(sheetSrc, /paused:\s*metricsDeferred/);
+    assert.match(sheetSrc, /priority:\s*"interactive"/);
   });
 });

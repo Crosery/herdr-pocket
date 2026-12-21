@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { WebSocket } from "ws";
 import type { Device, RpcMethod, RpcParams, RpcResult, ServerFrame } from "@herdr-pocket/protocol";
-import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
+import { PROTOCOL_VERSION, resolveHttpModelThinkingLevels } from "@herdr-pocket/protocol";
 import {
   ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
   LIGHTWEIGHT_QUERY_MAX_CHARS,
@@ -14,7 +14,13 @@ import {
 } from "../src/assistant/adaptiveEffort.ts";
 import { Assistant, type AssistantHost } from "../src/assistant/assistant.ts";
 import { Sealer } from "../src/assistant/configstore.ts";
-import { makeLlm, resolveEffectiveWireReasoningEffort, type LlmTarget, type ToolDef } from "../src/assistant/llm.ts";
+import {
+  makeLlm,
+  resolveEffectiveWireReasoningEffort,
+  resolveProtocolLightweightEffort,
+  type LlmTarget,
+  type ToolDef,
+} from "../src/assistant/llm.ts";
 import { EventLog } from "../src/eventlog.ts";
 import { Relay } from "../src/server.ts";
 import { Store } from "../src/store.ts";
@@ -26,16 +32,15 @@ const TEST_TOOLS: ToolDef[] = [
 ];
 
 function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolveFn) => setTimeout(resolveFn, ms));
 }
 
 function makeFakeApiKey(): string {
-  // Constructed dynamically so repository secret scanners recognize a synthetic test fixture.
   return `${"sk"}-dummy-must-never-leak-${"0123456789abcdef0123456789abcdef"}`;
 }
 
-describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, negative, adversarial & PBT)", () => {
-  test("converges short greetings, casual chitchat, and simple direct Q&A when configured at high/xhigh/max/ultra", () => {
+describe("Track B: Fail-closed Cloud Model adaptive reasoning effort classifier (positive, blind-negative, adversarial & PBT)", () => {
+  test("converges explicitly whitelisted greetings, identity smalltalk, brief gratitude, casual chat & static trivia when configured high/xhigh/max/ultra", () => {
     const lightweightQueries = [
       "你好",
       "你好！",
@@ -67,50 +72,106 @@ describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, n
         assert.equal(d.reasoningEffortOverride, ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT);
         assert.equal(d.configuredEffort, tier);
         assert.equal(d.effectiveEffort, ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT);
+        assert.equal(d.reason, "converged_lightweight_turn");
       }
     }
   });
 
-  test("strictly preserves configured xhigh/high/max for ALL complex, code, tool, device, calendar, search, analysis, continuation, attachment, multiline & multi-round turns", () => {
-    const mustKeepHighCases: Array<{ label: string; input: Parameters<typeof classifyCloudTurnEffort>[0] }> = [
+  test("P0-2 FAIL-CLOSED: 100% preserves high/xhigh/max on ALL 35+ real short colloquial commands, status complaints, English ops, and arbitrary unmatched phrases", () => {
+    const blindShortCommands = [
+      // Real short colloquial commands previously vulnerable to blacklist gaps (QA blind set)
+      "把酒馆的先划掉",
+      "发条消息给杜宇",
+      "删掉这个",
+      "修一下",
+      "清一下缓存",
+      "关机",
+      "查快递",
+      "问问杜宇",
+      "几点开会",
+      "明天要干嘛",
+      "弄好了吗",
+      "什么情况",
+      "卡住了",
+      "打不开了",
+      "掉线了",
+      "太慢了",
+      "what failed?",
+      "is it done?",
+      "ship it",
+      // Additional arbitrary/unmatched short operational commands & domain tasks
+      "把昨天的账对一下",
+      "核对一下数据",
+      "上线吧",
+      "回滚",
+      "订张机票",
+      "deploy now",
+      "check prod",
+      "reboot",
+      "帮我订个餐",
+      "给客户发个报价",
+      "把那个关了",
+      "看看进度",
+      "帮看下",
+      "先停一下",
+      "发版",
+      "合并分支",
+      "再跑一遍",
+      "今天待办有哪些",
+      "谁在群里叫我",
+      "为什么打不开",
+      "怎么又挂了",
+      "还有多少余额",
       // Greeting combined with a real task MUST NOT downgrade
-      { label: "greeting+task", input: { occasion: "text", userQuery: "你好，帮我查一下 Mac 上有几个 agent", round: 0, configuredEffort: "xhigh" } },
-      // Code / debugging / git / paths / URLs / backticks
-      { label: "bug-fix", input: { occasion: "text", userQuery: "修一下 bug", round: 0, configuredEffort: "xhigh" } },
-      { label: "file-edit", input: { occasion: "text", userQuery: "帮我改 relay.ts", round: 0, configuredEffort: "xhigh" } },
-      { label: "http-502", input: { occasion: "text", userQuery: "为什么报错 502", round: 0, configuredEffort: "xhigh" } },
-      { label: "git-diff", input: { occasion: "text", userQuery: "看看 git diff", round: 0, configuredEffort: "xhigh" } },
-      { label: "en-code", input: { occasion: "text", userQuery: "fix crash in llm.ts", round: 0, configuredEffort: "xhigh" } },
-      { label: "backtick", input: { occasion: "text", userQuery: "看一下 `assistant.ts`", round: 0, configuredEffort: "xhigh" } },
-      { label: "url", input: { occasion: "text", userQuery: "https://pocket.example.com", round: 0, configuredEffort: "xhigh" } },
-      { label: "path", input: { occasion: "text", userQuery: "/workspace/demo/app.ts", round: 0, configuredEffort: "xhigh" } },
-      // Workspace / device / browser / remote desktop / telemetry
-      { label: "logs", input: { occasion: "text", userQuery: "看看日志", round: 0, configuredEffort: "high" } },
-      { label: "quotas", input: { occasion: "text", userQuery: "查一下额度", round: 0, configuredEffort: "high" } },
-      { label: "cpu", input: { occasion: "text", userQuery: "电脑 CPU 多少", round: 0, configuredEffort: "xhigh" } },
-      { label: "browser", input: { occasion: "text", userQuery: "打开浏览器看官网", round: 0, configuredEffort: "xhigh" } },
-      { label: "desktop", input: { occasion: "text", userQuery: "帮我点一下桌面窗口", round: 0, configuredEffort: "max" } },
-      // Calendar / reminders / memory / search / weather / external channels
-      { label: "reminder", input: { occasion: "text", userQuery: "明天9点提醒我开会", round: 0, configuredEffort: "xhigh" } },
-      { label: "memory", input: { occasion: "text", userQuery: "记住我喜欢深色模式", round: 0, configuredEffort: "xhigh" } },
-      { label: "search", input: { occasion: "text", userQuery: "搜一下今天新闻", round: 0, configuredEffort: "xhigh" } },
-      { label: "weather", input: { occasion: "text", userQuery: "今天北京天气怎么样", round: 0, configuredEffort: "xhigh" } },
-      { label: "feishu", input: { occasion: "text", userQuery: "飞书群里谁找我了", round: 0, configuredEffort: "xhigh" } },
-      { label: "wechat", input: { occasion: "text", userQuery: "微信发条消息", round: 0, configuredEffort: "xhigh" } },
-      // Deep analysis / math / architecture / multi-step
-      { label: "analysis", input: { occasion: "text", userQuery: "对比 Redis 和 SQLite", round: 0, configuredEffort: "xhigh" } },
-      { label: "complexity", input: { occasion: "text", userQuery: "推导快排时间复杂度", round: 0, configuredEffort: "xhigh" } },
-      { label: "equation", input: { occasion: "text", userQuery: "x^2 - 5x + 6 = 0", round: 0, configuredEffort: "xhigh" } },
-      { label: "why-cap", input: { occasion: "text", userQuery: "为什么不能同时满足 CAP", round: 0, configuredEffort: "xhigh" } },
-      { label: "plan", input: { occasion: "text", userQuery: "规划下周发布路线", round: 0, configuredEffort: "max" } },
-      // Slash directives & task continuations / approvals
-      { label: "slash-goal", input: { occasion: "text", userQuery: "/goal 跑通全量测试", round: 0, configuredEffort: "xhigh" } },
-      { label: "slash-bg", input: { occasion: "text", userQuery: "/bg 巡检主机", round: 0, configuredEffort: "xhigh" } },
-      { label: "continue-zh", input: { occasion: "text", userQuery: "继续", round: 0, configuredEffort: "xhigh" } },
-      { label: "handoff-done", input: { occasion: "text", userQuery: "我登录好了", round: 0, configuredEffort: "xhigh" } },
-      { label: "approve", input: { occasion: "text", userQuery: "批准", round: 0, configuredEffort: "xhigh" } },
-      { label: "go-on", input: { occasion: "text", userQuery: "go on", round: 0, configuredEffort: "xhigh" } },
-      // Structural guards even when the utterance itself is "你好"
+      "你好，帮我查一下 Mac 上有几个 agent",
+      // Code / dev / device / browser / calendar / memory / analysis / slash / continuation
+      "修一下 bug",
+      "帮我改 relay.ts",
+      "为什么报错 502",
+      "看看 git diff",
+      "fix crash in llm.ts",
+      "看一下 `assistant.ts`",
+      "https://pocket.example.com",
+      "/workspace/demo/app.ts",
+      "看看日志",
+      "查一下额度",
+      "电脑 CPU 多少",
+      "打开浏览器看官网",
+      "帮我点一下桌面窗口",
+      "明天9点提醒我开会",
+      "记住我喜欢深色模式",
+      "搜一下今天新闻",
+      "今天北京天气怎么样",
+      "飞书群里谁找我了",
+      "微信发条消息",
+      "对比 Redis 和 SQLite",
+      "推导快排时间复杂度",
+      "x^2 - 5x + 6 = 0",
+      "为什么不能同时满足 CAP",
+      "规划下周发布路线",
+      "/goal 跑通全量测试",
+      "/bg 巡检主机",
+      "继续",
+      "我登录好了",
+      "批准",
+      "go on",
+    ];
+
+    for (const q of blindShortCommands) {
+      const d = classifyCloudTurnEffort({
+        occasion: "text",
+        userQuery: q,
+        round: 0,
+        configuredEffort: "xhigh",
+      });
+      assert.equal(d.isLightweight, false, `[${q}] MUST fail closed (isLightweight=false)`);
+      assert.equal(d.converged, false, `[${q}] MUST NEVER downgrade xhigh`);
+      assert.equal(d.reasoningEffortOverride, undefined, `[${q}] must omit reasoningEffortOverride`);
+      assert.equal(d.effectiveEffort, "xhigh", `[${q}] must preserve configured xhigh`);
+    }
+
+    // Structural guards even when utterance is "你好"
+    const structuralCases: Array<{ label: string; input: Parameters<typeof classifyCloudTurnEffort>[0] }> = [
       { label: "round-1", input: { occasion: "text", userQuery: "你好", round: 1, configuredEffort: "xhigh" } },
       { label: "goal-mode", input: { occasion: "text", userQuery: "你好", round: 0, goalMode: true, configuredEffort: "xhigh" } },
       { label: "bg-task", input: { occasion: "text", userQuery: "你好", round: 0, isBackgroundTask: true, configuredEffort: "xhigh" } },
@@ -127,29 +188,44 @@ describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, n
           configuredEffort: "xhigh",
         },
       },
-      { label: "recent-handoff", input: { occasion: "text", userQuery: "好了", round: 0, hasRecentHandoff: true, configuredEffort: "xhigh" } },
-      { label: "pending-action", input: { occasion: "text", userQuery: "好的", round: 0, hasPendingAction: true, configuredEffort: "xhigh" } },
+      { label: "recent-handoff", input: { occasion: "text", userQuery: "谢谢", round: 0, hasRecentHandoff: true, configuredEffort: "xhigh" } },
+      { label: "pending-action", input: { occasion: "text", userQuery: "谢谢", round: 0, hasPendingAction: true, configuredEffort: "xhigh" } },
       { label: "multiline", input: { occasion: "text", userQuery: "你好\n顺便看一下", round: 0, configuredEffort: "xhigh" } },
       {
         label: "over-max-chars",
         input: {
           occasion: "text",
-          userQuery: "今".repeat(LIGHTWEIGHT_QUERY_MAX_CHARS + 1),
+          userQuery: "好".repeat(LIGHTWEIGHT_QUERY_MAX_CHARS + 1),
           round: 0,
           configuredEffort: "xhigh",
         },
       },
     ];
-
-    for (const c of mustKeepHighCases) {
+    for (const c of structuralCases) {
       const d = classifyCloudTurnEffort(c.input);
       assert.equal(d.converged, false, `[${c.label}] must NEVER downgrade configured effort`);
-      assert.equal(d.reasoningEffortOverride, undefined, `[${c.label}] must omit reasoningEffortOverride`);
-      assert.equal(d.effectiveEffort, c.input.configuredEffort, `[${c.label}] must preserve configuredEffort`);
+      assert.equal(d.reasoningEffortOverride, undefined);
+      assert.equal(d.effectiveEffort, "xhigh");
     }
   });
 
-  test("never upgrades low/medium/off/none/auto tiers and passes seeded PBT invariants", () => {
+  test("P2-2: unset/auto/non-high configuredEffort never reports converged_lightweight_turn; fail-closed PBT holds across random inputs", () => {
+    // Unset configuredEffort MUST report configured_effort_unset (NEVER converged_lightweight_turn!)
+    for (const unsetVal of [undefined, "", "auto", "default"]) {
+      const d = classifyCloudTurnEffort({
+        occasion: "text",
+        userQuery: "你好",
+        round: 0,
+        configuredEffort: unsetVal,
+      });
+      assert.equal(d.isLightweight, true);
+      assert.equal(d.converged, false);
+      assert.equal(d.reason, "configured_effort_unset");
+      assert.equal(d.reasoningEffortOverride, undefined);
+      assert.equal(d.effectiveEffort, undefined);
+    }
+
+    // Non-high configured tiers never upgrade or converge
     for (const tier of ["off", "none", "minimal", "low", "medium"]) {
       const d = classifyCloudTurnEffort({
         occasion: "text",
@@ -158,10 +234,12 @@ describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, n
         configuredEffort: tier,
       });
       assert.equal(d.converged, false);
+      assert.equal(d.reason, "configured_tier_not_high");
       assert.equal(d.reasoningEffortOverride, undefined);
       assert.equal(d.effectiveEffort, tier);
     }
 
+    // Seeded PBT: arbitrary unmatched phrases NEVER downgrade; structural guards ALWAYS win
     const gen = makeGen((rng) => ({
       value: {
         occasion: rng.pick(["text", "call", "woken"] as const),
@@ -173,8 +251,11 @@ describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, n
         query: rng.pick([
           "你好",
           "你是老百姓吗",
-          "修 bug",
-          "帮我查一下 agent",
+          "把酒馆的先划掉",
+          "随机未知短指令XYZ",
+          "修一下",
+          "卡住了",
+          "ship it",
           "x + 1 = 2",
           "继续",
           "a".repeat(60),
@@ -199,22 +280,28 @@ describe("Track B: Cloud Model adaptive reasoning effort classifier (positive, n
           assert.equal(d.converged, false);
           assert.equal(d.reasoningEffortOverride, undefined);
         }
-        if (s.configuredEffort === "off" || s.configuredEffort === "low" || s.configuredEffort === "medium") {
+        if (s.query === "随机未知短指令XYZ" || s.query === "把酒馆的先划掉" || s.query === "卡住了" || s.query === "ship it") {
+          assert.equal(d.isLightweight, false);
           assert.equal(d.converged, false);
-          assert.equal(d.effectiveEffort, s.configuredEffort);
+        }
+        if (s.configuredEffort === undefined || s.configuredEffort === "auto") {
+          assert.equal(d.converged, false);
+          assert.notEqual(d.reason, "converged_lightweight_turn");
         }
       },
-      { name: "adaptive-cloud-effort-safety-invariants", runs: 300 },
+      { name: "adaptive-cloud-effort-fail-closed-pbt", runs: 300 },
     );
   });
 });
 
-describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTFT streaming & assistant.turn observability", () => {
+describe("Track B: P0-1 SSOT wire effort alignment, HTTP 400/422 auto-fallback retry, P1-3 Anthropic consistency, KV cache & 0ms TTFT", () => {
   let server: Server;
   let baseUrl: string;
   const captured: Array<{ path: string; body: Record<string, unknown> }> = [];
   let streamTailDelayMs = 0;
   let forceHttp500 = false;
+  let rejectEffortValues = new Set<string>();
+  let rejectHttpStatus = 400;
 
   before(async () => {
     server = createServer((req, res) => {
@@ -230,6 +317,25 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
         if (forceHttp500) {
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: { message: "simulated upstream failure" } }));
+          return;
+        }
+
+        const wireEffort =
+          typeof body.reasoning_effort === "string"
+            ? body.reasoning_effort
+            : typeof (body.reasoning as { effort?: unknown } | undefined)?.effort === "string"
+              ? String((body.reasoning as { effort: string }).effort)
+              : "";
+        if (wireEffort && rejectEffortValues.has(wireEffort)) {
+          res.writeHead(rejectHttpStatus, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "unsupported_value",
+                message: `Unsupported value for reasoning_effort: '${wireEffort}' is not supported by this model`,
+              },
+            }),
+          );
           return;
         }
 
@@ -289,53 +395,91 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
           res.end(`${JSON.stringify({ message: { role: "assistant", content: "。" }, done: true })}\n`);
           return;
         }
-        // OpenAI Chat & custom gateway: send first token immediately, hold stream open before second token
         writeDelayedSse(
-          [
-            {
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    reasoning_content: "quick",
-                    content: "你好",
-                  },
-                },
-              ],
-            },
-          ],
-          [
-            { choices: [{ index: 0, delta: { content: "，有什么可以帮你？" }, finish_reason: "stop" }] },
-          ],
+          [{ choices: [{ index: 0, delta: { reasoning_content: "quick", content: "你好" } }] }],
+          [{ choices: [{ index: 0, delta: { content: "，有什么可以帮你？" }, finish_reason: "stop" }] }],
         );
       });
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolveFn) => server.listen(0, "127.0.0.1", () => resolveFn()));
     baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   });
 
   after(async () => {
     server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolveFn) => server.close(() => resolveFn()));
   });
 
-  test("delivers converged wire effort across OpenAI Chat, Responses, Anthropic, Gemini & Ollama without altering KV Prompt Cache prefix", async () => {
+  test("P0-1 SSOT: all modelsMeta.ts families emit valid lowest supported wire effort (low for custom:gpt-6.1-terra/5.4/o3/etc., minimal only for explicitly minimal-capable models) & preserve KV cache", async () => {
     streamTailDelayMs = 0;
     forceHttp500 = false;
+    rejectEffortValues = new Set();
 
-    const sendWith = async (target: LlmTarget, override?: string) => {
+    // 1. Exhaustive SSOT table across modelsMeta.ts model families
+    const lowFloorOpenAiModels = [
+      "gpt-6.1-terra",
+      "gpt-5.4",
+      "gpt-5.2",
+      "gpt-5.1",
+      "gpt-5.3-codex",
+      "o1",
+      "o3",
+      "o4-mini",
+      "deepseek-r1",
+      "deepseek-v3.2",
+      "deepseek-v4",
+      "qwen3-coder-plus",
+      "qwq-32b",
+      "glm-5.4",
+      "kimi-k2.5",
+      "kimi-k3.1",
+      "mimo-v2.6",
+      "minimax-m4",
+      "grok-4",
+      "acme-gateway/custom-reasoner",
+    ];
+    for (const model of lowFloorOpenAiModels) {
+      const ssot = resolveHttpModelThinkingLevels({ modelId: model, protocol: "openai" });
+      assert.equal(ssot.includes("minimal"), false, `${model} SSOT does not declare minimal`);
+      assert.equal(resolveProtocolLightweightEffort("openai", model), "low", `${model} MUST converge to low, never minimal`);
+      assert.equal(resolveProtocolLightweightEffort("openai-responses", model), "low");
+      const eff = resolveEffectiveWireReasoningEffort(
+        { model, protocol: "openai", reasoningEffort: "xhigh" },
+        "minimal",
+        true,
+      );
+      assert.equal(eff.effectiveEffort, "low", `${model} wire effort must clamp minimal -> low`);
+    }
+
+    // Explicitly minimal-capable models
+    for (const [protocol, model] of [
+      ["openai", "gpt-5"],
+      ["openai", "gpt-5-mini"],
+      ["openai-responses", "gpt-5"],
+      ["gemini", "gemini-2.5-pro"],
+      ["gemini", "gemini-3-flash"],
+    ] as const) {
+      assert.equal(
+        resolveProtocolLightweightEffort(protocol, model),
+        "minimal",
+        `${protocol}:${model} explicitly supports minimal`,
+      );
+    }
+
+    const sendWith = async (target: LlmTarget, opts?: { override?: string; adaptiveLightweight?: boolean }) => {
       const idx = captured.length;
       const res = await makeLlm({ targets: [target] })({
         system: "FIXED_SYSTEM_PROMPT_FOR_KV_CACHE",
         messages: [{ role: "user", content: "你好" }],
         tools: TEST_TOOLS,
         maxTokens: 1000,
-        ...(override ? { reasoningEffortOverride: override } : {}),
+        ...(opts?.override ? { reasoningEffortOverride: opts.override } : {}),
+        ...(opts?.adaptiveLightweight ? { adaptiveLightweightEffort: true } : {}),
       });
       return { res, body: captured[idx]!.body };
     };
 
-    // 1. custom:gpt-6.1-terra (OpenAI Chat): xhigh -> minimal, preserving system + tools prefix identically!
+    // 2. Production custom:gpt-6.1-terra (OpenAI Chat): xhigh -> low (ZERO HTTP 400 risk!) & KV cache byte-for-byte identical
     const terraTarget: LlmTarget = {
       provider: "custom",
       protocol: "openai",
@@ -345,144 +489,161 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
       reasoningEffort: "xhigh",
     };
     const terraHigh = await sendWith(terraTarget);
-    const terraConverged = await sendWith(terraTarget, "minimal");
+    const terraConverged = await sendWith(terraTarget, { adaptiveLightweight: true });
     assert.equal(terraHigh.body.reasoning_effort, "xhigh");
-    assert.equal(terraConverged.body.reasoning_effort, "minimal");
+    assert.equal(terraConverged.body.reasoning_effort, "low");
     assert.equal(terraConverged.res.configuredEffort, "xhigh");
-    assert.equal(terraConverged.res.effectiveEffort, "minimal");
-    // KV Prompt Cache invariance: system prompt, messages, and tools remain byte-for-byte identical!
+    assert.equal(terraConverged.res.effectiveEffort, "low");
     assert.deepEqual(terraConverged.body.messages, terraHigh.body.messages);
     assert.deepEqual(terraConverged.body.tools, terraHigh.body.tools);
 
-    // 2. OpenAI o3 maps "minimal" -> "low" (o-series rejects "minimal")
-    const o3Converged = await sendWith(
-      {
-        provider: "openai",
-        protocol: "openai",
-        baseUrl: `${baseUrl}/openai/v1`,
-        apiKey: makeFakeApiKey(),
-        model: "o3",
-        reasoningEffort: "high",
-      },
-      "minimal",
+    // 3. OpenAI Responses (gpt-5.4 -> low; exact gpt-5 -> minimal)
+    const resp54 = await sendWith(
+      { provider: "custom-resp", protocol: "openai-responses", baseUrl: `${baseUrl}/responses/v1`, apiKey: makeFakeApiKey(), model: "gpt-5.4", reasoningEffort: "xhigh" },
+      { adaptiveLightweight: true },
     );
-    assert.equal(o3Converged.body.reasoning_effort, "low");
-    assert.equal(o3Converged.res.effectiveEffort, "low");
+    assert.deepEqual(resp54.body.reasoning, { effort: "low" });
+    assert.equal(resp54.res.effectiveEffort, "low");
 
-    // 3. OpenAI Responses API (gpt-5.4): xhigh -> reasoning.effort = "minimal"
-    const respConverged = await sendWith(
-      {
-        provider: "custom-resp",
-        protocol: "openai-responses",
-        baseUrl: `${baseUrl}/responses/v1`,
-        apiKey: makeFakeApiKey(),
-        model: "gpt-5.4",
-        reasoningEffort: "xhigh",
-      },
-      "minimal",
+    const resp5 = await sendWith(
+      { provider: "custom-resp", protocol: "openai-responses", baseUrl: `${baseUrl}/responses/v1`, apiKey: makeFakeApiKey(), model: "gpt-5", reasoningEffort: "high" },
+      { adaptiveLightweight: true },
     );
-    assert.deepEqual(respConverged.body.reasoning, { effort: "minimal" });
-    assert.equal(respConverged.res.effectiveEffort, "minimal");
+    assert.deepEqual(resp5.body.reasoning, { effort: "minimal" });
+    assert.equal(resp5.res.effectiveEffort, "minimal");
 
-    // 4. Anthropic Claude 5.5 (adaptive): xhigh -> output_config.effort = "low", thinking.type = "adaptive"
+    // 4. P1-3 Anthropic wire & effectiveEffort 1:1 consistency across adaptive (5.5), 4.6, and 3.7/compat
     const an55 = await sendWith(
-      {
-        provider: "anthropic",
-        protocol: "anthropic",
-        baseUrl: `${baseUrl}/anthropic`,
-        apiKey: makeFakeApiKey(),
-        model: "claude-opus-5-5",
-        reasoningEffort: "xhigh",
-      },
-      "minimal",
+      { provider: "anthropic", protocol: "anthropic", baseUrl: `${baseUrl}/anthropic`, apiKey: makeFakeApiKey(), model: "claude-opus-5-5", reasoningEffort: "xhigh" },
+      { adaptiveLightweight: true },
     );
     assert.deepEqual(an55.body.output_config, { effort: "low" });
     assert.deepEqual(an55.body.thinking, { type: "adaptive" });
     assert.equal(an55.res.effectiveEffort, "low");
 
-    // 5. Anthropic Claude 4.6 (budget + output_config): xhigh -> budget_tokens: 1024 + output_config.effort: "low"
     const an46 = await sendWith(
-      {
-        provider: "anthropic",
-        protocol: "anthropic",
-        baseUrl: `${baseUrl}/anthropic`,
-        apiKey: makeFakeApiKey(),
-        model: "claude-sonnet-4-6",
-        reasoningEffort: "xhigh",
-      },
-      "minimal",
+      { provider: "anthropic", protocol: "anthropic", baseUrl: `${baseUrl}/anthropic`, apiKey: makeFakeApiKey(), model: "claude-sonnet-4-6", reasoningEffort: "xhigh" },
+      { adaptiveLightweight: true },
     );
     assert.deepEqual(an46.body.output_config, { effort: "low" });
-    assert.deepEqual(an46.body.thinking, { type: "enabled", budget_tokens: 1024 });
+    assert.deepEqual(an46.body.thinking, { type: "enabled", budget_tokens: 2048 });
+    assert.equal(an46.res.effectiveEffort, "low", "Anthropic 4.6 effectiveEffort must match wire 'low'");
 
-    // 6. Gemini 3 Flash vs Gemini 3 Pro vs Gemini 2.5
+    const an37 = await sendWith(
+      { provider: "anthropic", protocol: "anthropic", baseUrl: `${baseUrl}/anthropic`, apiKey: makeFakeApiKey(), model: "claude-3-7-sonnet", reasoningEffort: "high" },
+      { adaptiveLightweight: true },
+    );
+    assert.deepEqual(an37.body.thinking, { type: "enabled", budget_tokens: 2048 });
+    assert.equal(an37.res.effectiveEffort, "low", "Anthropic 3.7 effectiveEffort must match wire 'low'");
+
+    // 5. Gemini 3 Flash (MINIMAL) vs Gemini 3 Pro (LOW) vs Ollama (low)
     const gem3Flash = await sendWith(
-      {
-        provider: "google",
-        protocol: "gemini",
-        baseUrl: `${baseUrl}/gemini`,
-        apiKey: makeFakeApiKey(),
-        model: "gemini-3-flash",
-        reasoningEffort: "high",
-      },
-      "minimal",
+      { provider: "google", protocol: "gemini", baseUrl: `${baseUrl}/gemini`, apiKey: makeFakeApiKey(), model: "gemini-3-flash", reasoningEffort: "high" },
+      { adaptiveLightweight: true },
     );
     assert.deepEqual((gem3Flash.body.generationConfig as Record<string, unknown>).thinkingConfig, {
       includeThoughts: true,
       thinkingLevel: "MINIMAL",
     });
+    assert.equal(gem3Flash.res.effectiveEffort, "minimal");
 
     const gem3Pro = await sendWith(
-      {
-        provider: "google",
-        protocol: "gemini",
-        baseUrl: `${baseUrl}/gemini`,
-        apiKey: makeFakeApiKey(),
-        model: "gemini-3-pro-preview",
-        reasoningEffort: "high",
-      },
-      "minimal",
+      { provider: "google", protocol: "gemini", baseUrl: `${baseUrl}/gemini`, apiKey: makeFakeApiKey(), model: "gemini-3-pro-preview", reasoningEffort: "high" },
+      { adaptiveLightweight: true },
     );
     assert.deepEqual((gem3Pro.body.generationConfig as Record<string, unknown>).thinkingConfig, {
       includeThoughts: true,
       thinkingLevel: "LOW",
     });
+    assert.equal(gem3Pro.res.effectiveEffort, "low");
 
-    // 7. Ollama & non-upgrade / non-reasoning guards
     const ol = await sendWith(
-      {
-        provider: "ollama",
-        protocol: "ollama",
-        baseUrl: `${baseUrl}/ollama`,
-        model: "qwen3:8b",
-        reasoningEffort: "high",
-      },
-      "minimal",
+      { provider: "ollama", protocol: "ollama", baseUrl: `${baseUrl}/ollama`, model: "qwen3:8b", reasoningEffort: "high" },
+      { adaptiveLightweight: true },
     );
     assert.equal(ol.body.think, "low");
+    assert.equal(ol.res.effectiveEffort, "low");
 
+    // 6. Non-reasoning model & off tier safety
     assert.deepEqual(
-      resolveEffectiveWireReasoningEffort(
-        { model: "gpt-4o-mini", protocol: "openai", reasoningEffort: "xhigh" },
-        "minimal",
-      ),
+      resolveEffectiveWireReasoningEffort({ model: "gpt-4o-mini", protocol: "openai", reasoningEffort: "xhigh" }, "low", true),
       {},
     );
     assert.deepEqual(
-      resolveEffectiveWireReasoningEffort(
-        { model: "gpt-6.1-terra", protocol: "openai", reasoningEffort: "off" },
-        "minimal",
-      ),
+      resolveEffectiveWireReasoningEffort({ model: "gpt-6.1-terra", protocol: "openai", reasoningEffort: "off" }, "low", true),
       { configuredEffort: "off", effectiveEffort: "none" },
     );
+  });
+
+  test("P0-1 HTTP 400/422 auto-fallback retry: unsupported minimal -> low, unsupported low -> configured effort (zero turn failure)", async () => {
+    streamTailDelayMs = 0;
+    forceHttp500 = false;
+
+    try {
+      // Case A: gateway rejects minimal (HTTP 400 unsupported_value) on gpt-5 -> automatically retries with low and succeeds!
+      rejectHttpStatus = 400;
+      rejectEffortValues = new Set(["minimal"]);
+      const beforeA = captured.length;
+      const resA = await makeLlm({
+        targets: [
+          {
+            provider: "strict-gw",
+            protocol: "openai",
+            baseUrl: `${baseUrl}/openai/v1`,
+            apiKey: makeFakeApiKey(),
+            model: "gpt-5",
+            reasoningEffort: "high",
+          },
+        ],
+      })({
+        system: "sys",
+        messages: [{ role: "user", content: "你好" }],
+        tools: [],
+        adaptiveLightweightEffort: true,
+      });
+      assert.equal(captured.length - beforeA, 2, "must perform exactly 1 fallback retry minimal -> low");
+      assert.equal(captured[beforeA]!.body.reasoning_effort, "minimal");
+      assert.equal(captured[beforeA + 1]!.body.reasoning_effort, "low");
+      assert.equal(resA.effectiveEffort, "low", "returned effectiveEffort must reflect the succeeding retry tier");
+      assert.equal(resA.configuredEffort, "high");
+
+      // Case B: esoteric custom proxy rejects BOTH minimal and low (HTTP 422) -> automatically falls back to configured xhigh!
+      rejectHttpStatus = 422;
+      rejectEffortValues = new Set(["minimal", "low"]);
+      const beforeB = captured.length;
+      const resB = await makeLlm({
+        targets: [
+          {
+            provider: "strict-custom",
+            protocol: "openai",
+            baseUrl: `${baseUrl}/openai/v1`,
+            apiKey: makeFakeApiKey(),
+            model: "gpt-6.1-terra",
+            reasoningEffort: "xhigh",
+          },
+        ],
+      })({
+        system: "sys",
+        messages: [{ role: "user", content: "你好" }],
+        tools: [],
+        adaptiveLightweightEffort: true,
+      });
+      assert.equal(captured.length - beforeB, 2, "must fall back low -> configured xhigh on HTTP 422");
+      assert.equal(captured[beforeB]!.body.reasoning_effort, "low");
+      assert.equal(captured[beforeB + 1]!.body.reasoning_effort, "xhigh");
+      assert.equal(resB.effectiveEffort, "xhigh", "returned effectiveEffort must match final succeeding xhigh");
+    } finally {
+      rejectEffortValues = new Set();
+      rejectHttpStatus = 400;
+    }
   });
 
   test("streams first visible text delta at 0ms (zero whole-packet buffering) across OpenAI Chat, Responses & Anthropic and logs ttftMs/totalMs/effectiveEffort in assistant.turn", async () => {
     streamTailDelayMs = 240;
     forceHttp500 = false;
+    rejectEffortValues = new Set();
     const fakeKey = makeFakeApiKey();
 
-    // 1. Direct protocol streaming check across OpenAI Chat, Responses, and Anthropic
     const targets: LlmTarget[] = [
       { provider: "custom", protocol: "openai", baseUrl: `${baseUrl}/openai/v1`, apiKey: fakeKey, model: "gpt-6.1-terra", reasoningEffort: "xhigh" },
       { provider: "custom-resp", protocol: "openai-responses", baseUrl: `${baseUrl}/responses/v1`, apiKey: fakeKey, model: "gpt-5.4", reasoningEffort: "xhigh" },
@@ -496,7 +657,7 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
         system: "sys",
         messages: [{ role: "user", content: "你好" }],
         tools: [],
-        reasoningEffortOverride: "minimal",
+        adaptiveLightweightEffort: true,
         onReasoning: () => eventOrder.push("reasoning"),
         onText: () => {
           eventOrder.push("text");
@@ -505,19 +666,14 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
       });
       const total = Date.now() - started;
       assert.ok(firstTokenAt !== null, `${target.protocol}: expected streamed onText`);
-      assert.ok(
-        firstTokenAt < 120,
-        `${target.protocol}: first token took ${firstTokenAt}ms (stream tail delay=${streamTailDelayMs}ms) — must stream immediately without whole-packet buffering`,
-      );
-      assert.ok(total >= 200, `${target.protocol}: expected full stream to finish after tail delay (got ${total}ms)`);
+      assert.ok(firstTokenAt < 120, `${target.protocol}: first token took ${firstTokenAt}ms (tail=${streamTailDelayMs}ms)`);
+      assert.ok(total >= 200);
       if (target.protocol === "openai") {
-        // Same-chunk reasoning + content MUST invoke onReasoning before onText.
         assert.equal(eventOrder[0], "reasoning");
         assert.equal(eventOrder[1], "text");
       }
     }
 
-    // 2. End-to-end Assistant + EventLog verification: 0ms draft push, adaptive effort, and structured assistant.turn logs
     const dir = mkdtempSync(join(tmpdir(), "hp-track-b-ttft-"));
     const store = new Store(join(dir, "relay.db"));
     const eventLog = new EventLog(store);
@@ -571,49 +727,38 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
         reminderTickMs: 600_000,
       });
 
-      // Turn 1: lightweight chitchat ("你是老百姓吗") -> converges to minimal & emits first draft well before 240ms tail!
+      // Turn 1: lightweight chitchat ("你是老百姓吗") -> converges to low on custom:gpt-6.1-terra & emits first draft well before 240ms tail!
       const capBeforeChitchat = captured.length;
       turnStartedAt = Date.now();
       asst.say("你是老百姓吗", { id: "v1", name: "Phone" });
       await (asst as unknown as { chain: Promise<unknown> }).chain;
 
-      assert.equal(captured[capBeforeChitchat]!.body.reasoning_effort, "minimal");
+      assert.equal(captured[capBeforeChitchat]!.body.reasoning_effort, "low");
       const firstStreamDraft = draftTimestamps.find((d) => d.streaming === true && d.text.includes("你好"));
       assert.ok(firstStreamDraft, "expected live streaming draft with first token before stream completed");
-      assert.ok(
-        firstStreamDraft.elapsedMs < 140,
-        `expected 0ms immediate emitLiveDraft on first text delta (got ${firstStreamDraft.elapsedMs}ms vs 240ms tail)`,
-      );
+      assert.ok(firstStreamDraft.elapsedMs < 140, `expected 0ms emitLiveDraft on first text delta, got ${firstStreamDraft.elapsedMs}ms`);
 
-      const turnLogs1 = eventLog.query({ kind: "assistant.turn", limit: 10 });
-      const chitchatLog = turnLogs1.at(-1)!;
-      assert.ok(chitchatLog, "expected assistant.turn log entry");
+      const chitchatLog = eventLog.query({ kind: "assistant.turn", limit: 10 }).at(-1)!;
       assert.equal(typeof chitchatLog.data?.ttftMs, "number");
       assert.equal(typeof chitchatLog.data?.totalMs, "number");
-      assert.ok(
-        Number(chitchatLog.data?.ttftMs) <= Number(chitchatLog.data?.totalMs),
-        `ttftMs (${String(chitchatLog.data?.ttftMs)}) must be <= totalMs (${String(chitchatLog.data?.totalMs)})`,
-      );
-      assert.ok(
-        Number(chitchatLog.data?.ttftMs) < 150,
-        `expected sub-tail ttftMs in assistant.turn log, got ${String(chitchatLog.data?.ttftMs)}ms`,
-      );
+      assert.ok(Number(chitchatLog.data?.ttftMs) <= Number(chitchatLog.data?.totalMs));
+      assert.ok(Number(chitchatLog.data?.ttftMs) < 150);
       assert.equal(chitchatLog.data?.configuredEffort, "xhigh");
-      assert.equal(chitchatLog.data?.effectiveEffort, "minimal");
+      assert.equal(chitchatLog.data?.effectiveEffort, "low");
       assert.ok(!JSON.stringify(chitchatLog).includes(fakeKey), "assistant.turn log must never leak API keys");
 
-      // Turn 2: complex technical request -> MUST keep xhigh untouched!
+      // Turn 2: short colloquial operational command ("把酒馆的先划掉") -> MUST fail closed and keep xhigh!
       streamTailDelayMs = 0;
-      const capBeforeComplex = captured.length;
-      asst.say("帮我排查一下 Mac 上 relay.ts 的 502 报错原因", { id: "v1", name: "Phone" });
+      const capBeforeColloquial = captured.length;
+      asst.say("把酒馆的先划掉", { id: "v1", name: "Phone" });
       await (asst as unknown as { chain: Promise<unknown> }).chain;
 
-      assert.equal(captured[capBeforeComplex]!.body.reasoning_effort, "xhigh");
-      const complexLog = eventLog.query({ kind: "assistant.turn", limit: 10 }).at(-1)!;
-      assert.equal(complexLog.data?.configuredEffort, "xhigh");
-      assert.equal(complexLog.data?.effectiveEffort, "xhigh");
+      assert.equal(captured[capBeforeColloquial]!.body.reasoning_effort, "xhigh");
+      const colloquialLog = eventLog.query({ kind: "assistant.turn", limit: 10 }).at(-1)!;
+      assert.equal(colloquialLog.data?.configuredEffort, "xhigh");
+      assert.equal(colloquialLog.data?.effectiveEffort, "xhigh");
 
-      // Turn 3: error before any text -> ttftMs must be strictly null!
+      // Turn 3: error before any text -> ttftMs strictly null!
       forceHttp500 = true;
       asst.say("你好", { id: "v1", name: "Phone" });
       await (asst as unknown as { chain: Promise<unknown> }).chain;
@@ -632,7 +777,11 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
     }
   });
 
-  test("0ms first-token draft push (<60ms throttle) + trailing delta flush + round>=1 tool follow-up preserves xhigh", async () => {
+  test("0ms first-token draft push (<45ms) + trailing delta flush + round>=1 tool follow-up preserves xhigh + server.ts primaryConfiguredEffort", async () => {
+    const serverSrc = readFileSync(resolve(import.meta.dirname, "../src/server.ts"), "utf8");
+    assert.match(serverSrc, /private primaryConfiguredEffort\(\)/);
+    assert.match(serverSrc, /const primary = this\.eff\.targets\[0\] \?\? this\.eff\.fallbackTargets\?\.\[0\];/);
+
     const dir = mkdtempSync(join(tmpdir(), "hp-track-b-multi-"));
     const store = new Store(join(dir, "relay.db"));
     const sealer = new Sealer(null);
@@ -640,7 +789,7 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
     let asst: Assistant | undefined;
 
     try {
-      const seenOverrides: Array<string | undefined> = [];
+      const seenOverrides: Array<{ override?: string; adaptive?: boolean }> = [];
       const draftEvents: Array<{ text: string; atMs: number; streaming?: boolean }> = [];
       let t0 = 0;
 
@@ -669,10 +818,9 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
         promptEpoch: 0,
         reminderTickMs: 600_000,
         llm: async (req) => {
-          seenOverrides.push(req.reasoningEffortOverride);
+          seenOverrides.push({ override: req.reasoningEffortOverride, adaptive: req.adaptiveLightweightEffort });
           callNum += 1;
           if (callNum === 1) {
-            // Round 0: emit first token at 0ms, second token at 10ms, hold 160ms before ending
             req.onText?.("第");
             await wait(10);
             req.onText?.("一");
@@ -687,7 +835,6 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
             };
           }
           if (callNum === 2) {
-            // Round 0 of multi-round tool turn (even with short query) returns a tool_use
             return {
               content: [{ type: "tool_use", id: "tc_1", name: "list_devices", input: {} }],
               stopReason: "tool_use",
@@ -696,7 +843,6 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
               effectiveEffort: req.reasoningEffortOverride ?? "xhigh",
             };
           }
-          // Round 1 (follow-up after tool_use) MUST NOT carry reasoningEffortOverride!
           req.onText?.("设备列表正常。");
           return {
             content: [{ type: "text", text: "设备列表正常。" }],
@@ -708,24 +854,24 @@ describe("Track B: Multi-protocol wire convergence, KV cache invariance, 0ms TTF
         },
       });
 
-      // 1. Verify 0ms first-token emit (< 40ms, strictly below 60ms throttle) AND trailing delta flush before 160ms gap ends
       t0 = Date.now();
       asst.say("你好", { id: "v1", name: "Phone" });
       await (asst as unknown as { chain: Promise<unknown> }).chain;
 
-      assert.equal(seenOverrides[0], "minimal");
+      assert.equal(seenOverrides[0]?.override, "low");
+      assert.equal(seenOverrides[0]?.adaptive, true);
       const firstDraft = draftEvents.find((e) => e.streaming === true && e.text === "第");
       assert.ok(firstDraft, "expected immediate draft with first visible token");
       assert.ok(firstDraft.atMs < 45, `first text delta must emit at 0ms (<45ms), got ${firstDraft.atMs}ms`);
       const trailingDraft = draftEvents.find((e) => e.streaming === true && e.text === "第一");
       assert.ok(trailingDraft, "second delta inside 60ms window must flush via trailing timer before 160ms pause ends");
-      assert.ok(trailingDraft.atMs < 150, `trailing delta should flush around ~60ms (got ${trailingDraft.atMs}ms)`);
+      assert.ok(trailingDraft.atMs < 150);
 
-      // 2. Verify round >= 1 follow-up after tool_use NEVER receives reasoningEffortOverride
       asst.say("你好", { id: "v1", name: "Phone" });
       await (asst as unknown as { chain: Promise<unknown> }).chain;
-      assert.equal(seenOverrides[1], "minimal", "round 0 of lightweight query carries override");
-      assert.equal(seenOverrides[2], undefined, "round >= 1 post-tool synthesis MUST preserve full xhigh (override=undefined)");
+      assert.equal(seenOverrides[1]?.override, "low");
+      assert.equal(seenOverrides[2]?.override, undefined, "round >= 1 post-tool synthesis MUST preserve full xhigh");
+      assert.equal(seenOverrides[2]?.adaptive, undefined);
     } finally {
       asst?.close();
       store.close();
@@ -775,8 +921,8 @@ describe("Track B: Relay hello.appBuild protocol round-trip & legacy client back
         const frames: ServerFrame[] = [];
         const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${token}` } });
         sockets.push(ws);
-        await new Promise<void>((resolve, reject) => {
-          ws.once("open", () => resolve());
+        await new Promise<void>((resolveFn, reject) => {
+          ws.once("open", () => resolveFn());
           ws.once("error", reject);
         });
         ws.on("message", (raw) => {
@@ -801,10 +947,8 @@ describe("Track B: Relay hello.appBuild protocol round-trip & legacy client back
       await connectAndHello(v2.token, { appVersion: "0.3.46", appBuild: "304602" });
       await connectAndHello(legacy.token, { appVersion: "0.3.45" });
 
-      // Wait briefly for relay hello broadcasts to settle
       await wait(100);
 
-      // 1. REST /v1/devices exposes distinct appBuild for v1 & v2 and omits it cleanly for legacy
       const devRes = await fetch(`${httpBase}/v1/devices`, {
         headers: { Authorization: `Bearer ${v1.token}` },
       });
@@ -819,25 +963,23 @@ describe("Track B: Relay hello.appBuild protocol round-trip & legacy client back
       assert.equal(byId.get(legacy.device.id)?.version, "0.3.45");
       assert.equal(byId.get(legacy.device.id)?.appBuild, undefined);
 
-      // 2. WebSocket device broadcast carries appBuild for v2
       const v2DeviceFrames = c1.frames.filter(
         (f): f is Extract<ServerFrame, { type: "device" }> =>
           f.type === "device" && f.device.id === v2.device.id && f.device.appBuild === "304602",
       );
       assert.ok(v2DeviceFrames.length >= 1, "expected device broadcast carrying appBuild=304602");
 
-      // 3. Relay device event logs distinguish 0.3.46 (304601) vs 0.3.46 (304602)
       const inspectStore = new Store(dbPath);
       try {
         const logs = inspectStore.queryEvents({ kind: "device", limit: 20 });
         const v1Hello = logs.find((r) => r.device === v1.device.id && r.msg.includes("hello"));
         const v2Hello = logs.find((r) => r.device === v2.device.id && r.msg.includes("hello"));
         const legacyHello = logs.find((r) => r.device === legacy.device.id && r.msg.includes("hello"));
-        assert.ok(v1Hello?.msg.includes("0.3.46 (304601)"), `expected build in log msg, got: ${v1Hello?.msg}`);
-        assert.ok(v2Hello?.msg.includes("0.3.46 (304602)"), `expected build in log msg, got: ${v2Hello?.msg}`);
+        assert.ok(v1Hello?.msg.includes("0.3.46 (304601)"));
+        assert.ok(v2Hello?.msg.includes("0.3.46 (304602)"));
         assert.equal(JSON.parse(v1Hello!.data!).appBuild, "304601");
         assert.equal(JSON.parse(v2Hello!.data!).appBuild, "304602");
-        assert.ok(legacyHello?.msg.includes("0.3.45"), `expected legacy hello log, got: ${legacyHello?.msg}`);
+        assert.ok(legacyHello?.msg.includes("0.3.45"));
         assert.equal(JSON.parse(legacyHello!.data!).appBuild, undefined);
       } finally {
         inspectStore.close();

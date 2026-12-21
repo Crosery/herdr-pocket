@@ -25,7 +25,6 @@ import {
   type HostMetricSeverity,
 } from "../lib/hostMetricsFormat";
 import { call } from "../lib/relay";
-import { mobileLinkPriority } from "../lib/mobileLinkPriority";
 import { friendlyError } from "../lib/session";
 import { useLive } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -308,7 +307,9 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
       const token = fenceRef.current.begin(liveHost.id, liveVerKey, force);
       if (!token) return;
       setLoading(true);
-      void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
+      // HostMetricsSheet is explicitly opened by the user: run with interactive priority so long
+      // assistant turns never stall or time out the visible hardware sheet.
+      void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS, { priority: "interactive" })
         .then((res) => {
           if (!aliveRef.current) return;
           if (!fenceRef.current.isCurrent(token, hostRef.current)) return;
@@ -337,24 +338,12 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     [],
   );
 
-  const [metricsDeferred, setMetricsDeferred] = useState(() =>
-    mobileLinkPriority.shouldDeferBackgroundProbe("host.metrics"),
-  );
-  useEffect(
-    () =>
-      mobileLinkPriority.subscribe((snap) => {
-        setMetricsDeferred(snap.deferringBackgroundProbes);
-      }),
-    [],
-  );
-
   useEffect(() => {
     if (
       !shouldPollHostMetrics({
         visible: visible && appActive,
         hostOnline: host.online,
         unsupported,
-        paused: metricsDeferred,
       })
     ) {
       return;
@@ -362,7 +351,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     fetchMetrics(false);
     const timer = setInterval(() => fetchMetrics(false), HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [appActive, fetchMetrics, host.online, metricsDeferred, unsupported, verKey, visible]);
+  }, [appActive, fetchMetrics, host.online, unsupported, verKey, visible]);
 
   if (!host.online) {
     return (

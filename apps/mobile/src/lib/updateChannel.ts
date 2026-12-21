@@ -193,19 +193,18 @@ export function resolveAppBuild(sources: {
   androidVersionCode?: string | number | null;
   platformOs?: string;
 }): string | undefined {
-  const platformPrimary =
-    sources.platformOs === "android"
-      ? sources.androidVersionCode
-      : sources.platformOs === "ios"
-        ? sources.iosBuildNumber
-        : undefined;
-  const candidates: Array<string | number | null | undefined> = [
-    sources.nativeBuild,
-    sources.expoNativeBuild,
-    platformPrimary,
-    sources.iosBuildNumber,
-    sources.androidVersionCode,
-  ];
+  const os = (sources.platformOs ?? "").trim().toLowerCase();
+  const candidates: Array<string | number | null | undefined> = [];
+  if (os === "ios") {
+    candidates.push(sources.nativeBuild, sources.expoNativeBuild, sources.iosBuildNumber);
+  } else if (os === "android") {
+    candidates.push(sources.nativeBuild, sources.expoNativeBuild, sources.androidVersionCode);
+  } else if (!os) {
+    candidates.push(sources.nativeBuild, sources.expoNativeBuild);
+  } else {
+    // Web and other non-mobile runtimes must never leak app.json ios.buildNumber or android.versionCode.
+    candidates.push(sources.nativeBuild);
+  }
   for (const raw of candidates) {
     if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
       return String(Math.trunc(raw)).slice(0, MAX_APP_BUILD_LENGTH);
