@@ -435,4 +435,39 @@ describe("P0 file encoding auto-detection, explicit reopen, lossless roundtrip, 
     const sjisYen = encodeTextWithEncoding("¥100‾", "shift_jis");
     assert.deepEqual(Array.from(sjisYen), [0x5c, 0x31, 0x30, 0x30, 0x7e]);
   });
+
+  test("Round-3 PUA ratio gate: allows legitimate UTF-16 Powerline/Nerd Font icons (U+E0B0/U+F8FF) while still blocking forged binaries", async () => {
+    const validText = "prompt \uE0B0 branch main \uF8FF 中文提示\n";
+    for (const enc of ["utf-16le", "utf-16be"] as const) {
+      const name = `powerline-${enc}.txt`;
+      const written = await writeFileContent(root, { path: name, content: validText, encoding: enc });
+      assert.equal(written.encoding, enc);
+      assert.equal(written.bom, true);
+
+      const readBack = await readFileSlice(root, { path: name });
+      assert.equal(readBack.binary, false, `${name} with Powerline/Nerd Font PUA glyphs must not be misclassified as binary`);
+      assert.equal(readBack.encoding, enc);
+      assert.equal(readBack.bom, true);
+      assert.equal(readBack.text, validText);
+
+      // Subsequent save without explicit encoding must keep exact UTF-16 encoding & PUA glyphs
+      const updated = `${validText}second line \uE0B0\n`;
+      const saved = await writeFileContent(root, { path: name, content: updated, expectedMtime: readBack.mtime });
+      assert.equal(saved.encoding, enc);
+      const readAgain = await readFileSlice(root, { path: name });
+      assert.equal(readAgain.binary, false);
+      assert.equal(readAgain.text, updated);
+    }
+
+    // Forged FF FE DE AD BE EF & pure PUA payloads MUST remain rejected as binary
+    const forgedSamples: Array<[string, Uint8Array]> = [
+      ["forged-deadbeef-r3.bin", Uint8Array.from([0xff, 0xfe, 0xde, 0xad, 0xbe, 0xef])],
+      ["pure-pua-r3.bin", encodeTextWithEncoding("\uE0B0\uF8FF", "utf-16le")],
+    ];
+    for (const [name, bytes] of forgedSamples) {
+      writeFileSync(join(root, name), bytes);
+      const res = await readFileSlice(root, { path: name });
+      assert.equal(res.binary, true, `${name} must still be rejected as binary`);
+    }
+  });
 });

@@ -8,6 +8,8 @@ pub const UTF16LE_BOM_BYTES: [u8; 2] = [0xFF, 0xFE];
 pub const UTF16BE_BOM_BYTES: [u8; 2] = [0xFE, 0xFF];
 
 const MIN_UTF16_BOM_TEXT_BYTES: usize = 4;
+/// Max Private Use Area (PUA) glyph ratio denominator in UTF-16 BOM sniff (1/4 = 25%).
+const UTF16_MAX_PUA_DENOMINATOR: usize = 4;
 const MAX_MULTIBYTE_CHAR_BYTES: usize = 4;
 const UNMAPPABLE_FALLBACK_BYTE: u8 = b'?';
 const LATIN1_FE_FF_BINARY_RATIO: f64 = 0.8;
@@ -99,9 +101,18 @@ fn is_disallowed_control_code_unit(code: u16) -> bool {
 fn is_disallowed_utf16_bmp_code_unit(code: u16) -> bool {
     is_disallowed_control_code_unit(code)
         || (0x007F..=0x009F).contains(&code)
-        || (0xE000..=0xF8FF).contains(&code)
         || (0xFDD0..=0xFDEF).contains(&code)
         || matches!(code, 0xFFFD | 0xFFFE | 0xFFFF)
+}
+
+fn is_utf16_common_text_code_unit(code: u16) -> bool {
+    matches!(code, 0x0009 | 0x000A | 0x000D)
+        || (0x0020..=0x007E).contains(&code)
+        || (0x00A0..=0x00FF).contains(&code)
+        || (0x3000..=0x30FF).contains(&code)
+        || (0x3400..=0x9FFF).contains(&code)
+        || (0xAC00..=0xD7AF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
 }
 
 fn has_disallowed_c0_control_bytes(bytes: &[u8]) -> bool {
@@ -131,6 +142,9 @@ fn is_valid_utf16_with_bom(
     }
     let body_end = bytes.len() - ((bytes.len() - 2) % 2);
     let mut i = 2usize;
+    let mut total_scalars = 0usize;
+    let mut pua_count = 0usize;
+    let mut common_text_count = 0usize;
     while i < body_end {
         let unit = if little_endian {
             u16::from_le_bytes([bytes[i], bytes[i + 1]])
@@ -139,7 +153,10 @@ fn is_valid_utf16_with_bom(
         };
         if (0xD800..=0xDBFF).contains(&unit) {
             if i + 2 >= body_end {
-                return is_truncated_sniff;
+                if !is_truncated_sniff {
+                    return false;
+                }
+                break;
             }
             let low = if little_endian {
                 u16::from_le_bytes([bytes[i + 2], bytes[i + 3]])
@@ -150,9 +167,13 @@ fn is_valid_utf16_with_bom(
                 return false;
             }
             let scalar = 0x10000u32 + (((unit as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
-            if scalar >= 0xF0000 || (scalar & 0xFFFF) == 0xFFFE || (scalar & 0xFFFF) == 0xFFFF {
+            if (scalar & 0xFFFF) == 0xFFFE || (scalar & 0xFFFF) == 0xFFFF {
                 return false;
             }
+            if scalar >= 0xF0000 {
+                pua_count += 1;
+            }
+            total_scalars += 1;
             i += 4;
             continue;
         }
@@ -162,7 +183,19 @@ fn is_valid_utf16_with_bom(
         if is_disallowed_utf16_bmp_code_unit(unit) {
             return false;
         }
+        if (0xE000..=0xF8FF).contains(&unit) {
+            pua_count += 1;
+        } else if is_utf16_common_text_code_unit(unit) {
+            common_text_count += 1;
+        }
+        total_scalars += 1;
         i += 2;
+    }
+    if pua_count > 0
+        && (common_text_count == 0
+            || pua_count.saturating_mul(UTF16_MAX_PUA_DENOMINATOR) > total_scalars)
+    {
+        return false;
     }
     true
 }
@@ -784,6 +817,23 @@ mod tests {
             odd_head.extend_from_slice(&[b'A', 0x00]);
         }
         assert!(detect_file_encoding_with_size(&odd_head, true, Some(8193)).binary);
+
+        // Legitimate UTF-16 text containing Powerline / Nerd Font PUA glyphs (U+E0B0, U+F8FF) MUST pass roundtrip
+        for enc in [FileEncoding::Utf16Le, FileEncoding::Utf16Be] {
+            let pua_text = "prompt \u{E0B0} branch main \u{F8FF} ok\n";
+            let encoded = encode_text_with_encoding(pua_text, enc);
+            let det = detect_file_encoding_with_size(&encoded, false, Some(encoded.len() as u64));
+            assert!(
+                !det.binary && det.encoding == enc && det.bom,
+                "valid UTF-16 text with PUA icons must not be misclassified as binary for {:?}",
+                enc
+            );
+            assert_eq!(decode_bytes_with_encoding(&encoded, enc, true), pua_text);
+        }
+
+        // Pure PUA / high-PUA-ratio forged UTF-16 payload MUST still be rejected as binary
+        let pure_pua = encode_text_with_encoding("\u{E0B0}\u{F8FF}", FileEncoding::Utf16Le);
+        assert!(detect_file_encoding_with_size(&pure_pua, false, Some(pure_pua.len() as u64)).binary);
 
         // Shift-JIS U+00A5 parity -> 0x5C
         assert_eq!(

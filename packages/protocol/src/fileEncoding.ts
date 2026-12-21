@@ -87,6 +87,8 @@ export const UTF16BE_BOM_BYTES = new Uint8Array([0xfe, 0xff]);
 
 /** Minimum byte length required for a UTF-16 BOM file to carry at least one 2-byte code unit. */
 const MIN_UTF16_BOM_TEXT_BYTES = 4;
+/** Max Private Use Area (PUA) glyph ratio denominator in UTF-16 BOM sniff (1/4 = 25%). */
+const UTF16_MAX_PUA_DENOMINATOR = 4;
 /** Maximum byte length of a single multi-byte sequence across supported encodings (GB18030 / UTF-8). */
 const MAX_MULTIBYTE_CHAR_BYTES = 4;
 /** Replacement byte (`?`) emitted when transcoding a character unrepresentable in a legacy charset. */
@@ -132,11 +134,20 @@ function isDisallowedUtf16BmpCodeUnit(code: number): boolean {
   if (isDisallowedControlCodeUnit(code)) return true;
   // Reject DEL and C1 control characters (U+007F..U+009F)
   if (code >= 0x007f && code <= 0x009f) return true;
-  // Reject BMP Private Use Area (catches forged binary payloads such as FF FE DE AD BE EF)
-  if (code >= 0xe000 && code <= 0xf8ff) return true;
   // Reject Unicode noncharacters (U+FDD0..U+FDEF, U+FFFE, U+FFFF) and replacement char (U+FFFD)
   if (code >= 0xfdd0 && code <= 0xfdef) return true;
   if (code === 0xfffd || code === 0xfffe || code === 0xffff) return true;
+  return false;
+}
+
+function isUtf16CommonTextCodeUnit(code: number): boolean {
+  if (code === 0x0009 || code === 0x000a || code === 0x000d) return true;
+  if (code >= 0x0020 && code <= 0x007e) return true;
+  if (code >= 0x00a0 && code <= 0x00ff) return true;
+  if (code >= 0x3000 && code <= 0x30ff) return true;
+  if (code >= 0x3400 && code <= 0x9fff) return true;
+  if (code >= 0xac00 && code <= 0xd7af) return true;
+  if (code >= 0xff00 && code <= 0xffef) return true;
   return false;
 }
 
@@ -162,6 +173,9 @@ function isValidUtf16WithBom(
   if (!isTruncatedSniff && bytes.length % 2 !== 0) return false;
   const bodyEnd = bytes.length - ((bytes.length - 2) % 2);
   let i = 2;
+  let totalScalars = 0;
+  let puaCount = 0;
+  let commonTextCount = 0;
   while (i < bodyEnd) {
     const unit = littleEndian
       ? bytes[i]! | (bytes[i + 1]! << 8)
@@ -169,17 +183,22 @@ function isValidUtf16WithBom(
     if (unit >= 0xd800 && unit <= 0xdbff) {
       if (i + 2 >= bodyEnd) {
         // Trailing high surrogate is valid only when truncated at the sniff window boundary.
-        return isTruncatedSniff;
+        if (!isTruncatedSniff) return false;
+        break;
       }
       const low = littleEndian
         ? bytes[i + 2]! | (bytes[i + 3]! << 8)
         : (bytes[i + 2]! << 8) | bytes[i + 3]!;
       if (low < 0xdc00 || low > 0xdfff) return false;
       const scalar = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
-      // Reject supplementary PUA (Planes 15-16) and plane noncharacters (U+xFFFE / U+xFFFF).
-      if (scalar >= 0xf0000 || (scalar & 0xffff) === 0xfffe || (scalar & 0xffff) === 0xffff) {
+      // Reject plane noncharacters (U+xFFFE / U+xFFFF); ratio-gate supplementary PUA (Planes 15-16).
+      if ((scalar & 0xffff) === 0xfffe || (scalar & 0xffff) === 0xffff) {
         return false;
       }
+      if (scalar >= 0xf0000) {
+        puaCount += 1;
+      }
+      totalScalars += 1;
       i += 4;
       continue;
     }
@@ -187,7 +206,16 @@ function isValidUtf16WithBom(
       return false;
     }
     if (isDisallowedUtf16BmpCodeUnit(unit)) return false;
+    if (unit >= 0xe000 && unit <= 0xf8ff) {
+      puaCount += 1;
+    } else if (isUtf16CommonTextCodeUnit(unit)) {
+      commonTextCount += 1;
+    }
+    totalScalars += 1;
     i += 2;
+  }
+  if (puaCount > 0 && (commonTextCount === 0 || puaCount * UTF16_MAX_PUA_DENOMINATOR > totalScalars)) {
+    return false;
   }
   return true;
 }
