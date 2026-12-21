@@ -6106,7 +6106,7 @@ export type ClientFrame =
   /** Host -> relay incremental ACP assistant turn stream (thinking, tool steps, text deltas). */
   | { type: "acp_stream"; streamId: string; event: AcpPromptStreamEvent }
   /** Viewer -> relay throttled privacy-safe owner presence & activity telemetry. */
-  | ViewerActivityFrame
+  | { type: "viewer_activity"; surface: ViewerActivityFrame["surface"]; kind: ViewerActivityFrame["kind"]; label?: string; agentKey?: string; deviceName?: string; ts?: number }
   | { type: "ping"; t: number }
   /** A batch of the client's own log lines (at most 200); stored per device. Older relays ignore it. */
   | { type: "log"; entries: ClientLogEntry[] };

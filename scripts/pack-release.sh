@@ -32,6 +32,7 @@ done
 for d in "$root"/packages/*/; do copy "packages/$(basename "$d")"; done
 copy apps/relay
 copy apps/hostd
+copy plugins
 copy deploy
 copy scripts
 # Readable by the service user whatever the working copy's modes are.
