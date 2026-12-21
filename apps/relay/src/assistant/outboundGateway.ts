@@ -106,7 +106,7 @@ export interface NotifyOwnerRequest {
 }
 
 export interface ChannelReplyRequest {
-  targetChannel: "wechat" | "feishu" | "qq";
+  targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk";
   chatType: "dm" | "group";
   threadId?: string;
   replyToMessageId?: string;

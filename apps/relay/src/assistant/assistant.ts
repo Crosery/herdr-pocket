@@ -1757,6 +1757,15 @@ export class Assistant {
     const out = new Set<AssistantReachoutChannel>(["phone_push", "desktop_notify"]);
     for (const c of this.connectors) {
       if (!c.enabled) continue;
+      const ep = (c.endpoint || "").toLowerCase();
+      if (c.kind === "wecom" || ep.startsWith("wecom://")) {
+        out.add("wecom");
+        continue;
+      }
+      if (c.kind === "dingtalk" || ep.startsWith("dingtalk://")) {
+        out.add("dingtalk");
+        continue;
+      }
       const ch = normalizeReachoutChannel(c.kind);
       if (ch) out.add(ch);
     }

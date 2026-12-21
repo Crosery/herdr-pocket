@@ -20,7 +20,7 @@ import type {
   AssistantConnectorTestResult,
   AssistantOrigin,
 } from "@herdr-pocket/protocol";
-import type { FeishuConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configstore.ts";
 
 // ---------------------------------------------------------------------------
 // Documented Named Constants
@@ -982,7 +982,7 @@ export interface FeishuBridgeInboundRequest {
 }
 
 export interface FeishuBridgeDeps {
-  getSecret: (connectorId: string) => FeishuConnectorSecret | null;
+  getSecret: (connectorId: string) => ConnectorSecretRecord | null;
   saveSecret: (connectorId: string, secret: FeishuConnectorSecret, actor: string) => void;
   onMetadataUpdated?: (
     connectorId: string,
@@ -1031,6 +1031,11 @@ export class FeishuBridgeManager {
     this.now = deps.now ?? Date.now;
   }
 
+  private getFeishuSecret(connectorId: string): FeishuConnectorSecret | null {
+    const rec = this.deps.getSecret(connectorId);
+    return rec?.kind === "feishu" ? rec : null;
+  }
+
   /** Reconcile active Feishu WS runtimes against the current enabled connector list. */
   sync(
     connectors: readonly AssistantConnectorConfig[],
@@ -1040,7 +1045,7 @@ export class FeishuBridgeManager {
     const activeIds = new Set<string>();
     for (const conn of connectors) {
       if (conn.kind !== "feishu" || !conn.enabled) continue;
-      const secret = this.deps.getSecret(conn.id);
+      const secret = this.getFeishuSecret(conn.id);
       if (!secret || !secret.appId || !secret.appSecret) continue;
       activeIds.add(conn.id);
 
@@ -1074,7 +1079,7 @@ export class FeishuBridgeManager {
   /** Enrich a connector view with live WS/pairing/timestamp state (never leaking secrets). */
   enrichConnector(conn: AssistantConnectorConfig): AssistantConnectorConfig {
     if (conn.kind !== "feishu") return conn;
-    const secret = this.deps.getSecret(conn.id);
+    const secret = this.getFeishuSecret(conn.id);
     const isLongConnConnector = Boolean(secret) || Boolean(conn.endpoint?.startsWith("feishu://"));
     if (!isLongConnConnector) return conn;
     const rt = this.runtimes.get(conn.id);
@@ -1122,7 +1127,7 @@ export class FeishuBridgeManager {
   /** Perform a real credential & connection check for a Feishu connector (used by /connectors/test). */
   async testConnector(connectorId: string): Promise<AssistantConnectorTestResult> {
     const testedAt = this.now();
-    const secret = this.deps.getSecret(connectorId);
+    const secret = this.getFeishuSecret(connectorId);
     if (!secret || !secret.appId || !secret.appSecret) {
       return {
         ok: false,

@@ -1,37 +1,26 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import type { AssistantConnectorConfig, AssistantConnectorKind } from "@herdr-pocket/protocol";
+import { createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
+import {
+  SOCIAL_QR_PLATFORMS,
+  type AssistantConnectorConfig,
+  type AssistantConnectorKind,
+  type SocialProvisionAttemptView,
+  type SocialProvisionErrorCode,
+  type SocialProvisionStage,
+  type SocialProvisionStatus,
+  type SocialQrPlatform,
+} from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord } from "./configstore.ts";
+import { FEISHU_REQUIRED_EVENTS, FEISHU_REQUIRED_TENANT_SCOPES } from "./feishuBridge.ts";
 
-export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "wecom", "dingtalk"] as const;
-export type SocialQrPlatform = (typeof SOCIAL_QR_PLATFORMS)[number];
-
-export type SocialProvisionStatus =
-  | "starting"
-  | "pending"
-  | "scanned"
-  | "slow_down"
-  | "saving"
-  | "connected"
-  | "failed"
-  | "cancelled"
-  | "expired";
-
-export type SocialProvisionStage = "qr.begin" | "qr.poll" | "credentials.save";
-
-export type SocialProvisionErrorCode =
-  | "network_error"
-  | "timeout"
-  | "http_error"
-  | "provider_rejected"
-  | "invalid_qr"
-  | "invalid_response"
-  | "access_denied"
-  | "expired"
-  | "verify_required"
-  | "verify_blocked"
-  | "credentials_invalid"
-  | "credentials_save_failed"
-  | "provision_failed";
+export {
+  SOCIAL_QR_PLATFORMS,
+  type SocialProvisionAttemptView,
+  type SocialProvisionErrorCode,
+  type SocialProvisionStage,
+  type SocialProvisionStatus,
+  type SocialQrPlatform,
+};
 
 export interface SocialProvisionDiagnostic {
   attemptId: string;
@@ -43,32 +32,10 @@ export interface SocialProvisionDiagnostic {
   providerCode?: string;
 }
 
-export interface SocialProvisionAttemptView {
-  id: string;
-  platform: SocialQrPlatform;
-  status: SocialProvisionStatus;
-  /** Verified platform QR target URL; encoded to PNG locally by the client UI. */
-  qrUrl?: string;
-  /** Human-friendly scanning instruction. */
-  instruction: string;
-  /** Optional status detail shown under the QR code. */
-  statusText?: string;
-  expiresAt: number;
-  createdAt: number;
-  error?: string;
-  errorCode?: SocialProvisionErrorCode;
-  stage?: SocialProvisionStage;
-  hint?: string;
-  httpStatus?: number;
-  providerCode?: string;
-  referenceId?: string;
-  connectorId?: string;
-  connectorLabel?: string;
-}
-
 export interface ProvisionedConnectorPayload {
   kind: AssistantConnectorKind;
   label: string;
+  botName?: string;
   endpoint?: string;
   accountHint?: string;
   note: string;
@@ -117,24 +84,116 @@ class ProvisionFailure extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Documented Protocol Constants
+// ---------------------------------------------------------------------------
+
+/** Default QR session lifetime (5 minutes) aligned with platform QR expiry windows. */
 const DEFAULT_TTL_MS = 5 * 60_000;
+/** Minimum QR session lifetime clamp in seconds for platforms returning small/invalid expires_in. */
+const MIN_QR_TTL_S = 60;
+/** Maximum simultaneous tracked provisioning attempts per relay instance. */
 const MAX_ATTEMPTS = 6;
+/** Finished attempts retained briefly so in-flight UI poll requests observe terminal state. */
+const ATTEMPT_RETENTION_AFTER_DONE_MS = 60_000;
+/** Default bounded wait in beginReady() for upstream QR URL issuance. */
+const BEGIN_READY_WAIT_MS = 6_000;
+/** Standard HTTP timeout for short JSON registration/poll requests. */
 const HTTP_TIMEOUT_MS = 15_000;
+/** Best-effort Feishu /bot/v3/info profile lookup timeout after QR approval. */
+const FEISHU_BOT_INFO_TIMEOUT_MS = 5_000;
+/** WeChat iLink get_qrcode_status long-poll hold duration. */
 const WECHAT_LONG_POLL_TIMEOUT_MS = 35_000;
+/** WeChat status poll sleep between requests (ms). */
+const WECHAT_POLL_INTERVAL_MS = 1_500;
+/** QQ bind task poll cadence (ms). */
+const QQ_POLL_INTERVAL_MS = 2_000;
+/** WeCom QR status poll cadence (ms). */
+const WECOM_POLL_INTERVAL_MS = 3_000;
+/** Feishu / DingTalk default poll cadence (seconds) when server omits interval. */
+const DEFAULT_DEVICE_FLOW_POLL_S = 5;
+/** Production poll interval floor and ceiling (ms). */
+const MIN_POLL_INTERVAL_MS = 1_000;
+const MAX_POLL_INTERVAL_MS = 10_000;
+/** Backoff step when Feishu RFC 8628 returns slow_down without an interval. */
+const FEISHU_SLOW_DOWN_INCREMENT_MS = 2_000;
+/** WeChat iLink protocol application headers. */
 const WECHAT_ILINK_APP_ID = "bot";
 const WECHAT_ILINK_CLIENT_VERSION = String((2 << 16) | (4 << 8) | 6);
+/** QQ AES-256-GCM bind secret parameters: key(32B), raw = iv(12B) + ciphertext + tag(16B). */
+const QQ_AES_KEY_BYTES = 32;
+const QQ_GCM_IV_BYTES = 12;
+const QQ_GCM_TAG_BYTES = 16;
+/** Safe upper bounds for public UI metadata fields. */
+const SAFE_ERROR_TEXT_MAX_CHARS = 160;
+const ACCOUNT_HINT_MAX_CHARS = 48;
+/** Canonical source parameter identifying Herdr Pocket to official IM onboarding flows. */
+const PROVISION_SOURCE_ID = "herdr-pocket";
+
+const FEISHU_REGISTRATION_PATH = "/oauth/v1/app/registration";
+const FEISHU_OPEN_API_BASE = "https://open.feishu.cn";
+const LARK_OPEN_API_BASE = "https://open.larksuite.com";
+const QQ_CREATE_BIND_TASK_URL = "https://q.qq.com/lite/create_bind_task";
+const QQ_POLL_BIND_RESULT_URL = "https://q.qq.com/lite/poll_bind_result";
+const QQ_CONNECT_PAGE_BASE = "https://q.qq.com/qqbot/openclaw/connect.html";
+const WECHAT_ILINK_DEFAULT_BASE = "https://ilinkai.weixin.qq.com/";
+
+/** Pre-authorized Feishu tenant scopes and event subscriptions embedded in QR addons. */
+export const FEISHU_QR_ADDONS = {
+  scopes: {
+    tenant: [
+      ...new Set([
+        ...FEISHU_REQUIRED_TENANT_SCOPES,
+        "im:message",
+        "im:message.group_msg",
+        "im:chat:readonly",
+      ]),
+    ],
+  },
+  events: {
+    items: {
+      tenant: [...FEISHU_REQUIRED_EVENTS],
+    },
+  },
+  callbacks: { items: [] as string[] },
+} as const;
 
 const INSTRUCTIONS: Record<SocialQrPlatform, string> = {
   wechat: "用手机微信扫一扫，确认授权后自动接入私人助理。",
   feishu: "用手机飞书 / Lark 扫一扫，按提示确认创建机器人应用，完成后自动接入。",
+  qq: "用手机 QQ 扫一扫，按提示确认创建并绑定 QQ 机器人，完成后自动接入。",
   wecom: "用企业微信扫一扫，确认创建智能机器人，完成后自动接入。",
   dingtalk: "用手机钉钉扫一扫，确认授权机器人应用，完成后自动接入。",
 };
 
-const FEISHU_REGISTRATION_PATH = "/oauth/v1/app/registration";
-
 export function isSocialQrPlatform(value: unknown): value is SocialQrPlatform {
   return typeof value === "string" && (SOCIAL_QR_PLATFORMS as readonly string[]).includes(value);
+}
+
+/** Encodes Feishu QR pre-authorization addons payload as gzip + base64url (no padding). */
+export function encodeFeishuAddons(addons: unknown = FEISHU_QR_ADDONS): string {
+  const json = Buffer.from(JSON.stringify(addons), "utf8");
+  return gzipSync(json).toString("base64url");
+}
+
+/**
+ * Decrypts QQ official QR bind secret (`bot_encrypt_secret`) using AES-256-GCM.
+ * Wire layout: base64(`iv(12) + ciphertext + authTag(16)`).
+ */
+export function decryptQqBindSecret(encryptedSecretB64: string, aesKeyB64: string): string {
+  const key = Buffer.from(aesKeyB64.trim(), "base64");
+  const raw = Buffer.from(encryptedSecretB64.trim(), "base64");
+  if (key.byteLength !== QQ_AES_KEY_BYTES || raw.byteLength < QQ_GCM_IV_BYTES + QQ_GCM_TAG_BYTES) {
+    throw new Error("invalid qq encrypted secret payload");
+  }
+  const iv = raw.subarray(0, QQ_GCM_IV_BYTES);
+  const tag = raw.subarray(raw.byteLength - QQ_GCM_TAG_BYTES);
+  const ciphertext = raw.subarray(QQ_GCM_IV_BYTES, raw.byteLength - QQ_GCM_TAG_BYTES);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8").trim();
+  if (!plain) throw new Error("empty qq secret after decryption");
+  return plain;
 }
 
 /** Strict HTTPS host allowlist so upstream redirects or tampered URLs can never become QR targets. */
@@ -193,7 +252,7 @@ function safeErrorText(err: unknown, fallback: string): string {
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const clean = msg.replace(/[\r\n]+/g, " ").trim();
   if (!clean || /secret|token|password|authorization/i.test(clean)) return fallback;
-  return clean.slice(0, 160);
+  return clean.slice(0, SAFE_ERROR_TEXT_MAX_CHARS);
 }
 
 function isTimeoutError(err: unknown, outerSignal: AbortSignal): boolean {
@@ -298,8 +357,59 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+async function fetchFeishuBotProfileBestEffort(
+  fetchImpl: typeof fetch,
+  region: "feishu" | "lark",
+  appId: string,
+  appSecret: string,
+  outerSignal: AbortSignal,
+): Promise<{ appName?: string; openId?: string } | null> {
+  const apiBase = region === "lark" ? LARK_OPEN_API_BASE : FEISHU_OPEN_API_BASE;
+  try {
+    const tokenRes = await fetchImpl(`${apiBase}/open-apis/auth/v3/tenant_access_token/internal`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+      redirect: "error",
+      signal: AbortSignal.any([outerSignal, AbortSignal.timeout(FEISHU_BOT_INFO_TIMEOUT_MS)]),
+    });
+    if (!tokenRes.ok) return null;
+    const tokenJson = (await tokenRes.json().catch(() => null)) as {
+      code?: number;
+      tenant_access_token?: string;
+    } | null;
+    if (!tokenJson || tokenJson.code !== 0 || typeof tokenJson.tenant_access_token !== "string" || !tokenJson.tenant_access_token) {
+      return null;
+    }
+    const infoRes = await fetchImpl(`${apiBase}/open-apis/bot/v3/info`, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${tokenJson.tenant_access_token}`,
+        accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.any([outerSignal, AbortSignal.timeout(FEISHU_BOT_INFO_TIMEOUT_MS)]),
+    });
+    if (!infoRes.ok) return null;
+    const infoJson = (await infoRes.json().catch(() => null)) as {
+      code?: number;
+      bot?: { app_name?: string; open_id?: string };
+      data?: { bot?: { app_name?: string; open_id?: string } };
+    } | null;
+    if (!infoJson || (infoJson.code !== undefined && infoJson.code !== 0)) return null;
+    const bot = infoJson.bot ?? infoJson.data?.bot;
+    const appName = typeof bot?.app_name === "string" && bot.app_name.trim() ? bot.app_name.trim().slice(0, 64) : undefined;
+    const openId = typeof bot?.open_id === "string" && bot.open_id.trim() ? bot.open_id.trim() : undefined;
+    if (!appName && !openId) return null;
+    return { ...(appName ? { appName } : {}), ...(openId ? { openId } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Pure-HTTPS QR quick-connect provisioner for Chinese & enterprise IM channels.
+ * Pure-HTTPS QR quick-connect provisioner for all 5 Chinese & enterprise IM channels
+ * (WeChat, Feishu/Lark, QQ, WeCom, DingTalk).
  * Never persists or exposes app secrets in status views; binds every QR URL to its
  * official platform domain before surfacing it to clients.
  */
@@ -323,7 +433,11 @@ export class SocialProvisioner {
   }
 
   /** Starts QR provisioning and awaits the initial QR code (typically ~150-300ms) so the UI renders immediately. */
-  async beginReady(platform: SocialQrPlatform, actor = "user", waitMs = 6_000): Promise<SocialProvisionAttemptView> {
+  async beginReady(
+    platform: SocialQrPlatform,
+    actor = "user",
+    waitMs = BEGIN_READY_WAIT_MS,
+  ): Promise<SocialProvisionAttemptView> {
     const attempt = this.createAttempt(platform, actor);
     await Promise.race([
       attempt.qrReady,
@@ -410,7 +524,7 @@ export class SocialProvisioner {
 
   private intervalMs(platformMs: number): number {
     if (this.deps.pollIntervalOverrideMs !== undefined) return Math.max(1, this.deps.pollIntervalOverrideMs);
-    return Math.min(Math.max(platformMs, 1000), 10_000);
+    return Math.min(Math.max(platformMs, MIN_POLL_INTERVAL_MS), MAX_POLL_INTERVAL_MS);
   }
 
   private evict(): void {
@@ -421,7 +535,7 @@ export class SocialProvisioner {
         attempt.status === "cancelled" ||
         attempt.status === "failed" ||
         attempt.status === "expired";
-      if ((done && now - attempt.createdAt > 60_000) || now > attempt.expiresAt + 60_000) {
+      if ((done && now - attempt.createdAt > ATTEMPT_RETENTION_AFTER_DONE_MS) || now > attempt.expiresAt + ATTEMPT_RETENTION_AFTER_DONE_MS) {
         attempt.controller.abort();
         this.attempts.delete(id);
       }
@@ -461,6 +575,7 @@ export class SocialProvisioner {
       let payload: ProvisionedConnectorPayload;
       if (attempt.platform === "wechat") payload = await this.runWechat(attempt);
       else if (attempt.platform === "feishu") payload = await this.runFeishu(attempt);
+      else if (attempt.platform === "qq") payload = await this.runQq(attempt);
       else if (attempt.platform === "wecom") payload = await this.runWecom(attempt);
       else payload = await this.runDingtalk(attempt);
 
@@ -534,7 +649,7 @@ export class SocialProvisioner {
   }
 
   private async runWechat(attempt: InternalAttempt): Promise<ProvisionedConnectorPayload> {
-    const base = "https://ilinkai.weixin.qq.com/";
+    const base = WECHAT_ILINK_DEFAULT_BASE;
     const { data: begun } = await fetchJsonWithStatus<{
       qrcode?: string;
       qrcode_img_content?: string;
@@ -570,7 +685,7 @@ export class SocialProvisioner {
     attempt.qrUrl = qrUrl;
     attempt.status = "pending";
     attempt.statusText = "等待手机微信扫码…";
-    attempt.expiresAt = this.now() + 5 * 60_000;
+    attempt.expiresAt = this.now() + DEFAULT_TTL_MS;
     attempt.resolveQrReady();
 
     let pollBase = base;
@@ -579,14 +694,18 @@ export class SocialProvisioner {
         status?: string;
         baseurl?: string;
         ilink_user_id?: string;
+        ilink_bot_id?: string;
         bot_id?: string;
+        bot_token?: string;
       } | null = null;
       try {
         const resp = await fetchJsonWithStatus<{
           status?: string;
           baseurl?: string;
           ilink_user_id?: string;
+          ilink_bot_id?: string;
           bot_id?: string;
+          bot_token?: string;
         }>(this.fetchImpl, `${pollBase}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`, {
           method: "GET",
           headers: wechatCommonHeaders(),
@@ -604,16 +723,44 @@ export class SocialProvisioner {
       }
       const st = statusRes?.status;
       if (st === "confirmed") {
-        const verifiedBase = pinHttpsHost(statusRes?.baseurl, ["weixin.qq.com", "wechat.com"], {
-          allowSubdomains: true,
-        });
-        const hint = (statusRes?.ilink_user_id || statusRes?.bot_id || "微信扫码账号").slice(0, 48);
+        const rawBase = typeof statusRes?.baseurl === "string" ? statusRes.baseurl.trim() : "";
+        const verifiedBase = rawBase
+          ? pinHttpsHost(rawBase, ["weixin.qq.com", "wechat.com"], { allowSubdomains: true })
+          : base;
+        if (!verifiedBase) {
+          throw new ProvisionFailure(
+            "invalid_qr",
+            "qr.poll",
+            "微信返回的服务地址不在官方域名白名单",
+            "请点击「刷新二维码」重新扫码。",
+          );
+        }
+        const botToken = typeof statusRes?.bot_token === "string" ? statusRes.bot_token.trim() : "";
+        if (!botToken) {
+          throw new ProvisionFailure(
+            "credentials_invalid",
+            "qr.poll",
+            "微信扫码结果缺少机器人凭证",
+            "请点击「刷新二维码」重新确认授权。",
+          );
+        }
+        const normalizedBase = verifiedBase.replace(/\/+$/, "");
+        const botId = (statusRes?.ilink_bot_id || statusRes?.bot_id || "").trim() || undefined;
+        const ownerIlinkId = (statusRes?.ilink_user_id || "").trim() || undefined;
+        const hint = (ownerIlinkId || botId || "微信扫码账号").slice(0, ACCOUNT_HINT_MAX_CHARS);
         return {
           kind: "wechat",
           label: "微信",
-          endpoint: verifiedBase ?? base,
+          endpoint: verifiedBase,
           accountHint: hint,
-          note: "微信扫码快速接入 · 自动汇总私信与提醒",
+          note: "微信扫码快速接入 · iLink 长轮询双向收发",
+          credentials: {
+            kind: "wechat",
+            botToken,
+            baseUrl: normalizedBase,
+            ...(botId ? { botId } : {}),
+            ...(ownerIlinkId ? { ownerIlinkId } : {}),
+          },
         };
       }
       if (st === "scaned" || st === "scaned_but_redirect" || st === "binded_redirect") {
@@ -645,7 +792,7 @@ export class SocialProvisioner {
           "点击「刷新二维码」即可重新扫码。",
         );
       }
-      await sleepAbortable(this.intervalMs(1500), attempt.controller.signal);
+      await sleepAbortable(this.intervalMs(WECHAT_POLL_INTERVAL_MS), attempt.controller.signal);
     }
     throw new ProvisionFailure("expired", "qr.poll", "二维码已过期，请重新生成", "点击「刷新二维码」即可重新扫码。");
   }
@@ -696,14 +843,28 @@ export class SocialProvisioner {
       );
     }
     const qrTarget = new URL(verifiedUri);
+    qrTarget.searchParams.set("from", "sdk");
+    qrTarget.searchParams.set("source", PROVISION_SOURCE_ID);
+    qrTarget.searchParams.set("tp", "sdk");
+    qrTarget.searchParams.set("createOnly", "true");
     qrTarget.searchParams.set("name", "Herdr Pocket 助理");
     qrTarget.searchParams.set("desc", "在飞书里直接对话的私人 AI 助理");
-    attempt.qrUrl = qrTarget.href;
+    qrTarget.searchParams.set("addons", encodeFeishuAddons(FEISHU_QR_ADDONS));
+    const safeQrHref = pinHttpsHost(qrTarget.href, ["feishu.cn", "larksuite.com"], { allowSubdomains: true });
+    if (!safeQrHref) {
+      throw new ProvisionFailure(
+        "invalid_qr",
+        "qr.begin",
+        "飞书二维码链接未通过安全域名校验",
+        "请点击「刷新二维码」重试。",
+      );
+    }
+    attempt.qrUrl = safeQrHref;
     attempt.status = "pending";
     attempt.statusText = "等待手机飞书扫码确认…";
-    attempt.expiresAt = this.now() + Math.max(60, begun.expires_in ?? begun.expire_in ?? 300) * 1000;
+    attempt.expiresAt = this.now() + Math.max(MIN_QR_TTL_S, begun.expires_in ?? begun.expire_in ?? DEFAULT_TTL_MS / 1000) * 1000;
     attempt.resolveQrReady();
-    let pollMs = this.intervalMs((begun.interval ?? 5) * 1000);
+    let pollMs = this.intervalMs((begun.interval ?? DEFAULT_DEVICE_FLOW_POLL_S) * 1000);
 
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
       await sleepAbortable(pollMs, attempt.controller.signal);
@@ -731,7 +892,7 @@ export class SocialProvisioner {
         continue;
       }
       if (polled.client_id && polled.client_secret) {
-        const isLark = polled.user_info?.tenant_brand === "lark";
+        const isLark = polled.user_info?.tenant_brand === "lark" || baseUrl.includes("larksuite.com");
         const region = isLark ? "lark" : "feishu";
         const appId = polled.client_id.trim();
         const appSecret = polled.client_secret.trim();
@@ -739,11 +900,19 @@ export class SocialProvisioner {
           typeof polled.user_info?.open_id === "string" && polled.user_info.open_id.trim()
             ? polled.user_info.open_id.trim()
             : undefined;
+        const profile = await fetchFeishuBotProfileBestEffort(
+          this.fetchImpl,
+          region,
+          appId,
+          appSecret,
+          attempt.controller.signal,
+        );
         return {
           kind: "feishu",
-          label: isLark ? "Lark" : "飞书",
+          label: profile?.appName || (isLark ? "Lark" : "飞书"),
+          ...(profile?.appName ? { botName: profile.appName } : {}),
           endpoint: `feishu://${region}/${appId}`,
-          accountHint: appId,
+          accountHint: appId.slice(0, ACCOUNT_HINT_MAX_CHARS),
           region,
           note: "飞书扫码创建机器人 · 长连接双向收发",
           credentials: {
@@ -751,6 +920,8 @@ export class SocialProvisioner {
             region,
             appId,
             appSecret,
+            ...(profile?.openId ? { botOpenId: profile.openId } : {}),
+            ...(profile?.appName ? { botName: profile.appName } : {}),
             ...(ownerOpenId ? { ownerOpenId } : {}),
           },
         };
@@ -766,7 +937,7 @@ export class SocialProvisioner {
         const serverInterval = Number(polled.interval);
         pollMs = Number.isFinite(serverInterval) && serverInterval > 0
           ? this.intervalMs(serverInterval * 1000)
-          : Math.min(pollMs + 2000, 10_000);
+          : Math.min(pollMs + FEISHU_SLOW_DOWN_INCREMENT_MS, MAX_POLL_INTERVAL_MS);
         continue;
       }
       if (polled.error === "access_denied") {
@@ -803,9 +974,138 @@ export class SocialProvisioner {
     throw new ProvisionFailure("expired", "qr.poll", "二维码已过期，请重新生成", "点击「刷新二维码」即可重新扫码。");
   }
 
+  private async runQq(attempt: InternalAttempt): Promise<ProvisionedConnectorPayload> {
+    const aesKeyB64 = randomBytes(QQ_AES_KEY_BYTES).toString("base64");
+    const { data: begun } = await fetchJsonWithStatus<{
+      retcode?: number | string;
+      msg?: string;
+      data?: { task_id?: string; connect_url?: string };
+    }>(this.fetchImpl, QQ_CREATE_BIND_TASK_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key: aesKeyB64 }),
+      stage: "qr.begin",
+      signal: attempt.controller.signal,
+    });
+    const taskId = typeof begun?.data?.task_id === "string" ? begun.data.task_id.trim() : "";
+    if (!begun || isNonZeroCode(begun.retcode) || !taskId) {
+      const code = safeProviderCode(begun?.retcode);
+      throw new ProvisionFailure(
+        "provider_rejected",
+        "qr.begin",
+        safeErrorText(begun?.msg, "QQ 机器人扫码初始化失败"),
+        "请稍后点击「刷新二维码」重试，或改用「手动填凭证」填写 AppID 与 AppSecret。",
+        { ...(code ? { providerCode: code } : {}) },
+      );
+    }
+    const candidateUrl = begun.data?.connect_url
+      ? begun.data.connect_url
+      : `${QQ_CONNECT_PAGE_BASE}?task_id=${encodeURIComponent(taskId)}&source=${PROVISION_SOURCE_ID}&_wv=2`;
+    const qrUrl = pinHttpsHost(candidateUrl, ["q.qq.com"]);
+    if (!qrUrl) {
+      throw new ProvisionFailure(
+        "invalid_qr",
+        "qr.begin",
+        "QQ 返回的扫码链接不在官方域名白名单",
+        "请点击「刷新二维码」重试。",
+      );
+    }
+    attempt.qrUrl = qrUrl;
+    attempt.status = "pending";
+    attempt.statusText = "等待手机 QQ 扫码确认…";
+    attempt.expiresAt = this.now() + DEFAULT_TTL_MS;
+    attempt.resolveQrReady();
+
+    while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
+      await sleepAbortable(this.intervalMs(QQ_POLL_INTERVAL_MS), attempt.controller.signal);
+      const { data: polled } = await fetchJsonWithStatus<{
+        retcode?: number | string;
+        msg?: string;
+        data?: {
+          status?: number | string;
+          bot_appid?: string;
+          bot_encrypt_secret?: string;
+          user_openid?: string;
+        };
+      }>(this.fetchImpl, QQ_POLL_BIND_RESULT_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ task_id: taskId }),
+        stage: "qr.poll",
+        signal: attempt.controller.signal,
+      });
+      if (!polled || isNonZeroCode(polled.retcode)) {
+        const code = safeProviderCode(polled?.retcode);
+        throw new ProvisionFailure(
+          "provider_rejected",
+          "qr.poll",
+          safeErrorText(polled?.msg, "QQ 扫码状态查询失败"),
+          "请点击「刷新二维码」重试，或改用手动填写凭证。",
+          { ...(code ? { providerCode: code } : {}) },
+        );
+      }
+      const st = Number(polled.data?.status ?? 0);
+      if (st === 2) {
+        const appId = typeof polled.data?.bot_appid === "string" ? polled.data.bot_appid.trim() : "";
+        const encSecret = typeof polled.data?.bot_encrypt_secret === "string" ? polled.data.bot_encrypt_secret.trim() : "";
+        const ownerOpenId =
+          typeof polled.data?.user_openid === "string" && polled.data.user_openid.trim()
+            ? polled.data.user_openid.trim()
+            : undefined;
+        if (!appId || !encSecret) {
+          throw new ProvisionFailure(
+            "credentials_invalid",
+            "qr.poll",
+            "QQ 扫码结果缺少机器人凭证",
+            "请点击「刷新二维码」重新确认绑定。",
+          );
+        }
+        let appSecret: string;
+        try {
+          appSecret = decryptQqBindSecret(encSecret, aesKeyB64);
+        } catch {
+          throw new ProvisionFailure(
+            "credentials_invalid",
+            "qr.poll",
+            "QQ 机器人加密凭证解密校验失败",
+            "请点击「刷新二维码」重新扫码，或改用手动填写凭证。",
+          );
+        }
+        return {
+          kind: "qq",
+          label: "QQ",
+          endpoint: `qq://bot/${appId}`,
+          accountHint: appId.slice(0, ACCOUNT_HINT_MAX_CHARS),
+          note: "QQ 扫码创建机器人 · 长连接双向收发",
+          credentials: {
+            kind: "qq",
+            appId,
+            appSecret,
+            ...(ownerOpenId ? { ownerOpenId } : {}),
+          },
+        };
+      }
+      if (st === 1) {
+        attempt.status = "scanned";
+        attempt.statusText = "已扫码，请在手机 QQ 上点击确认";
+      } else if (st === 3) {
+        throw new ProvisionFailure("expired", "qr.poll", "二维码已过期，请重新生成", "点击「刷新二维码」即可重新扫码。");
+      } else if (st !== 0) {
+        throw new ProvisionFailure(
+          "provider_rejected",
+          "qr.poll",
+          `QQ 绑定返回异常状态（${st}）`,
+          "请点击「刷新二维码」重试，或改用手动填写凭证。",
+          { providerCode: safeProviderCode(st) },
+        );
+      }
+    }
+    throw new ProvisionFailure("expired", "qr.poll", "二维码已过期，请重新生成", "点击「刷新二维码」即可重新扫码。");
+  }
+
   private async runWecom(attempt: InternalAttempt): Promise<ProvisionedConnectorPayload> {
     const plat = process.platform === "win32" ? "2" : process.platform === "linux" ? "3" : "1";
-    const genUrl = `https://work.weixin.qq.com/ai/qc/generate?source=herdr-pocket&plat=${plat}`;
+    const genUrl = `https://work.weixin.qq.com/ai/qc/generate?source=${PROVISION_SOURCE_ID}&plat=${plat}`;
     const { data: begun } = await fetchJsonWithStatus<{ data?: { scode?: string; auth_url?: string } }>(
       this.fetchImpl,
       genUrl,
@@ -822,18 +1122,18 @@ export class SocialProvisioner {
         "invalid_qr",
         "qr.begin",
         "企业微信二维码服务返回了无效数据",
-        "请点击「刷新二维码」重试，或改用手动填写 Webhook。",
+        "请点击「刷新二维码」重试，或改用手动填写凭证。",
       );
     }
     attempt.qrUrl = authUrl;
     attempt.status = "pending";
     attempt.statusText = "等待企业微信扫码确认…";
-    attempt.expiresAt = this.now() + 5 * 60_000;
+    attempt.expiresAt = this.now() + DEFAULT_TTL_MS;
     attempt.resolveQrReady();
 
     const pollUrl = `https://work.weixin.qq.com/ai/qc/query_result?scode=${encodeURIComponent(scode)}`;
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
-      await sleepAbortable(this.intervalMs(3000), attempt.controller.signal);
+      await sleepAbortable(this.intervalMs(WECOM_POLL_INTERVAL_MS), attempt.controller.signal);
       const { data: polled } = await fetchJsonWithStatus<{
         data?: { status?: string; bot_info?: { botid?: string; secret?: string } };
       }>(this.fetchImpl, pollUrl, {
@@ -850,15 +1150,20 @@ export class SocialProvisioner {
             "credentials_invalid",
             "qr.poll",
             "企业微信扫码结果缺少机器人标识",
-            "请刷新二维码重新授权，或改用手动填写 Webhook。",
+            "请刷新二维码重新授权，或改用手动填写凭证。",
           );
         }
         return {
-          kind: "wechat",
+          kind: "wecom",
           label: "企业微信",
           endpoint: `wecom://bot/${botId}`,
-          accountHint: botId,
-          note: "企业微信扫码快速接入 · 智能机器人",
+          accountHint: botId.slice(0, ACCOUNT_HINT_MAX_CHARS),
+          note: "企业微信扫码快速接入 · 智能机器人长连接",
+          credentials: {
+            kind: "wecom",
+            botId,
+            secret,
+          },
         };
       }
       if (st === "scanned" || st === "scaned") {
@@ -897,7 +1202,7 @@ export class SocialProvisioner {
         "provider_rejected",
         "qr.begin",
         "钉钉扫码初始化失败",
-        "请稍后点击「刷新二维码」重试，或改用手动填写 Webhook。",
+        "请稍后点击「刷新二维码」重试，或改用手动填写凭证。",
         { ...(safeProviderCode(init?.errcode) ? { providerCode: safeProviderCode(init?.errcode) } : {}) },
       );
     }
@@ -919,7 +1224,7 @@ export class SocialProvisioner {
         "provider_rejected",
         "qr.begin",
         "钉钉拒绝了本次二维码生成",
-        "请稍后点击「刷新二维码」重试，或改用手动填写 Webhook。",
+        "请稍后点击「刷新二维码」重试，或改用手动填写凭证。",
         { ...(safeProviderCode(begun?.errcode) ? { providerCode: safeProviderCode(begun?.errcode) } : {}) },
       );
     }
@@ -936,9 +1241,9 @@ export class SocialProvisioner {
     attempt.qrUrl = qrUrl;
     attempt.status = "pending";
     attempt.statusText = "等待手机钉钉扫码确认…";
-    attempt.expiresAt = this.now() + Math.max(60, begun.expires_in ?? 300) * 1000;
+    attempt.expiresAt = this.now() + Math.max(MIN_QR_TTL_S, begun.expires_in ?? DEFAULT_TTL_MS / 1000) * 1000;
     attempt.resolveQrReady();
-    const pollMs = this.intervalMs((begun.interval ?? 5) * 1000);
+    const pollMs = this.intervalMs((begun.interval ?? DEFAULT_DEVICE_FLOW_POLL_S) * 1000);
 
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
       await sleepAbortable(pollMs, attempt.controller.signal);
@@ -973,15 +1278,20 @@ export class SocialProvisioner {
             "credentials_invalid",
             "qr.poll",
             "钉钉扫码结果缺少应用标识",
-            "请刷新二维码重新授权，或改用手动填写 Webhook。",
+            "请刷新二维码重新授权，或改用手动填写凭证。",
           );
         }
         return {
-          kind: "webhook",
+          kind: "dingtalk",
           label: "钉钉",
           endpoint: `dingtalk://app/${clientId}`,
-          accountHint: clientId,
-          note: "钉钉扫码快速接入 · 机器人应用",
+          accountHint: clientId.slice(0, ACCOUNT_HINT_MAX_CHARS),
+          note: "钉钉扫码快速接入 · Stream 长连接双向收发",
+          credentials: {
+            kind: "dingtalk",
+            clientId,
+            clientSecret,
+          },
         };
       }
       if (st === "EXPIRED") {
