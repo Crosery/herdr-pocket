@@ -56,10 +56,12 @@ function validTrace(t: unknown): boolean {
 }
 
 function validRecurrence(r: unknown): boolean {
-  if (!record(r) || !only(r, "kind times daysOfWeek cronExpr excludeDates skipWeekends skipPublicHolidays tzOffsetMinutes paused skipNextDateKey")) return false;
-  if (!oneOf(r.kind, "daily weekdays weekly cron")) return false;
+  if (!record(r) || !only(r, "kind times daysOfWeek weekdays intervalDays cronExpr excludeDates skipWeekends skipPublicHolidays tzOffsetMinutes paused skipNextDateKey")) return false;
+  if (!oneOf(r.kind, "daily weekdays weekly interval cron")) return false;
   if (r.times !== undefined && !(Array.isArray(r.times) && r.times.length <= 24 && r.times.every((t) => text(t) && /^([01]?\d|2[0-3]):[0-5]\d$/.test(t)))) return false;
   if (r.daysOfWeek !== undefined && !(Array.isArray(r.daysOfWeek) && r.daysOfWeek.length <= 7 && r.daysOfWeek.every((d) => typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6))) return false;
+  if (r.weekdays !== undefined && !(Array.isArray(r.weekdays) && r.weekdays.length <= 7 && r.weekdays.every((d) => typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6))) return false;
+  if (r.intervalDays !== undefined && !(typeof r.intervalDays === "number" && Number.isInteger(r.intervalDays) && r.intervalDays >= 1 && r.intervalDays <= 366)) return false;
   if (r.cronExpr !== undefined && !(text(r.cronExpr) && r.cronExpr.length <= 256)) return false;
   if (r.excludeDates !== undefined && !(Array.isArray(r.excludeDates) && r.excludeDates.length <= 128 && r.excludeDates.every((d) => text(d) && isValidCalendarDateKey(d)))) return false;
   if (r.skipWeekends !== undefined && typeof r.skipWeekends !== "boolean") return false;

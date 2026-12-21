@@ -1,26 +1,28 @@
 /**
- * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (v0.3.46-beta.2 Track 14):
+ * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (v0.3.46-beta.3 Track A):
  * - Compiles and mounts the REAL `<AssistantInlineProseNotice />` and `<AssistantInlineExtras />`
  *   components alongside real Desktop stylesheets (`tokens.css`, `app.css`, `assistant-call.css`)
  *   in Headless Chrome across Light + Dark themes and Wide (1440x900), Compact (1024x768),
  *   and real 360px Narrow Sidebar (360x800) containers.
- * - Verifies:
- *   1. Unified horizontal capsule controls bar (`.asst-inline-controls-bar`) aligning the
- *      `展开明细（N 项）` disclosure pill and action pills (`知道了` / `去处理` / `回复`) cleanly
- *      on Wide viewports, and wrapping naturally inside a real 360px sidebar with 0 clipping
- *      and 0 `elementFromPoint` occlusion.
- *   2. Collapsible structured mini detail card (`.asst-inline-peek-list`): rounded bordered card
- *      expands & collapses bidirectionally; under a 3+ line long summary, the status dot strictly
- *      aligns to the FIRST line (`align-items: flex-start`, dot center near line-1 midpoint, never
- *      floating in the vertical waist), while the right-side `直达` pill stays vertically centered,
- *      unclipped, and clickable.
- *   3. Ack-Stop interaction: simulated failure preserves `知道了` for retry & surfaces error alert;
- *      subsequent retry succeeds and renders `已收到，后续提醒已停止` pill at full 100% opacity
- *      across its entire ancestor chain (`opacity === "1"`), while sibling delivery telemetry stays calmed.
- *   4. Zero raw internal ID leakage: injecting `feishu-group:oc_deadbeef1234` and `32bfdcc1f909/hc:t5bt`
- *      into notice/origin/anchor/detail/peek renders friendly Chinese labels (`飞书群聊`, `Agent 会话`)
- *      with zero raw ID text in DOM or tooltips while preserving raw target routing on click.
- *   5. Zero emojis, zero console errors, zero uncaught page exceptions.
+ * - Verifies the Natural Assistant Zero-Button-Bar contract:
+ *   1. ZERO standalone `.asst-inline-controls-bar` capsule row below prose; ZERO duplicate
+ *      `去处理` / `直达会话` / `看任务` buttons whenever covered by clickable inline anchors or
+ *      `notice.agent` / `notice.taskId`; ZERO visible `已同步 手机推送` delivery spam (moved to
+ *      the timestamp `title` hover tooltip).
+ *   2. `inline-prose-fold-toggle` (`3 条参考` <-> `收起`) and quiet `inline-action-ack` (`不再提醒`)
+ *      live directly inside `.asst-inline-meta` on the SAME horizontal row as the timestamp, with
+ *      `borderWidth === 0` and transparent background (`rgba(0, 0, 0, 0)`), zero blue/black slabs.
+ *   3. Clicking an inline `agent` anchor automatically triggers silent `onAckIncident(incidentKey)`
+ *      while clicking a `channel_thread` anchor opens the source peek WITHOUT triggering ack.
+ *   4. Historical & live anchor label deduplication:
+ *      `"终端 VOD开发 VOD开发 (Crosery 的 MacBook)"` renders cleanly as `"VOD开发"` with 0 redundant
+ *      `"终端"` prefix, 0 duplicate tokens, and 0 parenthesized device tail.
+ *   5. Collapsible light indented note (`inline-prose-detail-list`): 2px left divider border only
+ *      (0 top/right/bottom card border, transparent background), bidirectional expand/collapse,
+ *      top-line dot alignment on 3+ line summary, working jump callbacks preserving raw IDs.
+ *   6. Ack-Stop failure rollback & retry success (`已收到，后续提醒已停止` at 100% opacity across
+ *      entire ancestor chain), zero raw internal ID leakage (`feishu-group:oc_*`, `<host>/hc:*`),
+ *      0 clipping, 0 `elementFromPoint` occlusion, 0 emojis, 0 console/page errors.
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -56,7 +58,7 @@ const HARNESS_HTML = `<!doctype html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Assistant Notice Controls & Details Acceptance</title>
+    <title>Assistant Natural Prose Notice Acceptance</title>
   </head>
   <body style="margin: 0;">
     <div id="root"></div>
@@ -83,14 +85,15 @@ interface HarnessLog {
   acks: Array<{ key: string; ok: boolean }>;
 }
 
-const FIXED_TS = Date.parse("2026-12-21T14:55:00+08:00");
+const FIXED_TS = Date.parse("2026-12-21T21:22:00+08:00");
 const RAW_FEISHU_GROUP_ID = "feishu-group:oc_deadbeef1234";
 const RAW_AGENT_KEY = "32bfdcc1f909/hc:t5bt";
+const VOD_AGENT_KEY = "studio-mac/hc:vod01";
 
 function makeInitialNotices(): Notice[] {
   return [
     {
-      id: "t14-urgent-1",
+      id: "ta-urgent-1",
       ts: FIXED_TS,
       kind: "blocked",
       title: "终端 Monitor · 房台码节点更新",
@@ -100,19 +103,28 @@ function makeInitialNotices(): Notice[] {
       presentation: "inline_prose",
       triageTier: 2,
       urgent: true,
-      incidentKey: "incident:t14-monitor-cutover",
-      dedupKey: "incident:t14-monitor-cutover",
+      incidentKey: "incident:ta-monitor-cutover",
+      dedupKey: "incident:ta-monitor-cutover",
       acknowledged: false,
       deliveredChannels: ["phone_push", "desktop_notify"],
       anchors: [
         {
           id: "anc-mon",
-          label: "终端 Monitor",
+          label: "终端 封母盘原因分析",
           channel: "terminal",
           targetKind: "agent",
           targetId: RAW_AGENT_KEY,
           status: "urgent",
-          detail: "一键直达 Monitor 会话",
+          detail: "一键直达封母盘原因分析会话",
+        },
+        {
+          id: "anc-wx-peek",
+          label: "微信 · 值班店长",
+          channel: "wechat",
+          targetKind: "channel_thread",
+          targetId: "wx_store_mgr",
+          status: "urgent",
+          detail: "原会话：微信私聊 · 值班店长",
         },
       ],
       collapsibleDetails: [
@@ -145,7 +157,7 @@ function makeInitialNotices(): Notice[] {
           id: "act-ack",
           label: "知道了",
           kind: "ack",
-          targetId: "incident:t14-monitor-cutover",
+          targetId: "incident:ta-monitor-cutover",
           primary: true,
         },
         {
@@ -163,23 +175,41 @@ function makeInitialNotices(): Notice[] {
       ],
     },
     {
-      id: "t14-auto-done-2",
+      id: "ta-vod-dedup-2",
       ts: FIXED_TS + 60_000,
-      kind: "done",
-      title: "日常巡检完成",
-      body: "后端回归测试已经全部跑绿，暂时不用你介入。",
-      verdict: "ok",
+      kind: "blocked",
+      title: "VOD开发 · 等待确认",
+      body: "[[anchor:anc-vod]] 已经把转码重试和断点续传逻辑修完，等你顺手点进去看一眼结果。",
+      verdict: "decide",
+      agent: VOD_AGENT_KEY,
       presentation: "inline_prose",
       triageTier: 1,
       urgent: false,
+      incidentKey: "incident:ta-vod-jump-ack",
+      dedupKey: "incident:ta-vod-jump-ack",
+      acknowledged: false,
       deliveredChannels: ["phone_push", "desktop_notify"],
-      collapsibleDetails: [
-        { id: "auto-1", label: "接口契约", summary: "42 项全部通过", status: "done" },
-        { id: "auto-2", label: "缓存一致性", summary: "0 项异常漂移", status: "done" },
+      anchors: [
+        {
+          id: "anc-vod",
+          label: "终端 VOD开发 VOD开发 (Crosery 的 MacBook)",
+          channel: "terminal",
+          targetKind: "agent",
+          targetId: VOD_AGENT_KEY,
+          status: "waiting",
+        },
+      ],
+      actions: [
+        {
+          id: "act-vod-open",
+          label: "去处理",
+          kind: "open_agent",
+          targetId: VOD_AGENT_KEY,
+        },
       ],
     },
     {
-      id: "t14-raw-id-sanitize-3",
+      id: "ta-raw-id-sanitize-3",
       ts: FIXED_TS + 120_000,
       kind: "blocked",
       title: RAW_AGENT_KEY,
@@ -233,13 +263,13 @@ function HarnessApp() {
   });
 
   const handleAck = async (key: string) => {
-    if (key === "incident:t14-monitor-cutover" && failNextAck) {
+    if (key === "incident:ta-monitor-cutover" && failNextAck) {
       setFailNextAck(false);
       logRef.current.acks.push({ key, ok: false });
       return { ok: false, error: "确认请求超时，请点击重试" };
     }
     logRef.current.acks.push({ key, ok: true });
-    if (key === "incident:t14-extras-1") {
+    if (key === "incident:ta-extras-1") {
       setExtrasAcked(true);
       return { ok: true };
     }
@@ -249,7 +279,7 @@ function HarnessApp() {
     return { ok: true };
   };
 
-  (window as unknown as Record<string, unknown>).__T14_HARNESS__ = {
+  (window as unknown as Record<string, unknown>).__TA_HARNESS__ = {
     getLog: () => logRef.current,
     reset: (widthPx = 720) => {
       logRef.current = { openedAgents: [], openedTasks: [], prefills: [], acks: [] };
@@ -267,7 +297,7 @@ function HarnessApp() {
     <div
       key={resetEpoch}
       className="assistant-pane-root"
-      data-testid="t14-pane-root"
+      data-testid="ta-pane-root"
       style={{
         width: containerWidth + "px",
         maxWidth: "100vw",
@@ -299,7 +329,7 @@ function HarnessApp() {
           />
         ))}
 
-        <div data-testid="t14-extras-host" style={{ paddingTop: "6px", width: "100%", minWidth: 0 }}>
+        <div data-testid="ta-extras-host" style={{ paddingTop: "6px", width: "100%", minWidth: 0 }}>
           <AssistantInlineExtras
             anchors={[
               {
@@ -334,7 +364,7 @@ function HarnessApp() {
                 id: "ex-ack",
                 label: "知道了",
                 kind: "ack",
-                targetId: "incident:t14-extras-1",
+                targetId: "incident:ta-extras-1",
                 primary: true,
               },
               {
@@ -344,7 +374,7 @@ function HarnessApp() {
                 targetId: "task-mobile-hotfix",
               },
             ]}
-            incidentKey="incident:t14-extras-1"
+            incidentKey="incident:ta-extras-1"
             acknowledged={extrasAcked}
             onOpenAgent={(k) => logRef.current.openedAgents.push(k)}
             onOpenTask={(id) => logRef.current.openedTasks.push(id)}
@@ -362,7 +392,7 @@ createRoot(document.getElementById("root")!).render(<HarnessApp />);
 
 function noticeHarnessPlugin(): Plugin {
   return {
-    name: "p0-notice-actions-details-harness",
+    name: "p0-natural-notice-harness",
     enforce: "pre",
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
@@ -496,7 +526,7 @@ class HeadlessCdpSession {
   }
 
   static async launch(bin: string): Promise<HeadlessCdpSession> {
-    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t14-notice-cdp-"));
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-ta-notice-cdp-"));
     const isHeadlessShell = path.basename(bin).includes("headless-shell");
     const proc = spawn(
       bin,
@@ -697,12 +727,12 @@ class HeadlessCdpSession {
   }
 }
 
-describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Multiline Detail Card, 100% Opaque Ack Pill, 360px Sidebar & Zero Raw IDs (Real Vite + Chrome)", () => {
-  test("verifies unified controls bar, top-line dot alignment on 3-line summary, full-opacity acked pill ancestor chain, zero raw internal IDs, and 0 clip/occlusion across Light/Dark x Wide 1440px / Compact 1024px / Narrow Sidebar 360px", async () => {
+describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta Links, Silent Anchor Jump Ack, Anchor Dedup & Zero Raw IDs (Real Vite + Chrome)", () => {
+  test("enforces zero controls bar, borderless timestamp-row fold & ack links, anchor dedup, silent jump auto-ack, light 2px note list, and 0 clip/occlusion across Light/Dark x 1440/1024/360", async () => {
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser acceptance");
 
-    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t14-notice-vite-"));
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-ta-notice-vite-"));
     const vitePort = await reserveLoopbackPort();
     let vite: ViteDevServer | undefined;
     let browser: HeadlessCdpSession | undefined;
@@ -729,7 +759,6 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
         "AssistantInlineProseNotice items rendered",
       );
 
-      const themePrimaryBgs: Record<string, string> = {};
       const themePageBgs: Record<string, string> = {};
 
       for (const scheme of ["light", "dark"] as const) {
@@ -737,7 +766,7 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
 
         for (const vp of [WIDE_VIEWPORT, COMPACT_DESKTOP_VIEWPORT, SIDEBAR_360_VIEWPORT] as const) {
           await browser.setViewport(vp.width, vp.height);
-          await browser.eval(`window.__T14_HARNESS__.reset(${vp.containerWidthPx})`);
+          await browser.eval(`window.__TA_HARNESS__.reset(${vp.containerWidthPx})`);
           await browser.waitUntil(
             `document.querySelector('[data-testid="assistant-inline-prose-item"][data-acked="0"] [data-testid="inline-action-ack"]') !== null`,
             `${scheme}@${vp.label} reset complete`,
@@ -745,52 +774,48 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
 
           const tag = `${scheme}@${vp.label}(${vp.width}x${vp.height})`;
 
-          // 1) Inspect unified controls bar geometry, capsule radii (>= 12px), horizontal row alignment on desktop,
-          //    natural wrap with 0 overflow inside 360px sidebar, semantic icons, soft-tinted primary pill,
-          //    zero clipping, and zero elementFromPoint occlusion.
-          const barAudit = await browser.eval<{
+          // 1) Zero controls bar, zero redundant open_agent buttons, borderless fold/ack links inline inside .asst-inline-meta,
+          //    no visible "已同步 手机推送" spam (moved to timestamp title tooltip), anchor label dedup, 0 clip/occlusion.
+          const layoutAudit = await browser.eval<{
             pageBg: string;
-            primaryBg: string;
-            foldRadius: number;
-            ackRadius: number;
-            handleRadius: number;
-            replyRadius: number;
-            firstActionTopDeltaY: number;
-            sameRowDeltaY: number;
-            centerAlignDeltaY: number;
-            actionRowDisplay: string;
-            ackHasIcon: boolean;
-            handleHasIcon: boolean;
-            replyHasIcon: boolean;
-            autoDoneActionCount: number;
-            metaParentOpacity: string;
-            telemetryOpacity: number;
+            controlsBarCount: number;
+            redundantOpenAgentCount: number;
+            foldInsideMeta: boolean;
+            ackInsideMeta: boolean;
+            foldText: string;
+            ackText: string;
+            foldBorderWidth: number;
+            foldBg: string;
+            ackBorderWidth: number;
+            ackBg: string;
+            metaRowDeltaY: number;
+            timeTitle: string;
+            hasSyncSpamInDom: boolean;
+            vodAnchorText: string;
+            monAnchorText: string;
             paneOverflowX: boolean;
             fullText: string;
-            anchorTitles: string[];
             controls: Array<{ label: string; clipped: boolean; hitSelf: boolean; hitTag: string }>;
           }>(`(() => {
+            const rootPane = document.querySelector('[data-testid="ta-pane-root"]');
             const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
             const urgent = notices[0];
-            const autoDone = notices[1];
-            const bar = urgent.querySelector('.asst-inline-controls-bar');
-            const fold = bar?.querySelector('[data-testid="inline-prose-fold-toggle"]');
-            const ack = bar?.querySelector('[data-testid="inline-action-ack"]');
-            const handle = bar?.querySelector('[data-testid="inline-action-open_agent"]');
-            const reply = bar?.querySelector('[data-testid="inline-action-reply_channel"]');
+            const vodNotice = notices[1];
             const meta = urgent.querySelector('.asst-inline-meta');
-            const telemetry = urgent.querySelector('.asst-inline-meta-telemetry');
-            const rootPane = document.querySelector('[data-testid="t14-pane-root"]');
-            if (!(fold instanceof HTMLElement) || !(ack instanceof HTMLElement) || !(handle instanceof HTMLElement) || !(reply instanceof HTMLElement) || !(meta instanceof HTMLElement) || !(telemetry instanceof HTMLElement) || !(rootPane instanceof HTMLElement)) {
-              throw new Error("Missing unified controls bar elements");
+            const timeEl = meta?.querySelector('[data-testid="inline-prose-meta-time"]');
+            const fold = meta?.querySelector('[data-testid="inline-prose-fold-toggle"]');
+            const ack = meta?.querySelector('[data-testid="inline-action-ack"]');
+            const vodAnchor = vodNotice.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-vod"]');
+            const monAnchor = urgent.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-mon"]');
+            if (!(rootPane instanceof HTMLElement) || !(meta instanceof HTMLElement) || !(timeEl instanceof HTMLElement) || !(fold instanceof HTMLElement) || !(ack instanceof HTMLElement) || !(vodAnchor instanceof HTMLElement) || !(monAnchor instanceof HTMLElement)) {
+              throw new Error("Missing natural inline prose elements");
             }
-            const paneRect = rootPane.getBoundingClientRect();
+            const tr = timeEl.getBoundingClientRect();
             const fr = fold.getBoundingClientRect();
             const ar = ack.getBoundingClientRect();
-            const hr = handle.getBoundingClientRect();
-            const foldMidY = fr.top + fr.height / 2;
-            const ackMidY = ar.top + ar.height / 2;
-            const handleMidY = hr.top + hr.height / 2;
+            const csFold = getComputedStyle(fold);
+            const csAck = getComputedStyle(ack);
+            const paneRect = rootPane.getBoundingClientRect();
 
             const allBtns = Array.from(rootPane.querySelectorAll('button'));
             const controls = allBtns.map((btn) => {
@@ -814,89 +839,109 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
               };
             });
 
-            const anchorTitles = Array.from(rootPane.querySelectorAll('[data-testid="inline-prose-anchor"]')).map(
-              (el) => el.getAttribute('title') || '',
-            );
-
-            const actionRow = bar?.querySelector('[data-testid="inline-prose-actions"]');
+            const fullText = document.body.innerText || '';
             return {
               pageBg: getComputedStyle(rootPane).backgroundColor,
-              primaryBg: getComputedStyle(ack).backgroundColor,
-              foldRadius: parseFloat(getComputedStyle(fold).borderTopLeftRadius),
-              ackRadius: parseFloat(getComputedStyle(ack).borderTopLeftRadius),
-              handleRadius: parseFloat(getComputedStyle(handle).borderTopLeftRadius),
-              replyRadius: parseFloat(getComputedStyle(reply).borderTopLeftRadius),
-              firstActionTopDeltaY: Math.abs(fr.top - ar.top),
-              sameRowDeltaY: Math.max(Math.abs(fr.top - ar.top), Math.abs(fr.top - hr.top)),
-              centerAlignDeltaY: Math.max(Math.abs(foldMidY - ackMidY), Math.abs(foldMidY - handleMidY)),
-              actionRowDisplay: actionRow ? getComputedStyle(actionRow).display : '',
-              ackHasIcon: ack.querySelector('svg') !== null,
-              handleHasIcon: handle.querySelector('svg') !== null,
-              replyHasIcon: reply.querySelector('svg') !== null,
-              autoDoneActionCount: autoDone.querySelectorAll('[data-testid="inline-prose-actions"] button').length,
-              metaParentOpacity: getComputedStyle(meta).opacity,
-              telemetryOpacity: parseFloat(getComputedStyle(telemetry).opacity),
+              controlsBarCount: document.querySelectorAll('.asst-inline-controls-bar, [data-testid="inline-prose-controls-bar"]').length,
+              redundantOpenAgentCount: document.querySelectorAll('[data-testid="inline-action-open_agent"]').length,
+              foldInsideMeta: meta.contains(fold),
+              ackInsideMeta: meta.contains(ack),
+              foldText: (fold.textContent || '').trim(),
+              ackText: (ack.textContent || '').trim(),
+              foldBorderWidth: parseFloat(csFold.borderTopWidth) + parseFloat(csFold.borderBottomWidth) + parseFloat(csFold.borderLeftWidth) + parseFloat(csFold.borderRightWidth),
+              foldBg: csFold.backgroundColor,
+              ackBorderWidth: parseFloat(csAck.borderTopWidth) + parseFloat(csAck.borderBottomWidth) + parseFloat(csAck.borderLeftWidth) + parseFloat(csAck.borderRightWidth),
+              ackBg: csAck.backgroundColor,
+              metaRowDeltaY: Math.max(Math.abs(tr.top - fr.top), Math.abs(tr.top - ar.top)),
+              timeTitle: timeEl.getAttribute('title') || '',
+              hasSyncSpamInDom: fullText.includes('已同步 手机推送') || fullText.includes('已同步 桌面通知'),
+              vodAnchorText: (vodAnchor.textContent || '').trim(),
+              monAnchorText: (monAnchor.textContent || '').trim(),
               paneOverflowX: rootPane.scrollWidth > rootPane.clientWidth + 1,
-              fullText: document.body.innerText || '',
-              anchorTitles,
+              fullText,
               controls,
             };
           })()`);
 
-          themePrimaryBgs[scheme] = barAudit.primaryBg;
-          themePageBgs[scheme] = barAudit.pageBg;
+          themePageBgs[scheme] = layoutAudit.pageBg;
 
-          assert.equal(barAudit.paneOverflowX, false, `[${tag}] pane must have 0 horizontal overflow`);
-          assert.ok(barAudit.foldRadius >= 12, `[${tag}] fold pill borderRadius must be >= 12px (got ${barAudit.foldRadius})`);
-          assert.ok(barAudit.ackRadius >= 12, `[${tag}] ack pill borderRadius must be >= 12px (got ${barAudit.ackRadius})`);
-          assert.ok(barAudit.handleRadius >= 12, `[${tag}] open_agent pill borderRadius must be >= 12px (got ${barAudit.handleRadius})`);
-          assert.ok(barAudit.replyRadius >= 12, `[${tag}] reply pill borderRadius must be >= 12px (got ${barAudit.replyRadius})`);
-          assert.equal(
-            barAudit.actionRowDisplay,
-            "contents",
-            `[${tag}] .asst-inline-controls-bar > .asst-inline-action-row must use display: contents so narrow widths wrap per-pill instead of kicking the entire action group to line 2`,
-          );
-          assert.ok(
-            barAudit.firstActionTopDeltaY <= 4,
-            `[${tag}] P1-5: fold pill & first action pill must share row 1 even in 360px sidebar (deltaY=${barAudit.firstActionTopDeltaY})`,
-          );
-          if (vp.expectSingleRow) {
-            assert.ok(barAudit.sameRowDeltaY <= 4, `[${tag}] fold pill & action pills must share one horizontal row (deltaY=${barAudit.sameRowDeltaY})`);
-            assert.ok(barAudit.centerAlignDeltaY <= 2.5, `[${tag}] fold pill & action pills must share center baseline (delta=${barAudit.centerAlignDeltaY})`);
-          }
-          assert.equal(barAudit.ackHasIcon, true, `[${tag}] ack pill must include Check SVG icon`);
-          assert.equal(barAudit.handleHasIcon, true, `[${tag}] open_agent pill must include ArrowUpRight SVG icon`);
-          assert.equal(barAudit.replyHasIcon, true, `[${tag}] reply_channel pill must include CornerDownLeft SVG icon`);
-          assert.notEqual(barAudit.primaryBg, "rgb(24, 24, 27)", `[${tag}] primary pill must be a soft-tinted capsule, never a harsh solid black slab`);
-          assert.notEqual(barAudit.primaryBg, "rgb(0, 0, 0)", `[${tag}] primary pill must never use raw pure black fill`);
-          assert.equal(barAudit.autoDoneActionCount, 0, `[${tag}] autonomous done notice must keep 0 action buttons`);
-          assert.equal(barAudit.metaParentOpacity, "1", `[${tag}] .asst-inline-meta parent must keep opacity 1 so acked pill is never washed out`);
-          assert.ok(barAudit.telemetryOpacity < 0.9, `[${tag}] delivery telemetry child must stay calmed (opacity=${barAudit.telemetryOpacity})`);
-          assert.equal(EMOJI_RE.test(barAudit.fullText), false, `[${tag}] rendered UI must contain 0 emojis`);
+          assert.equal(layoutAudit.controlsBarCount, 0, `[${tag}] standalone .asst-inline-controls-bar must NOT exist`);
+          assert.equal(layoutAudit.redundantOpenAgentCount, 0, `[${tag}] redundant open_agent ('去处理') button covered by inline anchor must NOT render`);
+          assert.equal(layoutAudit.foldInsideMeta, true, `[${tag}] fold toggle must live inside .asst-inline-meta`);
+          assert.equal(layoutAudit.ackInsideMeta, true, `[${tag}] ack link must live inside .asst-inline-meta`);
+          assert.equal(layoutAudit.foldText, "3 条参考", `[${tag}] collapsed fold link must read '3 条参考'`);
+          assert.equal(layoutAudit.ackText, "不再提醒", `[${tag}] quiet ack link must read '不再提醒' (never '知道了')`);
+          assert.equal(layoutAudit.foldBorderWidth, 0, `[${tag}] fold link must have 0 border`);
+          assert.equal(layoutAudit.foldBg, "rgba(0, 0, 0, 0)", `[${tag}] fold link must have transparent background`);
+          assert.equal(layoutAudit.ackBorderWidth, 0, `[${tag}] ack link must have 0 border`);
+          assert.equal(layoutAudit.ackBg, "rgba(0, 0, 0, 0)", `[${tag}] ack link must have transparent background (no blue/black slab)`);
+          assert.ok(layoutAudit.metaRowDeltaY <= 5, `[${tag}] time, fold link & ack link must sit on the same row (deltaY=${layoutAudit.metaRowDeltaY})`);
+          assert.equal(layoutAudit.hasSyncSpamInDom, false, `[${tag}] visible DOM must NOT spam '已同步 手机推送'`);
+          assert.match(layoutAudit.timeTitle, /已同步 手机推送 · 桌面通知/, `[${tag}] timestamp title tooltip must carry delivery channels`);
+          assert.equal(layoutAudit.vodAnchorText, "VOD开发", `[${tag}] duplicate terminal anchor must deduplicate cleanly to 'VOD开发' (got '${layoutAudit.vodAnchorText}')`);
+          assert.equal(layoutAudit.monAnchorText, "封母盘原因分析", `[${tag}] terminal anchor must strip redundant '终端' prefix (got '${layoutAudit.monAnchorText}')`);
+          assert.equal(layoutAudit.paneOverflowX, false, `[${tag}] pane must have 0 horizontal overflow`);
+          assert.equal(EMOJI_RE.test(layoutAudit.fullText), false, `[${tag}] rendered UI must contain 0 emojis`);
 
-          for (const ctrl of barAudit.controls) {
+          for (const ctrl of layoutAudit.controls) {
             assert.equal(ctrl.clipped, false, `[${tag}] button "${ctrl.label}" clipped`);
             assert.equal(ctrl.hitSelf, true, `[${tag}] button "${ctrl.label}" occluded by ${ctrl.hitTag}`);
           }
 
-          // 2) Expand structured detail card -> verify flex-start top-line dot alignment on 3+ line long summary,
-          //    vertically centered unclipped `直达` pill, hairline separators, and jump callbacks.
+          // 2) Clicking a channel_thread anchor opens peek ONLY (must NOT trigger onAckIncident),
+          //    while clicking an agent anchor triggers BOTH onOpenAgent AND silent onAckIncident!
+          await browser.eval(`document.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-wx-peek"]').click()`);
+          await browser.waitUntil(
+            `document.querySelector('[data-testid="inline-prose-anchor-peek"]') !== null`,
+            `${tag} channel_thread anchor peek opened`,
+          );
+          const afterPeekLog = await browser.eval<{ acks: Array<{ key: string; ok: boolean }> }>(
+            `window.__TA_HARNESS__.getLog()`,
+          );
+          assert.equal(
+            afterPeekLog.acks.length,
+            0,
+            `[${tag}] clicking channel_thread anchor to open peek must NEVER trigger onAckIncident`,
+          );
+          // Close peek bidirectionally
+          await browser.eval(`document.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-wx-peek"]').click()`);
+          await browser.waitUntil(
+            `document.querySelector('[data-testid="inline-prose-anchor-peek"]') === null`,
+            `${tag} channel_thread anchor peek closed`,
+          );
+
+          // Click VOD agent anchor -> navigates AND silently acks incident:ta-vod-jump-ack
+          await browser.eval(`document.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-vod"]').click()`);
+          await browser.waitUntil(
+            `document.querySelectorAll('[data-testid="assistant-inline-prose-item"]')[1]?.getAttribute('data-acked') === '1'`,
+            `${tag} clicking agent anchor silently acknowledged incident`,
+          );
+          const afterVodJumpLog = await browser.eval<{
+            openedAgents: string[];
+            acks: Array<{ key: string; ok: boolean }>;
+          }>(`window.__TA_HARNESS__.getLog()`);
+          assert.equal(afterVodJumpLog.openedAgents.includes("studio-mac/hc:vod01"), true, `[${tag}] clicking VOD anchor must jump to real agent key`);
+          assert.equal(
+            afterVodJumpLog.acks.some((a) => a.key === "incident:ta-vod-jump-ack" && a.ok),
+            true,
+            `[${tag}] clicking agent anchor must auto-ack incident silently`,
+          );
+
+          // 3) Expand light 2px left-border note list -> verify zero heavy box border/bg, top-line dot alignment
+          //    on 3+ line summary, working jump callbacks, and bidirectional collapse (`3 条参考` <-> `收起`).
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-fold-toggle"]').click()`);
           await browser.waitUntil(
             `document.querySelectorAll('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 3`,
-            `${tag} structured detail card expanded`,
+            `${tag} light note detail list expanded`,
           );
 
-          const cardAudit = await browser.eval<{
+          const noteAudit = await browser.eval<{
             foldText: string;
             ariaExpanded: string | null;
-            cardRadius: number;
-            cardBorderTopWidth: number;
-            cardBorderRightWidth: number;
+            leftBorderWidth: number;
+            otherBordersWidth: number;
+            listBg: string;
             rowAlignItems: string;
-            row2DividerWidth: number;
-            jumpRadius: number;
-            jumpAlignSelf: string;
             jumpClipped: boolean;
             jumpHitSelf: boolean;
             longTextHeight: number;
@@ -904,22 +949,20 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
             dotOffsetFromTextTop: number;
             dotRatioInTextHeight: number;
           }>(`(() => {
-            const rootPane = document.querySelector('[data-testid="t14-pane-root"]');
+            const rootPane = document.querySelector('[data-testid="ta-pane-root"]');
             const paneRect = rootPane.getBoundingClientRect();
             const urgent = document.querySelector('[data-testid="assistant-inline-prose-item"]');
             const fold = urgent.querySelector('[data-testid="inline-prose-fold-toggle"]');
-            const card = urgent.querySelector('[data-testid="inline-prose-detail-list"]');
-            const rows = card.querySelectorAll('.asst-inline-peek-row');
+            const list = urgent.querySelector('[data-testid="inline-prose-detail-list"]');
+            const rows = list.querySelectorAll('.asst-inline-peek-row');
             const row1 = rows[0];
             const dot1 = row1.querySelector('.asst-inline-dot');
             const text1 = row1.querySelector('.asst-inline-peek-row-text');
             const jump1 = row1.querySelector('.asst-inline-row-jump');
             row1.scrollIntoView({ block: 'center', inline: 'nearest' });
 
-            const csCard = getComputedStyle(card);
+            const csList = getComputedStyle(list);
             const csRow1 = getComputedStyle(row1);
-            const csRow2 = getComputedStyle(rows[1]);
-            const csJump = getComputedStyle(jump1);
             const dotRect = dot1.getBoundingClientRect();
             const textRect = text1.getBoundingClientRect();
             const jumpRect = jump1.getBoundingClientRect();
@@ -930,13 +973,11 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
             return {
               foldText: (fold.textContent || '').trim(),
               ariaExpanded: fold.getAttribute('aria-expanded'),
-              cardRadius: parseFloat(csCard.borderTopLeftRadius),
-              cardBorderTopWidth: parseFloat(csCard.borderTopWidth),
-              cardBorderRightWidth: parseFloat(csCard.borderRightWidth),
+              leftBorderWidth: parseFloat(csList.borderLeftWidth),
+              otherBordersWidth:
+                parseFloat(csList.borderTopWidth) + parseFloat(csList.borderRightWidth) + parseFloat(csList.borderBottomWidth),
+              listBg: csList.backgroundColor,
               rowAlignItems: csRow1.alignItems,
-              row2DividerWidth: parseFloat(csRow2.borderTopWidth),
-              jumpRadius: parseFloat(csJump.borderTopLeftRadius),
-              jumpAlignSelf: csJump.alignSelf,
               jumpClipped:
                 jumpRect.left < paneRect.left - 0.5 ||
                 jumpRect.right > paneRect.right + 0.5 ||
@@ -950,93 +991,67 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
             };
           })()`);
 
-          assert.equal(cardAudit.foldText, "收起明细", `[${tag}] expanded toggle must show 收起明细`);
-          assert.equal(cardAudit.ariaExpanded, "true");
-          assert.ok(cardAudit.cardRadius >= 8, `[${tag}] detail card must have rounded corners`);
-          assert.ok(cardAudit.cardBorderTopWidth >= 0.5 && cardAudit.cardBorderRightWidth >= 0.5);
+          assert.equal(noteAudit.foldText, "收起", `[${tag}] expanded toggle must show '收起'`);
+          assert.equal(noteAudit.ariaExpanded, "true");
+          assert.ok(noteAudit.leftBorderWidth >= 1.5, `[${tag}] detail note must have 2px left subtle line`);
+          assert.equal(noteAudit.otherBordersWidth, 0, `[${tag}] detail note must have 0 top/right/bottom heavy card borders`);
+          assert.equal(noteAudit.listBg, "rgba(0, 0, 0, 0)", `[${tag}] detail note must have transparent background`);
           assert.ok(
-            cardAudit.rowAlignItems === "flex-start" ||
-              cardAudit.rowAlignItems === "start" ||
-              cardAudit.rowAlignItems === "flow-start",
-            `[${tag}] detail row must top-align items (got ${cardAudit.rowAlignItems})`,
+            noteAudit.rowAlignItems === "flex-start" ||
+              noteAudit.rowAlignItems === "start" ||
+              noteAudit.rowAlignItems === "flow-start",
+            `[${tag}] detail row must top-align items (got ${noteAudit.rowAlignItems})`,
           );
-          assert.ok(cardAudit.row2DividerWidth >= 0.5, `[${tag}] detail rows must have hairline separators`);
-          assert.ok(cardAudit.jumpRadius >= 10, `[${tag}] 直达 jump button must be a capsule pill`);
-          assert.equal(cardAudit.jumpAlignSelf, "center", `[${tag}] only right-side 直达 pill centers vertically`);
-          assert.equal(cardAudit.jumpClipped, false, `[${tag}] 直达 pill must not clip inside container`);
-          assert.equal(cardAudit.jumpHitSelf, true, `[${tag}] 直达 pill must pass elementFromPoint hit-test`);
+          assert.equal(noteAudit.jumpClipped, false, `[${tag}] jump link must not clip`);
+          assert.equal(noteAudit.jumpHitSelf, true, `[${tag}] jump link must pass elementFromPoint hit-test`);
+          assert.ok(noteAudit.longTextHeight >= noteAudit.firstLineHeight * 2.5, `[${tag}] long summary must wrap >= 3 lines`);
           assert.ok(
-            cardAudit.longTextHeight >= cardAudit.firstLineHeight * 2.5,
-            `[${tag}] long summary must wrap to >= 3 lines (height=${cardAudit.longTextHeight}, lineHeight=${cardAudit.firstLineHeight})`,
+            Math.abs(noteAudit.dotOffsetFromTextTop - noteAudit.firstLineHeight / 2) <= 3.5,
+            `[${tag}] dot center must anchor to line-1 midpoint (offset=${noteAudit.dotOffsetFromTextTop})`,
           );
-          assert.ok(
-            Math.abs(cardAudit.dotOffsetFromTextTop - cardAudit.firstLineHeight / 2) <= 3.5,
-            `[${tag}] dot center must anchor to line-1 visual midpoint (offset=${cardAudit.dotOffsetFromTextTop}, expected~${cardAudit.firstLineHeight / 2})`,
-          );
-          assert.ok(
-            cardAudit.dotRatioInTextHeight < 0.35,
-            `[${tag}] dot must stay near top line, never floating at vertical waist (ratio=${cardAudit.dotRatioInTextHeight})`,
-          );
+          assert.ok(noteAudit.dotRatioInTextHeight < 0.35, `[${tag}] dot must stay near line 1`);
 
-          // Click both `直达` buttons (agent & task) inside detail card
-          await browser.eval(`(() => {
-            const jumps = document.querySelectorAll('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-detail-list"] .asst-inline-row-jump');
-            jumps[0].click();
-            jumps[1].click();
-          })()`);
-          const jumpLog = await browser.eval<{ openedAgents: string[]; openedTasks: Array<string | undefined> }>(
-            `window.__T14_HARNESS__.getLog()`,
-          );
-          assert.deepEqual(jumpLog.openedAgents, ["32bfdcc1f909/hc:t5bt"], `[${tag}] agent 直达 must preserve real targetId on click`);
-          assert.deepEqual(jumpLog.openedTasks, ["task-node-graph"], `[${tag}] task 直达 must fire onOpenTask`);
-
-          // Collapse detail card cleanly
+          // Collapse detail note bidirectionally
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-fold-toggle"]').click()`);
           await browser.waitUntil(
             `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-detail-list"]') === null`,
-            `${tag} detail card collapsed`,
+            `${tag} detail note collapsed`,
           );
 
-          // 3) Click `知道了` -> first attempt fails (retains button + displays error), retry succeeds -> 100% opaque ack capsule!
+          // 4) Click quiet `不再提醒` ack link -> 1st failure retains link + shows error; retry succeeds -> full-opacity acked confirmation
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
             `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-ack-error"]') !== null`,
             `${tag} ack error alert rendered`,
           );
-          const failAudit = await browser.eval<{ errText: string; ackBtnStillPresent: boolean; ackedTagAbsent: boolean }>(`(() => {
+          const failAudit = await browser.eval<{ errText: string; ackLinkStillPresent: boolean; ackedTagAbsent: boolean }>(`(() => {
             const urgent = document.querySelector('[data-testid="assistant-inline-prose-item"]');
             return {
               errText: urgent.querySelector('[data-testid="inline-prose-ack-error"]')?.textContent || '',
-              ackBtnStillPresent: urgent.querySelector('[data-testid="inline-action-ack"]') !== null,
+              ackLinkStillPresent: urgent.querySelector('[data-testid="inline-action-ack"]') !== null,
               ackedTagAbsent: urgent.querySelector('[data-testid="inline-prose-acked-tag"]') === null,
             };
           })()`);
           assert.match(failAudit.errText, /确认请求超时/);
-          assert.equal(failAudit.ackBtnStillPresent, true);
+          assert.equal(failAudit.ackLinkStillPresent, true);
           assert.equal(failAudit.ackedTagAbsent, true);
 
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
             `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-acked-tag"]') !== null`,
-            `${tag} acked pill rendered after retry`,
+            `${tag} acked tag rendered after retry`,
           );
 
           const ackedAudit = await browser.eval<{
             ackedText: string;
-            ackedRadius: number;
-            ackedBorderWidth: number;
             ancestorOpacities: Array<{ tag: string; cls: string; opacity: string }>;
-            ackBtnGone: boolean;
+            ackLinkGone: boolean;
             errGone: boolean;
-            remainingRowDeltaY: number;
           }>(`(() => {
             const urgent = document.querySelector('[data-testid="assistant-inline-prose-item"]');
-            const pill = urgent.querySelector('[data-testid="inline-prose-acked-tag"]');
-            const fold = urgent.querySelector('[data-testid="inline-prose-fold-toggle"]');
-            const handle = urgent.querySelector('[data-testid="inline-action-open_agent"]');
-            const csPill = getComputedStyle(pill);
+            const tagEl = urgent.querySelector('[data-testid="inline-prose-acked-tag"]');
             const ancestorOpacities = [];
-            let cur = pill;
+            let cur = tagEl;
             while (cur && cur instanceof HTMLElement) {
               ancestorOpacities.push({
                 tag: cur.tagName,
@@ -1045,43 +1060,33 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
               });
               cur = cur.parentElement;
             }
-            const fr = fold.getBoundingClientRect();
-            const hr = handle.getBoundingClientRect();
             return {
-              ackedText: (pill.textContent || '').trim(),
-              ackedRadius: parseFloat(csPill.borderTopLeftRadius),
-              ackedBorderWidth: parseFloat(csPill.borderTopWidth),
+              ackedText: (tagEl.textContent || '').trim(),
               ancestorOpacities,
-              ackBtnGone: urgent.querySelector('[data-testid="inline-action-ack"]') === null,
+              ackLinkGone: urgent.querySelector('[data-testid="inline-action-ack"]') === null,
               errGone: urgent.querySelector('[data-testid="inline-prose-ack-error"]') === null,
-              remainingRowDeltaY: Math.abs((fr.top + fr.height / 2) - (hr.top + hr.height / 2)),
             };
           })()`);
 
           assert.equal(ackedAudit.ackedText, "已收到，后续提醒已停止");
-          assert.ok(ackedAudit.ackedRadius >= 10);
-          assert.ok(ackedAudit.ackedBorderWidth >= 0.5);
-          assert.equal(ackedAudit.ackBtnGone, true);
+          assert.equal(ackedAudit.ackLinkGone, true);
           assert.equal(ackedAudit.errGone, true);
           for (const node of ackedAudit.ancestorOpacities) {
             assert.equal(
               node.opacity,
               "1",
-              `[${tag}] 已收到，后续提醒已停止 pill and every ancestor must have opacity === "1" (found ${node.opacity} on ${node.tag}.${node.cls})`,
+              `[${tag}] 已收到，后续提醒已停止 and every ancestor must have opacity === "1" (found ${node.opacity} on ${node.tag}.${node.cls})`,
             );
           }
-          if (vp.expectSingleRow) {
-            assert.ok(ackedAudit.remainingRowDeltaY <= 2.5);
-          }
 
-          // 4) Zero raw internal ID leakage check: expand 3rd notice details AND open channel anchor peek in both notice & extras!
+          // 5) Zero raw internal ID leakage across notice 3 details, origin peek, and AssistantInlineExtras
           await browser.eval(`(() => {
             const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
             const rawNotice = notices[2];
             rawNotice.querySelector('[data-testid="inline-prose-fold-toggle"]').click();
             const rawOriginAnchor = rawNotice.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="origin"]');
             if (rawOriginAnchor) rawOriginAnchor.click();
-            const extrasAnchor = document.querySelector('[data-testid="t14-extras-host"] [data-testid="inline-prose-anchor"]');
+            const extrasAnchor = document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-anchor"]');
             if (extrasAnchor) extrasAnchor.click();
           })()`);
           await browser.waitUntil(
@@ -1089,41 +1094,46 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
             `${tag} both anchor peeks opened`,
           );
 
-          const rawIdAudit = await browser.eval<{
-            visibleText: string;
-            titles: string[];
-          }>(`(() => ({
+          const rawIdAudit = await browser.eval<{ visibleText: string; titles: string[] }>(`(() => ({
             visibleText: document.body.innerText || '',
             titles: Array.from(document.querySelectorAll('[title]')).map((el) => el.getAttribute('title') || ''),
           }))()`);
-
           const combinedVisible = `${rawIdAudit.visibleText}\n${rawIdAudit.titles.join("\n")}`;
-          assert.equal(combinedVisible.includes("oc_deadbeef1234"), false, `[${tag}] raw oc_deadbeef1234 must NEVER appear in DOM or tooltips`);
-          assert.equal(combinedVisible.includes("feishu-group:"), false, `[${tag}] raw feishu-group: prefix must NEVER appear in DOM or tooltips`);
-          assert.equal(combinedVisible.includes("32bfdcc1f909/hc:"), false, `[${tag}] raw 32bfdcc1f909/hc: key must NEVER appear in DOM or tooltips`);
-          assert.equal(combinedVisible.includes("hc:t5bt"), false, `[${tag}] raw hc:t5bt key must NEVER appear in DOM or tooltips`);
-          assert.match(rawIdAudit.visibleText, /飞书群聊/, `[${tag}] feishu-group ID must display friendly label 飞书群聊`);
-          assert.match(rawIdAudit.visibleText, /Agent 会话/, `[${tag}] raw host/hc key must display friendly label Agent 会话`);
+          assert.equal(combinedVisible.includes("oc_deadbeef1234"), false, `[${tag}] raw oc_deadbeef1234 must NEVER leak`);
+          assert.equal(combinedVisible.includes("feishu-group:"), false, `[${tag}] raw feishu-group: must NEVER leak`);
+          assert.equal(combinedVisible.includes("32bfdcc1f909/hc:"), false, `[${tag}] raw 32bfdcc1f909/hc: must NEVER leak`);
+          assert.equal(combinedVisible.includes("hc:t5bt"), false, `[${tag}] raw hc:t5bt must NEVER leak`);
+          assert.match(rawIdAudit.visibleText, /飞书群聊/);
+          assert.match(rawIdAudit.visibleText, /Agent 会话/);
 
-          // Trigger `回复飞书` action pill & AssistantInlineExtras expand + ack
+          // Trigger `回复飞书` explicit secondary action + AssistantInlineExtras fold + ack
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-reply_channel"]').click()`);
-          await browser.eval(`document.querySelector('[data-testid="t14-extras-host"] [data-testid="inline-prose-fold-toggle"]').click()`);
+          await browser.eval(`document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-fold-toggle"]').click()`);
           await browser.waitUntil(
-            `document.querySelectorAll('[data-testid="t14-extras-host"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 2`,
-            `${tag} AssistantInlineExtras detail card expanded`,
+            `document.querySelectorAll('[data-testid="ta-extras-host"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 2`,
+            `${tag} AssistantInlineExtras detail note expanded`,
           );
-          await browser.eval(`document.querySelector('[data-testid="t14-extras-host"] [data-testid="inline-action-ack"]').click()`);
+          await browser.eval(`document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
-            `document.querySelector('[data-testid="t14-extras-host"] [data-testid="inline-prose-acked-tag"]') !== null`,
-            `${tag} AssistantInlineExtras acked pill rendered`,
+            `document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-acked-tag"]') !== null`,
+            `${tag} AssistantInlineExtras acked tag rendered`,
           );
 
-          const finalLog = await browser.eval<{ prefills: string[]; acks: Array<{ key: string; ok: boolean }> }>(
-            `window.__T14_HARNESS__.getLog()`,
-          );
-          assert.ok(finalLog.prefills.some((p) => p.includes("飞书")), `[${tag}] reply_channel pill must invoke onPrefillReply`);
+          // Click detail row jump on raw notice -> preserves real raw agent key on callback
+          await browser.eval(`document.querySelectorAll('[data-testid="assistant-inline-prose-item"]')[2].querySelector('.asst-inline-row-jump').click()`);
+          await browser.eval(`document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-action-open_task"]').click()`);
+
+          const finalLog = await browser.eval<{
+            openedAgents: string[];
+            openedTasks: Array<string | undefined>;
+            prefills: string[];
+            acks: Array<{ key: string; ok: boolean }>;
+          }>(`window.__TA_HARNESS__.getLog()`);
+          assert.equal(finalLog.openedAgents.includes("32bfdcc1f909/hc:t5bt"), true, `[${tag}] detail jump must preserve raw agent key`);
+          assert.equal(finalLog.openedTasks.includes("task-mobile-hotfix"), true, `[${tag}] non-redundant open_task must fire onOpenTask`);
+          assert.ok(finalLog.prefills.some((p) => p.includes("飞书")), `[${tag}] reply_channel must invoke onPrefillReply`);
           assert.ok(
-            finalLog.acks.some((a) => a.key === "incident:t14-extras-1" && a.ok),
+            finalLog.acks.some((a) => a.key === "incident:ta-extras-1" && a.ok),
             `[${tag}] AssistantInlineExtras ack must invoke onAckIncident`,
           );
         }
@@ -1133,11 +1143,6 @@ describe("P0 Track 14 Desktop UI: Unified Capsule Controls Bar, Top-Aligned Mult
         themePageBgs.light,
         themePageBgs.dark,
         `Light and Dark surfaces must be distinct (got ${JSON.stringify(themePageBgs)})`,
-      );
-      assert.notEqual(
-        themePrimaryBgs.light,
-        themePrimaryBgs.dark,
-        `Light and Dark primary action pills must adapt to theme tokens (got ${JSON.stringify(themePrimaryBgs)})`,
       );
 
       assert.deepEqual(browser.pageErrors, [], `unexpected page errors: ${browser.pageErrors.join(" | ")}`);

@@ -1034,6 +1034,20 @@
   border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
 }
 
+.tb-side-routine-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--lav) 26%, var(--divider));
+  background: color-mix(in srgb, var(--lav-soft) 42%, var(--surface));
+  color: var(--lav-text);
+  font-size: calc(11.3px * var(--ts, 1));
+  font-weight: 650;
+  min-width: 0;
+}
+
 .tb-side-routine-group {
   margin-top: 4px;
   border: 1px solid color-mix(in srgb, var(--lav) 26%, var(--divider));
@@ -1121,6 +1135,14 @@
   border-color: color-mix(in srgb, var(--lav) 26%, var(--divider));
 }
 
+.tb-day-item.is-completed-today {
+  opacity: 0.86;
+}
+
+.tb-day-item.is-projected-future {
+  border-style: dashed;
+}
+
 .tb-day-item:hover {
   border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
   box-shadow: var(--shadow-sm);
@@ -1203,6 +1225,20 @@
 .tb-check-btn.is-done {
   border-color: var(--primary);
   background: var(--primary);
+}
+
+.tb-check-btn.is-projected-indicator {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--lav) 54%, var(--divider));
+  background: color-mix(in srgb, var(--lav-soft) 55%, var(--surface));
+  color: var(--lav-text);
+}
+
+.tb-check-btn.is-projected-indicator.is-completed-today {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: var(--surface-2);
+  color: var(--muted);
 }
 
 .tb-day-item-title {
@@ -1433,6 +1469,56 @@
   border-color: var(--divider);
   color: var(--ink);
   font-weight: 550;
+}
+
+.tb-sched-mini.is-one-off {
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent-text) 28%, var(--divider));
+  color: var(--accent-text);
+}
+
+.tb-occ-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 19px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.25;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tb-occ-badge.is-completed-today {
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--surface));
+  border-color: color-mix(in srgb, var(--ink) 16%, var(--divider));
+  color: var(--muted);
+}
+
+.tb-occ-badge.is-pending-today {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent-text) 30%, var(--divider));
+  color: var(--accent-text);
+}
+
+.tb-occ-badge.is-projected-future {
+  background: color-mix(in srgb, var(--lav-soft) 65%, var(--surface));
+  border-color: color-mix(in srgb, var(--lav) 34%, var(--divider));
+  border-style: dashed;
+  color: var(--lav-text);
+}
+
+.tb-occ-badge.is-paused {
+  background: var(--surface-2);
+  border-color: var(--divider);
+  color: var(--faint);
 }
 
 .tb-agent-mini,

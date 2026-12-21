@@ -11,7 +11,11 @@ import {
   Repeat,
   Sparkles,
 } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import {
+  formatProjectedTaskOccurrenceBadge,
+  type Agent,
+  type TaskRecurrenceOccurrenceState,
+} from "@herdr-pocket/protocol";
 import type { BoardSync, TaskCard, TaskStatus } from "../../lib/taskBoardStore";
 import { deriveTaskTraceSyncState } from "../../lib/taskSyncUi";
 import { VendorIcon } from "../MascotAndVendor";
@@ -43,6 +47,8 @@ export interface TaskRowCardProps {
   isSelected?: boolean;
   variant?: "side" | "week" | "agenda" | "focus";
   showDateChip?: boolean;
+  occurrenceState?: TaskRecurrenceOccurrenceState;
+  projectedDateKey?: string;
   onSelect: (taskId: string) => void;
   onStatusChange: (taskId: string, nextStatus: TaskStatus) => void;
   onReschedule: (taskId: string, targetDateKey: string, label: string) => void;
@@ -61,6 +67,8 @@ export const TaskRowCard = memo(function TaskRowCard({
   isSelected = false,
   variant = "side",
   showDateChip = false,
+  occurrenceState,
+  projectedDateKey,
   onSelect,
   onStatusChange,
   onReschedule,
@@ -68,7 +76,8 @@ export const TaskRowCard = memo(function TaskRowCard({
   onDragEnd,
 }: TaskRowCardProps) {
   const isDone = task.status === "done";
-  const isOverdue = !isDone && task.dateKey !== "backlog" && task.dateKey < todayKey;
+  const isProjectedCopy = occurrenceState !== undefined && occurrenceState !== "scheduled";
+  const isOverdue = !isDone && !isProjectedCopy && task.dateKey !== "backlog" && task.dateKey < todayKey;
   const executor = resolveTaskExecutor(task);
   const isAssistant = executor === "assistant";
   const isGroup = isGroupExtractedTask(task);
@@ -78,20 +87,28 @@ export const TaskRowCard = memo(function TaskRowCard({
   const srcMeta = SOURCE_META[task.source];
   const nextCycleStatus = CYCLE_NEXT_STATUS[task.status];
   const recurrenceBadge = isAssistant ? formatTaskRecurrenceBadge(task) : null;
+  const effectiveDateKey = projectedDateKey ?? task.dateKey;
+  const occurrenceBadge = isAssistant
+    ? formatProjectedTaskOccurrenceBadge(task, effectiveDateKey, todayKey, occurrenceState)
+    : null;
+  const isCompletedToday = occurrenceBadge?.state === "completed_today";
+  const isProjectedFuture = occurrenceState === "projected_future";
   const displaySourceLabel = formatTaskSourceBadge(task, srcMeta.label);
   const showTomorrowAction =
     variant === "focus" && !isAssistant && !isDone && Boolean(tomorrowKey) && task.dateKey === todayKey;
 
   return (
     <div
-      draggable={Boolean(onDragStart)}
+      draggable={Boolean(onDragStart) && !isProjectedCopy}
       data-testid="task-board-card"
       data-task-id={task.id}
       data-status={task.status}
       data-priority={task.priority}
       data-executor={executor}
-      className={`tb-day-item variant-${variant} status-${task.status} pri-${task.priority}${isAssistant ? " is-assistant" : " is-human"}${isDragging ? " is-dragging" : ""}${isSelected ? " is-active" : ""}${traceUi.hasConflict ? " is-conflict" : ""}${isOverdue ? " is-overdue" : ""}`}
-      onDragStart={onDragStart ? (e) => onDragStart(e, task.id) : undefined}
+      data-occurrence-state={occurrenceBadge?.state ?? occurrenceState ?? "scheduled"}
+      data-projected={isProjectedCopy ? "true" : undefined}
+      className={`tb-day-item variant-${variant} status-${task.status} pri-${task.priority}${isAssistant ? " is-assistant" : " is-human"}${isCompletedToday ? " is-completed-today" : ""}${isProjectedFuture ? " is-projected-future" : ""}${isDragging ? " is-dragging" : ""}${isSelected ? " is-active" : ""}${traceUi.hasConflict ? " is-conflict" : ""}${isOverdue ? " is-overdue" : ""}`}
+      onDragStart={onDragStart && !isProjectedCopy ? (e) => onDragStart(e, task.id) : undefined}
       onDragEnd={onDragEnd}
       onClick={() => onSelect(task.id)}
       onKeyDown={(e) => {
@@ -105,18 +122,34 @@ export const TaskRowCard = memo(function TaskRowCard({
       aria-label={`查看任务详情：${displayTitle}`}
     >
       <div className="tb-day-item-head">
-        <button
-          type="button"
-          className={`tb-check-btn pri-${task.priority}${isDone ? " is-done" : ""}${isAssistant ? " is-assistant" : ""}`}
-          aria-label={isDone ? "标记为未完成" : "标记为已完成"}
-          data-testid={`task-toggle-done-${task.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
-          }}
-        >
-          {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
-        </button>
+        {isProjectedCopy ? (
+          <button
+            type="button"
+            className={`tb-check-btn is-projected-indicator pri-${task.priority}${isCompletedToday ? " is-completed-today" : " is-projected-future"}`}
+            aria-label={isCompletedToday ? "今日已执行，点击查看任务详情" : "循环投影排期，点击查看任务详情"}
+            title={isCompletedToday ? "今日已执行，点击查看或调整排期" : "循环投影排期，点击查看或调整排期"}
+            data-testid={`task-projected-indicator-${task.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(task.id);
+            }}
+          >
+            {isCompletedToday ? <Check size={10.5} strokeWidth={2.75} /> : <Repeat size={9.5} strokeWidth={2.3} />}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`tb-check-btn pri-${task.priority}${isDone ? " is-done" : ""}${isAssistant ? " is-assistant" : ""}`}
+            aria-label={isDone ? "标记为未完成" : "标记为已完成"}
+            data-testid={`task-toggle-done-${task.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
+            }}
+          >
+            {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
+          </button>
+        )}
 
         <strong className="tb-day-item-title truncate" data-testid={`task-card-title-${task.id}`}>
           {displayTitle}
@@ -135,12 +168,14 @@ export const TaskRowCard = memo(function TaskRowCard({
               <span>改到明天</span>
             </button>
           ) : null}
-          <QuickReschedulePopover
-            currentDateKey={task.dateKey}
-            todayKey={todayKey}
-            testId={`task-resched-${task.id}`}
-            onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
-          />
+          {!isProjectedCopy ? (
+            <QuickReschedulePopover
+              currentDateKey={task.dateKey}
+              todayKey={todayKey}
+              testId={`task-resched-${task.id}`}
+              onReschedule={(dateKey, label) => onReschedule(task.id, dateKey, label)}
+            />
+          ) : null}
           <span className="tb-row-open-cue" aria-hidden="true">
             <ChevronRight size={12.5} />
           </span>
@@ -159,18 +194,20 @@ export const TaskRowCard = memo(function TaskRowCard({
         ) : null}
 
         <div className="tb-day-item-meta">
-          <button
-            type="button"
-            className={`tb-status-mini status-${task.status}`}
-            data-testid={`task-status-cycle-${task.id}`}
-            title={`当前：${STATUS_LABEL[task.status]}，点击切换为「${STATUS_LABEL[nextCycleStatus]}」`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onStatusChange(task.id, nextCycleStatus);
-            }}
-          >
-            {STATUS_LABEL[task.status]}
-          </button>
+          {!isProjectedCopy ? (
+            <button
+              type="button"
+              className={`tb-status-mini status-${task.status}`}
+              data-testid={`task-status-cycle-${task.id}`}
+              title={`当前：${STATUS_LABEL[task.status]}，点击切换为「${STATUS_LABEL[nextCycleStatus]}」`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onStatusChange(task.id, nextCycleStatus);
+              }}
+            >
+              {STATUS_LABEL[task.status]}
+            </button>
+          ) : null}
 
           {task.priority !== "p1" ? (
             <span className={`tb-pri-chip pri-${task.priority} mono`}>{priMeta.code}</span>
@@ -194,23 +231,42 @@ export const TaskRowCard = memo(function TaskRowCard({
               </span>
 
               {recurrenceBadge ? (
-                <span
-                  className={`tb-sched-mini is-routine${task.triggerAssistant !== false && !task.recurrence?.paused ? " is-auto" : ""}`}
-                  data-testid="task-card-recurrence-badge"
-                  title={recurrenceBadge}
-                >
-                  <Repeat size={10} />
-                  <span>{recurrenceBadge}</span>
-                </span>
+                <>
+                  <span
+                    className={`tb-sched-mini is-routine${task.triggerAssistant !== false && !task.recurrence?.paused ? " is-auto" : ""}`}
+                    data-testid="task-card-recurrence-badge"
+                    title={recurrenceBadge}
+                  >
+                    <Repeat size={10} />
+                    <span>{recurrenceBadge}</span>
+                  </span>
+                  {occurrenceBadge ? (
+                    <span
+                      className={`tb-occ-badge is-${occurrenceBadge.state.replace(/_/g, "-")}`}
+                      data-testid="task-card-occurrence-badge"
+                      data-occurrence-state={occurrenceBadge.state}
+                      title={occurrenceBadge.label}
+                    >
+                      {occurrenceBadge.state === "completed_today" ? (
+                        <Check size={9.5} strokeWidth={2.5} />
+                      ) : occurrenceBadge.state === "pending_today" ? (
+                        <Clock size={9.5} />
+                      ) : null}
+                      <span>{occurrenceBadge.label}</span>
+                    </span>
+                  ) : null}
+                </>
               ) : (
                 <span
-                  className="tb-sched-mini is-auto"
+                  className="tb-sched-mini is-auto is-one-off"
                   data-testid="task-card-schedule-pill"
-                  title="到点由助理自动执行并汇报"
+                  data-occurrence-state="one_off"
+                  title="仅此一次，到点由助理自动执行并汇报"
                 >
                   <Sparkles size={10} />
-                  <span className="mono">{task.scheduledTime || "定时"}</span>
-                  <span>· 助理自动执行</span>
+                  <span data-testid="task-card-occurrence-badge" data-occurrence-state="one_off">
+                    {occurrenceBadge?.label ?? `仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
+                  </span>
                 </span>
               )}
             </>

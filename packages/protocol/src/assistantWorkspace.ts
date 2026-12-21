@@ -334,9 +334,13 @@ export function resolveCalendarWallClockToEpochMs(
 }
 
 export interface WorkspaceTaskRecurrence {
-  kind: "daily" | "weekdays" | "weekly" | "cron";
+  kind: "daily" | "weekdays" | "weekly" | "interval" | "cron";
   times?: string[];
   daysOfWeek?: number[];
+  /** Optional alias for `daysOfWeek` (`0` = Sunday .. `6` = Saturday) when `kind === "weekly"`. */
+  weekdays?: number[];
+  /** Positive integer day stride when `kind === "interval"` (e.g. `2` = every 2 days). */
+  intervalDays?: number;
   cronExpr?: string;
   excludeDates?: string[];
   skipWeekends?: boolean;

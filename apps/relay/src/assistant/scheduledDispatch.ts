@@ -1,10 +1,11 @@
+import { diffCalendarDaysUtc, isValidCalendarDateKey } from "@herdr-pocket/protocol";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES,
   SCHEDULE_MINUTE_MS,
   nextCronOccurrence,
 } from "./scheduleNlp.ts";
 
-export type TaskRecurrenceKind = "daily" | "weekdays" | "weekly" | "cron";
+export type TaskRecurrenceKind = "daily" | "weekdays" | "weekly" | "interval" | "cron";
 
 export interface TaskRecurrenceSpec {
   kind: TaskRecurrenceKind;
@@ -12,6 +13,10 @@ export interface TaskRecurrenceSpec {
   times?: string[];
   /** Days of week 0 (Sun) .. 6 (Sat) when kind === "weekly". */
   daysOfWeek?: number[];
+  /** Optional alias for `daysOfWeek` when kind === "weekly". */
+  weekdays?: number[];
+  /** Positive integer day stride when kind === "interval". */
+  intervalDays?: number;
   /** Standard 5-field cron expression when kind === "cron". */
   cronExpr?: string;
   /** Explicit YYYY-MM-DD dates to skip (e.g. ["2027-01-01"]). */
@@ -113,7 +118,12 @@ export function isDateExcluded(
   if ((spec.kind === "weekdays" || spec.skipWeekends) && (dayOfWeek === 0 || dayOfWeek === 6)) return true;
   if (spec.skipPublicHolidays && FIXED_PUBLIC_HOLIDAY_MMDD.has(dateKey.slice(5))) return true;
   if (spec.kind === "weekly") {
-    const allowed = Array.isArray(spec.daysOfWeek) && spec.daysOfWeek.length > 0 ? spec.daysOfWeek : [1];
+    const allowed =
+      Array.isArray(spec.daysOfWeek) && spec.daysOfWeek.length > 0
+        ? spec.daysOfWeek
+        : Array.isArray(spec.weekdays) && spec.weekdays.length > 0
+          ? spec.weekdays
+          : [1];
     if (!allowed.includes(dayOfWeek)) return true;
   }
   return false;
@@ -128,6 +138,7 @@ export function computeNextScheduledOccurrence(
   spec: TaskRecurrenceSpec,
   afterMs: number,
   fallbackTime = "09:00",
+  anchorDateKey?: string,
 ): ComputedOccurrence | null {
   if (spec.paused) return null;
   if (!Number.isFinite(afterMs) || afterMs < 0) return null;
@@ -162,9 +173,23 @@ export function computeNextScheduledOccurrence(
   const startMidnightMs = localDateTimeToEpochMs(startLocal.dateKey, "00:00", tz);
   if (startMidnightMs === null) return null;
 
+  const intervalStride =
+    spec.kind === "interval"
+      ? typeof spec.intervalDays === "number" && Number.isInteger(spec.intervalDays) && spec.intervalDays >= 1
+        ? spec.intervalDays
+        : null
+      : null;
+  if (spec.kind === "interval" && intervalStride === null) return null;
+  const effectiveAnchor =
+    anchorDateKey && isValidCalendarDateKey(anchorDateKey) ? anchorDateKey : startLocal.dateKey;
+
   for (let dayOffset = 0; dayOffset <= MAX_SEARCH_DAYS; dayOffset++) {
     const dayProbeMs = startMidnightMs + dayOffset * DAY_MS + 12 * 60 * SCHEDULE_MINUTE_MS;
     const dayInfo = formatLocalDateTime(dayProbeMs, tz);
+    if (intervalStride !== null) {
+      const diff = diffCalendarDaysUtc(dayInfo.dateKey, effectiveAnchor);
+      if (diff === null || ((diff % intervalStride) + intervalStride) % intervalStride !== 0) continue;
+    }
     if (isDateExcluded(dayInfo.dateKey, dayInfo.dayOfWeek, spec)) continue;
     for (const hhmm of sortedTimes) {
       const candidateMs = localDateTimeToEpochMs(dayInfo.dateKey, hhmm, tz);

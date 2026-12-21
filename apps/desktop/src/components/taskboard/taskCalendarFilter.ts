@@ -231,15 +231,27 @@ export function formatTaskRecurrenceBadge(
     } else if (rec.kind === "weekdays") {
       prefix = timeText ? `工作日 ${timeText}` : "工作日";
     } else if (rec.kind === "weekly") {
-      const days =
+      const rawDays =
         Array.isArray(rec.daysOfWeek) && rec.daysOfWeek.length > 0
           ? rec.daysOfWeek
+          : Array.isArray(rec.weekdays) && rec.weekdays.length > 0
+            ? rec.weekdays
+            : [];
+      const days =
+        rawDays.length > 0
+          ? rawDays
               .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
               .map((d) => WEEKDAY_SHORT_ZH[d]!)
               .join("/")
           : "每周";
       const dayLabel = days.startsWith("每") ? days : `每${days}`;
       prefix = timeText ? `${dayLabel} ${timeText}` : dayLabel;
+    } else if (rec.kind === "interval") {
+      const stride =
+        typeof rec.intervalDays === "number" && Number.isInteger(rec.intervalDays) && rec.intervalDays > 1
+          ? `每${rec.intervalDays}天`
+          : "每天";
+      prefix = timeText ? `${stride} ${timeText}` : stride;
     } else {
       prefix = timeText ? `周期 ${timeText}` : "周期调度";
     }
@@ -386,11 +398,11 @@ export function countHiddenDoneTasks(
   return doneCount;
 }
 
-export interface PartitionedDayTasks {
+export interface PartitionedDayTasks<T extends TaskCard = TaskCard> {
   /** Human-actionable tasks prioritized into primary month-cell slots and top of side panel. */
-  primary: TaskCard[];
+  primary: T[];
   /** Assistant-owned scheduled tasks separated into a distinct tinted badge/group so they never crowd human todos. */
-  routines: TaskCard[];
+  routines: T[];
 }
 
 /**
@@ -398,15 +410,15 @@ export interface PartitionedDayTasks {
  * When the user explicitly selects the `"routine"` category filter, assistant tasks promote directly
  * into `primary` so they are front-and-center.
  */
-export function partitionDayTasksForLayering(
-  dayTasks: readonly TaskCard[],
+export function partitionDayTasksForLayering<T extends TaskCard>(
+  dayTasks: readonly T[],
   category: TaskCalendarCategory,
-): PartitionedDayTasks {
+): PartitionedDayTasks<T> {
   if (category === "routine") {
     return { primary: sortTasksForDay(dayTasks), routines: [] };
   }
-  const primary: TaskCard[] = [];
-  const routines: TaskCard[] = [];
+  const primary: T[] = [];
+  const routines: T[] = [];
   for (const task of dayTasks) {
     if (isRoutineTask(task)) routines.push(task);
     else primary.push(task);
@@ -418,12 +430,12 @@ export function partitionDayTasksForLayering(
 }
 
 /** Splits any task list into strictly disjoint human vs assistant buckets using `resolveTaskExecutor`. */
-export function partitionTasksByExecutor(tasks: readonly TaskCard[]): {
-  human: TaskCard[];
-  assistant: TaskCard[];
+export function partitionTasksByExecutor<T extends TaskCard>(tasks: readonly T[]): {
+  human: T[];
+  assistant: T[];
 } {
-  const human: TaskCard[] = [];
-  const assistant: TaskCard[] = [];
+  const human: T[] = [];
+  const assistant: T[] = [];
   for (const task of tasks) {
     if (resolveTaskExecutor(task) === "assistant") assistant.push(task);
     else human.push(task);
@@ -442,7 +454,7 @@ function startMinutesOf(task: Pick<TaskCard, "scheduledTime">): number {
  * Focus-view ordering for today's human tasks:
  * `P0 -> P1 -> timed P2 -> untimed P2`, ordering chronologically by `scheduledTime` within each priority tier.
  */
-export function sortFocusHumanTasks(tasks: readonly TaskCard[]): TaskCard[] {
+export function sortFocusHumanTasks<T extends TaskCard>(tasks: readonly T[]): T[] {
   const rankBucket = (t: TaskCard): number => {
     if (t.priority === "p0") return 0;
     if (t.priority === "p1") return 1;

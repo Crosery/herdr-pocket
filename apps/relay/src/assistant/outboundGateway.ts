@@ -45,6 +45,87 @@ export function isStructuralGroupThreadId(threadId: string | undefined): boolean
   return Boolean(threadId && GROUP_THREAD_ID_RE.test(threadId.trim()));
 }
 
+/**
+ * Collapses consecutive repeated words/phrases (e.g. "VOD开发 VOD开发" -> "VOD开发",
+ * "VOD 开发 VOD 开发" -> "VOD 开发", "VOD开发 · VOD开发" -> "VOD开发").
+ */
+export function dedupeConsecutiveAnchorSegments(input: string): string {
+  let text = input.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  for (const sep of [
+    { re: /\s*[·•]\s*/, joiner: " · " },
+    { re: /\s*\/\s*/, joiner: " / " },
+  ]) {
+    const parts = text.split(sep.re).map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 1) {
+      const deduped: string[] = [];
+      for (const part of parts) {
+        const prev = deduped[deduped.length - 1];
+        if (!prev || prev.toLowerCase() !== part.toLowerCase()) {
+          deduped.push(part);
+        }
+      }
+      if (deduped.length < parts.length) {
+        text = deduped.join(sep.joiner);
+      }
+    }
+  }
+  const tokens = text.split(" ").filter(Boolean);
+  if (tokens.length > 1) {
+    let changed = true;
+    let cur = tokens;
+    while (changed) {
+      changed = false;
+      for (let n = Math.min(4, Math.floor(cur.length / 2)); n >= 1; n -= 1) {
+        let collapsed: string[] | null = null;
+        for (let i = 0; i <= cur.length - 2 * n; i += 1) {
+          let match = true;
+          for (let k = 0; k < n; k += 1) {
+            if (cur[i + k]!.toLowerCase() !== cur[i + n + k]!.toLowerCase()) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            collapsed = [...cur.slice(0, i + n), ...cur.slice(i + 2 * n)];
+            break;
+          }
+        }
+        if (collapsed) {
+          cur = collapsed;
+          changed = true;
+          break;
+        }
+      }
+    }
+    text = cur.join(" ");
+  }
+  return text;
+}
+
+/**
+ * Formats a concise, human-friendly anchor label:
+ * - Strips redundant "终端 " / "终端 · " prefix and trailing "(设备名)" / "（设备名）" tail for terminal/agent anchors.
+ * - Deduplicates consecutive repeated segments (e.g. "VOD开发 VOD开发 (Crosery 的 MacBook)" -> "VOD开发").
+ */
+export function formatInlineAnchorLabel(
+  raw: string,
+  channel?: AssistantOriginChannel,
+  targetKind?: AssistantInlineAnchor["targetKind"],
+): string {
+  let text = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  const isTerminalLike = channel === "terminal" || channel === "agent" || targetKind === "agent";
+  if (isTerminalLike) {
+    const withoutPrefix = text.replace(/^(?:终端(?:\s*[·•:：\-]\s*|\s+))+/, "").trim();
+    if (withoutPrefix) text = withoutPrefix;
+    const withoutDeviceTail = text.replace(/\s*[（(][^()（）]{2,48}[)）]\s*$/, "").trim();
+    if (withoutDeviceTail) text = withoutDeviceTail;
+  }
+  const deduped = dedupeConsecutiveAnchorSegments(text);
+  return deduped || text;
+}
+
 export interface OutboundAdapterPayload {
   channel: AssistantReachoutChannel;
   urgency: "normal" | "urgent";
@@ -1528,7 +1609,11 @@ export class SingleOutboundGateway {
       anchors.push({
         id: "src",
         channel: sourceChannel,
-        label: req.sender ? `${channelDisplayLabel(sourceChannel)} · ${req.sender}` : channelDisplayLabel(sourceChannel),
+        label: formatInlineAnchorLabel(
+          req.sender ? `${channelDisplayLabel(sourceChannel)} · ${req.sender}` : channelDisplayLabel(sourceChannel),
+          sourceChannel,
+          req.threadId ? "channel_thread" : "none",
+        ),
         status,
         targetKind: req.threadId ? "channel_thread" : "none",
         ...(req.threadId ? { targetId: req.threadId } : {}),
@@ -1536,10 +1621,11 @@ export class SingleOutboundGateway {
       });
     }
     if (req.agent) {
+      const rawAgentLabel = req.agent.includes(":") ? req.agent.split(":").pop() || req.agent : req.agent;
       anchors.push({
         id: "agent",
         channel: "terminal",
-        label: req.agent.includes(":") ? req.agent.split(":").pop() || req.agent : req.agent,
+        label: formatInlineAnchorLabel(rawAgentLabel, "terminal", "agent"),
         status,
         targetKind: "agent",
         targetId: req.agent,
@@ -1548,7 +1634,7 @@ export class SingleOutboundGateway {
     } else if (req.taskId) {
       anchors.push({
         id: "task",
-        label: req.title,
+        label: formatInlineAnchorLabel(req.title, undefined, "task"),
         status,
         targetKind: "task",
         targetId: req.taskId,
@@ -1559,37 +1645,22 @@ export class SingleOutboundGateway {
   }
 
   private buildReachoutActions(
-    req: NotifyOwnerRequest,
+    _req: NotifyOwnerRequest,
     incidentKey: string,
     urgency: "normal" | "urgent",
   ): AssistantInlineAction[] {
-    // Only attach lightweight actions when genuine human ack or operation is required.
-    if (urgency !== "urgent" && !req.actionHint) return [];
-    const actions: AssistantInlineAction[] = [
+    // Natural assistant prose: never auto-attach redundant open_agent ("直达会话") / open_task ("查看任务")
+    // or normal-tier action button rows. Only Tier 2 urgent reachouts with follow-up escalation attach a
+    // single quiet, non-primary Ack-Stop link ("不再提醒") rendered inline in the timestamp footer.
+    if (urgency !== "urgent") return [];
+    return [
       {
         id: `ack:${incidentKey}`,
-        label: "知道了",
+        label: "不再提醒",
         kind: "ack",
-        primary: true,
         targetId: incidentKey,
       },
     ];
-    if (req.agent) {
-      actions.push({
-        id: `open:${req.agent}`,
-        label: "直达会话",
-        kind: "open_agent",
-        targetId: req.agent,
-      });
-    } else if (req.taskId) {
-      actions.push({
-        id: `task:${req.taskId}`,
-        label: "查看任务",
-        kind: "open_task",
-        targetId: req.taskId,
-      });
-    }
-    return actions;
   }
 
   private formatReachoutExternalText(notice: Notice, actionHint?: string): string {
