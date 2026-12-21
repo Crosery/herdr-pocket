@@ -3134,6 +3134,55 @@ export class Relay {
         return;
       }
 
+      if (path === "/v1/tea/identity/reset" && req.method === "POST") {
+        const body = (await readJson(req, 8 * 1024)) ?? {};
+        const result = this.tea.resetAccountIdentity(auth.id, {
+          accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+          confirmReset: body.confirmReset,
+        });
+        const notifyResetDevices = new Set<string>(result.accountDevices);
+        for (const onlineViewerId of this.viewerConns.keys()) {
+          if (!result.otherAccountBoundDevices.has(onlineViewerId)) {
+            notifyResetDevices.add(onlineViewerId);
+          }
+        }
+        this.sendToViewerDevices([...notifyResetDevices], {
+          type: "tea_event",
+          event: {
+            kind: "identity_reset",
+            accountId: result.accountId,
+            byDeviceId: auth.id,
+            resetAt: result.resetAt,
+          },
+        });
+        for (const item of result.peerRemovedNotifications) {
+          this.sendToViewerDevices(item.targetDevices, {
+            type: "tea_event",
+            event: {
+              kind: "peer_removed",
+              peerIdentityId: item.peerIdentityId,
+              ...(item.roomId ? { roomId: item.roomId } : {}),
+            },
+          });
+          if (item.roomId) {
+            this.sendToViewerDevices(item.targetDevices, {
+              type: "tea_room_update",
+              roomId: item.roomId,
+              reason: "member_left",
+            });
+          }
+        }
+        for (const grpItem of result.groupMemberLeftNotifications) {
+          this.sendToViewerDevices(grpItem.targetDevices, {
+            type: "tea_room_update",
+            roomId: grpItem.roomId,
+            reason: "member_left",
+          });
+        }
+        sendJson(res, 200, { ok: true, accountId: result.accountId, cleared: result.cleared });
+        return;
+      }
+
       if (path === "/v1/tea/vault") {
         if (req.method === "GET") {
           const accountId = url.searchParams.get("accountId") ?? undefined;
@@ -3142,7 +3191,7 @@ export class Relay {
         }
         if (req.method === "PUT" || req.method === "POST") {
           const body = (await readJson(req, 96 * 1024)) ?? {};
-          const { vault, notifyDevices } = this.tea.putVault(auth.id, {
+          const { vault, notifyDevices, otherAccountBoundDevices } = this.tea.putVault(auth.id, {
             accountId: typeof body.accountId === "string" ? body.accountId : undefined,
             identityId: String(body.identityId ?? ""),
             version: Number(body.version ?? 1),
@@ -3153,7 +3202,13 @@ export class Relay {
             kdf: typeof body.kdf === "string" ? body.kdf : undefined,
             kdfIterations: typeof body.kdfIterations === "number" ? body.kdfIterations : undefined,
           });
-          this.sendToViewerDevices(notifyDevices, {
+          const targets = new Set<string>(notifyDevices);
+          for (const onlineViewerId of this.viewerConns.keys()) {
+            if (onlineViewerId !== auth.id && !otherAccountBoundDevices.has(onlineViewerId)) {
+              targets.add(onlineViewerId);
+            }
+          }
+          this.sendToViewerDevices([...targets], {
             type: "tea_event",
             event: {
               kind: "vault_updated",

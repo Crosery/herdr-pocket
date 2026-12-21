@@ -615,6 +615,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const teaSideTab = teaHouseStore.use((s) => s.sideTab);
   const teaSideSubView = teaHouseStore.use((s) => s.sideSubView);
   const teaSideExpanded = teaHouseStore.use((s) => s.sideExpanded);
+  const teaVaultLocked = teaHouseStore.use((s) => s.vaultLocked);
   const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
@@ -846,7 +847,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const drawerPresence = useMotionPresence(Boolean(drawer), 210);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
   const teaSideActive = teaHouseEnabled && teaSideTab === "teahouse";
-  const teaSideWide = teaSideActive && teaSideExpanded && teaSideSubView === "chats";
+  const teaSideWide = teaSideActive && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
   const teaCardExclusive = teaSideActive && bodyWidth < (teaSideWide ? 1100 : 860);
   const exclusive = renderedBrowser
     ? browserExclusive

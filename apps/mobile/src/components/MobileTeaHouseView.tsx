@@ -22,6 +22,7 @@ import {
   TEA_MAX_TITLE_LEN,
   TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
+  formatTeaVaultSummary,
   normalizeTeaSpecialties,
   normalizeTeaTitle,
   type TeaDecryptedMessage,
@@ -275,6 +276,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const ready = useTeaHouse((s) => s.ready);
   const initializing = useTeaHouse((s) => s.initializing);
   const vaultLocked = useTeaHouse((s) => s.vaultLocked);
+  const vaultMeta = useTeaHouse((s) => s.vaultMeta);
   const error = useTeaHouse((s) => s.error);
   const isDemo = useTeaHouse((s) => s.isDemo);
   const identity = useTeaHouse((s) => s.identity);
@@ -315,6 +317,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const [pairSecretInput, setPairSecretInput] = useState("");
   const [revealVaultKey, setRevealVaultKey] = useState(false);
   const [pairSecretBusy, setPairSecretBusy] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const vaultSummary = useMemo(() => formatTeaVaultSummary(vaultMeta), [vaultMeta]);
 
   // Invite & Group sheet/dialog states
   const [inviteSheetOpen, setInviteSheetOpen] = useState(false);
@@ -755,6 +760,25 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       onToast(err instanceof Error ? err.message : "重新生成同步密钥失败");
     } finally {
       setPairSecretBusy(false);
+    }
+  }, [onToast]);
+
+  const handleMobileResetAndInit = useCallback(async () => {
+    setResetBusy(true);
+    try {
+      const ok = await useTeaHouse.getState().resetAndReinitialize();
+      if (ok) {
+        setResetConfirmOpen(false);
+        setVerifySheetOpen(false);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        onToast("茶话会已初始化，现在可以邀请好友了");
+      } else {
+        onToast(useTeaHouse.getState().error || "初始化茶话会失败");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "初始化茶话会失败");
+    } finally {
+      setResetBusy(false);
     }
   }, [onToast]);
 
@@ -1203,8 +1227,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           gap: space.md,
         }}
       >
-        {/* Error / Unlock Banner */}
-        {error ? (
+        {/* Error Banner (non-vault-locked transport errors only) */}
+        {error && !vaultLocked ? (
           <Card
             flat
             style={{
@@ -1239,6 +1263,137 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           </Card>
         ) : null}
 
+        {/* Unified Init / Unlock Guide when cloud vault is locked */}
+        {vaultLocked ? (
+          <View testID="tea-mobile-vault-guide">
+            <Card
+              style={{
+                padding: space.lg,
+                gap: space.md,
+                backgroundColor: m.surface,
+                borderWidth: 1,
+                borderColor: m.hairline,
+                alignItems: "center",
+              }}
+            >
+              <View
+                style={{
+                  width: 48,
+                  height: 48,
+                  borderRadius: 24,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.hairline,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <MaterialCommunityIcons
+                  name={vaultSummary.isEmptyShell ? "creation" : "key-outline"}
+                  size={22}
+                  color={m.ink}
+                />
+              </View>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, color: m.ink, textAlign: "center" }}>
+                {vaultSummary.isEmptyShell ? "开启本机茶话会" : "多端同步待解锁"}
+              </Text>
+              <View
+                testID="tea-mobile-vault-meta-summary"
+                style={{
+                  width: "100%",
+                  paddingHorizontal: space.md,
+                  paddingVertical: space.sm,
+                  borderRadius: radius.md,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.line,
+                }}
+              >
+                <Text
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 13,
+                    lineHeight: 19,
+                    color: m.ink,
+                    textAlign: "center",
+                  }}
+                >
+                  {vaultSummary.summaryLine}
+                </Text>
+              </View>
+              <Text
+                style={{
+                  fontFamily: fonts.body,
+                  fontSize: 12.5,
+                  lineHeight: 19,
+                  color: m.muted,
+                  textAlign: "center",
+                }}
+              >
+                {vaultSummary.isEmptyShell
+                  ? "点一下即可在本机初始化茶话会，完成后就能直接邀请好友和对方的小羊加入。"
+                  : "在原设备的茶话会设置里复制同步密钥粘贴进来即可解锁；如果不再需要旧数据，也可以在本机重新初始化。"}
+              </Text>
+
+              {vaultSummary.isEmptyShell ? (
+                <View style={{ width: "100%", gap: space.sm }}>
+                  <View testID="tea-mobile-one-click-init-btn">
+                    <PocketButton
+                      block
+                      size="md"
+                      variant="primary"
+                      icon="check-circle-outline"
+                      loading={resetBusy}
+                      onPress={() => void handleMobileResetAndInit()}
+                    >
+                      一键初始化茶话会
+                    </PocketButton>
+                  </View>
+                  <View testID="tea-mobile-open-sync-key-btn">
+                    <PocketButton
+                      block
+                      size="sm"
+                      variant="ghost"
+                      icon="key-outline"
+                      disabled={resetBusy}
+                      onPress={() => setVerifySheetOpen(true)}
+                    >
+                      或从已有设备输入同步密钥
+                    </PocketButton>
+                  </View>
+                </View>
+              ) : (
+                <View style={{ width: "100%", gap: space.sm }}>
+                  <View testID="tea-mobile-unlock-sync-key-btn">
+                    <PocketButton
+                      block
+                      size="md"
+                      variant="primary"
+                      icon="key-outline"
+                      onPress={() => setVerifySheetOpen(true)}
+                    >
+                      输入多端同步密钥
+                    </PocketButton>
+                  </View>
+                  <View testID="tea-mobile-reinit-local-btn">
+                    <PocketButton
+                      block
+                      size="sm"
+                      variant="soft"
+                      icon="refresh"
+                      onPress={() => setResetConfirmOpen(true)}
+                    >
+                      在本机重新初始化
+                    </PocketButton>
+                  </View>
+                </View>
+              )}
+            </Card>
+          </View>
+        ) : null}
+
+        {!vaultLocked ? (
+          <>
         {/* ===================================================================
             TYPE Card (a): 我的账号
            =================================================================== */}
@@ -2440,6 +2595,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             ) : null}
           </Card>
         </View>
+          </>
+        ) : null}
       </ScrollView>
     );
   };
@@ -2803,9 +2960,11 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             ) : null}
           </View>
           <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 18, color: p.muted }}>
-            {isDemo
-              ? "演示模式仅在本地生成临时密钥；连接个人中继后自动同步到你的所有设备。"
-              : "同步密钥仅保存在本机，换机或新增设备时可用于恢复茶话会好友与记录。"}
+            {vaultLocked
+              ? "在原设备的茶话会设置里点「复制同步密钥」，粘贴到下方即可解锁并同步好友与记录。"
+              : isDemo
+                ? "演示模式仅在本地生成临时密钥；连接个人中继后自动同步到你的所有设备。"
+                : "同步密钥仅保存在本机，换机或新增设备时可用于恢复茶话会好友与记录。"}
           </Text>
           {!vaultLocked && vaultSyncKey ? (
             <Card flat style={{ padding: space.sm, backgroundColor: p.surface }}>
@@ -2846,9 +3005,49 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 重新生成同步密钥
               </PocketButton>
             ) : null}
+            {vaultLocked ? (
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                loading={resetBusy}
+                onPress={() => {
+                  setVerifySheetOpen(false);
+                  if (vaultSummary.isEmptyShell) {
+                    void handleMobileResetAndInit();
+                  } else {
+                    setResetConfirmOpen(true);
+                  }
+                }}
+              >
+                {vaultSummary.isEmptyShell ? "一键初始化茶话会" : "在本机重新初始化"}
+              </PocketButton>
+            ) : null}
           </View>
         </Card>
       </PocketSheet>
+
+      {/* Confirm Destructive Re-Initialization Dialog (only when cloud vault has real social data) */}
+      <PocketDialog
+        visible={resetConfirmOpen}
+        onDismiss={() => {
+          if (!resetBusy) setResetConfirmOpen(false);
+        }}
+        title="确认在本机重新初始化？"
+        body={`${vaultSummary.summaryLine}。确认后将清空旧的好友列表、群聊和聊天记录，并在本机新建全新的茶话会名片，此操作不可撤销。`}
+        actions={[
+          {
+            label: "取消",
+            tone: "ghost",
+            onPress: () => setResetConfirmOpen(false),
+          },
+          {
+            label: "确认清空并重新初始化",
+            tone: "danger",
+            loading: resetBusy,
+            onPress: () => void handleMobileResetAndInit(),
+          },
+        ]}
+      />
 
       {/* Leave Group Confirmation Dialog */}
       <PocketDialog

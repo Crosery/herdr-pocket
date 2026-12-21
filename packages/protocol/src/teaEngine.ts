@@ -51,6 +51,7 @@ import {
   type TeaDecryptedMessage,
   type TeaDeviceVaultRecord,
   type TeaEncryptedMessageEnvelope,
+  type TeaIdentityResetResponse,
   type TeaInviteCreated,
   type TeaInviteKind,
   type TeaInvitePreview,
@@ -61,6 +62,8 @@ import {
   type TeaRoomMemberView,
   type TeaRoomSummary,
   type TeaRoomUpdateReason,
+  type TeaVaultGetResponse,
+  type TeaVaultMeta,
 } from "./teaProtocol.ts";
 
 export interface TeaTransportRequestOptions {
@@ -82,6 +85,7 @@ export interface TeaEngineSnapshot {
   ready: boolean;
   initializing: boolean;
   vaultLocked: boolean;
+  vaultMeta: TeaVaultMeta | null;
   error: string | null;
   identity: TeaPublicIdentity | null;
   peers: TeaPeerView[];
@@ -156,6 +160,7 @@ export class TeaHouseEngine {
   private ready = false;
   private initializing = false;
   private vaultLocked = false;
+  private vaultMeta: TeaVaultMeta | null = null;
   private vaultVersion = 0;
   private error: string | null = null;
   private initPromise: Promise<TeaPublicIdentity> | null = null;
@@ -194,6 +199,7 @@ export class TeaHouseEngine {
       ready: this.ready,
       initializing: this.initializing,
       vaultLocked: this.vaultLocked,
+      vaultMeta: this.vaultMeta,
       error: this.error,
       identity: this.identity,
       peers: this.peers,
@@ -238,10 +244,28 @@ export class TeaHouseEngine {
         // 1. Check Relay encrypted vault first so PC and Mobile share the exact same identity.
         let keys: TeaIdentityKeys | null = null;
         let vaultExistsOnRelay = false;
-        const vaultResp = await this.transport.request<{
+        const vaultResp = await this.transport.request<Partial<TeaVaultGetResponse> & {
           vault: TeaDeviceVaultRecord | null;
           identity: TeaPublicIdentity | null;
         }>(`/v1/tea/vault?accountId=${encodeURIComponent(this.accountId)}`);
+
+        if (typeof vaultResp.hasSocialData === "boolean") {
+          this.vaultMeta = {
+            hasSocialData: vaultResp.hasSocialData,
+            peerCount: typeof vaultResp.peerCount === "number" && Number.isFinite(vaultResp.peerCount) ? vaultResp.peerCount : 0,
+            roomCount: typeof vaultResp.roomCount === "number" && Number.isFinite(vaultResp.roomCount) ? vaultResp.roomCount : 0,
+            ...(typeof vaultResp.groupCount === "number" && Number.isFinite(vaultResp.groupCount)
+              ? { groupCount: vaultResp.groupCount }
+              : {}),
+            messageCount:
+              typeof vaultResp.messageCount === "number" && Number.isFinite(vaultResp.messageCount) ? vaultResp.messageCount : 0,
+            boundDeviceNames: Array.isArray(vaultResp.boundDeviceNames)
+              ? vaultResp.boundDeviceNames.filter((n): n is string => typeof n === "string" && n.trim().length > 0)
+              : [],
+          };
+        } else {
+          this.vaultMeta = null;
+        }
 
         if (vaultResp.vault) {
           vaultExistsOnRelay = true;
@@ -370,6 +394,86 @@ export class TeaHouseEngine {
     this.error = null;
     this.emit();
     return this.identity!;
+  }
+
+  private clearLocalIdentityState(): void {
+    this.keys = null;
+    this.identity = null;
+    this.peers = [];
+    this.rooms.clear();
+    this.messagesByRoom.clear();
+    this.msgIdsByRoom.clear();
+    this.lastSeqByRoom.clear();
+    this.unreadByRoom.clear();
+    this.senderKeys.clear();
+    this.ownGroupKeys.clear();
+    this.activeRoomId = null;
+    this.ready = false;
+    this.vaultLocked = false;
+    this.vaultMeta = null;
+    this.vaultVersion = 0;
+    this.error = null;
+  }
+
+  /**
+   * Explicitly resets the account's cloud Tea House identity & vault on Relay (`POST /v1/tea/identity/reset`
+   * with `{ confirmReset: true }`), discards cached local keys, generates a brand-new client-side
+   * Ed25519 + X25519 keypair, binds this device, and uploads a fresh locally-encrypted vault.
+   * Private keys and sync keys NEVER leave the client in plaintext.
+   */
+  async resetAndReinitialize(opts?: {
+    newPairSecret?: string;
+    displayName?: string;
+    avatarId?: string;
+    /** Invoked strictly AFTER `POST /v1/tea/identity/reset` succeeds (200 OK), right before re-initializing. */
+    onResetConfirmed?: () => Promise<void> | void;
+  }): Promise<TeaPublicIdentity> {
+    let validatedNewSecret: string | undefined;
+    if (opts?.newPairSecret !== undefined) {
+      const clean = opts.newPairSecret.trim();
+      if (clean.length < 8) {
+        throw new Error("同步密钥或口令至少需要 8 个字符");
+      }
+      validatedNewSecret = clean;
+    }
+
+    this.initializing = true;
+    this.error = null;
+    this.emit();
+
+    try {
+      await this.transport.request<TeaIdentityResetResponse>("/v1/tea/identity/reset", {
+        method: "POST",
+        body: {
+          accountId: this.accountId,
+          confirmReset: true,
+        },
+      });
+      // Commit new pairSecret / profile & invoke persistence callback ONLY after server reset succeeded!
+      if (validatedNewSecret !== undefined) {
+        this.pairSecret = validatedNewSecret;
+      }
+      if (opts?.displayName !== undefined) {
+        this.displayName = normalizeTeaTitle(opts.displayName) || null;
+      }
+      if (opts?.avatarId !== undefined) {
+        this.avatarId = opts.avatarId;
+      }
+      await opts?.onResetConfirmed?.();
+
+      this.clearLocalIdentityState();
+      if (this.storage) {
+        await this.storage.removeItem(this.storageKey());
+      }
+      this.initializing = false;
+      this.initPromise = null;
+      return await this.init();
+    } catch (err) {
+      this.initializing = false;
+      this.error = err instanceof Error ? err.message : String(err);
+      this.emit();
+      throw err;
+    }
   }
 
   async syncProfile(displayName: string, avatarId?: string): Promise<void> {
@@ -1044,6 +1148,29 @@ export class TeaHouseEngine {
   }
 
   async handleServerFrame(frame: TeaIncomingServerFrame): Promise<boolean> {
+    if (frame.type === "tea_event" && frame.event?.kind === "identity_reset") {
+      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) {
+        return true;
+      }
+      // Clear local state without racing the initiating device (`byDeviceId`) to create a competing vault.
+      // Once the initiating device uploads its new vault, `vault_updated` refreshes this device cleanly.
+      this.clearLocalIdentityState();
+      this.vaultLocked = true;
+      if (this.storage) {
+        await this.storage.removeItem(this.storageKey());
+      }
+      this.emit();
+      return true;
+    }
+    if (frame.type === "tea_event" && frame.event?.kind === "vault_updated") {
+      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) {
+        return true;
+      }
+      if (!this.ready && !this.initializing) {
+        void this.init().catch(() => {});
+      }
+      return true;
+    }
     if (!this.ready || !this.keys) return false;
     if (frame.type === "tea_message" && frame.message) {
       await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true });
@@ -1066,7 +1193,9 @@ export class TeaHouseEngine {
           frame.event.roomId ||
           (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, removedPeerId) : null);
         this.peers = this.peers.filter((p) => p.peerIdentityId !== removedPeerId);
-        if (dmRoomId) {
+        // Defense-in-depth: `peer_removed` must ONLY prune DM rooms, never wipe a surviving group room.
+        const targetRoom = dmRoomId ? this.rooms.get(dmRoomId) : undefined;
+        if (dmRoomId && (!targetRoom || targetRoom.kind === "dm")) {
           this.rooms.delete(dmRoomId);
           this.messagesByRoom.delete(dmRoomId);
           this.msgIdsByRoom.delete(dmRoomId);
@@ -1418,7 +1547,56 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       const now = Date.now();
 
       if (path.startsWith("/v1/tea/vault") && method === "GET") {
-        return { vault: selfVault, identity: selfIdentity } as T;
+        let messageCount = 0;
+        for (const list of messagesByRoom.values()) messageCount += list.length;
+        const peerCount = peersById.size;
+        const roomCount = rooms.size;
+        let groupCount = 0;
+        for (const r of rooms.values()) {
+          if (r.kind === "group") groupCount += 1;
+        }
+        return {
+          vault: selfVault,
+          identity: selfIdentity,
+          hasSocialData: peerCount > 0 || roomCount > 0 || messageCount > 0,
+          peerCount,
+          roomCount,
+          groupCount,
+          messageCount,
+          boundDeviceNames: selfIdentity ? [ownerDeviceId] : [],
+        } as T;
+      }
+      if (path === "/v1/tea/identity/reset" && method === "POST") {
+        if (body.confirmReset !== true) {
+          throw Object.assign(new Error("重置茶会身份必须显式确认 confirmReset: true"), {
+            status: 400,
+            code: "confirm_reset_required",
+          });
+        }
+        const clearedMessages = [...messagesByRoom.values()].reduce((sum, list) => sum + list.length, 0);
+        const cleared = {
+          identities: selfIdentity ? 1 : 0,
+          vaults: selfVault ? 1 : 0,
+          bindings: selfIdentity ? 1 : 0,
+          peers: peersById.size,
+          rooms: rooms.size,
+          roomMembers: [...rooms.values()].reduce((sum, r) => sum + r.members.length, 0),
+          messages: clearedMessages,
+          invites: invites.size,
+          consults: 0,
+        };
+        selfIdentity = null;
+        selfVault = null;
+        peersById.clear();
+        rooms.clear();
+        messagesByRoom.clear();
+        invites.clear();
+        seeded = true;
+        return {
+          ok: true,
+          accountId: String(body.accountId ?? TEA_DEFAULT_ACCOUNT_ID),
+          cleared,
+        } as T;
       }
       if (path === "/v1/tea/vault" && method === "PUT") {
         selfVault = {
