@@ -46,6 +46,11 @@ const SUITES = [
     file: "scripts/verify/bench-adaptive-problem-solving.mjs",
     mode: "script",
   },
+  {
+    id: "plugin-sdk-and-media-composition",
+    title: "插件 SDK v1 全量契约 + 生图/生视频/表情包跨插件联动 + 红队安全基准（15 插件）",
+    file: "tests/e2e/plugin-sdk-and-media-composition.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({
