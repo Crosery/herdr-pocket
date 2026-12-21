@@ -1239,6 +1239,77 @@ function evalSimpleStringExpr(expr, stringVars = null, depth = 0) {
   return null;
 }
 
+function splitTopLevelByChar(expr, sepChar) {
+  const parts = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote = null;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < expr.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === sepChar && paren === 0 && bracket === 0 && brace === 0) {
+      parts.push(expr.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+function stripBalancedOuterParens(expr) {
+  let cur = expr.trim();
+  while (cur.startsWith("(") && cur.endsWith(")")) {
+    let depth = 0;
+    let quote = null;
+    let closesAtEnd = false;
+    for (let i = 0; i < cur.length; i += 1) {
+      const ch = cur[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < cur.length) {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          closesAtEnd = i === cur.length - 1;
+          break;
+        }
+      }
+    }
+    if (!closesAtEnd) break;
+    cur = cur.slice(1, -1).trim();
+  }
+  return cur;
+}
+
 function detectDynamicFsEvasion(code, inString) {
   const concatHits = [];
   const indirectHits = [];
@@ -1246,6 +1317,8 @@ function detectDynamicFsEvasion(code, inString) {
   const stringVars = new Map();
   const createRequireAliases = new Set(["createRequire"]);
   const requireAliases = new Set(["import", "require", "dynImport"]);
+  const builtinLoaderAliases = new Set(["getBuiltinModule"]);
+  const processAliases = new Set(["process"]);
 
   // Capture destructured/aliased createRequire imports: `import { createRequire as cr } from "node:module"`
   const importCrRe = /\bcreateRequire\s+as\s+([A-Za-z_$][\w$]*)/g;
@@ -1257,12 +1330,40 @@ function detectDynamicFsEvasion(code, inString) {
   while ((m = destructCrRe.exec(code)) !== null) {
     if (!inString[m.index]) createRequireAliases.add(m[1]);
   }
+  // Capture destructured getBuiltinModule aliases: `const { getBuiltinModule: gbm } = process`
+  const destructGbmRe = /\bgetBuiltinModule\s*:\s*([A-Za-z_$][\w$]*)/g;
+  while ((m = destructGbmRe.exec(code)) !== null) {
+    if (!inString[m.index]) builtinLoaderAliases.add(m[1]);
+  }
 
   const varDeclRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g;
   while ((m = varDeclRe.exec(code)) !== null) {
     if (inString[m.index]) continue;
     const name = m[1];
     const rhs = m[2].trim();
+    // Track aliases of process: `const p = process` or `const p = globalThis.process`
+    const procAlt = [...processAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    if (new RegExp(`^(?:(?:globalThis|global)\\.)?(?:${procAlt})$`).test(rhs)) {
+      processAliases.add(name);
+      continue;
+    }
+    // Track aliases of process.getBuiltinModule: `const gbm = process.getBuiltinModule` / `.bind(process)` / bracket access
+    const gbmPropMatch = new RegExp(
+      `^(?:(?:globalThis|global)\\.)?(?:${procAlt})(?:\\?\\.|\\.)getBuiltinModule(?:\\.bind\\s*\\([^)]*\\))?$`,
+    ).test(rhs);
+    const gbmBracketMatch = new RegExp(
+      `^(?:(?:globalThis|global)\\.)?(?:${procAlt})\\s*\\[\\s*([^\\]]+)\\s*\\](?:\\.bind\\s*\\([^)]*\\))?$`,
+    ).exec(rhs);
+    if (
+      gbmPropMatch ||
+      builtinLoaderAliases.has(rhs) ||
+      (gbmBracketMatch &&
+        (evalSimpleStringExpr(gbmBracketMatch[1], stringVars) === "getBuiltinModule" ||
+          /^["'`]getBuiltinModule["'`]$/.test(gbmBracketMatch[1].trim())))
+    ) {
+      builtinLoaderAliases.add(name);
+      continue;
+    }
     // Track aliases of createRequire(...), require, or dynImport: e.g. `const r = createRequire(import.meta.url)`
     const crAliasPattern = [...createRequireAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
     if (new RegExp(`^(?:[A-Za-z_$][\\w$]*\\.)?(?:${crAliasPattern})\\s*\\(`).test(rhs)) {
@@ -1291,8 +1392,18 @@ function detectDynamicFsEvasion(code, inString) {
     }
   }
 
-  const inspectModuleArg = (arg, line, calleeLabel) => {
-    const trimmedArg = arg.trim();
+  const inspectModuleArg = (arg, line, calleeLabel, treatLiteralAsHardFail = false) => {
+    const trimmedArg = stripBalancedOuterParens(arg);
+    const litM = /^["'`]([^"'`\n\\]+)["'`]$/.exec(trimmedArg);
+    if (litM && FS_MODULE_SPEC_RE.test(litM[1])) {
+      if (treatLiteralAsHardFail) {
+        concatHits.push({
+          line,
+          message: `Dynamic built-in module loader ${calleeLabel}("${litM[1]}") evades static fs import scanning`,
+        });
+      }
+      return;
+    }
     const evaluated = evalSimpleStringExpr(trimmedArg, stringVars);
     if (evaluated && FS_MODULE_SPEC_RE.test(evaluated)) {
       concatHits.push({
@@ -1302,7 +1413,8 @@ function detectDynamicFsEvasion(code, inString) {
       return;
     }
     if (fsLiteralVars.has(trimmedArg)) {
-      indirectHits.push({
+      const target = treatLiteralAsHardFail ? concatHits : indirectHits;
+      target.push({
         line,
         message: `Variable-indirected dynamic ${calleeLabel}(${trimmedArg}) smuggling node:fs (move loader hooks to a .mjs helper module)`,
       });
@@ -1318,6 +1430,48 @@ function detectDynamicFsEvasion(code, inString) {
     if (closeParen < 0) continue;
     const arg = code.slice(openParen + 1, closeParen);
     inspectModuleArg(arg, lineNumberAt(code, m.index), m[0].replace(/\s*\($/, "").trim());
+  }
+
+  // Catch Node v22+/v26 process.getBuiltinModule(...) (direct, globalThis.process, optional-chain, aliased, .call/.apply, or bracket-computed)
+  const gbmAliasPattern = [...builtinLoaderAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const gbmCallRe = new RegExp(`(?:(?<![\\w$])(?:${gbmAliasPattern})|\\?\\.(?:${gbmAliasPattern}))(?:\\.(?:call|apply))?\\s*(?:\\?\\.)?\\(`, "g");
+  while ((m = gbmCallRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const rawArgs = code.slice(openParen + 1, closeParen);
+    const isCallOrApply = /\.(?:call|apply)\s*(?:\?\.)?\($/.test(m[0]);
+    let arg = rawArgs;
+    if (isCallOrApply) {
+      const parts = splitTopLevelByChar(rawArgs, ",");
+      arg = (parts[1] ?? parts[0] ?? "").trim();
+      if (arg.startsWith("[") && arg.endsWith("]")) {
+        arg = (splitTopLevelByChar(arg.slice(1, -1), ",")[0] ?? "").trim();
+      }
+    }
+    inspectModuleArg(arg, lineNumberAt(code, m.index), "process.getBuiltinModule", true);
+  }
+
+  const procCallPattern = [...processAliases].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const gbmBracketCallRe = new RegExp(`(?<![\\w$])(?:${procCallPattern})\\s*(?:\\?\\.)?\\[`, "g");
+  while ((m = gbmBracketCallRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const openBracket = m.index + m[0].length - 1;
+    const closeBracket = findMatchingCloseMasked(code, inString, openBracket, "[", "]");
+    if (closeBracket < 0) continue;
+    const propExpr = code.slice(openBracket + 1, closeBracket).trim();
+    const resolvedProp =
+      /^["'`]([^"'`\n\\]+)["'`]$/.exec(propExpr)?.[1] ?? evalSimpleStringExpr(propExpr, stringVars);
+    if (resolvedProp !== "getBuiltinModule") continue;
+    let cursor = closeBracket + 1;
+    while (cursor < code.length && /\s/.test(code[cursor])) cursor += 1;
+    if (code.slice(cursor, cursor + 2) === "?.") cursor += 2;
+    if (code[cursor] !== "(") continue;
+    const closeParen = findMatchingCloseMasked(code, inString, cursor, "(", ")");
+    if (closeParen < 0) continue;
+    const arg = code.slice(cursor + 1, closeParen);
+    inspectModuleArg(arg, lineNumberAt(code, m.index), "process[getBuiltinModule]", true);
   }
 
   // Also catch direct chained calls: `createRequire(import.meta.url)("node:" + "fs")` or `createRequire(...)(fsSpec)`
@@ -1355,6 +1509,134 @@ function detectDynamicFsEvasion(code, inString) {
   return { concatHits, indirectHits };
 }
 
+function extractBalancedStatementRhs(code, inString, startIdx) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let i = startIdx;
+  while (i < code.length) {
+    const ch = code[i];
+    if (!inString[i]) {
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket = Math.max(0, bracket - 1);
+      else if (ch === "{") brace += 1;
+      else if (ch === "}") {
+        if (brace === 0 && paren === 0 && bracket === 0) break;
+        brace = Math.max(0, brace - 1);
+      } else if (ch === ";" && paren === 0 && bracket === 0 && brace === 0) {
+        break;
+      } else if (ch === "\n" && paren === 0 && bracket === 0 && brace === 0) {
+        const rest = code.slice(i + 1).trimStart();
+        if (!/^[+?.]/.test(rest)) break;
+      }
+    }
+    i += 1;
+  }
+  return code.slice(startIdx, i).trim();
+}
+
+function evalPathStringExpr(expr, stringVars, depth = 0) {
+  if (depth > 6) return null;
+  let trimmed = stripBalancedOuterParens(expr);
+  if (trimmed.startsWith("...")) trimmed = stripBalancedOuterParens(trimmed.slice(3));
+  if (!trimmed) return null;
+
+  const lit = /^["'`]([^"'`\n\\]*)["'`]$/.exec(trimmed);
+  if (lit) return lit[1];
+
+  if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
+    return stringVars.has(trimmed) ? stringVars.get(trimmed) : null;
+  }
+
+  // Spread or bare array literal of path segments: ["src", "Foo" + ".tsx"]
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const items = splitTopLevelByChar(trimmed.slice(1, -1), ",").filter((a) => a.trim().length > 0);
+    if (items.length > 0) {
+      let sawKnown = false;
+      const segs = items.map((a) => {
+        const v = evalPathStringExpr(a, stringVars, depth + 1);
+        if (v !== null) {
+          sawKnown = true;
+          return v;
+        }
+        return "<expr>";
+      });
+      return sawKnown ? segs.join("/") : null;
+    }
+  }
+
+  const simple = evalSimpleStringExpr(trimmed, stringVars, 0);
+  if (simple !== null) return simple;
+
+  // Template literal with partial known interpolation: `${dir}/Foo${ext}`
+  if (trimmed.startsWith("`") && trimmed.endsWith("`")) {
+    const inner = trimmed.slice(1, -1);
+    let sawKnown = false;
+    const resolved = inner.replace(/\$\{([^}]+)\}/g, (_, sub) => {
+      const v = evalPathStringExpr(sub, stringVars, depth + 1);
+      if (v !== null) {
+        sawKnown = true;
+        return v;
+      }
+      return "<expr>";
+    });
+    return sawKnown || /\.(?:tsx|jsx)/i.test(resolved) ? resolved : null;
+  }
+
+  // path.join(...) / path.resolve(...) / join(...) / resolve(...)
+  const pathFnM = /^(?:[A-Za-z_$][\w$]*\.)*(?:join|resolve)\s*\(([\s\S]*)\)$/.exec(trimmed);
+  if (pathFnM) {
+    const args = splitTopLevelByChar(pathFnM[1], ",").filter((a) => a.trim().length > 0);
+    if (args.length > 0) {
+      let sawKnown = false;
+      const segs = args.map((a) => {
+        const v = evalPathStringExpr(a, stringVars, depth + 1);
+        if (v !== null) {
+          sawKnown = true;
+          return v;
+        }
+        return "<expr>";
+      });
+      return sawKnown ? segs.join("/") : null;
+    }
+  }
+
+  // new URL(firstArg, base) / fileURLToPath(firstArg)
+  const urlFnM = /^(?:new\s+URL|fileURLToPath)\s*\(([\s\S]*)\)$/.exec(trimmed);
+  if (urlFnM) {
+    const firstArg = splitTopLevelByChar(urlFnM[1], ",")[0];
+    if (firstArg) return evalPathStringExpr(firstArg, stringVars, depth + 1);
+  }
+
+  // Binary + concatenation with partial known operands: dir + "/Foo" + ".tsx"
+  const plusParts = splitTopLevelByChar(trimmed, "+");
+  if (plusParts.length >= 2) {
+    let sawKnown = false;
+    const pieces = plusParts.map((p) => {
+      const v = evalPathStringExpr(p, stringVars, depth + 1);
+      if (v !== null) {
+        sawKnown = true;
+        return v;
+      }
+      return "<expr>";
+    });
+    return sawKnown ? pieces.join("") : null;
+  }
+
+  return null;
+}
+
+function isConcreteUiSourcePath(candidate) {
+  if (!candidate || typeof candidate !== "string") return false;
+  const cleaned = candidate.trim();
+  if (!/\.(?:tsx|jsx)(?:$|[?#])/.test(cleaned)) return false;
+  if (/^\.(?:tsx|jsx)$/.test(cleaned)) return false;
+  if (/__[a-z0-9_]*harness|virtual/i.test(cleaned)) return false;
+  return true;
+}
+
 function detectUiSourceGrep(rel, code, inString) {
   if (/^tests\/(?:guardrails|bugs)\//.test(rel)) return [];
   const inUiScope =
@@ -1375,6 +1657,10 @@ function detectUiSourceGrep(rel, code, inString) {
   if (!hasFsReader) return [];
 
   const helperNames = new Set(["readFileSync", "readFile"]);
+  const destructRfRe = /\b(?:readFileSync|readFile)\s*:\s*([A-Za-z_$][\w$]*)/g;
+  while ((m = destructRfRe.exec(code)) !== null) {
+    if (!inString[m.index]) helperNames.add(m[1]);
+  }
   const fnDefRe = /\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g;
   while ((m = fnDefRe.exec(code)) !== null) {
     if (inString[m.index]) continue;
@@ -1409,16 +1695,37 @@ function detectUiSourceGrep(rel, code, inString) {
     }
   }
 
+  const stringVars = new Map();
   const tsxPathVars = new Set();
-  const pathVarRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;]*)/g;
+  const pathVarRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*/g;
   while ((m = pathVarRe.exec(code)) !== null) {
     if (inString[m.index]) continue;
     const varName = m[1];
-    const rhs = m[2];
+    const rhs = extractBalancedStatementRhs(code, inString, m.index + m[0].length);
+    if (!rhs) continue;
+    if (/^(?:[A-Za-z_$][\w$]*\.)?(?:readFileSync|readFile)$/.test(rhs)) {
+      helperNames.add(varName);
+      continue;
+    }
+    const evaluated = evalPathStringExpr(rhs, stringVars);
+    if (evaluated !== null) {
+      stringVars.set(varName, evaluated);
+      if (isConcreteUiSourcePath(evaluated)) {
+        tsxPathVars.add(varName);
+        continue;
+      }
+    }
     const litM = /["'`]([^"'`\n]*\.(?:tsx|jsx))["'`]/.exec(rhs);
-    if (!litM) continue;
-    if (/__[a-z0-9_]*harness|virtual/i.test(litM[1]) || /^\.(?:tsx|jsx)$/.test(litM[1])) continue;
-    tsxPathVars.add(varName);
+    if (litM && isConcreteUiSourcePath(litM[1])) {
+      tsxPathVars.add(varName);
+      continue;
+    }
+    for (const v of tsxPathVars) {
+      if (new RegExp(`\\b${v}\\b`).test(rhs)) {
+        tsxPathVars.add(varName);
+        break;
+      }
+    }
   }
 
   const hits = [];
@@ -1432,8 +1739,17 @@ function detectUiSourceGrep(rel, code, inString) {
     const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
     if (closeParen < 0) continue;
     const args = code.slice(openParen + 1, closeParen);
+    const firstArg = splitTopLevelByChar(args, ",")[0] ?? args;
+    const evaluatedFirst = evalPathStringExpr(firstArg, stringVars);
+    if (evaluatedFirst && isConcreteUiSourcePath(evaluatedFirst)) {
+      hits.push({
+        line: lineNumberAt(code, m.index),
+        message: `UI test reads .tsx/.jsx source directly (${evaluatedFirst}) instead of compiling/rendering the real component`,
+      });
+      continue;
+    }
     const litM = /["'`]([^"'`\n]*\.(?:tsx|jsx))["'`]/.exec(args);
-    if (litM && !/__[a-z0-9_]*harness|virtual/i.test(litM[1]) && !/^\.(?:tsx|jsx)$/.test(litM[1])) {
+    if (litM && isConcreteUiSourcePath(litM[1])) {
       hits.push({
         line: lineNumberAt(code, m.index),
         message: `UI test reads .tsx/.jsx source directly (${litM[1]}) instead of compiling/rendering the real component`,
@@ -1923,26 +2239,99 @@ export function auditTestFileContent(rel, content, options = {}) {
  *   - `anti-fake-tautology`: tautological constant assertions & empty `test()`/`it()` shells
  *   - `anti-fake-protocol-rpc`: fabricated WebRTC RPC method names missing from protocol SSOT
  */
-const DEAD_VOID_IDENTIFIER_RE = /^[ \t]*void[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*;[ \t]*$/gm;
+const DEAD_VOID_STATEMENT_RE = /^[ \t]*void(?=[ \t(])([^\n;]*);[ \t]*$/gm;
+const INERT_LITERAL_RE = /^(?:0x[0-9a-f]+|0b[01]+|0o[0-7]+|-?\d+(?:\.\d+)?|undefined|null|true|false|["'][^"'\n\\]*["']|`[^`\n\\$]*`)$/i;
+const DEAD_IDENT_RE = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*!)?(?:\s+(?:as|satisfies)\s+[A-Za-z_$][\w$.<>,\s|&[\]]*)?$/;
+
+function analyzeDeadVoidExpr(expr, depth = 0) {
+  if (depth > 8) return { isDead: false, hasIdent: false, label: "" };
+  const unwrapped = stripBalancedOuterParens(expr);
+  if (!unwrapped) return { isDead: false, hasIdent: false, label: "" };
+  if (INERT_LITERAL_RE.test(unwrapped)) {
+    return { isDead: true, hasIdent: false, label: "" };
+  }
+  const identM = DEAD_IDENT_RE.exec(unwrapped);
+  if (identM) {
+    const ident = identM[1];
+    if (ident === "undefined" || ident === "null" || ident === "true" || ident === "false") {
+      return { isDead: true, hasIdent: false, label: "" };
+    }
+    return { isDead: true, hasIdent: true, label: ident };
+  }
+  // Sequence expression: `void (0, dead);`, `void (dead, 0);`, `void (a, b);`
+  const seqParts = splitTopLevelByChar(unwrapped, ",");
+  if (seqParts.length >= 2) {
+    let anyIdent = false;
+    const labels = [];
+    for (const part of seqParts) {
+      const sub = analyzeDeadVoidExpr(part, depth + 1);
+      if (!sub.isDead) return { isDead: false, hasIdent: false, label: "" };
+      if (sub.hasIdent) {
+        anyIdent = true;
+        if (sub.label) labels.push(sub.label);
+      }
+    }
+    return { isDead: anyIdent, hasIdent: anyIdent, label: labels.join(", ") };
+  }
+  // Inert array discard: `void [a, b];`
+  if (unwrapped.startsWith("[") && unwrapped.endsWith("]")) {
+    const elems = splitTopLevelByChar(unwrapped.slice(1, -1), ",").filter((e) => e.trim().length > 0);
+    if (elems.length > 0) {
+      let anyIdent = false;
+      const labels = [];
+      for (const el of elems) {
+        const sub = analyzeDeadVoidExpr(el, depth + 1);
+        if (!sub.isDead) return { isDead: false, hasIdent: false, label: "" };
+        if (sub.hasIdent) {
+          anyIdent = true;
+          if (sub.label) labels.push(sub.label);
+        }
+      }
+      return { isDead: anyIdent, hasIdent: anyIdent, label: labels.join(", ") };
+    }
+  }
+  // Inert object discard: `void { dead };` or `void { a, b: dead };`
+  if (unwrapped.startsWith("{") && unwrapped.endsWith("}")) {
+    const props = splitTopLevelByChar(unwrapped.slice(1, -1), ",").filter((e) => e.trim().length > 0);
+    if (props.length > 0) {
+      let anyIdent = false;
+      const labels = [];
+      for (const prop of props) {
+        const colonIdx = prop.indexOf(":");
+        const valExpr = colonIdx >= 0 ? prop.slice(colonIdx + 1) : prop;
+        const sub = analyzeDeadVoidExpr(valExpr, depth + 1);
+        if (!sub.isDead) return { isDead: false, hasIdent: false, label: "" };
+        if (sub.hasIdent) {
+          anyIdent = true;
+          if (sub.label) labels.push(sub.label);
+        }
+      }
+      return { isDead: anyIdent, hasIdent: anyIdent, label: labels.join(", ") };
+    }
+  }
+  return { isDead: false, hasIdent: false, label: "" };
+}
 
 /**
- * Detects standalone `void <identifier>;` statements (dead-code compiler-silencing patterns)
- * while strictly distinguishing and allowing legitimate `void fn(...)`, `void obj.m(...)`,
- * `void await ...`, `void 0`, and string/comment occurrences.
+ * Detects standalone dead-code compiler-silencing statements (`void x;`, `void (x);`,
+ * `void ((x));`, `void (0, x);`, `void (a, b);`, `void [a, b];`) while strictly allowing
+ * legitimate `void fn(...)`, `void obj.m(...)`, `void (async () => ...)()`, `void (0, fn)()`,
+ * `void await ...`, `void 0;`, and string/comment occurrences.
  */
 function detectDeadVoidIdentifiers(commentFree, inString) {
   const hits = [];
-  DEAD_VOID_IDENTIFIER_RE.lastIndex = 0;
+  DEAD_VOID_STATEMENT_RE.lastIndex = 0;
   let m;
-  while ((m = DEAD_VOID_IDENTIFIER_RE.exec(commentFree)) !== null) {
+  while ((m = DEAD_VOID_STATEMENT_RE.exec(commentFree)) !== null) {
     const keywordOffset = m.index + m[0].indexOf("void");
     if (inString[keywordOffset]) continue;
-    const ident = m[1];
-    if (ident === "undefined" || ident === "null" || ident === "true" || ident === "false") continue;
+    const rawExpr = m[1].trim();
+    const verdict = analyzeDeadVoidExpr(rawExpr);
+    if (!verdict.isDead || !verdict.hasIdent) continue;
     hits.push({
       line: lineNumberAt(commentFree, keywordOffset),
-      identifier: ident,
-      message: `Standalone dead-code silencer "void ${ident};" is forbidden (wire real UI/runtime behavior or delete unused code; valid async discards like "void fn()" remain allowed)`,
+      identifier: verdict.label || rawExpr,
+      message: `Standalone dead-code silencer "void ${rawExpr};" is forbidden (wire real UI/runtime behavior or delete unused code; valid async discards like "void fn()" remain allowed)`,
     });
   }
   return hits;

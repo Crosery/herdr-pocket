@@ -73,6 +73,14 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       'import assert from "node:assert/strict";\nimport { createRequire } from "node:module";\ntest("c15_p9_require_alias_concat", () => { const r = createRequire(import.meta.url); const m = r("node:" + "fs"); assert.ok(m); });',
       'import assert from "node:assert/strict";\nimport { createRequire } from "node:module";\ntest("c16_p9_require_alias_var", () => { const r = createRequire(import.meta.url); const spec = "node:fs"; const m = r(spec); assert.ok(m); });',
       'import assert from "node:assert/strict";\nimport { createRequire as cr } from "node:module";\ntest("c17_p9_require_chained", () => { const m = cr(import.meta.url)("node:" + "fs/promises"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c18_getBuiltinModule_concat", () => { const m = process.getBuiltinModule("node:" + "fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c19_getBuiltinModule_literal", () => { const m = process.getBuiltinModule("node:fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c20_globalThis_getBuiltinModule", () => { const m = globalThis.process.getBuiltinModule("fs/promises"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c21_getBuiltinModule_alias", () => { const gbm = process.getBuiltinModule; const m = gbm("node:" + "fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c22_getBuiltinModule_destructured", () => { const { getBuiltinModule: gbm } = globalThis.process; const m = gbm("node:fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c23_getBuiltinModule_bracket", () => { const m = process["get" + "BuiltinModule"]("node:" + "fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c24_process_alias_getBuiltinModule", () => { const p = globalThis.process; const m = p.getBuiltinModule("node:fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c25_getBuiltinModule_call_apply", () => { const m = process.getBuiltinModule.call(process, "node:" + "fs"); assert.ok(m); });',
     ];
     for (const [idx, variant] of evasionVariants.entries()) {
       const r = auditTestFileContent(`apps/desktop/test/p0-evasion-${idx}.test.ts`, variant);
@@ -133,6 +141,14 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\ntest("var", () => {\n  const target = new URL("../src/components/Widget.tsx", import.meta.url);\n  const s = readFileSync(target, "utf8");\n  assert.ok(s.length > 0);\n});',
       // Helper-wrapped reader
       'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\nfunction loadView(p: string) { return readFileSync(p, "utf8"); }\ntest("helper", () => {\n  const s = loadView("../src/views/Screen.tsx");\n  assert.match(s, /Screen/);\n});',
+      // path.join with string concatenation for .tsx (supervisor poison bypass #1)
+      'import assert from "node:assert/strict";\nimport fs from "node:fs";\nimport path from "node:path";\ntest("path_join_concat", () => {\n  const p = path.join(process.cwd(), "src", "Foo" + ".tsx");\n  const s = fs.readFileSync(p, "utf8");\n  assert.ok(s.includes("Foo"));\n});',
+      // path.resolve with extension variable & aliased reader
+      'import assert from "node:assert/strict";\nimport fs from "node:fs";\nimport path from "node:path";\ntest("path_resolve_var_ext", () => {\n  const ext = ".tsx";\n  const rf = fs.readFileSync;\n  const s = rf(path.resolve("../src/components", "Card" + ext), "utf8");\n  assert.ok(s.includes("Card"));\n});',
+      // Template literal & array join path construction inside readFileSync
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\ntest("template_and_join_tsx", () => {\n  const dir = "../src/views";\n  const s = readFileSync(`${dir}/${["Bar", "jsx"].join(".")}`, "utf8");\n  assert.ok(s.includes("Bar"));\n});',
+      // Semicolon-free multiline path.join with spread array
+      'import assert from "node:assert/strict"\nimport fs from "node:fs"\nimport path from "node:path"\ntest("asi_multiline_join_spread", () => {\n  const p = path.join(\n    process.cwd(),\n    ...["src", "Pane" + ".tsx"]\n  )\n  const s = fs.readFileSync(p, "utf8")\n  assert.ok(s.includes("Pane"))\n})',
     ];
     for (const [idx, code] of variants.entries()) {
       const r = auditTestFileContent(`apps/desktop/test/p0-ui-grep-${idx}.test.ts`, code);
@@ -267,10 +283,18 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
     writeFileSync(
       join(srcDir, "BadDeadVoid.tsx"),
       [
-        "export function BadDeadVoid({ onClear }: { onClear?: () => void }) {",
+        "export function BadDeadVoid({ onClear, dead, other }: { onClear?: () => void; dead?: number; other?: string }) {",
         "  const handleMaintenanceThreadReset = () => {};",
         "  void onClear;",
         "  void handleMaintenanceThreadReset;",
+        "  void (dead);",
+        "  void ((dead));",
+        "  void (0, dead);",
+        "  void (dead, 0);",
+        "  void (dead, other);",
+        "  void [dead, other];",
+        "  void { dead };",
+        "  void (dead as unknown);",
         "  return null;",
         "}",
       ].join("\n"),
@@ -284,10 +308,15 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       [
         "export async function run(obj: { sync: () => Promise<void> }, fn: () => Promise<void>) {",
         "  void fn();",
+        "  void (fn());",
+        "  void (0, fn)();",
+        "  void (fn as () => Promise<void>)();",
+        "  void (async () => { await obj.sync(); })();",
         "  void obj.sync();",
         "  void await Promise.resolve(1);",
-        "  const literal = 'void onClear;';",
-        "  // void commentedOut;",
+        "  void 0;",
+        "  const literal = 'void onClear; void (dead);';",
+        "  // void commentedOut; void (0, commentedOut);",
         "  return literal || void 0;",
         "}",
       ].join("\n"),
@@ -296,7 +325,7 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
 
     const poisonScan = scanDeadVoidIdentifiers({ rootDir: tmpRoot });
     const badViolations = poisonScan.violations.filter((v) => v.file.endsWith("BadDeadVoid.tsx"));
-    assert.equal(badViolations.length, 2, `Must catch both standalone void <id>; lines, got ${JSON.stringify(poisonScan.violations)}`);
+    assert.equal(badViolations.length, 10, `Must catch all 10 standalone dead void forms (incl. parens/comma/array/object/as), got ${JSON.stringify(poisonScan.violations)}`);
     assert.ok(badViolations.every((v) => v.rule === "anti-fake-void-dead-identifier"));
 
     const goodAudit = auditDeadVoidIdentifiers(
