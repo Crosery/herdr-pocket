@@ -5270,6 +5270,7 @@ export class CdpBrowserPool {
 
   async disposeBrowserContext(browserContextId: string): Promise<void> {
     this.clearCookieDigestScope(browserContextId);
+    this.clearCookieDigestScope(`ephemeral:${browserContextId}`);
     if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN) return;
     await this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
   }

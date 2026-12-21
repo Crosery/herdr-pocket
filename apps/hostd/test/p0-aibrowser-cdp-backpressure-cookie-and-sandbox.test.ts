@@ -451,13 +451,28 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
         assert.equal(setCookiesCalls.length, callsAfterFirst + 1);
         assert.equal(setCookiesCalls[setCookiesCalls.length - 1]!.length, 2);
 
-        // Pass 4 (P1-5): Ephemeral context disposal clears that context's digest scope so a fresh context re-applies all cookies
-        const ephMap = pool.getCookieDigestMap("ctx-ephemeral-1");
+        // Pass 4 (P1-5 + R2-P1-2): Ephemeral context disposal clears BOTH bare `ctxId` AND real
+        // engine key `ephemeral:${ctxId}` so a fresh context re-applies all cookies!
+        const ephCtxId = "ctx-ephemeral-1";
+        const ephScopeKey = `ephemeral:${ephCtxId}`;
+        const ephMap = pool.getCookieDigestMap(ephScopeKey);
+        const bareMap = pool.getCookieDigestMap(ephCtxId);
         const ephFirst = await sess.setCookies(cookies.slice(0, 10), { profileDigestMap: ephMap });
+        await sess.setCookies(cookies.slice(0, 5), { profileDigestMap: bareMap });
         assert.equal(ephFirst.applied, 10);
-        await pool.disposeBrowserContext("ctx-ephemeral-1");
-        const ephAfterDispose = pool.getCookieDigestMap("ctx-ephemeral-1");
-        assert.equal(ephAfterDispose.size, 0, "disposeBrowserContext must clear stale cookie digest scope");
+        assert.equal(ephMap.size, 10);
+        await pool.disposeBrowserContext(ephCtxId);
+        const ephAfterDispose = pool.getCookieDigestMap(ephScopeKey);
+        assert.equal(
+          ephAfterDispose.size,
+          0,
+          `disposeBrowserContext must clear real engine scope key '${ephScopeKey}'`,
+        );
+        assert.equal(
+          pool.getCookieDigestMap(ephCtxId).size,
+          0,
+          "disposeBrowserContext must also clear bare context scope key",
+        );
         const ephReapply = await sess.setCookies(cookies.slice(0, 10), { profileDigestMap: ephAfterDispose });
         assert.equal(ephReapply.applied, 10);
         assert.equal(ephReapply.unchanged, 0);
@@ -1006,6 +1021,167 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       });
       assert.equal(strictRes.ok, false, `"use strict" directive prologue must reject undeclared assignment`);
       assert.match(strictRes.error ?? "", /undeclaredSandboxVar/i);
+
+      // 6b. R2-P0-1 Red-Team Probe 1: Overwriting globalThis.JSON.stringify / JSON.parse to return an
+      //     object whose toString() throws Object.create(null) MUST NOT leak a host Error / process!
+      const probe1 = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        script: `
+          let escapedProcess = false;
+          JSON.stringify = () => ({ toString() { throw Object.create(null); } });
+          JSON.parse = () => { throw Object.create(null); };
+          try {
+            console.log("red-team-probe-1");
+          } catch (hostErr) {
+            try {
+              const p = hostErr.constructor.constructor("return process")();
+              if (p && p.versions) escapedProcess = true;
+            } catch {}
+          }
+          const evalVal = await page.evaluate("1 + 1");
+          return { escapedProcess, evalVal };
+        `,
+      });
+      assert.equal(probe1.ok, true, `Red-team probe 1 failed: ${probe1.error}`);
+      assert.deepEqual(probe1.result, { escapedProcess: false, evalVal: 2 });
+
+      // 6c. R2-P0-2 Red-Team Probe 2: Overwriting globalThis.Number to return a stateful object
+      //     (1st valueOf -> 10, 2nd valueOf -> Symbol("host-crash")) AND passing stateful hostile objects
+      //     directly to setTimeout MUST NEVER trigger a host TypeError or leak host process!
+      const probe2 = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        script: `
+          let escapedProcess = false;
+          const makeHostileNum = () => {
+            let calls = 0;
+            return {
+              valueOf() {
+                calls += 1;
+                return calls === 1 ? 10 : Symbol("host-crash");
+              },
+            };
+          };
+          globalThis.Number = () => makeHostileNum();
+          let fired = false;
+          try {
+            await new Promise((resolve) => {
+              setTimeout(() => {
+                fired = true;
+                resolve(true);
+              }, 10);
+            });
+          } catch (err) {
+            try {
+              const p = err.constructor.constructor("return process")();
+              if (p && p.versions) escapedProcess = true;
+            } catch {}
+          }
+          // Direct hostile object throwing Symbol on valueOf must only produce a VM-realm TypeError
+          let directHostileBlocked = false;
+          try {
+            setTimeout(() => {}, { valueOf() { return Symbol("direct-host-crash"); } });
+          } catch (err) {
+            try {
+              const p = err.constructor.constructor("return process")();
+              if (p && p.versions) escapedProcess = true;
+            } catch {
+              directHostileBlocked = true;
+            }
+          }
+          return { escapedProcess, fired, directHostileBlocked };
+        `,
+      });
+      assert.equal(probe2.ok, true, `Red-team probe 2 failed: ${probe2.error}`);
+      assert.deepEqual(probe2.result, {
+        escapedProcess: false,
+        fired: true,
+        directHostileBlocked: true,
+      });
+
+      // 6d. R2-P1-1 Red-Team Probe 3: Poisoning JSON.stringify / JSON.parse + async rejection /
+      //     Promise.prototype.then tampering MUST NEVER cause invokeAsync double-throw hang or host escape!
+      const probe3Start = performance.now();
+      const probe3a = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        timeoutMs: 3_000,
+        script: `
+          let escapedProcess = false;
+          JSON.stringify = () => ({ toString() { throw Object.create(null); } });
+          JSON.parse = () => { throw Object.create(null); };
+          const asyncResult = await page.evaluate("2 + 2");
+          let asyncRejectSettled = false;
+          try {
+            await (await taskSpace(${JSON.stringify(spaceId)})).release("missing-tab-probe-3");
+          } catch (err) {
+            asyncRejectSettled = true;
+            try {
+              const p = err && err.constructor && err.constructor.constructor("return process")();
+              if (p && p.versions) escapedProcess = true;
+            } catch {}
+          }
+          return { escapedProcess, asyncResult, asyncRejectSettled };
+        `,
+      });
+      const probe3aElapsedMs = performance.now() - probe3Start;
+      assert.equal(probe3a.ok, true, `Red-team probe 3a failed: ${probe3a.error}`);
+      assert.deepEqual(probe3a.result, {
+        escapedProcess: false,
+        asyncResult: 4,
+        asyncRejectSettled: true,
+      });
+      assert.ok(
+        probe3aElapsedMs < 1_500,
+        `Red-team probe 3a must settle promptly without hanging (took ${probe3aElapsedMs.toFixed(1)}ms)`,
+      );
+
+      // Probe 3b: Poisoning Promise.prototype.then alongside JSON.stringify must settle promptly with 0 escape
+      const probe3bStart = performance.now();
+      const probe3b = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        timeoutMs: 3_000,
+        script: `
+          let escapedProcess = false;
+          JSON.stringify = () => ({ toString() { throw Object.create(null); } });
+          const origThen = Promise.prototype.then;
+          Promise.prototype.then = function () {
+            throw Object.create(null);
+          };
+          let settledInCatch = false;
+          try {
+            await page.evaluate("2 + 2");
+          } catch (err) {
+            settledInCatch = true;
+            try {
+              const p = err && err.constructor && err.constructor.constructor("return process")();
+              if (p && p.versions) escapedProcess = true;
+            } catch {}
+          } finally {
+            Promise.prototype.then = origThen;
+          }
+          return { escapedProcess, settledInCatch };
+        `,
+      });
+      const probe3bElapsedMs = performance.now() - probe3bStart;
+      assert.equal(probe3b.ok, true, `Red-team probe 3b failed: ${probe3b.error}`);
+      assert.deepEqual(probe3b.result, { escapedProcess: false, settledInCatch: true });
+      assert.ok(
+        probe3bElapsedMs < 1_500,
+        `Red-team probe 3b must settle promptly without hanging (took ${probe3bElapsedMs.toFixed(1)}ms)`,
+      );
+
+      // Also verify script throwing raw Object.create(null) settles promptly with zero host crash
+      const nullProtoThrow = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        timeoutMs: 2_000,
+        script: `throw Object.create(null);`,
+      });
+      assert.equal(nullProtoThrow.ok, false);
+      assert.equal(nullProtoThrow.timedOut, undefined);
 
       // 7. Takeover freeze: user takeover freezes top-level `page.evaluate` with 0 CDP calls
       const callsBeforeTakeover = evalHistory.length;

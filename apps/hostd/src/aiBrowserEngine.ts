@@ -2680,9 +2680,9 @@ export class AiBrowserEngine {
     sp.revision += 1;
     if (sp.browserContextId) {
       sp.pool.clearCookieDigestScope?.(sp.browserContextId);
+      sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.browserContextId}`);
       void sp.pool.disposeBrowserContext(sp.browserContextId);
     }
-    sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.id}`);
     this.spaces.delete(sp.id);
     this.recentPopupsBySpace.delete(sp.id);
     this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -4282,9 +4282,9 @@ export class AiBrowserEngine {
         if (isNewSpace && spaceRef.pages.length === 0) {
           if (spaceRef.browserContextId) {
             spaceRef.pool.clearCookieDigestScope?.(spaceRef.browserContextId);
+            spaceRef.pool.clearCookieDigestScope?.(`ephemeral:${spaceRef.browserContextId}`);
             void spaceRef.pool.disposeBrowserContext(spaceRef.browserContextId);
           }
-          spaceRef.pool.clearCookieDigestScope?.(`ephemeral:${spaceRef.id}`);
           this.spaces.delete(spaceRef.id);
           this.recentPopupsBySpace.delete(spaceRef.id);
           this.popupWaiters.delete(spaceRef.id);
@@ -7878,9 +7878,9 @@ export class AiBrowserEngine {
           if (isNewSpace && sp.pages.length === 0) {
             if (sp.browserContextId) {
               sp.pool.clearCookieDigestScope?.(sp.browserContextId);
+              sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.browserContextId}`);
               void sp.pool.disposeBrowserContext(sp.browserContextId);
             }
-            sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.id}`);
             this.spaces.delete(sp.id);
             this.recentPopupsBySpace.delete(sp.id);
             this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -8269,21 +8269,74 @@ function tagFrozenVmHandle<T extends object>(
   return Object.freeze(target);
 }
 
-function serializeHostErrorForVm(err: unknown): Record<string, unknown> {
-  if (err && typeof err === "object") {
-    const e = err as Record<string, unknown>;
-    return {
-      name: typeof e.name === "string" && e.name ? e.name : "Error",
-      message: typeof e.message === "string" ? e.message : String(err),
-      ...(typeof e.code === "string" ? { code: e.code } : {}),
-      ...(typeof e.op === "string" ? { op: e.op } : {}),
-      ...(typeof e.target === "string" ? { target: e.target } : {}),
-      ...(typeof e.pageEpoch === "number" ? { pageEpoch: e.pageEpoch } : {}),
-      ...(Array.isArray(e.candidates) ? { candidates: e.candidates } : {}),
-      ...(typeof e.nonRetryable === "boolean" ? { nonRetryable: e.nonRetryable } : {}),
-    };
+const VM_FALLBACK_ERR_JSON = '{"name":"Error","message":"沙箱桥接调用异常"}';
+const VM_FALLBACK_SYNC_ERR_JSON = '{"ok":false,"error":{"name":"Error","message":"沙箱桥接调用异常"}}';
+const VM_INVALID_SYNC_ARG_JSON = '{"ok":false,"error":{"name":"TypeError","message":"无效的沙箱同步调用参数"}}';
+const VM_INVALID_PROP_ARG_JSON = '{"ok":false,"error":{"name":"TypeError","message":"无效的沙箱属性读取参数"}}';
+const VM_INVALID_ASYNC_ARG_JSON = '{"name":"TypeError","message":"无效的沙箱异步调用参数"}';
+
+function safeHostString(value: unknown, fallback: string): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) {
+    return String(value);
   }
-  return { name: "Error", message: String(err) };
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function serializeHostErrorForVm(err: unknown): Record<string, unknown> {
+  try {
+    if (err && typeof err === "object") {
+      const e = err as Record<string, unknown>;
+      let name = "Error";
+      let message = "Error";
+      try {
+        if (typeof e.name === "string" && e.name) name = e.name;
+      } catch {
+        // hostile getter
+      }
+      try {
+        if (typeof e.message === "string") message = e.message;
+        else message = safeHostString(err, "Error");
+      } catch {
+        message = "Error";
+      }
+      const out: Record<string, unknown> = { name, message };
+      try {
+        if (typeof e.code === "string") out.code = e.code;
+        if (typeof e.op === "string") out.op = e.op;
+        if (typeof e.target === "string") out.target = e.target;
+        if (typeof e.pageEpoch === "number" && Number.isFinite(e.pageEpoch)) out.pageEpoch = e.pageEpoch;
+        if (Array.isArray(e.candidates)) out.candidates = e.candidates;
+        if (typeof e.nonRetryable === "boolean") out.nonRetryable = e.nonRetryable;
+      } catch {
+        // ignore hostile optional getters
+      }
+      return out;
+    }
+    return { name: "Error", message: safeHostString(err, "Error") };
+  } catch {
+    return { name: "Error", message: "Error" };
+  }
+}
+
+function safeSerializeHostErrorJson(err: unknown): string {
+  try {
+    return JSON.stringify(serializeHostErrorForVm(err));
+  } catch {
+    return VM_FALLBACK_ERR_JSON;
+  }
+}
+
+function safeSerializeSyncErrorJson(err: unknown): string {
+  try {
+    return JSON.stringify({ ok: false, error: serializeHostErrorForVm(err) });
+  } catch {
+    return VM_FALLBACK_SYNC_ERR_JSON;
+  }
 }
 
 function decodeVmValueToHost(value: unknown, depth = 0): unknown {
@@ -8305,120 +8358,219 @@ function decodeVmValueToHost(value: unknown, depth = 0): unknown {
 const VM_BOOTSTRAP_SCRIPT = new vm.Script(
   `(function () {
     "use strict";
+    // Capture ALL VM-realm primordials up front so user scripts overwriting globalThis.JSON /
+    // Number / Promise / Object / Array / Prototype methods can NEVER tamper with the membrane.
+    const _JSONStringify = JSON.stringify;
+    const _JSONParse = JSON.parse;
+    const _Number = Number;
+    const _isFinite = Number.isFinite;
+    const _String = String;
+    const _ObjectCreate = Object.create;
+    const _ObjectAssign = Object.assign;
+    const _ObjectFreeze = Object.freeze;
+    const _ObjectDefineProperty = Object.defineProperty;
+    const _ObjectKeys = Object.keys;
+    const _hasOwn = Object.prototype.hasOwnProperty;
+    const _Array = Array;
+    const _ArrayIsArray = Array.isArray;
+    const _ArraySlice = Array.prototype.slice;
+    const _Promise = Promise;
+    const _PromiseResolve = Promise.resolve.bind(Promise);
+    const _PromiseThen = Promise.prototype.then;
+    const _Error = Error;
+    const _TypeError = TypeError;
+    const _FunctionToString = Function.prototype.toString;
+    const _ReflectApply = Reflect.apply;
+    const _Date = Date;
+    const _DateToISOString = Date.prototype.toISOString;
+    const _RegExp = RegExp;
+    const _RegExpToString = RegExp.prototype.toString;
+    const _Set = Set;
+    const _SetHas = Set.prototype.has;
+    const _SetAdd = Set.prototype.add;
+    const _SetDelete = Set.prototype.delete;
+    const _Map = Map;
+    const _MapGet = Map.prototype.get;
+    const _MapSet = Map.prototype.set;
+    const _MapDelete = Map.prototype.delete;
+
     const bridge = globalThis.__hpVmBoot;
     delete globalThis.__hpVmBoot;
     const UNDEF_KEY = ${JSON.stringify(VM_UNDEF_KEY)};
     const FN_KEY = ${JSON.stringify(VM_FN_SOURCE_KEY)};
     const MAX_DEPTH = ${VM_MARSHAL_MAX_DEPTH};
 
+    const safeVmString = (val, fallback) => {
+      if (typeof val === "string") return val;
+      if (typeof val === "number" || typeof val === "boolean" || val === null || val === undefined) {
+        return _String(val);
+      }
+      try {
+        return _String(val);
+      } catch {
+        return fallback;
+      }
+    };
+
     const makeVmError = (payload) => {
-      const msg = payload && typeof payload.message === "string" ? payload.message : String(payload || "Error");
-      const err = new Error(msg);
+      const msg =
+        payload && typeof payload === "object" && typeof payload.message === "string"
+          ? payload.message
+          : safeVmString(payload, "Error");
+      const err = new _Error(msg);
       if (payload && typeof payload === "object") {
         if (typeof payload.name === "string" && payload.name) err.name = payload.name;
         if (typeof payload.code === "string") err.code = payload.code;
         if (typeof payload.op === "string") err.op = payload.op;
         if (typeof payload.target === "string") err.target = payload.target;
         if (typeof payload.pageEpoch === "number") err.pageEpoch = payload.pageEpoch;
-        if (Array.isArray(payload.candidates)) err.candidates = payload.candidates;
+        if (_ArrayIsArray(payload.candidates)) err.candidates = payload.candidates;
         if (typeof payload.nonRetryable === "boolean") err.nonRetryable = payload.nonRetryable;
       }
       return err;
     };
 
     const encodeVmError = (err) => {
-      if (err && typeof err === "object") {
-        return {
-          name: typeof err.name === "string" && err.name ? err.name : "Error",
-          message: typeof err.message === "string" ? err.message : String(err),
-          ...(typeof err.code === "string" ? { code: err.code } : {}),
-        };
+      try {
+        if (err && typeof err === "object") {
+          let name = "Error";
+          let message = "Error";
+          let code;
+          try {
+            if (typeof err.name === "string" && err.name) name = err.name;
+          } catch {}
+          try {
+            if (typeof err.message === "string") message = err.message;
+            else message = safeVmString(err, "Error");
+          } catch {
+            message = "Error";
+          }
+          try {
+            if (typeof err.code === "string") code = err.code;
+          } catch {}
+          const out = _ObjectCreate(null);
+          out.name = name;
+          out.message = message;
+          if (code !== undefined) out.code = code;
+          return out;
+        }
+        const out = _ObjectCreate(null);
+        out.name = "Error";
+        out.message = safeVmString(err, "Error");
+        return out;
+      } catch {
+        const out = _ObjectCreate(null);
+        out.name = "Error";
+        out.message = "Error";
+        return out;
       }
-      return { name: "Error", message: String(err) };
     };
 
     const vmEncode = (val, depth, seen) => {
       if (depth > MAX_DEPTH) return "[MaxDepth]";
-      if (val === undefined) return { [UNDEF_KEY]: true };
-      if (val === null || typeof val === "boolean" || typeof val === "string") return val;
-      if (typeof val === "number") return Number.isFinite(val) ? val : String(val);
-      if (typeof val === "bigint") return String(val);
-      if (typeof val === "function") {
-        return { [FN_KEY]: Function.prototype.toString.call(val) };
+      if (val === undefined) {
+        const u = _ObjectCreate(null);
+        u[UNDEF_KEY] = true;
+        return u;
       }
-      if (typeof val === "symbol") return String(val);
-      if (val instanceof Date) return val.toISOString();
-      if (val instanceof RegExp) return val.toString();
-      if (val instanceof Error) return encodeVmError(val);
-      if (typeof val === "object") {
-        if (seen.has(val)) return "[Circular]";
-        seen.add(val);
+      if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+      if (typeof val === "number") return _isFinite(val) ? val : _String(val);
+      if (typeof val === "bigint") return _String(val);
+      if (typeof val === "function") {
+        const fnObj = _ObjectCreate(null);
+        fnObj[FN_KEY] = _ReflectApply(_FunctionToString, val, []);
+        return fnObj;
+      }
+      if (typeof val === "symbol") return safeVmString(val, "Symbol()");
+      if (val instanceof _Date) {
         try {
-          if (Array.isArray(val)) {
-            const arr = new Array(val.length);
+          return _ReflectApply(_DateToISOString, val, []);
+        } catch {
+          return "Invalid Date";
+        }
+      }
+      if (val instanceof _RegExp) {
+        try {
+          return _ReflectApply(_RegExpToString, val, []);
+        } catch {
+          return "/invalid/";
+        }
+      }
+      if (val instanceof _Error) return encodeVmError(val);
+      if (typeof val === "object") {
+        if (_ReflectApply(_SetHas, seen, [val])) return "[Circular]";
+        _ReflectApply(_SetAdd, seen, [val]);
+        try {
+          if (_ArrayIsArray(val)) {
+            const arr = new _Array(val.length);
             for (let i = 0; i < val.length; i += 1) {
               arr[i] = vmEncode(val[i], depth + 1, seen);
             }
             return arr;
           }
-          const out = {};
-          const keys = Object.keys(val);
+          const out = _ObjectCreate(null);
+          const keys = _ObjectKeys(val);
           for (let i = 0; i < keys.length; i += 1) {
             const k = keys[i];
-            const v = val[k];
+            let v;
+            try {
+              v = val[k];
+            } catch {
+              continue;
+            }
             if (v === undefined) continue;
             out[k] = vmEncode(v, depth + 1, seen);
           }
           return out;
         } finally {
-          seen.delete(val);
+          _ReflectApply(_SetDelete, seen, [val]);
         }
       }
-      return String(val);
+      return safeVmString(val, "[Unknown]");
     };
 
     const vmEncodeArgs = (argsLike) => {
-      const seen = new Set();
-      const out = new Array(argsLike.length);
+      const seen = new _Set();
+      const out = new _Array(argsLike.length);
       for (let i = 0; i < argsLike.length; i += 1) {
         out[i] = vmEncode(argsLike[i], 0, seen);
       }
-      return JSON.stringify(out);
+      return _JSONStringify(out);
     };
 
     const vmInvokeSync = (handleId, path, argsLike) => {
       const raw = bridge.invokeSync(handleId, path, vmEncodeArgs(argsLike));
-      const parsed = JSON.parse(raw);
+      const parsed = _JSONParse(raw);
       if (!parsed.ok) throw makeVmError(parsed.error);
       return vmRevive(parsed.value);
     };
 
     const vmReadProp = (handleId, prop) => {
       const raw = bridge.readProp(handleId, prop);
-      const parsed = JSON.parse(raw);
+      const parsed = _JSONParse(raw);
       if (!parsed.ok) throw makeVmError(parsed.error);
       return vmRevive(parsed.value);
     };
 
     const vmInvokeAsync = (handleId, path, argsLike) => {
       const argsJson = vmEncodeArgs(argsLike);
-      return new Promise((resolve, reject) => {
+      return new _Promise((resolve, reject) => {
         bridge.invokeAsync(
           handleId,
           path,
           argsJson,
           (resRaw) => {
             try {
-              resolve(vmRevive(JSON.parse(resRaw)));
+              resolve(vmRevive(_JSONParse(resRaw)));
             } catch (e) {
-              reject(e);
+              reject(makeVmError(encodeVmError(e)));
             }
           },
           (errRaw) => {
             try {
-              reject(makeVmError(JSON.parse(errRaw)));
-            } catch (e) {
-              reject(makeVmError({ message: String(errRaw) }));
+              reject(makeVmError(_JSONParse(errRaw)));
+            } catch {
+              reject(makeVmError({ message: safeVmString(errRaw, "Error") }));
             }
           },
         );
@@ -8436,8 +8588,8 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
       };
 
     const buildPageHandle = (id, staticProps) => {
-      const mouse = Object.freeze(
-        Object.assign(Object.create(null), {
+      const mouse = _ObjectFreeze(
+        _ObjectAssign(_ObjectCreate(null), {
           click: asyncMethod(id, "mouse.click"),
           move: asyncMethod(id, "mouse.move"),
           down: asyncMethod(id, "mouse.down"),
@@ -8446,8 +8598,8 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
           drag: asyncMethod(id, "mouse.drag"),
         }),
       );
-      const keyboard = Object.freeze(
-        Object.assign(Object.create(null), {
+      const keyboard = _ObjectFreeze(
+        _ObjectAssign(_ObjectCreate(null), {
           press: asyncMethod(id, "keyboard.press"),
           down: asyncMethod(id, "keyboard.down"),
           up: asyncMethod(id, "keyboard.up"),
@@ -8456,8 +8608,8 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
           paste: asyncMethod(id, "keyboard.paste"),
         }),
       );
-      const network = Object.freeze(
-        Object.assign(Object.create(null), {
+      const network = _ObjectFreeze(
+        _ObjectAssign(_ObjectCreate(null), {
           list: asyncMethod(id, "network.list"),
           summary: asyncMethod(id, "network.summary"),
           body: asyncMethod(id, "network.body"),
@@ -8465,17 +8617,17 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
           clear: asyncMethod(id, "network.clear"),
         }),
       );
-      const handle = Object.create(null);
+      const handle = _ObjectCreate(null);
       if (staticProps && typeof staticProps.label === "string") {
-        Object.defineProperty(handle, "label", { value: staticProps.label, enumerable: true });
-        Object.defineProperty(handle, "targetId", {
+        _ObjectDefineProperty(handle, "label", { value: staticProps.label, enumerable: true });
+        _ObjectDefineProperty(handle, "targetId", {
           enumerable: true,
           get() {
             return vmReadProp(id, "targetId");
           },
         });
       }
-      Object.defineProperty(handle, "spaceId", {
+      _ObjectDefineProperty(handle, "spaceId", {
         enumerable: true,
         get() {
           return vmReadProp(id, "spaceId");
@@ -8499,22 +8651,22 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
       handle.mouse = mouse;
       handle.keyboard = keyboard;
       handle.network = network;
-      return Object.freeze(handle);
+      return _ObjectFreeze(handle);
     };
 
     const buildSpaceHandle = (id, staticProps) => {
-      const handle = Object.create(null);
+      const handle = _ObjectCreate(null);
       if (staticProps) {
         if (typeof staticProps.spaceId === "string") handle.spaceId = staticProps.spaceId;
         if (typeof staticProps.name === "string") handle.name = staticProps.name;
       }
-      Object.defineProperty(handle, "ownership", {
+      _ObjectDefineProperty(handle, "ownership", {
         enumerable: true,
         get() {
           return vmReadProp(id, "ownership");
         },
       });
-      Object.defineProperty(handle, "authState", {
+      _ObjectDefineProperty(handle, "authState", {
         enumerable: true,
         get() {
           return vmReadProp(id, "authState");
@@ -8530,31 +8682,31 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
         const m = methods[i];
         handle[m] = asyncMethod(id, m);
       }
-      return Object.freeze(handle);
+      return _ObjectFreeze(handle);
     };
 
     const buildTabHandle = (id, staticProps) => {
-      const entry = Object.assign({}, staticProps || {});
-      Object.defineProperty(entry, "evaluate", {
+      const entry = _ObjectAssign({}, staticProps || {});
+      _ObjectDefineProperty(entry, "evaluate", {
         enumerable: false,
         configurable: false,
         writable: false,
         value: asyncMethod(id, "evaluate"),
       });
-      return Object.freeze(entry);
+      return _ObjectFreeze(entry);
     };
 
     const buildFileChooserHandle = (id) =>
-      Object.freeze(
-        Object.assign(Object.create(null), {
+      _ObjectFreeze(
+        _ObjectAssign(_ObjectCreate(null), {
           isMultiple: syncMethod(id, "isMultiple"),
           setFiles: asyncMethod(id, "setFiles"),
         }),
       );
 
     const buildDownloadHandle = (id) =>
-      Object.freeze(
-        Object.assign(Object.create(null), {
+      _ObjectFreeze(
+        _ObjectAssign(_ObjectCreate(null), {
           url: syncMethod(id, "url"),
           suggestedFilename: syncMethod(id, "suggestedFilename"),
           path: asyncMethod(id, "path"),
@@ -8567,12 +8719,23 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
 
     const vmRevive = (val) => {
       if (val === null || typeof val !== "object") return val;
-      if (Array.isArray(val)) {
+      if (_ArrayIsArray(val)) {
         for (let i = 0; i < val.length; i += 1) val[i] = vmRevive(val[i]);
         return val;
       }
-      if (val[UNDEF_KEY] === true && Object.keys(val).length === 1) return undefined;
-      if (typeof val.__hpVmHandleId === "number" && typeof val.__hpVmHandleKind === "string") {
+      if (
+        _ReflectApply(_hasOwn, val, [UNDEF_KEY]) &&
+        val[UNDEF_KEY] === true &&
+        _ObjectKeys(val).length === 1
+      ) {
+        return undefined;
+      }
+      if (
+        _ReflectApply(_hasOwn, val, ["__hpVmHandleId"]) &&
+        _ReflectApply(_hasOwn, val, ["__hpVmHandleKind"]) &&
+        typeof val.__hpVmHandleId === "number" &&
+        typeof val.__hpVmHandleKind === "string"
+      ) {
         const id = val.__hpVmHandleId;
         const kind = val.__hpVmHandleKind;
         const props = val.__hpVmStaticProps;
@@ -8582,7 +8745,7 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
         if (kind === "fileChooser") return buildFileChooserHandle(id);
         if (kind === "download") return buildDownloadHandle(id);
       }
-      const keys = Object.keys(val);
+      const keys = _ObjectKeys(val);
       for (let i = 0; i < keys.length; i += 1) {
         const k = keys[i];
         val[k] = vmRevive(val[k]);
@@ -8590,39 +8753,47 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
       return val;
     };
 
-    const timers = new Map();
+    const timers = new _Map();
     let nextTimerId = 1;
     const setTimeoutVm = function setTimeout(fn, ms) {
       if (typeof fn !== "function") {
-        throw new TypeError("setTimeout callback must be a function");
+        throw new _TypeError("setTimeout callback must be a function");
       }
-      const extraArgs = Array.prototype.slice.call(arguments, 2);
+      // Coerce delay strictly inside VM realm using captured primordial _Number so a hostile
+      // stateful object can NEVER reach hostBridge.scheduleTimer.
+      const numericDelay = typeof ms === "number" ? ms : ms === undefined ? 0 : _Number(ms);
+      const safeDelay = typeof numericDelay === "number" && _isFinite(numericDelay) && numericDelay > 0 ? numericDelay : 0;
+      const extraArgs = _ReflectApply(_ArraySlice, arguments, [2]);
       const id = nextTimerId++;
-      timers.set(id, function () {
-        fn.apply(undefined, extraArgs);
-      });
-      const delay = Number(ms);
-      bridge.scheduleTimer(id, Number.isFinite(delay) && delay > 0 ? delay : 0, function () {
-        const cb = timers.get(id);
+      _ReflectApply(_MapSet, timers, [
+        id,
+        function () {
+          _ReflectApply(fn, undefined, extraArgs);
+        },
+      ]);
+      bridge.scheduleTimer(id, safeDelay, function () {
+        const cb = _ReflectApply(_MapGet, timers, [id]);
         if (!cb) return;
-        timers.delete(id);
+        _ReflectApply(_MapDelete, timers, [id]);
         cb();
       });
       return id;
     };
     const clearTimeoutVm = function clearTimeout(id) {
-      timers.delete(id);
-      bridge.cancelTimer(Number(id));
+      const numericId = typeof id === "number" ? id : _Number(id);
+      if (typeof numericId !== "number" || !_isFinite(numericId)) return;
+      _ReflectApply(_MapDelete, timers, [numericId]);
+      bridge.cancelTimer(numericId);
     };
     const queueMicrotaskVm = function queueMicrotask(fn) {
       if (typeof fn !== "function") {
-        throw new TypeError("queueMicrotask callback must be a function");
+        throw new _TypeError("queueMicrotask callback must be a function");
       }
-      Promise.resolve().then(fn);
+      _ReflectApply(_PromiseThen, _PromiseResolve(undefined), [fn]);
     };
 
-    const consoleVm = Object.freeze(
-      Object.assign(Object.create(null), {
+    const consoleVm = _ObjectFreeze(
+      _ObjectAssign(_ObjectCreate(null), {
         log: syncMethod(0, "console.log"),
         info: syncMethod(0, "console.info"),
         warn: syncMethod(0, "console.warn"),
@@ -8631,7 +8802,7 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
     );
 
     const defGlobal = (name, value) => {
-      Object.defineProperty(globalThis, name, {
+      _ObjectDefineProperty(globalThis, name, {
         value,
         writable: false,
         configurable: false,
@@ -8651,21 +8822,26 @@ const VM_BOOTSTRAP_SCRIPT = new vm.Script(
     defGlobal("queueMicrotask", queueMicrotaskVm);
 
     return function attachUserPromise(userPromise) {
-      Promise.resolve(userPromise).then(
+      _ReflectApply(_PromiseThen, _PromiseResolve(userPromise), [
         (val) => {
-          const seen = new Set();
-          bridge.finishRun(
-            true,
-            JSON.stringify({
-              hasResult: val !== undefined,
-              value: val !== undefined ? vmEncode(val, 0, seen) : null,
-            }),
-          );
+          try {
+            const seen = new _Set();
+            const envelope = _ObjectCreate(null);
+            envelope.hasResult = val !== undefined;
+            envelope.value = val !== undefined ? vmEncode(val, 0, seen) : null;
+            bridge.finishRun(true, _JSONStringify(envelope));
+          } catch (encodeErr) {
+            bridge.finishRun(false, _JSONStringify(encodeVmError(encodeErr)));
+          }
         },
         (err) => {
-          bridge.finishRun(false, JSON.stringify(encodeVmError(err)));
+          try {
+            bridge.finishRun(false, _JSONStringify(encodeVmError(err)));
+          } catch {
+            bridge.finishRun(false, ${JSON.stringify(VM_FALLBACK_ERR_JSON)});
+          }
         },
-      );
+      ]);
     };
   })()`,
   { filename: "browser-run-bootstrap.js" },
@@ -8788,117 +8964,161 @@ async function runIsolatedBrowserScript(opts: {
     activeTimers.clear();
   };
 
-  const hostBridge = {
-    invokeSync(handleId: number, path: string, argsJson: string): string {
-      try {
-        const { receiver, fn } = resolveHandleMethod(handleId, path);
-        const decoded = decodeVmValueToHost(JSON.parse(argsJson));
-        const args = Array.isArray(decoded) ? decoded : [];
-        const res = fn.apply(receiver, args);
-        return JSON.stringify({ ok: true, value: encodeHostValue(res) });
-      } catch (err) {
-        return JSON.stringify({ ok: false, error: serializeHostErrorForVm(err) });
-      }
-    },
-    readProp(handleId: number, prop: string): string {
-      try {
-        const target = handles.get(handleId);
-        if (!target || typeof target !== "object") {
-          throw makeEngineError("SANDBOX_INVALID_HANDLE", `无效的沙箱句柄 #${handleId}`);
-        }
-        const val = (target as Record<string, unknown>)[prop];
-        return JSON.stringify({ ok: true, value: encodeHostValue(val) });
-      } catch (err) {
-        return JSON.stringify({ ok: false, error: serializeHostErrorForVm(err) });
-      }
-    },
-    invokeAsync(
-      handleId: number,
-      path: string,
-      argsJson: string,
-      onResolve: (json: string) => void,
-      onReject: (errJson: string) => void,
-    ): void {
-      let receiver: unknown;
-      let fn: (...args: unknown[]) => unknown;
-      let args: unknown[];
-      try {
-        const resolved = resolveHandleMethod(handleId, path);
-        receiver = resolved.receiver;
-        fn = resolved.fn;
-        const decoded = decodeVmValueToHost(JSON.parse(argsJson));
-        args = Array.isArray(decoded) ? decoded : [];
-      } catch (err) {
+  // Strict fail-safe primitive membrane: every entry method validates primitive types BEFORE
+  // touching any argument (never triggering host-side implicit toString/valueOf/Symbol.toPrimitive
+  // on VM objects) and catches ALL errors internally so 0 host exceptions can ever cross into VM.
+  const hostBridge = Object.freeze(
+    Object.assign(Object.create(null), {
+      invokeSync(handleId: unknown, path: unknown, argsJson: unknown): string {
         try {
-          onReject(JSON.stringify(serializeHostErrorForVm(err)));
-        } catch {
-          // sandbox already torn down
+          if (typeof handleId !== "number" || !Number.isInteger(handleId) || typeof path !== "string" || typeof argsJson !== "string") {
+            return VM_INVALID_SYNC_ARG_JSON;
+          }
+          const { receiver, fn } = resolveHandleMethod(handleId, path);
+          const decoded = decodeVmValueToHost(JSON.parse(argsJson));
+          const args = Array.isArray(decoded) ? decoded : [];
+          const res = fn.apply(receiver, args);
+          return JSON.stringify({ ok: true, value: encodeHostValue(res) });
+        } catch (err) {
+          return safeSerializeSyncErrorJson(err);
         }
-        return;
-      }
-      Promise.resolve()
-        .then(() => fn.apply(receiver, args))
-        .then(
-          (val) => {
+      },
+      readProp(handleId: unknown, prop: unknown): string {
+        try {
+          if (typeof handleId !== "number" || !Number.isInteger(handleId) || typeof prop !== "string") {
+            return VM_INVALID_PROP_ARG_JSON;
+          }
+          const target = handles.get(handleId);
+          if (!target || typeof target !== "object") {
+            throw makeEngineError("SANDBOX_INVALID_HANDLE", `无效的沙箱句柄 #${handleId}`);
+          }
+          const val = (target as Record<string, unknown>)[prop];
+          return JSON.stringify({ ok: true, value: encodeHostValue(val) });
+        } catch (err) {
+          return safeSerializeSyncErrorJson(err);
+        }
+      },
+      invokeAsync(
+        handleId: unknown,
+        path: unknown,
+        argsJson: unknown,
+        onResolve: unknown,
+        onReject: unknown,
+      ): void {
+        const safeInvokeReject = (errJson: string) => {
+          if (typeof onReject !== "function") return;
+          try {
+            (onReject as (raw: string) => void)(errJson);
+          } catch {
+            // sandbox already torn down or callback threw
+          }
+        };
+        try {
+          if (typeof onResolve !== "function" || typeof onReject !== "function") return;
+          if (typeof handleId !== "number" || !Number.isInteger(handleId) || typeof path !== "string" || typeof argsJson !== "string") {
+            safeInvokeReject(VM_INVALID_ASYNC_ARG_JSON);
+            return;
+          }
+          let receiver: unknown;
+          let fn: (...args: unknown[]) => unknown;
+          let args: unknown[];
+          try {
+            const resolved = resolveHandleMethod(handleId, path);
+            receiver = resolved.receiver;
+            fn = resolved.fn;
+            const decoded = decodeVmValueToHost(JSON.parse(argsJson));
+            args = Array.isArray(decoded) ? decoded : [];
+          } catch (err) {
+            safeInvokeReject(safeSerializeHostErrorJson(err));
+            return;
+          }
+          Promise.resolve()
+            .then(() => fn.apply(receiver, args))
+            .then(
+              (val) => {
+                if (disposed) return;
+                let encodedJson: string;
+                try {
+                  encodedJson = JSON.stringify(encodeHostValue(val));
+                } catch (encErr) {
+                  safeInvokeReject(safeSerializeHostErrorJson(encErr));
+                  return;
+                }
+                try {
+                  (onResolve as (raw: string) => void)(encodedJson);
+                } catch {
+                  // sandbox already torn down
+                }
+              },
+              (err) => {
+                if (disposed) return;
+                safeInvokeReject(safeSerializeHostErrorJson(err));
+              },
+            );
+        } catch (err) {
+          safeInvokeReject(safeSerializeHostErrorJson(err));
+        }
+      },
+      scheduleTimer(id: unknown, delayMs: unknown, onFire: unknown): void {
+        try {
+          if (disposed || activeTimers.size >= VM_SANDBOX_MAX_TIMERS) return;
+          if (typeof id !== "number" || !Number.isFinite(id) || typeof delayMs !== "number" || typeof onFire !== "function") {
+            return;
+          }
+          const safeMs = Number.isFinite(delayMs) && delayMs > 0 ? Math.floor(delayMs) : 0;
+          const clampedDelay = Math.max(0, Math.min(opts.timeoutMs + 5_000, safeMs));
+          const handle = setTimeout(() => {
+            activeTimers.delete(id);
             if (disposed) return;
             try {
-              onResolve(JSON.stringify(encodeHostValue(val)));
+              (onFire as () => void)();
             } catch {
-              // sandbox already torn down
+              // isolated timer callback error must never crash host process
             }
-          },
-          (err) => {
-            if (disposed) return;
-            try {
-              onReject(JSON.stringify(serializeHostErrorForVm(err)));
-            } catch {
-              // sandbox already torn down
-            }
-          },
-        );
-    },
-    scheduleTimer(id: number, delayMs: number, onFire: () => void): void {
-      if (disposed || activeTimers.size >= VM_SANDBOX_MAX_TIMERS) return;
-      const clampedDelay = Math.max(0, Math.min(opts.timeoutMs + 5_000, Math.floor(delayMs)));
-      const handle = setTimeout(() => {
-        activeTimers.delete(id);
-        if (disposed) return;
-        try {
-          onFire();
+          }, clampedDelay);
+          handle.unref?.();
+          activeTimers.set(id, handle);
         } catch {
-          // isolated timer callback error must never crash host process
+          // never throw host exception across VM boundary
         }
-      }, clampedDelay);
-      handle.unref?.();
-      activeTimers.set(id, handle);
-    },
-    cancelTimer(id: number): void {
-      const handle = activeTimers.get(id);
-      if (handle) {
-        clearTimeout(handle);
-        activeTimers.delete(id);
-      }
-    },
-    finishRun(ok: boolean, payloadJson: string): void {
-      if (settled) return;
-      settled = true;
-      disposeSandbox();
-      try {
-        const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
-        if (ok) {
-          const result = parsed.hasResult ? decodeVmValueToHost(parsed.value) : undefined;
-          resolveRun({ result, timedOut });
-        } else {
-          const err = new Error(typeof parsed.message === "string" ? parsed.message : "脚本执行失败");
-          if (typeof parsed.name === "string" && parsed.name) err.name = parsed.name;
-          if (typeof parsed.code === "string") (err as Error & { code?: string }).code = parsed.code;
+      },
+      cancelTimer(id: unknown): void {
+        try {
+          if (typeof id !== "number" || !Number.isFinite(id)) return;
+          const handle = activeTimers.get(id);
+          if (handle) {
+            clearTimeout(handle);
+            activeTimers.delete(id);
+          }
+        } catch {
+          // never throw host exception across VM boundary
+        }
+      },
+      finishRun(ok: unknown, payloadJson: unknown): void {
+        try {
+          if (settled) return;
+          settled = true;
+          disposeSandbox();
+          if (typeof ok !== "boolean" || typeof payloadJson !== "string") {
+            rejectRun(new Error("脚本返回值序列化无效"));
+            return;
+          }
+          const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+          if (ok) {
+            const result = parsed.hasResult ? decodeVmValueToHost(parsed.value) : undefined;
+            resolveRun({ result, timedOut });
+          } else {
+            const err = new Error(typeof parsed.message === "string" ? parsed.message : "脚本执行失败");
+            if (typeof parsed.name === "string" && parsed.name) err.name = parsed.name;
+            if (typeof parsed.code === "string") (err as Error & { code?: string }).code = parsed.code;
+            rejectRun(err);
+          }
+        } catch (err) {
           rejectRun(err);
         }
-      } catch (err) {
-        rejectRun(err);
-      }
-    },
-  };
+      },
+    }),
+  );
 
   const sandbox = Object.create(null) as Record<string, unknown>;
   sandbox.__hpVmBoot = hostBridge;
