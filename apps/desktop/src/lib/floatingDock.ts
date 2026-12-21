@@ -92,6 +92,8 @@ export interface FloatingDockState {
   layersByAgent: Record<string, FloatingOverlayLayer>;
   /** Persistent user tuck intent keyed by composite `${hostId}:${spaceId}` (never auto-popped back by modal close or tab switch). */
   tuckedBySpace?: Record<string, boolean>;
+  /** Active composite `${hostId}:${spaceId}` keys associated with each dock agent key so per-agent untuck & urgent handoff clear matching space tucks. */
+  spaceKeysByAgent?: Record<string, string[]>;
 }
 
 export interface FloatingOverlaySummary {
@@ -313,14 +315,27 @@ export function computeSecondaryOverlayOffsetPx(
   return Math.max(0, neededTopInPaneBody - SESSION_PORTAL_BASE_TOP_PX);
 }
 
+function isAgentLayerTucked(
+  state: Pick<FloatingDockState, "tuckedByAgent" | "tuckedBySpace" | "spaceKeysByAgent">,
+  key: string,
+): boolean {
+  if (state.tuckedByAgent[key]) return true;
+  const trackedSpaces = state.spaceKeysByAgent?.[key];
+  if (!trackedSpaces?.length || !state.tuckedBySpace) return false;
+  return trackedSpaces.some((sk) => Boolean(state.tuckedBySpace?.[sk]));
+}
+
 /** The AI browser floats at the workspace edge, even when its agent is in the other split. */
-export function sharedDockOffset(state: Pick<FloatingDockState, "layersByAgent" | "tuckedByAgent">, key: string): number {
-  if (state.tuckedByAgent[key]) return 0;
+export function sharedDockOffset(
+  state: Pick<FloatingDockState, "layersByAgent" | "tuckedByAgent" | "tuckedBySpace" | "spaceKeysByAgent">,
+  key: string,
+): number {
+  if (isAgentLayerTucked(state, key)) return 0;
   const portalCount = state.layersByAgent[key]?.portalCount;
   if (!portalCount) return 0;
   let maxOffset = 0;
   for (const [owner, layer] of Object.entries(state.layersByAgent)) {
-    if (layer.aiBrowserCount > 0 && !state.tuckedByAgent[owner]) {
+    if (layer.aiBrowserCount > 0 && !isAgentLayerTucked(state, owner)) {
       const offset = computeSecondaryOverlayOffsetPx({ ...layer, portalCount });
       if (offset > maxOffset) maxOffset = offset;
     }
@@ -376,10 +391,45 @@ function layersEqual(a: FloatingOverlayLayer | undefined, b: FloatingOverlayLaye
   );
 }
 
+function stringListEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function normalizeSpaceKeyList(spaceKeys?: readonly string[]): string[] {
+  if (!spaceKeys?.length) return [];
+  const out: string[] = [];
+  for (const raw of spaceKeys) {
+    const clean = raw?.trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+function clearTuckedSpacesForKeys(
+  prevSpaces: Record<string, boolean> | undefined,
+  keysToClear: readonly string[],
+): Record<string, boolean> | undefined {
+  if (!prevSpaces || keysToClear.length === 0) return prevSpaces;
+  let nextSpaces: Record<string, boolean> | undefined;
+  for (const sk of keysToClear) {
+    if (sk in prevSpaces) {
+      if (!nextSpaces) nextSpaces = { ...prevSpaces };
+      delete nextSpaces[sk];
+    }
+  }
+  return nextSpaces ?? prevSpaces;
+}
+
 function applyLayerPatch(
   rawAgentKey: string | null | undefined,
   patch: Partial<FloatingOverlayLayer>,
   paneWidth?: number | null,
+  spaceKeys?: readonly string[],
 ): void {
   const key = normalizeDockKey(rawAgentKey);
   const prev = floatingDockStore.get();
@@ -397,20 +447,48 @@ function applyLayerPatch(
   if (isEmpty) {
     if (!(key in nextLayers)) return;
     delete nextLayers[key];
+    let nextSpaceKeysByAgent = prev.spaceKeysByAgent;
+    if (prev.spaceKeysByAgent && key in prev.spaceKeysByAgent) {
+      nextSpaceKeysByAgent = { ...prev.spaceKeysByAgent };
+      delete nextSpaceKeysByAgent[key];
+    }
     floatingDockStore.set({
       ...prev,
       layersByAgent: nextLayers,
+      ...(nextSpaceKeysByAgent !== prev.spaceKeysByAgent ? { spaceKeysByAgent: nextSpaceKeysByAgent } : {}),
     });
     return;
   }
 
+  let nextSpaceKeysByAgent = prev.spaceKeysByAgent;
+  const effectiveSpaceKeys =
+    spaceKeys !== undefined ? normalizeSpaceKeyList(spaceKeys) : (prev.spaceKeysByAgent?.[key] ?? []);
+  if (spaceKeys !== undefined && !stringListEqual(prev.spaceKeysByAgent?.[key], effectiveSpaceKeys)) {
+    nextSpaceKeysByAgent = setLruEntry(
+      prev.spaceKeysByAgent ?? {},
+      key,
+      effectiveSpaceKeys,
+      MAX_DOCK_AGENT_ENTRIES,
+    );
+  }
+
   let nextTucked = prev.tuckedByAgent;
+  let nextTuckedSpaces = prev.tuckedBySpace;
   const hasExplicitTuck = key in prev.tuckedByAgent;
   const pinnedOpen = Boolean(prev.pinnedOpenByAgent[key]);
+  const hasAnyTuckedForLayer = Boolean(
+    prev.tuckedByAgent[key] ||
+      (prev.tuckedBySpace && effectiveSpaceKeys.some((sk) => Boolean(prev.tuckedBySpace?.[sk]))),
+  );
 
-  if (nextLayer.urgentHandoff && !existing.urgentHandoff && prev.tuckedByAgent[key]) {
-    // Urgent agentHandoff surfaces immediately so the user never misses a takeover request.
-    nextTucked = setLruEntry(prev.tuckedByAgent, key, false, MAX_DOCK_AGENT_ENTRIES);
+  if (nextLayer.urgentHandoff && !existing.urgentHandoff && hasAnyTuckedForLayer) {
+    // Urgent agentHandoff surfaces immediately across both per-agent and per-space tuck maps.
+    if (prev.tuckedByAgent[key]) {
+      nextTucked = setLruEntry(prev.tuckedByAgent, key, false, MAX_DOCK_AGENT_ENTRIES);
+    }
+    if (effectiveSpaceKeys.length > 0) {
+      nextTuckedSpaces = clearTuckedSpacesForKeys(prev.tuckedBySpace, effectiveSpaceKeys);
+    }
   } else if (
     !hasExplicitTuck &&
     shouldAutoTuckFloatingOverlays(nextLayer, paneWidth, { pinnedOpen })
@@ -418,7 +496,12 @@ function applyLayerPatch(
     nextTucked = setLruEntry(prev.tuckedByAgent, key, true, MAX_DOCK_AGENT_ENTRIES);
   }
 
-  if (layersEqual(prev.layersByAgent[key], nextLayer) && nextTucked === prev.tuckedByAgent) {
+  if (
+    layersEqual(prev.layersByAgent[key], nextLayer) &&
+    nextTucked === prev.tuckedByAgent &&
+    nextTuckedSpaces === prev.tuckedBySpace &&
+    nextSpaceKeysByAgent === prev.spaceKeysByAgent
+  ) {
     return;
   }
 
@@ -427,9 +510,11 @@ function applyLayerPatch(
     ...prev,
     layersByAgent: boundedLayers,
     tuckedByAgent: nextTucked,
+    ...(nextTuckedSpaces !== prev.tuckedBySpace ? { tuckedBySpace: nextTuckedSpaces } : {}),
+    ...(nextSpaceKeysByAgent !== prev.spaceKeysByAgent ? { spaceKeysByAgent: nextSpaceKeysByAgent } : {}),
   };
   floatingDockStore.set(nextState);
-  if (nextTucked !== prev.tuckedByAgent) {
+  if (nextTucked !== prev.tuckedByAgent || nextTuckedSpaces !== prev.tuckedBySpace) {
     persistDockPrefs(nextState);
   }
 }
@@ -443,6 +528,7 @@ export function updateFloatingAiBrowserLayer(
     expanded: boolean;
     urgentHandoff: boolean;
     paneWidth?: number | null;
+    spaceKeys?: readonly string[];
   },
 ): void {
   applyLayerPatch(
@@ -454,6 +540,7 @@ export function updateFloatingAiBrowserLayer(
       urgentHandoff: info.count > 0 && info.urgentHandoff,
     },
     info.paneWidth,
+    info.count > 0 ? info.spaceKeys : [],
   );
 }
 
@@ -500,26 +587,41 @@ export function setAgentFloatingTucked(
   const prev = floatingDockStore.get();
   const nextTucked = setLruEntry(prev.tuckedByAgent, key, tucked, MAX_DOCK_AGENT_ENTRIES);
   let nextPinned: Record<string, boolean>;
+  let nextSpaces = prev.tuckedBySpace;
   if (tucked) {
     nextPinned = { ...prev.pinnedOpenByAgent };
     delete nextPinned[key];
     capRecordLru(nextPinned, MAX_DOCK_AGENT_ENTRIES);
   } else {
     nextPinned = setLruEntry(prev.pinnedOpenByAgent, key, true, MAX_DOCK_AGENT_ENTRIES);
+    const ownedSpaces = prev.spaceKeysByAgent?.[key] ?? [];
+    if (ownedSpaces.length > 0) {
+      nextSpaces = clearTuckedSpacesForKeys(prev.tuckedBySpace, ownedSpaces);
+    } else if (key === FLOATING_DOCK_WORKSPACE_KEY && prev.tuckedBySpace) {
+      // Clear unowned workspace space tucks without clobbering spaces explicitly bound to another agent.
+      const claimedByOther = new Set<string>();
+      for (const [owner, list] of Object.entries(prev.spaceKeysByAgent ?? {})) {
+        if (owner === key) continue;
+        for (const sk of list) claimedByOther.add(sk);
+      }
+      const unowned = Object.keys(prev.tuckedBySpace).filter((sk) => !claimedByOther.has(sk));
+      nextSpaces = clearTuckedSpacesForKeys(prev.tuckedBySpace, unowned);
+    }
   }
   const nextState: FloatingDockState = {
     ...prev,
     tuckedByAgent: nextTucked,
     pinnedOpenByAgent: nextPinned,
+    ...(nextSpaces !== prev.tuckedBySpace ? { tuckedBySpace: nextSpaces } : {}),
   };
   floatingDockStore.set(nextState);
   persistDockPrefs(nextState);
 }
 
-/** Toggles tuck/expand state for a single agent's floating overlays in 1 click. */
+/** Toggles tuck/expand state for a single agent's floating overlays in 1 click (honors per-space tucks). */
 export function toggleTuck(agentKey: string | null | undefined): boolean {
   const key = normalizeDockKey(agentKey);
-  const currentlyTucked = Boolean(floatingDockStore.get().tuckedByAgent[key]);
+  const currentlyTucked = selectFloatingOverlaySummary(floatingDockStore.get(), key).tucked;
   const nextVal = !currentlyTucked;
   setAgentFloatingTucked(key, nextVal);
   return nextVal;
@@ -529,6 +631,7 @@ export function toggleTuck(agentKey: string | null | undefined): boolean {
 export function setSpaceFloatingTucked(
   spaceKey: string | null | undefined,
   tucked: boolean,
+  agentKey?: string | null,
 ): void {
   const key = spaceKey?.trim();
   if (!key) return;
@@ -542,9 +645,23 @@ export function setSpaceFloatingTucked(
     nextSpaces = { ...prevSpaces };
     delete nextSpaces[key];
   }
+  let nextSpaceKeysByAgent = prev.spaceKeysByAgent;
+  if (tucked && agentKey !== undefined) {
+    const normalizedAgent = normalizeDockKey(agentKey);
+    const existingList = prev.spaceKeysByAgent?.[normalizedAgent] ?? [];
+    if (!existingList.includes(key)) {
+      nextSpaceKeysByAgent = setLruEntry(
+        prev.spaceKeysByAgent ?? {},
+        normalizedAgent,
+        [...existingList, key],
+        MAX_DOCK_AGENT_ENTRIES,
+      );
+    }
+  }
   const nextState: FloatingDockState = {
     ...prev,
     tuckedBySpace: nextSpaces,
+    ...(nextSpaceKeysByAgent !== prev.spaceKeysByAgent ? { spaceKeysByAgent: nextSpaceKeysByAgent } : {}),
   };
   floatingDockStore.set(nextState);
   persistDockPrefs(nextState);
@@ -642,7 +759,7 @@ export function selectFloatingOverlaySummary(
   if (cached) return cached;
   const layer = state.layersByAgent[key] ?? EMPTY_LAYER;
   const totalCount = layer.aiBrowserCount + layer.portalCount;
-  const tucked = Boolean(state.tuckedByAgent[key]);
+  const tucked = isAgentLayerTucked(state, key);
   const summary: FloatingOverlaySummary = {
     agentKey: key,
     aiBrowserCount: layer.aiBrowserCount,

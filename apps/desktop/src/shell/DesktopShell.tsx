@@ -480,7 +480,7 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   // - Disappeared portal or cached `agentWorking`/`agentHandoff` space absent from `portalStore` -> re-poll host cleanly.
   const prevPortalAiPairsRef = useRef<Set<string>>(new Set());
   const portalAiSyncKey = portalStore.use((s) =>
-    Object.values(s.itemsById)
+    Object.values(s.itemsByKey)
       .filter((it) => Boolean(it.aiBrowserSpaceId))
       .map((it) => `${it.hostId}:${it.aiBrowserSpaceId}`)
       .sort()

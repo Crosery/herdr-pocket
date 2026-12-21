@@ -168,20 +168,32 @@ const {
   isStrictLocalHostCookieSyncAllowed,
 } = await import("../src/lib/autoCookieSync.ts");
 const {
+  dismissPortalInUi,
+  filterVisiblePortalItems,
   ingestPortalStreamEvent,
   makePortalKey,
   markPortalClosed,
   portalStore,
   removeAiBrowserSpacePortals,
   selectPortalFrame,
+  selectPortalHeartbeat,
   selectPortalItem,
+  selectPortalOpenSeq,
+  selectPortalOpenedAt,
+  selectPortalTicket,
 } = await import("../src/lib/portalClient.ts");
+const { WEBRTC_FAST_LANE_METHODS } = await import("../src/lib/direct.ts");
+const { selectFloatingAiBrowserItems } = await import("../src/lib/aiBrowserPip.ts");
 const {
   expandAll,
   floatingDockStore,
   isSpaceFloatingTucked,
   makeFloatingDockSpaceKey,
+  selectFloatingOverlaySummary,
+  setAgentFloatingTucked,
   setSpaceFloatingTucked,
+  toggleTuck,
+  updateFloatingAiBrowserLayer,
 } = await import("../src/lib/floatingDock.ts");
 const { measureUntransformedStageSize } = await import("../src/components/PortalRemoteStage.tsx");
 const { shouldRenderFloatingPip } = await import("../src/components/AiBrowserFloatingPiP.tsx");
@@ -525,14 +537,16 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
     assert.deepEqual(measured, { width: 440, height: 280 });
   });
 
-  test("P0-2 Unit: Dual-host colliding spaceId/portalId (`ai-2` / `ptl-aib-ai-2`) stays 100% isolated with zero overwrite or mis-close", () => {
+  test("P0-1 + P0-2 + P0-3 + P1-4 Unit: Dual-host colliding `ai-2`/`ptl-aib-ai-2` has ZERO frame/heartbeat/openSeq/openedAt/ticket/dismissal cross-host leakage", () => {
     const localHost = "host-p02-local";
     const remoteHost = "host-p02-remote";
+    const unopenedHost = "host-p02-unopened";
     const portalId = "ptl-aib-ai-2";
     try {
       const localPortal = {
         id: portalId,
         hostId: localHost,
+        agentKey: "agent-dual-host",
         kind: "browser" as const,
         title: "Local Space AI-2",
         url: "https://local.example.com/app",
@@ -547,6 +561,7 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
       const remotePortal = {
         id: portalId,
         hostId: remoteHost,
+        agentKey: "agent-dual-host",
         kind: "browser" as const,
         title: "Remote Space AI-2",
         url: "https://remote.example.com/dashboard",
@@ -559,9 +574,9 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
         updatedAt: 1010,
       };
 
-      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: localPortal }, localHost);
-      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: remotePortal }, remoteHost);
-
+      // Host A opens twice (openSeq = 2) and receives frame, heartbeat, and file ticket BEFORE Host B receives any!
+      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: localPortal, at: 1000 }, localHost);
+      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: localPortal, at: 1005 }, localHost);
       ingestPortalStreamEvent(
         {
           kind: "portal_frame",
@@ -571,10 +586,92 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
           data: "TE9DQUw=",
           width: 1280,
           height: 820,
-          at: 1001,
+          at: 1006,
         },
         localHost,
       );
+      ingestPortalStreamEvent(
+        {
+          kind: "portal_heartbeat",
+          portalId,
+          at: 1007,
+          fps: 24,
+        },
+        localHost,
+      );
+      const localKey = makePortalKey(localHost, portalId);
+      const localTicket = {
+        ticketId: "tkt-local-only",
+        hostId: localHost,
+        portalId,
+        kind: "html" as const,
+        path: "/workspace/local.html",
+        expiresAt: 9_999_999_999,
+      };
+
+      // Host B now opens same bare portalId WITHOUT any frame, heartbeat, or file ticket yet!
+      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: remotePortal, at: 2010 }, remoteHost);
+
+      const beforeRemoteFrame = portalStore.get();
+      const snapWithLocalTicket = {
+        ...beforeRemoteFrame,
+        ticketsByKey: {
+          ...beforeRemoteFrame.ticketsByKey,
+          [localKey]: localTicket,
+        },
+        ticketsById: {
+          ...beforeRemoteFrame.ticketsById,
+          [portalId]: localTicket,
+        },
+      };
+      assert.equal(selectPortalFrame(beforeRemoteFrame, localHost, portalId)?.data, "TE9DQUw=");
+      assert.equal(
+        selectPortalFrame(beforeRemoteFrame, remoteHost, portalId),
+        undefined,
+        "Host B must NEVER receive Host A's live frame before Host B emits its own frame",
+      );
+      assert.equal(selectPortalHeartbeat(beforeRemoteFrame, localHost, portalId)?.at, 1007);
+      assert.equal(
+        selectPortalHeartbeat(beforeRemoteFrame, remoteHost, portalId),
+        undefined,
+        "Host B must NEVER leak Host A's heartbeat",
+      );
+      assert.equal(selectPortalTicket(snapWithLocalTicket, localHost, portalId)?.ticketId, "tkt-local-only");
+      assert.equal(
+        selectPortalTicket(snapWithLocalTicket, remoteHost, portalId),
+        undefined,
+        "Host B must NEVER leak Host A's PortalFileTicket",
+      );
+      assert.equal(selectPortalOpenSeq(beforeRemoteFrame, localHost, portalId), 2);
+      assert.equal(selectPortalOpenSeq(beforeRemoteFrame, remoteHost, portalId), 1);
+      assert.equal(selectPortalOpenSeq(beforeRemoteFrame, unopenedHost, portalId), 0);
+      assert.equal(selectPortalOpenedAt(beforeRemoteFrame, localHost, portalId), 1005);
+      assert.equal(selectPortalOpenedAt(beforeRemoteFrame, remoteHost, portalId), 2010);
+      assert.equal(selectPortalOpenedAt(beforeRemoteFrame, unopenedHost, portalId), undefined);
+
+      // P0-3: Dismissing Host A's portal MUST NOT hide Host B's same-ID portal!
+      dismissPortalInUi(portalId, localHost);
+      const afterLocalDismiss = portalStore.get();
+      const visibleLocalAfterDismiss = filterVisiblePortalItems({
+        itemsById: afterLocalDismiss.itemsByKey,
+        dismissedIds: afterLocalDismiss.dismissedByKey,
+        dismissedByKey: afterLocalDismiss.dismissedByKey,
+        openedAtByKey: afterLocalDismiss.openedAtByKey,
+        agent: { deviceId: localHost, key: "agent-dual-host" },
+      });
+      const visibleRemoteAfterDismiss = filterVisiblePortalItems({
+        itemsById: afterLocalDismiss.itemsByKey,
+        dismissedIds: afterLocalDismiss.dismissedByKey,
+        dismissedByKey: afterLocalDismiss.dismissedByKey,
+        openedAtByKey: afterLocalDismiss.openedAtByKey,
+        agent: { deviceId: remoteHost, key: "agent-dual-host" },
+      });
+      assert.equal(visibleLocalAfterDismiss.length, 0);
+      assert.equal(visibleRemoteAfterDismiss.length, 1);
+      assert.equal(visibleRemoteAfterDismiss[0]!.hostId, remoteHost);
+
+      // Re-open localHost & ingest Host B's own frame
+      ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: localPortal, at: 2020 }, localHost);
       ingestPortalStreamEvent(
         {
           kind: "portal_frame",
@@ -584,7 +681,7 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
           data: "UkVNT1RF",
           width: 1440,
           height: 900,
-          at: 1011,
+          at: 2021,
         },
         remoteHost,
       );
@@ -594,6 +691,16 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
       assert.equal(selectPortalItem(snap, remoteHost, portalId)?.title, "Remote Space AI-2");
       assert.equal(selectPortalFrame(snap, localHost, portalId)?.data, "TE9DQUw=");
       assert.equal(selectPortalFrame(snap, remoteHost, portalId)?.data, "UkVNT1RF");
+
+      // P1-4: suppressedByScope carries non-enumerable `hostId` without altering enumerable keys
+      const scopedSel = selectFloatingAiBrowserItems({
+        portalItems: [localPortal as unknown as Record<string, unknown>],
+        activeAgentKeys: ["other-agent"],
+        strictScopeOnly: true,
+      });
+      assert.equal(scopedSel.suppressedByScope?.length, 1);
+      assert.equal(scopedSel.suppressedByScope?.[0]?.hostId, localHost);
+      assert.equal(Object.keys(scopedSel.suppressedByScope![0]!).includes("hostId"), false);
 
       // Closing localHost's ai-2 MUST NOT touch remoteHost's ai-2!
       markPortalClosed(localHost, portalId);
@@ -651,6 +758,44 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
         trigger: "manual",
       }),
       true,
+    );
+
+    // P2-2: Fail closed when targetHostId is omitted or empty for non-native (cdp/cef) targets in production mode
+    assert.equal(
+      isStrictLocalHostCookieSyncAllowed({
+        target: "cdp",
+        trigger: "space-open",
+        requireExplicitTargetHost: true,
+      }),
+      false,
+      "cdp automatic sync without targetHostId must fail closed when requireExplicitTargetHost=true",
+    );
+    assert.equal(
+      isStrictLocalHostCookieSyncAllowed({
+        target: "cef",
+        localHostId: "host-local",
+        trigger: "space-open",
+      }),
+      false,
+      "cef automatic sync without targetHostId must fail closed when localHostId context is present",
+    );
+    assert.equal(
+      isStrictLocalHostCookieSyncAllowed({
+        target: "cdp",
+        targetHostId: "",
+        trigger: "space-open",
+      }),
+      false,
+      "explicit empty targetHostId must fail closed",
+    );
+    assert.equal(
+      isStrictLocalHostCookieSyncAllowed({
+        target: "native",
+        trigger: "startup",
+        requireExplicitTargetHost: true,
+      }),
+      true,
+      "native local WebView sync remains allowed without targetHostId",
     );
 
     let backendCalls = 0;
@@ -723,13 +868,72 @@ describe("Track 5 P0 Desktop: Geometry, Multi-Host Isolation, Local-Only Cookies
     assert.equal(backendCalls, 1);
   });
 
-  test("P1-6 + P1-7 Unit: Space-level tuck persists and shouldRenderFloatingPip synchronously gates modal/overlay/drawer", () => {
-    const key = makeFloatingDockSpaceKey("host-local", "ai-2");
+  test("P0-4 Desktop + P1-1 + P1-6 + P1-7 Unit: WebRTC fast-lane control RPC parity, per-agent toggleTuck/urgentHandoff clearing tuckedBySpace, and zero ghost flash gate", () => {
+    // P0-4 Desktop side: WEBRTC_FAST_LANE_METHODS includes all canonical protocol control RPCs
+    for (const method of [
+      "host.info",
+      "host.metrics",
+      "host.quotas",
+      "host.usage",
+      "session.events",
+      "portal.input",
+      "terminal.input",
+      "terminal.resize",
+    ] as const) {
+      assert.equal(
+        WEBRTC_FAST_LANE_METHODS.has(method),
+        true,
+        `Desktop WEBRTC_FAST_LANE_METHODS missing ${method}`,
+      );
+    }
+
+    const key = makeFloatingDockSpaceKey("host-local", "ai-2")!;
     assert.equal(key, "host-local:ai-2");
     expandAll();
+    updateFloatingAiBrowserLayer("agent-p11", {
+      count: 1,
+      height: 280,
+      expanded: true,
+      urgentHandoff: false,
+      spaceKeys: [key],
+    });
     assert.equal(isSpaceFloatingTucked(floatingDockStore.get(), key), false);
-    setSpaceFloatingTucked(key, true);
+
+    // P1-1: Tuck both agent & space, verify selectFloatingOverlaySummary reports tucked=true,
+    // and verify 1-click toggleTuck(agentKey) untucks BOTH tuckedByAgent AND tuckedBySpace!
+    setAgentFloatingTucked("agent-p11", true);
+    setSpaceFloatingTucked(key, true, "agent-p11");
     assert.equal(isSpaceFloatingTucked(floatingDockStore.get(), key), true);
+    assert.equal(selectFloatingOverlaySummary(floatingDockStore.get(), "agent-p11").tucked, true);
+
+    // Even if only tuckedBySpace is set (e.g. restored from persistent storage while tuckedByAgent=false),
+    // selectFloatingOverlaySummary MUST still report tucked=true and toggleTuck must untuck it!
+    floatingDockStore.set({
+      ...floatingDockStore.get(),
+      tuckedByAgent: { ...floatingDockStore.get().tuckedByAgent, "agent-p11": false },
+    });
+    assert.equal(selectFloatingOverlaySummary(floatingDockStore.get(), "agent-p11").tucked, true);
+    const nextTucked = toggleTuck("agent-p11");
+    assert.equal(nextTucked, false, "toggleTuck must untuck space-tucked agent overlay");
+    assert.equal(isSpaceFloatingTucked(floatingDockStore.get(), key), false);
+    assert.equal(selectFloatingOverlaySummary(floatingDockStore.get(), "agent-p11").tucked, false);
+
+    // P1-1: urgentHandoff transition false -> true MUST untuck tuckedBySpace too!
+    setSpaceFloatingTucked(key, true, "agent-p11");
+    assert.equal(isSpaceFloatingTucked(floatingDockStore.get(), key), true);
+    updateFloatingAiBrowserLayer("agent-p11", {
+      count: 1,
+      height: 280,
+      expanded: true,
+      urgentHandoff: true,
+      spaceKeys: [key],
+    });
+    assert.equal(
+      isSpaceFloatingTucked(floatingDockStore.get(), key),
+      false,
+      "urgentHandoff transition must clear tuckedBySpace so user never misses handoff",
+    );
+    assert.equal(selectFloatingOverlaySummary(floatingDockStore.get(), "agent-p11").tucked, false);
     expandAll();
     assert.equal(isSpaceFloatingTucked(floatingDockStore.get(), key), false);
 

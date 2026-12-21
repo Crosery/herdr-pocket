@@ -556,11 +556,21 @@ export function selectFloatingAiBrowserItems<
     const needsMatch = input.strictScopeOnly || isAssistantPortalAgentKey(itemAgentKey) ||
       (activeAgentKeys.size > 0 && !isPinned && scopedWork && itemAgentKey !== undefined);
     if (needsMatch && !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)) {
-      suppressedByScope.push({
+      const suppressedEntry: SuppressedFloatingAiBrowserItem = {
         id,
         spaceId: spaceId || cu?.sessionId || "",
         itemAgentKey,
-      });
+      };
+      // Attach `hostId` as a non-enumerable own property so host-aware consumers can deduplicate
+      // cross-host collisions without altering enumerable keys expected by existing scope tests.
+      if (hostId) {
+        Object.defineProperty(suppressedEntry, "hostId", {
+          value: hostId,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      suppressedByScope.push(suppressedEntry);
       continue;
     }
 

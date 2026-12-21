@@ -245,102 +245,149 @@ export function selectPortalItem(
   portalId: string | null | undefined,
 ): PortalItem | undefined {
   if (!portalId) return undefined;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.itemsByKey && cleanHost) {
+    return s.itemsByKey[key];
+  }
   const direct = s.itemsByKey?.[key];
   if (direct) return direct;
-  const bare = s.itemsById[portalId];
-  if (bare && (!hostId || !bare.hostId || bare.hostId === hostId)) return bare;
   const fromIdByComposite = s.itemsById[key];
   if (fromIdByComposite) return fromIdByComposite;
+  const bare = s.itemsById[portalId];
+  if (bare && (!cleanHost || !bare.hostId || bare.hostId === cleanHost)) return bare;
   return undefined;
 }
 
-/** Looks up a `PortalFramePayload` strictly scoped by `(hostId, portalId)`. */
+/** Looks up a `PortalFramePayload` strictly scoped by `(hostId, portalId)` with ZERO cross-host bare fallback. */
 export function selectPortalFrame(
   s: Pick<PortalState, "framesById"> & Partial<Pick<PortalState, "framesByKey" | "itemsById" | "itemsByKey">>,
   hostId: string | null | undefined,
   portalId: string | null | undefined,
 ): PortalFramePayload | undefined {
   if (!portalId) return undefined;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.framesByKey && cleanHost) {
+    return s.framesByKey[key];
+  }
   const direct = s.framesByKey?.[key];
   if (direct) return direct;
   const compositeInBare = s.framesById[key];
   if (compositeInBare) return compositeInBare;
   const bare = s.framesById[portalId];
   if (!bare) return undefined;
-  if (!hostId) return bare;
+  if (!cleanHost) return bare;
   const owner = s.itemsByKey?.[key] ?? s.itemsById?.[portalId];
-  if (!owner || !owner.hostId || owner.hostId === hostId) return bare;
+  if (owner && owner.hostId === cleanHost) return bare;
   return undefined;
 }
 
-/** Looks up a `PortalHeartbeatPayload` strictly scoped by `(hostId, portalId)`. */
+/** Looks up a `PortalHeartbeatPayload` strictly scoped by `(hostId, portalId)` with ZERO cross-host bare fallback. */
 export function selectPortalHeartbeat(
   s: Pick<PortalState, "heartbeatsById"> & Partial<Pick<PortalState, "heartbeatsByKey">>,
   hostId: string | null | undefined,
   portalId: string | null | undefined,
 ): PortalHeartbeatPayload | undefined {
   if (!portalId) return undefined;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.heartbeatsByKey && cleanHost) {
+    return s.heartbeatsByKey[key];
+  }
   return s.heartbeatsByKey?.[key] ?? s.heartbeatsById[key] ?? s.heartbeatsById[portalId];
 }
 
-/** Looks up `openSeq` strictly scoped by `(hostId, portalId)`. */
+/** Looks up `openSeq` strictly scoped by `(hostId, portalId)` with ZERO cross-host bare fallback. */
 export function selectPortalOpenSeq(
   s: Pick<PortalState, "openSeqById"> & Partial<Pick<PortalState, "openSeqByKey">>,
   hostId: string | null | undefined,
   portalId: string | null | undefined,
 ): number {
   if (!portalId) return 0;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.openSeqByKey && cleanHost) {
+    return s.openSeqByKey[key] ?? 0;
+  }
   return s.openSeqByKey?.[key] ?? s.openSeqById[key] ?? s.openSeqById[portalId] ?? 0;
 }
 
-/** Looks up `openedAt` strictly scoped by `(hostId, portalId)`. */
+/** Looks up `openedAt` strictly scoped by `(hostId, portalId)` with ZERO cross-host bare fallback. */
 export function selectPortalOpenedAt(
   s: Pick<PortalState, "openedAtById"> & Partial<Pick<PortalState, "openedAtByKey">>,
   hostId: string | null | undefined,
   portalId: string | null | undefined,
 ): number | undefined {
   if (!portalId) return undefined;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.openedAtByKey && cleanHost) {
+    return s.openedAtByKey[key];
+  }
   return s.openedAtByKey?.[key] ?? s.openedAtById[key] ?? s.openedAtById[portalId];
 }
 
-/** Looks up a `PortalFileTicket` strictly scoped by `(hostId, portalId)`. */
+/** Looks up a `PortalFileTicket` strictly scoped by `(hostId, portalId)` with ZERO cross-host bare fallback. */
 export function selectPortalTicket(
   s: Pick<PortalState, "ticketsById"> & Partial<Pick<PortalState, "ticketsByKey">>,
   hostId: string | null | undefined,
   portalId: string | null | undefined,
 ): PortalFileTicket | undefined {
   if (!portalId) return undefined;
-  const key = makePortalKey(hostId, portalId);
+  const cleanHost = hostId?.trim() || "";
+  const key = makePortalKey(cleanHost, portalId);
+  if (s.ticketsByKey && cleanHost) {
+    return s.ticketsByKey[key];
+  }
   return s.ticketsByKey?.[key] ?? s.ticketsById[key] ?? s.ticketsById[portalId];
+}
+
+/** Resolves a bare `portalId` to its owning `hostId` ONLY when strictly one host owns it (never guesses across collisions). */
+function resolveUniquePortalHostId(itemsByKey: Record<string, PortalItem>, portalId: string): string {
+  let matchedHostId = "";
+  for (const item of Object.values(itemsByKey)) {
+    if (item.id !== portalId || !item.hostId) continue;
+    if (matchedHostId && matchedHostId !== item.hostId) return "";
+    matchedHostId = item.hostId;
+  }
+  return matchedHostId;
 }
 
 export function filterVisiblePortalItems(opts: {
   itemsById: Record<string, PortalItem>;
   dismissedIds: Record<string, true>;
+  dismissedByKey?: Record<string, true>;
   manualIds?: Record<string, true>;
+  manualByKey?: Record<string, true>;
   openedAtById?: Record<string, number>;
+  openedAtByKey?: Record<string, number>;
   agent: { deviceId: string; key: string };
   isTauriApp?: boolean;
   localHostId?: string | null;
 }): PortalItem[] {
   if (!opts.agent.key) return [];
+  const openedAtStrict = opts.openedAtByKey;
   return Object.values(opts.itemsById)
     .filter((i) => {
       if (i.hostId !== opts.agent.deviceId) return false;
       if (i.agentKey !== opts.agent.key) return false;
       const key = makePortalKey(i.hostId, i.id);
-      if (opts.dismissedIds[key] || opts.dismissedIds[i.id]) return false;
+      if (opts.dismissedByKey) {
+        if (opts.dismissedByKey[key]) return false;
+      } else if (opts.dismissedIds[key] || opts.dismissedIds[i.id]) {
+        return false;
+      }
       return true;
     })
     .sort(
       (a, b) =>
-        (opts.openedAtById?.[makePortalKey(b.hostId, b.id)] ?? opts.openedAtById?.[b.id] ?? b.updatedAt) -
-          (opts.openedAtById?.[makePortalKey(a.hostId, a.id)] ?? opts.openedAtById?.[a.id] ?? a.updatedAt) ||
+        (openedAtStrict
+          ? (openedAtStrict[makePortalKey(b.hostId, b.id)] ?? b.updatedAt)
+          : (opts.openedAtById?.[makePortalKey(b.hostId, b.id)] ?? opts.openedAtById?.[b.id] ?? b.updatedAt)) -
+          (openedAtStrict
+            ? (openedAtStrict[makePortalKey(a.hostId, a.id)] ?? a.updatedAt)
+            : (opts.openedAtById?.[makePortalKey(a.hostId, a.id)] ?? opts.openedAtById?.[a.id] ?? a.updatedAt)) ||
         a.id.localeCompare(b.id),
     );
 }
@@ -1136,7 +1183,7 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   }
   if (e.kind === "portal_heartbeat" && e.portalId) {
     const hb = e as PortalHeartbeatPayload;
-    const hbHostId = hostId || state.itemsById[hb.portalId]?.hostId || "";
+    const hbHostId = hostId || resolveUniquePortalHostId(state.itemsByKey, hb.portalId);
     if (hbHostId && isPortalMarkedClosed(hbHostId, hb.portalId)) return;
     const hbKey = makePortalKey(hbHostId, hb.portalId);
     setState((prev) => ({
@@ -1147,7 +1194,7 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   }
   if (e.kind === "portal_frame" && e.portalId && (e.data || e.rawBytes)) {
     const raw = e as PortalFramePayload;
-    const frameHostId = hostId || state.itemsById[raw.portalId]?.hostId || "";
+    const frameHostId = hostId || resolveUniquePortalHostId(state.itemsByKey, raw.portalId);
     if (frameHostId && isPortalMarkedClosed(frameHostId, raw.portalId)) return;
     const frameKey = makePortalKey(frameHostId, raw.portalId);
     const resolvedTransport =

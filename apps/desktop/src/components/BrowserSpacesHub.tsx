@@ -921,7 +921,7 @@ export function BrowserSpacesHub({
     if (previewSpaces) return previewSpaces;
     const out: HubSpaceEntry[] = [];
     const seenRemoteKeys = new Set<string>();
-    const seenHostdIds = new Set<string>();
+    const seenLocalHostdIds = new Set<string>();
     const seenNativeIds = new Set<string>();
 
     const localDev = localHostId ? devices[localHostId] : undefined;
@@ -977,9 +977,9 @@ export function BrowserSpacesHub({
         const remoteKey = `${host.id}:${rawSpace.id}`;
         if (seenRemoteKeys.has(remoteKey)) continue;
         seenRemoteKeys.add(remoteKey);
-        seenHostdIds.add(rawSpace.id);
+        if (isLocal) seenLocalHostdIds.add(rawSpace.id);
         const portalId = rawSpace.portalId || `ptl-aib-${rawSpace.id}`;
-        const livePortal = portalItems[makePortalKey(host.id, portalId)] ?? portalItems[portalId];
+        const livePortal = portalItems[makePortalKey(host.id, portalId)];
         const merged: BrowserSpaceSummary = livePortal
           ? {
               ...rawSpace,
@@ -1009,7 +1009,7 @@ export function BrowserSpacesHub({
     const nativeSpaceById = new Map(localNativeState.spaces.map((sp) => [sp.id, sp] as const));
     if (includeNative) {
       for (const sp of localNativeState.spaces) {
-        if (sp.kind === "ai" && seenHostdIds.has(sp.id)) continue;
+        if (sp.kind === "ai" && seenLocalHostdIds.has(sp.id)) continue;
         pushNativeSpace(sp);
       }
     }
@@ -1025,13 +1025,13 @@ export function BrowserSpacesHub({
           const remoteKey = `${hostId}:${spaceId}`;
           if (seenRemoteKeys.has(remoteKey)) continue;
           seenRemoteKeys.add(remoteKey);
-          seenHostdIds.add(spaceId);
 
           const dev = devices[hostId];
           const isLocal = Boolean(hostId === "__local__" || (localHostId && hostId === localHostId));
+          if (isLocal) seenLocalHostdIds.add(spaceId);
           const hostName = dev?.name || (isLocal ? "本机" : hostId);
           const portalId = c.portalId || `ptl-aib-${spaceId}`;
-          const livePortal = portalItems[makePortalKey(hostId, portalId)] ?? portalItems[portalId];
+          const livePortal = portalItems[makePortalKey(hostId, portalId)];
           const portalPages = readPortalAiBrowserPages(livePortal);
           const localCefList = isLocal ? cefTabsBySpaceId.get(spaceId) : undefined;
           const pages =
@@ -1118,10 +1118,10 @@ export function BrowserSpacesHub({
       const remoteKey = `${localHostKey}:${spaceId}`;
       if (seenRemoteKeys.has(remoteKey)) continue;
       seenRemoteKeys.add(remoteKey);
-      seenHostdIds.add(spaceId);
+      seenLocalHostdIds.add(spaceId);
       const primary = cefTabs[0]!;
       const portalId = `ptl-aib-${spaceId}`;
-      const livePortal = portalItems[makePortalKey(localHostKey, portalId)] ?? portalItems[portalId];
+      const livePortal = portalItems[makePortalKey(localHostKey, portalId)];
       out.push({
         hostId: localHostKey,
         hostName: localHostName,

@@ -4643,6 +4643,11 @@ export class CdpBrowserPool {
     if (cleanKey) this.cookieDigestsByScope.delete(cleanKey);
   }
 
+  /** Clears all cached cookie SHA-256 digests (called on browser crash, shutdown, or relaunch so fresh processes always receive cookies). */
+  clearAllCookieDigestScopes(): void {
+    this.cookieDigestsByScope.clear();
+  }
+
   constructor(
     profileRoot = join(stateDir(), "portal-chrome"),
     opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string; backingScale?: 1 | 2 },
@@ -4894,6 +4899,7 @@ export class CdpBrowserPool {
       this.idleTimer = null;
     }
     this.disposeStandbySessions(false);
+    this.clearAllCookieDigestScopes();
     this.explicitTargets.clear();
     this.deferredTargets.clear();
     this.cachedBrowserUa = null;
@@ -5263,6 +5269,7 @@ export class CdpBrowserPool {
   }
 
   async disposeBrowserContext(browserContextId: string): Promise<void> {
+    this.clearCookieDigestScope(browserContextId);
     if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN) return;
     await this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
   }

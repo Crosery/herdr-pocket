@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import { formatWithOptions } from "node:util";
+import vm from "node:vm";
 import type {
   BrowserCursorOverlay,
   BrowserFinishDisposition,
@@ -2677,7 +2678,11 @@ export class AiBrowserEngine {
     sp.lastPreviewAt = undefined;
     sp.pendingViewport = undefined;
     sp.revision += 1;
-    if (sp.browserContextId) void sp.pool.disposeBrowserContext(sp.browserContextId);
+    if (sp.browserContextId) {
+      sp.pool.clearCookieDigestScope?.(sp.browserContextId);
+      void sp.pool.disposeBrowserContext(sp.browserContextId);
+    }
+    sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.id}`);
     this.spaces.delete(sp.id);
     this.recentPopupsBySpace.delete(sp.id);
     this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -4275,7 +4280,11 @@ export class AiBrowserEngine {
         });
       } catch (err) {
         if (isNewSpace && spaceRef.pages.length === 0) {
-          if (spaceRef.browserContextId) void spaceRef.pool.disposeBrowserContext(spaceRef.browserContextId);
+          if (spaceRef.browserContextId) {
+            spaceRef.pool.clearCookieDigestScope?.(spaceRef.browserContextId);
+            void spaceRef.pool.disposeBrowserContext(spaceRef.browserContextId);
+          }
+          spaceRef.pool.clearCookieDigestScope?.(`ephemeral:${spaceRef.id}`);
           this.spaces.delete(spaceRef.id);
           this.recentPopupsBySpace.delete(spaceRef.id);
           this.popupWaiters.delete(spaceRef.id);
@@ -5311,7 +5320,7 @@ export class AiBrowserEngine {
       if (op === "eval") {
         const expr = params.expression?.trim() || params.value?.trim();
         if (!expr) throw new Error("eval 需要提供 expression");
-        const val = await curSess.evalJson(expr, params.timeoutMs ?? 15_000);
+        const val = await curSess.evalJson(expr, params.timeoutMs ?? CDP_EVAL_DEFAULT_TIMEOUT_MS);
         if (!params.readOnly) {
           await curSess.refreshNavState();
           this.observePageUrl(curPg, curSess.url, curSess.title);
@@ -6803,39 +6812,42 @@ export class AiBrowserEngine {
               });
             });
       const filePath = join(dir, begun.guid);
-      return {
-        url: () => begun.url,
-        suggestedFilename: () => begun.suggestedFilename,
-        path: async () => {
-          await settled();
-          return stateOf() === "completed" ? filePath : null;
+      return tagFrozenVmHandle(
+        {
+          url: () => begun.url,
+          suggestedFilename: () => begun.suggestedFilename,
+          path: async () => {
+            await settled();
+            return stateOf() === "completed" ? filePath : null;
+          },
+          failure: async () => {
+            await settled();
+            return stateOf() === "completed" ? null : stateOf();
+          },
+          saveAs: async (dest: string) => {
+            requireAbsolute(dest, "download.saveAs()");
+            await settled();
+            if (stateOf() !== "completed") throw makeEngineError("DOWNLOAD_FAILED", `下载未完成：${stateOf()}`);
+            mkdirSync(dirname(dest), { recursive: true });
+            copyFileSync(filePath, dest);
+            return dest;
+          },
+          cancel: async () => {
+            if (stateOf() !== "inProgress") return;
+            await sp.pool
+              .browserCdp("Browser.cancelDownload", {
+                guid: begun.guid,
+                ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+              })
+              .catch(() => {});
+          },
+          delete: async () => {
+            await settled().catch(() => {});
+            rmSync(filePath, { force: true });
+          },
         },
-        failure: async () => {
-          await settled();
-          return stateOf() === "completed" ? null : stateOf();
-        },
-        saveAs: async (dest: string) => {
-          requireAbsolute(dest, "download.saveAs()");
-          await settled();
-          if (stateOf() !== "completed") throw makeEngineError("DOWNLOAD_FAILED", `下载未完成：${stateOf()}`);
-          mkdirSync(dirname(dest), { recursive: true });
-          copyFileSync(filePath, dest);
-          return dest;
-        },
-        cancel: async () => {
-          if (stateOf() !== "inProgress") return;
-          await sp.pool
-            .browserCdp("Browser.cancelDownload", {
-              guid: begun.guid,
-              ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
-            })
-            .catch(() => {});
-        },
-        delete: async () => {
-          await settled().catch(() => {});
-          rmSync(filePath, { force: true });
-        },
-      };
+        "download",
+      );
     };
 
     const makePageHandle = (spaceId: string, pageLabel: string) => {
@@ -6927,12 +6939,13 @@ export class AiBrowserEngine {
       const pickScrollOpts = (opts?: ScrollOptions) => opts?.snapshotAfter === true
         ? { ...pickSnapshotOpts(opts), snapshotAfter: true } : {};
 
-      return {
-        label: pageLabel,
-        spaceId,
-        get targetId() {
-          return getSess()?.targetId ?? "";
-        },
+      return tagFrozenVmHandle(
+        {
+          label: pageLabel,
+          spaceId,
+          get targetId() {
+            return getSess()?.targetId ?? "";
+          },
         url: async () => {
           const s = getSess();
           if (s) await s.refreshNavState();
@@ -7306,18 +7319,21 @@ export class AiBrowserEngine {
           } finally {
             restore();
           }
-          return {
-            isMultiple: () => opened.mode === "selectMultiple",
-            setFiles: async (files: string | string[]) => {
-              const list = (Array.isArray(files) ? files : [files]).map((f) => requireAbsolute(f, "fileChooser.setFiles()"));
-              for (const f of list) if (!existsSync(f)) throw makeEngineError("not_found", `文件不存在：${f}`);
-              if (list.length > 1 && opened.mode !== "selectMultiple") throw makeEngineError("bad_request", "这个文件框只接受一个文件");
-              await guardedSession(spaceId, pageLabel, (s) => s.rawCdp("DOM.setFileInputFiles", { files: list, backendNodeId: opened.backendNodeId }));
-              await delay(60);
-              const dialog = getSess()?.getDialog() ?? null;
-              return { ok: true, files: list, ...(dialog ? { dialog } : {}) };
+          return tagFrozenVmHandle(
+            {
+              isMultiple: () => opened.mode === "selectMultiple",
+              setFiles: async (files: string | string[]) => {
+                const list = (Array.isArray(files) ? files : [files]).map((f) => requireAbsolute(f, "fileChooser.setFiles()"));
+                for (const f of list) if (!existsSync(f)) throw makeEngineError("not_found", `文件不存在：${f}`);
+                if (list.length > 1 && opened.mode !== "selectMultiple") throw makeEngineError("bad_request", "这个文件框只接受一个文件");
+                await guardedSession(spaceId, pageLabel, (s) => s.rawCdp("DOM.setFileInputFiles", { files: list, backendNodeId: opened.backendNodeId }));
+                await delay(60);
+                const dialog = getSess()?.getDialog() ?? null;
+                return { ok: true, files: list, ...(dialog ? { dialog } : {}) };
+              },
             },
-          };
+            "fileChooser",
+          );
         },
         press: async (targetOrKey: string, maybeKey?: string) =>
           maybeKey !== undefined
@@ -7357,15 +7373,12 @@ export class AiBrowserEngine {
           return r.response;
         },
         waitForFunction: async (
-          fnOrExpr: string | ((arg?: unknown) => unknown),
+          fnOrExpr: ScriptFnOrExpr,
           argOrOpts?: unknown,
           maybeOpts?: { timeout?: number; polling?: number | "raf" },
         ) => {
           const { arg, opts } = resolveWaitForFunctionArgs(argOrOpts, maybeOpts);
-          const expression =
-            typeof fnOrExpr === "function"
-              ? `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`
-              : fnOrExpr;
+          const expression = serializeScriptFnOrExpr(fnOrExpr, arg);
           const pollingMs = typeof opts?.polling === "number" && Number.isFinite(opts.polling) ? opts.polling : undefined;
           const result = await actOn("wait", {
             waitKind: "function",
@@ -7423,11 +7436,8 @@ export class AiBrowserEngine {
           const r = await actOn("verify", { expect });
           return r.verified;
         },
-        evaluate: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) => {
-          const expression =
-            typeof fnOrExpr === "function"
-              ? `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`
-              : fnOrExpr;
+        evaluate: async (fnOrExpr: ScriptFnOrExpr, arg?: unknown) => {
+          const expression = serializeScriptFnOrExpr(fnOrExpr, arg);
           const r = await actOn("eval", { expression });
           if (!r.ok) {
             throw makeEngineError(r.code || "EVAL_FAILED", r.note || r.code || "页面脚本执行被拒绝");
@@ -7510,7 +7520,7 @@ export class AiBrowserEngine {
         dismissDialog: async () => actOn("dialog", { accept: false }),
         setInputFiles: async (target: string, files: string[]) => actOn("upload", { target, files }),
         close: async () => actOn("tabs", { tabAction: "close", page: pageLabel }),
-        mouse: {
+        mouse: Object.freeze({
           click: async (x: number, y: number, opts?: { label?: string }) => {
             setPos(x, y);
             return actOn("click", { x, y, ...(opts?.label ? { label: opts.label } : {}) });
@@ -7535,8 +7545,8 @@ export class AiBrowserEngine {
             setPos(toX, toY);
             return actOn("drag", { x, y, toX, toY });
           },
-        },
-        keyboard: {
+        }),
+        keyboard: Object.freeze({
           press: async (key: string) => actOn("press", { key }),
           down: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("down", key)),
           up: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("up", key)),
@@ -7562,8 +7572,8 @@ export class AiBrowserEngine {
             });
             return { ok: true, handledByPage: handled };
           },
-        },
-        network: {
+        }),
+        network: Object.freeze({
           list: async (opts?: {
             filter?: string;
             resourceTypes?: string[];
@@ -7637,8 +7647,11 @@ export class AiBrowserEngine {
           clear: async () => {
             await actOn("net_clear");
           },
+        }),
         },
-      };
+        "page",
+        { label: pageLabel },
+      );
     };
 
     const bindScriptSpace = (sp: ManagedSpace) => {
@@ -7653,35 +7666,36 @@ export class AiBrowserEngine {
       bindScriptSpace(sp);
       lastSpaceId = sp.id;
       touchedSpaceIds.add(sp.id);
-      return {
-        spaceId: sp.id,
-        name: sp.name,
-        get ownership() {
-          return sp.ownership;
-        },
-        page: (label = "p1") => makePageHandle(sp.id, label),
-        pages: async () => sp.pages.map((p) => makePageHandle(sp.id, p.label)),
-        tabs: async () =>
-          this.summarizeSpace(sp, false).pages.map((t) => {
-            const tabEntry = {
-              ...t,
-              page: t.label,
-              openedBy: sp.pages.find((p) => p.label === t.label)?.openedBy ?? "user",
-            };
-            // Non-enumerable `evaluate` compatibility wrapper: keeps JSON serialization & deepEqual
-            // identical while preventing `p.evaluate is not a function` when scripts iterate `tabs()`.
-            Object.defineProperty(tabEntry, "evaluate", {
-              enumerable: false,
-              configurable: false,
-              writable: false,
-              value: (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
-                makePageHandle(sp.id, t.label).evaluate(fnOrExpr, arg),
-            });
-            return tabEntry;
-          }),
-        /** Compatibility wrapper delegating `space.evaluate(...)` to the space's active page (lease-checked). */
-        evaluate: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
-          makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1").evaluate(fnOrExpr, arg),
+      return tagFrozenVmHandle(
+        {
+          spaceId: sp.id,
+          name: sp.name,
+          get ownership() {
+            return sp.ownership;
+          },
+          page: (label = "p1") => makePageHandle(sp.id, label),
+          pages: async () => sp.pages.map((p) => makePageHandle(sp.id, p.label)),
+          tabs: async () =>
+            this.summarizeSpace(sp, false).pages.map((t) => {
+              const tabEntry = {
+                ...t,
+                page: t.label,
+                openedBy: sp.pages.find((p) => p.label === t.label)?.openedBy ?? "user",
+              };
+              // Non-enumerable `evaluate` compatibility wrapper: keeps JSON serialization & deepEqual
+              // identical while preventing `p.evaluate is not a function` when scripts iterate `tabs()`.
+              Object.defineProperty(tabEntry, "evaluate", {
+                enumerable: false,
+                configurable: false,
+                writable: false,
+                value: (fnOrExpr: ScriptFnOrExpr, arg?: unknown) =>
+                  makePageHandle(sp.id, t.label).evaluate(fnOrExpr, arg),
+              });
+              return tagFrozenVmHandle(tabEntry, "tab", { ...tabEntry });
+            }),
+          /** Compatibility wrapper delegating `space.evaluate(...)` to the space's active page (lease-checked). */
+          evaluate: async (fnOrExpr: ScriptFnOrExpr, arg?: unknown) =>
+            makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1").evaluate(fnOrExpr, arg),
         /** The tab the user last focused in this space (adopt-free: every tab here is already labelled). */
         userPage: () => makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1"),
         /**
@@ -7793,7 +7807,10 @@ export class AiBrowserEngine {
           if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
           return curSp.pool.browserCdp(method, cdpParams);
         },
-      };
+        },
+        "space",
+        { spaceId: sp.id, name: sp.name },
+      );
     };
 
     const assertSpaceProfileCompatible = (sp: ManagedSpace): void => {
@@ -7859,7 +7876,11 @@ export class AiBrowserEngine {
           await this.ensurePage(sp, "p1", "about:blank", "agent");
         } catch (err) {
           if (isNewSpace && sp.pages.length === 0) {
-            if (sp.browserContextId) void sp.pool.disposeBrowserContext(sp.browserContextId);
+            if (sp.browserContextId) {
+              sp.pool.clearCookieDigestScope?.(sp.browserContextId);
+              void sp.pool.disposeBrowserContext(sp.browserContextId);
+            }
+            sp.pool.clearCookieDigestScope?.(`ephemeral:${sp.id}`);
             this.spaces.delete(sp.id);
             this.recentPopupsBySpace.delete(sp.id);
             this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -7958,165 +7979,150 @@ export class AiBrowserEngine {
       }
       return cachedDefaultPage;
     };
-    const defaultPageAlias = Object.freeze({
-      get spaceId(): string | undefined {
-        return lastSpaceId ?? params.spaceId?.trim() ?? undefined;
-      },
-      url: async () => (await resolveDefaultPage()).url(),
-      title: async () => (await resolveDefaultPage()).title(),
-      info: async () => (await resolveDefaultPage()).info(),
-      goto: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).goto(url, opts),
-      reload: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).reload(opts),
-      goBack: async () => (await resolveDefaultPage()).goBack(),
-      goForward: async () => (await resolveDefaultPage()).goForward(),
-      snapshot: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshot(opts),
-      snapshotFull: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshotFull(opts),
-      describe: async (target: string) => (await resolveDefaultPage()).describe(target),
-      text: async (selector?: string, opts?: { maxChars?: number }) => (await resolveDefaultPage()).text(selector, opts),
-      links: async (opts?: { root?: string; limit?: number; includeHash?: boolean }) =>
-        (await resolveDefaultPage()).links(opts),
-      forms: async (opts?: { root?: string; limit?: number }) => (await resolveDefaultPage()).forms(opts),
-      timeline: async (opts?: { limit?: number }) => (await resolveDefaultPage()).timeline(opts),
-      screenshot: async (opts?: { path?: string; fullPage?: boolean; format?: "png" | "jpeg"; quality?: number }) =>
-        (await resolveDefaultPage()).screenshot(opts),
-      click: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).click(target, opts),
-      dblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).dblclick(target, opts),
-      hover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).hover(target, opts),
-      fill: async (target: string, value: string) => (await resolveDefaultPage()).fill(target, value),
-      type: async (target: string, text: string) => (await resolveDefaultPage()).type(target, text),
-      press: async (targetOrKey: string, maybeKey?: string) => (await resolveDefaultPage()).press(targetOrKey, maybeKey),
-      focus: async (target: string) => (await resolveDefaultPage()).focus(target),
-      selectOption: async (target: string, val: unknown) =>
-        (await resolveDefaultPage()).selectOption(target, val as never),
-      dragAndDrop: async (source: string, target: string, opts?: { label?: string }) =>
-        (await resolveDefaultPage()).dragAndDrop(source, target, opts),
-      setInputFiles: async (target: string, files: string[]) => (await resolveDefaultPage()).setInputFiles(target, files),
-      tryClick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryClick(target, opts),
-      tryDblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryDblclick(target, opts),
-      tryHover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryHover(target, opts),
-      tryFill: async (target: string, value: string) => (await resolveDefaultPage()).tryFill(target, value),
-      tryType: async (target: string, text: string) => (await resolveDefaultPage()).tryType(target, text),
-      trySelectOption: async (target: string, val: unknown) =>
-        (await resolveDefaultPage()).trySelectOption(target, val as never),
-      scroll: async (deltaY?: number, deltaX?: number, opts?: ScrollOptions) =>
-        (await resolveDefaultPage()).scroll(deltaY, deltaX, opts),
-      waitForURL: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForURL(url, opts),
-      waitForSelector: async (
-        target: string,
-        opts?: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" },
-      ) => (await resolveDefaultPage()).waitForSelector(target, opts),
-      waitForResponse: async (
-        filter: string,
-        opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean },
-      ) => (await resolveDefaultPage()).waitForResponse(filter, opts),
-      waitForFunction: async (
-        fnOrExpr: string | ((arg?: unknown) => unknown),
-        argOrOpts?: unknown,
-        maybeOpts?: { timeout?: number; polling?: number | "raf" },
-      ) => (await resolveDefaultPage()).waitForFunction(fnOrExpr, argOrOpts, maybeOpts),
-      waitForLoadState: async (state?: BrowserLoadState, opts?: { timeout?: number }) =>
-        (await resolveDefaultPage()).waitForLoadState(state, opts),
-      waitForTimeout: async (ms: number) => (await resolveDefaultPage()).waitForTimeout(ms),
-      waitForEvent: async (
-        event: "popup" | "dialog" | "download" | "console" | "pageerror",
-        opts?: { timeout?: number },
-      ) => (await resolveDefaultPage()).waitForEvent(event, opts),
-      waitForFileChooser: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForFileChooser(opts),
-      waitForHuman: async (opts?: { selector?: string; timeout?: number }) =>
-        (await resolveDefaultPage()).waitForHuman(opts),
-      verify: async (expect: NonNullable<RpcMethods["browser.act"]["params"]["expect"]>) =>
-        (await resolveDefaultPage()).verify(expect),
-      evaluate: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
-        (await resolveDefaultPage()).evaluate(fnOrExpr, arg),
-      fetch: async (url: string, opts?: Parameters<ReturnType<typeof makePageHandle>["fetch"]>[1]) =>
-        (await resolveDefaultPage()).fetch(url, opts),
-      cdp: async (cdpMethod: string, cdpParams: Record<string, unknown> = {}) =>
-        (await resolveDefaultPage()).cdp(cdpMethod, cdpParams),
-      acceptDialog: async (promptText?: string) => (await resolveDefaultPage()).acceptDialog(promptText),
-      dismissDialog: async () => (await resolveDefaultPage()).dismissDialog(),
-      events: async (opts?: { since?: number; kinds?: CdpPageEvent["kind"][]; limit?: number }) =>
-        (await resolveDefaultPage()).events(opts),
-      console: async (opts?: { since?: number; limit?: number }) => (await resolveDefaultPage()).console(opts),
-      close: async () => (await resolveDefaultPage()).close(),
-      mouse: Object.freeze({
-        click: async (x: number, y: number, opts?: { label?: string }) =>
-          (await resolveDefaultPage()).mouse.click(x, y, opts),
-        move: async (x: number, y: number, opts?: { label?: string }) =>
-          (await resolveDefaultPage()).mouse.move(x, y, opts),
-        down: async (opts?: { button?: "left" | "right" | "middle" }) =>
-          (await resolveDefaultPage()).mouse.down(opts),
-        up: async (opts?: { button?: "left" | "right" | "middle" }) =>
-          (await resolveDefaultPage()).mouse.up(opts),
-        wheel: async (deltaX: number, deltaY: number, opts?: ScrollOptions & { label?: string }) =>
-          (await resolveDefaultPage()).mouse.wheel(deltaX, deltaY, opts),
-        drag: async (x: number, y: number, toX: number, toY: number) =>
-          (await resolveDefaultPage()).mouse.drag(x, y, toX, toY),
-      }),
-      keyboard: Object.freeze({
-        press: async (key: string) => (await resolveDefaultPage()).keyboard.press(key),
-        down: async (key: string) => (await resolveDefaultPage()).keyboard.down(key),
-        up: async (key: string) => (await resolveDefaultPage()).keyboard.up(key),
-        type: async (text: string) => (await resolveDefaultPage()).keyboard.type(text),
-        insertText: async (text: string) => (await resolveDefaultPage()).keyboard.insertText(text),
-        paste: async (content: string | { text: string; html?: string }) =>
-          (await resolveDefaultPage()).keyboard.paste(content),
-      }),
-      network: Object.freeze({
-        list: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["list"]>[0]) =>
-          (await resolveDefaultPage()).network.list(opts),
-        summary: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["summary"]>[0]) =>
-          (await resolveDefaultPage()).network.summary(opts),
-        body: async (requestId: string, opts?: { maxBytes?: number; saveAs?: string }) =>
-          (await resolveDefaultPage()).network.body(requestId, opts),
-        wait: async (
+    const defaultPageAlias = tagFrozenVmHandle(
+      {
+        get spaceId(): string | undefined {
+          return lastSpaceId ?? params.spaceId?.trim() ?? undefined;
+        },
+        url: async () => (await resolveDefaultPage()).url(),
+        title: async () => (await resolveDefaultPage()).title(),
+        info: async () => (await resolveDefaultPage()).info(),
+        goto: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).goto(url, opts),
+        reload: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).reload(opts),
+        goBack: async () => (await resolveDefaultPage()).goBack(),
+        goForward: async () => (await resolveDefaultPage()).goForward(),
+        snapshot: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshot(opts),
+        snapshotFull: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshotFull(opts),
+        describe: async (target: string) => (await resolveDefaultPage()).describe(target),
+        text: async (selector?: string, opts?: { maxChars?: number }) => (await resolveDefaultPage()).text(selector, opts),
+        links: async (opts?: { root?: string; limit?: number; includeHash?: boolean }) =>
+          (await resolveDefaultPage()).links(opts),
+        forms: async (opts?: { root?: string; limit?: number }) => (await resolveDefaultPage()).forms(opts),
+        timeline: async (opts?: { limit?: number }) => (await resolveDefaultPage()).timeline(opts),
+        screenshot: async (opts?: { path?: string; fullPage?: boolean; format?: "png" | "jpeg"; quality?: number }) =>
+          (await resolveDefaultPage()).screenshot(opts),
+        click: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).click(target, opts),
+        dblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).dblclick(target, opts),
+        hover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).hover(target, opts),
+        fill: async (target: string, value: string) => (await resolveDefaultPage()).fill(target, value),
+        type: async (target: string, text: string) => (await resolveDefaultPage()).type(target, text),
+        press: async (targetOrKey: string, maybeKey?: string) => (await resolveDefaultPage()).press(targetOrKey, maybeKey),
+        focus: async (target: string) => (await resolveDefaultPage()).focus(target),
+        selectOption: async (target: string, val: unknown) =>
+          (await resolveDefaultPage()).selectOption(target, val as never),
+        dragAndDrop: async (source: string, target: string, opts?: { label?: string }) =>
+          (await resolveDefaultPage()).dragAndDrop(source, target, opts),
+        setInputFiles: async (target: string, files: string[]) => (await resolveDefaultPage()).setInputFiles(target, files),
+        tryClick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryClick(target, opts),
+        tryDblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryDblclick(target, opts),
+        tryHover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryHover(target, opts),
+        tryFill: async (target: string, value: string) => (await resolveDefaultPage()).tryFill(target, value),
+        tryType: async (target: string, text: string) => (await resolveDefaultPage()).tryType(target, text),
+        trySelectOption: async (target: string, val: unknown) =>
+          (await resolveDefaultPage()).trySelectOption(target, val as never),
+        scroll: async (deltaY?: number, deltaX?: number, opts?: ScrollOptions) =>
+          (await resolveDefaultPage()).scroll(deltaY, deltaX, opts),
+        waitForURL: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForURL(url, opts),
+        waitForSelector: async (
+          target: string,
+          opts?: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" },
+        ) => (await resolveDefaultPage()).waitForSelector(target, opts),
+        waitForResponse: async (
           filter: string,
           opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean },
-        ) => (await resolveDefaultPage()).network.wait(filter, opts),
-        clear: async () => (await resolveDefaultPage()).network.clear(),
-      }),
-    });
-
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
-      ...args: string[]
-    ) => (...vals: unknown[]) => Promise<unknown>;
+        ) => (await resolveDefaultPage()).waitForResponse(filter, opts),
+        waitForFunction: async (
+          fnOrExpr: ScriptFnOrExpr,
+          argOrOpts?: unknown,
+          maybeOpts?: { timeout?: number; polling?: number | "raf" },
+        ) => (await resolveDefaultPage()).waitForFunction(fnOrExpr, argOrOpts, maybeOpts),
+        waitForLoadState: async (state?: BrowserLoadState, opts?: { timeout?: number }) =>
+          (await resolveDefaultPage()).waitForLoadState(state, opts),
+        waitForTimeout: async (ms: number) => (await resolveDefaultPage()).waitForTimeout(ms),
+        waitForEvent: async (
+          event: "popup" | "dialog" | "download" | "console" | "pageerror",
+          opts?: { timeout?: number },
+        ) => (await resolveDefaultPage()).waitForEvent(event, opts),
+        waitForFileChooser: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForFileChooser(opts),
+        waitForHuman: async (opts?: { selector?: string; timeout?: number }) =>
+          (await resolveDefaultPage()).waitForHuman(opts),
+        verify: async (expect: NonNullable<RpcMethods["browser.act"]["params"]["expect"]>) =>
+          (await resolveDefaultPage()).verify(expect),
+        evaluate: async (fnOrExpr: ScriptFnOrExpr, arg?: unknown) =>
+          (await resolveDefaultPage()).evaluate(fnOrExpr, arg),
+        fetch: async (url: string, opts?: Parameters<ReturnType<typeof makePageHandle>["fetch"]>[1]) =>
+          (await resolveDefaultPage()).fetch(url, opts),
+        cdp: async (cdpMethod: string, cdpParams: Record<string, unknown> = {}) =>
+          (await resolveDefaultPage()).cdp(cdpMethod, cdpParams),
+        acceptDialog: async (promptText?: string) => (await resolveDefaultPage()).acceptDialog(promptText),
+        dismissDialog: async () => (await resolveDefaultPage()).dismissDialog(),
+        events: async (opts?: { since?: number; kinds?: CdpPageEvent["kind"][]; limit?: number }) =>
+          (await resolveDefaultPage()).events(opts),
+        console: async (opts?: { since?: number; limit?: number }) => (await resolveDefaultPage()).console(opts),
+        close: async () => (await resolveDefaultPage()).close(),
+        mouse: Object.freeze({
+          click: async (x: number, y: number, opts?: { label?: string }) =>
+            (await resolveDefaultPage()).mouse.click(x, y, opts),
+          move: async (x: number, y: number, opts?: { label?: string }) =>
+            (await resolveDefaultPage()).mouse.move(x, y, opts),
+          down: async (opts?: { button?: "left" | "right" | "middle" }) =>
+            (await resolveDefaultPage()).mouse.down(opts),
+          up: async (opts?: { button?: "left" | "right" | "middle" }) =>
+            (await resolveDefaultPage()).mouse.up(opts),
+          wheel: async (deltaX: number, deltaY: number, opts?: ScrollOptions & { label?: string }) =>
+            (await resolveDefaultPage()).mouse.wheel(deltaX, deltaY, opts),
+          drag: async (x: number, y: number, toX: number, toY: number) =>
+            (await resolveDefaultPage()).mouse.drag(x, y, toX, toY),
+        }),
+        keyboard: Object.freeze({
+          press: async (key: string) => (await resolveDefaultPage()).keyboard.press(key),
+          down: async (key: string) => (await resolveDefaultPage()).keyboard.down(key),
+          up: async (key: string) => (await resolveDefaultPage()).keyboard.up(key),
+          type: async (text: string) => (await resolveDefaultPage()).keyboard.type(text),
+          insertText: async (text: string) => (await resolveDefaultPage()).keyboard.insertText(text),
+          paste: async (content: string | { text: string; html?: string }) =>
+            (await resolveDefaultPage()).keyboard.paste(content),
+        }),
+        network: Object.freeze({
+          list: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["list"]>[0]) =>
+            (await resolveDefaultPage()).network.list(opts),
+          summary: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["summary"]>[0]) =>
+            (await resolveDefaultPage()).network.summary(opts),
+          body: async (requestId: string, opts?: { maxBytes?: number; saveAs?: string }) =>
+            (await resolveDefaultPage()).network.body(requestId, opts),
+          wait: async (
+            filter: string,
+            opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean },
+          ) => (await resolveDefaultPage()).network.wait(filter, opts),
+          clear: async () => (await resolveDefaultPage()).network.clear(),
+        }),
+      },
+      "page",
+    );
 
     let timedOut = false;
     let scriptFailed = false;
-    let timeoutHandle: NodeJS.Timeout | undefined;
     try {
-      const fn = new AsyncFunction(
-        "taskSpace",
-        "listTaskSpaces",
-        "claimTaskSpace",
-        "takeOverTaskSpace",
-        "console",
-        "help",
-        "page",
-        `{\n${params.script}\n}`,
-      );
       if (params.spaceId?.trim() && scriptAgentKey) bindScriptSpace(this.resolveSpace(params.spaceId));
-      const execPromise = fn(
-        taskSpace,
-        listTaskSpaces,
-        claimTaskSpace,
-        takeOverTaskSpace,
-        fakeConsole,
-        helpOut,
-        defaultPageAlias,
-      );
-      execPromise.catch(() => {});
-      const result = await Promise.race([
-        execPromise,
-        new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            timedOut = true;
-            leaseAborted = true;
-            clearTouchedScriptCursors();
-            reject(new Error(`浏览器脚本执行超时（${timeoutMs}ms）`));
-          }, timeoutMs);
-          timeoutHandle.unref?.();
-        }),
-      ]);
+      const { result, timedOut: vmTimedOut } = await runIsolatedBrowserScript({
+        script: params.script,
+        timeoutMs,
+        globals: {
+          taskSpace,
+          listTaskSpaces,
+          claimTaskSpace,
+          takeOverTaskSpace,
+          console: fakeConsole,
+          help: helpOut,
+          page: defaultPageAlias,
+        },
+        onTimeout: () => {
+          timedOut = true;
+          leaseAborted = true;
+          clearTouchedScriptCursors();
+        },
+      });
+      if (vmTimedOut) timedOut = true;
       const sp = lastSpaceId ? this.spaces.get(lastSpaceId) : undefined;
       return {
         ok: true,
@@ -8131,6 +8137,10 @@ export class AiBrowserEngine {
       };
     } catch (err) {
       scriptFailed = true;
+      if ((err as { code?: unknown })?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        timedOut = true;
+        leaseAborted = true;
+      }
       clearTouchedScriptCursors();
       const sp = lastSpaceId ? this.spaces.get(lastSpaceId) : undefined;
       const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : undefined;
@@ -8149,7 +8159,6 @@ export class AiBrowserEngine {
       };
     } finally {
       leaseAborted = true;
-      if (timeoutHandle) clearTimeout(timeoutHandle);
       if (scriptFailed || timedOut) {
         clearTouchedScriptCursors();
       }
@@ -8209,6 +8218,730 @@ export class AiBrowserEngine {
     }
     this.workProfilePools.clear();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Isolated `node:vm` Sandbox Membrane for `browser_run` Scripts (Zero Host Escape)
+// ---------------------------------------------------------------------------
+
+const VM_HANDLE_META = Symbol("hpVmHandleMeta");
+const VM_FN_SOURCE_KEY = "__hpVmFnSource";
+const VM_UNDEF_KEY = "__hpVmUndef";
+/** Maximum object nesting depth when marshaling values across the `browser_run` VM boundary. */
+const VM_MARSHAL_MAX_DEPTH = 64;
+/** Maximum concurrent `setTimeout` timers permitted per single `browser_run` sandbox invocation. */
+const VM_SANDBOX_MAX_TIMERS = 256;
+
+type VmHandleKind = "space" | "page" | "tab" | "fileChooser" | "download";
+
+interface VmHandleMeta {
+  kind: VmHandleKind;
+  staticProps?: Record<string, unknown>;
+}
+
+type ScriptFnOrExpr = string | ((arg?: unknown) => unknown) | { [VM_FN_SOURCE_KEY]?: string };
+
+function serializeScriptFnOrExpr(fnOrExpr: ScriptFnOrExpr, arg: unknown): string {
+  if (typeof fnOrExpr === "function") {
+    return `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`;
+  }
+  if (
+    fnOrExpr &&
+    typeof fnOrExpr === "object" &&
+    typeof (fnOrExpr as Record<string, unknown>)[VM_FN_SOURCE_KEY] === "string"
+  ) {
+    return `(${(fnOrExpr as Record<string, string>)[VM_FN_SOURCE_KEY]})(${JSON.stringify(arg)})`;
+  }
+  return String(fnOrExpr);
+}
+
+function tagFrozenVmHandle<T extends object>(
+  target: T,
+  kind: VmHandleKind,
+  staticProps?: Record<string, unknown>,
+): Readonly<T> {
+  Object.defineProperty(target, VM_HANDLE_META, {
+    value: { kind, ...(staticProps ? { staticProps } : {}) } satisfies VmHandleMeta,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return Object.freeze(target);
+}
+
+function serializeHostErrorForVm(err: unknown): Record<string, unknown> {
+  if (err && typeof err === "object") {
+    const e = err as Record<string, unknown>;
+    return {
+      name: typeof e.name === "string" && e.name ? e.name : "Error",
+      message: typeof e.message === "string" ? e.message : String(err),
+      ...(typeof e.code === "string" ? { code: e.code } : {}),
+      ...(typeof e.op === "string" ? { op: e.op } : {}),
+      ...(typeof e.target === "string" ? { target: e.target } : {}),
+      ...(typeof e.pageEpoch === "number" ? { pageEpoch: e.pageEpoch } : {}),
+      ...(Array.isArray(e.candidates) ? { candidates: e.candidates } : {}),
+      ...(typeof e.nonRetryable === "boolean" ? { nonRetryable: e.nonRetryable } : {}),
+    };
+  }
+  return { name: "Error", message: String(err) };
+}
+
+function decodeVmValueToHost(value: unknown, depth = 0): unknown {
+  if (depth > VM_MARSHAL_MAX_DEPTH || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeVmValueToHost(item, depth + 1));
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec[VM_UNDEF_KEY] === true && Object.keys(rec).length === 1) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = decodeVmValueToHost(v, depth + 1);
+  }
+  return out;
+}
+
+const VM_BOOTSTRAP_SCRIPT = new vm.Script(
+  `(function () {
+    "use strict";
+    const bridge = globalThis.__hpVmBoot;
+    delete globalThis.__hpVmBoot;
+    const UNDEF_KEY = ${JSON.stringify(VM_UNDEF_KEY)};
+    const FN_KEY = ${JSON.stringify(VM_FN_SOURCE_KEY)};
+    const MAX_DEPTH = ${VM_MARSHAL_MAX_DEPTH};
+
+    const makeVmError = (payload) => {
+      const msg = payload && typeof payload.message === "string" ? payload.message : String(payload || "Error");
+      const err = new Error(msg);
+      if (payload && typeof payload === "object") {
+        if (typeof payload.name === "string" && payload.name) err.name = payload.name;
+        if (typeof payload.code === "string") err.code = payload.code;
+        if (typeof payload.op === "string") err.op = payload.op;
+        if (typeof payload.target === "string") err.target = payload.target;
+        if (typeof payload.pageEpoch === "number") err.pageEpoch = payload.pageEpoch;
+        if (Array.isArray(payload.candidates)) err.candidates = payload.candidates;
+        if (typeof payload.nonRetryable === "boolean") err.nonRetryable = payload.nonRetryable;
+      }
+      return err;
+    };
+
+    const encodeVmError = (err) => {
+      if (err && typeof err === "object") {
+        return {
+          name: typeof err.name === "string" && err.name ? err.name : "Error",
+          message: typeof err.message === "string" ? err.message : String(err),
+          ...(typeof err.code === "string" ? { code: err.code } : {}),
+        };
+      }
+      return { name: "Error", message: String(err) };
+    };
+
+    const vmEncode = (val, depth, seen) => {
+      if (depth > MAX_DEPTH) return "[MaxDepth]";
+      if (val === undefined) return { [UNDEF_KEY]: true };
+      if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+      if (typeof val === "number") return Number.isFinite(val) ? val : String(val);
+      if (typeof val === "bigint") return String(val);
+      if (typeof val === "function") {
+        return { [FN_KEY]: Function.prototype.toString.call(val) };
+      }
+      if (typeof val === "symbol") return String(val);
+      if (val instanceof Date) return val.toISOString();
+      if (val instanceof RegExp) return val.toString();
+      if (val instanceof Error) return encodeVmError(val);
+      if (typeof val === "object") {
+        if (seen.has(val)) return "[Circular]";
+        seen.add(val);
+        try {
+          if (Array.isArray(val)) {
+            const arr = new Array(val.length);
+            for (let i = 0; i < val.length; i += 1) {
+              arr[i] = vmEncode(val[i], depth + 1, seen);
+            }
+            return arr;
+          }
+          const out = {};
+          const keys = Object.keys(val);
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i];
+            const v = val[k];
+            if (v === undefined) continue;
+            out[k] = vmEncode(v, depth + 1, seen);
+          }
+          return out;
+        } finally {
+          seen.delete(val);
+        }
+      }
+      return String(val);
+    };
+
+    const vmEncodeArgs = (argsLike) => {
+      const seen = new Set();
+      const out = new Array(argsLike.length);
+      for (let i = 0; i < argsLike.length; i += 1) {
+        out[i] = vmEncode(argsLike[i], 0, seen);
+      }
+      return JSON.stringify(out);
+    };
+
+    const vmInvokeSync = (handleId, path, argsLike) => {
+      const raw = bridge.invokeSync(handleId, path, vmEncodeArgs(argsLike));
+      const parsed = JSON.parse(raw);
+      if (!parsed.ok) throw makeVmError(parsed.error);
+      return vmRevive(parsed.value);
+    };
+
+    const vmReadProp = (handleId, prop) => {
+      const raw = bridge.readProp(handleId, prop);
+      const parsed = JSON.parse(raw);
+      if (!parsed.ok) throw makeVmError(parsed.error);
+      return vmRevive(parsed.value);
+    };
+
+    const vmInvokeAsync = (handleId, path, argsLike) => {
+      const argsJson = vmEncodeArgs(argsLike);
+      return new Promise((resolve, reject) => {
+        bridge.invokeAsync(
+          handleId,
+          path,
+          argsJson,
+          (resRaw) => {
+            try {
+              resolve(vmRevive(JSON.parse(resRaw)));
+            } catch (e) {
+              reject(e);
+            }
+          },
+          (errRaw) => {
+            try {
+              reject(makeVmError(JSON.parse(errRaw)));
+            } catch (e) {
+              reject(makeVmError({ message: String(errRaw) }));
+            }
+          },
+        );
+      });
+    };
+
+    const asyncMethod = (handleId, path) =>
+      async function () {
+        return vmInvokeAsync(handleId, path, arguments);
+      };
+
+    const syncMethod = (handleId, path) =>
+      function () {
+        return vmInvokeSync(handleId, path, arguments);
+      };
+
+    const buildPageHandle = (id, staticProps) => {
+      const mouse = Object.freeze(
+        Object.assign(Object.create(null), {
+          click: asyncMethod(id, "mouse.click"),
+          move: asyncMethod(id, "mouse.move"),
+          down: asyncMethod(id, "mouse.down"),
+          up: asyncMethod(id, "mouse.up"),
+          wheel: asyncMethod(id, "mouse.wheel"),
+          drag: asyncMethod(id, "mouse.drag"),
+        }),
+      );
+      const keyboard = Object.freeze(
+        Object.assign(Object.create(null), {
+          press: asyncMethod(id, "keyboard.press"),
+          down: asyncMethod(id, "keyboard.down"),
+          up: asyncMethod(id, "keyboard.up"),
+          type: asyncMethod(id, "keyboard.type"),
+          insertText: asyncMethod(id, "keyboard.insertText"),
+          paste: asyncMethod(id, "keyboard.paste"),
+        }),
+      );
+      const network = Object.freeze(
+        Object.assign(Object.create(null), {
+          list: asyncMethod(id, "network.list"),
+          summary: asyncMethod(id, "network.summary"),
+          body: asyncMethod(id, "network.body"),
+          wait: asyncMethod(id, "network.wait"),
+          clear: asyncMethod(id, "network.clear"),
+        }),
+      );
+      const handle = Object.create(null);
+      if (staticProps && typeof staticProps.label === "string") {
+        Object.defineProperty(handle, "label", { value: staticProps.label, enumerable: true });
+        Object.defineProperty(handle, "targetId", {
+          enumerable: true,
+          get() {
+            return vmReadProp(id, "targetId");
+          },
+        });
+      }
+      Object.defineProperty(handle, "spaceId", {
+        enumerable: true,
+        get() {
+          return vmReadProp(id, "spaceId");
+        },
+      });
+      const methods = [
+        "url", "title", "info", "goto", "reload", "goBack", "goForward",
+        "snapshot", "snapshotFull", "describe", "text", "links", "forms", "timeline", "screenshot",
+        "click", "tryClick", "dblclick", "tryDblclick", "hover", "tryHover",
+        "fill", "tryFill", "type", "tryType", "selectOption", "trySelectOption",
+        "focus", "dragAndDrop", "setInputFiles", "press", "scroll",
+        "waitForURL", "waitForSelector", "waitForResponse", "waitForFunction",
+        "waitForLoadState", "waitForTimeout", "waitForEvent", "waitForFileChooser", "waitForHuman",
+        "verify", "evaluate", "fetch", "cdp", "acceptDialog", "dismissDialog",
+        "events", "console", "close",
+      ];
+      for (let i = 0; i < methods.length; i += 1) {
+        const m = methods[i];
+        handle[m] = asyncMethod(id, m);
+      }
+      handle.mouse = mouse;
+      handle.keyboard = keyboard;
+      handle.network = network;
+      return Object.freeze(handle);
+    };
+
+    const buildSpaceHandle = (id, staticProps) => {
+      const handle = Object.create(null);
+      if (staticProps) {
+        if (typeof staticProps.spaceId === "string") handle.spaceId = staticProps.spaceId;
+        if (typeof staticProps.name === "string") handle.name = staticProps.name;
+      }
+      Object.defineProperty(handle, "ownership", {
+        enumerable: true,
+        get() {
+          return vmReadProp(id, "ownership");
+        },
+      });
+      Object.defineProperty(handle, "authState", {
+        enumerable: true,
+        get() {
+          return vmReadProp(id, "authState");
+        },
+      });
+      handle.page = syncMethod(id, "page");
+      handle.userPage = syncMethod(id, "userPage");
+      const methods = [
+        "pages", "tabs", "evaluate", "adopt", "release",
+        "waitForControl", "newPage", "handOff", "timeline", "finish", "cdp",
+      ];
+      for (let i = 0; i < methods.length; i += 1) {
+        const m = methods[i];
+        handle[m] = asyncMethod(id, m);
+      }
+      return Object.freeze(handle);
+    };
+
+    const buildTabHandle = (id, staticProps) => {
+      const entry = Object.assign({}, staticProps || {});
+      Object.defineProperty(entry, "evaluate", {
+        enumerable: false,
+        configurable: false,
+        writable: false,
+        value: asyncMethod(id, "evaluate"),
+      });
+      return Object.freeze(entry);
+    };
+
+    const buildFileChooserHandle = (id) =>
+      Object.freeze(
+        Object.assign(Object.create(null), {
+          isMultiple: syncMethod(id, "isMultiple"),
+          setFiles: asyncMethod(id, "setFiles"),
+        }),
+      );
+
+    const buildDownloadHandle = (id) =>
+      Object.freeze(
+        Object.assign(Object.create(null), {
+          url: syncMethod(id, "url"),
+          suggestedFilename: syncMethod(id, "suggestedFilename"),
+          path: asyncMethod(id, "path"),
+          failure: asyncMethod(id, "failure"),
+          saveAs: asyncMethod(id, "saveAs"),
+          cancel: asyncMethod(id, "cancel"),
+          delete: asyncMethod(id, "delete"),
+        }),
+      );
+
+    const vmRevive = (val) => {
+      if (val === null || typeof val !== "object") return val;
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i += 1) val[i] = vmRevive(val[i]);
+        return val;
+      }
+      if (val[UNDEF_KEY] === true && Object.keys(val).length === 1) return undefined;
+      if (typeof val.__hpVmHandleId === "number" && typeof val.__hpVmHandleKind === "string") {
+        const id = val.__hpVmHandleId;
+        const kind = val.__hpVmHandleKind;
+        const props = val.__hpVmStaticProps;
+        if (kind === "page") return buildPageHandle(id, props);
+        if (kind === "space") return buildSpaceHandle(id, props);
+        if (kind === "tab") return buildTabHandle(id, props);
+        if (kind === "fileChooser") return buildFileChooserHandle(id);
+        if (kind === "download") return buildDownloadHandle(id);
+      }
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        val[k] = vmRevive(val[k]);
+      }
+      return val;
+    };
+
+    const timers = new Map();
+    let nextTimerId = 1;
+    const setTimeoutVm = function setTimeout(fn, ms) {
+      if (typeof fn !== "function") {
+        throw new TypeError("setTimeout callback must be a function");
+      }
+      const extraArgs = Array.prototype.slice.call(arguments, 2);
+      const id = nextTimerId++;
+      timers.set(id, function () {
+        fn.apply(undefined, extraArgs);
+      });
+      const delay = Number(ms);
+      bridge.scheduleTimer(id, Number.isFinite(delay) && delay > 0 ? delay : 0, function () {
+        const cb = timers.get(id);
+        if (!cb) return;
+        timers.delete(id);
+        cb();
+      });
+      return id;
+    };
+    const clearTimeoutVm = function clearTimeout(id) {
+      timers.delete(id);
+      bridge.cancelTimer(Number(id));
+    };
+    const queueMicrotaskVm = function queueMicrotask(fn) {
+      if (typeof fn !== "function") {
+        throw new TypeError("queueMicrotask callback must be a function");
+      }
+      Promise.resolve().then(fn);
+    };
+
+    const consoleVm = Object.freeze(
+      Object.assign(Object.create(null), {
+        log: syncMethod(0, "console.log"),
+        info: syncMethod(0, "console.info"),
+        warn: syncMethod(0, "console.warn"),
+        error: syncMethod(0, "console.error"),
+      }),
+    );
+
+    const defGlobal = (name, value) => {
+      Object.defineProperty(globalThis, name, {
+        value,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    };
+
+    defGlobal("taskSpace", asyncMethod(0, "taskSpace"));
+    defGlobal("listTaskSpaces", asyncMethod(0, "listTaskSpaces"));
+    defGlobal("claimTaskSpace", asyncMethod(0, "claimTaskSpace"));
+    defGlobal("takeOverTaskSpace", asyncMethod(0, "takeOverTaskSpace"));
+    defGlobal("help", syncMethod(0, "help"));
+    defGlobal("console", consoleVm);
+    defGlobal("page", buildPageHandle(1, undefined));
+    defGlobal("setTimeout", setTimeoutVm);
+    defGlobal("clearTimeout", clearTimeoutVm);
+    defGlobal("queueMicrotask", queueMicrotaskVm);
+
+    return function attachUserPromise(userPromise) {
+      Promise.resolve(userPromise).then(
+        (val) => {
+          const seen = new Set();
+          bridge.finishRun(
+            true,
+            JSON.stringify({
+              hasResult: val !== undefined,
+              value: val !== undefined ? vmEncode(val, 0, seen) : null,
+            }),
+          );
+        },
+        (err) => {
+          bridge.finishRun(false, JSON.stringify(encodeVmError(err)));
+        },
+      );
+    };
+  })()`,
+  { filename: "browser-run-bootstrap.js" },
+);
+
+async function runIsolatedBrowserScript(opts: {
+  script: string;
+  timeoutMs: number;
+  globals: {
+    taskSpace: (nameOrId?: string) => Promise<unknown>;
+    listTaskSpaces: () => Promise<unknown>;
+    claimTaskSpace: (id: string) => Promise<unknown>;
+    takeOverTaskSpace: (id: string) => Promise<unknown>;
+    console: {
+      log: (...args: unknown[]) => void;
+      info: (...args: unknown[]) => void;
+      warn: (...args: unknown[]) => void;
+      error: (...args: unknown[]) => void;
+    };
+    help: (topic?: string) => void;
+    page: Readonly<object>;
+  };
+  onTimeout: () => void;
+}): Promise<{ result: unknown; timedOut: boolean }> {
+  const handles = new Map<number, unknown>();
+  handles.set(0, opts.globals);
+  handles.set(1, opts.globals.page);
+  let nextHandleId = 2;
+
+  const registerHandle = (obj: unknown): number => {
+    const id = nextHandleId++;
+    handles.set(id, obj);
+    return id;
+  };
+
+  const encodeHostValue = (value: unknown, depth = 0, seen = new Set<unknown>()): unknown => {
+    if (depth > VM_MARSHAL_MAX_DEPTH) return "[MaxDepth]";
+    if (value === undefined) return { [VM_UNDEF_KEY]: true };
+    if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+      return value;
+    }
+    if (typeof value === "bigint") return String(value);
+    if (typeof value === "object") {
+      const meta = (value as Record<symbol, VmHandleMeta | undefined>)[VM_HANDLE_META];
+      if (meta) {
+        const handleId = registerHandle(value);
+        return {
+          __hpVmHandleId: handleId,
+          __hpVmHandleKind: meta.kind,
+          ...(meta.staticProps ? { __hpVmStaticProps: encodeHostValue(meta.staticProps, depth + 1, seen) } : {}),
+        };
+      }
+      if (seen.has(value)) return "[Circular]";
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          return value.map((item) => encodeHostValue(item, depth + 1, seen));
+        }
+        if (value instanceof Date) return value.toISOString();
+        if (value instanceof Error) return serializeHostErrorForVm(value);
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          if (v === undefined) continue;
+          out[k] = encodeHostValue(v, depth + 1, seen);
+        }
+        return out;
+      } finally {
+        seen.delete(value);
+      }
+    }
+    return undefined;
+  };
+
+  const resolveHandleMethod = (
+    handleId: number,
+    path: string,
+  ): { receiver: unknown; fn: (...args: unknown[]) => unknown } => {
+    const root = handles.get(handleId);
+    if (!root || typeof root !== "object") {
+      throw makeEngineError("SANDBOX_INVALID_HANDLE", `无效的沙箱句柄 #${handleId}`);
+    }
+    const parts = path.split(".");
+    let cur: unknown = root;
+    let receiver: unknown = root;
+    for (const part of parts) {
+      if (cur === null || (typeof cur !== "object" && typeof cur !== "function")) {
+        throw makeEngineError("SANDBOX_INVALID_METHOD", `句柄方法不存在：${path}`);
+      }
+      receiver = cur;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    if (typeof cur !== "function") {
+      throw makeEngineError("SANDBOX_INVALID_METHOD", `句柄成员不可调用：${path}`);
+    }
+    return { receiver, fn: cur as (...args: unknown[]) => unknown };
+  };
+
+  const activeTimers = new Map<number, NodeJS.Timeout>();
+  let disposed = false;
+  let settled = false;
+  let timedOut = false;
+  let timeoutHandle: NodeJS.Timeout | undefined;
+  let resolveRun!: (v: { result: unknown; timedOut: boolean }) => void;
+  let rejectRun!: (e: unknown) => void;
+
+  const runPromise = new Promise<{ result: unknown; timedOut: boolean }>((resolve, reject) => {
+    resolveRun = resolve;
+    rejectRun = reject;
+  });
+
+  const disposeSandbox = () => {
+    disposed = true;
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = undefined;
+    }
+    for (const timer of activeTimers.values()) {
+      clearTimeout(timer);
+    }
+    activeTimers.clear();
+  };
+
+  const hostBridge = {
+    invokeSync(handleId: number, path: string, argsJson: string): string {
+      try {
+        const { receiver, fn } = resolveHandleMethod(handleId, path);
+        const decoded = decodeVmValueToHost(JSON.parse(argsJson));
+        const args = Array.isArray(decoded) ? decoded : [];
+        const res = fn.apply(receiver, args);
+        return JSON.stringify({ ok: true, value: encodeHostValue(res) });
+      } catch (err) {
+        return JSON.stringify({ ok: false, error: serializeHostErrorForVm(err) });
+      }
+    },
+    readProp(handleId: number, prop: string): string {
+      try {
+        const target = handles.get(handleId);
+        if (!target || typeof target !== "object") {
+          throw makeEngineError("SANDBOX_INVALID_HANDLE", `无效的沙箱句柄 #${handleId}`);
+        }
+        const val = (target as Record<string, unknown>)[prop];
+        return JSON.stringify({ ok: true, value: encodeHostValue(val) });
+      } catch (err) {
+        return JSON.stringify({ ok: false, error: serializeHostErrorForVm(err) });
+      }
+    },
+    invokeAsync(
+      handleId: number,
+      path: string,
+      argsJson: string,
+      onResolve: (json: string) => void,
+      onReject: (errJson: string) => void,
+    ): void {
+      let receiver: unknown;
+      let fn: (...args: unknown[]) => unknown;
+      let args: unknown[];
+      try {
+        const resolved = resolveHandleMethod(handleId, path);
+        receiver = resolved.receiver;
+        fn = resolved.fn;
+        const decoded = decodeVmValueToHost(JSON.parse(argsJson));
+        args = Array.isArray(decoded) ? decoded : [];
+      } catch (err) {
+        try {
+          onReject(JSON.stringify(serializeHostErrorForVm(err)));
+        } catch {
+          // sandbox already torn down
+        }
+        return;
+      }
+      Promise.resolve()
+        .then(() => fn.apply(receiver, args))
+        .then(
+          (val) => {
+            if (disposed) return;
+            try {
+              onResolve(JSON.stringify(encodeHostValue(val)));
+            } catch {
+              // sandbox already torn down
+            }
+          },
+          (err) => {
+            if (disposed) return;
+            try {
+              onReject(JSON.stringify(serializeHostErrorForVm(err)));
+            } catch {
+              // sandbox already torn down
+            }
+          },
+        );
+    },
+    scheduleTimer(id: number, delayMs: number, onFire: () => void): void {
+      if (disposed || activeTimers.size >= VM_SANDBOX_MAX_TIMERS) return;
+      const clampedDelay = Math.max(0, Math.min(opts.timeoutMs + 5_000, Math.floor(delayMs)));
+      const handle = setTimeout(() => {
+        activeTimers.delete(id);
+        if (disposed) return;
+        try {
+          onFire();
+        } catch {
+          // isolated timer callback error must never crash host process
+        }
+      }, clampedDelay);
+      handle.unref?.();
+      activeTimers.set(id, handle);
+    },
+    cancelTimer(id: number): void {
+      const handle = activeTimers.get(id);
+      if (handle) {
+        clearTimeout(handle);
+        activeTimers.delete(id);
+      }
+    },
+    finishRun(ok: boolean, payloadJson: string): void {
+      if (settled) return;
+      settled = true;
+      disposeSandbox();
+      try {
+        const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+        if (ok) {
+          const result = parsed.hasResult ? decodeVmValueToHost(parsed.value) : undefined;
+          resolveRun({ result, timedOut });
+        } else {
+          const err = new Error(typeof parsed.message === "string" ? parsed.message : "脚本执行失败");
+          if (typeof parsed.name === "string" && parsed.name) err.name = parsed.name;
+          if (typeof parsed.code === "string") (err as Error & { code?: string }).code = parsed.code;
+          rejectRun(err);
+        }
+      } catch (err) {
+        rejectRun(err);
+      }
+    },
+  };
+
+  const sandbox = Object.create(null) as Record<string, unknown>;
+  sandbox.__hpVmBoot = hostBridge;
+  const ctx = vm.createContext(sandbox, {
+    name: "herdr-pocket-browser-run",
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const attachUserPromise = VM_BOOTSTRAP_SCRIPT.runInContext(ctx) as (p: unknown) => void;
+
+  // Compile user script directly inside an async function body WITHOUT an extra `{ ... }` block
+  // so leading `"use strict";` directive prologues remain active while `const page = ...` cleanly
+  // shadows global `page` defined on the VM global object.
+  const userScript = new vm.Script(`(async function () {\n${opts.script}\n})()`, {
+    filename: "browser-run-script.js",
+  });
+
+  timeoutHandle = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    timedOut = true;
+    opts.onTimeout();
+    disposeSandbox();
+    rejectRun(new Error(`浏览器脚本执行超时（${opts.timeoutMs}ms）`));
+  }, opts.timeoutMs);
+  timeoutHandle.unref?.();
+
+  try {
+    const userPromise = userScript.runInContext(ctx, { timeout: opts.timeoutMs });
+    attachUserPromise(userPromise);
+  } catch (err) {
+    if (!settled) {
+      settled = true;
+      if ((err as { code?: unknown })?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        timedOut = true;
+        opts.onTimeout();
+      }
+      disposeSandbox();
+      rejectRun(err);
+    }
+  }
+
+  return runPromise;
 }
 
 const SCRIPT_HELP: Record<string, string> = {

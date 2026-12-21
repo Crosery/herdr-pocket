@@ -57,9 +57,10 @@ export const WEBRTC_PORTAL_LOW_WATER_BYTES = 32 * 1024;
 const WEBRTC_PORTAL_DRAIN_POLL_MS = 16;
 /** Control-plane RPC methods always prioritized on `hp-fast` so heavy media streams never starve health/quota/session/ACK control traffic. */
 export const WEBRTC_CONTROL_RPC_METHODS = new Set<string>([
+  "host.info",
+  "host.metrics",
+  "host.quotas",
   "host.usage",
-  "host.status",
-  "quotas",
   "session.events",
   "portal.input",
   "terminal.input",
@@ -1238,6 +1239,7 @@ export class WebRtcDirectServer {
     const cleanup = (reason?: string, graceful = false) => {
       if (active.closed) return;
       active.closed = true;
+      active.disposePortalBackpressure?.();
       active.bulkLane?.close();
       this.peers.delete(peerId);
       if (openedEmitted && !closedEmitted && rpcPeer) {
@@ -1564,13 +1566,6 @@ export class WebRtcDirectServer {
       }
     };
     active.disposePortalBackpressure = clearPortalBackpressure;
-    const origCleanup = active.cleanup;
-    if (typeof origCleanup === "function") {
-      active.cleanup = (reason?: string, graceful?: boolean) => {
-        clearPortalBackpressure();
-        origCleanup(reason, graceful);
-      };
-    }
 
     const pickOpen = (...dcs: Array<RTCDataChannel | null>): RTCDataChannel | null => {
       for (const candidate of dcs) {

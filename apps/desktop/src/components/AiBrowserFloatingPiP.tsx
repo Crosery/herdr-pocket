@@ -133,6 +133,7 @@ function readPipLayout(el: HTMLElement, parent: HTMLElement, box: PipBox) {
 
 interface SuppressedScopeEntry {
   id: string;
+  hostId?: string;
   spaceId: string;
   itemAgentKey?: string;
 }
@@ -664,6 +665,19 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const preferred = box.resized ? box : isPortraitCu ? PIP_PORTRAIT : PIP_DEFAULT;
   const reportedDockHeight = collapsed || !anchored ? 0 : dockSize?.height ?? preferred.h;
 
+  const activeSpaceKeys = useMemo(
+    () =>
+      items
+        .map((it) =>
+          makeFloatingDockSpaceKey(
+            it.hostId,
+            it.aiBrowserSpaceId ?? it.computerUse?.sessionId ?? it.id,
+          ),
+        )
+        .filter((k): k is string => Boolean(k)),
+    [items],
+  );
+
   // Temporary occlusion hides the preview, not the handoff. Re-registering an
   // unchanged handoff would reopen a preview the user explicitly tucked away.
   const registeredDock = useRef<string | null>(null);
@@ -688,9 +702,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       expanded: !collapsed,
       urgentHandoff: hasUrgentHandoff,
       paneWidth: dockSize?.paneWidth ?? null,
+      spaceKeys: activeSpaceKeys,
     });
   }, [
     activeItem,
+    activeSpaceKeys,
     collapsed,
     dockAgentKey,
     effectiveModalOpen,
@@ -774,13 +790,14 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     }
     const nextKeys = new Set<string>();
     for (const entry of suppressedByScope) {
-      const sig = `${entry.id}|${entry.itemAgentKey ?? ""}`;
+      const sig = `${entry.hostId ?? ""}:${entry.id}|${entry.itemAgentKey ?? ""}`;
       nextKeys.add(sig);
       if (!lastMismatchKeysRef.current.has(sig)) {
         logPipEvent({
           event: "scope_mismatch",
           portalId: entry.id,
           spaceId: entry.spaceId,
+          ...(entry.hostId ? { hostId: entry.hostId } : {}),
           itemAgentKey: entry.itemAgentKey,
           activeAgentKeys,
           suppressedCount: suppressedByScope.length,
@@ -844,7 +861,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         l.content.spaceId === prev.spaceId,
     );
     const prevCompositeKey = makePortalKey(prev.hostId, prev.portalId);
-    const wasSuppressed = suppressedByScope.some((s) => s.id === prev.portalId);
+    const wasSuppressed = suppressedByScope.some(
+      (s) => s.id === prev.portalId && (!s.hostId || s.hostId === prev.hostId),
+    );
     const liveItem = selectPortalItem(portalStore.get(), prev.hostId, prev.portalId);
     const reason =
       effectiveModalOpen || overlaysOpen > 0
@@ -1352,7 +1371,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                 emitPipAction("tuck", activeItem);
                 triggerAnimatedTuck(() => {
                   setAgentFloatingTucked(dockAgentKey, true);
-                  if (activeSpaceKey) setSpaceFloatingTucked(activeSpaceKey, true);
+                  if (activeSpaceKey) setSpaceFloatingTucked(activeSpaceKey, true, dockAgentKey);
                 });
               }}
             >

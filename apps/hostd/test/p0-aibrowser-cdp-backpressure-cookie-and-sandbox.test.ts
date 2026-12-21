@@ -1,20 +1,26 @@
 /**
  * Permanent Track 5 P0 Regression & High-Stress Suite (Hostd):
  *   1. WebRTC P2P latest-frame-wins backpressure (< 128 KiB budget) under 200-frame
- *      slow-consumer storm + concurrent control RPCs (`host.usage`, `quotas`, `session.events`,
- *      `portal.input`) prioritized on `hp-fast` with zero starvation.
+ *      slow-consumer storm + concurrent canonical protocol control RPCs (`host.info`,
+ *      `host.metrics`, `host.quotas`, `host.usage`, `session.events`, `portal.input`)
+ *      prioritized on `hp-fast` with zero starvation + disconnect cleanup disposing
+ *      pending frames and drain timers.
  *   2. Cookie incremental SHA-256 content-digest diffing: repeated syncs yield
  *      `applied === 0`, `unchanged === N`, `chunks === 0` (0 CDP writes, 0 plaintext cached),
- *      and single-cookie mutation transmits only the changed delta.
+ *      single-cookie mutation transmits only the changed delta, and browser crash/relaunch
+ *      or context disposal clears cached digests so fresh Chromium re-applies all cookies.
  *   3. CDP `Network.getResponseBody` pre-validation fast-fail (< 50ms) for unfinished,
  *      failed, streaming (`text/event-stream` / `WebSocket` / `204`), and evicted requests,
  *      plus bounded timeout (`CDP_NET_BODY_TIMEOUT_MS`).
- *   4. CDP `Runtime.evaluate` bounded concurrency (`CDP_EVAL_MAX_CONCURRENT`), slow-eval
+ *   4. CDP `Runtime.evaluate` bounded concurrency (`CDP_EVAL_MAX_CONCURRENT`), compact
+ *      default timeout (`CDP_EVAL_DEFAULT_TIMEOUT_MS` honored by `op: "eval"`), slow-eval
  *      screencast pause/resume relief, lightweight AX/DOM fallback on eval timeout, and
  *      `BATCH_TOTAL_TIME_BUDGET_MS` guard.
- *   5. `browser_run` sandbox `page` alias & `p.evaluate` compatibility (including shadowing
- *      `const page = task.page("p1")` without `SyntaxError`) while preserving strict sandbox
- *      isolation (frozen handle, no `process`/`require` leak, takeover freeze).
+ *   5. `browser_run` isolated `node:vm` sandbox: `page` alias & `p.evaluate` compatibility
+ *      (including `const page = task.page("p1")` shadowing AND `"use strict";` directive
+ *      prologue preservation) while blocking ALL host escape vectors (`process`, `require`,
+ *      `Buffer`, `globalThis.process`, `constructor.constructor`, `Promise`/`Error` realm
+ *      escapes, `eval`/`new Function`), freezing all handles, and obeying takeover freeze.
  */
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -173,18 +179,49 @@ async function withMockCdpServer(
 }
 
 describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-Fail & Sandbox Aliases", () => {
-  test("P0-5: WebRTC 200-frame slow-consumer storm keeps queue < 128 KiB, delivers latest frame, and zero-starves control RPCs", () => {
+  test("P0-5: WebRTC 200-frame slow-consumer storm keeps queue < 128 KiB, delivers latest frame, routes canonical protocol control RPCs on hp-fast, and disposes backpressure on disconnect", () => {
     assert.equal(WEBRTC_PORTAL_QUEUE_BUDGET_BYTES, 128 * 1024);
-    assert.ok(WEBRTC_CONTROL_RPC_METHODS.has("host.usage"));
-    assert.ok(WEBRTC_CONTROL_RPC_METHODS.has("quotas"));
-    assert.ok(WEBRTC_CONTROL_RPC_METHODS.has("session.events"));
-    assert.ok(WEBRTC_CONTROL_RPC_METHODS.has("portal.input"));
+    for (const canonicalMethod of [
+      "host.info",
+      "host.metrics",
+      "host.quotas",
+      "host.usage",
+      "session.events",
+      "portal.input",
+      "terminal.input",
+      "terminal.resize",
+    ]) {
+      assert.ok(
+        WEBRTC_CONTROL_RPC_METHODS.has(canonicalMethod),
+        `WEBRTC_CONTROL_RPC_METHODS missing canonical protocol method ${canonicalMethod}`,
+      );
+    }
+    assert.equal(WEBRTC_CONTROL_RPC_METHODS.has("quotas"), false, "nonexistent bare 'quotas' must not be listed");
+    assert.equal(WEBRTC_CONTROL_RPC_METHODS.has("host.status"), false, "nonexistent 'host.status' must not be listed");
 
+    const receivedFrames: Array<Record<string, unknown>> = [];
     const server = Object.create(WebRtcDirectServer.prototype) as WebRtcDirectServer;
+    (server as unknown as {
+      opts: { hostId: () => string; onFrame: (peer: unknown, frame: Record<string, unknown>) => void };
+    }).opts = {
+      hostId: () => "host-p0-test",
+      onFrame: (_peer, frame) => {
+        receivedFrames.push(frame);
+      },
+    };
     const portalDc = createMockDc({ accumulateBuffered: true });
     const bulkDc = createMockDc({ accumulateBuffered: true });
     const rpcDc = createMockDc({ accumulateBuffered: true });
     const fastDc = createMockDc({ accumulateBuffered: false });
+    let onRpcMessage: ((raw: string) => void) | null = null;
+    const mockControlChannel = Object.assign(rpcDc, {
+      stateChanged: { subscribe: () => {} },
+      onMessage: {
+        subscribe: (fn: (raw: string) => void) => {
+          onRpcMessage = fn;
+        },
+      },
+    });
     const active = {
       portalDc,
       bulkDc,
@@ -197,9 +234,22 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       droppedPortalFrames: 0,
       sentPortalFrames: 0,
       portalDrainTimer: null,
+      disposePortalBackpressure: undefined as (() => void) | undefined,
     };
 
     const peer = server["ensureControlPeer"](active as never, () => assert.fail("unexpected disconnect"));
+    server["attachControlChannel"](
+      active as never,
+      mockControlChannel as never,
+      "rpc",
+      () => {},
+      () => {},
+      () => assert.fail("unexpected disconnect"),
+    );
+    // Discard initial welcome packet sent on open control channel so we strictly assert 0 rpc_result traffic on rpcDc.
+    rpcDc.packets.length = 0;
+    rpcDc.bufferedAmount = 0;
+    assert.equal(typeof onRpcMessage, "function");
     const flushPending = (peer as unknown as { flushPendingPortalFrames: () => void }).flushPendingPortalFrames;
     assert.equal(typeof flushPending, "function");
 
@@ -216,7 +266,15 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
     peer.sendBinary!(kf);
     bulkDc.drainTo(0);
 
-    const controlMethods = ["host.usage", "quotas", "session.events", "portal.input", "terminal.input"];
+    const controlMethods = [
+      "host.info",
+      "host.metrics",
+      "host.quotas",
+      "host.usage",
+      "session.events",
+      "portal.input",
+      "terminal.input",
+    ];
     for (let seq = 2; seq <= STORM_FRAME_COUNT; seq += 1) {
       const frame = encodeBinaryPortalStreamFrame(
         "stream-storm",
@@ -228,12 +286,13 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
         maxPortalBufferedAfterGate = portalDc.bufferedAmount;
       }
 
-      // Every 3rd frame, simulate a concurrent high-priority control RPC arriving on hp-fast.
+      // Every 3rd frame, dispatch an authentic incoming control RPC frame on hp-rpc and verify
+      // `attachControlChannel` automatically promotes it into `active.fastRpcIds` -> `fastDc`!
       if (seq <= CONTROL_RPC_BURST_COUNT * 3 && seq % 3 === 0) {
         const rpcId = `ctrl-${seq}`;
         const method = controlMethods[seq % controlMethods.length]!;
-        assert.ok(WEBRTC_CONTROL_RPC_METHODS.has(method));
-        active.fastRpcIds.add(rpcId);
+        onRpcMessage!(JSON.stringify({ type: "rpc", id: rpcId, method, params: {} }));
+        assert.equal(active.fastRpcIds.has(rpcId), true, `${method} must auto-register in fastRpcIds`);
         const t0 = performance.now();
         peer.send({
           type: "rpc_result",
@@ -279,11 +338,39 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
     );
 
     // Every control RPC landed immediately on hp-fast with zero starvation behind portal video frames.
+    assert.equal(receivedFrames.length, CONTROL_RPC_BURST_COUNT);
     assert.equal(fastDc.packets.length, CONTROL_RPC_BURST_COUNT);
     assert.equal(rpcDc.packets.length, 0);
     const sortedLat = rpcLatenciesMs.slice().sort((a, b) => a - b);
     const p99 = sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.99))] ?? 0;
     assert.ok(p99 < 10, `Control RPC p99 latency on hp-fast degraded: ${p99.toFixed(2)}ms`);
+
+    // P1-2: Queue a stale frame behind a congested portal lane, then invoke `disposePortalBackpressure()`
+    // (called directly by handleOffer's disconnect `cleanup()`), proving pending frames & drain timers are released.
+    const packetsBeforeDisposeCheck = portalDc.packets.length;
+    portalDc.bufferedAmount = WEBRTC_PORTAL_QUEUE_BUDGET_BYTES;
+    peer.sendBinary!(
+      encodeBinaryPortalStreamFrame(
+        "stream-storm",
+        { seq: STORM_FRAME_COUNT + 1, mime: "image/jpeg", portalId: "ptl-aib-ai-1", width: 1280, height: 800, at: 999 },
+        payload,
+      ),
+    );
+    assert.equal(peer.queueStats!().pendingPortalFrames, 1, "Congested frame must enter pendingPortalFrames");
+    assert.equal(typeof active.disposePortalBackpressure, "function");
+    active.disposePortalBackpressure!();
+    assert.equal(
+      peer.queueStats!().pendingPortalFrames,
+      undefined,
+      "disposePortalBackpressure must clear pendingPortalFrames",
+    );
+    portalDc.drainTo(0);
+    flushPending();
+    assert.equal(
+      portalDc.packets.length,
+      packetsBeforeDisposeCheck,
+      "Disposed pending frame must never flush after teardown",
+    );
 
     // Verify chunk framing stays within WEBRTC_BIN_CHUNK_BYTES
     assert.ok(WEBRTC_BIN_CHUNK_BYTES > 0);
@@ -363,6 +450,26 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
         assert.equal(third.chunks, 1);
         assert.equal(setCookiesCalls.length, callsAfterFirst + 1);
         assert.equal(setCookiesCalls[setCookiesCalls.length - 1]!.length, 2);
+
+        // Pass 4 (P1-5): Ephemeral context disposal clears that context's digest scope so a fresh context re-applies all cookies
+        const ephMap = pool.getCookieDigestMap("ctx-ephemeral-1");
+        const ephFirst = await sess.setCookies(cookies.slice(0, 10), { profileDigestMap: ephMap });
+        assert.equal(ephFirst.applied, 10);
+        await pool.disposeBrowserContext("ctx-ephemeral-1");
+        const ephAfterDispose = pool.getCookieDigestMap("ctx-ephemeral-1");
+        assert.equal(ephAfterDispose.size, 0, "disposeBrowserContext must clear stale cookie digest scope");
+        const ephReapply = await sess.setCookies(cookies.slice(0, 10), { profileDigestMap: ephAfterDispose });
+        assert.equal(ephReapply.applied, 10);
+        assert.equal(ephReapply.unchanged, 0);
+
+        // Pass 5 (P1-5): Browser crash / relaunch (`cleanupSharedBrowser`) clears ALL cached cookie digest scopes
+        assert.ok(pool.getCookieDigestMap("persistent-default").size > 0);
+        (pool as unknown as { cleanupSharedBrowser: () => void }).cleanupSharedBrowser();
+        const freshDefaultMap = pool.getCookieDigestMap("persistent-default");
+        assert.equal(freshDefaultMap.size, 0, "cleanupSharedBrowser must wipe stale cookie digests after crash/relaunch");
+        const afterCrashSync = await sess.setCookies(cookies.slice(0, 25), { profileDigestMap: freshDefaultMap });
+        assert.equal(afterCrashSync.applied, 25, "Fresh Chromium instance after crash MUST re-apply all cookies");
+        assert.equal(afterCrashSync.unchanged, 0);
       },
     );
   });
@@ -589,8 +696,8 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
     );
   });
 
-  test("P0-4C: browser_run sandbox provides frozen top-level `page` alias & `p.evaluate`, supports `const page = ...` shadowing, and enforces isolation", async () => {
-    const evalHistory: string[] = [];
+  test("P0-4C + P0-5 + P1-3: browser_run isolated node:vm sandbox blocks ALL host escapes, preserves 'use strict', freezes handles, and op:'eval' defaults to CDP_EVAL_DEFAULT_TIMEOUT_MS", async () => {
+    const evalHistory: Array<{ expr: string; timeoutMs: number | undefined }> = [];
 
     class FakeSession {
       targetId = "t-sandbox-1";
@@ -600,8 +707,8 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       viewportW = 1280;
       viewportH = 820;
       closed = false;
-      async evalJson<T = unknown>(expr: string): Promise<T> {
-        evalHistory.push(expr);
+      async evalJson<T = unknown>(expr: string, timeoutMs?: number): Promise<T> {
+        evalHistory.push({ expr, timeoutMs });
         if (expr.includes("return 1 + 1") || expr.includes("1 + 1")) return 2 as T;
         if (expr.includes("2 + 2")) return 4 as T;
         if (expr.includes("3 + 3")) return 6 as T;
@@ -747,19 +854,36 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       assert.equal(opened.ok, true);
       const spaceId = opened.spaceId!;
 
-      // 1. Top-level `page` alias + `page.evaluate`
+      // 1. P1-3: Direct `op: "eval"` without timeoutMs MUST default to CDP_EVAL_DEFAULT_TIMEOUT_MS (6,000ms), NOT 15,000ms
+      const directEval = await engine.act({
+        op: "eval",
+        spaceId,
+        agentKey: "agent-sandbox",
+        actor: "agent",
+        expression: "1 + 1",
+      });
+      assert.equal(directEval.ok, true);
+      assert.equal(directEval.value, 2);
+      assert.equal(
+        evalHistory[evalHistory.length - 1]?.timeoutMs,
+        CDP_EVAL_DEFAULT_TIMEOUT_MS,
+        `op:"eval" must default to CDP_EVAL_DEFAULT_TIMEOUT_MS (${CDP_EVAL_DEFAULT_TIMEOUT_MS}ms)`,
+      );
+
+      // 2. Top-level `page` alias + `page.evaluate` (both expression string and VM function argument!)
       const r1 = await engine.runScript({
         spaceId,
         agentKey: "agent-sandbox",
         script: `
           const a = await page.evaluate("1 + 1");
-          return { a, spaceId: page.spaceId };
+          const fnResult = await page.evaluate((x) => 2 + 2 + x, 0);
+          return { a, fnResult, spaceId: page.spaceId };
         `,
       });
       assert.equal(r1.ok, true, `top-level page alias failed: ${r1.error}`);
-      assert.deepEqual(r1.result, { a: 2, spaceId });
+      assert.deepEqual(r1.result, { a: 2, fnResult: 4, spaceId });
 
-      // 2. Shadowing `const page = task.page("p1")` MUST NOT throw SyntaxError!
+      // 3. Shadowing `const page = task.page("p1")` MUST NOT throw SyntaxError!
       const r2 = await engine.runScript({
         spaceId,
         agentKey: "agent-sandbox",
@@ -773,7 +897,7 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       assert.equal(r2.ok, true, `shadowing const page failed: ${r2.error}`);
       assert.equal(r2.result, 4);
 
-      // 3. `task.evaluate(...)` and `(await task.tabs())[0].evaluate(...)` aliases
+      // 4. `task.evaluate(...)` and `(await task.tabs())[0].evaluate(...)` aliases
       const r3 = await engine.runScript({
         spaceId,
         agentKey: "agent-sandbox",
@@ -788,29 +912,102 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       assert.equal(r3.ok, true, `task/tab evaluate alias failed: ${r3.error}`);
       assert.deepEqual(r3.result, { c: 6, d: 8 });
 
-      // 4. Sandbox isolation: frozen page handle cannot be mutated/hijacked, and user takeover freezes `page.evaluate`
+      // 5. P0-5 Adversarial Sandbox Isolation: zero host globals, zero constructor.constructor escape,
+      //    zero Promise/Error realm escape, frozen handles everywhere!
       const r4 = await engine.runScript({
         spaceId,
         agentKey: "agent-sandbox",
         script: `
+          const task = await taskSpace(${JSON.stringify(spaceId)});
+          const tabList = await task.tabs();
+          const tab0 = tabList[0];
+          const mustThrow = (fn) => {
+            try {
+              const v = fn();
+              return { blocked: false, leakedType: typeof v };
+            } catch (e) {
+              return { blocked: true, name: e && e.name ? e.name : typeof e };
+            }
+          };
           try {
             page.evaluate = () => "hijacked";
           } catch {
-            // strict mode throws; sloppy mode silently ignores assignment on frozen object
+            // frozen object rejects mutation
           }
-          const evalStillReal = await page.evaluate("1 + 1");
+          const evalPromise = page.evaluate("1 + 1");
+          const evalStillReal = await evalPromise;
+          let caughtErrEscape = { blocked: false, name: "none" };
+          try {
+            await task.release("nonexistent-tab-for-error-test");
+          } catch (err) {
+            caughtErrEscape = mustThrow(() => err.constructor.constructor("return process")());
+          }
           return {
-            frozen: Object.isFrozen(page),
+            noProcess: typeof process === "undefined",
+            noRequire: typeof require === "undefined",
+            noBuffer: typeof Buffer === "undefined",
+            noGlobal: typeof global === "undefined",
+            noGlobalThisProcess: typeof globalThis.process === "undefined",
+            noGlobalThisRequire: typeof globalThis.require === "undefined",
+            pageNullProto: Object.getPrototypeOf(page) === null && page.constructor === undefined,
+            spaceNullProto: Object.getPrototypeOf(task) === null && task.constructor === undefined,
+            frozenPage: Object.isFrozen(page),
+            frozenMouse: Object.isFrozen(page.mouse),
+            frozenKeyboard: Object.isFrozen(page.keyboard),
+            frozenNetwork: Object.isFrozen(page.network),
+            frozenSpace: Object.isFrozen(task),
+            frozenTab: Object.isFrozen(tab0),
             evalStillReal,
+            blockedPageFnEscape: mustThrow(() => page.evaluate.constructor("return process")()).blocked,
+            blockedSpaceFnEscape: mustThrow(() => task.evaluate.constructor("return process")()).blocked,
+            blockedTabFnEscape: mustThrow(() => tab0.evaluate.constructor("return process")()).blocked,
+            blockedTabObjEscape: mustThrow(() => tab0.constructor.constructor("return process")()).blocked,
+            blockedPlainObjEscape: mustThrow(() => ({}).constructor.constructor("return process")()).blocked,
+            blockedPromiseEscape: mustThrow(() => evalPromise.constructor.constructor("return process")()).blocked,
+            blockedErrorEscape: caughtErrEscape.blocked,
+            blockedEval: mustThrow(() => eval("1 + 1")).blocked,
+            blockedNewFunction: mustThrow(() => new Function("return 1")()).blocked,
           };
         `,
       });
-      assert.equal(r4.ok, true, `sandbox isolation check failed: ${r4.error}`);
+      assert.equal(r4.ok, true, `adversarial sandbox isolation check failed: ${r4.error}`);
       assert.deepEqual(r4.result, {
-        frozen: true,
+        noProcess: true,
+        noRequire: true,
+        noBuffer: true,
+        noGlobal: true,
+        noGlobalThisProcess: true,
+        noGlobalThisRequire: true,
+        pageNullProto: true,
+        spaceNullProto: true,
+        frozenPage: true,
+        frozenMouse: true,
+        frozenKeyboard: true,
+        frozenNetwork: true,
+        frozenSpace: true,
+        frozenTab: true,
         evalStillReal: 2,
+        blockedPageFnEscape: true,
+        blockedSpaceFnEscape: true,
+        blockedTabFnEscape: true,
+        blockedTabObjEscape: true,
+        blockedPlainObjEscape: true,
+        blockedPromiseEscape: true,
+        blockedErrorEscape: true,
+        blockedEval: true,
+        blockedNewFunction: true,
       });
 
+      // 6. P0-5 Directive Prologue Preservation: `"use strict";` MUST stay active inside browser_run!
+      const strictRes = await engine.runScript({
+        spaceId,
+        agentKey: "agent-sandbox",
+        script: `"use strict";\nundeclaredSandboxVar = 1;\nreturn undeclaredSandboxVar;`,
+      });
+      assert.equal(strictRes.ok, false, `"use strict" directive prologue must reject undeclared assignment`);
+      assert.match(strictRes.error ?? "", /undeclaredSandboxVar/i);
+
+      // 7. Takeover freeze: user takeover freezes top-level `page.evaluate` with 0 CDP calls
       const callsBeforeTakeover = evalHistory.length;
       const takeoverRes = await engine.act({
         op: "takeover",
@@ -830,7 +1027,7 @@ describe("Track 5 P0 Hostd: WebRTC Backpressure, Incremental Cookies, CDP Fast-F
       );
       assert.equal(evalHistory.length, callsBeforeTakeover, "Zero CDP evals may execute after user takeover");
 
-      assert.ok(evalHistory.length >= 4);
+      assert.ok(evalHistory.length >= 5);
     } finally {
       fakePool.closeAll();
     }
