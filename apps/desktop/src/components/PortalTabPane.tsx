@@ -461,7 +461,7 @@ export function PortalTabPane({
                 </span>
               ) : null}
               {fileHead && fileHead.size != null ? (
-                <span className="faint num">
+                <span className="faint num portal-file-head-size">
                   {fileHead.size >= 1024 ? `${Math.round(fileHead.size / 1024)} KB` : `${fileHead.size} B`}
                 </span>
               ) : null}

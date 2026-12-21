@@ -12,6 +12,7 @@ import { AlertTriangle, Columns2, Command, Search, WrapText } from "lucide-react
 import { copyToClipboard } from "../lib/bridge";
 import { useActiveColorScheme } from "../lib/colorScheme";
 import { LARGE_EDITOR_FAST_COPY_CHARS } from "../lib/editorLogicalEdit";
+import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import {
   evaluateLargeFileEditorProfile,
   MONACO_DEFAULT_TAB_SIZE,
@@ -20,7 +21,7 @@ import {
   resolveMonacoLanguageId,
 } from "../lib/monacoSetup";
 import type { CodeLanguage } from "../lib/syntaxHighlight";
-import { PocketSelect, useToast, type SelectOption } from "./PocketUI";
+import { PocketSelect, overlayStore, useToast, type SelectOption } from "./PocketUI";
 
 type MonacoModule = typeof MonacoNs;
 
@@ -113,17 +114,14 @@ function formatIndentLabel(insertSpaces: boolean, tabSize: number): string {
   return `${insertSpaces ? "空格" : "Tab"}: ${tabSize}`;
 }
 
-function canGentleFocusEditor(): boolean {
-  if (typeof document === "undefined") return false;
-  const active = document.activeElement as HTMLElement | null;
-  if (!active || active === document.body || active === document.documentElement) return true;
-  if (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable) {
+function canGentleAutoFocusMonaco(stageEl: HTMLElement | null): boolean {
+  if (!stageEl || typeof document === "undefined") return false;
+  const openOverlays = overlayStore.get().open;
+  if (openOverlays > 0) return false;
+  if (document.querySelector(".pk-dialog, .v3-palette, [role='dialog'], [role='alertdialog']")) {
     return false;
   }
-  if (active.closest("[role='dialog'], [role='alertdialog'], .pk-modal, .pane-find-bar, .cv-overlay-bar")) {
-    return false;
-  }
-  return true;
+  return canAutoFocusDomTarget(stageEl, openOverlays);
 }
 
 export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMonacoEditorProps>(
@@ -639,7 +637,8 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
 
           const shouldFocusOnMount =
             activeRef.current &&
-            (autoFocusRef.current === true || (autoFocusRef.current === "gentle" && canGentleFocusEditor()));
+            (autoFocusRef.current === true ||
+              (autoFocusRef.current === "gentle" && canGentleAutoFocusMonaco(stageEl)));
           const initialTarget = pendingCursorRef.current;
           if (initialTarget) {
             pendingCursorRef.current = null;

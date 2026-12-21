@@ -58,6 +58,8 @@ const wbMod = await import("../src/views/WorkbenchView.tsx");
 const {
   MAX_EDITABLE_SINGLE_LINE_CHARS,
   evaluateFileEditability,
+  reconcileCrossRuntimeMtime,
+  resolveViewerReadOnlyReason,
   resolveWorkspaceWritePath,
   shouldAutoEnterDirectEdit,
 } = wbMod;
@@ -530,6 +532,93 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
       shouldAutoEnterDirectEdit({ canEdit: true, defaultPreview: false, preview: false, isDir: false, userExitedToReadOnly: true }),
       false,
     );
+
+    // P1-3 regression: resolveViewerReadOnlyReason NEVER reports "文件尚未加载完成" for loaded >5MiB HTML, binary/PDF, or offline host
+    const oversizedDeferredHtmlReason = resolveViewerReadOnlyReason({
+      canEdit: false,
+      isViewerLoaded: true,
+      isDirView: false,
+      hostOffline: false,
+      canLocalDirectWrite: false,
+      isHtml: true,
+      fileSize: FILES_LIMITS.writeMax + 512 * 1024,
+      isDirectFetchBinary: false,
+      isDirectStreamMedia: false,
+      editabilityReason: "文件尚未加载完成",
+    });
+    assert.match(oversizedDeferredHtmlReason ?? "", /5 MB.*上限/);
+    assert.doesNotMatch(oversizedDeferredHtmlReason ?? "", /尚未加载完成/);
+
+    const directPdfReason = resolveViewerReadOnlyReason({
+      canEdit: false,
+      isViewerLoaded: true,
+      isDirView: false,
+      hostOffline: false,
+      canLocalDirectWrite: false,
+      isHtml: false,
+      fileSize: 240_000,
+      isDirectFetchBinary: true,
+      isDirectStreamMedia: false,
+      editabilityReason: "文件尚未加载完成",
+    });
+    assert.match(directPdfReason ?? "", /纯文本或代码/);
+    assert.doesNotMatch(directPdfReason ?? "", /尚未加载完成/);
+
+    const offlineLoadedReason = resolveViewerReadOnlyReason({
+      canEdit: false,
+      isViewerLoaded: true,
+      isDirView: false,
+      hostOffline: true,
+      canLocalDirectWrite: false,
+      isHtml: true,
+      fileSize: 1024,
+      isDirectFetchBinary: false,
+      isDirectStreamMedia: false,
+      editabilityReason: "文件尚未加载完成",
+    });
+    assert.match(offlineLoadedReason ?? "", /离线/);
+
+    // P2-1 regression: symmetric 1ms mtime alignment (local-to-rpc and rpc-to-local)
+    assert.equal(
+      reconcileCrossRuntimeMtime({
+        direction: "local-to-rpc",
+        expectedMtime: 1_700_000_000_000,
+        currentSize: 42,
+        probeMtime: 1_700_000_000_001,
+        probeSize: 42,
+      }),
+      1_700_000_000_001,
+    );
+    assert.equal(
+      reconcileCrossRuntimeMtime({
+        direction: "rpc-to-local",
+        expectedMtime: 1_700_000_000_001,
+        currentSize: 42,
+        probeMtime: 1_700_000_000_000,
+        probeSize: 42,
+      }),
+      1_700_000_000_000,
+    );
+    assert.equal(
+      reconcileCrossRuntimeMtime({
+        direction: "rpc-to-local",
+        expectedMtime: 1_700_000_000_001,
+        currentSize: 42,
+        probeMtime: 1_700_000_000_000,
+        probeSize: 99,
+      }),
+      null,
+    );
+    assert.equal(
+      reconcileCrossRuntimeMtime({
+        direction: "rpc-to-local",
+        expectedMtime: 1_700_000_000_005,
+        currentSize: 42,
+        probeMtime: 1_700_000_000_000,
+        probeSize: 42,
+      }),
+      null,
+    );
   });
 
   test("PBT (200 trials): path alias normalization and editability invariants never allow traversal or silent reason-less read-only", () => {
@@ -620,7 +709,7 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
       import "./src/styles/file-editor.css";
       import "./src/styles/code-viewer.css";
       import type { Agent, PortalItem } from "@herdr-pocket/protocol";
-      import { ToastProvider } from "./src/components/PocketUI";
+      import { PocketModal, ToastProvider } from "./src/components/PocketUI";
       import { FileViewer } from "./src/views/WorkbenchView";
       import { PortalTabPane } from "./src/components/PortalTabPane";
       import { liveStore, settingsStore } from "./src/lib/store";
@@ -691,6 +780,31 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
         force: true,
       });
 
+      // Intercept mockApi.call for >5 MiB deferred HTML & binary PDF fixtures (P1-3 real Chrome verification)
+      const origMockCall = mockApi.call.bind(mockApi);
+      const HUGE_HTML_DOC = "<!doctype html><html><body><p>" + "H".repeat(5_600_000) + "</p></body></html>";
+      const PDF_B64 = btoa("%PDF-1.4\\n1 0 obj<<>>endobj\\n%%EOF\\n");
+      mockApi.call = (async (to: string, method: string, params: Record<string, unknown>) => {
+        if (method === "portal.bundleHtml" && String(params?.path ?? "") === "docs/huge-report.html") {
+          return { html: HUGE_HTML_DOC, title: "huge-report.html" };
+        }
+        if (method === "files.read" && String(params?.path ?? "") === "docs/spec.pdf") {
+          return {
+            path: "docs/spec.pdf",
+            size: 32,
+            mtime: Date.now(),
+            binary: true,
+            kind: "pdf",
+            truncated: false,
+            offset: 0,
+            bytes: 32,
+            base64: PDF_B64,
+            mime: "application/pdf",
+          };
+        }
+        return origMockCall(to, method, params);
+      }) as typeof mockApi.call;
+
       ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: PORTAL_FILE_ITEM }, "dev-mac");
 
       type HarnessMode = "file" | "portal";
@@ -700,6 +814,8 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
         const [filePath, setFilePath] = useState<string>("src/index.ts");
         const [fileTitle, setFileTitle] = useState<string>("index.ts");
         const [activePortalId, setActivePortalId] = useState<string | undefined>(undefined);
+        const [paletteOpen, setPaletteOpen] = useState(false);
+        const [dialogOpen, setDialogOpen] = useState(false);
 
         useEffect(() => {
           (window as any).__directEditHarness = {
@@ -710,6 +826,8 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
             },
             openPortal: () => setMode("portal"),
             setHostOnline: (online: boolean) => seedMockDevices(online),
+            setPaletteOpen: (open: boolean) => setPaletteOpen(open),
+            setDialogOpen: (open: boolean) => setDialogOpen(open),
             readMockFile: (p: string) =>
               mockApi.call("dev-mac", "files.read", { agent: DEMO_AGENT.key, path: p }),
             setTheme: (theme: "light" | "dark") => {
@@ -731,6 +849,14 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
                 containerName: "fileviewer",
               }}
             >
+              {paletteOpen ? (
+                <div className="v3-palette" style={{ position: "fixed", top: 12, left: 12, zIndex: 99, padding: 8, background: "var(--surface-2)", border: "1px solid var(--divider)" }}>
+                  <input data-testid="palette-test-input" className="palette-input" defaultValue="cmd" />
+                </div>
+              ) : null}
+              <PocketModal open={dialogOpen} onOpenChange={setDialogOpen} title="测试弹窗">
+                <input data-testid="dialog-test-input" className="pk-input" defaultValue="modal" />
+              </PocketModal>
               {mode === "file" ? (
                 <FileViewer
                   key={filePath}
@@ -978,22 +1104,113 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
     assert.equal(portalHeadRect.saveVisible, true, "PortalTabPane embedded file header must render save button in edit mode");
     assert.ok(portalHeadRect.width > 0 && portalHeadRect.height > 0);
 
-    // 8. Light & Dark theme + wide & narrow viewport 0-clipping & 0-occlusion hit-test
+    // 8. P1-2 real Chrome focus-theft regression: .v3-palette and .pk-dialog (PocketModal) open MUST NOT lose focus to Monaco
+    await cdp.evalJson(`window.__directEditHarness.setPaletteOpen(true)`);
+    await cdp.waitFor(`document.querySelector('[data-testid="palette-test-input"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="palette-test-input"]')?.focus()`);
+    await cdp.evalJson(`window.__directEditHarness.openFile('src/auth/callback.ts', 'callback.ts')`);
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="pocket-monaco-editor"][data-monaco-ready="1"]') !== null`,
+    );
+    const activeWithPalette = await cdp.evalJson<string>(
+      `document.activeElement?.getAttribute?.('data-testid') || document.activeElement?.className || ''`,
+    );
+    assert.equal(activeWithPalette, "palette-test-input", "Auto-entering Monaco must NEVER steal focus from open .v3-palette");
+    await cdp.evalJson(`window.__directEditHarness.setPaletteOpen(false)`);
+
+    await cdp.evalJson(`window.__directEditHarness.setDialogOpen(true)`);
+    await cdp.waitFor(`document.querySelector('[data-testid="dialog-test-input"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="dialog-test-input"]')?.focus()`);
+    await cdp.evalJson(`window.__directEditHarness.openFile('src/index.ts', 'index.ts')`);
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="pocket-monaco-editor"][data-monaco-ready="1"]') !== null`,
+    );
+    const activeInDialog = await cdp.evalJson<boolean>(
+      `Boolean(document.activeElement?.closest?.('.pk-dialog'))`,
+    );
+    assert.equal(activeInDialog, true, "Auto-entering Monaco must NEVER steal focus from open .pk-dialog");
+    await cdp.evalJson(`window.__directEditHarness.setDialogOpen(false)`);
+
+    // 9. P1-3 real Chrome regression: >5 MiB deferred HTML & binary PDF show exact read-only reason (NEVER "文件尚未加载完成")
+    await cdp.evalJson(`window.__directEditHarness.openFile('docs/huge-report.html', 'huge-report.html')`);
+    await cdp.waitFor(`document.querySelector('[data-testid="file-readonly-badge"]') !== null`);
+    const hugeHtmlRoTitle = await cdp.evalJson<string>(
+      `document.querySelector('[data-testid="file-readonly-badge"]')?.getAttribute('title') || ''`,
+    );
+    assert.match(hugeHtmlRoTitle, /5 MB.*上限/, "Loaded >5 MiB deferred HTML must report size limit reason");
+    assert.doesNotMatch(hugeHtmlRoTitle, /尚未加载完成/);
+
+    await cdp.evalJson(`window.__directEditHarness.openFile('docs/spec.pdf', 'spec.pdf')`);
+    await cdp.waitFor(`document.querySelector('[data-testid="file-readonly-badge"]') !== null`);
+    const pdfRoTitle = await cdp.evalJson<string>(
+      `document.querySelector('[data-testid="file-readonly-badge"]')?.getAttribute('title') || ''`,
+    );
+    assert.match(pdfRoTitle, /纯文本或代码/, "Loaded binary PDF must report non-text read-only reason");
+    assert.doesNotMatch(pdfRoTitle, /尚未加载完成/);
+
+    // 10. P2-2 real Chrome regression: PortalTabPane dirty state at 360px narrow viewport has 0 clipping & 0 occlusion
+    await cdp.evalJson(`window.__directEditHarness.openPortal()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="portal-file-head"] .v3-mode-switch') !== null`);
+    await cdp.evalJson(`(() => {
+      const btn = Array.from(document.querySelectorAll('[data-testid="portal-file-head"] .v3-mode-switch button')).find(
+        (b) => b.textContent?.trim() === '编辑',
+      );
+      btn?.click();
+    })()`);
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="pocket-monaco-editor"][data-monaco-ready="1"]') !== null`,
+    );
+    const portalEditClickPt = await cdp.evalJson<{ x: number; y: number } | null>(`(() => {
+      const el = document.querySelector('.monaco-editor .view-lines');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + 20), y: Math.round(r.top + 12) };
+    })()`);
+    assert.ok(portalEditClickPt, "Portal Monaco .view-lines must be clickable");
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: portalEditClickPt.x,
+      y: portalEditClickPt.y,
+      button: "left",
+      clickCount: 1,
+    });
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: portalEditClickPt.x,
+      y: portalEditClickPt.y,
+      button: "left",
+      clickCount: 1,
+    });
+    await cdp.send("Input.insertText", { text: "<!-- dirty -->" });
+    await cdp.waitFor(`document.querySelector('[data-testid="portal-file-dirty-pill"]') !== null`);
+
+    // Light & Dark theme + wide (1280x800), medium (520x720), and narrow dirty 360x720 0-clipping & 0-occlusion hit-test
     for (const theme of ["light", "dark"] as const) {
       await cdp.evalJson(`window.__directEditHarness.setTheme('${theme}')`);
-      for (const [w, h] of [[1280, 800], [520, 720]] as const) {
+      for (const [w, h] of [[1280, 800], [520, 720], [360, 720]] as const) {
         await cdp.setViewport(w, h);
-        const geo = await cdp.evalJson<{ clipped: string[]; occluded: string[] }>(`(() => {
+        const geo = await cdp.evalJson<{ clipped: string[]; occluded: string[]; saveClipped: boolean }>(`(() => {
           const vw = window.innerWidth;
           const vh = window.innerHeight;
+          const head = document.querySelector('[data-testid="portal-file-head"]');
+          const headRect = head?.getBoundingClientRect();
           const clipped = [];
           const occluded = [];
+          let saveClipped = false;
           const btns = Array.from(document.querySelectorAll('.portal-file-head button, .pocket-monaco-status button'));
           for (const btn of btns) {
             const r = btn.getBoundingClientRect();
             if (r.width === 0 || r.height === 0) continue;
-            if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) {
+            const inHead = Boolean(btn.closest('.portal-file-head'));
+            if (
+              r.left < -0.5 ||
+              r.top < -0.5 ||
+              r.right > vw + 0.5 ||
+              r.bottom > vh + 0.5 ||
+              (inHead && headRect && (r.left < headRect.left - 0.5 || r.right > headRect.right + 0.5))
+            ) {
               clipped.push((btn.textContent || btn.getAttribute('aria-label') || 'btn').trim());
+              if (btn.getAttribute('data-testid') === 'portal-file-save-btn') saveClipped = true;
               continue;
             }
             const cx = Math.min(vw - 1, Math.max(1, r.left + r.width / 2));
@@ -1003,8 +1220,9 @@ describe("v0.3.46-beta.1 Track A: Direct Edit, Path Normalization, Read-Only Bad
               occluded.push((btn.textContent || btn.getAttribute('aria-label') || 'btn').trim());
             }
           }
-          return { clipped, occluded };
+          return { clipped, occluded, saveClipped };
         })()`);
+        assert.equal(geo.saveClipped, false, `Save button must not clip at ${theme} @ ${w}x${h}`);
         assert.deepEqual(geo.clipped, [], `Zero clipped controls in ${theme} @ ${w}x${h}`);
         assert.deepEqual(geo.occluded, [], `Zero occluded controls in ${theme} @ ${w}x${h}`);
       }

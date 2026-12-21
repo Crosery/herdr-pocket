@@ -200,8 +200,9 @@
 .portal-file-head {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 5px 8px;
   min-height: 36px;
   padding: 5px 10px;
   border-bottom: 1px solid var(--divider);
@@ -209,14 +210,44 @@
   color: var(--ink);
   font-size: calc(12px * var(--ts, 1));
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  container-type: inline-size;
+  container-name: portalfilehead;
+}
+
+.portal-file-head > .truncate {
+  min-width: 0;
+  flex: 1 1 96px;
 }
 
 .portal-file-head-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  flex: none;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin-left: auto;
+}
+
+@container portalfilehead (max-width: 420px) {
+  .portal-file-head-size {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .portal-file-head {
+    padding: 5px 8px;
+    gap: 4px 6px;
+  }
+
+  .portal-file-head-size {
+    display: none;
+  }
 }
 
 .file-head-btn {

@@ -631,6 +631,61 @@ export function shouldAutoEnterDirectEdit(opts: {
   return true;
 }
 
+/**
+ * Resolves the user-facing read-only reason for a loaded FileViewer.
+ * Evaluates offline host, oversized deferred HTML, and direct-stream/direct-fetch binaries
+ * BEFORE generic `editability.reason`, guaranteeing a loaded file never reports "文件尚未加载完成".
+ */
+export function resolveViewerReadOnlyReason(opts: {
+  canEdit: boolean;
+  isViewerLoaded: boolean;
+  isDirView: boolean;
+  hostOffline: boolean;
+  canLocalDirectWrite: boolean;
+  isHtml: boolean;
+  fileSize: number | null | undefined;
+  isDirectFetchBinary: boolean;
+  isDirectStreamMedia: boolean;
+  editabilityReason?: string;
+}): string | null {
+  if (opts.canEdit || !opts.isViewerLoaded || opts.isDirView) return null;
+  if (opts.hostOffline && !opts.canLocalDirectWrite) {
+    return "远程主机当前离线，文件为只读状态";
+  }
+  if (opts.isHtml && opts.fileSize != null && opts.fileSize > FILES_LIMITS.writeMax) {
+    return `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`;
+  }
+  if (opts.isDirectFetchBinary || opts.isDirectStreamMedia) {
+    return "仅支持编辑纯文本或代码文件";
+  }
+  if (opts.editabilityReason && opts.editabilityReason !== "文件尚未加载完成") {
+    return opts.editabilityReason;
+  }
+  return "当前文件为只读状态";
+}
+
+/**
+ * Symmetrically reconciles 1ms rounding skew between Rust `floor(mtimeMs)` and Node `Math.round(mtimeMs)`
+ * when a file opened via one transport (`local` or `rpc`) is saved via the opposite transport.
+ */
+export function reconcileCrossRuntimeMtime(opts: {
+  direction: "local-to-rpc" | "rpc-to-local";
+  expectedMtime: number;
+  currentSize: number;
+  probeMtime: number;
+  probeSize: number;
+}): number | null {
+  if (opts.probeSize !== opts.currentSize) return null;
+  if (opts.direction === "local-to-rpc") {
+    return opts.probeMtime === opts.expectedMtime || opts.probeMtime === opts.expectedMtime + 1
+      ? opts.probeMtime
+      : null;
+  }
+  return opts.probeMtime === opts.expectedMtime || opts.probeMtime + 1 === opts.expectedMtime
+    ? opts.probeMtime
+    : null;
+}
+
 export const MAX_EDITABLE_SINGLE_LINE_CHARS = 131_072;
 
 export function findMaxSingleLineLength(text: string): number {
@@ -3462,17 +3517,42 @@ export function FileViewer({
       (fileSize == null || fileSize <= FILES_LIMITS.writeMax),
   );
   const canEdit = editability.canEdit || canRequestEdit;
-  const isViewerLoaded = Boolean(!error && (data || fetchedBytes || activeHtmlUrl || resolvedHtmlSrcDoc));
+  const isViewerLoaded = Boolean(
+    !error &&
+      (data ||
+        fetchedBytes ||
+        activeHtmlUrl ||
+        resolvedHtmlSrcDoc ||
+        Boolean((localStreamUrl || p2pStreamUrl) && isDirectStreamMedia)),
+  );
   const isDirView = data?.kind === "dir";
-  const resolvedReadOnlyReason = useMemo(() => {
-    if (canEdit || !isViewerLoaded || isDirView) return null;
-    if (editability.reason) return editability.reason;
-    if (hostOffline && !canLocalDirectWrite) return "远程主机当前离线，文件为只读状态";
-    if (isHtml && fileSize != null && fileSize > FILES_LIMITS.writeMax) {
-      return `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`;
-    }
-    return "当前文件为只读状态";
-  }, [canEdit, canLocalDirectWrite, editability.reason, fileSize, hostOffline, isDirView, isHtml, isViewerLoaded]);
+  const resolvedReadOnlyReason = useMemo(
+    () =>
+      resolveViewerReadOnlyReason({
+        canEdit,
+        isViewerLoaded,
+        isDirView,
+        hostOffline,
+        canLocalDirectWrite,
+        isHtml,
+        fileSize,
+        isDirectFetchBinary,
+        isDirectStreamMedia,
+        editabilityReason: editability.reason,
+      }),
+    [
+      canEdit,
+      canLocalDirectWrite,
+      editability.reason,
+      fileSize,
+      hostOffline,
+      isDirView,
+      isDirectFetchBinary,
+      isDirectStreamMedia,
+      isHtml,
+      isViewerLoaded,
+    ],
+  );
 
   const fileLoadKey = `${agentKey ?? "local"}\u0000${tab.absPath || tab.path}\u0000${data?.resolvedPath ?? data?.path ?? ""}\u0000${retryRev}`;
 
@@ -3628,6 +3708,30 @@ export function FileViewer({
         let expectedMtime = !force ? curData?.mtime : undefined;
         let saved: { path: string; size: number; mtime: number; resolvedPath?: string };
         if (transport === "local") {
+          // Symmetrically reconcile Node Math.round(mtimeMs) vs Rust floor(mtimeMs) when opened via RPC and saved locally.
+          if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "rpc") {
+            const probe = await native
+              .localReadFile({
+                cwd: curAgent?.cwd,
+                path: writePath,
+                maxBytes: 4,
+                offset: 0,
+              })
+              .catch(() => null);
+            if (probe && curData) {
+              const aligned = reconcileCrossRuntimeMtime({
+                direction: "rpc-to-local",
+                expectedMtime,
+                currentSize: curData.size,
+                probeMtime: probe.mtime,
+                probeSize: probe.size,
+              });
+              if (aligned !== null) {
+                expectedMtime = aligned;
+                mtimeSourceRef.current = "local";
+              }
+            }
+          }
           const localSaved = await native.localWriteFile({
             cwd: curAgent?.cwd,
             path: writePath,
@@ -3652,14 +3756,18 @@ export function FileViewer({
               maxBytes: 4,
               offset: 0,
             }).catch(() => null);
-            if (
-              probe &&
-              curData &&
-              probe.size === curData.size &&
-              (probe.mtime === expectedMtime || probe.mtime === expectedMtime + 1)
-            ) {
-              expectedMtime = probe.mtime;
-              mtimeSourceRef.current = "rpc";
+            if (probe && curData) {
+              const aligned = reconcileCrossRuntimeMtime({
+                direction: "local-to-rpc",
+                expectedMtime,
+                currentSize: curData.size,
+                probeMtime: probe.mtime,
+                probeSize: probe.size,
+              });
+              if (aligned !== null) {
+                expectedMtime = aligned;
+                mtimeSourceRef.current = "rpc";
+              }
             }
           }
           saved = await rpcCall(curAgent!.deviceId, "files.write", {
