@@ -3,6 +3,8 @@
  * Shared by `lib/teaHouse.ts`, `components/MobileTeaHouseView.tsx`, and Node tests.
  */
 import {
+  LIVE_AVATAR_BUILTIN_PRESET_IDS,
+  LIVE_AVATAR_PRESET_IDS,
   TEA_INVITE_MIN_TTL_MS,
   TEA_INVITE_TTL_MS,
   TEA_PROFILE_AVATAR_IDS,
@@ -14,6 +16,7 @@ import {
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
+  type LiveAvatarBuiltinPresetId,
   type LiveAvatarRigConfigV1,
   type TeaDecryptedMessage,
   type TeaPeerView,
@@ -103,6 +106,20 @@ export function resolveTeaProfileAvatarOption(raw: string | null | undefined): T
 const SAFE_MOBILE_AVATAR_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 /** Aligned with Desktop `assistantAvatarStore.ts` max base64 image data URL budget (~260 KB decoded). */
 const MAX_MOBILE_AVATAR_DATA_URL_LEN = 350_000;
+const SAFE_MOBILE_LIVE_AVATAR_BUILTIN_PRESETS = new Set<string>(LIVE_AVATAR_BUILTIN_PRESET_IDS);
+const SAFE_MOBILE_LIVE_AVATAR_PRESETS = new Set<string>(LIVE_AVATAR_PRESET_IDS);
+const DEFAULT_MOBILE_LIVE_AVATAR_PREVIEW_PRESET: LiveAvatarBuiltinPresetId = LIVE_AVATAR_BUILTIN_PRESET_IDS[0];
+
+function resolveSafeMobileLiveAvatarPreviewPreset(presetId: unknown): LiveAvatarBuiltinPresetId {
+  if (
+    typeof presetId === "string" &&
+    SAFE_MOBILE_LIVE_AVATAR_PRESETS.has(presetId) &&
+    SAFE_MOBILE_LIVE_AVATAR_BUILTIN_PRESETS.has(presetId)
+  ) {
+    return presetId as LiveAvatarBuiltinPresetId;
+  }
+  return DEFAULT_MOBILE_LIVE_AVATAR_PREVIEW_PRESET;
+}
 
 export interface MobileSyncedTeaSelfAvatar {
   sourceKind: "custom" | "live-diy" | "official";
@@ -151,10 +168,7 @@ export function resolveMobileSyncedTeaSelfAvatar(state: {
   }
 
   if (state.liveAvatarDiyEnabled === true && isLiveAvatarId(activeId) && state.liveAvatarRig) {
-    const preset =
-      state.liveAvatarRig.presetId === "custom-upload"
-        ? "cloud-lamb"
-        : state.liveAvatarRig.presetId;
+    const preset = resolveSafeMobileLiveAvatarPreviewPreset(state.liveAvatarRig.presetId);
     return {
       sourceKind: "live-diy",
       avatarId: activeId,

@@ -473,6 +473,23 @@ describe("P0 Track 11: Mobile Tea Circle Avatar Live Sync & Deduplication", () =
       assert.equal(guarded.customDataUrl, undefined);
     }
 
+    // [P1-1] Path-traversal defense: untrusted liveAvatarRig.presetId MUST fall back to allowlisted cloud-lamb
+    const baseRig = createDefaultLiveAvatarRig("snow-fox");
+    for (const traversalPreset of ["../../evil/path", "../etc/passwd", "foo/bar", "__proto__"]) {
+      const safeLive = resolveMobileSyncedTeaSelfAvatar({
+        companionId: baseRig.id,
+        lastBuiltInCompanionId: "kuro-cat",
+        liveAvatarDiyEnabled: true,
+        liveAvatarRig: {
+          ...baseRig,
+          presetId: traversalPreset as typeof baseRig.presetId,
+        },
+      });
+      assert.equal(safeLive.sourceKind, "live-diy");
+      assert.equal(safeLive.liveAssetPath, "live-rigs/cloud-lamb/preview.webp");
+      assert.equal(safeLive.liveAssetPath?.includes(".."), false);
+    }
+
     assert.deepEqual(
       TEA_PROFILE_AVATAR_OPTIONS.map((o) => o.id),
       [...TEA_PROFILE_AVATAR_IDS],

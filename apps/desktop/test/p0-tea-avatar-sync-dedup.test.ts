@@ -24,8 +24,15 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import {
+  TEA_DEFAULT_ACCOUNT_ID,
   TEA_PROFILE_AVATAR_IDS,
+  computeTeaFingerprint,
   createDefaultLiveAvatarRig,
+  deriveTeaIdentityId,
+  generateTeaIdentityKeys,
+  generateTeaVaultSyncKey,
+  sealTeaDeviceVault,
+  type LiveAvatarRigConfigV1,
 } from "@herdr-pocket/protocol";
 import { assistantStore, updateAssistantSettings } from "../src/lib/assistant.ts";
 import {
@@ -40,6 +47,7 @@ import {
 } from "../src/lib/assistantAvatarStore.ts";
 import { settingsStore } from "../src/lib/store.ts";
 import {
+  applyTeaVaultSyncKey,
   ensureTeaHouseStarted,
   resetAndInitTeaHouse,
   resolveSyncedTeaProtocolAvatarId,
@@ -602,6 +610,42 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
     assert.equal(restored.avatarId, "fox-architect");
     assert.ok(restored.src.includes("avatars/fox-architect.webp"));
 
+    // [P1-1] Path-traversal defense: untrusted liveAvatarRig.presetId MUST fall back to allowlisted cloud-lamb
+    for (const traversalPreset of ["../../evil/path", "../etc/passwd", "foo/bar", "__proto__"]) {
+      const poisonedRig = {
+        ...rig,
+        presetId: traversalPreset,
+      } as unknown as LiveAvatarRigConfigV1;
+      const safeLive = resolveTeaSelfAvatar({
+        ...assistantAvatarStore.get(),
+        avatarId: rig.id,
+        liveAvatarDiyEnabled: true,
+        liveAvatarRig: poisonedRig,
+        liveAvatarSnapshotDataUrl: null,
+        liveAvatarCustomSourceDataUrl: null,
+      });
+      assert.equal(safeLive.sourceKind, "live-diy");
+      assert.ok(safeLive.src.includes("live-rigs/cloud-lamb/preview.webp"), `Expected safe fallback, got ${safeLive.src}`);
+      assert.equal(safeLive.src.includes(".."), false);
+      assert.equal(safeLive.src.includes("evil"), false);
+    }
+
+    // [P1-2] Pure snapshot isolation: explicit snapshot MUST NEVER read global store's lastBuiltInAvatarId
+    resetAvatarStoreToDefault();
+    assert.equal(assistantAvatarStore.get().lastBuiltInAvatarId, "xiaoyang-color");
+    const pureSnapshot = {
+      ...assistantAvatarStore.get(),
+      avatarId: "live-rig:snow-fox",
+      liveAvatarDiyEnabled: false,
+      liveAvatarRig: null,
+      lastBuiltInAvatarId: "shiba-dev",
+    };
+    assert.equal(resolveSyncedTeaProtocolAvatarId(pureSnapshot), "shiba-dev");
+    const pureSelf = resolveTeaSelfAvatar(pureSnapshot, { animated: false });
+    assert.equal(pureSelf.sourceKind, "official");
+    assert.equal(pureSelf.avatarId, "shiba-dev");
+    assert.ok(pureSelf.src.includes("avatars/shiba-dev.webp"));
+
     // Peer avatar rendering remains 100% backward-compatible for all protocol IDs & never leaks local custom/live-rig avatars
     setLiveAvatarDiyEnabled(true);
     setLiveAvatarRig(rig, { activate: true, snapshotDataUrl: VALID_CUSTOM_PNG_DATA_URL });
@@ -662,6 +706,295 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
     await updateAssistantSettings({ teaHouseEnabled: false });
     stopTeaHouse();
     resetAvatarStoreToDefault();
+  });
+
+  test("2b. Real Relay reconcile: pre-init assistant avatar & mid-init (!ready) switch sync to peers automatically while preserving explicit updateTeaProfile({ avatarId })", async () => {
+    const origFetch = globalThis.fetch;
+    const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    const memStorage = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (k: string) => memStorage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memStorage.set(k, v);
+        },
+        removeItem: (k: string) => {
+          memStorage.delete(k);
+        },
+        clear: () => {
+          memStorage.clear();
+        },
+      },
+    });
+
+    let storedIdentity: {
+      identityId: string;
+      accountId: string;
+      displayName: string;
+      avatarId?: string;
+      signPublicKey: string;
+      dhPublicKey: string;
+      fingerprint: string;
+      createdAt: number;
+      updatedAt: number;
+    } | null = null;
+    let storedVault: Record<string, unknown> | null = null;
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let holdIdentityRelease: (() => void) | null = null;
+    let identityEnteredResolve: (() => void) | null = null;
+    let failPatchWith500 = false;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const jsonResp = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+
+      if (url.includes("/v1/tea/vault") && method === "GET") {
+        return jsonResp({
+          vault: storedVault,
+          identity: storedIdentity,
+          hasSocialData: false,
+          peerCount: 0,
+          roomCount: 0,
+          groupCount: 0,
+          messageCount: 0,
+          boundDeviceNames: storedIdentity ? ["QA Mac"] : [],
+        });
+      }
+      if (url.includes("/v1/tea/vault") && method === "PUT") {
+        storedVault = { ...body, updatedAt: Date.now() };
+        return jsonResp({ vault: storedVault });
+      }
+      if (url.includes("/v1/tea/identity") && method === "POST") {
+        if (identityEnteredResolve) {
+          identityEnteredResolve();
+          identityEnteredResolve = null;
+        }
+        if (holdIdentityRelease) {
+          await new Promise<void>((resolve) => {
+            const prevRelease = holdIdentityRelease;
+            holdIdentityRelease = () => {
+              prevRelease?.();
+              resolve();
+            };
+          });
+        }
+        const signPublicKey = String(body.signPublicKey);
+        const dhPublicKey = String(body.dhPublicKey);
+        if (!storedIdentity) {
+          // Simulate legacy Relay identity initially stuck on default `xiaoyang-color`
+          storedIdentity = {
+            identityId: deriveTeaIdentityId(signPublicKey, dhPublicKey),
+            accountId: "default",
+            displayName: "真中继茶友",
+            avatarId: "xiaoyang-color",
+            signPublicKey,
+            dhPublicKey,
+            fingerprint: computeTeaFingerprint(signPublicKey, dhPublicKey),
+            createdAt: 1000,
+            updatedAt: 1000,
+          };
+        }
+        return jsonResp({ identity: storedIdentity, vault: storedVault });
+      }
+      if (url.includes("/v1/tea/identity") && method === "PATCH") {
+        patchBodies.push(body);
+        if (failPatchWith500) {
+          return new Response(JSON.stringify({ error: { code: "internal", message: "boom" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (storedIdentity) {
+          storedIdentity = {
+            ...storedIdentity,
+            ...(typeof body.displayName === "string" ? { displayName: body.displayName } : {}),
+            ...(typeof body.avatarId === "string" ? { avatarId: body.avatarId } : {}),
+            updatedAt: Date.now(),
+          };
+        }
+        return jsonResp({ identity: storedIdentity });
+      }
+      if (url.includes("/v1/tea/bootstrap") && method === "GET") {
+        return jsonResp({ identity: storedIdentity, peers: [], rooms: [] });
+      }
+      return jsonResp({});
+    }) as typeof fetch;
+
+    try {
+      // Case A: User switched assistant avatar to `fox-architect` BEFORE connecting to real Relay
+      // whose stored identity still had legacy `xiaoyang-color` -> auto-syncs `fox-architect` once ready!
+      resetAvatarStoreToDefault();
+      stopTeaHouse();
+      setAssistantAvatarId("fox-architect");
+      settingsStore.set({
+        server: "https://relay-avatar-reconcile.example.com",
+        deviceId: "desktop-t11-reconcile-a",
+        deviceName: "QA Mac",
+      });
+      assistantStore.set((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, teaHouseEnabled: true },
+      }));
+
+      const engA = await ensureTeaHouseStarted();
+      assert.ok(engA);
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "fox-architect") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(
+        teaHouseStore.get().identity?.avatarId,
+        "fox-architect",
+        "Pre-init assistant avatar must reconcile to Relay upon becoming ready",
+      );
+      assert.equal(storedIdentity?.avatarId, "fox-architect");
+      assert.ok(patchBodies.some((b) => b.avatarId === "fox-architect"));
+
+      // Explicit updateTeaProfile({ avatarId }) stays protected from auto-overwrite even on re-entry/customName change
+      const explicitRes = await updateTeaProfile({ avatarId: "panda-ops" });
+      assert.equal(explicitRes.avatarId, "panda-ops");
+      setAssistantCustomName("改名不影响显式覆盖");
+      await ensureTeaHouseStarted();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(teaHouseStore.get().identity?.avatarId, "panda-ops");
+      assert.equal(storedIdentity?.avatarId, "panda-ops");
+
+      // Next active assistant avatar switch clears explicit override and syncs again
+      setAssistantAvatarId("shiba-dev");
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "shiba-dev") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(teaHouseStore.get().identity?.avatarId, "shiba-dev");
+      assert.equal(storedIdentity?.avatarId, "shiba-dev");
+
+      // Case B: Switching assistant avatar to `kuro-cat` while `!ready` (mid-init) MUST catch up once ready!
+      stopTeaHouse();
+      storedIdentity = null;
+      storedVault = null;
+      patchBodies.length = 0;
+      memStorage.clear();
+      setAssistantAvatarId("xiaoyang-color");
+      settingsStore.set({
+        server: "https://relay-avatar-reconcile-b.example.com",
+        deviceId: "desktop-t11-reconcile-b",
+        deviceName: "QA Mac",
+      });
+
+      const identityEntered = new Promise<void>((resolve) => {
+        identityEnteredResolve = resolve;
+      });
+      holdIdentityRelease = () => {};
+      const initPromise = ensureTeaHouseStarted();
+      await identityEntered;
+
+      // Engine is strictly `!ready` mid-init before POST /v1/tea/identity resolves: switch assistant avatar to `kuro-cat`!
+      assert.equal(teaHouseStore.get().ready, false, "Engine must still be !ready when switching mid-init");
+      setAssistantAvatarId("kuro-cat");
+      assert.equal(patchBodies.length, 0, "Must not dispatch PATCH while engine is !ready");
+      holdIdentityRelease?.();
+      holdIdentityRelease = null;
+      await initPromise;
+
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "kuro-cat") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(
+        teaHouseStore.get().identity?.avatarId,
+        "kuro-cat",
+        "Avatar switch during !ready must reconcile to Relay immediately after init completes",
+      );
+      assert.equal(storedIdentity?.avatarId, "kuro-cat");
+
+      // Case C: `vaultLocked -> unlock` reconciles current assistant avatar (`shiba-dev`) once unlocked
+      stopTeaHouse();
+      patchBodies.length = 0;
+      memStorage.clear();
+      const lockedKeys = generateTeaIdentityKeys();
+      const realSyncKey = generateTeaVaultSyncKey();
+      const sealedVault = await sealTeaDeviceVault(realSyncKey, TEA_DEFAULT_ACCOUNT_ID, lockedKeys, 1);
+      storedVault = {
+        accountId: TEA_DEFAULT_ACCOUNT_ID,
+        ...sealedVault,
+        updatedAt: Date.now(),
+      };
+      storedIdentity = {
+        identityId: lockedKeys.identityId,
+        accountId: TEA_DEFAULT_ACCOUNT_ID,
+        displayName: "原设备茶友",
+        avatarId: "xiaoyang-color",
+        signPublicKey: lockedKeys.signPublicKey,
+        dhPublicKey: lockedKeys.dhPublicKey,
+        fingerprint: lockedKeys.fingerprint,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      setAssistantAvatarId("shiba-dev");
+      settingsStore.set({
+        server: "https://relay-avatar-reconcile-c.example.com",
+        deviceId: "desktop-t11-reconcile-c",
+        deviceName: "QA Mac",
+      });
+
+      await assert.rejects(() => ensureTeaHouseStarted());
+      assert.equal(teaHouseStore.get().vaultLocked, true);
+      assert.equal(patchBodies.length, 0, "Locked vault must not dispatch PATCH before unlock");
+
+      await applyTeaVaultSyncKey(realSyncKey);
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "shiba-dev") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(teaHouseStore.get().vaultLocked, false);
+      assert.equal(teaHouseStore.get().identity?.avatarId, "shiba-dev");
+      assert.equal(storedIdentity?.avatarId, "shiba-dev");
+
+      // Case D: HTTP 500 on PATCH MUST NOT trigger an infinite retry loop; recovers on next avatar switch
+      patchBodies.length = 0;
+      failPatchWith500 = true;
+      setAssistantAvatarId("fox-architect");
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(
+        patchBodies.length,
+        1,
+        `Relay HTTP 500 must be bounded to exactly 1 PATCH attempt (zero retry storm), saw ${patchBodies.length}`,
+      );
+
+      failPatchWith500 = false;
+      setAssistantAvatarId("panda-ops");
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "panda-ops") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(teaHouseStore.get().identity?.avatarId, "panda-ops");
+      assert.equal(storedIdentity?.avatarId, "panda-ops");
+    } finally {
+      stopTeaHouse();
+      assistantStore.set((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, teaHouseEnabled: false },
+      }));
+      resetAvatarStoreToDefault();
+      globalThis.fetch = origFetch;
+      if (origLocalStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, "localStorage", {
+          configurable: true,
+          writable: true,
+          value: origLocalStorage,
+        });
+      }
+    }
   });
 
   test("3. Static dedup, zero emojis, zero :has(), and brand-hygiene guardrails", () => {

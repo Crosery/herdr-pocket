@@ -314,6 +314,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const m = useTeaMonoTokens();
 
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
+  const settingsHydrated = useSettings((s) => s.hydrated);
   const companionId = useSettings((s) => s.companionId);
   const lastBuiltInCompanionId = useSettings((s) => s.lastBuiltInCompanionId);
   const liveAvatarDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
@@ -435,7 +436,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   // Keep Relay Tea House avatar aligned with the user's selected built-in assistant avatar.
   useEffect(() => {
-    if (!teaHouseEnabled || !ready || vaultLocked || !identity) return;
+    if (!teaHouseEnabled || !settingsHydrated || !ready || vaultLocked || savingProfile || !identity) return;
     const targetBuiltIn = syncedSelfAvatar.builtInId;
     if (!targetBuiltIn || identity.avatarId === targetBuiltIn) {
       lastSyncedSelfBuiltInRef.current = `${identity.identityId}:${targetBuiltIn}`;
@@ -452,7 +453,16 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           lastSyncedSelfBuiltInRef.current = null;
         }
       });
-  }, [teaHouseEnabled, ready, vaultLocked, identity?.identityId, identity?.avatarId, syncedSelfAvatar.builtInId]);
+  }, [
+    teaHouseEnabled,
+    settingsHydrated,
+    ready,
+    vaultLocked,
+    savingProfile,
+    identity?.identityId,
+    identity?.avatarId,
+    syncedSelfAvatar.builtInId,
+  ]);
 
   const activeRoom = useMemo(
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) ?? null : null),
