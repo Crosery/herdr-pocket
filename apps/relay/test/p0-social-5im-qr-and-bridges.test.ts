@@ -2085,6 +2085,42 @@ describe("Track 7: Bidirectional async bridges + chaos stress tests (WeChat, QQ,
       });
       assert.ok(notifyRes.deliveredChannels.includes("wechat"));
       assert.ok(sentToWechat.some((m) => m.to === "wx_auto_owner_777" && m.text.includes("紧急验收")));
+
+      // 7. #512/#514 Strict Reachout & #现况 Regression:
+      //    connecting, needs_pairing, ownerPaired:false, expired, and unenriched !liveState
+      //    MUST ALL be excluded from boundReachoutChannels() and NEVER labeled "已启用" or "已连接" in #现况!
+      const origGetSnapshots = (internal.assistant as unknown as {
+        opts: { getSocialChannelSnapshots?: () => AssistantConnectorConfig[] };
+        backendBoard: () => string;
+      }).opts.getSocialChannelSnapshots;
+      const asstInternal = internal.assistant as unknown as {
+        opts: { getSocialChannelSnapshots?: () => AssistantConnectorConfig[] };
+        backendBoard: () => string;
+        boundReachoutChannels: () => string[];
+      };
+      asstInternal.opts.getSocialChannelSnapshots = () => [
+        { id: "ok_wx", kind: "wechat", role: "im", label: "微信", enabled: true, liveState: "connected", ownerPaired: true },
+        { id: "np_fs", kind: "feishu", role: "im", label: "飞书", enabled: true, liveState: "needs_pairing", ownerPaired: false },
+        { id: "up_qq", kind: "qq", role: "im", label: "QQ", enabled: true, liveState: "connected", ownerPaired: false },
+        { id: "leg_wc", kind: "wecom", role: "im", label: "企业微信", enabled: true },
+        { id: "conn_dt", kind: "dingtalk", role: "im", label: "钉钉", enabled: true, liveState: "connecting", ownerPaired: true },
+      ];
+      const liveBound = asstInternal.boundReachoutChannels();
+      assert.ok(liveBound.includes("wechat"), "connected+ownerPaired wechat must be included");
+      assert.equal(liveBound.includes("feishu"), false, "needs_pairing feishu must be excluded from boundReachoutChannels");
+      assert.equal(liveBound.includes("qq"), false, "connected but ownerPaired:false qq must be excluded from boundReachoutChannels");
+      assert.equal(liveBound.includes("wecom"), false, "unenriched !liveState wecom must be excluded");
+      assert.equal(liveBound.includes("dingtalk"), false, "connecting dingtalk must be excluded until liveState===connected");
+
+      const board = asstInternal.backendBoard();
+      assert.match(board, /已接入社交渠道：.*微信（已连接·已认主）/);
+      assert.match(board, /飞书（待认主）/);
+      assert.match(board, /QQ（待认主）/);
+      assert.match(board, /企业微信（未建立连接，需重新扫码或检查凭证）/);
+      assert.equal(board.includes("已启用"), false, "#现况 MUST NEVER falsely claim 已启用 for unenriched social connectors");
+      assert.equal(board.includes("QQ（已连接"), false, "#现况 MUST NEVER claim 已连接 when ownerPaired===false");
+      assert.equal(board.includes("企业微信（已连接"), false, "#现况 MUST NEVER claim 已连接 when liveState is undefined");
+      asstInternal.opts.getSocialChannelSnapshots = origGetSnapshots;
     } finally {
       await relay.close();
       await new Promise<void>((resolve) => ilinkServer.close(() => resolve()));

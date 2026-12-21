@@ -36,10 +36,12 @@ import {
   cancelSocialProvision,
   completeDemoSocialProvision,
   connectSocialManual,
+  filterMobileSocialPlatforms,
   formatMobileSocialLiveState,
   loadAssistant,
   pollSocialProvision,
   probeActionChainBackend,
+  shouldShowMobileSocialSection,
   startSocialProvision,
   testSocialConnector,
   updateActionChainSettings,
@@ -968,16 +970,13 @@ export default function PluginsScreen() {
     }
   };
 
-  const showSocial = tab === "all" || tab === "social";
   const showThemes = tab === "all" || tab === "themes" || tab === "installed";
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
 
-  const filteredSocialPlatforms = useMemo(
-    () => MOBILE_SOCIAL_PLATFORMS.filter((item) => matches(`${item.id} ${item.name} ${item.tagline}`)),
-    [queryWords],
-  );
+  const filteredSocialPlatforms = useMemo(() => filterMobileSocialPlatforms(query), [query]);
+  const showSocialSection = shouldShowMobileSocialSection(tab, filteredSocialPlatforms.length);
 
   return (
     <PageBackground>
@@ -1006,7 +1005,7 @@ export default function PluginsScreen() {
           />
         ) : null}
 
-        {showSocial && (filteredSocialPlatforms.length > 0 || tab === "social") ? (
+        {showSocialSection ? (
           <>
             {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码一键接入）" /> : null}
             {filteredSocialPlatforms.length === 0 ? (

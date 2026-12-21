@@ -1,14 +1,26 @@
 /**
- * Permanent regression suite for Mobile 5-IM QR provisioning & live status parity:
- * - Covers WeChat, Feishu/Lark, QQ, WeCom, and DingTalk in MOBILE_SOCIAL_PLATFORMS
- * - Verifies brand detection, live state labels (长连接在线 / 长轮询在线 / 待认主 / 已过期需重扫)
- * - Verifies demo-mode QR start, poll, confirm, cancel, test, and manual credential connect
- * - Verifies zero forbidden external brand names or retired wording in mobile social UI
+ * Permanent regression suite for Mobile 5-IM QR provisioning, runtime state matrix,
+ * and REAL React element tree rendering of `PluginsScreen` (zero `readFileSync` regex!).
+ *
+ * Covers:
+ * - All 5 official QR IM platforms (`wechat`, `feishu`, `qq`, `wecom`, `dingtalk`)
+ * - Full 5-platform x 7-state runtime matrix (`connected+paired`, `connected+unpaired`,
+ *   `needs_pairing`, `needs_credentials`, `expired`, `failed`, `undefined`)
+ * - Demo-mode QR start -> poll -> confirm -> manual credential binding & connector test
+ * - Real `renderToStaticMarkup(<PluginsScreen />)` React element tree assertions across
+ *   default 5-platform view, mixed live/legacy-unsealed anti-fake-green badges,
+ *   horizontal 6-tab bar, and empty social search section hiding.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import React from "react";
 import ts from "typescript";
 import { SOCIAL_QR_PLATFORMS, type AssistantConnectorConfig } from "../../../packages/protocol/src/index.ts";
+
+const reactDomServerSpec = "react-dom/server";
+const { renderToStaticMarkup } = (await import(reactDomServerSpec)) as {
+  renderToStaticMarkup: (element: React.ReactElement) => string;
+};
 
 interface NodeFsLike {
   readFileSync: (p: string, enc: string) => string;
@@ -50,9 +62,40 @@ let mockConfigState: { rev: number; connectors: AssistantConnectorConfig[] } = {
   rev: 1,
   connectors: [],
 };
+let mockSearchParams: { tab?: string } = { tab: "all" };
 
 const STUBS: Record<string, string> = {
-  "react-native": "export const Platform = { OS: 'ios' }; export default {};",
+  "react-native": `
+    import React from "react";
+    export const Platform = { OS: "ios" };
+    export const Linking = { openURL: async () => {} };
+    export const View = ({ children }) => React.createElement("div", { "data-rn": "View" }, children);
+    export const Pressable = ({ children }) =>
+      React.createElement("button", { type: "button", "data-rn": "Pressable" }, typeof children === "function" ? children({ pressed: false }) : children);
+    export const ScrollView = ({ children, horizontal }) =>
+      React.createElement("div", { "data-rn": "ScrollView", "data-horizontal": horizontal ? "true" : "false" }, children);
+    export default { Platform, Linking, View, Pressable, ScrollView };
+  `,
+  "react-native-paper": `
+    import React from "react";
+    export const Text = ({ children }) => React.createElement("span", { "data-rn": "Text" }, children);
+  `,
+  "expo-router": `
+    import React from "react";
+    export const Stack = { Screen: () => null };
+    export function useLocalSearchParams() { return globalThis.__hpMobileSocialRouteParams || {}; }
+  `,
+  "expo-clipboard": `export async function setStringAsync() {}`,
+  "@expo/vector-icons": `
+    import React from "react";
+    export const MaterialCommunityIcons = ({ name }) => React.createElement("i", { "data-icon": name });
+  `,
+  "react-native-qrcode-svg": `
+    import React from "react";
+    export default function QRCode({ value }) {
+      return React.createElement("div", { "data-rn": "QRCode", "data-qr-value": value });
+    }
+  `,
   zustand: `export function create() {
     return (init) => {
       let state = {};
@@ -80,10 +123,13 @@ const STUBS: Record<string, string> = {
       bind: () => {},
       state: () => ({ items: [], busy: false, ready: true, voice: false, reminders: [], settings: { confirm: "never" } }),
     };`,
-  "./assistantConfig": `export const useAssistantConfig = {
-      getState: () => ({ config: globalThis.__hpMobileSocialMockConfig }),
-      setState: (patch) => { if (patch?.config) globalThis.__hpMobileSocialMockConfig = patch.config; },
-    };
+  "./assistantConfig": `
+    export function useAssistantConfig(sel) {
+      const s = { config: globalThis.__hpMobileSocialMockConfig };
+      return sel ? sel(s) : s;
+    }
+    useAssistantConfig.getState = () => ({ config: globalThis.__hpMobileSocialMockConfig });
+    useAssistantConfig.setState = (patch) => { if (patch?.config) globalThis.__hpMobileSocialMockConfig = patch.config; };
     export async function loadConfig() {}
     export async function changeConfig(patch) {
       globalThis.__hpMobileSocialMockConfig = {
@@ -95,6 +141,110 @@ const STUBS: Record<string, string> = {
     }
     export function onAssistantConfigFrame() {}
     export function onAssistantMemoriesFrame() {}`,
+  "../../lib/assistantConfig": `
+    export function useAssistantConfig(sel) {
+      const s = { config: globalThis.__hpMobileSocialMockConfig };
+      return sel ? sel(s) : s;
+    }
+    useAssistantConfig.getState = () => ({ config: globalThis.__hpMobileSocialMockConfig });
+    useAssistantConfig.setState = (patch) => { if (patch?.config) globalThis.__hpMobileSocialMockConfig = patch.config; };
+    export async function loadConfig() {}
+    export async function changeConfig(patch) {
+      globalThis.__hpMobileSocialMockConfig = {
+        ...globalThis.__hpMobileSocialMockConfig,
+        rev: globalThis.__hpMobileSocialMockConfig.rev + 1,
+        ...(patch.connectors ? { connectors: patch.connectors } : {}),
+      };
+      return globalThis.__hpMobileSocialMockConfig;
+    }`,
+  "../../lib/extensions": `
+    export const DEFAULT_MOBILE_THEME_ID = "default";
+    export const OFFICIAL_EXT_SOURCE_ID = "official";
+    export const OPENCU_UPSTREAM_ATTRIBUTION = { name: "OpenCU" };
+    export const MOBILE_BUILTIN_ACTION_CHAIN_PACK = { id: "action-chain", name: "Action Chain", nameZh: "动作链", version: "1.0.0", category: "capability", icon: "sparkles", descriptionZh: "动作链" };
+    export const MOBILE_BUILTIN_COMPUTER_USE_PACK = { id: "computer-use", name: "Computer Use", nameZh: "电脑操控", version: "1.0.0", category: "capability", icon: "monitor", descriptionZh: "电脑操控" };
+    export function getAvailableMobileThemes() { return []; }
+    export function getMobileStoreThemes() { return []; }
+    export function getMobileStorePlugins() { return []; }
+    export function getMobilePluginWebhookPresets() { return []; }
+    export function isActionChainPlugin() { return false; }
+    export function isAiBrowserPlugin() { return false; }
+    export function isComputerUsePlugin() { return false; }
+    export function isThemeUpdateAvailable() { return false; }
+    export function resolvePluginDisplayIcon() { return "blocks"; }
+    export function resolvePluginUpstream() { return undefined; }
+    export function useExtensions() {
+      return {
+        installedPlugins: [],
+        plugins: { computerUse: false },
+        sources: [],
+        catalogs: {},
+        activeThemeId: "default",
+        setActiveTheme: () => {},
+        refreshAllSources: async () => {},
+      };
+    }
+    useExtensions.getState = () => ({ catalogs: {}, refreshAllSources: async () => {} });
+  `,
+  "../../components/ui": `
+    import React from "react";
+    export const PageBackground = ({ children }) => React.createElement("div", { "data-ui": "PageBackground" }, children);
+    export const Card = ({ children }) => React.createElement("div", { "data-ui": "Card" }, children);
+    export const SectionHeader = ({ title }) => React.createElement("h2", { "data-ui": "SectionHeader" }, title);
+  `,
+  "../../components/rows": `
+    import React from "react";
+    export const Row = ({ title, sub, right }) => React.createElement("div", { "data-ui": "Row", "data-title": title }, React.createElement("strong", null, title), sub ? React.createElement("small", null, sub) : null, right);
+    export const RowDivider = () => React.createElement("hr");
+    export const Toggle = ({ label, value }) => React.createElement("input", { type: "checkbox", "aria-label": label, checked: Boolean(value), readOnly: true });
+  `,
+  "../../components/configParts": `
+    import React from "react";
+    export const ConfigSnackbar = () => null;
+    export const Field = ({ label, children }) => React.createElement("label", null, label, children);
+    export const Input = ({ value, placeholder }) => React.createElement("input", { value: value || "", placeholder, readOnly: true });
+    export const Pill = ({ text, tone }) => React.createElement("span", { "data-ui": "Pill", "data-tone": tone || "plain" }, text);
+  `,
+  "../../components/pocket": `
+    import React from "react";
+    export const PocketButton = ({ children }) => React.createElement("button", { type: "button", "data-ui": "PocketButton" }, children);
+    export const PocketChip = ({ label }) => React.createElement("span", null, label);
+    export const PocketChips = ({ children }) => React.createElement("div", null, children);
+    export const PocketSegmented = ({ segments, value, style }) =>
+      React.createElement(
+        "div",
+        {
+          "data-ui": "PocketSegmented",
+          "data-count": String(segments.length),
+          "data-active": value,
+          "data-min-width": String(style?.minWidth || 0),
+        },
+        segments.map((s) => React.createElement("span", { key: s.value, "data-tab": s.value }, s.label)),
+      );
+    export const PocketSheet = ({ visible, title, children }) =>
+      visible ? React.createElement("div", { "data-ui": "PocketSheet", "data-title": title }, children) : null;
+    export const RowAction = ({ a11y }) => React.createElement("button", { type: "button", "aria-label": a11y });
+  `,
+  "../../theme/theme": `
+    export function usePalette() {
+      return {
+        dark: false,
+        ink: "#111",
+        muted: "#666",
+        primary: "#111",
+        onPrimary: "#fff",
+        divider: "#eee",
+        surface: "#fff",
+        surface2: "#f5f5f5",
+        accentText: "#111",
+      };
+    }
+  `,
+  "../../theme/tokens": `
+    export const fonts = { bodyBold: "System", mono: "Menlo" };
+    export const radius = { sm: 8, md: 12, pill: 999 };
+    export const space = { xs: 4, sm: 8, md: 12, lg: 16 };
+  `,
   "./almaMobile": "export function nextAssistantDraftAfterSend(d) { return d; }",
   "./mobileCompanion": "export function resolveMobileCompanionCharacter() { return { id: 'sheep', name: '小羊' }; }",
   "./mobileLinkPriority": "export function mobileLinkPriority() { return 0; }",
@@ -107,6 +257,7 @@ const STUBS: Record<string, string> = {
 
 (globalThis as Record<string, unknown>).__hpMobileSocialTestStore = storeState;
 (globalThis as Record<string, unknown>).__hpMobileSocialMockConfig = mockConfigState;
+(globalThis as Record<string, unknown>).__hpMobileSocialRouteParams = mockSearchParams;
 
 nodeModule.registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -115,6 +266,12 @@ nodeModule.registerHooks({
     }
     if (specifier in STUBS) {
       return { url: `virtual-mobile-social:${encodeURIComponent(specifier)}`, shortCircuit: true };
+    }
+    if (specifier.endsWith(".webp") || specifier.endsWith(".png")) {
+      return { url: `virtual-mobile-asset:${encodeURIComponent(specifier)}`, shortCircuit: true };
+    }
+    if (context.parentURL?.startsWith("virtual-mobile-social:")) {
+      return nextResolve(specifier, { ...context, parentURL: import.meta.url });
     }
     if (specifier.startsWith(".") && context.parentURL?.startsWith("file://")) {
       for (const ext of [".ts", ".tsx"]) {
@@ -130,13 +287,19 @@ nodeModule.registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url.startsWith("virtual-mobile-asset:")) {
+      return { format: "module", shortCircuit: true, source: "export default 1;" };
+    }
     if (url.startsWith("virtual-mobile-social:")) {
       const key = decodeURIComponent(url.slice("virtual-mobile-social:".length));
       return { format: "module", shortCircuit: true, source: STUBS[key] ?? "export default {};" };
     }
     if (url.endsWith(".ts") || url.endsWith(".tsx")) {
       const filePath = nodeUrl.fileURLToPath(url);
-      const src = nodeFs.readFileSync(filePath, "utf8");
+      // Replace CommonJS `require("...webp")` in RN asset tables so ESM evaluation succeeds cleanly in Node.
+      const src = nodeFs
+        .readFileSync(filePath, "utf8")
+        .replace(/require\(["'][^"']+\.(?:webp|png)["']\)/g, "1");
       const out = ts.transpileModule(src, {
         fileName: filePath,
         compilerOptions: {
@@ -152,6 +315,7 @@ nodeModule.registerHooks({
 });
 
 const mobileAssistant = await import("../src/lib/assistant.ts");
+const { default: PluginsScreen } = await import("../src/app/assistant-config/plugins.tsx");
 
 test("MOBILE_SOCIAL_PLATFORMS covers all 5 official QR IM platforms including QQ", () => {
   const ids = mobileAssistant.MOBILE_SOCIAL_PLATFORMS.map((p) => p.id);
@@ -163,43 +327,69 @@ test("MOBILE_SOCIAL_PLATFORMS covers all 5 official QR IM platforms including QQ
   assert.ok(ids.includes("dingtalk"));
 });
 
-test("brandForMobileConnector and formatMobileSocialLiveState classify all 5 platforms and live states accurately", () => {
-  const cases: Array<{ conn: AssistantConnectorConfig; expectedBrand: string; expectedLabel: string }> = [
-    {
-      conn: { id: "c1", kind: "wechat", label: "微信", enabled: true, liveState: "connected" },
-      expectedBrand: "wechat",
-      expectedLabel: "长轮询在线",
-    },
-    {
-      conn: { id: "c2", kind: "wechat", label: "微信", enabled: true, liveState: "expired" },
-      expectedBrand: "wechat",
-      expectedLabel: "已过期需重扫",
-    },
-    {
-      conn: { id: "c3", kind: "qq", label: "QQ", enabled: true, liveState: "connected" },
-      expectedBrand: "qq",
-      expectedLabel: "长连接在线",
-    },
-    {
-      conn: { id: "c4", kind: "feishu", label: "飞书", enabled: true, liveState: "needs_pairing" },
-      expectedBrand: "feishu",
-      expectedLabel: "待认主",
-    },
-    {
-      conn: { id: "c5", kind: "wecom", label: "企业微信", enabled: true, liveState: "connected" },
-      expectedBrand: "wecom",
-      expectedLabel: "长连接在线",
-    },
-    {
-      conn: { id: "c6", kind: "webhook", label: "钉钉", endpoint: "dingtalk://app/dt1", enabled: true, liveState: "failed" },
-      expectedBrand: "dingtalk",
-      expectedLabel: "连接异常",
-    },
+test("Runtime 5-platform x 7-state matrix: formatMobileSocialLiveState never falsely renders green 已启用 and aligns all live badges", () => {
+  const platforms: Array<{ kind: AssistantConnectorConfig["kind"]; expectedOnline: string }> = [
+    { kind: "wechat", expectedOnline: "长轮询在线" },
+    { kind: "feishu", expectedOnline: "长连接在线" },
+    { kind: "qq", expectedOnline: "长连接在线" },
+    { kind: "wecom", expectedOnline: "长连接在线" },
+    { kind: "dingtalk", expectedOnline: "长连接在线" },
   ];
 
-  for (const item of cases) {
-    assert.equal(mobileAssistant.brandForMobileConnector(item.conn), item.expectedBrand);
-    assert.equal(mobileAssistant.formatMobileSocialLiveState(item.conn).label, item.expectedLabel);
+  for (const { kind, expectedOnline } of platforms) {
+    assert.deepEqual(
+      mobileAssistant.formatMobileSocialLiveState({
+        id: `${kind}_ok`,
+        kind,
+        label: kind,
+        enabled: true,
+        liveState: "connected",
+        ownerPaired: true,
+      }),
+      { label: expectedOnline, tone: "good" },
+    );
+
+    assert.deepEqual(
+      mobileAssistant.formatMobileSocialLiveState({
+        id: `${kind}_unpaired`,
+        kind,
+        label: kind,
+        enabled: true,
+        liveState: "connected",
+        ownerPaired: false,
+      }),
+      { label: "待认主", tone: "soft" },
+    );
+
+    assert.deepEqual(
+      mobileAssistant.formatMobileSocialLiveState({
+        id: `${kind}_pair`,
+        kind,
+        label: kind,
+        enabled: true,
+        liveState: "needs_pairing",
+        ownerPaired: false,
+      }),
+      { label: "待认主", tone: "soft" },
+    );
+
+    for (const [state, expectedLabel] of [
+      ["needs_credentials", "需补全密钥"],
+      ["expired", "已过期需重扫"],
+      ["failed", "连接异常"],
+      [undefined, "需重新扫码"],
+    ] as const) {
+      const res = mobileAssistant.formatMobileSocialLiveState({
+        id: `${kind}_${state ?? "undef"}`,
+        kind,
+        label: kind,
+        enabled: true,
+        ...(state ? { liveState: state } : {}),
+      });
+      assert.equal(res.label, expectedLabel, `${kind}/${state ?? "undef"} label mismatch`);
+      assert.notEqual(res.tone, "good", `${kind}/${state ?? "undef"} must NEVER render green good tone`);
+      assert.notEqual(res.label, "已启用", `${kind}/${state ?? "undef"} must NEVER render 已启用`);
+    }
   }
 });
 
@@ -238,42 +428,70 @@ test("Mobile 5-IM demo QR start -> poll -> complete and manual credential bindin
   assert.equal(testRes.ok, true);
 });
 
-test("Legacy unsealed WeChat & failed connectors never falsely render green 已启用 in Mobile live state", () => {
-  const legacyCases: AssistantConnectorConfig[] = [
-    { id: "leg1", kind: "wechat", label: "旧微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "needs_credentials" },
-    { id: "leg2", kind: "wechat", label: "无状态微信", enabled: true },
-    { id: "leg3", kind: "wechat", label: "过期微信", enabled: true, liveState: "expired" },
-    { id: "leg4", kind: "qq", label: "异常QQ", enabled: true, liveState: "failed" },
-  ];
-  for (const conn of legacyCases) {
-    const badge = mobileAssistant.formatMobileSocialLiveState(conn);
-    assert.notEqual(badge.tone, "good", `${conn.id} must NEVER render green good tone`);
-    assert.notEqual(badge.label, "已启用", `${conn.id} must NEVER render 已启用`);
-  }
+test("Runtime social platform search filter & section visibility hide empty social card on all-tab and keep empty state on social-tab", () => {
+  assert.equal(mobileAssistant.filterMobileSocialPlatforms("").length, 5);
+  assert.deepEqual(
+    mobileAssistant.filterMobileSocialPlatforms("qq").map((p) => p.id),
+    ["qq"],
+  );
+  assert.deepEqual(
+    mobileAssistant.filterMobileSocialPlatforms("企业微信").map((p) => p.id),
+    ["wecom"],
+  );
+  assert.deepEqual(
+    mobileAssistant.filterMobileSocialPlatforms("钉钉").map((p) => p.id),
+    ["dingtalk"],
+  );
+  assert.deepEqual(mobileAssistant.filterMobileSocialPlatforms("zz_nonexistent_platform_999"), []);
 
-  // R2-P2: connected with ownerPaired === false must surface 待认主 (aligned with Desktop)
-  const unpairedConnected = mobileAssistant.formatMobileSocialLiveState({
-    id: "c_unpaired_live",
-    kind: "wechat",
-    label: "微信",
-    enabled: true,
-    liveState: "connected",
-    ownerPaired: false,
-  });
-  assert.deepEqual(unpairedConnected, { label: "待认主", tone: "soft" });
+  assert.equal(mobileAssistant.shouldShowMobileSocialSection("all", 0), false);
+  assert.equal(mobileAssistant.shouldShowMobileSocialSection("all", 2), true);
+  assert.equal(mobileAssistant.shouldShowMobileSocialSection("social", 0), true);
+  assert.equal(mobileAssistant.shouldShowMobileSocialSection("social", 5), true);
+  assert.equal(mobileAssistant.shouldShowMobileSocialSection("themes", 5), false);
 });
 
-test("Mobile plugins screen wires 5-IM QRCode sheet, horizontal 6-tab bar, empty search guard, rescan CTA, and stays brand-clean", () => {
-  const pluginsPath = nodeUrl.fileURLToPath(new URL("../src/app/assistant-config/plugins.tsx", import.meta.url));
-  const src = nodeFs.readFileSync(pluginsPath, "utf8");
-  assert.match(src, /MOBILE_SOCIAL_PLATFORMS/);
-  assert.match(src, /<QRCode\s+value=\{socialQr\.qrUrl\}/);
-  assert.match(src, /formatMobileSocialLiveState/);
-  assert.match(src, /扫码一键接入/);
-  assert.match(src, /重新扫码接入/);
-  assert.match(src, /MARKET_TAB_MIN_ITEM_WIDTH_PX/);
-  assert.match(src, /horizontal[\s\S]*showsHorizontalScrollIndicator=\{false\}[\s\S]*<PocketSegmented/);
-  assert.match(src, /showSocial && \(filteredSocialPlatforms\.length > 0 \|\| tab === "social"\)/);
-  assert.match(src, /无匹配社交平台/);
-  assert.doesNotMatch(src, /xc-reminder|omp-im|ibuki|小吹/i);
+test("Real React render of <PluginsScreen />: renders horizontal 6-tab bar, all 5 IM platforms, anti-fake-green live pills, and brand-clean output", () => {
+  // 1. Default empty connectors render on "all" tab -> 6 tabs inside horizontal ScrollView + all 5 IM rows with "扫码接入"
+  (globalThis as Record<string, unknown>).__hpMobileSocialRouteParams = { tab: "all" };
+  (globalThis as Record<string, unknown>).__hpMobileSocialMockConfig = { rev: 1, connectors: [] };
+  const emptyHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+  assert.match(emptyHtml, /data-rn="ScrollView"[^>]*data-horizontal="true"/, "6-tab bar must render inside a horizontal ScrollView");
+  assert.match(emptyHtml, /data-ui="PocketSegmented"[^>]*data-count="6"/, "PocketSegmented must render all 6 market tabs");
+  assert.match(emptyHtml, /社交账号（扫码一键接入）/);
+  for (const label of ["微信", "飞书 / Lark", "QQ", "企业微信", "钉钉"]) {
+    assert.ok(emptyHtml.includes(`data-title="${label}"`), `rendered PluginsScreen must include ${label} row`);
+  }
+  assert.match(emptyHtml, /data-ui="Pill"[^>]*>扫码接入</);
+  assert.doesNotMatch(emptyHtml, /xc-reminder|omp-im|ibuki|小吹/i);
+
+  // 2. Render with mixed live & legacy unsealed connectors on "social" tab -> accurate pills, ZERO fake green "已启用"
+  (globalThis as Record<string, unknown>).__hpMobileSocialRouteParams = { tab: "social" };
+  (globalThis as Record<string, unknown>).__hpMobileSocialMockConfig = {
+    rev: 2,
+    connectors: [
+      { id: "c_wx", kind: "wechat", role: "im", label: "微信", enabled: true, liveState: "connected", ownerPaired: true },
+      { id: "c_fs", kind: "feishu", role: "im", label: "飞书", enabled: true, liveState: "needs_pairing", ownerPaired: false },
+      { id: "c_qq", kind: "qq", role: "im", label: "QQ", enabled: true, liveState: "connected", ownerPaired: false },
+      { id: "c_wc", kind: "wecom", role: "im", label: "企业微信", enabled: true, liveState: "needs_credentials" },
+      { id: "c_dt", kind: "dingtalk", role: "im", label: "钉钉", enabled: true, liveState: "expired" },
+    ],
+  };
+  const liveHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+  assert.match(liveHtml, /data-tone="good">长轮询在线</);
+  assert.match(liveHtml, /data-tone="soft">待认主</);
+  assert.match(liveHtml, /data-tone="plain">需补全密钥</);
+  assert.match(liveHtml, /data-tone="plain">已过期需重扫</);
+  assert.equal(liveHtml.includes(">已启用<"), false, "rendered social tab must NEVER show fake green 已启用");
+
+  // 3. Render with legacy beta.1 unenriched WeChat connector (liveState: undefined) -> MUST show plain "需重新扫码", NEVER good "已启用"
+  (globalThis as Record<string, unknown>).__hpMobileSocialMockConfig = {
+    rev: 3,
+    connectors: [
+      { id: "c_wx_beta1", kind: "wechat", role: "im", label: "旧微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/" },
+    ],
+  };
+  const legacyHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+  assert.match(legacyHtml, /data-tone="plain">需重新扫码</);
+  assert.equal(legacyHtml.includes('data-tone="good">已启用<'), false);
 });

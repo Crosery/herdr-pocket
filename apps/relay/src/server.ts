@@ -852,15 +852,7 @@ export class Relay {
   private syncSocialOutboundAdapters(): void {
     const liveChannels = new Set<"feishu" | "wechat" | "qq" | "dingtalk" | "wecom">();
     for (const conn of this.getSocialChannelSnapshots()) {
-      if (!conn.enabled) continue;
-      if (
-        conn.liveState === "needs_credentials" ||
-        conn.liveState === "expired" ||
-        conn.liveState === "failed" ||
-        conn.liveState === "paused"
-      ) {
-        continue;
-      }
+      if (!conn.enabled || conn.liveState !== "connected" || conn.ownerPaired === false) continue;
       const ep = (conn.endpoint ?? "").toLowerCase();
       if (conn.kind === "wecom" || ep.startsWith("wecom://")) {
         liveChannels.add("wecom");

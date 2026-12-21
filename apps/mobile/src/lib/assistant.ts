@@ -1800,6 +1800,23 @@ export const MOBILE_SOCIAL_PLATFORMS: readonly MobileSocialPlatformSpec[] = [
   },
 ];
 
+export function filterMobileSocialPlatforms(query: string): MobileSocialPlatformSpec[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [...MOBILE_SOCIAL_PLATFORMS];
+  return MOBILE_SOCIAL_PLATFORMS.filter((item) => {
+    const hay = `${item.id} ${item.name} ${item.tagline}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+export function shouldShowMobileSocialSection(
+  tab: "all" | "social" | "themes" | "plugins" | "installed" | "sources",
+  filteredCount: number,
+): boolean {
+  if (tab === "social") return true;
+  return tab === "all" && filteredCount > 0;
+}
+
 export function brandForMobileConnector(c: AssistantConnectorConfig): SocialQrPlatform | null {
   const ep = (c.endpoint ?? "").toLowerCase();
   const lbl = (c.label ?? "").toLowerCase();

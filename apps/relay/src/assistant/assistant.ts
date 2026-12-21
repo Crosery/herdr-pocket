@@ -1768,21 +1768,23 @@ export class Assistant {
     const out = new Set<AssistantReachoutChannel>(["phone_push", "desktop_notify"]);
     for (const c of this.currentSocialSnapshots()) {
       if (!c.enabled) continue;
-      if (
-        c.liveState === "needs_credentials" ||
-        c.liveState === "expired" ||
-        c.liveState === "failed" ||
-        c.liveState === "paused"
-      ) {
-        continue;
-      }
       const ep = (c.endpoint || "").toLowerCase();
-      if (c.kind === "wecom" || ep.startsWith("wecom://")) {
-        out.add("wecom");
-        continue;
-      }
-      if (c.kind === "dingtalk" || ep.startsWith("dingtalk://")) {
-        out.add("dingtalk");
+      const managedImChannel: AssistantReachoutChannel | null =
+        c.kind === "wecom" || ep.startsWith("wecom://")
+          ? "wecom"
+          : c.kind === "dingtalk" || ep.startsWith("dingtalk://")
+            ? "dingtalk"
+            : c.kind === "wechat"
+              ? "wechat"
+              : c.kind === "feishu"
+                ? "feishu"
+                : c.kind === "qq"
+                  ? "qq"
+                  : null;
+      if (managedImChannel) {
+        // Strict reachout gate for all 5 managed IM bridges: MUST be live connected AND paired.
+        if (c.liveState !== "connected" || c.ownerPaired === false) continue;
+        out.add(managedImChannel);
         continue;
       }
       const ch = normalizeReachoutChannel(c.kind);
@@ -9221,9 +9223,10 @@ export class Assistant {
       } else if (c.liveState === "connecting" || c.liveState === "reconnecting") {
         status = c.ownerPaired ? "连接中·已认主" : "连接中";
       } else if (c.liveState === "connected") {
-        status = c.ownerPaired === false ? "已连接·待认主" : "已连接·已认主";
+        status = c.ownerPaired === false ? "待认主" : "已连接·已认主";
       } else {
-        status = c.ownerPaired ? "已启用·已认主" : "已启用";
+        // Never falsely claim "已启用" or "已连接" for a managed social connector whose liveState is missing.
+        status = "未建立连接，需重新扫码或检查凭证";
       }
       entries.push(`${display}（${status}）`);
     }
