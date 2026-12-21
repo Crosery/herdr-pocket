@@ -16,7 +16,6 @@ import {
   type AssistantInlineAction,
   type AssistantInlineAnchor,
   type AssistantItem,
-  type AssistantOrigin,
   type Notice,
 } from "@herdr-pocket/protocol";
 import { ackIncident } from "../lib/assistant";
@@ -24,12 +23,10 @@ import {
   formatMobileAnchorLabel,
   formatMobileDeliveredChannels,
   formatMobileFriendlyTarget,
-  formatMobileOriginMicroIndicator,
   isMobileInlineProseNotice,
   parseMobileInlineMarkdownRuns,
   resolveMobileDotColorKey,
   resolveMobileNoticeAnchorStatus,
-  resolveMobileOriginDotColorKey,
   sanitizeMobileInlineText,
   splitMobileProseWithAnchors,
 } from "../lib/assistantInlineProse";
@@ -93,31 +90,6 @@ function clock(ts: number): string {
 
 const CAPSULE_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 const META_LINK_HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 } as const;
-
-/** Quiet, borderless cross-channel micro-indicator rendered inline inside bottom message metadata rows. */
-export const MobileChannelOriginMicro = memo(function MobileChannelOriginMicro({
-  origin,
-  role,
-}: {
-  origin?: AssistantOrigin;
-  role?: "user" | "assistant";
-}) {
-  const p = usePalette();
-  const label = useMemo(() => formatMobileOriginMicroIndicator(origin, role), [origin, role]);
-  if (!label) return null;
-  const dotColor = p[resolveMobileOriginDotColorKey(origin?.channel)];
-  return (
-    <View
-      testID="assistant-origin-tag"
-      style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}
-    >
-      <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: dotColor }} />
-      <Text numberOfLines={1} style={{ color: p.faint, fontSize: 11, fontFamily: fonts.bodySemi, flexShrink: 1 }}>
-        {label}
-      </Text>
-    </View>
-  );
-});
 
 export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   anchors,

@@ -1395,19 +1395,33 @@ export async function deleteAssistantReminder(id: string): Promise<void> {
   assistantStore.set((prev) => ({ ...prev, reminders: prev.reminders.filter((r) => r.id !== id) }));
 }
 
-function publishConfig(config: AssistantConfigView) {
+let configLoadSeq = 0;
+let lastPublishedConfigSeq = 0;
+
+function publishConfig(config: AssistantConfigView, seq?: number) {
   const current = assistantConfigStore.get().config;
-  // Accept equal rev so same-rev bridge liveState transitions (connecting -> connected / needs_pairing) refresh immediately.
-  if (!current || config.rev >= current.rev) assistantConfigStore.set({ config });
+  if (current && config.rev < current.rev) return;
+  if (current && config.rev === current.rev && seq !== undefined && seq < lastPublishedConfigSeq) {
+    // Reject slower out-of-order response at the same rev so stale connecting never overwrites newer connected.
+    return;
+  }
+  if (seq !== undefined) {
+    lastPublishedConfigSeq = Math.max(lastPublishedConfigSeq, seq);
+  } else {
+    lastPublishedConfigSeq = ++configLoadSeq;
+  }
+  assistantConfigStore.set({ config });
 }
 
 export async function loadAssistantConfig(): Promise<boolean> {
   const server = settingsStore.get().server;
   if (!server) return false;
   const current = capturePairing();
+  const mySeq = ++configLoadSeq;
   assistantConfigStore.set({ loading: true });
   try {
     if (isMockServer(server)) {
+      lastPublishedConfigSeq = Math.max(lastPublishedConfigSeq, mySeq);
       assistantConfigStore.set({ config: mockApi.configView(), prompts: mockApi.prompts(), loaded: true, loading: false });
       return true;
     }
@@ -1417,8 +1431,12 @@ export async function loadAssistantConfig(): Promise<boolean> {
     ]);
     if (!current()) return false;
     if (!Number.isInteger(config?.rev)) throw new Error("Invalid assistant settings");
-    publishConfig(config);
-    assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
+    publishConfig(config, mySeq);
+    if (mySeq >= lastPublishedConfigSeq) {
+      assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
+    } else {
+      assistantConfigStore.set({ loaded: true, loading: false });
+    }
     return true;
   } catch {
     if (current()) assistantConfigStore.set({ loading: false });
@@ -1429,6 +1447,7 @@ export async function loadAssistantConfig(): Promise<boolean> {
 export async function saveAssistantConfig(patch: AssistantConfigChange): Promise<AssistantConfigView> {
   const server = settingsStore.get().server;
   const current = capturePairing();
+  const mySeq = ++configLoadSeq;
   const view = server && isMockServer(server)
     ? mockApi.saveConfig(patch)
     : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
@@ -1437,7 +1456,7 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
   if (lastQueuedConfig && view.rev >= lastQueuedConfig.config.rev) {
     lastQueuedConfig = null;
   }
-  publishConfig(view);
+  publishConfig(view, mySeq);
   return view;
 }
 
@@ -1509,10 +1528,11 @@ export async function saveAssistantConfigWithRevRetry(
     if (!initial) throw new Error("尚未加载助理设置，请稍后重试");
 
     try {
+      const saveSeq = ++configLoadSeq;
       const view = await postAssistantConfigRaw(buildPatch(initial), current);
       lastQueuedConfig = { pairing: myPairing, config: view };
       if (myEpoch === configSaveEpoch) {
-        publishConfig(view);
+        publishConfig(view, saveSeq);
       }
       return view;
     } catch (err) {
@@ -1534,10 +1554,11 @@ export async function saveAssistantConfigWithRevRetry(
       }
       const refreshed = latestKnownAssistantConfig(myPairing);
       if (!refreshed) throw err;
+      const retrySeq = ++configLoadSeq;
       const view = await postAssistantConfigRaw(buildPatch(refreshed), current);
       lastQueuedConfig = { pairing: myPairing, config: view };
       if (myEpoch === configSaveEpoch) {
-        publishConfig(view);
+        publishConfig(view, retrySeq);
       }
       return view;
     }

@@ -188,10 +188,14 @@ const demo = () => isMockServer(useSettings.getState().server);
 
 /** Bumped when the server changes, so an answer from the old one is dropped. */
 let generation = 0;
+/** Monotonic sequence guarding same-rev out-of-order GET/POST responses from regressing fresher bridge liveState. */
+let configLoadSeq = 0;
+let lastAppliedConfigSeq = 0;
 
 useSettings.subscribe((s, prev) => {
   if (s.server === prev.server) return;
   generation++;
+  lastAppliedConfigSeq = 0;
   useAssistantConfig.setState({ ...EMPTY });
   if (isMockServer(s.server)) mockConfig.restart();
 });
@@ -201,11 +205,19 @@ useSettings.subscribe((s, prev) => {
 export async function loadConfig(): Promise<void> {
   if (!useSettings.getState().server) return;
   const gen = generation;
+  const mySeq = ++configLoadSeq;
   try {
     const config = demo() ? await mockConfig.view() : await request<AssistantConfigView>("/v1/assistant/config");
-    if (gen === generation) useAssistantConfig.setState({ config, configError: null, configStale: false });
+    if (gen !== generation) return;
+    const current = useAssistantConfig.getState().config;
+    if (current && config.rev < current.rev) return;
+    if (current && config.rev === current.rev && mySeq < lastAppliedConfigSeq) return;
+    lastAppliedConfigSeq = Math.max(lastAppliedConfigSeq, mySeq);
+    useAssistantConfig.setState({ config, configError: null, configStale: false });
   } catch (e) {
-    if (gen === generation) useAssistantConfig.setState({ configError: asRequestError(e).message, configStale: false });
+    if (gen === generation && mySeq >= lastAppliedConfigSeq) {
+      useAssistantConfig.setState({ configError: asRequestError(e).message, configStale: false });
+    }
   }
 }
 
@@ -228,9 +240,13 @@ async function sendChange(change: Omit<AssistantConfigChange, "rev">): Promise<A
   if (!s.config) throw new ConfigRequestError(s.configError ?? "还没读到小羊的设置", 0);
   const body: AssistantConfigChange = { ...change, rev: s.config.rev };
   const gen = generation;
+  const mySeq = ++configLoadSeq;
   try {
     const config = demo() ? await mockConfig.change(body) : await request<AssistantConfigView>("/v1/assistant/config", { body });
-    if (gen === generation) useAssistantConfig.setState({ config, configError: null, configStale: false });
+    if (gen === generation) {
+      lastAppliedConfigSeq = Math.max(lastAppliedConfigSeq, mySeq);
+      useAssistantConfig.setState({ config, configError: null, configStale: false });
+    }
     return config;
   } catch (e) {
     const err = asRequestError(e);
@@ -746,8 +762,13 @@ export function onAssistantConfigFrame(f: Extract<ServerFrame, { type: "assistan
     // and must still refresh; regular client edits at rev <= have.rev are already reflected.
     if (have && (isBridgeStateEvent ? f.rev < have.rev : f.rev <= have.rev)) return;
     if (isBridgeStateEvent) {
-      if (watching.config === 0) useAssistantConfig.setState({ configStale: true });
-      void loadConfig();
+      // Fire a single immediate fetch when connected instead of also flipping configStale
+      // (which would trigger mounted screen effects to issue a duplicate second GET).
+      if (useSettings.getState().server) {
+        void loadConfig();
+      } else {
+        useAssistantConfig.setState({ configStale: true });
+      }
       return;
     }
     if (watching.config > 0) void loadConfig().then(() => who && flash(`${who}刚改了小羊的设置，这里已经更新`));

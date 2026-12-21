@@ -188,16 +188,21 @@ const REACHOUT_CHANNEL_SET = new Set<string>(ASSISTANT_REACHOUT_CHANNELS);
 const ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
 
 const OPAQUE_SENDER_PATTERNS: readonly RegExp[] = [
-  /@im\.wechat\b/i,
+  /@(?:im\.wechat|chatroom|openim)\b/i,
   /(?:^|\.)(?:im\.)?wechat$/i,
   /^[a-z0-9_-]{0,4}\.(?:wechat|weixin|ilink|feishu|lark|wecom|dingtalk|qq)$/i,
-  /^(?:wxid_|wx_|ou_|oc_|on_|om_|cli_|ilink_|qq_|wecom_|ding_|dt_|open_?id[_:-]|user_?id[_:-]|bot_?id[_:-]|union_?id[_:-]|feishu(?:-(?:dm|group))?:|wechat(?:-(?:dm|group))?:|qq(?:-(?:dm|group))?:|wecom(?:-(?:dm|group))?:|dingtalk(?:-(?:dm|group))?:|slack:|telegram:|hc:|agent:|session:|thread:|host:|device:)/i,
-  /^[0-9a-f]{8,}$/i,
+  /^\$:LWCP_/i,
+  /^(?:wxid_|wx_|ou_|oc_|on_|om_|cli_|ilink_|qq_|wecom_|ding_|dt_|(?:gid|group|room|cid|uid|staff|corp|ext)[_:-]|open_?id[_:-]|user_?id[_:-]|bot_?id[_:-]|union_?id[_:-]|feishu(?:-(?:dm|group))?:|wechat(?:-(?:dm|group))?:|qq(?:-(?:dm|group))?:|wecom(?:-(?:dm|group))?:|dingtalk(?:-(?:dm|group))?:|slack:|telegram:|hc:|agent:|session:|thread:|host:|device:)/i,
+  /^(?=.*\d)[0-9a-f]{8,15}$/i,
+  /^[0-9a-f]{16,}$/i,
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
   /^\d{6,}$/,
-  /^[._@][a-z0-9._-]{3,}$/i,
+  /^[._][a-z0-9._-]{3,}$/i,
   /^(?=.*\d)[A-Za-z0-9_-]{16,}$/,
-  /^(?=(?:.*\d){3,})(?=.*[A-Za-z])[A-Za-z0-9_-]{8,}$/,
+  /^(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9_-]{20,}$/,
+  /^[A-Z0-9_-]{20,}$/,
+  /^(?=(?:.*\d){5,})(?=.*[A-Za-z])[A-Za-z0-9_-]{8,}$/,
+  /^(?=(?:.*\d){3,})(?=.*[A-Za-z])(?=.*(?:\d[A-Za-z]|[A-Za-z]\d).*(?:\d[A-Za-z]|[A-Za-z]\d))[A-Za-z0-9_-]{8,}$/,
 ];
 
 /**
@@ -255,7 +260,7 @@ export function stripRedundantChannelPrefix(
     .sort((a, b) => b.length - a.length)
     .map(escapeRegExpLiteral)
     .join("|");
-  const prefixRe = new RegExp(`^\\s*(?:\\[(?:${alternation})\\]|【(?:${alternation})】)[\\t ]*`, "i");
+  const prefixRe = new RegExp(`^\\s*(?:\\[(?:${alternation})\\]|【(?:${alternation})】)(?:[\\t ]*\\r?\\n|[\\t ]*)`, "i");
   const match = prefixRe.exec(text);
   if (!match) return text;
   const stripped = text.slice(match[0].length);

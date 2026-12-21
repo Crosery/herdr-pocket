@@ -373,13 +373,13 @@ installMobileTsxHooks({
   stripBinaryRequires: true,
 });
 
-const { onAssistantConfigFrame, useAssistantConfig } = await import("../src/lib/assistantConfig.ts");
+const { onAssistantConfigFrame, loadConfig, useAssistantConfig } = await import("../src/lib/assistantConfig.ts");
 const {
   formatMobileOriginBadge,
   formatMobileOriginMicroIndicator,
   resolveMobileOriginDotColorKey,
 } = await import("../src/lib/assistantInlineProse.ts");
-const { MobileChannelOriginMicro } = await import("../src/components/notice.tsx");
+const { MobileChannelOriginMicro } = await import("../src/components/MobileChannelOriginMicro.tsx");
 const { default: PluginsScreen } = await import("../src/app/assistant-config/plugins.tsx");
 
 test("Mobile onAssistantConfigFrame refreshes same-rev bridge liveState transitions across all 5 bridges while keeping non-bridge same-rev dedup", async () => {
@@ -451,10 +451,94 @@ test("Mobile onAssistantConfigFrame refreshes same-rev bridge liveState transiti
       const beforeCount: number = loadConfigFetchCount;
       onAssistantConfigFrame({ type: "assistant_config", what: "config", rev: INITIAL_CONFIG_REV, by: bridgeActor });
       await new Promise((r) => setTimeout(r, MICRO_TICK_WAIT_MS));
-      assert.equal(loadConfigFetchCount, beforeCount + 1, `${bridgeActor} same-rev frame MUST trigger loadConfig()`);
+      assert.equal(loadConfigFetchCount, beforeCount + 1, `${bridgeActor} same-rev frame MUST trigger exactly 1 loadConfig()`);
       assert.equal(useAssistantConfig.getState().config?.connectors?.[0]?.liveState, "connected");
     }
+
+    // P1-3a: Mounted <PluginsScreen /> + 1 bridge frame issues EXACTLY 1 GET (0 duplicate stale-effect refetch!)
+    host.reset();
+    let mountedTree = host.render(PluginsScreen);
+    host.flushEffects();
+    const fetchBeforeMountedBridge: number = loadConfigFetchCount;
+    onAssistantConfigFrame({ type: "assistant_config", what: "config", rev: INITIAL_CONFIG_REV, by: "wechat-bridge" });
+    mountedTree = host.render(PluginsScreen);
+    host.flushEffects();
+    await new Promise((r) => setTimeout(r, MICRO_TICK_WAIT_MS));
+    assert.equal(
+      loadConfigFetchCount,
+      fetchBeforeMountedBridge + 1,
+      "P1-3: mounted PluginsScreen must issue at most 1 HTTP GET per bridge event (0 double-fetch)",
+    );
+    assert.ok(mountedTree.length > 0);
+    host.reset();
+
+    // P1-3b: Out-of-order concurrent same-rev loadConfig(): slow connecting MUST NOT overwrite fresher fast connected
+    let releaseSlowMobile!: () => void;
+    let notifySlowMobileStarted!: () => void;
+    const slowMobileStarted = new Promise<void>((r) => {
+      notifySlowMobileStarted = r;
+    });
+    let raceCall = 0;
+    globalThis.fetch = (async () => {
+      raceCall += 1;
+      if (raceCall === 1) {
+        notifySlowMobileStarted();
+        await new Promise<void>((r) => {
+          releaseSlowMobile = r;
+        });
+        return new Response(
+          JSON.stringify({
+            ...serverConfigPayload,
+            rev: INITIAL_CONFIG_REV,
+            connectors: [
+              {
+                id: "c_wx_1",
+                kind: "wechat",
+                role: "im",
+                label: "微信",
+                enabled: true,
+                liveState: "connecting",
+                ownerPaired: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ...serverConfigPayload,
+          rev: INITIAL_CONFIG_REV,
+          connectors: [
+            {
+              id: "c_wx_1",
+              kind: "wechat",
+              role: "im",
+              label: "微信",
+              enabled: true,
+              liveState: "connected",
+              ownerPaired: true,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const slowMobileLoad = loadConfig();
+    await slowMobileStarted;
+    const fastMobileLoad = loadConfig();
+    await fastMobileLoad;
+    assert.equal(useAssistantConfig.getState().config?.connectors?.[0]?.liveState, "connected");
+    releaseSlowMobile();
+    await slowMobileLoad;
+    assert.equal(
+      useAssistantConfig.getState().config?.connectors?.[0]?.liveState,
+      "connected",
+      "P1-3: slower out-of-order same-rev connecting response MUST NOT regress Mobile store to connecting",
+    );
   } finally {
+    host.reset();
     globalThis.fetch = origFetch;
   }
 });
@@ -471,11 +555,21 @@ test("Mobile <MobileChannelOriginMicro /> renders clean borderless bottom indica
   assert.equal(resolveMobileOriginDotColorKey("wechat"), "mint");
   assert.equal(resolveMobileOriginDotColorKey("qq"), "accentText");
 
-  // Real component renders via interactive React host
+  // Real SSOT component renders (the exact MobileChannelOriginMicro rendered inside (tabs)/index.tsx Meta)
+  const testPalette = {
+    faint: "#71717A",
+    muted: "#52525B",
+    mint: "#15803D",
+    sky: "#0369A1",
+    accentText: "#1D4ED8",
+    lavender: "#6366F1",
+    error: "#B91C1C",
+  };
   host.reset();
   const wxUserTree = host.render(MobileChannelOriginMicro, {
     origin: { channel: "wechat", chatType: "dm", sender: "m.wechat", direction: "inbound" },
     role: "user",
+    palette: testPalette,
   });
   assert.equal(collectText(wxUserTree), "微信");
   assert.equal(collectText(wxUserTree).includes("m.wechat"), false);
@@ -491,6 +585,7 @@ test("Mobile <MobileChannelOriginMicro /> renders clean borderless bottom indica
   const wxGroupTree = host.render(MobileChannelOriginMicro, {
     origin: { channel: "wechat", chatType: "group", sender: "张三", direction: "inbound" },
     role: "user",
+    palette: testPalette,
   });
   assert.equal(collectText(wxGroupTree), "微信群 · 张三");
 
@@ -498,6 +593,7 @@ test("Mobile <MobileChannelOriginMicro /> renders clean borderless bottom indica
   const qqOutTree = host.render(MobileChannelOriginMicro, {
     origin: { channel: "qq", chatType: "dm", direction: "outbound_reachout" },
     role: "assistant",
+    palette: testPalette,
   });
   assert.equal(collectText(qqOutTree), "发往 QQ");
   const qqDot = findNodes(qqOutTree, (n) => flattenStyle(n.props?.style).width === 5)[0];
@@ -507,6 +603,7 @@ test("Mobile <MobileChannelOriginMicro /> renders clean borderless bottom indica
   const appTree = host.render(MobileChannelOriginMicro, {
     origin: { channel: "app", chatType: "dm" },
     role: "user",
+    palette: testPalette,
   });
   assert.equal(appTree.length, 0, "default App message renders 0 channel indicator");
 });
@@ -612,6 +709,73 @@ test("Mobile <PluginsScreen /> QR completion shows confirmation + 立即返回 a
       0,
       "clicking 立即返回 must close QR sheet immediately back to parent list",
     );
+
+    // Flow C (P2-1): Switching platform mid-async demo completion ignores stale completion & never auto-closes new sheet
+    let releaseStaleDemo!: (v: unknown) => void;
+    const origCompleteDemo = (
+      (globalThis as Record<string, unknown>).__hpMobileT1QrBridge as { completeDemo: (id: string) => Promise<unknown> }
+    ).completeDemo;
+    (
+      (globalThis as Record<string, unknown>).__hpMobileT1QrBridge as { completeDemo: (id: string) => Promise<unknown> }
+    ).completeDemo = () => new Promise((resolve) => {
+      releaseStaleDemo = resolve;
+    });
+
+    try {
+      const wxRow3 = findNodes(tree, (n) => n.tag === "Row" && n.props?.title === "微信")[0];
+      assert.ok(wxRow3 && typeof wxRow3.props?.onPress === "function");
+      wxRow3.props.onPress();
+      await new Promise((r) => setTimeout(r, MICRO_TICK_WAIT_MS));
+      tree = host.render(PluginsScreen);
+      host.flushEffects();
+
+      const demoBtn3 = findNodes(
+        tree,
+        (n) => n.tag === "PocketButton" && collectText([n]).includes("模拟扫码确认"),
+      )[0];
+      assert.ok(demoBtn3 && typeof demoBtn3.props?.onPress === "function");
+      demoBtn3.props.onPress();
+
+      // Dismiss WeChat and open QQ BEFORE stale WeChat demo promise resolves
+      const sheet3 = findNodes(tree, (n) => n.tag === "PocketSheet")[0];
+      assert.ok(sheet3 && typeof sheet3.props?.onDismiss === "function");
+      sheet3.props.onDismiss();
+      tree = host.render(PluginsScreen);
+      host.flushEffects();
+
+      const qqRow = findNodes(tree, (n) => n.tag === "Row" && n.props?.title === "QQ")[0];
+      assert.ok(qqRow && typeof qqRow.props?.onPress === "function");
+      qqRow.props.onPress();
+      await new Promise((r) => setTimeout(r, MICRO_TICK_WAIT_MS));
+      tree = host.render(PluginsScreen);
+      host.flushEffects();
+
+      // Now resolve stale WeChat completion -> MUST be ignored and QQ QR sheet MUST remain open!
+      releaseStaleDemo({
+        id: "stale_wx_id",
+        platform: "wechat",
+        status: "connected",
+        instruction: "stale",
+        statusText: "已接入",
+        connectorId: "c_stale",
+        connectorLabel: "旧微信",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 120_000,
+      });
+      await new Promise((r) => setTimeout(r, MICRO_TICK_WAIT_MS));
+      tree = host.render(PluginsScreen);
+      host.flushEffects();
+      assert.equal(
+        findNodes(tree, (n) => n.props?.testID === "mobile-social-qr-completed").length,
+        0,
+        "P2-1: stale demo completion from prior platform MUST NOT mark newly opened QQ sheet completed",
+      );
+      assert.equal(findNodes(tree, (n) => n.tag === "PocketSheet").length, 1, "QQ sheet must stay open");
+    } finally {
+      (
+        (globalThis as Record<string, unknown>).__hpMobileT1QrBridge as { completeDemo: (id: string) => Promise<unknown> }
+      ).completeDemo = origCompleteDemo;
+    }
   } finally {
     host.reset();
     globalThis.fetch = origFetch;

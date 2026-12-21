@@ -458,6 +458,76 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
         "strictly older rev must still be rejected",
       );
 
+      // P1-3: Out-of-order concurrent same-rev loads: slow connecting MUST NOT overwrite fresher fast connected!
+      let releaseSlowConfig!: () => void;
+      let slowConfigStarted!: () => void;
+      const slowStartedPromise = new Promise<void>((r) => {
+        slowConfigStarted = r;
+      });
+      let configGetIdx = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.endsWith("/v1/assistant/prompts")) {
+          return new Response(JSON.stringify({ prompts: [] }), { status: 200 });
+        }
+        configGetIdx += 1;
+        if (configGetIdx === 1) {
+          slowConfigStarted();
+          await new Promise<void>((r) => {
+            releaseSlowConfig = r;
+          });
+          return new Response(
+            JSON.stringify({
+              ...responsePayload,
+              rev: INITIAL_CONFIG_REV,
+              connectors: [
+                {
+                  id: "c_wx_1",
+                  kind: "wechat",
+                  role: "im",
+                  label: "微信",
+                  enabled: true,
+                  liveState: "connecting",
+                  ownerPaired: true,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ...responsePayload,
+            rev: INITIAL_CONFIG_REV,
+            connectors: [
+              {
+                id: "c_wx_1",
+                kind: "wechat",
+                role: "im",
+                label: "微信",
+                enabled: true,
+                liveState: "connected",
+                ownerPaired: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const slowLoad = loadAssistantConfig();
+      await slowStartedPromise;
+      const fastLoad = loadAssistantConfig();
+      await fastLoad;
+      assert.equal(assistantConfigStore.get().config?.connectors?.[0]?.liveState, "connected");
+      releaseSlowConfig();
+      await slowLoad;
+      assert.equal(
+        assistantConfigStore.get().config?.connectors?.[0]?.liveState,
+        "connected",
+        "P1-3: slower out-of-order same-rev connecting response MUST NOT regress newer connected state",
+      );
+
       // Pure helper parity checks: opaque m.wechat stripped, human names kept
       assert.equal(
         formatOriginSourceBadge({ channel: "wechat", chatType: "dm", sender: "m.wechat" }),

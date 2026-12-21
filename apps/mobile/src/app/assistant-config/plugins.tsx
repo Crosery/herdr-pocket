@@ -2022,7 +2022,10 @@ export default function PluginsScreen() {
                           size="sm"
                           variant="primary"
                           onPress={() => {
-                            void completeDemoSocialProvision(socialQr.id).then((done) => {
+                            const attemptId = socialQr.id;
+                            const seq = socialStartSeqRef.current;
+                            void completeDemoSocialProvision(attemptId).then((done) => {
+                              if (socialStartSeqRef.current !== seq || socialAttemptIdRef.current !== attemptId) return;
                               if (done) {
                                 if (isSocialProvisionCompleteStatus(done.status)) {
                                   socialAttemptIdRef.current = null;

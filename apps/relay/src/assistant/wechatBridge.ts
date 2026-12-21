@@ -617,17 +617,6 @@ export class WechatBridgeManager {
           signal: AbortSignal.any([rt.abortController.signal, AbortSignal.timeout(pollTimeoutMs)]),
         });
         if (this.closed || rt.generation !== gen) return;
-        let notifiedConnected = false;
-        if (res.ok && rt.pollState !== "connected" && rt.pollState !== "expired") {
-          rt.pollState = "connected";
-          rt.pollError = undefined;
-          backoff = baseBackoff;
-          notifiedConnected = true;
-          this.deps.onStateChanged?.();
-          this.deps.onEvent?.("info", "wechat long-poll connected (response headers)", {
-            connectorId: rt.connectorId,
-          });
-        }
         const body = (await res.json().catch(() => null)) as {
           errcode?: number;
           ret?: number;
@@ -639,7 +628,7 @@ export class WechatBridgeManager {
         const ret = body?.ret;
 
         if (res.ok && (errcode === undefined || errcode === 0) && (ret === undefined || ret === 0)) {
-          const becameConnected = !notifiedConnected && rt.pollState !== "connected";
+          const becameConnected = rt.pollState !== "connected";
           rt.pollState = "connected";
           rt.pollError = undefined;
           backoff = baseBackoff;

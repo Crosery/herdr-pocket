@@ -1280,6 +1280,7 @@ export function AssistantSocialAccountsSpace() {
     setQrAttempt(null);
     setQrImageUrl(null);
     setQrError(null);
+    setQrCompletingDemo(false);
   }, [clearQrAutoReturnTimer]);
 
   const startQrFor = useCallback(async (platform: SocialQrPlatform) => {
@@ -1451,10 +1452,13 @@ export function AssistantSocialAccountsSpace() {
   };
 
   const handleCompleteDemoQr = async () => {
-    if (!qrAttempt?.id || qrCompletingDemo) return;
+    const attemptId = qrAttempt?.id;
+    if (!attemptId || qrCompletingDemo) return;
+    const seq = startSeqRef.current;
     setQrCompletingDemo(true);
     try {
-      const next = await completeDemoSocialProvision(qrAttempt.id);
+      const next = await completeDemoSocialProvision(attemptId);
+      if (startSeqRef.current !== seq || activeAttemptIdRef.current !== attemptId) return;
       if (next) {
         if (isSocialProvisionCompleteStatus(next.status)) {
           activeAttemptIdRef.current = null;
@@ -1464,7 +1468,9 @@ export function AssistantSocialAccountsSpace() {
         toast(`已接入「${next.connectorLabel || "社交账号"}」（演示模式）`);
       }
     } finally {
-      setQrCompletingDemo(false);
+      if (startSeqRef.current === seq) {
+        setQrCompletingDemo(false);
+      }
     }
   };
 

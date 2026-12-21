@@ -32,8 +32,8 @@ import { Store } from "../src/store.ts";
 
 const WAIT_CONDITION_TIMEOUT_MS = 5_000;
 const WAIT_POLL_STEP_MS = 15;
-const STREAMING_BODY_HOLD_MS = 220;
-const RECONNECT_FAST_MS = 30;
+const RECONNECT_FAST_MS = 25;
+const BACKOFF_SAMPLE_COUNT = 4;
 const LONG_POLL_KEEPALIVE_TEST_MS = 120;
 const PROBE_FAST_TIMEOUT_MS = 300;
 const EXPECTED_QR_AUTO_RETURN_MS = 1_200;
@@ -71,15 +71,27 @@ describe("Track 1 Protocol: isOpaqueProtocolSender, stripRedundantChannelPrefix 
       "im.wechat",
       "@im.wechat",
       "wxid_abc123456@im.wechat",
+      "558899@chatroom",
+      "user_ext@openim",
+      "$:LWCP_v1:$token12345",
       "wxid_owner_8899",
       "wx_bar_mgr",
       "ou_9a8b7c6d5e4f",
       "oc_778899aabbcc",
       "on_12345678",
       "om_abcdef12",
+      "gid:7766",
+      "group:9988",
+      "room_01",
+      "cid-abc123",
+      "uid_8899",
+      "staff_01",
+      "corp_acme",
+      "ext:42",
+      "oAbCdEfGhIjKlMnOpQrStUvWxYzA",
       "a1b2c3d4",
-      "deadbeef",
       "9f884a33",
+      "deadbeefcafebabe",
       "102998877",
       "feishu-dm:ou_123456",
       "wechat:wx_9911",
@@ -87,6 +99,7 @@ describe("Track 1 Protocol: isOpaqueProtocolSender, stripRedundantChannelPrefix 
       "550e8400-e29b-41d4-a716-446655440000",
       "qq_owner_openid_88",
       "user987654",
+      "x9k2m7p4",
     ];
     for (const sample of opaqueSamples) {
       assert.equal(
@@ -103,6 +116,12 @@ describe("Track 1 Protocol: isOpaqueProtocolSender, stripRedundantChannelPrefix 
       "同事A",
       "值班飞书",
       "Alice",
+      "Alice123",
+      "David2024",
+      "Zhang888",
+      "DeadBeef",
+      "cafebabe",
+      "@alice",
       "Bob Chen",
       "Dr. Lee",
       "小羊",
@@ -142,6 +161,18 @@ describe("Track 1 Protocol: isOpaqueProtocolSender, stripRedundantChannelPrefix 
     assert.equal(
       stripRedundantChannelPrefix("[微信] 你好", { channel: "wechat" }),
       "你好",
+    );
+    assert.equal(
+      stripRedundantChannelPrefix("[微信]\n你好", { channel: "wechat" }),
+      "你好",
+    );
+    assert.equal(
+      stripRedundantChannelPrefix("[微信]\r\n你好", { channel: "wechat" }),
+      "你好",
+    );
+    assert.equal(
+      stripRedundantChannelPrefix("[微信]\n第一行\n第二行", { channel: "wechat" }),
+      "第一行\n第二行",
     );
     assert.equal(
       stripRedundantChannelPrefix("[微信] 第一行\n第二行", { channel: "wechat" }),
@@ -460,8 +491,9 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
     }
   });
 
-  it("Assistant.askFromChannel & ingestChannelMessage store clean prose without [微信] prefix and strip m.wechat", async () => {
+  it("Assistant.askFromChannel & ingestChannelMessage store clean prose while messagesFromThread preserves multi-channel context for LLM replay", async () => {
     const env = createTempRelayEnv("hp-t1-assistant-");
+    const observedHistories: Array<Array<{ role: string; content: string }>> = [];
     const asst = new Assistant({
       store: env.store,
       host: {
@@ -472,11 +504,19 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
         logs: () => [],
         call: (async () => ({})) as never,
       },
-      llm: async () => ({
-        model: "test-model",
-        content: [{ type: "text" as const, text: "你好，我在呢。" }],
-        stopReason: "end_turn",
-      }),
+      llm: async (req) => {
+        observedHistories.push(
+          req.messages.map((m) => ({
+            role: m.role,
+            content: typeof m.content === "string" ? m.content : JSON.stringify(m.content),
+          })),
+        );
+        return {
+          model: "test-model",
+          content: [{ type: "text" as const, text: "你好，我在呢。" }],
+          stopReason: "end_turn",
+        };
+      },
     });
 
     try {
@@ -507,16 +547,16 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
       assert.equal(asstOwnerItem.origin?.sender, undefined);
       assert.deepEqual(asstOwnerItem.origin?.deliveredChannels, ["wechat"]);
 
-      // Group message with real human sender and redundant bracket prefix
+      // Turn 2: Group message with real human sender and redundant bracket + newline prefix
       await asst.askFromChannel({
-        channel: "微信",
-        text: "[微信] 今晚七点核对菜单",
+        channel: "飞书",
+        text: "[飞书]\n今晚七点核对菜单",
         origin: {
-          channel: "wechat",
+          channel: "feishu",
           chatType: "group",
           sender: "张三",
-          senderId: "wxid_zs@im.wechat",
-          threadId: "chatroom_01",
+          senderId: "ou_zs_123456",
+          threadId: "oc_group_01",
         },
         senderRole: "external",
       });
@@ -525,29 +565,40 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
       assert.equal(groupUserItem.text, "今晚七点核对菜单");
       assert.equal(groupUserItem.origin?.sender, "张三");
       assert.equal(groupUserItem.origin?.chatType, "group");
+
+      // Turn 3: App follow-up verifies LLM history preserves prior cross-channel & external sender attribution cleanly
+      asst.say("刚才是谁说要核对菜单？");
+      await (asst as unknown as { chain: Promise<unknown> }).chain;
+
+      const latestHistory = observedHistories.at(-1);
+      assert.ok(latestHistory, "expected LLM turn history");
+      const userLines = latestHistory.filter((m) => m.role === "user").map((m) => m.content);
+      assert.ok(
+        userLines.some((line) => line.startsWith("[微信] 你好") && !line.includes("[微信] [微信]")),
+        `LLM replay must include WeChat attribution without double prefix, got=${JSON.stringify(userLines)}`,
+      );
+      assert.ok(
+        userLines.some((line) => line.startsWith("[飞书群 · 张三] 今晚七点核对菜单") && !line.includes("[飞书] [飞书]")),
+        `LLM replay must include Feishu group + human sender attribution, got=${JSON.stringify(userLines)}`,
+      );
+      assert.ok(
+        userLines.some((line) => line.includes("刚才是谁说要核对菜单？") && !line.startsWith("[Herdr Pocket]")),
+        `Default App turn must stay unprefixed in LLM history, got=${JSON.stringify(userLines)}`,
+      );
     } finally {
       asst.close();
       env.cleanup();
     }
   });
 
-  it("WechatBridgeManager flips connecting -> connected immediately on first HTTP response headers, inbound message, and keepalive timeout", async () => {
+  it("WechatBridgeManager verifies errcode/ret before marking connected: 0 false connected on HTTP 200 {-14} or {500} + real exponential backoff + inbound/keepalive transitions", async () => {
     const env = createTempRelayEnv("hp-t1-wx-live-");
-    let bodyFinished = false;
     const server = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
       if (req.url === "/ilink/bot/getupdates") {
-        // Immediately flush HTTP 200 headers while delaying the JSON body to prove header-level transition.
-        res.writeHead(200, { "content-type": "application/json" });
-        res.flushHeaders();
-        setTimeout(() => {
-          bodyFinished = true;
-          if (!res.writableEnded) {
-            res.end(JSON.stringify({ errcode: 0, ret: 0, get_updates_buf: "buf_hdr_1", msgs: [] }));
-          }
-        }, STREAMING_BODY_HOLD_MS);
+        res.end(JSON.stringify({ errcode: 0, ret: 0, get_updates_buf: "buf_ok_1", msgs: [] }));
         return;
       }
-      res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ errcode: 0, ret: 0 }));
     });
 
@@ -556,7 +607,7 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
     const baseUrl = `http://127.0.0.1:${port}`;
 
     const conn: AssistantConnectorConfig = {
-      id: "conn_wx_hdr",
+      id: "conn_wx_live_check",
       kind: "wechat",
       role: "im",
       label: "微信主号",
@@ -567,32 +618,67 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
       conn.id,
       {
         kind: "wechat",
-        botToken: "tok_hdr_1",
+        botToken: "tok_live_1",
         baseUrl: "https://ilinkai.weixin.qq.com",
         ownerIlinkId: "wxid_owner@im.wechat",
-        lastContextToken: "ctx_hdr_1",
+        lastContextToken: "ctx_live_1",
       },
       "test",
     );
 
-    let headerStateChangedCount = 0;
-    let connectedBeforeBodyFinished = false;
-    const hdrBridge = new WechatBridgeManager({
+    // Case A: Verified HTTP 200 {errcode:0, ret:0} transitions connecting -> connected
+    let okStateChangedCount = 0;
+    const okBridge = new WechatBridgeManager({
       getSecret: (id) => env.config.getConnectorSecret(id),
       saveSecret: (id, sec, actor) => env.config.setConnectorSecret(id, sec, actor),
       baseUrlOverride: baseUrl,
       reconnectBaseMs: RECONNECT_FAST_MS,
       probeTimeoutMs: PROBE_FAST_TIMEOUT_MS,
       onStateChanged: () => {
-        headerStateChangedCount += 1;
-        if (!bodyFinished && hdrBridge.enrichConnector(conn).liveState === "connected") {
-          connectedBeforeBodyFinished = true;
-        }
+        okStateChangedCount += 1;
       },
       askAssistant: async () => "ok",
     });
 
-    // Case B: fetch hangs indefinitely (stays connecting) -> first inbound message immediately flips to connected!
+    // Case B (P0-1): HTTP 200 {errcode: -14} MUST emit 0 connected states and go straight to expired
+    const expiredObservedStates: string[] = [];
+    const expiredBridge = new WechatBridgeManager({
+      getSecret: (id) => env.config.getConnectorSecret(id),
+      saveSecret: (id, sec, actor) => env.config.setConnectorSecret(id, sec, actor),
+      reconnectBaseMs: RECONNECT_FAST_MS,
+      expiredRetryDelayMs: 60_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ errcode: -14, errmsg: "session expired" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      onStateChanged: () => {
+        expiredObservedStates.push(expiredBridge.enrichConnector(conn).liveState ?? "unknown");
+      },
+      askAssistant: async () => "ok",
+    });
+
+    // Case C (P0-1): Continuous HTTP 200 {errcode: 500} MUST emit 0 connected states and apply exponential backoff (no flat-delay storm!)
+    const err500ObservedStates: string[] = [];
+    const err500CallTimestamps: number[] = [];
+    const err500Bridge = new WechatBridgeManager({
+      getSecret: (id) => env.config.getConnectorSecret(id),
+      saveSecret: (id, sec, actor) => env.config.setConnectorSecret(id, sec, actor),
+      reconnectBaseMs: RECONNECT_FAST_MS,
+      fetchImpl: async () => {
+        err500CallTimestamps.push(Date.now());
+        return new Response(JSON.stringify({ errcode: 500, errmsg: "upstream busy" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      onStateChanged: () => {
+        err500ObservedStates.push(err500Bridge.enrichConnector(conn).liveState ?? "unknown");
+      },
+      askAssistant: async () => "ok",
+    });
+
+    // Case D: fetch hangs indefinitely (stays connecting) -> first inbound message immediately flips to connected
     let inboundStateChangedCount = 0;
     const hangingBridge = new WechatBridgeManager({
       getSecret: (id) => env.config.getConnectorSecret(id),
@@ -611,7 +697,7 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
       askAssistant: async () => "收到",
     });
 
-    // Case C: long-poll keepalive timeout flips connecting -> connected
+    // Case E: long-poll keepalive timeout flips connecting -> connected
     let keepaliveStateChangedCount = 0;
     const keepaliveBridge = new WechatBridgeManager({
       getSecret: (id) => env.config.getConnectorSecret(id),
@@ -631,13 +717,38 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
     });
 
     try {
-      // A: Header arrival flips connecting -> connected BEFORE body finishes
-      hdrBridge.sync([conn]);
-      await waitFor(() => hdrBridge.enrichConnector(conn).liveState === "connected");
-      assert.equal(connectedBeforeBodyFinished, true, "WeChat bridge must transition to connected on first HTTP 200 headers before body completes");
-      assert.ok(headerStateChangedCount >= 1, "onStateChanged must fire upon becoming connected");
+      // A: Verified 200 {errcode:0} -> connected
+      okBridge.sync([conn]);
+      await waitFor(() => okBridge.enrichConnector(conn).liveState === "connected");
+      assert.ok(okStateChangedCount >= 1);
 
-      // B: First inbound message while still connecting immediately flips out of connecting
+      // B: HTTP 200 {-14} -> 0 false connected broadcasts, goes straight to expired
+      expiredBridge.sync([conn]);
+      await waitFor(() => expiredBridge.enrichConnector(conn).liveState === "expired");
+      assert.equal(
+        expiredObservedStates.includes("connected"),
+        false,
+        `HTTP 200 {errcode:-14} must NEVER broadcast false connected, observed=${JSON.stringify(expiredObservedStates)}`,
+      );
+      assert.deepEqual(expiredObservedStates, ["expired"]);
+
+      // C: Continuous HTTP 200 {errcode:500} -> 0 connected oscillation & exponential backoff grows past base delay
+      err500Bridge.sync([conn]);
+      await waitFor(() => err500CallTimestamps.length >= BACKOFF_SAMPLE_COUNT);
+      err500Bridge.close();
+      assert.equal(
+        err500ObservedStates.includes("connected"),
+        false,
+        `HTTP 200 {errcode:500} must NEVER oscillate into connected, observed=${JSON.stringify(err500ObservedStates)}`,
+      );
+      const thirdGapMs = err500CallTimestamps[3]! - err500CallTimestamps[2]!;
+      const firstGapMs = err500CallTimestamps[1]! - err500CallTimestamps[0]!;
+      assert.ok(
+        thirdGapMs >= RECONNECT_FAST_MS * 3 && thirdGapMs > firstGapMs,
+        `exponential backoff must grow strictly instead of resetting to flat base delay (gaps: first=${firstGapMs}ms, third=${thirdGapMs}ms)`,
+      );
+
+      // D: First inbound message while still connecting immediately flips out of connecting
       hangingBridge.sync([conn]);
       assert.equal(hangingBridge.enrichConnector(conn).liveState, "connecting");
       await hangingBridge.handleWechatMessage(conn.id, {
@@ -650,12 +761,14 @@ describe("Track 1 Relay: 5-bridge zero raw ID leak, clean askFromChannel text, a
       assert.equal(hangingBridge.enrichConnector(conn).liveState, "connected", "handleWechatMessage must force pollState out of connecting");
       assert.ok(inboundStateChangedCount >= 1);
 
-      // C: Long-poll timeout keepalive flips connecting -> connected
+      // E: Long-poll timeout keepalive flips connecting -> connected
       keepaliveBridge.sync([conn]);
       await waitFor(() => keepaliveBridge.enrichConnector(conn).liveState === "connected");
       assert.ok(keepaliveStateChangedCount >= 1);
     } finally {
-      hdrBridge.close();
+      okBridge.close();
+      expiredBridge.close();
+      err500Bridge.close();
       hangingBridge.close();
       keepaliveBridge.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

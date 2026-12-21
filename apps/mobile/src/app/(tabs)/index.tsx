@@ -50,7 +50,8 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
-import { formatMobileOriginMicroIndicator, resolveMobileOriginDotColorKey } from "../../lib/assistantInlineProse";
+import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
+import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
@@ -3016,18 +3017,6 @@ function Meta({ item }: { item: AssistantItem }) {
   const p = usePalette();
   const isUser = item.role === "user";
   const microLabel = formatMobileOriginMicroIndicator(item.origin, isUser ? "user" : "assistant");
-  const dotColor = microLabel ? p[resolveMobileOriginDotColorKey(item.origin?.channel)] : p.muted;
-  const originMicro = microLabel ? (
-    <View
-      testID="assistant-origin-tag"
-      style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}
-    >
-      <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: dotColor }} />
-      <Text numberOfLines={1} style={{ color: p.faint, fontSize: 11, fontFamily: fonts.bodySemi, flexShrink: 1 }}>
-        {microLabel}
-      </Text>
-    </View>
-  ) : null;
   return (
     <View
       style={{
@@ -3039,18 +3028,18 @@ function Meta({ item }: { item: AssistantItem }) {
         paddingHorizontal: 2,
       }}
     >
-      {isUser && originMicro ? (
+      {isUser && microLabel ? (
         <>
-          {originMicro}
+          <MobileChannelOriginMicro origin={item.origin} role="user" palette={p} />
           <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
         </>
       ) : null}
       {item.via === "voice" ? <CuteIcon name="mic" size={12} color={p.faint} strokeWidth={2.4} /> : null}
       <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
-      {!isUser && originMicro ? (
+      {!isUser && microLabel ? (
         <>
           <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
-          {originMicro}
+          <MobileChannelOriginMicro origin={item.origin} role="assistant" palette={p} />
         </>
       ) : null}
     </View>
