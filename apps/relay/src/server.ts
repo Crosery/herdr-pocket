@@ -1024,9 +1024,14 @@ export class Relay {
     this.assistant.setRecurringAdvanceHook((taskId, dueAtMs) => {
       this.sideAssistant.advanceRecurringTask(taskId, dueAtMs);
     });
-    this.assistant.setSideSourceJudge(async (input) => {
-      return this.sideAssistant.evaluateInboundSourceEvent(input);
-    });
+    this.assistant.setSideSourceJudge(
+      this.eff.subAssistant.enabled === false
+        ? undefined
+        : async (input) => {
+            if (this.eff.subAssistant.enabled === false) return null;
+            return this.sideAssistant.evaluateInboundSourceEvent(input);
+          },
+    );
   }
 
   private getTeaSourceSummary(): TeaSourceSummary {
@@ -4327,6 +4332,7 @@ export class Relay {
           peerName: params.peerName,
           question: params.question,
           waitMs: params.waitMs,
+          fromLocalAssistantTool: true,
         });
       },
     };
@@ -4338,6 +4344,7 @@ export class Relay {
     peerName?: string;
     question: string;
     waitMs?: number;
+    fromLocalAssistantTool?: boolean;
   }): Promise<TeaConsultResult> {
     const onlineDeviceIds = new Set(this.devices().filter((d) => d.online).map((d) => d.id));
     const peers = this.tea.listPeersForIdentity(params.requesterIdentityId, onlineDeviceIds);
@@ -4387,6 +4394,41 @@ export class Relay {
         });
         if (typeof autoReply === "string" && autoReply.trim()) {
           const safeReply = redactTeaConsultSecrets(autoReply);
+          const answered = this.tea.answerPeerConsult(record.consultId, record.targetIdentityId, safeReply);
+          this.sendToViewerDevices(answered.notifyDevices, {
+            type: "tea_event",
+            event: {
+              kind: "peer_consult_reply",
+              consultId: answered.record.consultId,
+              roomId: answered.record.roomId,
+              requesterIdentityId: answered.record.requesterIdentityId,
+              responderIdentityId: answered.record.targetIdentityId,
+              responderDisplayName: answered.record.targetDisplayName,
+              reply: answered.record.reply ?? "",
+              repliedAt: answered.record.repliedAt ?? Date.now(),
+            },
+          });
+          return mapConsultRecordToResult(answered.record);
+        }
+      } catch {
+        // Fall through to bounded poll wait for remote peer reply.
+      }
+    } else if (!params.fromLocalAssistantTool && (this.assistant.state().ready || Boolean(this.opts.sideLlm))) {
+      // Production Tea House first-class source routing (P0-3): when no custom consult handler is
+      // installed, route inbound external peer consults through the Assistant Layer 1 -> Layer 2
+      // pipeline with strict bidirectional `redactTeaConsultSecrets` privacy wall.
+      try {
+        const routed = await this.assistant.handleInboundTeaPeerMessage({
+          text: record.question,
+          peerName: record.requesterDisplayName,
+          peerIdentityId: record.requesterIdentityId,
+          roomId: record.roomId,
+          consultId: record.consultId,
+          chatType: "dm",
+          flushImmediately: true,
+        });
+        if (typeof routed.reply === "string" && routed.reply.trim()) {
+          const safeReply = redactTeaConsultSecrets(routed.reply);
           const answered = this.tea.answerPeerConsult(record.consultId, record.targetIdentityId, safeReply);
           this.sendToViewerDevices(answered.notifyDevices, {
             type: "tea_event",

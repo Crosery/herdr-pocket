@@ -505,25 +505,38 @@ const VIEWER_ACTIVITY_KIND_SET = new Set<string>([
   "task_action",
 ]);
 const ACTIVITY_SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
+  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, replacement: "[REDACTED_PRIVATE_KEY]" },
   { pattern: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, replacement: "$1 ***" },
   { pattern: /\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, replacement: "***" },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: "jwt***" },
-  { pattern: /\b(password|passwd|pwd|token|secret|api[_-]?key|cookie)\b\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?/gi, replacement: "$1=***" },
+  {
+    pattern: /(?<![A-Za-z0-9])([A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|private[_-]?key|cookie))\b\s*[:=]\s*["']?[^\s"',;}{]{3,}["']?/gi,
+    replacement: "$1=***",
+  },
   { pattern: /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, replacement: "$1***@" },
   { pattern: /\/(?:Users|home)\/[A-Za-z0-9._-]+\/[^\s"'`<>|]+/g, replacement: "~/***" },
   { pattern: /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+\\[^\s"'`<>|]+/g, replacement: "~\\***" },
 ];
 
-/** Redacts secrets, credentials, tokens, and local paths from an owner activity label. */
-export function sanitizeOwnerActivityLabel(raw: unknown): string | undefined {
+function redactActivityField(raw: unknown, maxChars: number): string | undefined {
   if (typeof raw !== "string") return undefined;
   let clean = raw.replace(ORIGIN_CONTROL_RE, " ").replace(/\s+/g, " ").trim();
   if (!clean) return undefined;
   for (const { pattern, replacement } of ACTIVITY_SECRET_PATTERNS) {
     clean = clean.replace(pattern, replacement);
   }
-  clean = clean.trim().slice(0, OWNER_ACTIVITY_LABEL_MAX_CHARS).trim();
+  clean = clean.trim().slice(0, maxChars).trim();
   return clean || undefined;
+}
+
+/** Redacts secrets, credentials, compound underscore tokens, PEM blocks, and local paths from an owner activity label. */
+export function sanitizeOwnerActivityLabel(raw: unknown): string | undefined {
+  return redactActivityField(raw, OWNER_ACTIVITY_LABEL_MAX_CHARS);
+}
+
+/** Redacts secrets, tokens, PEM blocks, and local paths from an owner activity `agentKey`. */
+export function sanitizeOwnerActivityAgentKey(raw: unknown): string | undefined {
+  return redactActivityField(raw, OWNER_ACTIVITY_AGENT_KEY_MAX_CHARS);
 }
 
 /** Validates and sanitizes an incoming viewer activity frame (WS or HTTP POST `/v1/assistant/activity`). */
@@ -536,7 +549,7 @@ export function sanitizeViewerActivityFrame(raw: unknown): ViewerActivityFrame |
     return null;
   }
   const label = sanitizeOwnerActivityLabel(rec.label);
-  const agentKey = cleanField(rec.agentKey, OWNER_ACTIVITY_AGENT_KEY_MAX_CHARS);
+  const agentKey = sanitizeOwnerActivityAgentKey(rec.agentKey);
   const ts =
     typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0
       ? Math.round(rec.ts)
@@ -675,7 +688,7 @@ export function createViewerActivityThrottler(
     report(kind: ViewerActivityKind, label?: string, agentKey?: string): boolean {
       const ts = now();
       const safeLabel = sanitizeOwnerActivityLabel(label);
-      const safeAgentKey = cleanField(agentKey, OWNER_ACTIVITY_AGENT_KEY_MAX_CHARS);
+      const safeAgentKey = sanitizeOwnerActivityAgentKey(agentKey);
       const key = `${kind}:${safeLabel ?? ""}:${safeAgentKey ?? ""}`;
       if (lastSentAt > 0 && ts - lastSentAt < throttleMs) {
         if (key === lastKey || kind === "typing") return false;

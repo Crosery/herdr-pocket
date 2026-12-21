@@ -38,6 +38,8 @@ export interface UnifiedSourceAtlasInput {
   openTaskCount?: number;
   scheduledTaskCount?: number;
   webhookCount?: number;
+  /** When true (used in `# 现况` alongside `已接入社交渠道：`), deduplicates unready IM status rows and keeps only ready tool mappings. */
+  dedupeSocialSummary?: boolean;
 }
 
 export interface UnifiedSourceAtlasResult {
@@ -186,6 +188,11 @@ export function buildUnifiedSourceAtlas(input: UnifiedSourceAtlasInput): Unified
   for (const spec of SOCIAL_PLATFORM_SPEC) {
     const best = bestConnectorByPlatform.get(spec.platform);
     const isReady = Boolean(best && best.liveState === "connected" && best.ownerPaired);
+    // In `# 现况`, `已接入社交渠道：` already reports every configured connector's exact live state;
+    // omit unready IM rows there to avoid duplicate volatile tokens while keeping ready tools explicit.
+    if (input.dedupeSocialSummary && !isReady) {
+      continue;
+    }
     const recentIdx = ownerActivity?.recentImChannelsByRecency.indexOf(spec.platform) ?? -1;
     sources.push({
       id: `source:im:${spec.platform}`,
@@ -224,9 +231,8 @@ export function buildUnifiedSourceAtlas(input: UnifiedSourceAtlasInput): Unified
       channel: "tea",
       label: "茶话会",
       liveState: "unconfigured",
-      description: "好友与同行小羊互助圈（暂未添加在线好友）",
-      replyPolicy: "启用并添加好友后可通过 tea_list_peers / tea_ask_peer 互助交流，严守隐私边界",
-      toolName: "tea_list_peers / tea_ask_peer",
+      description: "好友与同行小羊互助圈（暂未启用或未添加好友）",
+      replyPolicy: "启用并添加好友后即可跨领域互助交流，严守隐私边界",
     });
   }
 

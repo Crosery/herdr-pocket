@@ -13,6 +13,7 @@ import {
   OWNER_POCKET_ACTIVE_WINDOW_MS,
   OWNER_POCKET_SURFACES,
   ownerActivitySurfaceLabel,
+  sanitizeOwnerActivityAgentKey,
   sanitizeOwnerActivityLabel,
   type AssistantReachoutChannel,
   type OwnerActivityKind,
@@ -125,12 +126,10 @@ export class OwnerActivityTracker {
       typeof input.ts === "number" && Number.isFinite(input.ts) && input.ts > 0
         ? Math.round(input.ts)
         : nowMs;
-    const boundedTs = Math.min(rawTs, nowMs + OWNER_ACTIVITY_MAX_FUTURE_SKEW_MS);
+    // Clamp client-supplied timestamps to never exceed server clock (prevents disconnect skew bypass).
+    const boundedTs = Math.min(rawTs, nowMs);
     const label = sanitizeOwnerActivityLabel(input.label);
-    const agentKey =
-      typeof input.agentKey === "string" && input.agentKey.trim()
-        ? input.agentKey.trim().slice(0, 128)
-        : undefined;
+    const agentKey = sanitizeOwnerActivityAgentKey(input.agentKey);
     const deviceId =
       typeof input.deviceId === "string" && input.deviceId.trim()
         ? input.deviceId.trim().slice(0, 96)
@@ -179,12 +178,21 @@ export class OwnerActivityTracker {
 
   /**
    * Notifies the tracker when a viewer socket disconnects so `isActiveInPocket` immediately drops
-   * once zero online viewers remain.
+   * once zero online viewers remain (monotonic even under client clock skew).
    */
   markViewerDisconnected(nowMs?: number): void {
     const onlineCount = this.countOnlineViewers();
     if (onlineCount === 0) {
-      this.lastAllViewersDisconnectedAt = nowMs ?? this.now();
+      let latestPocketTs = 0;
+      for (const s of OWNER_POCKET_SURFACES) {
+        const rec = this.lastBySurface.get(s);
+        if (rec && rec.ts > latestPocketTs) latestPocketTs = rec.ts;
+      }
+      this.lastAllViewersDisconnectedAt = Math.max(
+        this.lastAllViewersDisconnectedAt,
+        nowMs ?? this.now(),
+        latestPocketTs,
+      );
     }
   }
 

@@ -16,6 +16,7 @@ import {
   normalizeOwnerActivitySurface,
   ownerActivitySurfaceLabel,
   sanitizeAssistantOrigin,
+  sanitizeOwnerActivityAgentKey,
   sanitizeOwnerActivityLabel,
   sanitizeViewerActivityFrame,
   type AssistantSourceDescriptor,
@@ -248,5 +249,36 @@ describe("Track 2 Protocol: Tea House Origin, Owner Activity Frames, and Unified
     assert.equal(ctrl.report("view_switch", "assistant/chat"), true);
     assert.equal(sent.length, 3);
     assert.equal(sent[2]!.label, "assistant/chat");
+  });
+
+  test("P1-2 Regression: compound underscore secret keys, PEM headers, and agentKey secrets are strictly redacted", () => {
+    const pemHeader = `${"-".repeat(5)}BEGIN PRIVATE KEY${"-".repeat(5)} MIIEvgIBADANBg`;
+    const compoundInput =
+      "debug access_token=tok_live_998877 client_secret=cs_live_665544 private_key=pk_raw_332211";
+    const cleanLabel = sanitizeOwnerActivityLabel(compoundInput);
+    assert.ok(cleanLabel);
+    assert.equal(cleanLabel.includes("tok_live_998877"), false, "access_token must be redacted");
+    assert.equal(cleanLabel.includes("cs_live_665544"), false, "client_secret must be redacted");
+    assert.equal(cleanLabel.includes("pk_raw_332211"), false, "private_key must be redacted");
+
+    const cleanPem = sanitizeOwnerActivityLabel(`check ${pemHeader}`);
+    assert.ok(cleanPem);
+    assert.equal(cleanPem.includes("MIIEvgIBADANBg"), false, "PEM private key body must be redacted");
+    assert.ok(cleanPem.includes("[REDACTED_PRIVATE_KEY]"));
+
+    const cleanAgentKey = sanitizeOwnerActivityAgentKey("host/hc:t1?access_token=agent_tok_4455");
+    assert.ok(cleanAgentKey);
+    assert.equal(cleanAgentKey.includes("agent_tok_4455"), false, "agentKey secrets must be redacted");
+
+    const frame = sanitizeViewerActivityFrame({
+      type: "viewer_activity",
+      surface: "desktop",
+      kind: "terminal_input",
+      label: `task client_secret=frame_cs_1122`,
+      agentKey: `h1/hc:t1 private_key=frame_pk_3344`,
+    });
+    assert.ok(frame);
+    assert.equal(frame.label?.includes("frame_cs_1122"), false);
+    assert.equal(frame.agentKey?.includes("frame_pk_3344"), false);
   });
 });

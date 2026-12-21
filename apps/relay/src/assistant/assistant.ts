@@ -1328,7 +1328,7 @@ export class Assistant {
   private connectors: AssistantConnectorConfig[] = [];
   private sideAudit: SideAssistantAuditEntry[] = [];
   private sideHook?: SideAssistantEnqueueFn;
-  private sideSourceJudge?: (input: SideInboundSourceInput) => Promise<SideInboundSourceDecision>;
+  private sideSourceJudge?: (input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>;
   private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
   private readonly ownerActivity: OwnerActivityTracker;
   private readonly telemetryTree: AssistantTelemetryTree;
@@ -1573,7 +1573,7 @@ export class Assistant {
 
   /** Registers Layer 1 SideAssistant autonomous inbound source judge (`ignore | absorb | fast_reply | wake_main`). */
   setSideSourceJudge(
-    judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision>) | undefined,
+    judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>) | undefined,
   ): void {
     this.sideSourceJudge = judge;
   }
@@ -1613,7 +1613,10 @@ export class Assistant {
     );
   }
 
-  private buildCurrentSourceAtlas(nowMs = this.now()): UnifiedSourceAtlasResult {
+  private buildCurrentSourceAtlas(
+    nowMs = this.now(),
+    opts?: { dedupeSocialSummary?: boolean },
+  ): UnifiedSourceAtlasResult {
     const tasks = this.workspace?.listTasks() ?? [];
     let openTaskCount = 0;
     let scheduledTaskCount = 0;
@@ -1632,6 +1635,7 @@ export class Assistant {
       openTaskCount,
       scheduledTaskCount,
       webhookCount: this.storedWebhooks().length,
+      ...(opts?.dedupeSocialSummary ? { dedupeSocialSummary: true } : {}),
     });
   }
 
@@ -3644,27 +3648,31 @@ export class Assistant {
         // Layer 1 (SideAssistant autonomous multi-source judge) for non-owner / group / Tea House / external sources.
         // Owner direct DMs (Layer 0) skip this step completely with <5ms overhead and go straight to Main Assistant.
         if (!isLayer0OwnerDirectDm && !req.bypassSideJudge && this.sideSourceJudge) {
-          const atlas = this.buildCurrentSourceAtlas();
+          const isExternalOrTea = req.senderRole !== "owner" || merged.origin.channel === "tea";
+          const atlas = isExternalOrTea ? null : this.buildCurrentSourceAtlas();
           const judgeDecision = await this.sideSourceJudge({
             text: merged.text,
             origin: merged.origin,
             senderRole: req.senderRole,
             isMentioned: req.isMentioned,
-            sourceAtlasSummary: atlas.promptBlock,
-            ownerActivity: atlas.ownerActivity,
+            ...(atlas ? { sourceAtlasSummary: atlas.promptBlock, ownerActivity: atlas.ownerActivity } : {}),
             boundChannels: this.outboundGateway.availableChannels(),
           });
-          recordedSideDecision = judgeDecision;
+          if (judgeDecision) {
+            recordedSideDecision = judgeDecision;
 
-          if (judgeDecision.action === "ignore" || judgeDecision.action === "absorb") {
+            if (judgeDecision.action === "ignore" || judgeDecision.action === "absorb") {
+              return "";
+            }
+            if (judgeDecision.action === "fast_reply" && judgeDecision.replyText) {
+              const safeFastReply =
+                merged.origin.channel === "tea"
+                  ? redactTeaConsultSecrets(redactOutboundSecrets(judgeDecision.replyText))
+                  : redactOutboundSecrets(judgeDecision.replyText);
+              return safeFastReply;
+            }
+          } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
             return "";
-          }
-          if (judgeDecision.action === "fast_reply" && judgeDecision.replyText) {
-            const safeFastReply =
-              merged.origin.channel === "tea"
-                ? redactTeaConsultSecrets(redactOutboundSecrets(judgeDecision.replyText))
-                : redactOutboundSecrets(judgeDecision.replyText);
-            return safeFastReply;
           }
         } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
           return "";
@@ -10973,7 +10981,8 @@ export class Assistant {
   }
 
   private sourceAtlasBoardLines(nowMs: number): string[] {
-    const atlas = this.buildCurrentSourceAtlas(nowMs);
+    const hasSocialSummaryLine = this.socialChannelBoardLines().length > 0;
+    const atlas = this.buildCurrentSourceAtlas(nowMs, { dedupeSocialSummary: hasSocialSummaryLine });
     return atlas.promptBlock ? [atlas.promptBlock] : [];
   }
 

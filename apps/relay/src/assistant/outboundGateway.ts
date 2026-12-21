@@ -285,6 +285,7 @@ interface ActiveIncidentRecord {
   acknowledgedAt?: number;
   acknowledgedBy?: string;
   noticeId?: string;
+  superseded?: boolean;
   escalationTimer?: ReturnType<typeof setTimeout>;
   pendingWaves?: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }>;
 }
@@ -745,7 +746,7 @@ export class SingleOutboundGateway {
           })
         : explicit.length > 0
           ? [...new Set(explicit)]
-          : ["desktop_notify"];
+          : ["phone_push", "desktop_notify"];
 
     // Hold back channels explicitly staged for delayed follow-up waves so Ack-Stop can cancel Wave 2/3+.
     const targetChannels: AssistantReachoutChannel[] =
@@ -938,8 +939,15 @@ export class SingleOutboundGateway {
       acknowledged: false,
       noticeId: finalNotice.id,
     };
-    if (latestRec?.escalationTimer && !latestRec.acknowledged) {
-      clearTimeout(latestRec.escalationTimer);
+    const existingSameKey = this.incidents.get(incidentKey);
+    for (const staleRec of [latestRec, existingSameKey]) {
+      if (!staleRec || staleRec.acknowledged) continue;
+      staleRec.superseded = true;
+      staleRec.pendingWaves = [];
+      if (staleRec.escalationTimer) {
+        clearTimeout(staleRec.escalationTimer);
+        staleRec.escalationTimer = undefined;
+      }
     }
     this.rememberIncident(incidentRec);
     this.persistLedger();
@@ -1556,7 +1564,7 @@ export class SingleOutboundGateway {
     plainText: string,
     actionHint?: string,
   ): void {
-    if (this.closed || rec.acknowledged) {
+    if (this.closed || rec.acknowledged || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
       rec.pendingWaves = [];
       return;
     }
@@ -1581,7 +1589,7 @@ export class SingleOutboundGateway {
     actionHint?: string,
   ): Promise<void> {
     rec.escalationTimer = undefined;
-    if (this.closed) {
+    if (this.closed || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
       rec.pendingWaves = [];
       return;
     }
@@ -1608,7 +1616,10 @@ export class SingleOutboundGateway {
     const delivered: AssistantReachoutChannel[] = [];
     const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
     for (const ch of waveChannels) {
-      if (rec.acknowledged || this.closed) break;
+      if (rec.acknowledged || rec.superseded || this.closed || this.incidents.get(rec.incidentKey) !== rec) {
+        rec.pendingWaves = [];
+        break;
+      }
       const adapter = this.adapters[ch];
       if (!adapter) continue;
       try {
@@ -1641,6 +1652,11 @@ export class SingleOutboundGateway {
       }
     }
 
+    if (delivered.length > 0 && this.incidents.get(rec.incidentKey) === rec) {
+      rec.updatedAt = this.now();
+      this.persistLedger();
+    }
+
     this.recordAudit({
       kind: "escalation_wave",
       status: delivered.length > 0 ? "sent" : "failed",
@@ -1655,8 +1671,17 @@ export class SingleOutboundGateway {
       latencyMs: Math.max(0, this.now() - startedAt),
     });
 
-    if (!this.closed && !rec.acknowledged && rec.pendingWaves && rec.pendingWaves.length > 0) {
+    if (
+      !this.closed &&
+      !rec.acknowledged &&
+      !rec.superseded &&
+      this.incidents.get(rec.incidentKey) === rec &&
+      rec.pendingWaves &&
+      rec.pendingWaves.length > 0
+    ) {
       this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+    } else {
+      rec.pendingWaves = [];
     }
   }
 
@@ -1772,7 +1797,14 @@ export class SingleOutboundGateway {
       const oldestKey = this.incidents.keys().next().value;
       if (!oldestKey) break;
       const old = this.incidents.get(oldestKey);
-      if (old?.escalationTimer) clearTimeout(old.escalationTimer);
+      if (old) {
+        old.superseded = true;
+        old.pendingWaves = [];
+        if (old.escalationTimer) {
+          clearTimeout(old.escalationTimer);
+          old.escalationTimer = undefined;
+        }
+      }
       this.incidents.delete(oldestKey);
     }
   }
