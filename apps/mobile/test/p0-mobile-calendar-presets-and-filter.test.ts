@@ -401,7 +401,7 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
 
     const mb = dataset.find((t) => t.sourceRef === "preset:morning_briefing")!;
     assert.equal(formatMobileRecurrenceBadge(mb), "每天 09:30 · 自动执行");
-    assert.equal(formatMobileSourceLabel(mb), "助理例行");
+    assert.equal(formatMobileSourceLabel(mb), "助理定时");
   });
 
   test("real rendered <MobileCalendarTab /> (Light & Dark) displays 4-way category pills, interactive hideDone & P0-P1 focus, daily routine group, dynamic badges, and 0 preset:/emoji/mint/banned copy", () => {
@@ -452,7 +452,7 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
 
       assert.match(text, /隐藏已完成 \(10\)/, `dark=${dark}: must render hidden done toggle with count`);
       assert.match(text, /P0-P1 聚焦/, `dark=${dark}: must render P0-P1 focus filter pill`);
-      assert.match(text, /助理每日例行 · 自动执行 \(3\)/, `dark=${dark}: must render collapsible daily routine group`);
+      assert.match(text, /助理今日定时 · 自动执行 \(3\)/, `dark=${dark}: must render collapsible assistant schedule group`);
       assert.match(text, /每天 09:30 · 自动执行/, `dark=${dark}: must render dynamic recurrence badge`);
       assert.equal(text.includes("已完成任务 #1"), false, `dark=${dark}: default hideDone=true must hide done tasks`);
       assert.equal(text.includes("preset:"), false, `dark=${dark}: rendered UI must NEVER leak raw preset: sourceRef`);
@@ -485,10 +485,10 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
         `dark=${dark}: toggling 隐藏已完成 off must render today's completed tasks`,
       );
 
-      // 3. Interactive press on 「按助理例行筛选」 isolates daily routines cleanly with dynamic badges & 0 raw preset:
+      // 3. Interactive press on 「按助理定时筛选」 isolates assistant scheduled tasks cleanly with dynamic badges & 0 raw preset:
       const routinePill = findNodes(
         afterShowDoneTree,
-        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按助理例行筛选",
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按助理定时筛选",
       )[0];
       assert.ok(routinePill && typeof routinePill.props.onPress === "function");
       (routinePill.props.onPress as () => void)();
@@ -499,10 +499,10 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
       assert.equal(routineText.includes("移动端核心任务 #1"), false, `dark=${dark}: routine filter must exclude user manual tasks`);
       assert.equal(routineText.includes("preset:"), false);
 
-      // 4. Interactive press on 「P0-P1 聚焦」 + 「按我的待办筛选」 keeps only high-priority user items
+      // 4. Interactive press on 「P0-P1 聚焦」 + 「按我来做筛选」 keeps only high-priority user items
       const minePill = findNodes(
         routineTree,
-        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按我的待办筛选",
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按我来做筛选",
       )[0];
       const focusPill = findNodes(
         routineTree,

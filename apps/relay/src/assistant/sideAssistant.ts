@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   ASSISTANT_MEMORY_LIMITS as MEMORY, WORKSPACE_LIMITS, sanitizeTaskSingleLineText, stripEmojiText,
-  type AssistantMemoryNode, type AssistantMemorySource, type AssistantMemorySourceKind, type TaskSessionSnapshot, type WorkspaceTask,
+  type AssistantMemoryNode, type AssistantMemorySource, type AssistantMemorySourceKind, type TaskSessionSnapshot, type WorkspaceTask, type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
 import { formatPromptCacheKey, type Llm, type LlmResult } from "./llm.ts";
@@ -296,6 +296,44 @@ function wholeTime(text: string, expr: string): boolean {
 }
 const NEGATIVE_PLAN = /不(?:要|用|再|必|想)|取消|别(?:再|给我|帮我|提醒)|暂缓|如果|是否|查看|查一下|看看|[吗么？?]/;
 const SCHEDULE_MARKER = "side-schedule-v1:";
+const DAILY_INTERVAL_MS = 24 * 60 * SCHEDULE_MINUTE_MS;
+const MIN_VALID_TZ_OFFSET_MINUTES = -720;
+const MAX_VALID_TZ_OFFSET_MINUTES = 840;
+
+function recurrenceFromParsedSchedule(
+  parsed: ParsedScheduleTime,
+  offset: number,
+): WorkspaceTaskRecurrence | undefined {
+  const validOffset =
+    Number.isInteger(offset) && offset >= MIN_VALID_TZ_OFFSET_MINUTES && offset <= MAX_VALID_TZ_OFFSET_MINUTES
+      ? offset
+      : undefined;
+  const tzPatch = validOffset !== undefined ? { tzOffsetMinutes: validOffset } : {};
+  if (parsed.cronExpr) {
+    const simple = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+(\*|1-5|[0-7](?:,[0-7])*)$/.exec(parsed.cronExpr.trim());
+    if (simple) {
+      const mm = String(Number(simple[1])).padStart(2, "0");
+      const hh = String(Number(simple[2])).padStart(2, "0");
+      const timeSlot = `${hh}:${mm}`;
+      const dow = simple[3]!;
+      if (dow === "*") {
+        return { kind: "daily", times: [timeSlot], ...tzPatch };
+      }
+      if (dow === "1-5") {
+        return { kind: "weekdays", times: [timeSlot], ...tzPatch };
+      }
+      const daysOfWeek = [...new Set(dow.split(",").map((d) => Number(d) % 7))].sort((a, b) => a - b);
+      if (daysOfWeek.length > 0 && daysOfWeek.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)) {
+        return { kind: "weekly", times: [timeSlot], daysOfWeek, ...tzPatch };
+      }
+    }
+    return { kind: "cron", cronExpr: parsed.cronExpr, times: [parsed.scheduledTime], ...tzPatch };
+  }
+  if (parsed.intervalMs === DAILY_INTERVAL_MS) {
+    return { kind: "daily", times: [parsed.scheduledTime], ...tzPatch };
+  }
+  return undefined;
+}
 
 function commitTask(options: SideAssistantOptions, task: WorkspaceTask, base: number): number {
   const result = options.workspace!.write({ kind: "task", id: task.id, base, mutation: `side-${randomUUID()}`, value: task });
@@ -598,6 +636,13 @@ function writeCalendar(options: SideAssistantOptions, ctx: Context, raw: unknown
     task.scheduledTime = parsed.scheduledTime;
     task.triggerAssistant = true;
     task.triggerAt = parsed.dueMs;
+    task.executor = "assistant";
+    const structuredRec = recurrenceFromParsedSchedule(parsed, offset);
+    if (structuredRec) {
+      task.recurrence = structuredRec;
+    } else if (action === "reschedule" && !parsed.cronExpr && !parsed.intervalMs) {
+      delete task.recurrence;
+    }
     delete task.lastTriggeredAt;
     scheduled = parsed;
     traceId = scheduleId(options, task, parsed, offset);

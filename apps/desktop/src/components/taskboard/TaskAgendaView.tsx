@@ -1,10 +1,11 @@
 import { memo, useMemo } from "react";
-import { CalendarCheck2, Clock, Plus, RotateCcw } from "lucide-react";
+import { Bot, CalendarCheck2, Clock, Plus, RotateCcw } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import type { BoardSync, TaskCard, TaskStatus } from "../../lib/taskBoardStore";
 import { PocketButton } from "../PocketUI";
 import { TaskRowCard } from "./TaskRowCard";
 import { buildAgendaGroups } from "./calendarUtils";
+import { resolveTaskExecutor } from "./taskCalendarFilter";
 
 export interface TaskAgendaViewProps {
   tasks: readonly TaskCard[];
@@ -116,12 +117,13 @@ export const TaskAgendaView = memo(function TaskAgendaView({
                 {group.tasks.map((task) => {
                   const agentKey = task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey;
                   const liveAgent = agentKey ? agentByKey.get(agentKey) : undefined;
+                  const isAssistant = resolveTaskExecutor(task) === "assistant";
                   return (
                     <div key={task.id} className="tb-agenda-row">
                       <div className="tb-agenda-time-col mono">
                         {task.scheduledTime ? (
-                          <span className={`tb-agenda-time-badge${task.triggerAssistant ? " is-auto" : ""}`}>
-                            <Clock size={10.5} />
+                          <span className={`tb-agenda-time-badge${isAssistant ? " is-auto" : ""}`}>
+                            {isAssistant ? <Bot size={10.5} /> : <Clock size={10.5} />}
                             <span>{task.scheduledTime}</span>
                           </span>
                         ) : (

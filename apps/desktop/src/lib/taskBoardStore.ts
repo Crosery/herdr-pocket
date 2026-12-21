@@ -5,7 +5,7 @@ import {
   resolveCalendarWallClockToEpochMs,
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
-  type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
+  type WorkspaceReceipt, type WorkspacePage, type TaskExecutor, type TaskPriority, type TaskStatus, type TaskSource,
   type WorkspaceTaskRecurrence,
   type UpstreamFeedKind, type TaskTraceMessage, type TaskExecutionTrace as WireTrace,
 } from "@herdr-pocket/protocol";
@@ -13,7 +13,7 @@ import { isMockServer } from "./mock";
 import { rpcCall, restRequest, getActiveToken } from "./relay";
 import { liveStore, settingsStore } from "./store";
 
-export type { TaskPriority, TaskStatus, TaskSource, WorkspaceTaskRecurrence, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
+export type { TaskExecutor, TaskPriority, TaskStatus, TaskSource, WorkspaceTaskRecurrence, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
 export interface TaskExecutionTrace extends WireTrace { cloudSyncedAt?: number }
 export interface TaskCard extends WorkspaceTask { trace?: TaskExecutionTrace }
 
@@ -653,6 +653,7 @@ export function createTaskCard(input: {
   scheduledTime?: string;
   triggerAt?: number;
   triggerAssistant?: boolean;
+  executor?: TaskExecutor;
   recurrence?: WorkspaceTaskRecurrence;
   status?: TaskStatus;
   priority?: TaskPriority;
@@ -686,12 +687,15 @@ export function createTaskCard(input: {
   const canSchedule = explicitTriggerAt !== undefined || computedTriggerAt !== undefined;
   const scheduledTime = validFormatSched && canSchedule ? validFormatSched : undefined;
   const triggerAt = explicitTriggerAt ?? computedTriggerAt;
-  const explicitTriggerFalse = canSchedule && input.triggerAssistant === false;
+  const explicitTriggerFalse =
+    canSchedule && (input.triggerAssistant === false || (input.executor === "human" && input.triggerAssistant !== true));
   const triggerAssistant =
     canSchedule &&
     (typeof input.triggerAssistant === "boolean"
       ? input.triggerAssistant
-      : Boolean(scheduledTime || triggerAt));
+      : input.executor === "human"
+        ? false
+        : Boolean(scheduledTime || triggerAt));
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
@@ -705,6 +709,7 @@ export function createTaskCard(input: {
       : explicitTriggerFalse
         ? { triggerAssistant: false }
         : {}),
+    ...(input.executor ? { executor: input.executor } : {}),
     ...(input.recurrence ? { recurrence: input.recurrence } : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
@@ -764,6 +769,16 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
           else delete next.scheduledTime;
           if (t.triggerAt !== undefined) next.triggerAt = t.triggerAt;
         }
+      }
+    }
+    if (Object.hasOwn(patch, "executor") && !Object.hasOwn(patch, "triggerAssistant")) {
+      const hasValidSchedule =
+        next.triggerAt !== undefined || (next.dateKey !== "backlog" && Boolean(next.scheduledTime));
+      if (patch.executor === "human") {
+        if (hasValidSchedule) next.triggerAssistant = false;
+        else delete next.triggerAssistant;
+      } else if (patch.executor === "assistant" && hasValidSchedule) {
+        next.triggerAssistant = true;
       }
     }
     if (next.triggerAssistant !== undefined && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {

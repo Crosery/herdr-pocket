@@ -19,6 +19,7 @@ import {
   sanitizeTaskMultilineText,
   sanitizeTaskSingleLineText,
   type HostTasksListResponse,
+  type TaskExecutor,
   type TaskPriority,
   type TaskSource,
   type TaskStatus,
@@ -276,6 +277,14 @@ function buildOneHostTask(
   if (rawWake !== undefined && typeof rawWake !== "boolean") {
     throw new ConfigError(400, "bad_request", `${p}triggerAssistant / wake 必须是布尔值`);
   }
+  const rawExecutorVal = firstDefined(raw, ["executor"]);
+  let executor: TaskExecutor | undefined;
+  if (rawExecutorVal !== undefined) {
+    if (typeof rawExecutorVal !== "string" || (rawExecutorVal.trim() !== "human" && rawExecutorVal.trim() !== "assistant")) {
+      throw new ConfigError(400, "bad_request", `${p}executor "${String(rawExecutorVal)}" 无效（仅支持 human|assistant）`);
+    }
+    executor = rawExecutorVal.trim() as TaskExecutor;
+  }
   const triggerAssistant = typeof rawWake === "boolean" ? rawWake : hasScheduleTarget;
   if (triggerAssistant && !hasScheduleTarget) {
     throw new ConfigError(400, "bad_request", `${p}开启到点自动唤醒需要指定合法日期+时段（dateKey + scheduledTime）或精确 triggerAt`);
@@ -385,6 +394,7 @@ function buildOneHostTask(
       : rawWake === false && hasScheduleTarget
         ? { triggerAssistant: false }
         : {}),
+    ...(executor ? { executor } : {}),
     ...(sameSchedule && existing?.lastTriggeredAt !== undefined ? { lastTriggeredAt: existing.lastTriggeredAt } : {}),
     status,
     priority,

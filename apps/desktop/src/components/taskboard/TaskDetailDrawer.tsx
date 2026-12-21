@@ -23,7 +23,7 @@ import {
   User,
   X,
 } from "lucide-react";
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import type { Agent, Device, TaskExecutor } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "../../lib/bridge";
 import { RichMarkdown } from "../../lib/markdown";
 import type { BoardSync, TaskCard, TaskPriority, TaskStatus } from "../../lib/taskBoardStore";
@@ -56,7 +56,7 @@ import {
   formatTimestampFull,
   formatTimestampShort,
 } from "./calendarUtils";
-import { formatTaskDetailSourceRef } from "./taskCalendarFilter";
+import { formatTaskDetailSourceRef, resolveTaskExecutor } from "./taskCalendarFilter";
 
 const COPY_FEEDBACK_MS = 1600;
 const PRIORITY_LIST: readonly TaskPriority[] = ["p0", "p1", "p2"] as const;
@@ -93,6 +93,7 @@ export interface TaskDetailDrawerProps {
   scheduleBlock: ReactNode;
   onClose: () => void;
   onUpdateTask: (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => void;
+  onExecutorChange?: (executor: TaskExecutor) => void;
   onReschedule: (targetDateKey: string, label: string) => void;
   onFieldChange: (field: DetailEditableField, value: string) => void;
   onAdoptRemoteField: (field: DetailEditableField) => void;
@@ -122,6 +123,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   scheduleBlock,
   onClose,
   onUpdateTask,
+  onExecutorChange,
   onReschedule,
   onFieldChange,
   onAdoptRemoteField,
@@ -458,6 +460,48 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  <div className="tb-detail-prop-row">
+                    <span className="tb-detail-prop-label">执行方</span>
+                    <div
+                      className="tb-executor-seg"
+                      role="group"
+                      aria-label="任务执行方"
+                      data-testid="task-detail-executor-group"
+                    >
+                      {(() => {
+                        const effectiveExecutor = resolveTaskExecutor(task);
+                        const handlePick = (nextExec: TaskExecutor) => {
+                          if (onExecutorChange) onExecutorChange(nextExec);
+                          else onUpdateTask({ executor: nextExec });
+                        };
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              aria-pressed={effectiveExecutor === "human"}
+                              data-testid="task-detail-executor-human"
+                              className={`tb-executor-opt is-human${effectiveExecutor === "human" ? " is-active" : ""}`}
+                              onClick={() => handlePick("human")}
+                            >
+                              <User size={11.5} />
+                              <span>我来做</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={effectiveExecutor === "assistant"}
+                              data-testid="task-detail-executor-assistant"
+                              className={`tb-executor-opt is-assistant${effectiveExecutor === "assistant" ? " is-active" : ""}`}
+                              onClick={() => handlePick("assistant")}
+                            >
+                              <Bot size={11.5} />
+                              <span>助理自动做</span>
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>

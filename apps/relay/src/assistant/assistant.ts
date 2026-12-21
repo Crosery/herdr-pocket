@@ -37,6 +37,7 @@ import {
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
   noticeIdentity,
+  resolveTaskExecutor,
   sanitizeAssistantBusyLabel,
   sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
@@ -101,6 +102,7 @@ import {
   type SessionInfo,
   type StatusIndicatorSkin,
   type TaskCompletionReceipt,
+  type TaskExecutor,
   type TaskPriority,
   type TaskSessionSnapshot,
   type TaskStatus,
@@ -1901,6 +1903,7 @@ export class Assistant {
         ...winner,
         ...(mergedTrace ? { trace: mergedTrace } : {}),
         recurrence: targetRecurrence,
+        ...(!hadRecurrence ? { executor: winner.executor ?? "assistant" } : {}),
       };
 
       if (!targetRecurrence.paused) {
@@ -1925,6 +1928,7 @@ export class Assistant {
               scheduledTime: nextOcc.scheduledTime,
               triggerAt: nextOcc.triggerAt,
               triggerAssistant: true,
+              executor: nextTask.executor ?? "assistant",
               status: "todo",
               recurrence: targetRecurrence,
             };
@@ -2000,6 +2004,7 @@ export class Assistant {
         ...task,
         sourceRef: markerRef,
         triggerAssistant: true,
+        executor: "assistant",
         recurrence: task.recurrence ?? dailyRecurrence,
       };
       const row = this.workspace.upsertTask(taggedTask);
@@ -6664,6 +6669,16 @@ export class Assistant {
             delete next.triggerAt;
           }
         }
+        if (input.executor === "human" || input.executor === "assistant") {
+          next.executor = input.executor;
+          if (input.trigger_assistant === undefined) {
+            if (input.executor === "human" && next.triggerAssistant === true) {
+              next.triggerAssistant = false;
+            } else if (input.executor === "assistant" && resolveScheduledTaskDueAt(next) !== null) {
+              next.triggerAssistant = true;
+            }
+          }
+        }
         if (typeof input.trigger_assistant === "boolean") {
           next.triggerAssistant = input.trigger_assistant;
         }
@@ -6780,6 +6795,16 @@ export class Assistant {
           }
           if (typeof rec.priority === "string" && (rec.priority === "p0" || rec.priority === "p1" || rec.priority === "p2")) {
             next.priority = rec.priority;
+          }
+          if (rec.executor === "human" || rec.executor === "assistant") {
+            next.executor = rec.executor;
+            if (rec.trigger_assistant === undefined) {
+              if (rec.executor === "human" && next.triggerAssistant === true) {
+                next.triggerAssistant = false;
+              } else if (rec.executor === "assistant" && resolveScheduledTaskDueAt(next) !== null) {
+                next.triggerAssistant = true;
+              }
+            }
           }
           if (typeof rec.trigger_assistant === "boolean") {
             next.triggerAssistant = rec.trigger_assistant;
@@ -11523,6 +11548,7 @@ const TOOLS: ToolDef[] = [
         scheduled_time: { type: "string", description: "HH:MM 或 HH:MM-HH:MM" },
         trigger_at: { type: "string", description: "带时区 ISO 时间" },
         trigger_assistant: { type: "boolean", description: "到点是否唤醒小羊" },
+        executor: { type: "string", enum: ["human", "assistant"], description: "执行方：human（用户本人来做）或 assistant（助理到点自动执行）" },
         priority: { type: "string", enum: ["p0", "p1", "p2"] },
         status: { type: "string", enum: ["todo", "doing", "review", "done"] },
         goal: { type: "string" },
@@ -11574,6 +11600,7 @@ const TOOLS: ToolDef[] = [
               scheduled_time: { type: "string" },
               trigger_at: { type: "string" },
               trigger_assistant: { type: "boolean" },
+              executor: { type: "string", enum: ["human", "assistant"] },
               priority: { type: "string", enum: ["p0", "p1", "p2"] },
               status: { type: "string", enum: ["todo", "doing", "review", "done"] },
               goal: { type: "string" },
@@ -11598,6 +11625,7 @@ const TOOLS: ToolDef[] = [
         scheduled_time: { type: "string" },
         trigger_at: { type: "string" },
         trigger_assistant: { type: "boolean" },
+        executor: { type: "string", enum: ["human", "assistant"] },
         status: { type: "string", enum: ["todo", "doing", "review", "done"] },
         priority: { type: "string", enum: ["p0", "p1", "p2"] },
         goal: { type: "string" },
@@ -11623,6 +11651,7 @@ const TOOLS: ToolDef[] = [
               status: { type: "string", enum: ["todo", "doing", "review", "done"] },
               priority: { type: "string", enum: ["p0", "p1", "p2"] },
               trigger_assistant: { type: "boolean" },
+              executor: { type: "string", enum: ["human", "assistant"] },
               execution_result: { type: "string" },
             },
             required: ["id"],
@@ -11997,13 +12026,29 @@ function buildCalendarTaskFromInput(
   if (dateKey === "backlog" && rawSched && triggerAt === undefined) {
     throw new Error("待排期（backlog）任务没有具体日期，不能只填时间段来开启自动唤醒；请指定 YYYY-MM-DD 日期或精确 ISO trigger_at");
   }
+  const explicitExecutor: TaskExecutor | undefined =
+    input.executor === "human" || input.executor === "assistant" ? input.executor : undefined;
   const triggerAssistant =
     typeof input.trigger_assistant === "boolean"
       ? input.trigger_assistant
-      : hasScheduleTarget;
+      : explicitExecutor === "human"
+        ? false
+        : hasScheduleTarget;
   if (triggerAssistant && !hasScheduleTarget) {
     throw new Error("开启到点自动唤醒需要指定合法日期+时段（date_key + scheduled_time）或精确 ISO trigger_at");
   }
+  const resolvedExecutor: TaskExecutor | undefined =
+    explicitExecutor ??
+    (resolveTaskExecutor({
+      title,
+      source: "assistant",
+      recurrence,
+      scheduledAction,
+      scheduledTime: rawSched || undefined,
+      triggerAssistant,
+    }) === "assistant"
+      ? "assistant"
+      : undefined);
   const status: TaskStatus =
     input.status === "doing" || input.status === "review" || input.status === "done" ? input.status : "todo";
   const priority: TaskPriority =
@@ -12027,9 +12072,10 @@ function buildCalendarTaskFromInput(
     ...(triggerAt !== undefined ? { triggerAt } : {}),
     ...(triggerAssistant
       ? { triggerAssistant: true }
-      : input.trigger_assistant === false && hasScheduleTarget
+      : (input.trigger_assistant === false || explicitExecutor === "human") && hasScheduleTarget
         ? { triggerAssistant: false }
         : {}),
+    ...(resolvedExecutor ? { executor: resolvedExecutor } : {}),
     ...(recurrence ? { recurrence } : {}),
     ...(scheduledAction ? { scheduledAction, assigneeAgentKey: scheduledAction.agentKey } : {}),
     status,

@@ -2420,6 +2420,7 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
         goal: spec.desc,
         source: "assistant",
         sourceRef: marker,
+        executor: "assistant",
         priority: "p2",
         dateKey,
         scheduledTime: spec.schedule,
