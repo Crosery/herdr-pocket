@@ -1,6 +1,7 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
+  ASSISTANT_MEDIA_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
@@ -671,9 +672,13 @@ export function resolveSameOriginAttachmentUrl(attUrl: string, server: string): 
   if (resolved.origin !== baseUrl.origin) return null;
   const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
   const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  const expectedMediaSubpathPrefix = `${basePath}${ASSISTANT_MEDIA_PREFIX}/`;
+  const expectedMediaRootPrefix = `${ASSISTANT_MEDIA_PREFIX}/`;
   if (
     !resolved.pathname.startsWith(expectedSubpathPrefix) &&
-    !resolved.pathname.startsWith(expectedRootPrefix)
+    !resolved.pathname.startsWith(expectedRootPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaSubpathPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaRootPrefix)
   ) {
     return null;
   }
@@ -736,7 +741,38 @@ export async function loadAssistantAttachmentBlobUrl(
       const res = await fetch(fullUrl, { headers });
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
-      if (!ALLOWED_UPLOAD_IMAGE_MIME_SET.has(contentType)) return null;
+      const isMediaAssetUrl = fullUrl.includes(`${ASSISTANT_MEDIA_PREFIX}/`);
+      const allowedMediaMime =
+        ALLOWED_UPLOAD_IMAGE_MIME_SET.has(contentType) ||
+        (isMediaAssetUrl &&
+          (contentType === "image/svg+xml" ||
+            contentType === "video/mp4" ||
+            contentType === "video/webm" ||
+            contentType.startsWith("audio/")));
+      if (!allowedMediaMime) return null;
+      // Security isolation (P0-2): NEVER mount `image/svg+xml` as a same-origin `blob:` URL
+      // (which can be opened as a top-level SVG document). Encode as a base64 data URI instead
+      // so `<img src="data:image/svg+xml;base64,...">` renders with zero script/DOM access.
+      if (contentType === "image/svg+xml") {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength === 0) return null;
+        const dataUri = `data:image/svg+xml;base64,${bytesToBase64(bytes)}`;
+        attachmentBlobCache.set(key, dataUri);
+        while (attachmentBlobCache.size > ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX) {
+          const oldestKey = attachmentBlobCache.keys().next().value;
+          if (!oldestKey) break;
+          const oldestUrl = attachmentBlobCache.get(oldestKey);
+          attachmentBlobCache.delete(oldestKey);
+          if (oldestUrl?.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(oldestUrl);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return dataUri;
+      }
       const blob = await res.blob();
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
       const objectUrl = URL.createObjectURL(blob);

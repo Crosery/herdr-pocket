@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { ArrowUpRight, Check, ChevronDown, CornerDownLeft, X } from "lucide-react";
 import {
   channelDisplayLabel,
+  isOpaqueProtocolSender,
   verdictToAnchorStatus,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
@@ -14,6 +15,7 @@ import {
   formatDeliveredChannelsLabel,
   formatFriendlyInlineTarget,
   formatInlineAnchorLabel,
+  formatOriginMicroIndicator,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
@@ -29,6 +31,7 @@ export {
   formatDeliveredChannelsLabel,
   formatFriendlyInlineTarget,
   formatInlineAnchorLabel,
+  formatOriginMicroIndicator,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
@@ -131,10 +134,12 @@ function fmtInlineClock(ts: number): string {
 
 export const AssistantOriginChip = memo(function AssistantOriginChip({
   origin,
+  role,
 }: {
   origin?: AssistantOrigin;
+  role?: "user" | "assistant";
 }) {
-  const label = useMemo(() => formatOriginSourceBadge(origin), [origin]);
+  const label = useMemo(() => formatOriginMicroIndicator(origin, role), [origin, role]);
   if (!label) return null;
   return (
     <span className="asst-origin-tag" data-testid="assistant-origin-tag" data-channel={origin?.channel ?? ""}>
@@ -529,7 +534,8 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     const out: AssistantInlineAnchor[] = [];
     if (notice.origin && notice.origin.channel !== "app" && notice.origin.channel !== "system") {
       const chName = channelDisplayLabel(notice.origin.channel);
-      const cleanSender = notice.origin.sender ? sanitizeInlineDisplayText(notice.origin.sender).trim() : "";
+      const rawSender = notice.origin.sender ? sanitizeInlineDisplayText(notice.origin.sender).trim() : "";
+      const cleanSender = rawSender && !isOpaqueProtocolSender(rawSender) ? rawSender : "";
       const originLabel =
         cleanSender && !cleanSender.includes(chName)
           ? `${chName} · ${cleanSender}`

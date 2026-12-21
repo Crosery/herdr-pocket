@@ -47,6 +47,7 @@ import {
   resolveAcpModelThinkingLevels,
   resolveHttpModelThinkingLevels,
   sanitizeAssistantBusyLabel,
+  stripRedundantChannelPrefix,
   type AcpHarnessInfoView,
   type Agent,
   type AssistantAcpConfig,
@@ -60,10 +61,12 @@ import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
+import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import {
   AssistantInlineExtras,
   AssistantInlineProseNotice,
   AssistantOriginChip,
+  formatOriginMicroIndicator,
   isInlineProseNotice,
 } from "../components/AssistantInlineProseNotice";
 import {
@@ -2904,11 +2907,18 @@ const AssistantBubble = memo(function AssistantBubble({
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
   );
-  const hasText = Boolean(item.text?.trim());
+  const displayUserText = useMemo(
+    () => (isUser ? stripRedundantChannelPrefix(item.text || "", item.origin) : item.text || ""),
+    [isUser, item.origin, item.text],
+  );
+  const originMicroLabel = useMemo(
+    () => formatOriginMicroIndicator(item.origin, isUser ? "user" : "assistant"),
+    [isUser, item.origin],
+  );
+  const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
   const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
-      {item.origin ? <AssistantOriginChip origin={item.origin} /> : null}
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
@@ -2922,7 +2932,7 @@ const AssistantBubble = memo(function AssistantBubble({
           className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}${!isUser && hasProgress ? " has-trace-above" : ""}`}
         >
           {isUser ? (
-            <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
+            <div style={{ whiteSpace: "pre-wrap" }}>{displayUserText}</div>
           ) : activeTurn && Boolean(item.streaming) ? (
             <AssistantProseBody
               text={item.text || ""}
@@ -2939,6 +2949,9 @@ const AssistantBubble = memo(function AssistantBubble({
       ) : null}
       {directImageItems.length > 0 ? (
         <InlineImageStrip targets={[]} directItems={directImageItems} />
+      ) : null}
+      {item.attachments?.length ? (
+        <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <AssistantInlineExtras
@@ -2963,8 +2976,20 @@ const AssistantBubble = memo(function AssistantBubble({
           />
         )
       ) : (
-        <div className="asst-msg-meta">
+        <div className={`asst-msg-meta${isUser ? " is-user" : ""}`}>
+          {isUser && originMicroLabel ? (
+            <>
+              <AssistantOriginChip origin={item.origin} role="user" />
+              <span className="asst-meta-sep" aria-hidden="true">·</span>
+            </>
+          ) : null}
           <span className="faint num" style={{ fontSize: fs(11) }}>{fmtClock(item.ts)}</span>
+          {!isUser && originMicroLabel ? (
+            <>
+              <span className="asst-meta-sep" aria-hidden="true">·</span>
+              <AssistantOriginChip origin={item.origin} role="assistant" />
+            </>
+          ) : null}
           {!isUser && item.text?.trim() ? (
             <button
               type="button"

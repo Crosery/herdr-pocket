@@ -1,0 +1,54 @@
+{
+  "sdkVersion": 1,
+  "id": "audio-tts",
+  "scope": "assistant",
+  "category": "media",
+  "name": "Audio TTS",
+  "nameZh": "语音合成配音",
+  "version": "1.0.0",
+  "summary": "Synthesize natural speech audio clips and browse available voice profiles.",
+  "summaryZh": "将文字转为自然语音片段并保存到媒体库，支持查看可用音色清单",
+  "icon": "volume-2",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "provider",
+      "label": "接口协议",
+      "type": "select",
+      "defaultValue": "openai_compat",
+      "options": [
+        { "value": "openai_compat", "label": "OpenAI 兼容语音接口" },
+        { "value": "custom_http", "label": "自定义 HTTP 语音接口" }
+      ]
+    },
+    {
+      "key": "baseUrl",
+      "label": "服务地址",
+      "type": "url",
+      "required": true,
+      "placeholder": "https://tts.example.com/v1"
+    },
+    {
+      "key": "apiKey",
+      "label": "API 密钥",
+      "type": "secret",
+      "required": true,
+      "placeholder": "输入密钥（服务端加密封存）"
+    },
+    {
+      "key": "model",
+      "label": "语音模型",
+      "type": "string",
+      "placeholder": "tts-1",
+      "defaultValue": "tts-1"
+    },
+    {
+      "key": "defaultVoice",
+      "label": "默认音色",
+      "type": "string",
+      "placeholder": "alloy",
+      "defaultValue": "alloy"
+    }
+  ],
+  "tools": ["tts_speak", "tts_list_voices"]
+}

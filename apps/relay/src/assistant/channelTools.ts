@@ -21,6 +21,7 @@ import type { ToolDef } from "./llm.ts";
 export const NOTIFY_OWNER_TOOL_NAME = "notify_owner";
 export const SEARCH_TOOLS_TOOL_NAME = "search_tools";
 export const ACK_INCIDENT_TOOL_NAME = "ack_incident";
+export const LIST_SOCIAL_CHANNELS_TOOL_NAME = "list_social_channels";
 
 export const CHANNEL_REPLY_TOOL_MAP: Readonly<
   Record<"wechat" | "feishu_dm" | "feishu_group" | "qq" | "wecom" | "dingtalk", string>
@@ -37,6 +38,7 @@ export const CHANNEL_TOOL_NAMES = new Set<string>([
   NOTIFY_OWNER_TOOL_NAME,
   SEARCH_TOOLS_TOOL_NAME,
   ACK_INCIDENT_TOOL_NAME,
+  LIST_SOCIAL_CHANNELS_TOOL_NAME,
   ...Object.values(CHANNEL_REPLY_TOOL_MAP),
 ]);
 
@@ -141,6 +143,16 @@ const ACK_INCIDENT_TOOL_DEF: ToolDef = {
   },
 };
 
+const LIST_SOCIAL_CHANNELS_TOOL_DEF: ToolDef = {
+  name: LIST_SOCIAL_CHANNELS_TOOL_NAME,
+  description:
+    "只读查看当前全部已接入社交渠道（微信、QQ、飞书、企业微信、钉钉）与茶话会的实时在线/认主状态、对应主动发送工具名，以及主人当前活跃所在的端（Herdr Pocket 或某社交软件）。",
+  input_schema: {
+    type: "object",
+    properties: {},
+  },
+};
+
 const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   def: ToolDef;
   channels: readonly (AssistantOriginChannel | AssistantReachoutChannel)[];
@@ -150,17 +162,18 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.wechat,
-      description: "经由唯一出站总闸向微信会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向微信会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
       input_schema: {
         type: "object",
         properties: {
           threadId: { type: "string", description: "目标微信会话 ID 或联系人标识（群聊如 xxx@chatroom）" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为微信群聊" },
-          text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔）" },
+          text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔；附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
-        required: ["text"],
+        required: [],
       },
     },
     channels: ["wechat"],
@@ -169,14 +182,15 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.feishu_dm,
-      description: "经由唯一出站总闸向飞书私聊回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向飞书私聊回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
       input_schema: {
         type: "object",
         properties: {
           openId: { type: "string", description: "目标飞书用户 open_id（留空默认主人或原会话）" },
-          text: { type: "string", description: "简洁自然的回复正文" },
+          text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
         },
-        required: ["text"],
+        required: [],
       },
     },
     channels: ["feishu"],
@@ -185,16 +199,17 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.feishu_group,
-      description: "经由唯一出站总闸向飞书群聊回复消息。若系跨渠道转发到群聊，须先经主人确认（confirmed=true）。",
+      description: "经由唯一出站总闸向飞书群聊回复消息（支持附带 mediaAssetId）。若系跨渠道转发到群聊，须先经主人确认（confirmed=true）。",
       input_schema: {
         type: "object",
         properties: {
           chatId: { type: "string", description: "目标飞书群聊 chat_id" },
           replyTo: { type: "string", description: "可选，锚定回复的原消息 message_id" },
-          text: { type: "string", description: "简洁自然的回复正文" },
+          text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发消息时，收到主人确认后传 true" },
         },
-        required: ["chatId", "text"],
+        required: ["chatId"],
       },
     },
     channels: ["feishu"],
@@ -203,17 +218,18 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.qq,
-      description: "经由唯一出站总闸向 QQ 会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向 QQ 会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
       input_schema: {
         type: "object",
         properties: {
           chatId: { type: "string", description: "目标 QQ 会话 ID（群聊可填群号或 group:xxx）" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为 QQ 群聊" },
-          text: { type: "string", description: "简洁自然的回复正文" },
+          text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
-        required: ["text"],
+        required: [],
       },
     },
     channels: ["qq"],
@@ -222,17 +238,18 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.wecom,
-      description: "经由唯一出站总闸向企业微信会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向企业微信会话回复消息（支持附带插件生成的 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
       input_schema: {
         type: "object",
         properties: {
           chatId: { type: "string", description: "目标企业微信会话 ID 或用户标识" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为企业微信群聊" },
-          text: { type: "string", description: "简洁自然的回复正文" },
+          text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
-        required: ["text"],
+        required: [],
       },
     },
     channels: ["wecom"],
@@ -241,17 +258,18 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.dingtalk,
-      description: "经由唯一出站总闸向钉钉会话回复消息，并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向钉钉会话回复消息（支持附带插件生成的 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
       input_schema: {
         type: "object",
         properties: {
           chatId: { type: "string", description: "目标钉钉会话 ID" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为钉钉群聊" },
-          text: { type: "string", description: "简洁自然的回复正文" },
+          text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
+          mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
           confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
-        required: ["text"],
+        required: [],
       },
     },
     channels: ["dingtalk"],
@@ -266,15 +284,15 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
 ];
 
 /**
- * Resolves the active channel tools for a turn using two-stage lazy mounting:
- * - Always mounts `notify_owner`, `search_tools`, and `ack_incident` on non-woken turns so active
- *   incident fluctuations never add/remove core tool definitions mid-session (preserving KV prompt cache).
- * - When a turn originates from an external IM channel (`wechat`/`feishu`/`qq`), Stage 1 mounts only
- *   the active channel's matching reply tool (keeping cross-channel and group broadcast tools dormant
- *   until explicitly unlocked via `search_tools` in Stage 2).
- * - When a turn originates from the app/desktop/mobile (or no external IM origin), Stage 1 mounts DM
- *   reply tools only for currently bound social channels, while keeping `reply_feishu_group` dormant
- *   until unlocked via `search_tools` (reducing prompt bloat and cross-group write risk).
+ * Resolves the active channel tools for a turn:
+ * - Always mounts `notify_owner`, `search_tools`, `ack_incident`, and read-only `list_social_channels`
+ *   in Stage 1 so core channel inspection/reachout tools stay KV-cache stable across turns.
+ * - Permanently mounts ALL currently bound & live-connected social DM reply tools (`reply_wechat`,
+ *   `reply_qq`, `reply_feishu_dm`, `reply_wecom`, `reply_dingtalk`) PLUS the current turn's origin
+ *   channel tool regardless of whether the turn came from Herdr Pocket or an external IM channel,
+ *   so cross-channel sending works immediately without blind `search_tools` roundtrips.
+ * - Keeps `reply_feishu_group` dormant in Stage 1 unless the turn actually originated in a Feishu
+ *   group or it was explicitly unlocked via `search_tools` (preserving cross-group write safety).
  */
 export function resolveLazyChannelToolDefs(opts: {
   origin?: AssistantOrigin;
@@ -291,11 +309,15 @@ export function resolveLazyChannelToolDefs(opts: {
     opts.origin?.channel === "dingtalk"
       ? opts.origin.channel
       : undefined;
-  const activeChannels = new Set<string>(
-    externalImOrigin ? [externalImOrigin] : (opts.boundChannels ?? []),
-  );
+  const activeChannels = new Set<string>(opts.boundChannels ?? []);
+  if (externalImOrigin) activeChannels.add(externalImOrigin);
 
-  const out: ToolDef[] = [NOTIFY_OWNER_TOOL_DEF, SEARCH_TOOLS_TOOL_DEF, ACK_INCIDENT_TOOL_DEF];
+  const out: ToolDef[] = [
+    NOTIFY_OWNER_TOOL_DEF,
+    SEARCH_TOOLS_TOOL_DEF,
+    ACK_INCIDENT_TOOL_DEF,
+    LIST_SOCIAL_CHANNELS_TOOL_DEF,
+  ];
   for (const entry of LAZY_CHANNEL_TOOL_CATALOG) {
     if (entry.requiresActiveIncident) {
       continue;

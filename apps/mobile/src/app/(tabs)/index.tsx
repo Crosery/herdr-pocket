@@ -30,6 +30,7 @@ import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
 import {
   parseTeaInviteLink,
+  stripRedundantChannelPrefix,
   type Agent,
   type AssistantAction,
   type AssistantItem,
@@ -49,7 +50,9 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
-import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
+import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
+import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
+import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
@@ -120,6 +123,7 @@ import {
   evictMobileAssistantAttachmentUri,
   getCachedMobileAssistantAttachmentUri,
   loadMobileAssistantAttachmentUri,
+  requestMobileMediaSignedUrl,
   toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
@@ -2813,6 +2817,45 @@ const Bubble = memo(function Bubble({
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
+  const server = useSettings((s) => s.server);
+  const getCachedMediaUri = useCallback(
+    (att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server),
+    [server],
+  );
+  const loadMediaUri = useCallback(
+    async (att: AssistantItemAttachment) => {
+      const token = await loadToken();
+      return loadMobileAssistantAttachmentUri(att, server, token);
+    },
+    [server],
+  );
+  const retryMediaUri = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictMobileAssistantAttachmentUri(att, server);
+    },
+    [server],
+  );
+  const openSignedMedia = useCallback(
+    async (att: AssistantItemAttachment) => {
+      let targetUrl: string | null = null;
+      if (att.url) {
+        const token = await loadToken();
+        targetUrl = await requestMobileMediaSignedUrl(att, server, token);
+      } else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) {
+        targetUrl = att.previewUrl;
+      }
+      if (!targetUrl) {
+        onError("无法获取媒体播放链接，请稍后重试");
+        return;
+      }
+      try {
+        await Linking.openURL(targetUrl);
+      } catch {
+        onError("无法打开媒体，请稍后重试");
+      }
+    },
+    [onError, server],
+  );
   const styles = useMemo(() => {
     let byScale = assistantMdStyleCache.get(p);
     if (!byScale) {
@@ -2872,27 +2915,13 @@ const Bubble = memo(function Bubble({
   }
 
   if (item.role === "user") {
-    const originLabel = formatMobileOriginBadge(item.origin);
+    const cleanUserText = stripRedundantChannelPrefix(item.text || "", item.origin);
     const hasImages = Boolean(item.attachments?.some((att) => att.kind === "image"));
-    const hasText = Boolean(item.text?.trim());
+    const hasText = Boolean(cleanUserText.trim());
     return (
       <View
         style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 4, alignItems: "flex-end" }}
       >
-        {originLabel ? (
-          <View
-            style={{
-              paddingHorizontal: 7,
-              paddingVertical: 2,
-              borderRadius: 6,
-              backgroundColor: p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-            }}
-          >
-            <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{originLabel}</Text>
-          </View>
-        ) : null}
         {hasText || !hasImages ? (
           <View
             style={{
@@ -2905,7 +2934,7 @@ const Bubble = memo(function Bubble({
               paddingVertical: 9,
             }}
           >
-            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
+            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{cleanUserText}</Text>
           </View>
         ) : null}
         {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
@@ -2920,26 +2949,11 @@ const Bubble = memo(function Bubble({
   );
   const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || !hasSteps;
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
-  const assistantOriginLabel = formatMobileOriginBadge(item.origin);
 
   return (
     <View
       style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
-      {assistantOriginLabel ? (
-        <View
-          style={{
-            paddingHorizontal: 7,
-            paddingVertical: 2,
-            borderRadius: 6,
-            backgroundColor: p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.divider,
-          }}
-        >
-          <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{assistantOriginLabel}</Text>
-        </View>
-      ) : null}
       {hasSteps ? (
         <AssistantExecChain
           steps={item.steps ?? []}
@@ -2977,6 +2991,18 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
+      ) : null}
+      {item.attachments?.length ? (
+        <MobileAssistantMediaAttachments
+          attachments={item.attachments}
+          palette={p}
+          server={server}
+          includeImages
+          getCachedUri={getCachedMediaUri}
+          loadMediaUri={loadMediaUri}
+          onRetryMedia={retryMediaUri}
+          onOpenMedia={openSignedMedia}
+        />
       ) : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <MobileInlineExtras
@@ -3042,10 +3068,33 @@ const Bubble = memo(function Bubble({
 
 function Meta({ item }: { item: AssistantItem }) {
   const p = usePalette();
+  const isUser = item.role === "user";
+  const microLabel = formatMobileOriginMicroIndicator(item.origin, isUser ? "user" : "assistant");
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 2 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        flexWrap: "wrap",
+        justifyContent: isUser ? "flex-end" : "flex-start",
+        gap: 5,
+        paddingHorizontal: 2,
+      }}
+    >
+      {isUser && microLabel ? (
+        <>
+          <MobileChannelOriginMicro origin={item.origin} role="user" palette={p} />
+          <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+        </>
+      ) : null}
       {item.via === "voice" ? <CuteIcon name="mic" size={12} color={p.faint} strokeWidth={2.4} /> : null}
       <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
+      {!isUser && microLabel ? (
+        <>
+          <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
+          <MobileChannelOriginMicro origin={item.origin} role="assistant" palette={p} />
+        </>
+      ) : null}
     </View>
   );
 }

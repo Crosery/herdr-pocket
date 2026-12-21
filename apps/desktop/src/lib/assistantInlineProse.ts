@@ -1,5 +1,6 @@
 import {
   channelDisplayLabel,
+  isOpaqueProtocolSender,
   type AssistantAnchorStatus,
   type AssistantInlineAnchor,
   type AssistantOrigin,
@@ -259,21 +260,54 @@ export function splitProseWithAnchors(
   return { segments, unreferencedAnchors };
 }
 
+function resolveCleanOriginBaseChannel(origin: AssistantOrigin): { chLabel: string; baseChannel: string } {
+  const rawLabel = origin.channelLabel ? sanitizeInlineDisplayText(origin.channelLabel).trim() : "";
+  const chLabel = rawLabel && !isOpaqueProtocolSender(rawLabel) ? rawLabel : channelDisplayLabel(origin.channel);
+  const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
+  return { chLabel, baseChannel: `${chLabel}${groupSuffix}` };
+}
+
+function resolveCleanOriginSender(origin: AssistantOrigin, chLabel: string, baseChannel: string): string {
+  const rawSender = origin.sender ? sanitizeInlineDisplayText(origin.sender).trim() : "";
+  if (!rawSender || isOpaqueProtocolSender(rawSender)) return "";
+  if (rawSender === baseChannel || rawSender === `${baseChannel}聊` || rawSender === chLabel) return "";
+  return rawSender;
+}
+
 /** Builds a concise monochrome source/delivery label for mirrored cross-channel messages. */
 export function formatOriginSourceBadge(origin: AssistantOrigin | undefined | null): string | null {
   if (!origin) return null;
   if (origin.channel === "app" && origin.direction !== "outbound_reachout") return null;
-  const rawLabel = origin.channelLabel ? sanitizeInlineDisplayText(origin.channelLabel) : "";
-  const chLabel = rawLabel || channelDisplayLabel(origin.channel);
-  const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
-  const baseChannel = `${chLabel}${groupSuffix}`;
+  const { chLabel, baseChannel } = resolveCleanOriginBaseChannel(origin);
   if (origin.direction === "outbound_reply") {
     return `已通过${baseChannel}回复`;
   }
-  const cleanSender = origin.sender ? sanitizeInlineDisplayText(origin.sender).trim() : "";
-  const redundantSender =
-    !cleanSender || cleanSender === baseChannel || cleanSender === `${baseChannel}聊` || cleanSender === chLabel;
-  return redundantSender ? `来自 ${baseChannel}` : `来自 ${baseChannel} · ${cleanSender}`;
+  const cleanSender = resolveCleanOriginSender(origin, chLabel, baseChannel);
+  return cleanSender ? `来自 ${baseChannel} · ${cleanSender}` : `来自 ${baseChannel}`;
+}
+
+/**
+ * Formats a quiet, borderless bottom-meta channel micro-indicator:
+ * - User inbound: `微信` / `微信群 · 张三` / `微信 · 酒馆店长` (opaque protocol IDs omitted).
+ * - Assistant outbound reply: `同步回微信` / `同步回飞书`.
+ * - Assistant outbound reachout: `发往 QQ` / `发往 微信`.
+ * - Default Herdr Pocket (`app`) turns: `null` (0 channel label).
+ */
+export function formatOriginMicroIndicator(
+  origin: AssistantOrigin | undefined | null,
+  role?: "user" | "assistant",
+): string | null {
+  if (!origin) return null;
+  if (origin.channel === "app" && origin.direction !== "outbound_reachout") return null;
+  const { chLabel, baseChannel } = resolveCleanOriginBaseChannel(origin);
+  if (role === "assistant" || origin.direction === "outbound_reply" || origin.direction === "outbound_reachout") {
+    if (origin.direction === "outbound_reachout") {
+      return `发往 ${baseChannel}`;
+    }
+    return `同步回${baseChannel}`;
+  }
+  const cleanSender = resolveCleanOriginSender(origin, chLabel, baseChannel);
+  return cleanSender ? `${baseChannel} · ${cleanSender}` : baseChannel;
 }
 
 /** Formats delivered reachout channel names into a single calm footer label. */

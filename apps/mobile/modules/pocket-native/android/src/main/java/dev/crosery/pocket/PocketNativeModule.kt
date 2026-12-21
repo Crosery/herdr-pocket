@@ -23,6 +23,7 @@ class PocketNativeModule : Module() {
 
     Constant("supportsHtmlPreview") { true }
     Constant("supportsNativeChaCha20Poly1305") { DirectCrypto.isSupported() }
+    Constant("supportsNativeCsprng") { true }
     View(PocketHtmlPreview::class) {
       Events("onPreviewError")
       Prop("html") { view: PocketHtmlPreview, html: String -> view.render(html) }
@@ -68,6 +69,10 @@ class PocketNativeModule : Module() {
     }
     Function("bytesToBase64") { bytes: ByteArray ->
       DirectCrypto.bytesToBase64(bytes)
+    }
+    /** OS CSPRNG (`java.security.SecureRandom`) for WebCrypto `crypto.getRandomValues` on Hermes. */
+    Function("randomBytes") { length: Int ->
+      DirectCrypto.randomBytes(length)
     }
 
     /** Starts a voice call (needs RECORD_AUDIO granted first). */

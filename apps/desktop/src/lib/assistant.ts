@@ -1,9 +1,11 @@
 import {
   ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
+  SDK_ASSISTANT_PLUGIN_IDS,
   SOCIAL_QR_PLATFORMS,
   STATUS_INDICATOR_SKINS,
   computeMemoryMeshHitSummary,
+  getOfficialAssistantPluginMeta,
   normalizeLiveAvatarRigConfig,
   normalizeAssistantViewerPlatform,
   normalizeStatusIndicatorSkin,
@@ -50,7 +52,12 @@ import {
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
   type AssistantMemoryTier,
+  type AssistantPluginConfigPatch,
+  type AssistantPluginConfigView,
+  type AssistantPluginHealth,
   type AssistantPluginId,
+  type CoreAssistantPluginId,
+  type SdkAssistantPluginId,
   type AssistantSettings,
   type AssistantState,
   type LiveAvatarRigConfigV1,
@@ -86,26 +93,52 @@ import {
 } from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
 
-export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
+export type DesktopAssistantPluginMap = Record<CoreAssistantPluginId, boolean> &
+  Partial<Record<SdkAssistantPluginId, boolean>>;
+
+function buildDesktopAssistantPluginMap(
+  core: Record<CoreAssistantPluginId, boolean>,
+  raw?: Partial<Record<AssistantPluginId, boolean>>,
+): DesktopAssistantPluginMap {
+  const out: DesktopAssistantPluginMap = { ...core };
+  for (const id of SDK_ASSISTANT_PLUGIN_IDS) {
+    if (raw?.[id] === true) {
+      out[id] = true;
+    } else {
+      Object.defineProperty(out, id, {
+        value: false,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+export const DEFAULT_ASSISTANT_PLUGINS: DesktopAssistantPluginMap = buildDesktopAssistantPluginMap({
   herdr: true,
   uniflo: true,
   browser: false,
   workspace: false,
   webfetch: false,
   webhooks: false,
-};
+});
 
 export function resolveAssistantPlugins(
   raw?: Partial<Record<AssistantPluginId, boolean>>,
-): Record<AssistantPluginId, boolean> {
-  return {
-    herdr: raw?.herdr !== false,
-    uniflo: raw?.uniflo !== false,
-    browser: raw?.browser === true,
-    workspace: raw?.workspace === true,
-    webfetch: raw?.webfetch === true,
-    webhooks: raw?.webhooks === true,
-  };
+): DesktopAssistantPluginMap {
+  return buildDesktopAssistantPluginMap(
+    {
+      herdr: raw?.herdr !== false,
+      uniflo: raw?.uniflo !== false,
+      browser: raw?.browser === true,
+      workspace: raw?.workspace === true,
+      webfetch: raw?.webfetch === true,
+      webhooks: raw?.webhooks === true,
+    },
+    raw,
+  );
 }
 
 function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
@@ -147,6 +180,9 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
           actionChainHasApiKey: true,
           ...(actionChainKeyPreview ? { actionChainKeyPreview } : {}),
         }
+      : {}),
+    ...(s?.pluginConfigs && typeof s.pluginConfigs === "object"
+      ? { pluginConfigs: s.pluginConfigs }
       : {}),
   };
 }
@@ -1395,18 +1431,33 @@ export async function deleteAssistantReminder(id: string): Promise<void> {
   assistantStore.set((prev) => ({ ...prev, reminders: prev.reminders.filter((r) => r.id !== id) }));
 }
 
-function publishConfig(config: AssistantConfigView) {
+let configLoadSeq = 0;
+let lastPublishedConfigSeq = 0;
+
+function publishConfig(config: AssistantConfigView, seq?: number) {
   const current = assistantConfigStore.get().config;
-  if (!current || current.rev < config.rev) assistantConfigStore.set({ config });
+  if (current && config.rev < current.rev) return;
+  if (current && config.rev === current.rev && seq !== undefined && seq < lastPublishedConfigSeq) {
+    // Reject slower out-of-order response at the same rev so stale connecting never overwrites newer connected.
+    return;
+  }
+  if (seq !== undefined) {
+    lastPublishedConfigSeq = Math.max(lastPublishedConfigSeq, seq);
+  } else {
+    lastPublishedConfigSeq = ++configLoadSeq;
+  }
+  assistantConfigStore.set({ config });
 }
 
 export async function loadAssistantConfig(): Promise<boolean> {
   const server = settingsStore.get().server;
   if (!server) return false;
   const current = capturePairing();
+  const mySeq = ++configLoadSeq;
   assistantConfigStore.set({ loading: true });
   try {
     if (isMockServer(server)) {
+      lastPublishedConfigSeq = Math.max(lastPublishedConfigSeq, mySeq);
       assistantConfigStore.set({ config: mockApi.configView(), prompts: mockApi.prompts(), loaded: true, loading: false });
       return true;
     }
@@ -1416,8 +1467,12 @@ export async function loadAssistantConfig(): Promise<boolean> {
     ]);
     if (!current()) return false;
     if (!Number.isInteger(config?.rev)) throw new Error("Invalid assistant settings");
-    publishConfig(config);
-    assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
+    publishConfig(config, mySeq);
+    if (mySeq >= lastPublishedConfigSeq) {
+      assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
+    } else {
+      assistantConfigStore.set({ loaded: true, loading: false });
+    }
     return true;
   } catch {
     if (current()) assistantConfigStore.set({ loading: false });
@@ -1428,6 +1483,7 @@ export async function loadAssistantConfig(): Promise<boolean> {
 export async function saveAssistantConfig(patch: AssistantConfigChange): Promise<AssistantConfigView> {
   const server = settingsStore.get().server;
   const current = capturePairing();
+  const mySeq = ++configLoadSeq;
   const view = server && isMockServer(server)
     ? mockApi.saveConfig(patch)
     : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
@@ -1436,7 +1492,7 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
   if (lastQueuedConfig && view.rev >= lastQueuedConfig.config.rev) {
     lastQueuedConfig = null;
   }
-  publishConfig(view);
+  publishConfig(view, mySeq);
   return view;
 }
 
@@ -1508,10 +1564,11 @@ export async function saveAssistantConfigWithRevRetry(
     if (!initial) throw new Error("尚未加载助理设置，请稍后重试");
 
     try {
+      const saveSeq = ++configLoadSeq;
       const view = await postAssistantConfigRaw(buildPatch(initial), current);
       lastQueuedConfig = { pairing: myPairing, config: view };
       if (myEpoch === configSaveEpoch) {
-        publishConfig(view);
+        publishConfig(view, saveSeq);
       }
       return view;
     } catch (err) {
@@ -1533,10 +1590,11 @@ export async function saveAssistantConfigWithRevRetry(
       }
       const refreshed = latestKnownAssistantConfig(myPairing);
       if (!refreshed) throw err;
+      const retrySeq = ++configLoadSeq;
       const view = await postAssistantConfigRaw(buildPatch(refreshed), current);
       lastQueuedConfig = { pairing: myPairing, config: view };
       if (myEpoch === configSaveEpoch) {
-        publishConfig(view);
+        publishConfig(view, retrySeq);
       }
       return view;
     }
@@ -2796,6 +2854,141 @@ export async function probeActionChainBackend(opts: {
     return mockApi.probeActionChainBackend(opts.backend);
   }
   return await assistantApi<ActionChainProbeResult>("/v1/assistant/action-chain/probe", { body: opts });
+}
+
+const mockPluginConfigsById: Record<string, AssistantPluginConfigView> = {};
+
+function evaluateMockPluginHealth(
+  pluginId: string,
+  view: AssistantPluginConfigView,
+): AssistantPluginHealth {
+  const meta = getOfficialAssistantPluginMeta(pluginId);
+  if (!meta) return { ok: false, state: "error", message: `未找到插件：${pluginId}` };
+  const requiredFields = (meta.configFields ?? []).filter((f) => f.required);
+  for (const field of requiredFields) {
+    if (field.type === "secret") {
+      if (view.secrets?.[field.key]?.set !== true) {
+        return { ok: false, state: "needs_config", message: `待填写「${field.label}」` };
+      }
+    } else {
+      const val = view.values?.[field.key];
+      if (val === undefined || val === null || String(val).trim() === "") {
+        return { ok: false, state: "needs_config", message: `待填写「${field.label}」` };
+      }
+    }
+  }
+  return { ok: true, state: "ready", message: "参数检查通过（演示环境就绪）" };
+}
+
+export async function loadAssistantPluginConfigs(): Promise<{
+  configs: Record<string, AssistantPluginConfigView>;
+  health: Record<string, AssistantPluginHealth>;
+}> {
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    const configs = { ...(assistantStore.get().settings.pluginConfigs ?? {}), ...mockPluginConfigsById };
+    const health: Record<string, AssistantPluginHealth> = {};
+    for (const [id, view] of Object.entries(configs)) {
+      health[id] = view.health ?? evaluateMockPluginHealth(id, view);
+    }
+    return { configs, health };
+  }
+  const res = await assistantApi<{
+    configs: Record<string, AssistantPluginConfigView>;
+    health: Record<string, AssistantPluginHealth>;
+  }>("/v1/assistant/plugins/configs");
+  const prevSettings = assistantStore.get().settings;
+  assistantStore.set({
+    settings: {
+      ...prevSettings,
+      pluginConfigs: res.configs,
+    },
+  });
+  return res;
+}
+
+export async function saveAssistantPluginConfig(
+  pluginId: string,
+  patch: AssistantPluginConfigPatch,
+): Promise<{ config: AssistantPluginConfigView; health: AssistantPluginHealth }> {
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    const prev =
+      mockPluginConfigsById[pluginId] ??
+      assistantStore.get().settings.pluginConfigs?.[pluginId] ?? { values: {}, secrets: {} };
+    const nextValues: Record<string, string | number | boolean> = { ...prev.values };
+    for (const [k, v] of Object.entries(patch.values ?? {})) {
+      if (v === null || v === "") delete nextValues[k];
+      else nextValues[k] = v;
+    }
+    const nextSecrets = { ...prev.secrets };
+    for (const [k, raw] of Object.entries(patch.secrets ?? {})) {
+      if (raw === null || raw === "") {
+        nextSecrets[k] = { set: false, hint: null };
+      } else if (typeof raw === "string" && raw.trim()) {
+        const clean = raw.trim();
+        nextSecrets[k] = { set: true, hint: clean.length >= 4 ? clean.slice(-4) : null };
+      }
+    }
+    const draftView: AssistantPluginConfigView = {
+      values: nextValues,
+      secrets: nextSecrets,
+      updatedAt: Date.now(),
+    };
+    const health = evaluateMockPluginHealth(pluginId, draftView);
+    const saved: AssistantPluginConfigView = { ...draftView, health };
+    mockPluginConfigsById[pluginId] = saved;
+    const prevSettings = assistantStore.get().settings;
+    assistantStore.set({
+      settings: {
+        ...prevSettings,
+        pluginConfigs: {
+          ...(prevSettings.pluginConfigs ?? {}),
+          [pluginId]: saved,
+        },
+      },
+    });
+    return { config: saved, health };
+  }
+  const res = await assistantApi<{ config: AssistantPluginConfigView; health: AssistantPluginHealth }>(
+    `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/config`,
+    { body: patch },
+  );
+  const prevSettings = assistantStore.get().settings;
+  assistantStore.set({
+    settings: {
+      ...prevSettings,
+      pluginConfigs: {
+        ...(prevSettings.pluginConfigs ?? {}),
+        [pluginId]: res.config,
+      },
+    },
+  });
+  return res;
+}
+
+export async function testAssistantPluginConfig(
+  pluginId: string,
+  draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
+): Promise<AssistantPluginHealth> {
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    const saved =
+      mockPluginConfigsById[pluginId] ??
+      assistantStore.get().settings.pluginConfigs?.[pluginId] ?? { values: {}, secrets: {} };
+    const mergedSecrets = { ...saved.secrets };
+    for (const [k, raw] of Object.entries(draft?.secrets ?? {})) {
+      if (raw.trim()) mergedSecrets[k] = { set: true, hint: raw.trim().slice(-4) };
+    }
+    return evaluateMockPluginHealth(pluginId, {
+      values: { ...saved.values, ...(draft?.values ?? {}) },
+      secrets: mergedSecrets,
+    });
+  }
+  return assistantApi<AssistantPluginHealth>(
+    `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/test`,
+    { body: draft ?? {} },
+  );
 }
 
 export interface AssistantWebSearchProviderView {

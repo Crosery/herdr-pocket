@@ -12,11 +12,12 @@
  *   AES-256-GCM sealed storage; `clientSecret` never appears in API responses or logs.
  */
 import WebSocket from "ws";
-import type {
-  AssistantConnectorConfig,
-  AssistantConnectorLiveState,
-  AssistantConnectorTestResult,
-  AssistantOrigin,
+import {
+  isOpaqueProtocolSender,
+  type AssistantConnectorConfig,
+  type AssistantConnectorLiveState,
+  type AssistantConnectorTestResult,
+  type AssistantOrigin,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, DingtalkConnectorSecret } from "./configstore.ts";
 import {
@@ -984,11 +985,17 @@ export class DingtalkBridgeManager {
           return;
         }
         try {
+          const cleanSender =
+            !(turn.isOwner && !turn.isGroup) &&
+            turn.senderName &&
+            !isOpaqueProtocolSender(turn.senderName)
+              ? turn.senderName
+              : undefined;
           const replyText = await this.deps.askAssistant({
             connectorId: rt.connectorId,
             channelLabel: rt.label || "钉钉",
             senderId: turn.senderId,
-            ...(turn.senderName ? { senderName: turn.senderName } : {}),
+            ...(cleanSender ? { senderName: cleanSender } : {}),
             isOwner: turn.isOwner,
             conversationId: turn.conversationId,
             isGroup: turn.isGroup,
@@ -997,7 +1004,7 @@ export class DingtalkBridgeManager {
             origin: {
               channel: "dingtalk",
               chatType: turn.isGroup ? "group" : "dm",
-              sender: turn.senderName || turn.senderId.slice(-8),
+              ...(cleanSender ? { sender: cleanSender } : {}),
               senderId: turn.senderId,
               threadId: turn.conversationId,
               externalMessageId: turn.messageId,

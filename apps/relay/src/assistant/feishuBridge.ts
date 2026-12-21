@@ -1567,7 +1567,6 @@ export class FeishuBridgeManager {
             origin: {
               channel: "feishu",
               chatType: turn.isGroup ? "group" : "dm",
-              sender: turn.senderOpenId.slice(-8),
               senderId: turn.senderOpenId,
               threadId: turn.chatId,
               externalMessageId: turn.messageId,

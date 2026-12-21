@@ -16,6 +16,7 @@ import {
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
+  parseTeaInviteLink,
   type LiveAvatarBuiltinPresetId,
   type LiveAvatarRigConfigV1,
   type TeaDecryptedMessage,
@@ -61,6 +62,33 @@ export const TEA_CARD_TEST_IDS = {
   group: "tea-card-group",
   invite: "tea-card-invite",
 } as const;
+
+/** Stable testIDs for compact first-screen identity controls and room badges. */
+export const TEA_UX_TEST_IDS = {
+  quickAddFriend: "tea-quick-add-friend-btn",
+  accountToggle: "tea-account-toggle-btn",
+  accountEditorBody: "tea-account-editor-body",
+  identityOnlineDot: "tea-identity-online-dot",
+  inviteShare: "tea-invite-share-btn",
+  inviteScan: "tea-invite-scan-btn",
+  assistantConsultBadge: "tea-msg-assistant-consult-badge",
+} as const;
+
+/**
+ * Resolves whether the full `我的账号` profile & vault sync editor should be expanded.
+ * - `vaultLocked === true`: always expanded so unlock/init guidance surfaces automatically.
+ * - `ready && !vaultLocked`: collapsed by default for a conversation-first first screen;
+ *   toggles bidirectionally via the `名片 / 同步` control.
+ */
+export function shouldExpandTeaAccountPanel(state: {
+  ready: boolean;
+  vaultLocked: boolean;
+  userExpanded: boolean;
+}): boolean {
+  if (state.vaultLocked) return true;
+  if (state.ready) return state.userExpanded;
+  return state.userExpanded;
+}
 
 export interface TeaProfileAvatarOption {
   id: TeaProfileAvatarId;
@@ -440,3 +468,32 @@ export function normalizeMobileTeaInviteUrl(raw: string): string {
   }
   return trimmed;
 }
+
+const EXPLICIT_TEA_INVITE_QR_URL_RE =
+  /^(?:(?:herdr|herdrpocket):\/\/tea\/invite\/|https?:\/\/[^\s]*(?:\/tea\/invite\/|[?&]teaInvite=|#[^#\s]*\btea(?:Invite)?=))/i;
+
+/**
+ * Strictly parses QR code payloads for Tea House invitations in `scan.tsx`.
+ * Rejects bare tokens / arbitrary 12-96 char alphanumeric strings (e.g. courier tracking numbers,
+ * UUIDs, barcode IDs) and ordinary tea-shop/blog HTTP(S) URLs lacking an explicit `/tea/invite/`
+ * route or `#k=` handshake key so the camera scanner never hijacks unrelated QR codes.
+ */
+export function parseScannedMobileTeaInviteUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !EXPLICIT_TEA_INVITE_QR_URL_RE.test(trimmed)) {
+    return null;
+  }
+  const normalized = normalizeMobileTeaInviteUrl(trimmed);
+  const parsed = parseTeaInviteLink(normalized);
+  if (!parsed) return null;
+  if (/^https?:\/\//i.test(normalized) && !parsed.handshakeKey) {
+    return null;
+  }
+  return normalized;
+}
+
+/** Canonical Expo Router destination opening the Assistant Tea House tab directly from `/scan`. */
+export const TEA_SCAN_TARGET_ROUTE = {
+  pathname: "/(tabs)" as const,
+  params: { segment: "teahouse" as const },
+};

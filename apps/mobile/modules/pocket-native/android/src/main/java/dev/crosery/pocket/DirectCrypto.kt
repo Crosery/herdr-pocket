@@ -5,6 +5,7 @@ import android.util.Base64
 import java.security.GeneralSecurityException
 import java.security.InvalidAlgorithmParameterException
 import java.security.InvalidKeyException
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -20,6 +21,9 @@ object DirectCrypto {
   const val KEY_BYTES = 32
   const val NONCE_BYTES = 12
   const val TAG_BYTES = 16
+  const val MAX_RANDOM_BYTES = 65_536
+
+  private val secureRandom: SecureRandom by lazy { SecureRandom() }
 
   private const val KEY_ALGORITHM = "ChaCha20"
   private const val TRANSFORMATION_ANDROID = "ChaCha20/Poly1305/NoPadding"
@@ -118,6 +122,20 @@ object DirectCrypto {
       openCipherCache.remove()
       null
     }
+  }
+
+  /**
+   * Generates `length` cryptographically secure random bytes using Android/JCA `SecureRandom`.
+   * Fails closed when `length` is negative or exceeds WebCrypto's 64 KiB single-call limit.
+   */
+  fun randomBytes(length: Int): ByteArray {
+    require(length in 0..MAX_RANDOM_BYTES) {
+      "randomBytes length ($length) must be in 0..$MAX_RANDOM_BYTES"
+    }
+    if (length == 0) return ByteArray(0)
+    val out = ByteArray(length)
+    secureRandom.nextBytes(out)
+    return out
   }
 
   /**

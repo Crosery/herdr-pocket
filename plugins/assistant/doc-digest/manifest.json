@@ -1,0 +1,23 @@
+{
+  "sdkVersion": 1,
+  "id": "doc-digest",
+  "scope": "assistant",
+  "category": "productivity",
+  "name": "Doc Digest",
+  "nameZh": "长文精读提炼",
+  "version": "1.0.0",
+  "summary": "Extract structured outlines, key points, and concrete action items from long documents.",
+  "summaryZh": "快速抽取长文大纲、核心要点与待办行动项，理清负责人与截止线索",
+  "icon": "file-text",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "maxBulletCount",
+      "label": "要点条数上限",
+      "type": "number",
+      "defaultValue": 8,
+      "placeholder": "8"
+    }
+  ],
+  "tools": ["doc_outline_digest", "doc_action_items"]
+}

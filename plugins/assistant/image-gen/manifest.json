@@ -1,0 +1,48 @@
+{
+  "sdkVersion": 1,
+  "id": "image-gen",
+  "scope": "assistant",
+  "category": "media",
+  "name": "AI Image Studio",
+  "nameZh": "AI 生图",
+  "version": "1.0.0",
+  "summary": "Generate, restyle, and refine images via OpenAI-compatible, Gemini, or custom HTTP endpoints.",
+  "summaryZh": "支持 OpenAI 兼容、Gemini 与自定义 HTTP 接口生成与改图，并自动存入媒体库",
+  "icon": "image",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "provider",
+      "label": "接口协议",
+      "type": "select",
+      "defaultValue": "openai_compat",
+      "options": [
+        { "value": "openai_compat", "label": "OpenAI 兼容接口" },
+        { "value": "gemini", "label": "Gemini 原生接口" },
+        { "value": "custom_http", "label": "自定义 HTTP 接口" }
+      ]
+    },
+    {
+      "key": "baseUrl",
+      "label": "服务地址",
+      "type": "url",
+      "required": true,
+      "placeholder": "https://api.example.com/v1"
+    },
+    {
+      "key": "apiKey",
+      "label": "API 密钥",
+      "type": "secret",
+      "required": true,
+      "placeholder": "输入密钥（服务端加密封存）"
+    },
+    {
+      "key": "model",
+      "label": "默认模型",
+      "type": "string",
+      "placeholder": "gpt-image-1",
+      "defaultValue": "gpt-image-1"
+    }
+  ],
+  "tools": ["image_generate", "image_edit", "image_prompt_refine"]
+}

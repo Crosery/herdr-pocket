@@ -17,6 +17,7 @@ public class PocketNativeModule: Module {
 
     Constant("supportsHtmlPreview") { true }
     Constant("supportsNativeChaCha20Poly1305") { true }
+    Constant("supportsNativeCsprng") { true }
     Constant("supportsNativeAnimatedImage") { true }
     View(PocketHtmlPreview.self) {
       Events("onPreviewError")
@@ -68,6 +69,10 @@ public class PocketNativeModule: Module {
     }
     Function("bytesToBase64") { (bytes: Data) -> String in
       DirectCrypto.bytesToBase64(bytes)
+    }
+    /// OS CSPRNG (`SecRandomCopyBytes`) for WebCrypto `crypto.getRandomValues` on Hermes.
+    Function("randomBytes") { (length: Int) -> Data in
+      try DirectCrypto.randomBytes(length)
     }
 
     /// Starts a voice call (needs the microphone allowed first: requestMicrophone).

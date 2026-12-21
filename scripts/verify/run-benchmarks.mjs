@@ -46,6 +46,16 @@ const SUITES = [
     file: "scripts/verify/bench-adaptive-problem-solving.mjs",
     mode: "script",
   },
+  {
+    id: "social-multichannel-autonomy",
+    title: "多渠道社交自主运行 + 实时活动监控 + 阶梯换渠追联 + 从助理四态裁决基准（5 大真机场景）",
+    file: "tests/e2e/social-multichannel-autonomy.bench.test.ts",
+  },
+  {
+    id: "plugin-sdk-and-media-composition",
+    title: "插件 SDK v1 全量契约 + 生图/生视频/表情包跨插件联动 + 红队安全基准（15 插件）",
+    file: "tests/e2e/plugin-sdk-and-media-composition.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({

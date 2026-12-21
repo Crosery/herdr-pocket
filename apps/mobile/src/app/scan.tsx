@@ -9,7 +9,13 @@ import { EmptyState, PageBackground } from "../components/ui";
 import { PocketButton } from "../components/pocket";
 import { usePalette } from "../theme/theme";
 import { radius, space } from "../theme/tokens";
+import { useAssistant } from "../lib/assistant";
 import { markScannedInvite } from "../lib/session";
+import { useTeaHouse } from "../lib/teaHouse";
+import {
+  TEA_SCAN_TARGET_ROUTE,
+  parseScannedMobileTeaInviteUrl,
+} from "../lib/teaHouseHelpers";
 
 export default function ScanScreen() {
   const p = usePalette();
@@ -51,11 +57,23 @@ export default function ScanScreen() {
         barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
         onBarcodeScanned={({ data }) => {
           if (handled.current) return;
-          // Two kinds of QR: an invite (this phone joins) and a join request (this phone lets another device in).
+          // Three kinds of QR: device pair invite, device join request, and explicit Tea House invite URL.
           const invite = parsePairLink(data);
           const join = invite ? null : parseJoinLink(data);
-          if (!invite && !join) {
+          const teaInviteUrl = !invite && !join ? parseScannedMobileTeaInviteUrl(data) : null;
+          if (!invite && !join && !teaInviteUrl) {
             setHint("这不是 Herdr Pocket 的二维码哦");
+            return;
+          }
+          if (teaInviteUrl) {
+            if (useAssistant.getState().teaHouseEnabled !== true) {
+              setHint("请先在设置中开启茶话会后再扫码加入");
+              return;
+            }
+            handled.current = true;
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+            useTeaHouse.getState().queueInviteLink(teaInviteUrl);
+            router.replace(TEA_SCAN_TARGET_ROUTE);
             return;
           }
           handled.current = true;

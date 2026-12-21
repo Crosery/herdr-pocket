@@ -160,7 +160,7 @@ export function classifyRun(status, events, target) {
 function snapshot(temp, plans) {
   const entries = new Set([
     "package.json", "tests/package.json", "tests/_seed.ts", "scripts/verify/lib.mjs", "apps/desktop/test/_loader.mjs",
-    "apps/mobile/src/components/chat.tsx", "apps/mobile/src/components/detail.tsx",
+    "apps/mobile/src/components/chat.tsx", "apps/mobile/src/components/detail.tsx", "plugins",
     ...plans.flatMap(plan => plan.test), ...plans.filter(plan => plan.file?.endsWith(".mjs")).map(plan => plan.file),
   ]);
   for (const pkg of ["apps/hostd", "apps/desktop", "apps/relay", "packages/protocol", "packages/update"]) {

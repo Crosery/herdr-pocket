@@ -26,6 +26,8 @@ import {
   type AssistantInlineAction,
   type AssistantInlineAnchor,
   type AssistantItem,
+  type AssistantItemAttachment,
+  type AssistantMediaKind,
   type AssistantOrigin,
   type AssistantOriginChannel,
   type AssistantReachoutChannel,
@@ -126,6 +128,22 @@ export function formatInlineAnchorLabel(
   return deduped || text;
 }
 
+export interface OutboundMediaAttachment {
+  assetId: string;
+  url: string;
+  kind: AssistantMediaKind;
+  mimeType: string;
+  bytes: Uint8Array;
+  size: number;
+  label: string;
+  caption?: string;
+  tags?: string[];
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  pluginId?: string;
+}
+
 export interface OutboundAdapterPayload {
   channel: AssistantReachoutChannel;
   urgency: "normal" | "urgent";
@@ -146,6 +164,7 @@ export interface OutboundAdapterPayload {
   anchors?: AssistantInlineAnchor[];
   collapsibleDetails?: AssistantCollapsibleDetail[];
   actions?: AssistantInlineAction[];
+  media?: OutboundMediaAttachment[];
   notice?: Notice;
 }
 
@@ -181,6 +200,11 @@ export interface NotifyOwnerRequest {
     delayMs: number;
     channels: readonly AssistantReachoutChannel[];
   };
+  /** Optional ordered multi-wave follow-up escalations chained sequentially until Ack-Stop or `close()`. */
+  followupWaves?: ReadonlyArray<{
+    delayMs: number;
+    channels: readonly AssistantReachoutChannel[];
+  }>;
   collapsibleDetails?: AssistantCollapsibleDetail[];
   anchors?: AssistantInlineAnchor[];
   actions?: AssistantInlineAction[];
@@ -192,6 +216,7 @@ export interface ChannelReplyRequest {
   threadId?: string;
   replyToMessageId?: string;
   text: string;
+  media?: OutboundMediaAttachment[];
   originChannel?: AssistantOriginChannel;
   confirmed?: boolean;
   dedupKey?: string;
@@ -280,7 +305,9 @@ interface ActiveIncidentRecord {
   acknowledgedAt?: number;
   acknowledgedBy?: string;
   noticeId?: string;
+  superseded?: boolean;
   escalationTimer?: ReturnType<typeof setTimeout>;
+  pendingWaves?: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }>;
 }
 
 export interface SingleOutboundGatewayDeps {
@@ -544,6 +571,9 @@ export class SingleOutboundGateway {
           rec.escalationTimer = undefined;
           stoppedTimers += 1;
         }
+        if (rec.pendingWaves?.length) {
+          rec.pendingWaves = [];
+        }
         if (!rec.acknowledged) {
           rec.acknowledged = true;
           rec.acknowledgedAt = ts;
@@ -601,6 +631,7 @@ export class SingleOutboundGateway {
     actor?: string;
     threadId?: string;
     incidentKey?: string;
+    agentKey?: string;
     text?: string;
   }): string[] {
     const acked: string[] = [];
@@ -614,12 +645,17 @@ export class SingleOutboundGateway {
 
     const cleanText = (meta.text ?? "").trim();
     const lowerText = cleanText.toLowerCase();
+    const cleanAgentKey = (meta.agentKey ?? "").trim().toLowerCase();
     const isStandaloneAck = Boolean(cleanText) && EXPLICIT_ACK_PHRASE_RE.test(cleanText);
     const hasAckIntent = isStandaloneAck || (Boolean(cleanText) && ACK_INTENT_FRAGMENT_RE.test(cleanText));
 
     const matchedByScope: ActiveIncidentRecord[] = [];
     for (const rec of openIncidents) {
       if (meta.threadId && rec.threadId && rec.threadId === meta.threadId) {
+        matchedByScope.push(rec);
+        continue;
+      }
+      if (cleanAgentKey && rec.agent && rec.agent.trim().toLowerCase() === cleanAgentKey) {
         matchedByScope.push(rec);
         continue;
       }
@@ -697,10 +733,27 @@ export class SingleOutboundGateway {
       .map((c) => normalizeReachoutChannel(c))
       .filter((c): c is AssistantReachoutChannel => Boolean(c));
 
+    const normalizedFollowupWaves: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }> = [];
+    const rawWaves = [
+      ...(req.followupEscalation ? [req.followupEscalation] : []),
+      ...(req.followupWaves ?? []),
+    ];
+    for (const w of rawWaves) {
+      if (!w || typeof w.delayMs !== "number" || !Number.isFinite(w.delayMs) || w.delayMs <= 0) continue;
+      const waveChs = [
+        ...new Set(
+          (w.channels ?? [])
+            .map((c) => normalizeReachoutChannel(c))
+            .filter((c): c is AssistantReachoutChannel => Boolean(c)),
+        ),
+      ];
+      if (waveChs.length > 0) {
+        normalizedFollowupWaves.push({ delayMs: Math.round(w.delayMs), channels: waveChs });
+      }
+    }
+
     const followupDeferredSet = new Set<AssistantReachoutChannel>(
-      req.followupEscalation && req.followupEscalation.delayMs > 0
-        ? req.followupEscalation.channels.filter((ch) => !explicit.includes(ch))
-        : [],
+      normalizedFollowupWaves.flatMap((w) => w.channels).filter((ch) => !explicit.includes(ch)),
     );
 
     const rawTargetChannels: AssistantReachoutChannel[] =
@@ -713,9 +766,9 @@ export class SingleOutboundGateway {
           })
         : explicit.length > 0
           ? [...new Set(explicit)]
-          : ["desktop_notify"];
+          : ["phone_push", "desktop_notify"];
 
-    // Hold back channels explicitly staged for delayed follow-up escalation so Ack-Stop can cancel Wave 2.
+    // Hold back channels explicitly staged for delayed follow-up waves so Ack-Stop can cancel Wave 2/3+.
     const targetChannels: AssistantReachoutChannel[] =
       followupDeferredSet.size > 0
         ? rawTargetChannels.filter((ch) => !followupDeferredSet.has(ch))
@@ -906,8 +959,15 @@ export class SingleOutboundGateway {
       acknowledged: false,
       noticeId: finalNotice.id,
     };
-    if (latestRec?.escalationTimer && !latestRec.acknowledged) {
-      clearTimeout(latestRec.escalationTimer);
+    const existingSameKey = this.incidents.get(incidentKey);
+    for (const staleRec of [latestRec, existingSameKey]) {
+      if (!staleRec || staleRec.acknowledged) continue;
+      staleRec.superseded = true;
+      staleRec.pendingWaves = [];
+      if (staleRec.escalationTimer) {
+        clearTimeout(staleRec.escalationTimer);
+        staleRec.escalationTimer = undefined;
+      }
     }
     this.rememberIncident(incidentRec);
     this.persistLedger();
@@ -915,20 +975,17 @@ export class SingleOutboundGateway {
     // Mirror unified notice onto Herdr Pocket timeline.
     this.deps.onEmitTimelineNotice?.(finalNotice);
 
-    // Optional delayed escalation wave (strictly cancelled by Ack-Stop if owner responds first!).
-    if (
-      urgency === "urgent" &&
-      req.followupEscalation &&
-      req.followupEscalation.channels.length > 0 &&
-      req.followupEscalation.delayMs > 0 &&
-      !this.closed
-    ) {
-      const waveChannels = req.followupEscalation.channels.filter((ch) => !delivered.includes(ch));
-      if (waveChannels.length > 0) {
-        incidentRec.escalationTimer = setTimeout(() => {
-          void this.runFollowupEscalationWave(incidentRec, waveChannels, finalNotice, plainText, cleanActionHint);
-        }, req.followupEscalation.delayMs);
-        incidentRec.escalationTimer.unref?.();
+    // Optional delayed multi-wave escalation chain (strictly cancelled by Ack-Stop or close()!).
+    if (urgency === "urgent" && normalizedFollowupWaves.length > 0 && !this.closed) {
+      const stagedWaves = normalizedFollowupWaves
+        .map((w) => ({
+          delayMs: w.delayMs,
+          channels: w.channels.filter((ch) => !delivered.includes(ch)),
+        }))
+        .filter((w) => w.channels.length > 0);
+      if (stagedWaves.length > 0) {
+        incidentRec.pendingWaves = stagedWaves;
+        this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
       }
     }
 
@@ -1391,9 +1448,16 @@ export class SingleOutboundGateway {
   async sendChannelReply(req: ChannelReplyRequest): Promise<OutboundDispatchResult> {
     const startedAt = this.now();
     const cleanText = sanitizeOutboundProse(req.text);
+    const mediaList = req.media?.length ? req.media : undefined;
+    const effectiveText =
+      cleanText ||
+      (mediaList
+        ? mediaList.map((m) => `[${m.caption || m.label}]`).join(" ")
+        : "");
+    const mediaFingerprint = mediaList ? mediaList.map((m) => m.assetId).join(",") : "";
     const dedupKey =
       req.dedupKey?.trim() ||
-      `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(normalizeFingerprintInput(cleanText))}`;
+      `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(`${normalizeFingerprintInput(effectiveText)}\0${mediaFingerprint}`)}`;
     const incidentKey = dedupKey;
 
     // Defense-in-depth: structural group thread IDs can NEVER be downgraded to "dm" by caller parameters.
@@ -1436,12 +1500,13 @@ export class SingleOutboundGateway {
           incidentKey,
           dedupKey,
           title: `${channelDisplayLabel(req.targetChannel)}回复`,
-          text: cleanText,
-          plainText: cleanText,
+          text: effectiveText,
+          plainText: effectiveText,
           sourceChannel: req.originChannel,
           threadId: req.threadId,
           replyToMessageId: req.replyToMessageId,
           chatType: effectiveChatType,
+          ...(mediaList ? { media: mediaList } : {}),
         });
         if (res.ok) {
           delivered.push(req.targetChannel);
@@ -1456,15 +1521,31 @@ export class SingleOutboundGateway {
       failed.push({ channel: req.targetChannel, error: "adapter_not_configured" });
     }
 
+    const mirroredAttachments: AssistantItemAttachment[] | undefined = mediaList?.map((m) => ({
+      id: m.assetId,
+      kind: m.kind,
+      name: m.label,
+      mime: m.mimeType,
+      size: m.size,
+      url: m.url,
+      ...(m.width ? { width: m.width } : {}),
+      ...(m.height ? { height: m.height } : {}),
+      ...(m.durationSec ? { durationSec: m.durationSec } : {}),
+      ...(m.caption ? { caption: m.caption } : {}),
+      ...(m.tags?.length ? { tags: [...m.tags] } : {}),
+      ...(m.pluginId ? { pluginId: m.pluginId } : {}),
+    }));
+
     const mirroredItem: AssistantItem | undefined =
       delivered.length > 0
         ? {
             id: `mirror_${randomUUID().slice(0, 10)}`,
             ts: this.now(),
             role: "assistant",
-            text: cleanText,
+            text: effectiveText,
             via: "text",
             triageTier: 1,
+            ...(mirroredAttachments?.length ? { attachments: mirroredAttachments } : {}),
             origin: {
               channel: req.targetChannel,
               chatType: effectiveChatType,
@@ -1515,7 +1596,33 @@ export class SingleOutboundGateway {
         clearTimeout(rec.escalationTimer);
         rec.escalationTimer = undefined;
       }
+      if (rec.pendingWaves?.length) {
+        rec.pendingWaves = [];
+      }
     }
+  }
+
+  private scheduleNextEscalationWave(
+    rec: ActiveIncidentRecord,
+    notice: Notice,
+    plainText: string,
+    actionHint?: string,
+  ): void {
+    if (this.closed || rec.acknowledged || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
+      rec.pendingWaves = [];
+      return;
+    }
+    const nextWave = rec.pendingWaves?.shift();
+    if (!nextWave) return;
+    const waveChannels = nextWave.channels.filter((ch) => !rec.deliveredChannels.has(ch));
+    if (waveChannels.length === 0) {
+      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+      return;
+    }
+    rec.escalationTimer = setTimeout(() => {
+      void this.runFollowupEscalationWave(rec, waveChannels, notice, plainText, actionHint);
+    }, nextWave.delayMs);
+    rec.escalationTimer.unref?.();
   }
 
   private async runFollowupEscalationWave(
@@ -1526,9 +1633,13 @@ export class SingleOutboundGateway {
     actionHint?: string,
   ): Promise<void> {
     rec.escalationTimer = undefined;
-    if (this.closed) return;
+    if (this.closed || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
+      rec.pendingWaves = [];
+      return;
+    }
     const startedAt = this.now();
     if (rec.acknowledged) {
+      rec.pendingWaves = [];
       this.recordAudit({
         kind: "escalation_wave",
         status: "suppressed_acked",
@@ -1549,7 +1660,10 @@ export class SingleOutboundGateway {
     const delivered: AssistantReachoutChannel[] = [];
     const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
     for (const ch of waveChannels) {
-      if (rec.acknowledged || this.closed) break;
+      if (rec.acknowledged || rec.superseded || this.closed || this.incidents.get(rec.incidentKey) !== rec) {
+        rec.pendingWaves = [];
+        break;
+      }
       const adapter = this.adapters[ch];
       if (!adapter) continue;
       try {
@@ -1582,6 +1696,11 @@ export class SingleOutboundGateway {
       }
     }
 
+    if (delivered.length > 0 && this.incidents.get(rec.incidentKey) === rec) {
+      rec.updatedAt = this.now();
+      this.persistLedger();
+    }
+
     this.recordAudit({
       kind: "escalation_wave",
       status: delivered.length > 0 ? "sent" : "failed",
@@ -1595,6 +1714,19 @@ export class SingleOutboundGateway {
       failedChannels: failed,
       latencyMs: Math.max(0, this.now() - startedAt),
     });
+
+    if (
+      !this.closed &&
+      !rec.acknowledged &&
+      !rec.superseded &&
+      this.incidents.get(rec.incidentKey) === rec &&
+      rec.pendingWaves &&
+      rec.pendingWaves.length > 0
+    ) {
+      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+    } else {
+      rec.pendingWaves = [];
+    }
   }
 
   private buildReachoutAnchors(
@@ -1709,7 +1841,14 @@ export class SingleOutboundGateway {
       const oldestKey = this.incidents.keys().next().value;
       if (!oldestKey) break;
       const old = this.incidents.get(oldestKey);
-      if (old?.escalationTimer) clearTimeout(old.escalationTimer);
+      if (old) {
+        old.superseded = true;
+        old.pendingWaves = [];
+        if (old.escalationTimer) {
+          clearTimeout(old.escalationTimer);
+          old.escalationTimer = undefined;
+        }
+      }
       this.incidents.delete(oldestKey);
     }
   }

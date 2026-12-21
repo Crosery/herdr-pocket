@@ -36,6 +36,7 @@ import type {
   AssistantReachoutChannel,
   AssistantTriageTier,
   NoticePresentation,
+  ViewerActivityFrame,
 } from "./assistantTriage.ts";
 export * from "./assistantTriage.ts";
 /**
@@ -4005,11 +4006,30 @@ export type AssistantPluginId =
   | "browser"
   | "workspace"
   | "webfetch"
-  | "webhooks";
+  | "webhooks"
+  | "image-gen"
+  | "video-gen"
+  | "sticker-studio"
+  | "audio-tts"
+  | "diagram-craft"
+  | "doc-digest"
+  | "translate-pro"
+  | "rss-radar"
+  | "schedule-brief";
 
 export type PocketPluginId = "ai-browser" | "computer-use";
 export type PluginScope = "assistant" | "pocket";
-export type PluginCategory = "tools" | "cli" | "workflow";
+export type PluginCategory =
+  | "tools"
+  | "cli"
+  | "workflow"
+  | "media"
+  | "creative"
+  | "productivity"
+  | "research"
+  | "dev"
+  | "social"
+  | "automation";
 
 export interface PluginManifestUpstream {
   name: string;
@@ -4020,12 +4040,20 @@ export interface PluginManifestUpstream {
 }
 
 export interface PluginManifest {
+  sdkVersion?: 1;
   id: string;
   scope: PluginScope;
   category: PluginCategory;
   name: string;
+  nameZh?: string;
+  version?: string;
   summary: string;
+  summaryZh?: string;
   defaultEnabled: boolean;
+  /** Other assistant plugin IDs composed with this plugin when available. */
+  requires?: string[];
+  /** Schema-driven parameter fields rendered in Desktop & Mobile Plugin Center. */
+  configFields?: import("./pluginSdk.ts").PluginConfigField[];
   /** Tool names exposed to Xiaoyang when `scope === "assistant"`. */
   tools?: string[];
   /** CLI commands exposed under `herdr-pocket` when `scope === "pocket"`. */
@@ -4090,6 +4118,8 @@ export interface AssistantSettings {
   actionChainHasApiKey?: boolean;
   /** Masked preview of the sealed action-chain API key (e.g. `sk-…4f9a`), safe for display. */
   actionChainKeyPreview?: string;
+  /** Masked SDK v1 per-plugin parameter views (plaintext secrets are never returned). */
+  pluginConfigs?: Record<string, import("./pluginSdk.ts").AssistantPluginConfigView>;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
@@ -5166,7 +5196,7 @@ export const ASSISTANT_ATTACHMENTS_PREFIX = "/v1/assistant/attachments";
 export interface AssistantItemAttachment {
   /** Opaque random attachment ID (URL-safe; maps to a controlled random filename on Relay disk). */
   id: string;
-  kind: "image" | "file";
+  kind: "image" | "file" | "sticker" | "video" | "audio" | "svg";
   /** Sanitized display basename (no path separators or traversal sequences). */
   name: string;
   mime: string;
@@ -5174,7 +5204,15 @@ export interface AssistantItemAttachment {
   size: number;
   width?: number;
   height?: number;
-  /** Relative authenticated Relay fetch URL (e.g. `/v1/assistant/attachments/<id>`). */
+  /** Optional audio/video playback duration in seconds. */
+  durationSec?: number;
+  /** Optional human-readable caption (e.g. sticker caption or media title). */
+  caption?: string;
+  /** Optional searchable tags (e.g. sticker emotion / style tags). */
+  tags?: string[];
+  /** Optional originating SDK plugin ID (e.g. `image-gen`, `sticker-studio`, `video-gen`). */
+  pluginId?: string;
+  /** Relative authenticated Relay fetch URL (e.g. `/v1/assistant/attachments/<id>` or `/v1/assistant/media/<id>`). */
   url?: string;
   /** Ephemeral client-side preview URL for optimistic/mock rendering (never stored by Relay). */
   previewUrl?: string;
@@ -6067,6 +6105,8 @@ export type ClientFrame =
   | { type: "stream_event"; id: string; event: unknown }
   /** Host -> relay incremental ACP assistant turn stream (thinking, tool steps, text deltas). */
   | { type: "acp_stream"; streamId: string; event: AcpPromptStreamEvent }
+  /** Viewer -> relay throttled privacy-safe owner presence & activity telemetry. */
+  | { type: "viewer_activity"; surface: ViewerActivityFrame["surface"]; kind: ViewerActivityFrame["kind"]; label?: string; agentKey?: string; deviceName?: string; ts?: number }
   | { type: "ping"; t: number }
   /** A batch of the client's own log lines (at most 200); stored per device. Older relays ignore it. */
   | { type: "log"; entries: ClientLogEntry[] };
@@ -9685,3 +9725,4 @@ export * from "./teaCrypto.ts";
 export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
 export * from "./onboardingRecommend.ts";
+export * from "./pluginSdk.ts";

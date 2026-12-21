@@ -4,14 +4,22 @@ import {
   ACTION_CHAIN_ACTION_KINDS,
   ACTION_CHAIN_HANDOFF_SIGNAL,
   ACTION_CHAIN_TARGET_MODES,
+  SDK_ASSISTANT_PLUGIN_IDS,
   validateAndNormalizeActionChainParams,
   type ActionChainRunParams,
   type ActionChainRunResult,
+  type AssistantMediaAssetRecord,
   type AssistantPluginId,
   type AssistantWebhookTool,
+  type CoreAssistantPluginId,
   type DecisionBackendConfig,
+  type SdkAssistantPluginId,
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
+import {
+  getDefaultAssistantPluginRuntime,
+  type AssistantPluginRuntime,
+} from "./pluginRuntime.ts";
 import {
   TEA_SOCIAL_READ_ONLY_TOOLS,
   executeTeaSocialTool,
@@ -27,16 +35,44 @@ import {
   type WebSearchConfig,
 } from "./websearch.ts";
 
-export type AssistantPluginMap = Record<AssistantPluginId, boolean>;
+export type AssistantPluginMap = Record<CoreAssistantPluginId, boolean> &
+  Partial<Record<SdkAssistantPluginId, boolean>>;
 
-export const DEFAULT_PLUGINS: AssistantPluginMap = {
+function buildAssistantPluginMap(
+  core: Record<CoreAssistantPluginId, boolean>,
+  sdkOverrides?: Partial<Record<string, unknown>>,
+): AssistantPluginMap {
+  const out: AssistantPluginMap = {
+    herdr: core.herdr,
+    uniflo: core.uniflo,
+    browser: core.browser,
+    workspace: core.workspace,
+    webfetch: core.webfetch,
+    webhooks: core.webhooks,
+  };
+  for (const id of SDK_ASSISTANT_PLUGIN_IDS) {
+    if (sdkOverrides?.[id] === true) {
+      out[id] = true;
+    } else {
+      Object.defineProperty(out, id, {
+        value: false,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+export const DEFAULT_PLUGINS: AssistantPluginMap = buildAssistantPluginMap({
   herdr: true,
   uniflo: true,
   browser: false,
   workspace: false,
   webfetch: false,
   webhooks: false,
-};
+});
 
 /** Tool names belonging to the `herdr` tool-pack plugin (mirrors `plugins/assistant/herdr/manifest.json`). */
 export const HERDR_PLUGIN_TOOLS = new Set([
@@ -68,6 +104,17 @@ export const PLUGIN_READ_ONLY_TOOLS = new Set([
   "inspect_workspace",
   "web_search",
   "fetch_webpage",
+  "image_prompt_refine",
+  "video_storyboard",
+  "sticker_search_library",
+  "tts_list_voices",
+  "doc_outline_digest",
+  "doc_action_items",
+  "translate_prepare_brief",
+  "translate_glossary_check",
+  "rss_fetch_feed",
+  "rss_digest_topics",
+  "brief_compose_digest",
   ...TEA_SOCIAL_READ_ONLY_TOOLS,
 ]);
 
@@ -225,14 +272,17 @@ const PRIVATE_HOST_SUFFIXES = [".local", ".internal", ".localhost", ".arpa", ".h
 
 export function normalizePlugins(raw: unknown): AssistantPluginMap {
   const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-  return {
-    herdr: obj.herdr !== false,
-    uniflo: obj.uniflo !== false,
-    browser: obj.browser === true,
-    workspace: obj.workspace === true,
-    webfetch: obj.webfetch === true,
-    webhooks: obj.webhooks === true,
-  };
+  return buildAssistantPluginMap(
+    {
+      herdr: obj.herdr !== false,
+      uniflo: obj.uniflo !== false,
+      browser: obj.browser === true,
+      workspace: obj.workspace === true,
+      webfetch: obj.webfetch === true,
+      webhooks: obj.webhooks === true,
+    },
+    obj,
+  );
 }
 
 export function serializePlugins(map: AssistantPluginMap): Partial<Record<AssistantPluginId, boolean>> {
@@ -241,6 +291,9 @@ export function serializePlugins(map: AssistantPluginMap): Partial<Record<Assist
   if (!map.uniflo) out.uniflo = false;
   for (const k of ["browser", "workspace", "webfetch", "webhooks"] as const) {
     if (map[k]) out[k] = true;
+  }
+  for (const k of SDK_ASSISTANT_PLUGIN_IDS) {
+    if (map[k] === true) out[k] = true;
   }
   return out;
 }
@@ -543,7 +596,11 @@ export function htmlToPlainText(raw: string, contentType: string): string {
 export function pluginToolDefs(
   plugins: AssistantPluginMap,
   webhooks: AssistantWebhookTool[],
-  opts?: { actionChainEnabled?: boolean; teaToolsEnabled?: boolean },
+  opts?: {
+    actionChainEnabled?: boolean;
+    teaToolsEnabled?: boolean;
+    pluginRuntime?: AssistantPluginRuntime;
+  },
 ): ToolDef[] {
   const defs: ToolDef[] = [];
 
@@ -880,12 +937,22 @@ export function pluginToolDefs(
     defs.push(...teaSocialToolDefs());
   }
 
+  const hasAnySdkEnabled = SDK_ASSISTANT_PLUGIN_IDS.some((id) => plugins[id] === true);
+  if (hasAnySdkEnabled) {
+    const rt = opts?.pluginRuntime ?? getDefaultAssistantPluginRuntime();
+    defs.push(...rt.toolDefs(plugins));
+  }
+
   return defs;
 }
 
 export function pluginPromptHints(
   plugins: AssistantPluginMap,
-  opts?: { actionChainEnabled?: boolean; teaToolsEnabled?: boolean },
+  opts?: {
+    actionChainEnabled?: boolean;
+    teaToolsEnabled?: boolean;
+    pluginRuntime?: AssistantPluginRuntime;
+  },
 ): string {
   const parts: string[] = [];
   if (plugins.browser) {
@@ -905,6 +972,11 @@ export function pluginPromptHints(
       : opts?.teaToolsEnabled === true || Boolean(getActiveTeaToolsRuntime());
   if (hasTeaCircle) {
     parts.push(teaSocialPromptHint());
+  }
+  const hasAnySdkEnabled = SDK_ASSISTANT_PLUGIN_IDS.some((id) => plugins[id] === true);
+  if (hasAnySdkEnabled) {
+    const rt = opts?.pluginRuntime ?? getDefaultAssistantPluginRuntime();
+    parts.push(...rt.promptHints(plugins));
   }
   return parts.length ? `\n\n## 已启用的扩展工具包\n${parts.join("；")}。` : "";
 }
@@ -954,6 +1026,7 @@ export interface PluginExecDeps {
   /** Best-effort fire-and-forget cancellation hook for an in-flight host actionChain.run RPC. */
   cancelActionChain?: (deviceId: string, runId?: string) => void;
   teaTools?: TeaToolsRuntime | null;
+  pluginRuntime?: AssistantPluginRuntime;
 }
 
 const OWNER_BROWSER_DELEGATION_RE =
@@ -1002,6 +1075,7 @@ export interface PluginToolResult {
   out: string;
   step: string;
   images?: PluginToolImage[];
+  media?: AssistantMediaAssetRecord[];
 }
 
 export async function executePluginTool(
@@ -1668,6 +1742,19 @@ export async function executePluginTool(
   if (name === "tea_list_peers" || name === "tea_ask_peer") {
     const runtime = deps.teaTools !== undefined ? deps.teaTools : getActiveTeaToolsRuntime();
     return executeTeaSocialTool(name, input, runtime);
+  }
+
+  const sdkRuntime = deps.pluginRuntime ?? getDefaultAssistantPluginRuntime();
+  if (sdkRuntime.hasTool(name)) {
+    const sdkRes = await sdkRuntime.executeTool(name, input, deps.plugins);
+    if (sdkRes) {
+      return {
+        out: sdkRes.out,
+        step: sdkRes.step ?? `调用了 ${name}`,
+        ...(sdkRes.images?.length ? { images: sdkRes.images } : {}),
+        ...(sdkRes.media?.length ? { media: sdkRes.media } : {}),
+      };
+    }
   }
 
   return null;

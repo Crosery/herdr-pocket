@@ -347,6 +347,11 @@ export class WechatBridgeManager {
       }
       return { ok: false, testedAt, message: probe.message };
     }
+    if (rt && rt.pollState !== "connected" && rt.pollState !== "expired") {
+      rt.pollState = "connected";
+      rt.pollError = undefined;
+      this.deps.onStateChanged?.();
+    }
     if (!secret.ownerIlinkId) {
       const code = rt?.pairingCode ?? generatePairingCode();
       if (rt && !rt.pairingCode) rt.pairingCode = code;
@@ -712,6 +717,12 @@ export class WechatBridgeManager {
     const text = extractWechatMessageText(msg);
     if (!fromUserId || !text) return;
 
+    if (rt.pollState === "connecting" || rt.pollState === "reconnecting") {
+      rt.pollState = "connected";
+      rt.pollError = undefined;
+      this.deps.onStateChanged?.();
+    }
+
     const rawMsgId = String(msg.message_id ?? msg.seq ?? msg.client_id ?? "").trim();
     const messageId = rawMsgId || `wx_${this.now()}_${randomBytes(4).toString("hex")}`;
     const dedupKey = `${rt.connectorId}:${messageId}`;
@@ -881,7 +892,6 @@ export class WechatBridgeManager {
             origin: {
               channel: "wechat",
               chatType: "dm",
-              sender: turn.fromUserId.slice(-8),
               senderId: turn.fromUserId,
               threadId: turn.fromUserId,
               externalMessageId: turn.messageId,

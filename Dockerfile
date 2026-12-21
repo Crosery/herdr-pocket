@@ -13,6 +13,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml LICENSE ./
 # The pnpm version pinned in package.json ("packageManager"), unless the base image has pnpm.
 RUN command -v pnpm >/dev/null 2>&1 || npm install -g --no-fund --no-audit "$(node -p 'require("./package.json").packageManager')"
 COPY packages packages
+COPY plugins plugins
 COPY apps/relay apps/relay
 RUN --mount=type=cache,id=herdr-pocket-pnpm,target=/pnpm-store \
     pnpm install --prod --frozen-lockfile --ignore-scripts --store-dir /pnpm-store --filter "@herdr-pocket/relay..." \

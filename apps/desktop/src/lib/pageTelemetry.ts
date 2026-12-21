@@ -45,6 +45,15 @@ const l3Stack: L3StackEntry[] = [];
 let activeContext: PageTelemetryContext | null = null;
 let enteredAt = 0;
 let clock: () => number = () => Date.now();
+const pageContextListeners = new Set<(ctx: PageTelemetryContext) => void>();
+
+/** Subscribes to privacy-safe page context transitions (L1/L2/L3 view changes). */
+export function onPageContextChanged(listener: (ctx: PageTelemetryContext) => void): () => void {
+  pageContextListeners.add(listener);
+  return () => {
+    pageContextListeners.delete(listener);
+  };
+}
 
 function sanitizeSegment(raw: string | undefined, maxLen: number): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -114,6 +123,14 @@ function reconcile(explicitMeta?: Record<string, unknown>): PageTelemetryContext
     pagePath: next.pagePath,
     ...(prev ? { prevPagePath: prev.pagePath } : {}),
   });
+
+  for (const listener of pageContextListeners) {
+    try {
+      listener({ ...next });
+    } catch {
+      // Never allow an observer to disrupt page telemetry.
+    }
+  }
 
   return { ...next };
 }
