@@ -25,6 +25,7 @@ import {
   buildAutoFailoverCandidates,
   channelDisplayLabel,
   formatUserModelDisplayName,
+  isOpaqueProtocolSender,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
@@ -41,6 +42,7 @@ import {
   sanitizeAssistantBusyLabel,
   sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
+  stripRedundantChannelPrefix,
   verdictToAnchorStatus,
   type AcpHarnessInfoView,
   type AssistantCollapsibleDetail,
@@ -3507,7 +3509,9 @@ export class Assistant {
         }
         return this.askFromChannel({
           channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
-          senderLabel: merged.origin.sender || merged.origin.senderId,
+          ...(merged.origin.sender && !(req.senderRole === "owner" && merged.origin.chatType === "dm")
+            ? { senderLabel: merged.origin.sender }
+            : {}),
           text: merged.text,
           connectorId: merged.origin.connectorId,
           origin: merged.origin,
@@ -3568,26 +3572,32 @@ export class Assistant {
     }
     const label = req.channel.trim() || "社交账号";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
-    const extractedSignals = extractUrgencySignals(clean, req.origin ? { channel: resolvedChannel, chatType: req.origin.chatType ?? "dm", ...req.origin } : undefined);
+    const resolvedChatType = req.origin?.chatType ?? "dm";
+    const isOwnerDm = req.senderRole === "owner" && resolvedChatType === "dm";
+    const candidateSender = isOwnerDm ? undefined : (req.origin?.sender ?? req.senderLabel);
+    const cleanSender =
+      candidateSender && !isOpaqueProtocolSender(candidateSender) ? candidateSender.trim() : undefined;
+    const extractedSignals = extractUrgencySignals(clean, req.origin ? { channel: resolvedChannel, chatType: resolvedChatType, ...req.origin } : undefined);
     const turnOrigin: AssistantOrigin = sanitizeAssistantOrigin({
       ...req.origin,
       channel: resolvedChannel,
-      chatType: req.origin?.chatType ?? "dm",
-      sender: req.origin?.sender ?? req.senderLabel,
+      chatType: resolvedChatType,
+      sender: cleanSender,
       connectorId: req.origin?.connectorId ?? req.connectorId,
       channelLabel: req.origin?.channelLabel ?? label,
       direction: "inbound",
       ...(extractedSignals.length > 0 ? { urgencySignals: extractedSignals } : {}),
     }) ?? {
       channel: resolvedChannel,
-      chatType: "dm",
+      chatType: resolvedChatType,
       channelLabel: label,
       direction: "inbound",
     };
+    const cleanBody = stripRedundantChannelPrefix(clean, turnOrigin);
     const turnTriage =
       req.triage ??
       classifyTriageEvent({
-        text: clean,
+        text: cleanBody,
         origin: turnOrigin,
         boundChannels: this.outboundGateway.availableChannels(),
       });
@@ -3596,14 +3606,14 @@ export class Assistant {
         channel: turnOrigin.channel,
         actor: turnOrigin.sender,
         threadId: turnOrigin.threadId,
-        text: clean,
+        text: cleanBody,
       });
     }
     this.put({
       id: newId("u"),
       ts: this.now(),
       role: "user",
-      text: `[${label}] ${clean}`,
+      text: cleanBody,
       via: "text",
       origin: turnOrigin,
       triageTier: turnTriage.tier,
@@ -3635,11 +3645,15 @@ export class Assistant {
         startedAtMs: t0,
         firstTextAtMs: null,
       };
-      const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
+      const who = cleanSender ? `${label}:${cleanSender}` : label;
       const replyOrigin: AssistantOrigin = {
         ...turnOrigin,
         direction: "outbound_reply",
-        ...(turnOrigin.channel === "wechat" || turnOrigin.channel === "feishu" || turnOrigin.channel === "qq"
+        ...(turnOrigin.channel === "wechat" ||
+        turnOrigin.channel === "feishu" ||
+        turnOrigin.channel === "qq" ||
+        turnOrigin.channel === "wecom" ||
+        turnOrigin.channel === "dingtalk"
           ? { deliveredChannels: [turnOrigin.channel] }
           : {}),
       };

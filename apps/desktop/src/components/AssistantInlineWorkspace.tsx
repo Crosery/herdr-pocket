@@ -38,10 +38,12 @@ import {
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
   COMMON_ACP_HARNESS_CATALOG,
+  QR_COMPLETE_AUTO_RETURN_MS,
   clampAcpModelEffort,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatEffortLabel,
+  isSocialProvisionCompleteStatus,
   mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels,
   type AcpFallbackCandidate,
@@ -1249,17 +1251,27 @@ export function AssistantSocialAccountsSpace() {
   const [qrCompletingDemo, setQrCompletingDemo] = useState(false);
   const activeAttemptIdRef = useRef<string | null>(null);
   const startSeqRef = useRef(0);
+  const qrReturnTimerRef = useRef<number | null>(null);
 
   const allConnectors = cfg?.connectors ?? [];
   const socialConnectors = allConnectors.filter((c) => c.kind !== "rss");
   const activeSpec = selectedBrand ? SOCIAL_PLATFORMS.find((p) => p.id === selectedBrand) ?? null : null;
   const activePlatformConns = activeSpec ? socialConnectors.filter((c) => connectorMatchesSpec(c, activeSpec)) : [];
+  const qrComplete = isSocialProvisionCompleteStatus(qrAttempt?.status);
+
+  const clearQrAutoReturnTimer = useCallback(() => {
+    if (qrReturnTimerRef.current !== null) {
+      window.clearTimeout(qrReturnTimerRef.current);
+      qrReturnTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    activeAttemptIdRef.current = qrAttempt?.id ?? null;
-  }, [qrAttempt?.id]);
+    activeAttemptIdRef.current = qrAttempt?.id && !isSocialProvisionCompleteStatus(qrAttempt.status) ? qrAttempt.id : null;
+  }, [qrAttempt?.id, qrAttempt?.status]);
 
   const stopActiveQr = useCallback(() => {
+    clearQrAutoReturnTimer();
     startSeqRef.current += 1;
     if (activeAttemptIdRef.current) {
       void cancelSocialProvision(activeAttemptIdRef.current);
@@ -1268,7 +1280,7 @@ export function AssistantSocialAccountsSpace() {
     setQrAttempt(null);
     setQrImageUrl(null);
     setQrError(null);
-  }, []);
+  }, [clearQrAutoReturnTimer]);
 
   const startQrFor = useCallback(async (platform: SocialQrPlatform) => {
     stopActiveQr();
@@ -1345,7 +1357,8 @@ export function AssistantSocialAccountsSpace() {
           } else if (next.status !== "expired") {
             setQrError(null);
           }
-          if (next.status === "connected") {
+          if (isSocialProvisionCompleteStatus(next.status)) {
+            activeAttemptIdRef.current = null;
             toast(`已接入「${next.connectorLabel || "社交账号"}」`);
             void loadAssistantConfig();
           }
@@ -1366,8 +1379,38 @@ export function AssistantSocialAccountsSpace() {
     };
   }, [qrAttempt?.id, qrAttempt?.status, toast]);
 
+  const leavePlatform = useCallback(() => {
+    stopActiveQr();
+    setFeishuAppSecret("");
+    setManualSecretField("");
+    setSelectedBrand(null);
+  }, [stopActiveQr]);
+
+  const leavePlatformRef = useRef(leavePlatform);
+  leavePlatformRef.current = leavePlatform;
+
+  useEffect(() => {
+    clearQrAutoReturnTimer();
+    if (!selectedBrand || !qrComplete) return;
+    qrReturnTimerRef.current = window.setTimeout(() => {
+      qrReturnTimerRef.current = null;
+      void loadAssistantConfig();
+      leavePlatformRef.current();
+    }, QR_COMPLETE_AUTO_RETURN_MS);
+    return () => {
+      if (qrReturnTimerRef.current !== null) {
+        window.clearTimeout(qrReturnTimerRef.current);
+        qrReturnTimerRef.current = null;
+      }
+    };
+  }, [qrComplete, selectedBrand]);
+
   useEffect(() => {
     return () => {
+      if (qrReturnTimerRef.current !== null) {
+        window.clearTimeout(qrReturnTimerRef.current);
+        qrReturnTimerRef.current = null;
+      }
       if (activeAttemptIdRef.current) {
         void cancelSocialProvision(activeAttemptIdRef.current);
       }
@@ -1396,13 +1439,6 @@ export function AssistantSocialAccountsSpace() {
     }
   };
 
-  const leavePlatform = () => {
-    stopActiveQr();
-    setFeishuAppSecret("");
-    setManualSecretField("");
-    setSelectedBrand(null);
-  };
-
   const switchSetupMode = (mode: "qr" | "manual") => {
     setSetupMode(mode);
     if (mode === "qr" && activeSpec?.qrPlatform) {
@@ -1420,6 +1456,10 @@ export function AssistantSocialAccountsSpace() {
     try {
       const next = await completeDemoSocialProvision(qrAttempt.id);
       if (next) {
+        if (isSocialProvisionCompleteStatus(next.status)) {
+          activeAttemptIdRef.current = null;
+          void loadAssistantConfig();
+        }
         setQrAttempt(next);
         toast(`已接入「${next.connectorLabel || "社交账号"}」（演示模式）`);
       }
@@ -1798,13 +1838,13 @@ export function AssistantSocialAccountsSpace() {
         {activeSpec.qrPlatform && setupMode === "qr" ? (
           <div className="v3-social-qr-center" data-testid="social-qr-provision-stage">
             <div className="v3-social-qr-frame">
-              {qrImageUrl ? (
-                <img src={qrImageUrl} alt={`${activeSpec.name}扫码二维码`} width={184} height={184} />
-              ) : qrAttempt?.status === "connected" ? (
-                <div className="v3-social-qr-placeholder is-ok">
+              {qrComplete ? (
+                <div className="v3-social-qr-placeholder is-ok" data-testid="social-qr-completed-banner">
                   <Check size={28} />
                   <span>已接入</span>
                 </div>
+              ) : qrImageUrl ? (
+                <img src={qrImageUrl} alt={`${activeSpec.name}扫码二维码`} width={184} height={184} />
               ) : qrAttempt?.status === "saving" ? (
                 <div className="v3-social-qr-placeholder">
                   <Loader2 size={20} className="pk-spin" />
@@ -1822,10 +1862,12 @@ export function AssistantSocialAccountsSpace() {
               )}
             </div>
             <p className="v3-social-qr-instr">
-              {activeSpec.qrHint || qrAttempt?.instruction}
+              {qrComplete ? `已接入 ${activeSpec.name}，正在返回社交账号列表…` : (activeSpec.qrHint || qrAttempt?.instruction)}
             </p>
             <span className="faint" style={{ fontSize: 12 }}>
-              {qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码")}
+              {qrComplete
+                ? "返回后可随时点击「管理」查看状态或测试连接"
+                : (qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码"))}
             </span>
             {qrAttempt?.hint && (qrError || qrAttempt.status === "failed" || qrAttempt.status === "expired") ? (
               <span className="faint" style={{ fontSize: 11.5, textAlign: "center", maxWidth: 280 }} data-testid="social-qr-hint">
@@ -1844,28 +1886,46 @@ export function AssistantSocialAccountsSpace() {
               </details>
             ) : null}
             <div className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-              {qrAttempt?.demoMode && qrAttempt.status !== "connected" ? (
+              {qrComplete ? (
                 <PocketButton
                   size="sm"
                   variant="primary"
-                  data-testid="social-qr-demo-confirm"
-                  disabled={qrCompletingDemo}
-                  onClick={() => void handleCompleteDemoQr()}
+                  data-testid="social-qr-return-now"
+                  onClick={() => {
+                    clearQrAutoReturnTimer();
+                    void loadAssistantConfig();
+                    leavePlatform();
+                  }}
                 >
-                  <Check size={12} />
-                  <span>{qrCompletingDemo ? "接入中…" : "模拟扫码确认"}</span>
+                  <ArrowLeft size={12} />
+                  <span>立即返回</span>
                 </PocketButton>
-              ) : null}
-              <PocketButton
-                size="sm"
-                variant="soft"
-                data-testid="social-qr-refresh"
-                disabled={qrStarting}
-                onClick={() => void startQrFor(activeSpec.qrPlatform!)}
-              >
-                <RefreshCw size={12} />
-                <span>{qrStarting ? "申请中…" : "刷新二维码"}</span>
-              </PocketButton>
+              ) : (
+                <>
+                  {qrAttempt?.demoMode ? (
+                    <PocketButton
+                      size="sm"
+                      variant="primary"
+                      data-testid="social-qr-demo-confirm"
+                      disabled={qrCompletingDemo}
+                      onClick={() => void handleCompleteDemoQr()}
+                    >
+                      <Check size={12} />
+                      <span>{qrCompletingDemo ? "接入中…" : "模拟扫码确认"}</span>
+                    </PocketButton>
+                  ) : null}
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    data-testid="social-qr-refresh"
+                    disabled={qrStarting}
+                    onClick={() => void startQrFor(activeSpec.qrPlatform!)}
+                  >
+                    <RefreshCw size={12} />
+                    <span>{qrStarting ? "申请中…" : "刷新二维码"}</span>
+                  </PocketButton>
+                </>
+              )}
             </div>
           </div>
         ) : activeSpec.id === "feishu" ? (

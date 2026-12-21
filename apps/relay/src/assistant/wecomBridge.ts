@@ -13,11 +13,12 @@
  */
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import type {
-  AssistantConnectorConfig,
-  AssistantConnectorLiveState,
-  AssistantConnectorTestResult,
-  AssistantOrigin,
+import {
+  isOpaqueProtocolSender,
+  type AssistantConnectorConfig,
+  type AssistantConnectorLiveState,
+  type AssistantConnectorTestResult,
+  type AssistantOrigin,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, WecomConnectorSecret } from "./configstore.ts";
 import {
@@ -995,11 +996,17 @@ export class WecomBridgeManager {
           return;
         }
         try {
+          const cleanSender =
+            !(turn.isOwner && !turn.isGroup) &&
+            turn.senderName &&
+            !isOpaqueProtocolSender(turn.senderName)
+              ? turn.senderName
+              : undefined;
           const replyText = await this.deps.askAssistant({
             connectorId: rt.connectorId,
             channelLabel: rt.label || "企业微信",
             senderUserId: turn.senderUserId,
-            ...(turn.senderName ? { senderName: turn.senderName } : {}),
+            ...(cleanSender ? { senderName: cleanSender } : {}),
             isOwner: turn.isOwner,
             chatId: turn.chatId,
             isGroup: turn.isGroup,
@@ -1008,7 +1015,7 @@ export class WecomBridgeManager {
             origin: {
               channel: "wecom",
               chatType: turn.isGroup ? "group" : "dm",
-              sender: turn.senderName || turn.senderUserId.slice(-8),
+              ...(cleanSender ? { sender: cleanSender } : {}),
               senderId: turn.senderUserId,
               threadId: turn.chatId,
               externalMessageId: turn.messageId,

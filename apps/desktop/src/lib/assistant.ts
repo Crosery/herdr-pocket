@@ -1397,7 +1397,8 @@ export async function deleteAssistantReminder(id: string): Promise<void> {
 
 function publishConfig(config: AssistantConfigView) {
   const current = assistantConfigStore.get().config;
-  if (!current || current.rev < config.rev) assistantConfigStore.set({ config });
+  // Accept equal rev so same-rev bridge liveState transitions (connecting -> connected / needs_pairing) refresh immediately.
+  if (!current || config.rev >= current.rev) assistantConfigStore.set({ config });
 }
 
 export async function loadAssistantConfig(): Promise<boolean> {

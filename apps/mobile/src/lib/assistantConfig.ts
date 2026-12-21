@@ -736,13 +736,20 @@ function changedBy(by: string | undefined): string | null {
   return by && !/^[0-9a-f]{12}$/i.test(by) ? `「${by}」` : "另一台手机";
 }
 
-/** `assistant_config` frame: another phone changed the configuration or a prompt. */
+/** `assistant_config` frame: another phone or social bridge changed the configuration or live bridge state. */
 export function onAssistantConfigFrame(f: Extract<ServerFrame, { type: "assistant_config" }>): void {
   const who = changedBy(f.by);
   if (f.what === "config") {
     const have = useAssistantConfig.getState().config;
-    // Already have it (this phone's own change comes back with the rev it already holds).
-    if (have && f.rev <= have.rev) return;
+    const isBridgeStateEvent = Boolean(f.by?.endsWith("-bridge"));
+    // Bridge liveState transitions (connecting -> connected / needs_pairing) broadcast at the same rev
+    // and must still refresh; regular client edits at rev <= have.rev are already reflected.
+    if (have && (isBridgeStateEvent ? f.rev < have.rev : f.rev <= have.rev)) return;
+    if (isBridgeStateEvent) {
+      if (watching.config === 0) useAssistantConfig.setState({ configStale: true });
+      void loadConfig();
+      return;
+    }
     if (watching.config > 0) void loadConfig().then(() => who && flash(`${who}刚改了小羊的设置，这里已经更新`));
     else useAssistantConfig.setState({ configStale: true });
     return;

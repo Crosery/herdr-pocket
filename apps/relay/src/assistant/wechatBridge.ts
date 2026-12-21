@@ -347,6 +347,11 @@ export class WechatBridgeManager {
       }
       return { ok: false, testedAt, message: probe.message };
     }
+    if (rt && rt.pollState !== "connected" && rt.pollState !== "expired") {
+      rt.pollState = "connected";
+      rt.pollError = undefined;
+      this.deps.onStateChanged?.();
+    }
     if (!secret.ownerIlinkId) {
       const code = rt?.pairingCode ?? generatePairingCode();
       if (rt && !rt.pairingCode) rt.pairingCode = code;
@@ -612,6 +617,17 @@ export class WechatBridgeManager {
           signal: AbortSignal.any([rt.abortController.signal, AbortSignal.timeout(pollTimeoutMs)]),
         });
         if (this.closed || rt.generation !== gen) return;
+        let notifiedConnected = false;
+        if (res.ok && rt.pollState !== "connected" && rt.pollState !== "expired") {
+          rt.pollState = "connected";
+          rt.pollError = undefined;
+          backoff = baseBackoff;
+          notifiedConnected = true;
+          this.deps.onStateChanged?.();
+          this.deps.onEvent?.("info", "wechat long-poll connected (response headers)", {
+            connectorId: rt.connectorId,
+          });
+        }
         const body = (await res.json().catch(() => null)) as {
           errcode?: number;
           ret?: number;
@@ -623,7 +639,7 @@ export class WechatBridgeManager {
         const ret = body?.ret;
 
         if (res.ok && (errcode === undefined || errcode === 0) && (ret === undefined || ret === 0)) {
-          const becameConnected = rt.pollState !== "connected";
+          const becameConnected = !notifiedConnected && rt.pollState !== "connected";
           rt.pollState = "connected";
           rt.pollError = undefined;
           backoff = baseBackoff;
@@ -711,6 +727,12 @@ export class WechatBridgeManager {
     const fromUserId = typeof msg.from_user_id === "string" ? msg.from_user_id.trim() : "";
     const text = extractWechatMessageText(msg);
     if (!fromUserId || !text) return;
+
+    if (rt.pollState === "connecting" || rt.pollState === "reconnecting") {
+      rt.pollState = "connected";
+      rt.pollError = undefined;
+      this.deps.onStateChanged?.();
+    }
 
     const rawMsgId = String(msg.message_id ?? msg.seq ?? msg.client_id ?? "").trim();
     const messageId = rawMsgId || `wx_${this.now()}_${randomBytes(4).toString("hex")}`;
@@ -881,7 +903,6 @@ export class WechatBridgeManager {
             origin: {
               channel: "wechat",
               chatType: "dm",
-              sender: turn.fromUserId.slice(-8),
               senderId: turn.fromUserId,
               threadId: turn.fromUserId,
               externalMessageId: turn.messageId,

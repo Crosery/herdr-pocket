@@ -10,11 +10,13 @@ import {
   ACTION_CHAIN_PLUGIN_ID,
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   ACTION_CHAIN_QUICK_PRESETS,
+  QR_COMPLETE_AUTO_RETURN_MS,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
   applyActionChainProtocolSwitch,
   isNewerSemver,
+  isSocialProvisionCompleteStatus,
   resolveActionChainPluginState,
   runActionChainBuiltInSelfCheck,
   validateActionChainManualForm,
@@ -249,6 +251,7 @@ export default function PluginsScreen() {
   const [acChecks, setAcChecks] = useState<ActionChainSelfCheckResult[] | null>(null);
 
   const assistantCfg = useAssistantConfig((s) => s.config);
+  const assistantCfgStale = useAssistantConfig((s) => s.configStale);
   const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
   const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
   const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
@@ -263,22 +266,33 @@ export default function PluginsScreen() {
   const [socialTestingId, setSocialTestingId] = useState<string | null>(null);
   const socialAttemptIdRef = useRef<string | null>(null);
   const socialStartSeqRef = useRef(0);
+  const socialReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const allConnectors = useMemo(() => assistantCfg?.connectors ?? [], [assistantCfg?.connectors]);
   const activeSocialConns = useMemo(
     () => (activeSocial ? allConnectors.filter((c) => brandForMobileConnector(c) === activeSocial.id) : []),
     [activeSocial, allConnectors],
   );
+  const socialQrComplete = isSocialProvisionCompleteStatus(socialQr?.status);
+
+  const clearSocialReturnTimer = useCallback(() => {
+    if (socialReturnTimerRef.current !== null) {
+      clearTimeout(socialReturnTimerRef.current);
+      socialReturnTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    if (!assistantCfg) void loadConfig();
-  }, [assistantCfg]);
+    if (!assistantCfg || assistantCfgStale) void loadConfig();
+  }, [assistantCfg, assistantCfgStale]);
 
   useEffect(() => {
-    socialAttemptIdRef.current = socialQr?.id ?? null;
-  }, [socialQr?.id]);
+    socialAttemptIdRef.current =
+      socialQr?.id && !isSocialProvisionCompleteStatus(socialQr.status) ? socialQr.id : null;
+  }, [socialQr?.id, socialQr?.status]);
 
   const stopSocialQr = useCallback(() => {
+    clearSocialReturnTimer();
     socialStartSeqRef.current += 1;
     if (socialAttemptIdRef.current) {
       void cancelSocialProvision(socialAttemptIdRef.current);
@@ -286,7 +300,7 @@ export default function PluginsScreen() {
     }
     setSocialQr(null);
     setSocialQrError(null);
-  }, []);
+  }, [clearSocialReturnTimer]);
 
   const beginSocialQr = useCallback(
     async (platform: SocialQrPlatform) => {
@@ -335,7 +349,8 @@ export default function PluginsScreen() {
           setSocialQr(next);
           if (next.status === "failed" && next.error) setSocialQrError(next.error);
           else if (next.status !== "expired") setSocialQrError(null);
-          if (next.status === "connected") {
+          if (isSocialProvisionCompleteStatus(next.status)) {
+            socialAttemptIdRef.current = null;
             setToast(`已接入「${next.connectorLabel || "社交账号"}」`);
             void loadConfig();
           }
@@ -348,7 +363,35 @@ export default function PluginsScreen() {
     };
   }, [socialQr?.id, socialQr?.status]);
 
-  useEffect(() => () => stopSocialQr(), [stopSocialQr]);
+  const closeSocialSheet = useCallback(() => {
+    stopSocialQr();
+    setSocialManualSecret("");
+    setActiveSocial(null);
+  }, [stopSocialQr]);
+
+  const closeSocialSheetRef = useRef(closeSocialSheet);
+  closeSocialSheetRef.current = closeSocialSheet;
+  const stopSocialQrRef = useRef(stopSocialQr);
+  stopSocialQrRef.current = stopSocialQr;
+  const hasActiveSocial = Boolean(activeSocial);
+
+  useEffect(() => {
+    clearSocialReturnTimer();
+    if (!hasActiveSocial || !socialQrComplete) return;
+    socialReturnTimerRef.current = setTimeout(() => {
+      socialReturnTimerRef.current = null;
+      void loadConfig();
+      closeSocialSheetRef.current();
+    }, QR_COMPLETE_AUTO_RETURN_MS);
+    return () => {
+      if (socialReturnTimerRef.current !== null) {
+        clearTimeout(socialReturnTimerRef.current);
+        socialReturnTimerRef.current = null;
+      }
+    };
+  }, [hasActiveSocial, socialQrComplete]);
+
+  useEffect(() => () => stopSocialQrRef.current(), []);
 
   const openSocialSheet = (spec: MobileSocialPlatformSpec) => {
     stopSocialQr();
@@ -360,12 +403,6 @@ export default function PluginsScreen() {
     setSocialManualSecret("");
     setSocialManualExtra("");
     void beginSocialQr(spec.id);
-  };
-
-  const closeSocialSheet = () => {
-    stopSocialQr();
-    setSocialManualSecret("");
-    setActiveSocial(null);
   };
 
   const handleSaveMobileSocialManual = async () => {
@@ -1931,18 +1968,22 @@ export default function PluginsScreen() {
                     width: 216,
                     height: 216,
                     borderRadius: radius.md,
-                    backgroundColor: "#FFFFFF",
+                    backgroundColor: socialQrComplete ? p.surface2 : "#FFFFFF",
                     alignItems: "center",
                     justifyContent: "center",
                     padding: 12,
                     borderWidth: 1,
                     borderColor: p.divider,
+                    gap: 8,
                   }}
                 >
-                  {socialQr?.qrUrl ? (
+                  {socialQrComplete ? (
+                    <View testID="mobile-social-qr-completed" style={{ alignItems: "center", gap: 6 }}>
+                      <MaterialCommunityIcons name="check-circle-outline" size={34} color={p.mint} />
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.mint }}>已接入</Text>
+                    </View>
+                  ) : socialQr?.qrUrl ? (
                     <QRCode value={socialQr.qrUrl} size={188} color="#111827" backgroundColor="#FFFFFF" />
-                  ) : socialQr?.status === "connected" ? (
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.accentText }}>已接入</Text>
                   ) : (
                     <Text style={{ fontSize: 12.5, color: p.muted, textAlign: "center" }}>
                       {socialQrError || socialQr?.error || (socialQrStarting ? "正在申请二维码…" : "等待生成二维码")}
@@ -1950,36 +1991,62 @@ export default function PluginsScreen() {
                   )}
                 </View>
                 <Text style={{ fontSize: 13, color: p.ink, textAlign: "center", lineHeight: 19 }}>
-                  {activeSocial.instruction}
+                  {socialQrComplete
+                    ? `已接入 ${activeSocial.name}，正在返回社交账号列表…`
+                    : activeSocial.instruction}
                 </Text>
                 <Text style={{ fontSize: 12, color: p.muted, textAlign: "center" }}>
-                  {socialQrError || socialQr?.statusText || (socialQrStarting ? "正在连接平台…" : "等待扫码")}
+                  {socialQrComplete
+                    ? "返回后可随时点选该平台管理状态或测试连接"
+                    : (socialQrError || socialQr?.statusText || (socialQrStarting ? "正在连接平台…" : "等待扫码"))}
                 </Text>
                 <View style={{ flexDirection: "row", gap: space.sm, flexWrap: "wrap", justifyContent: "center" }}>
-                  {socialQr?.demoMode && socialQr.status !== "connected" ? (
+                  {socialQrComplete ? (
                     <PocketButton
                       size="sm"
                       variant="primary"
                       onPress={() => {
-                        void completeDemoSocialProvision(socialQr.id).then((done) => {
-                          if (done) {
-                            setSocialQr(done);
-                            setToast(`已接入「${done.connectorLabel || activeSocial.name}」（演示模式）`);
-                          }
-                        });
+                        clearSocialReturnTimer();
+                        void loadConfig();
+                        closeSocialSheet();
                       }}
                     >
-                      <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>模拟扫码确认</Text>
+                      <Text testID="mobile-social-qr-return-now" style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
+                        立即返回
+                      </Text>
                     </PocketButton>
-                  ) : null}
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    loading={socialQrStarting}
-                    onPress={() => void beginSocialQr(activeSocial.id)}
-                  >
-                    <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>刷新二维码</Text>
-                  </PocketButton>
+                  ) : (
+                    <>
+                      {socialQr?.demoMode ? (
+                        <PocketButton
+                          size="sm"
+                          variant="primary"
+                          onPress={() => {
+                            void completeDemoSocialProvision(socialQr.id).then((done) => {
+                              if (done) {
+                                if (isSocialProvisionCompleteStatus(done.status)) {
+                                  socialAttemptIdRef.current = null;
+                                  void loadConfig();
+                                }
+                                setSocialQr(done);
+                                setToast(`已接入「${done.connectorLabel || activeSocial.name}」（演示模式）`);
+                              }
+                            });
+                          }}
+                        >
+                          <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>模拟扫码确认</Text>
+                        </PocketButton>
+                      ) : null}
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        loading={socialQrStarting}
+                        onPress={() => void beginSocialQr(activeSocial.id)}
+                      >
+                        <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>刷新二维码</Text>
+                      </PocketButton>
+                    </>
+                  )}
                 </View>
               </Card>
             ) : (
