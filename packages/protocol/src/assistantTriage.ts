@@ -253,10 +253,12 @@ const CHANNEL_PREFIX_ALIASES: Readonly<Record<AssistantOriginChannel, readonly s
   qq: ["QQ", "qq", "QQ私聊", "QQ 私聊", "QQ群", "QQ 群", "QQ群聊", "QQ 群聊"],
   wecom: ["企业微信", "企微", "企业微信私聊", "企业微信群", "企业微信群聊", "WeCom", "wecom"],
   dingtalk: ["钉钉", "钉钉私聊", "钉钉群", "钉钉群聊", "DingTalk", "dingtalk"],
+  tea: ["茶话会", "Tea", "tea"],
   slack: ["Slack", "slack"],
   telegram: ["Telegram", "telegram", "TG"],
   terminal: ["终端", "terminal"],
   agent: ["Agent", "智能体"],
+  calendar: ["日历", "日程", "Calendar", "calendar"],
   system: ["系统"],
 };
 
