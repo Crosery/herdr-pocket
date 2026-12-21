@@ -36,7 +36,7 @@
           if (vars) {
             for (var k in vars) {
               var v = vars[k];
-              if (k.indexOf("font-") !== 0 && /^[a-z0-9-]{1,32}$/.test(k) && typeof v === "string" && v.length <= 600 && !/[;{}<>\\]|url\s*\(|@import|expression\s*\(|javascript:|data:/i.test(v)) {
+              if (k.indexOf("font-") !== 0 && /^[a-z0-9-]{1,32}$/.test(k) && typeof v === "string" && v.length <= 600 && !/[;{}<>\\]|url\s*\(|(?:-webkit-)?image-set\s*\(|(?:^|[^a-z0-9_-])image\s*\(|(?:-webkit-)?cross-fade\s*\(|@import|expression\s*\(|javascript\s*:|data\s*:|!\s*important|[\u0000-\u001f\u007f]/i.test(v)) {
                 document.documentElement.style.setProperty("--" + k, v);
               }
             }
@@ -48,8 +48,13 @@
       } catch (e) {}
     })();
   </script>
-  <script type="module" crossorigin src="./assets/index-DKPyT5V-.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-NApLh_T8.css">
+  <script type="module" crossorigin src="./assets/index-CtSGYyex.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/vendor-react-Bo33crc_.js">
+  <link rel="modulepreload" crossorigin href="./assets/protocol-data-bAGJQCMw.js">
+  <link rel="modulepreload" crossorigin href="./assets/vendor-icons-DvmoTqbA.js">
+  <link rel="modulepreload" crossorigin href="./assets/vendor-xterm-DYxpQB2X.js">
+  <link rel="stylesheet" crossorigin href="./assets/vendor-xterm-DDGTF8rc.css">
+  <link rel="stylesheet" crossorigin href="./assets/index-Basc-6Jq.css">
 </head>
 <body>
   <div id="root"></div>
