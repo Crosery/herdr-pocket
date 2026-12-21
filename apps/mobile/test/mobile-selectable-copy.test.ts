@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { resolveCopySelectionPayload } from "../src/lib/textSelection.ts";
 
 function readSource(rel: string): string {
-  return readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+  return readFileSync(new URL(rel, import.meta.url), "utf8");
 }
 
 test("resolveCopySelectionPayload returns full text when selection is empty or collapsed", () => {
