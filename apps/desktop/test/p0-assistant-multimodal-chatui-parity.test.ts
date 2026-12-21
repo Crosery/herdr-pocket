@@ -22,13 +22,18 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { ASSISTANT_ATTACHMENT_LIMITS } from "@herdr-pocket/protocol";
+import { Relay } from "../../relay/src/server.ts";
 import {
   buildAssistantMultimodalSubmission,
   clearAssistantAttachmentBlobCache,
+  evictAssistantAttachmentBlobUrl,
+  getCachedAssistantAttachmentUrl,
   loadAssistantAttachmentBlobUrl,
   prepareAssistantBrowserFiles,
+  resolveSameOriginAttachmentUrl,
   sniffAssistantImageDimensions,
   toDropRailStagedAttachments,
 } from "../src/lib/assistantAttachments.ts";
@@ -60,6 +65,53 @@ const VALID_JPEG_BYTES = new Uint8Array([
   0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x05, 0x01, 0x01, 0x11, 0x00,
   0xff, 0xd9,
 ]);
+
+/** Synthesizes a valid solid-color RGBA PNG of exact pixel dimensions (used for real-Chrome rotation fit E2E). */
+function createSolidPng(width: number, height: number): Buffer {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer): number => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(typeAndData), 0);
+    return Buffer.concat([len, typeAndData, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const rowBytes = width * 4 + 1;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * rowBytes;
+    raw[rowStart] = 0; // filter None
+    for (let x = 0; x < width; x += 1) {
+      const p = rowStart + 1 + x * 4;
+      raw[p] = 0xe1;
+      raw[p + 1] = 0x1d;
+      raw[p + 2] = 0x48;
+      raw[p + 3] = 0xff;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 async function reserveLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -434,12 +486,60 @@ describe("P0 Desktop Assistant Multimodal Attachments & ChatUI Parity", () => {
         "viewer-bearer-token",
       );
       assert.equal(svgBlocked, null, "SVG content-type must NEVER be turned into a blob URL");
+
+      // P1-3: Cross-origin & non-attachment URLs MUST be blocked before fetch (zero Bearer leak!)
+      const fetchCallsBeforeCrossOrigin = authHeaders.length;
+      assert.equal(
+        resolveSameOriginAttachmentUrl("https://evil.example.net/v1/assistant/attachments/att_leak", "https://pocket.example.com"),
+        null,
+      );
+      assert.equal(
+        resolveSameOriginAttachmentUrl("//evil.example.net/v1/assistant/attachments/att_leak", "https://pocket.example.com"),
+        null,
+      );
+      assert.equal(
+        resolveSameOriginAttachmentUrl("/v1/devices", "https://pocket.example.com"),
+        null,
+      );
+      assert.equal(
+        resolveSameOriginAttachmentUrl("/v1/assistant/attachments/att_ok", "https://pocket.example.com/relay"),
+        "https://pocket.example.com/relay/v1/assistant/attachments/att_ok",
+      );
+      const crossBlocked = await loadAssistantAttachmentBlobUrl(
+        { id: "att_leak", kind: "image", name: "leak.png", mime: "image/png", size: 67, url: "https://evil.example.net/v1/assistant/attachments/att_leak" },
+        "https://pocket.example.com",
+        "secret-viewer-bearer-token",
+      );
+      assert.equal(crossBlocked, null);
+      assert.equal(authHeaders.length, fetchCallsBeforeCrossOrigin, "Cross-origin attachment URL must NEVER invoke fetch or leak Bearer token");
+
+      // P1-3: evictAssistantAttachmentBlobUrl evicts cached entry so subsequent load fetches fresh blob URL
+      const attOk = {
+        id: "att_ok",
+        kind: "image" as const,
+        name: "a.png",
+        mime: "image/png",
+        size: VALID_PNG_BYTES.length,
+        url: "/v1/assistant/attachments/att_ok",
+      };
+      assert.equal(getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"), "blob:test-img-1");
+      evictAssistantAttachmentBlobUrl(attOk, "https://pocket.example.com");
+      assert.equal(getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"), null);
+      const reloadedUrl = await loadAssistantAttachmentBlobUrl(attOk, "https://pocket.example.com", "viewer-bearer-token");
+      assert.equal(reloadedUrl, "blob:test-img-2");
     } finally {
       clearAssistantAttachmentBlobCache();
       globalThis.fetch = origFetch;
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
     }
+
+    // P1-3 & P2-2 source wiring assertions
+    const assistantStoreSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/assistant.ts"), "utf8");
+    const assistantViewSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
+    assert.match(assistantStoreSrc, /resetAssistantThreadFences[\s\S]*?clearAssistantAttachmentBlobCache\(\)/);
+    assert.match(assistantViewSrc, /getActiveToken\(server\)/);
+    assert.match(assistantViewSrc, /attachNativeClipboardItems[\s\S]*?prepareAssistantBrowserFiles\(/);
   });
 
   test("Headless Chrome (Light + Dark, Wide + Narrow): DropRail -> pure & mixed image send -> InlineImageStrip -> PocketLightbox zoom/rotate/next -> 0 degraded text, 0 clipping, 0 occlusion", async (t) => {
@@ -738,6 +838,245 @@ describe("P0 Desktop Assistant Multimodal Attachments & ChatUI Parity", () => {
           maxRetries: TEMP_CLEANUP_MAX_RETRIES,
           retryDelay: TEMP_CLEANUP_RETRY_DELAY_MS,
         });
+      }
+    }
+  });
+
+  test("P1-3 + P2-3 + P2-5 Real Relay + Real Vite React Chrome E2E: Bearer attachment download -> stale blob eviction click-retry -> 90deg wide-image Lightbox fit (0 clipping) -> live upload", async (t) => {
+    const chromeBin = findHeadlessChromeBinary();
+    if (!chromeBin) {
+      t.skip("No Chrome/Chromium binary available on this runner");
+      return;
+    }
+
+    let vite: ViteDevServer | null = null;
+    let browser: HeadlessChromeSession | null = null;
+    let relay: Relay | null = null;
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-asst-realrelay-"));
+    const relayDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-relay-asst-realchrome-"));
+
+    try {
+      const dbPath = path.join(relayDir, "relay.db");
+      const receivedImageCounts: number[] = [];
+      relay = new Relay({
+        dbPath,
+        adminToken: "admin-real-e2e",
+        llm: async (req) => {
+          const last = req.messages[req.messages.length - 1];
+          const count = Array.isArray(last?.content)
+            ? last.content.filter((b) => b.type === "image").length
+            : 0;
+          receivedImageCounts.push(count);
+          return {
+            model: "test-real-vision",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: `真实Relay已收到 ${count} 张图片` }],
+          };
+        },
+      });
+      const relayPort = await relay.listen(0, "127.0.0.1");
+      const relayUrl = `http://127.0.0.1:${relayPort}`;
+      const viewer = relay.store.createDevice({ name: "Real E2E Viewer", kind: "viewer", platform: "macos" });
+
+      // Seed a real 1000x250 wide rectangular PNG via real POST /v1/assistant/messages (so thread item has server url & NO previewUrl)
+      const widePng = createSolidPng(1000, 250);
+      const seedRes = await fetch(`${relayUrl}/v1/assistant/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${viewer.token}`,
+        },
+        body: JSON.stringify({
+          text: "历史宽图验真",
+          images: [{ name: "wide-1000x250.png", mime: "image/png", data: widePng.toString("base64") }],
+        }),
+      });
+      assert.equal(seedRes.status, 200);
+      // Wait for Relay assistant mock reply to settle
+      const seedDeadline = Date.now() + 5_000;
+      while (Date.now() < seedDeadline) {
+        if (relay.assistant.state().items.some((it) => it.role === "assistant")) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const vitePort = await reserveLoopbackPort();
+      vite = await createViteServer({
+        root: DESKTOP_ROOT,
+        cacheDir: viteCacheDir,
+        server: { host: "127.0.0.1", port: vitePort, strictPort: true },
+        logLevel: "silent",
+      });
+      await vite.listen();
+      const appUrl = `http://127.0.0.1:${vitePort}/`;
+
+      browser = await HeadlessChromeSession.launch(chromeBin);
+      await browser.setViewport(1040, 700);
+      const initScript = `
+        localStorage.clear();
+        sessionStorage.clear();
+        localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
+          server: ${JSON.stringify(relayUrl)},
+          lastServer: ${JSON.stringify(relayUrl)},
+          deviceName: "Real E2E Viewer",
+          deviceId: ${JSON.stringify(viewer.device.id)},
+          token: ${JSON.stringify(viewer.token)}
+        }));
+        localStorage.setItem("herdr-pocket-client-prefs-v1", JSON.stringify({
+          theme: "light",
+          onboarding: "done",
+          tutorialStatus: 2,
+          h5LayoutMode: "desktop"
+        }));
+      `;
+      await browser.navigate(appUrl, initScript);
+
+      await browser.waitUntil<boolean>(
+        `(() => {
+          const img = document.querySelector(".assistant-pane-root .bubble-row.user .chat-img-card img");
+          if (img instanceof HTMLImageElement && img.complete && img.naturalWidth === 1000 && img.naturalHeight === 250) {
+            return true;
+          }
+          const switchBtn = document.querySelector('[data-testid="mode-switch-assistant"]');
+          if (switchBtn instanceof HTMLElement && switchBtn.getClientRects().length > 0 && !document.querySelector(".assistant-pane-root")) {
+            switchBtn.click();
+          }
+          return false;
+        })()`,
+        "Real Relay authenticated attachment hydrated into InlineImageStrip",
+      );
+
+      const e2e = await browser.eval<{
+        initialSrcIsBlob: boolean;
+        enteredRetryState: boolean;
+        reloadedFreshBlob: boolean;
+        reloadedNaturalW: number;
+        lbRotatedDeg: string | null;
+        lbRotatedRect: { top: number; bottom: number; left: number; right: number; width: number; height: number };
+        viewport: { w: number; h: number };
+        liveUploadReplyVisible: boolean;
+      }>(`(async () => {
+        const waitFor = async (pred, timeoutMs = 8000) => {
+          const end = performance.now() + timeoutMs;
+          while (performance.now() < end) {
+            if (pred()) return true;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return false;
+        };
+        const pane = document.querySelector(".assistant-pane-root");
+        const firstCard = pane.querySelector(".bubble-row.user .chat-img-card");
+        const firstImg = firstCard.querySelector("img");
+        const initialSrc = firstImg.getAttribute("src") || "";
+        const initialSrcIsBlob = initialSrc.startsWith("blob:");
+
+        // P1-3: Simulate LRU eviction revoking blob URL and triggering <img onError>
+        URL.revokeObjectURL(initialSrc);
+        firstImg.dispatchEvent(new Event("error"));
+        const enteredRetryState = await waitFor(() =>
+          firstCard.classList.contains("is-retry") && !firstCard.querySelector("img") && (firstCard.textContent || "").includes("重试预览"),
+        );
+
+        // Click retry card -> MUST re-fetch fresh authenticated blob URL (not open broken lightbox!)
+        firstCard.click();
+        const reloaded = await waitFor(() => {
+          const img = firstCard.querySelector("img");
+          return img instanceof HTMLImageElement && img.complete && img.naturalWidth === 1000 && img.getAttribute("src") !== initialSrc;
+        });
+        const reloadedImg = firstCard.querySelector("img");
+        const reloadedFreshBlob = Boolean(reloaded && reloadedImg && reloadedImg.getAttribute("src")?.startsWith("blob:") && reloadedImg.getAttribute("src") !== initialSrc);
+        const reloadedNaturalW = reloadedImg ? reloadedImg.naturalWidth : 0;
+
+        // P2-3: Open PocketLightbox on 1000x250 wide image, rotate 90deg, verify swapped fit fits strictly inside viewport
+        firstCard.click();
+        const lbReady = await waitFor(() => {
+          const img = document.querySelector(".pk-lb .pk-lb-img");
+          return img instanceof HTMLImageElement && img.complete && img.naturalWidth === 1000;
+        });
+        if (!lbReady) throw new Error("Lightbox did not load authenticated wide image");
+
+        document.querySelector('.pk-lb button[aria-label="顺时针旋转 90 度"]').click();
+        await waitFor(() => document.querySelector(".pk-lb .pk-lb-img")?.getAttribute("data-rotation") === "90");
+        // Wait for CSS transition settle
+        await new Promise((r) => setTimeout(r, 260));
+        const lbImg = document.querySelector(".pk-lb .pk-lb-img");
+        const r = lbImg.getBoundingClientRect();
+        const lbRotatedDeg = lbImg.getAttribute("data-rotation");
+        const lbRotatedRect = { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+
+        document.querySelector(".pk-lb .pk-lb-close").click();
+        await waitFor(() => !document.querySelector(".pk-lb"));
+
+        // P2-5: Upload a new image through the real composer -> real Relay POST /v1/assistant/messages -> real reply
+        const pngBytes = new Uint8Array([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+          0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+          0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+          0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+          0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+          0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+          0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+          0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+          0x42, 0x60, 0x82
+        ]);
+        const imgInput = pane.querySelector('input[type="file"][accept*="image"]');
+        const dt = new DataTransfer();
+        dt.items.add(new File([pngBytes], "live-upload.png", { type: "image/png" }));
+        Object.defineProperty(imgInput, "files", { configurable: true, value: dt.files });
+        imgInput.dispatchEvent(new Event("change", { bubbles: true }));
+        await waitFor(() => pane.querySelectorAll(".hp-drop-wrap.asst-att-strip .hp-drop-thumb img").length === 1);
+        pane.querySelector(".composer-send").click();
+
+        const liveUploadReplyVisible = await waitFor(() => {
+          const replies = [...pane.querySelectorAll(".bubble-row.assistant")];
+          return replies.length >= 2 && replies[replies.length - 1].textContent.includes("真实Relay已收到 1 张图片");
+        });
+
+        return {
+          initialSrcIsBlob,
+          enteredRetryState,
+          reloadedFreshBlob,
+          reloadedNaturalW,
+          lbRotatedDeg,
+          lbRotatedRect,
+          viewport: { w: window.innerWidth, h: window.innerHeight },
+          liveUploadReplyVisible,
+        };
+      })()`);
+
+      assert.equal(e2e.initialSrcIsBlob, true, "Real Relay image must load via authenticated blob URL");
+      assert.equal(e2e.enteredRetryState, true, "Evicted/broken blob URL must clear stale src and enter retry placeholder");
+      assert.equal(e2e.reloadedFreshBlob, true, "Clicking retry tile must re-fetch a fresh authenticated blob URL");
+      assert.equal(e2e.reloadedNaturalW, 1000);
+      assert.equal(e2e.lbRotatedDeg, "90");
+      assert.ok(
+        e2e.lbRotatedRect.height > e2e.lbRotatedRect.width * 2,
+        `90deg rotated 1000x250 image should be taller than wide, got ${JSON.stringify(e2e.lbRotatedRect)}`,
+      );
+      assert.ok(
+        e2e.lbRotatedRect.top >= -1 &&
+          e2e.lbRotatedRect.bottom <= e2e.viewport.h + 1 &&
+          e2e.lbRotatedRect.left >= -1 &&
+          e2e.lbRotatedRect.right <= e2e.viewport.w + 1,
+        `90deg rotated wide image must fit strictly inside viewport ${JSON.stringify(e2e.viewport)}, got ${JSON.stringify(e2e.lbRotatedRect)}`,
+      );
+      assert.equal(e2e.liveUploadReplyVisible, true, "Live browser upload through real Relay must produce real multimodal reply");
+      assert.deepEqual(receivedImageCounts, [1, 1], "Real Relay LLM must receive 1 real image block on both seeded & live turns");
+      assert.deepEqual(browser.pageErrors, [], `Zero uncaught page errors expected, got: ${browser.pageErrors.join("; ")}`);
+      assert.deepEqual(browser.consoleErrors, [], `Zero console errors expected, got: ${browser.consoleErrors.join("; ")}`);
+    } finally {
+      await browser?.close();
+      vite?.httpServer?.closeAllConnections?.();
+      await vite?.close();
+      await relay?.close();
+      for (const dir of [viteCacheDir, relayDir]) {
+        if (fs.existsSync(dir)) {
+          fs.rmSync(dir, {
+            recursive: true,
+            force: true,
+            maxRetries: TEMP_CLEANUP_MAX_RETRIES,
+            retryDelay: TEMP_CLEANUP_RETRY_DELAY_MS,
+          });
+        }
       }
     }
   });

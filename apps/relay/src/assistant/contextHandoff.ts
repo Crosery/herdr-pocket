@@ -58,6 +58,15 @@ export interface ContextUsageEstimate {
   shouldHandoff: boolean;
 }
 
+export interface ProactiveHandoffDecision extends ContextUsageEstimate {
+  /** Number of older historical messages that handoff would archive. */
+  compactableTurns: number;
+  /** Number of historical or tool-loop images that handoff would strip (excludes fresh active-turn uploads). */
+  compactableImages: number;
+  /** True only when historical context reaches the threshold AND real compaction/stripping can occur. */
+  shouldTrigger: boolean;
+}
+
 export interface PersistedHandoffCheckpoint {
   anchorItemId?: string;
   anchorTs: number;
@@ -393,6 +402,65 @@ function countImagesInMessages(messages: readonly Msg[]): number {
     }
   }
   return count;
+}
+
+/**
+ * Evaluates whether a proactive context handoff should trigger before the next model/ACP call.
+ *
+ * Excludes newly uploaded image blocks on the active user turn (which `buildStructuredHandoffPacket`
+ * preserves verbatim anyway) so uploading a real >864 KiB screenshot on Turn 1 or Turn 2 never
+ * falsely triggers a no-op self-handoff or destroys a warm stateful ACP session. Fires only when
+ * historical context reaches the handoff threshold AND there is real historical text or image load
+ * to archive/strip.
+ */
+export function evaluateProactiveHandoffUsage(
+  messages: readonly Msg[],
+  opts?: {
+    system?: string;
+    modelId?: string;
+    reportedUsageTokens?: number;
+    contextWindowTokens?: number;
+    thresholdRatio?: number;
+    retainRecentTurns?: number;
+  },
+): ProactiveHandoffDecision {
+  const retainCount = opts?.retainRecentTurns ?? HANDOFF_RETAIN_RECENT_TURNS;
+  const retainStart = findCleanRetainStartIndex(messages, retainCount);
+  const lastIdx = messages.length - 1;
+  let activeUserTurnIdx = -1;
+  for (let i = lastIdx; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role === "user" && !hasToolResultBlock(m)) {
+      activeUserTurnIdx = i;
+      break;
+    }
+  }
+
+  let compactableImages = 0;
+  const budgetMessages: Msg[] = messages.map((msg, idx) => {
+    if (!Array.isArray(msg.content)) return msg;
+    if (idx === activeUserTurnIdx) {
+      const nonImageBlocks = msg.content.filter((b) => b.type !== "image");
+      return {
+        role: msg.role,
+        content: nonImageBlocks.length > 0 ? nonImageBlocks : [{ type: "text", text: "" }],
+      };
+    }
+    for (const b of msg.content) {
+      if (b.type === "image") compactableImages += 1;
+    }
+    return msg;
+  });
+
+  const usage = estimateMessagesContextUsage(budgetMessages, opts);
+  const compactableTurns = retainStart;
+  const shouldTrigger = usage.shouldHandoff && (compactableTurns > 0 || compactableImages > 0);
+  return {
+    ...usage,
+    compactableTurns,
+    compactableImages,
+    shouldTrigger,
+  };
 }
 
 /**

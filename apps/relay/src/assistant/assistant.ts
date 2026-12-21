@@ -197,7 +197,7 @@ import {
   HANDOFF_CHECKPOINT_SETTING_KEY,
   HANDOFF_MESSAGE_PREFIX,
   buildStructuredHandoffPacket,
-  estimateMessagesContextUsage,
+  evaluateProactiveHandoffUsage,
   isContextOverflowError,
   sanitizePersistedHandoffCheckpoint,
   type PersistedHandoffCheckpoint,
@@ -2683,6 +2683,7 @@ export class Assistant {
     this.statefulAcpSessions.clear();
     this.clearHandoffCheckpoint();
     this.store.clearAssistantItems();
+    this.attachments?.clearAll();
     this.host.toViewers({ type: "assistant_reset" });
   }
 
@@ -2723,6 +2724,15 @@ export class Assistant {
       if (this.items.length > MAX_ITEMS) {
         this.items.splice(0, this.items.length - MAX_ITEMS);
         this.store.pruneAssistantItems(MAX_ITEMS);
+        if (this.attachments) {
+          const referencedIds = new Set<string>();
+          for (const liveItem of this.items) {
+            for (const att of liveItem.attachments ?? []) {
+              referencedIds.add(att.id);
+            }
+          }
+          this.attachments.pruneUnreferenced(referencedIds);
+        }
       }
     }
     this.persist(item);
@@ -4403,17 +4413,13 @@ export class Assistant {
       let lastDraft = -Infinity;
       let notedReasoning = false;
       let roundStreamedReasoning = false;
-      const usageBeforeRound = estimateMessagesContextUsage(messages, {
+      const usageBeforeRound = evaluateProactiveHandoffUsage(messages, {
         system,
         modelId: activeModelForBudget,
         contextWindowTokens: this.opts.contextWindowTokens,
         thresholdRatio: this.opts.handoffThresholdRatio,
       });
-      if (
-        usageBeforeRound.shouldHandoff &&
-        lastProactiveHandoffRound !== currentRound &&
-        (messages.length > 2 || usageBeforeRound.imageCount > 0)
-      ) {
+      if (usageBeforeRound.shouldTrigger && lastProactiveHandoffRound !== currentRound) {
         lastProactiveHandoffRound = currentRound;
         applyContextHandoff("proactive", usageBeforeRound.usagePct);
       }

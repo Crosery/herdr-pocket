@@ -9,6 +9,7 @@
  */
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
+  ASSISTANT_ATTACHMENTS_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
@@ -17,7 +18,12 @@ import type { Attachment } from "./attach.ts";
 export const MOBILE_ASSISTANT_MAX_IMAGES = ASSISTANT_ATTACHMENT_LIMITS.maxImages;
 export const MOBILE_ASSISTANT_MAX_IMAGE_BYTES = ASSISTANT_ATTACHMENT_LIMITS.maxImageBytes;
 export const MOBILE_ASSISTANT_MAX_TOTAL_IMAGE_BYTES = ASSISTANT_ATTACHMENT_LIMITS.maxTotalBytes;
+/** Maximum entry count for cached authenticated attachment data URIs. */
 export const MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX = 48;
+/** Strict serialized byte ceiling (24 MiB) for cached mobile attachment data URIs so JS heap stays bounded. */
+export const MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+/** Chunk size for fallback base64 encoding when native `FileReader` is unavailable (Node tests). */
+const FALLBACK_BASE64_CHUNK_BYTES = 0x8000;
 
 const ALLOWED_IMAGE_MIME_SET = new Set<string>(ASSISTANT_ATTACHMENT_LIMITS.allowedImageMimes);
 const RASTER_EXT_BY_MIME: Readonly<Record<string, string>> = {
@@ -108,7 +114,15 @@ function sanitizeMobileImageFilename(raw: string, fallbackExt = "jpg"): string {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let out = "";
+  if (typeof btoa === "function") {
+    const parts: string[] = [];
+    for (let i = 0; i < bytes.length; i += FALLBACK_BASE64_CHUNK_BYTES) {
+      parts.push(String.fromCharCode(...bytes.subarray(i, i + FALLBACK_BASE64_CHUNK_BYTES)));
+    }
+    return btoa(parts.join(""));
+  }
+  const out: string[] = new Array(Math.ceil(bytes.length / 3) * 4);
+  let p = 0;
   for (let i = 0; i < bytes.length; i += 3) {
     const b0 = bytes[i]!;
     const has1 = i + 1 < bytes.length;
@@ -116,12 +130,36 @@ function bytesToBase64(bytes: Uint8Array): string {
     const b1 = has1 ? bytes[i + 1]! : 0;
     const b2 = has2 ? bytes[i + 2]! : 0;
     const triplet = (b0 << 16) | (b1 << 8) | b2;
-    out += B64_CHARS[(triplet >> 18) & 63]!;
-    out += B64_CHARS[(triplet >> 12) & 63]!;
-    out += has1 ? B64_CHARS[(triplet >> 6) & 63]! : "=";
-    out += has2 ? B64_CHARS[triplet & 63]! : "=";
+    out[p++] = B64_CHARS[(triplet >> 18) & 63]!;
+    out[p++] = B64_CHARS[(triplet >> 12) & 63]!;
+    out[p++] = has1 ? B64_CHARS[(triplet >> 6) & 63]! : "=";
+    out[p++] = has2 ? B64_CHARS[triplet & 63]! : "=";
   }
-  return out;
+  return out.join("");
+}
+
+/** Reads a `Blob` directly via native `FileReader.readAsDataURL` so React Native avoids double Base64 JS loops. */
+async function readBlobAsDataUrl(blob: Blob, contentType: string): Promise<string | null> {
+  if (typeof FileReader !== "function") return null;
+  return await new Promise<string | null>((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const raw = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = raw.indexOf(",");
+      if (commaIdx < 0) {
+        resolve(null);
+        return;
+      }
+      const payload = raw.slice(commaIdx + 1).trim();
+      if (!payload) {
+        resolve(null);
+        return;
+      }
+      resolve(`data:${contentType};base64,${payload}`);
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(blob);
+  });
 }
 
 /** Appends picked images within `ASSISTANT_ATTACHMENT_LIMITS`, returning a user-facing note if any were skipped. */
@@ -193,10 +231,20 @@ export function buildMobileAssistantImageSubmission(
           ? baseName.replace(/\.[^./\\]+$/, `.${ext}`)
           : `${baseName}.${ext}`
         : baseName;
+    const width =
+      typeof pic.width === "number" && Number.isFinite(pic.width) && pic.width > 0
+        ? Math.round(pic.width)
+        : undefined;
+    const height =
+      typeof pic.height === "number" && Number.isFinite(pic.height) && pic.height > 0
+        ? Math.round(pic.height)
+        : undefined;
     images.push({
       name: safeName,
       mime: effectiveMime,
       data: pic.data,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
     });
     previewAttachments.push({
       id: pic.id,
@@ -204,6 +252,8 @@ export function buildMobileAssistantImageSubmission(
       name: safeName,
       mime: effectiveMime,
       size: pic.bytes,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
       previewUrl: `data:${effectiveMime};base64,${pic.data}`,
     });
   }
@@ -248,14 +298,85 @@ export function toMobileAssistantLightboxItems(
 }
 
 // ---------------------------------------------------------------------------
-// Authenticated Relay attachment fetcher & bounded LRU data-URI cache
+// Authenticated Relay attachment fetcher & byte-bounded LRU data-URI cache
 // ---------------------------------------------------------------------------
 
-const mobileAttachmentCache = new Map<string, string>();
+interface CachedMobileAttachmentEntry {
+  uri: string;
+  /** Serialized data-URI byte length (bounded by `MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES`). */
+  bytes: number;
+}
+
+const mobileAttachmentCache = new Map<string, CachedMobileAttachmentEntry>();
 const mobileAttachmentInFlight = new Map<string, Promise<string | null>>();
+let mobileAttachmentCacheBytes = 0;
 
 function cacheKeyOf(server: string, url: string): string {
   return `${server.replace(/\/+$/, "")}\0${url}`;
+}
+
+/**
+ * Resolves an attachment URL against the active Relay server origin and enforces strict same-origin
+ * plus attachment-path containment so viewer Bearer tokens are NEVER sent cross-origin.
+ */
+export function resolveSafeMobileAttachmentUrl(attUrl: string, server: string): string | null {
+  const trimmedUrl = attUrl.trim();
+  const trimmedServer = server.trim();
+  if (!trimmedUrl || !trimmedServer) return null;
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(trimmedServer.replace(/\/+$/, ""));
+  } catch {
+    return null;
+  }
+  if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") return null;
+  const base = trimmedServer.replace(/\/+$/, "");
+  const basePath = baseUrl.pathname.replace(/\/+$/, "");
+  const rawTarget =
+    trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("//")
+      ? trimmedUrl
+      : `${base}${trimmedUrl.startsWith("/") ? trimmedUrl : `/${trimmedUrl}`}`;
+  let resolved: URL;
+  try {
+    resolved = new URL(rawTarget, `${base}/`);
+  } catch {
+    return null;
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+  if (resolved.origin !== baseUrl.origin) return null;
+  const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  if (
+    !resolved.pathname.startsWith(expectedSubpathPrefix) &&
+    !resolved.pathname.startsWith(expectedRootPrefix)
+  ) {
+    return null;
+  }
+  return resolved.toString();
+}
+
+function setCachedMobileAttachment(key: string, uri: string): void {
+  const prev = mobileAttachmentCache.get(key);
+  if (prev) {
+    mobileAttachmentCacheBytes = Math.max(0, mobileAttachmentCacheBytes - prev.bytes);
+    mobileAttachmentCache.delete(key);
+  }
+  const entryBytes = uri.length;
+  if (entryBytes > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES) return;
+  mobileAttachmentCache.set(key, { uri, bytes: entryBytes });
+  mobileAttachmentCacheBytes += entryBytes;
+  while (
+    mobileAttachmentCache.size > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX ||
+    mobileAttachmentCacheBytes > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES
+  ) {
+    const oldestKey = mobileAttachmentCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = mobileAttachmentCache.get(oldestKey);
+    mobileAttachmentCache.delete(oldestKey);
+    if (oldest) {
+      mobileAttachmentCacheBytes = Math.max(0, mobileAttachmentCacheBytes - oldest.bytes);
+    }
+  }
 }
 
 export function getCachedMobileAssistantAttachmentUri(
@@ -269,7 +390,25 @@ export function getCachedMobileAssistantAttachmentUri(
   if (!hit) return null;
   mobileAttachmentCache.delete(key);
   mobileAttachmentCache.set(key, hit);
-  return hit;
+  return hit.uri;
+}
+
+export function evictMobileAssistantAttachmentUri(
+  att: AssistantItemAttachment,
+  server: string | null | undefined,
+): void {
+  if (!att.url || !server) return;
+  const key = cacheKeyOf(server, att.url);
+  const existing = mobileAttachmentCache.get(key);
+  if (existing) {
+    mobileAttachmentCacheBytes = Math.max(0, mobileAttachmentCacheBytes - existing.bytes);
+    mobileAttachmentCache.delete(key);
+  }
+  mobileAttachmentInFlight.delete(key);
+}
+
+export function getMobileAssistantAttachmentCacheStats(): { count: number; bytes: number } {
+  return { count: mobileAttachmentCache.size, bytes: mobileAttachmentCacheBytes };
 }
 
 export async function loadMobileAssistantAttachmentUri(
@@ -279,6 +418,8 @@ export async function loadMobileAssistantAttachmentUri(
 ): Promise<string | null> {
   if (att.previewUrl) return att.previewUrl;
   if (!att.url || !server) return null;
+  const fullUrl = resolveSafeMobileAttachmentUrl(att.url, server);
+  if (!fullUrl) return null;
   const key = cacheKeyOf(server, att.url);
   const cached = getCachedMobileAssistantAttachmentUri(att, server);
   if (cached) return cached;
@@ -288,26 +429,27 @@ export async function loadMobileAssistantAttachmentUri(
 
   const promise = (async (): Promise<string | null> => {
     try {
-      const fullUrl =
-        att.url!.startsWith("http://") || att.url!.startsWith("https://")
-          ? att.url!
-          : `${server.replace(/\/+$/, "")}${att.url!.startsWith("/") ? att.url! : `/${att.url!}`}`;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(fullUrl, { headers });
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
       if (!ALLOWED_IMAGE_MIME_SET.has(contentType)) return null;
-      const arrBuf = await res.arrayBuffer();
-      const bytes = new Uint8Array(arrBuf);
-      if (bytes.length === 0) return null;
-      const uri = `data:${contentType};base64,${bytesToBase64(bytes)}`;
-      mobileAttachmentCache.set(key, uri);
-      while (mobileAttachmentCache.size > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX) {
-        const oldest = mobileAttachmentCache.keys().next().value;
-        if (!oldest) break;
-        mobileAttachmentCache.delete(oldest);
+
+      let uri: string | null = null;
+      if (typeof FileReader === "function" && typeof res.blob === "function") {
+        const blob = await res.blob();
+        if (blob && blob.size > 0) {
+          uri = await readBlobAsDataUrl(blob, contentType);
+        }
       }
+      if (!uri) {
+        const arrBuf = await res.arrayBuffer();
+        const bytes = new Uint8Array(arrBuf);
+        if (bytes.length === 0) return null;
+        uri = `data:${contentType};base64,${bytesToBase64(bytes)}`;
+      }
+      setCachedMobileAttachment(key, uri);
       return uri;
     } catch {
       return null;
@@ -322,5 +464,6 @@ export async function loadMobileAssistantAttachmentUri(
 
 export function clearMobileAssistantAttachmentCache(): void {
   mobileAttachmentCache.clear();
+  mobileAttachmentCacheBytes = 0;
   mobileAttachmentInFlight.clear();
 }

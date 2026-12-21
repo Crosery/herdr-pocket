@@ -70,6 +70,7 @@ import {
   setLiveAvatarDiyEnabled,
   setLiveAvatarRig,
 } from "./assistantAvatarStore";
+import { clearAssistantAttachmentBlobCache } from "./assistantAttachments";
 import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
@@ -604,6 +605,7 @@ function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "rem
   pendingOptimisticSends.clear();
   optimisticBusyTurn = null;
   itemMutationSeqById.clear();
+  clearAssistantAttachmentBlobCache();
   serverBusy = false;
   serverBusyLabel = null;
   serverBusyMutationSeq = ++liveMutationSeq;

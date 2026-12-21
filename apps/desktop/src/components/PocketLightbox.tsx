@@ -86,12 +86,18 @@ export function PocketLightbox({
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
 
-  const fit = natural ? fitScale(natural, stage) : 1;
+  const quarterTurn = rotationDeg % 180 !== 0;
+  const effectiveNatural: Size | null = natural
+    ? quarterTurn
+      ? { w: natural.h, h: natural.w }
+      : natural
+    : null;
+  const fit = effectiveNatural ? fitScale(effectiveNatural, stage) : 1;
   const shown: ViewState = mode === "fit" ? { scale: fit, x: 0, y: 0 } : view;
-  const pannable = Boolean(natural) && canPan(shown.scale, natural ?? { w: 0, h: 0 }, stage);
+  const pannable = Boolean(effectiveNatural) && canPan(shown.scale, effectiveNatural ?? { w: 0, h: 0 }, stage);
 
-  const live = useRef({ shown, fit, natural, stage });
-  live.current = { shown, fit, natural, stage };
+  const live = useRef({ shown, fit, natural: effectiveNatural, stage });
+  live.current = { shown, fit, natural: effectiveNatural, stage };
 
   // A new item starts fitted.
   useEffect(() => {
@@ -280,12 +286,12 @@ export function PocketLightbox({
         }}
         onPointerMove={(e) => {
           const d = dragRef.current;
-          if (!d || d.id !== e.pointerId || !natural) return;
+          if (!d || d.id !== e.pointerId || !effectiveNatural) return;
           const dx = e.clientX - d.sx;
           const dy = e.clientY - d.sy;
           if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true;
           setMode("manual");
-          setView(clampPan({ scale: shown.scale, x: d.ox + dx, y: d.oy + dy }, natural, stage));
+          setView(clampPan({ scale: shown.scale, x: d.ox + dx, y: d.oy + dy }, effectiveNatural, stage));
         }}
         onPointerUp={(e) => {
           const d = dragRef.current;
@@ -394,6 +400,8 @@ export function PocketLightbox({
             onClick={() => {
               setAnimate(true);
               setRotationDeg((deg) => (deg + LIGHTBOX_ROTATION_STEP_DEG) % LIGHTBOX_FULL_ROTATION_DEG);
+              setMode("fit");
+              setView({ scale: 1, x: 0, y: 0 });
             }}
           >
             <RotateCw size={15} />

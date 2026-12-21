@@ -40,7 +40,7 @@ import {
   type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
-import { stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
+import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
 import type { Attachment } from "./attach";
 import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
@@ -581,6 +581,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   syncAssistantLinkPriority();
   itemMutationSeqById.clear();
   canonicalToRenderKey.clear();
+  clearMobileAssistantAttachmentCache();
   cancelPendingWarmSnapshotSave();
   if (mode === "reset-clear" || mode === "remote-reset") {
     clearWarmSnapshot(activeServer);

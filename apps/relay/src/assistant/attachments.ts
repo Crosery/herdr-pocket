@@ -13,7 +13,7 @@
  *   `X-Content-Type-Options: nosniff`.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
@@ -495,8 +495,12 @@ export class AssistantAttachmentStore {
     } catch {
       return null;
     }
-    if (!existsSync(filePath)) return null;
-    const bytes = readFileSync(filePath);
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(filePath);
+    } catch {
+      return null;
+    }
     const sniffed = sniffVerifiedRasterMime(bytes);
     if (!sniffed || sniffed !== record.mime) return null;
     return { record, bytes };
@@ -510,6 +514,75 @@ export class AssistantAttachmentStore {
       mimeType: found.record.mime as AssistantAttachmentMime,
       data: found.bytes.toString("base64"),
     };
+  }
+
+  /** Deletes all attachment metadata rows and removes every managed attachment file on disk. */
+  clearAll(): number {
+    const records = this.store.listAssistantAttachments();
+    this.store.clearAssistantAttachments();
+    const removedKeys = new Set<string>();
+    let removed = 0;
+    for (const rec of records) {
+      removedKeys.add(rec.storageKey);
+      try {
+        rmSync(this.resolveSafePath(rec.storageKey), { force: true });
+        removed += 1;
+      } catch {
+        // ignore missing or invalid disk entry
+      }
+    }
+    try {
+      for (const entry of readdirSync(this.dir)) {
+        if (!ATTACHMENT_STORAGE_KEY_RE.test(entry) || removedKeys.has(entry)) continue;
+        try {
+          rmSync(this.resolveSafePath(entry), { force: true });
+          removed += 1;
+        } catch {
+          // ignore individual unlink error
+        }
+      }
+    } catch {
+      // directory may not exist yet
+    }
+    return removed;
+  }
+
+  /**
+   * Prunes attachment rows and managed disk files that are no longer referenced by any live
+   * assistant thread item (invoked when rolling history drops older items past `MAX_ITEMS`).
+   */
+  pruneUnreferenced(referencedIds: ReadonlySet<string>): number {
+    const records = this.store.listAssistantAttachments();
+    const keptStorageKeys = new Set<string>();
+    let removed = 0;
+    for (const rec of records) {
+      if (referencedIds.has(rec.id)) {
+        keptStorageKeys.add(rec.storageKey);
+        continue;
+      }
+      try {
+        rmSync(this.resolveSafePath(rec.storageKey), { force: true });
+      } catch {
+        // ignore missing disk file
+      }
+      if (this.store.deleteAssistantAttachment(rec.id)) {
+        removed += 1;
+      }
+    }
+    try {
+      for (const entry of readdirSync(this.dir)) {
+        if (!ATTACHMENT_STORAGE_KEY_RE.test(entry) || keptStorageKeys.has(entry)) continue;
+        try {
+          rmSync(this.resolveSafePath(entry), { force: true });
+          removed += 1;
+        } catch {
+          // ignore individual unlink error
+        }
+      }
+    } catch {
+      // directory may not exist yet
+    }
+    return removed;
   }
 
   close(): void {

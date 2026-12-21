@@ -219,17 +219,25 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
     assert.equal(oversized.list.length, 0);
     assert.ok(oversized.note);
 
-    // Magic-byte MIME alignment + path traversal sanitization + SVG rejection
+    // Magic-byte MIME alignment + path traversal sanitization + SVG rejection + P2-4 width/height forwarding
     const sub = mod.buildMobileAssistantImageSubmission([
-      { id: "m1", name: "../../etc/passwd.png", mime: "image/png", data: jpegB64, bytes: VALID_JPEG_BYTES.length },
-      { id: "m2", name: "evil.svg", mime: "image/svg+xml", data: toB64(new TextEncoder().encode("<svg/>")), bytes: 6 },
-      { id: "m3", name: "clean.png", mime: "image/png", data: pngB64, bytes: VALID_PNG_BYTES.length },
+      { id: "m1", name: "../../etc/passwd.png", mime: "image/png", data: jpegB64, bytes: VALID_JPEG_BYTES.length, width: 1200, height: 800 },
+      { id: "m2", name: "evil.svg", mime: "image/svg+xml", data: toB64(new TextEncoder().encode("<svg/>")), bytes: 6, width: 100, height: 100 },
+      { id: "m3", name: "clean.png", mime: "image/png", data: pngB64, bytes: VALID_PNG_BYTES.length, width: 640, height: 480 },
     ]);
     assert.equal(sub.images.length, 2, "SVG skipped; misnamed JPEG + valid PNG kept");
     assert.equal(sub.images[0]!.mime, "image/jpeg");
     assert.equal(sub.images[0]!.name, "passwd.jpg");
+    assert.equal(sub.images[0]!.width, 1200);
+    assert.equal(sub.images[0]!.height, 800);
     assert.equal(sub.images[1]!.mime, "image/png");
     assert.equal(sub.images[1]!.name, "clean.png");
+    assert.equal(sub.images[1]!.width, 640);
+    assert.equal(sub.images[1]!.height, 480);
+    assert.equal(sub.previewAttachments[0]!.width, 1200);
+    assert.equal(sub.previewAttachments[0]!.height, 800);
+    assert.equal(sub.previewAttachments[1]!.width, 640);
+    assert.equal(sub.previewAttachments[1]!.height, 480);
     assert.ok(sub.previewAttachments[0]!.previewUrl?.startsWith("data:image/jpeg;base64,"));
 
     // Warm snapshot strips previewUrl
@@ -281,6 +289,103 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
         "mobile-token-123",
       );
       assert.equal(svgRes, null, "SVG attachment response must be rejected");
+
+      // P1-3: Cross-origin URLs MUST be blocked before fetch (0 Bearer token leaks!)
+      const callsBeforeCrossOrigin = fetchCalls;
+      assert.equal(
+        mod.resolveSafeMobileAttachmentUrl("https://evil.example.net/v1/assistant/attachments/att_x", "https://pocket.example.com"),
+        null,
+      );
+      assert.equal(
+        mod.resolveSafeMobileAttachmentUrl("//evil.example.net/v1/assistant/attachments/att_x", "https://pocket.example.com"),
+        null,
+      );
+      assert.equal(
+        mod.resolveSafeMobileAttachmentUrl("/v1/assistant/attachments/att_ok", "https://pocket.example.com/relay"),
+        "https://pocket.example.com/relay/v1/assistant/attachments/att_ok",
+      );
+      const crossOriginRes = await mod.loadMobileAssistantAttachmentUri(
+        { id: "att_x", kind: "image", name: "x.png", mime: "image/png", size: 67, url: "https://evil.example.net/v1/assistant/attachments/att_x" },
+        "https://pocket.example.com",
+        "secret-mobile-token",
+      );
+      assert.equal(crossOriginRes, null);
+      assert.equal(fetchCalls, callsBeforeCrossOrigin, "Cross-origin attachment URL must NEVER invoke fetch");
+
+      // P1-5: Native FileReader.readAsDataURL(res.blob()) is preferred when available (avoids arrayBuffer JS re-encode)
+      const g = globalThis as unknown as { FileReader?: unknown };
+      const origFileReader = g.FileReader;
+      let fileReaderCalls = 0;
+      let arrayBufferCalls = 0;
+      try {
+        class MockFileReader {
+          result: string | null = null;
+          onloadend: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          readAsDataURL(_blob: Blob): void {
+            fileReaderCalls += 1;
+            this.result = `data:application/octet-stream;base64,${pngB64}`;
+            queueMicrotask(() => this.onloadend?.());
+          }
+        }
+        g.FileReader = MockFileReader;
+        globalThis.fetch = (async () => ({
+          ok: true,
+          headers: new Headers({ "content-type": "image/png" }),
+          blob: async () => new Blob([VALID_PNG_BYTES], { type: "image/png" }),
+          arrayBuffer: async () => {
+            arrayBufferCalls += 1;
+            return VALID_PNG_BYTES.buffer;
+          },
+        })) as unknown as typeof fetch;
+
+        const frUri = await mod.loadMobileAssistantAttachmentUri(
+          { id: "att_fr", kind: "image", name: "fr.png", mime: "image/png", size: VALID_PNG_BYTES.length, url: "/v1/assistant/attachments/att_fr" },
+          "https://pocket.example.com",
+          "mobile-token-123",
+        );
+        assert.equal(frUri, `data:image/png;base64,${pngB64}`);
+        assert.equal(fileReaderCalls, 1, "RN FileReader.readAsDataURL must be used when available");
+        assert.equal(arrayBufferCalls, 0, "arrayBuffer fallback must NOT run when FileReader succeeds");
+      } finally {
+        g.FileReader = origFileReader;
+      }
+
+      // P1-5: Strict 24 MiB byte-bounded LRU evicts older heavy entries so mobile JS heap stays bounded
+      mod.clearMobileAssistantAttachmentCache();
+      const heavyChunk = new Uint8Array(6 * 1024 * 1024); // ~8 MiB base64 each -> 4 entries = ~32 MiB > 24 MiB cap
+      heavyChunk.set(VALID_PNG_BYTES, 0);
+      globalThis.fetch = (async () =>
+        new Response(heavyChunk, { status: 200, headers: { "content-type": "image/png" } })) as typeof fetch;
+      for (let i = 0; i < 4; i += 1) {
+        const loaded = await mod.loadMobileAssistantAttachmentUri(
+          {
+            id: `att_heavy_${i}`,
+            kind: "image",
+            name: `heavy-${i}.png`,
+            mime: "image/png",
+            size: heavyChunk.length,
+            url: `/v1/assistant/attachments/att_heavy_${i}`,
+          },
+          "https://pocket.example.com",
+          "mobile-token-123",
+        );
+        assert.ok(loaded?.startsWith("data:image/png;base64,"));
+      }
+      const stats = mod.getMobileAssistantAttachmentCacheStats();
+      assert.ok(
+        stats.bytes <= mod.MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES,
+        `Cache bytes (${stats.bytes}) must stay <= 24 MiB ceiling (${mod.MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES})`,
+      );
+      assert.ok(stats.count <= 3, `Oldest heavy entry must be evicted under 24 MiB budget, got count=${stats.count}`);
+      assert.equal(
+        mod.getCachedMobileAssistantAttachmentUri(
+          { id: "att_heavy_0", kind: "image", name: "heavy-0.png", mime: "image/png", size: heavyChunk.length, url: "/v1/assistant/attachments/att_heavy_0" },
+          "https://pocket.example.com",
+        ),
+        null,
+        "Oldest heavy image must be evicted from LRU cache",
+      );
     } finally {
       mod.clearMobileAssistantAttachmentCache();
       globalThis.fetch = origFetch;
@@ -351,12 +456,25 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
       const mockUser = [...mockState.items].reverse().find((it) => it.role === "user");
       assert.equal(mockUser?.text, "看看演示图");
       assert.equal(mockUser?.attachments?.length, 1);
+
+      // P1-5: resetAssistantThreadFences clears cached mobile attachment URIs
+      const attMod = await import("../src/lib/assistantAttachments.ts");
+      globalThis.fetch = (async () =>
+        new Response(VALID_PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } })) as typeof fetch;
+      await attMod.loadMobileAssistantAttachmentUri(
+        { id: "att_reset_check", kind: "image", name: "r.png", mime: "image/png", size: VALID_PNG_BYTES.length, url: "/v1/assistant/attachments/att_reset_check" },
+        "https://pocket.example.com",
+        "tok",
+      );
+      assert.ok(attMod.getMobileAssistantAttachmentCacheStats().count >= 1);
+      assistantMod.resetAssistantThreadFences("server-switch");
+      assert.deepEqual(attMod.getMobileAssistantAttachmentCacheStats(), { count: 0, bytes: 0 });
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 
-  test("(tabs)/index.tsx wires mobile assistant image picker, thumbnail strip, bubble images & MobileLightboxModal without breaking focus contracts", async () => {
+  test("(tabs)/index.tsx wires mobile assistant image picker, thumbnail strip, failure/retry state (no resolvedMap loop), & MobileLightboxModal error/loading state", async () => {
     const fsSpec = "node:fs";
     const pathSpec = "node:path";
     const urlSpec = "node:url";
@@ -373,5 +491,20 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
     assert.match(src, /!value\.trim\(\) && pictures\.length === 0/);
     assert.equal(src.includes("仅本地预览/文件名参考"), false);
     assert.equal(src.includes("未上传图片像素"), false);
+
+    // P1-4: MobileAssistantBubbleImages must track failedIds + retryNonce without depending on resolvedMap in fetch useEffect
+    const bubbleImagesStart = src.indexOf("const MobileAssistantBubbleImages = memo(");
+    const bubbleImagesEnd = src.indexOf("const Bubble = memo(", bubbleImagesStart);
+    assert.ok(bubbleImagesStart > 0 && bubbleImagesEnd > bubbleImagesStart);
+    const bubbleImagesSrc = src.slice(bubbleImagesStart, bubbleImagesEnd);
+    assert.match(bubbleImagesSrc, /const \[failedIds, setFailedIds\]/);
+    assert.match(bubbleImagesSrc, /const \[retryNonce, setRetryNonce\]/);
+    assert.match(bubbleImagesSrc, /\}, \[imageAtts, retryNonce, server\]\);/);
+    assert.equal(bubbleImagesSrc.includes("[imageAtts, resolvedMap, server]"), false, "resolvedMap MUST NOT be in fetch useEffect deps");
+    assert.match(bubbleImagesSrc, /image-broken-variant/);
+    assert.match(bubbleImagesSrc, /点击重试/);
+    assert.match(bubbleImagesSrc, /onError=\{\(\) => \{/);
+    assert.match(bubbleImagesSrc, /loadingItem=\{/);
+    assert.match(bubbleImagesSrc, /errorText=\{/);
   });
 });

@@ -1,5 +1,6 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
+  ASSISTANT_ATTACHMENTS_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
@@ -639,6 +640,46 @@ function attachmentCacheKey(server: string, url: string): string {
   return `${server.replace(/\/+$/, "")}\0${url}`;
 }
 
+/**
+ * Resolves an attachment URL against the active Relay server origin and enforces strict same-origin
+ * plus attachment-path containment so viewer Bearer tokens are NEVER dispatched cross-origin.
+ */
+export function resolveSameOriginAttachmentUrl(attUrl: string, server: string): string | null {
+  const trimmedUrl = attUrl.trim();
+  const trimmedServer = server.trim();
+  if (!trimmedUrl || !trimmedServer) return null;
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(trimmedServer.replace(/\/+$/, ""));
+  } catch {
+    return null;
+  }
+  if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") return null;
+  const base = trimmedServer.replace(/\/+$/, "");
+  const basePath = baseUrl.pathname.replace(/\/+$/, "");
+  const rawTarget =
+    trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("//")
+      ? trimmedUrl
+      : `${base}${trimmedUrl.startsWith("/") ? trimmedUrl : `/${trimmedUrl}`}`;
+  let resolved: URL;
+  try {
+    resolved = new URL(rawTarget, `${base}/`);
+  } catch {
+    return null;
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+  if (resolved.origin !== baseUrl.origin) return null;
+  const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  if (
+    !resolved.pathname.startsWith(expectedSubpathPrefix) &&
+    !resolved.pathname.startsWith(expectedRootPrefix)
+  ) {
+    return null;
+  }
+  return resolved.toString();
+}
+
 export function getCachedAssistantAttachmentUrl(
   att: AssistantItemAttachment,
   server: string | null | undefined,
@@ -654,6 +695,24 @@ export function getCachedAssistantAttachmentUrl(
   return hit;
 }
 
+export function evictAssistantAttachmentBlobUrl(
+  att: AssistantItemAttachment,
+  server: string | null | undefined,
+): void {
+  if (!att.url || !server) return;
+  const key = attachmentCacheKey(server, att.url);
+  const existing = attachmentBlobCache.get(key);
+  attachmentBlobCache.delete(key);
+  attachmentInFlight.delete(key);
+  if (existing?.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(existing);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function loadAssistantAttachmentBlobUrl(
   att: AssistantItemAttachment,
   server: string | null | undefined,
@@ -661,6 +720,8 @@ export async function loadAssistantAttachmentBlobUrl(
 ): Promise<string | null> {
   if (att.previewUrl) return att.previewUrl;
   if (!att.url || !server) return null;
+  const fullUrl = resolveSameOriginAttachmentUrl(att.url, server);
+  if (!fullUrl) return null;
   const key = attachmentCacheKey(server, att.url);
   const cached = getCachedAssistantAttachmentUrl(att, server);
   if (cached) return cached;
@@ -670,9 +731,6 @@ export async function loadAssistantAttachmentBlobUrl(
 
   const req = (async (): Promise<string | null> => {
     try {
-      const fullUrl = att.url!.startsWith("http://") || att.url!.startsWith("https://")
-        ? att.url!
-        : `${server.replace(/\/+$/, "")}${att.url!.startsWith("/") ? att.url! : `/${att.url!}`}`;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(fullUrl, { headers });

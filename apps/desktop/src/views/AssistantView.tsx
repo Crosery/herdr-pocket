@@ -103,10 +103,10 @@ import { normalizeReasoningText, useSmoothStreamText } from "../lib/smoothStream
 import {
   ASSISTANT_MAX_ATTACHMENTS,
   buildAssistantMultimodalSubmission,
-  createAttachmentFromBrowserFile,
   createAttachmentFromDroppedText,
   createAttachmentFromOsPath,
   createAttachmentFromWorkspaceDrag,
+  evictAssistantAttachmentBlobUrl,
   getCachedAssistantAttachmentUrl,
   loadAssistantAttachmentBlobUrl,
   prepareAssistantBrowserFiles,
@@ -1014,20 +1014,50 @@ export function AssistantView({
       if (items.length === 0) return;
       const startServer = settingsStore.get().server;
       const startResetSeq = assistantStore.get().resetSeq;
-      const built: AssistantAttachment[] = [];
-      for (const item of items.slice(0, ASSISTANT_MAX_ATTACHMENTS)) {
+      const sliced = items.slice(0, ASSISTANT_MAX_ATTACHMENTS);
+      const decodedEntries: Array<{ file: File; path?: string }> = [];
+      const pathOnlyItems: ClipboardAttachmentNative[] = [];
+      for (const item of sliced) {
         if (item.base64) {
-          const decodedFiles = clipboardAttachmentsToFiles([item]);
-          if (decodedFiles.length > 0) {
-            const att = await createAttachmentFromBrowserFile(decodedFiles[0]!);
-            built.push(item.path ? { ...att, path: item.path } : att);
+          const decoded = clipboardAttachmentsToFiles([item]);
+          if (decoded.length > 0) {
+            decodedEntries.push({ file: decoded[0]!, ...(item.path ? { path: item.path } : {}) });
             continue;
           }
+        }
+        if (item.path) {
+          pathOnlyItems.push(item);
+        }
+      }
+
+      const built: AssistantAttachment[] = [];
+      let notice: string | undefined;
+      if (decodedEntries.length > 0) {
+        const prepared = await prepareAssistantBrowserFiles(
+          attachmentsRef.current,
+          decodedEntries.map((entry) => entry.file),
+        );
+        notice = prepared.notice;
+        const pathByFile = new Map<File, string>();
+        for (const entry of decodedEntries) {
+          if (entry.path) pathByFile.set(entry.file, entry.path);
+        }
+        for (const att of prepared.added) {
+          const nativePath = att.file ? pathByFile.get(att.file) : undefined;
+          built.push(nativePath ? { ...att, path: nativePath } : att);
+        }
+      }
+
+      for (const item of pathOnlyItems) {
+        if (attachmentsRef.current.length + built.length >= ASSISTANT_MAX_ATTACHMENTS) {
+          notice = notice ?? `单次最多附带 ${ASSISTANT_MAX_ATTACHMENTS} 个项目`;
+          break;
         }
         if (item.path) {
           built.push(createAttachmentFromOsPath(item.path, item.isDir));
         }
       }
+
       if (
         !mountedRef.current ||
         settingsStore.get().server !== startServer ||
@@ -1036,11 +1066,12 @@ export function AssistantView({
         revokeAttachmentPreviews(built);
         return;
       }
+      if (notice) toast(notice, built.length === 0);
       if (built.length > 0) {
         addAttachments(built, focusSnap);
       }
     },
-    [addAttachments],
+    [addAttachments, toast],
   );
 
   const insertClipboardFallbackText = useCallback(
@@ -2897,7 +2928,8 @@ const AssistantBubble = memo(function AssistantBubble({
       width: att.width,
       height: att.height,
       src: getCachedAssistantAttachmentUrl(att, server) ?? undefined,
-      loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken()),
+      loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
+      onEvictSrc: () => evictAssistantAttachmentBlobUrl(att, server),
     }));
   }, [item.attachments, server]);
 

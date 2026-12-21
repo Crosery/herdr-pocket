@@ -107,6 +107,7 @@ import {
   MOBILE_ASSISTANT_MAX_IMAGES,
   addAssistantPictures,
   buildMobileAssistantImageSubmission,
+  evictMobileAssistantAttachmentUri,
   getCachedMobileAssistantAttachmentUri,
   loadMobileAssistantAttachmentUri,
   toMobileAssistantLightboxItems,
@@ -2624,25 +2625,95 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
     }
     return initial;
   });
+  const [failedIds, setFailedIds] = useState<Record<string, true>>({});
+  const [retryNonce, setRetryNonce] = useState(0);
   const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const resolvedRef = useRef(resolvedMap);
+  resolvedRef.current = resolvedMap;
+  const failedRef = useRef(failedIds);
+  failedRef.current = failedIds;
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setResolvedMap(() => {
+      const initial: Record<string, string> = {};
+      for (const att of imageAtts) {
+        const cached = getCachedMobileAssistantAttachmentUri(att, server);
+        if (cached) initial[att.id] = cached;
+      }
+      return initial;
+    });
+    setFailedIds({});
+    inFlightIdsRef.current.clear();
+  }, [server]);
 
   useEffect(() => {
     let alive = true;
-    const missing = imageAtts.filter((att) => !resolvedMap[att.id] && !att.previewUrl && Boolean(att.url));
-    if (missing.length === 0) return;
-    void loadToken().then(async (token) => {
-      for (const att of missing) {
-        if (!alive) return;
-        const uri = await loadMobileAssistantAttachmentUri(att, server, token);
-        if (alive && uri) {
-          setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+    const pending = imageAtts.filter(
+      (att) =>
+        !att.previewUrl &&
+        Boolean(att.url) &&
+        !resolvedRef.current[att.id] &&
+        !failedRef.current[att.id] &&
+        !inFlightIdsRef.current.has(att.id),
+    );
+    if (pending.length === 0) return;
+    for (const att of pending) inFlightIdsRef.current.add(att.id);
+    void loadToken()
+      .then(async (token) => {
+        for (const att of pending) {
+          if (!alive) break;
+          const uri = await loadMobileAssistantAttachmentUri(att, server, token);
+          inFlightIdsRef.current.delete(att.id);
+          if (!alive) break;
+          if (uri) {
+            setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+            setFailedIds((prev) => {
+              if (!prev[att.id]) return prev;
+              const next = { ...prev };
+              delete next[att.id];
+              return next;
+            });
+          } else {
+            setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+          }
         }
-      }
-    });
+      })
+      .catch(() => {
+        for (const att of pending) inFlightIdsRef.current.delete(att.id);
+        if (!alive) return;
+        setFailedIds((prev) => {
+          const next = { ...prev };
+          for (const att of pending) next[att.id] = true;
+          return next;
+        });
+      });
     return () => {
       alive = false;
+      for (const att of pending) inFlightIdsRef.current.delete(att.id);
     };
-  }, [imageAtts, resolvedMap, server]);
+  }, [imageAtts, retryNonce, server]);
+
+  const retryAttachment = useCallback(
+    (att: AssistantItemAttachment) => {
+      evictMobileAssistantAttachmentUri(att, server);
+      inFlightIdsRef.current.delete(att.id);
+      setResolvedMap((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setFailedIds((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setRetryNonce((n) => n + 1);
+    },
+    [server],
+  );
 
   const lightboxItems = useMemo<MobileLightboxItem[]>(
     () => toMobileAssistantLightboxItems(imageAtts, resolvedMap),
@@ -2663,6 +2734,10 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
         ? MOBILE_BUBBLE_PAIR_IMG_HEIGHT
         : MOBILE_BUBBLE_GRID_IMG_SIZE;
 
+  const activeAtt = openIndex !== null ? imageAtts[openIndex] : undefined;
+  const activeUri = activeAtt ? (resolvedMap[activeAtt.id] ?? activeAtt.previewUrl) : undefined;
+  const activeFailed = activeAtt ? Boolean(failedIds[activeAtt.id]) : false;
+
   return (
     <>
       <View
@@ -2676,12 +2751,19 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
       >
         {imageAtts.map((att, idx) => {
           const uri = resolvedMap[att.id] ?? att.previewUrl;
+          const isFailed = Boolean(failedIds[att.id]);
           return (
             <Pressable
               key={att.id}
               accessibilityRole="button"
-              accessibilityLabel={`查看图片 ${att.name}`}
-              onPress={() => setOpenIndex(idx)}
+              accessibilityLabel={isFailed ? `重新加载图片 ${att.name}` : `查看图片 ${att.name}`}
+              onPress={() => {
+                if (isFailed) {
+                  retryAttachment(att);
+                  return;
+                }
+                setOpenIndex(idx);
+              }}
               style={({ pressed }) => ({
                 width: tileWidth,
                 height: tileHeight,
@@ -2693,10 +2775,35 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
                 alignItems: "center",
                 justifyContent: "center",
                 opacity: pressed ? 0.84 : 1,
+                paddingHorizontal: isFailed ? 6 : 0,
               })}
             >
-              {uri ? (
-                <Image source={{ uri }} resizeMode="cover" style={{ width: "100%", height: "100%" }} />
+              {uri && !isFailed ? (
+                <Image
+                  source={{ uri }}
+                  resizeMode="cover"
+                  style={{ width: "100%", height: "100%" }}
+                  onError={() => {
+                    evictMobileAssistantAttachmentUri(att, server);
+                    setResolvedMap((prev) => {
+                      if (!prev[att.id]) return prev;
+                      const next = { ...prev };
+                      delete next[att.id];
+                      return next;
+                    });
+                    setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+                  }}
+                />
+              ) : isFailed ? (
+                <View style={{ alignItems: "center", justifyContent: "center", gap: 4 }}>
+                  <MaterialCommunityIcons name="image-broken-variant" size={20} color={p.muted} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: p.muted, fontFamily: fonts.bodySemi }}
+                  >
+                    点击重试
+                  </Text>
+                </View>
               ) : (
                 <ActivityIndicator size="small" color={p.muted} />
               )}
@@ -2709,6 +2816,9 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
         items={lightboxItems}
         index={openIndex ?? 0}
         onIndexChange={setOpenIndex}
+        loadingItem={Boolean(activeAtt && !activeUri && !activeFailed)}
+        loadingLabel="正在加载图片…"
+        errorText={activeFailed ? "图片加载失败，关闭后可点击缩略图重试" : null}
         onClose={() => setOpenIndex(null)}
       />
     </>

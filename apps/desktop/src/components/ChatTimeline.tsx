@@ -404,85 +404,104 @@ export interface InlineDirectImageItem {
   src?: string;
   /** Optional async loader for authenticated Relay attachment blobs. */
   loadSrc?: () => Promise<string | null>;
+  /** Optional cache eviction hook invoked when a cached blob URL fails to decode so retry fetches fresh bytes. */
+  onEvictSrc?: () => void;
 }
 
 const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
   item,
-  resolvedSrc,
+  effectiveSrc,
   onResolved,
+  onInvalidated,
   onOpen,
   showNamePill = false,
 }: {
   item: InlineDirectImageItem;
-  resolvedSrc?: string;
+  effectiveSrc?: string;
   onResolved: (id: string, src: string) => void;
+  onInvalidated: (id: string, failedSrc: string) => void;
   onOpen: (id: string) => void;
   showNamePill?: boolean;
 }) {
-  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">(
-    resolvedSrc || item.src ? "ready" : "idle",
-  );
+  const [loading, setLoading] = useState(false);
+  const [hasError, setHasError] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
-  const src = resolvedSrc ?? item.src ?? null;
+  const src = effectiveSrc ?? null;
 
   useEffect(() => {
     if (src) {
-      setStatus("ready");
+      setLoading(false);
+      setHasError(false);
       return;
     }
-    if (!item.loadSrc) return;
+    if (hasError) {
+      setLoading(false);
+      return;
+    }
+    if (!item.loadSrc) {
+      setHasError(true);
+      return;
+    }
     let alive = true;
-    setStatus("loading");
+    setLoading(true);
     void item
       .loadSrc()
       .then((loaded) => {
         if (!alive) return;
+        setLoading(false);
         if (loaded) {
           onResolved(item.id, loaded);
-          setStatus("ready");
         } else {
-          setStatus("error");
+          setHasError(true);
         }
       })
       .catch(() => {
-        if (alive) setStatus("error");
+        if (alive) {
+          setLoading(false);
+          setHasError(true);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [item, onResolved, retryNonce, src]);
+  }, [hasError, item, onResolved, retryNonce, src]);
 
   return (
     <button
       type="button"
-      className={`chat-img-card${status === "loading" || (!src && status !== "error") ? " loading" : ""}${status === "error" ? " is-retry" : ""}`}
-      title={status === "error" ? `加载失败，点击重试 ${item.name}` : `查看图片 ${item.name}`}
-      aria-label={`查看图片 ${item.name}`}
+      className={`chat-img-card${loading || (!src && !hasError) ? " loading" : ""}${hasError ? " is-retry" : ""}`}
+      title={hasError ? `加载失败，点击重试 ${item.name}` : `查看图片 ${item.name}`}
+      aria-label={hasError ? `重新加载图片 ${item.name}` : `查看图片 ${item.name}`}
       onClick={() => {
-        if (status === "error" && !src) {
-          setStatus("idle");
+        if (hasError) {
+          item.onEvictSrc?.();
+          setHasError(false);
           setRetryNonce((n) => n + 1);
           return;
         }
+        if (!src) return;
         onOpen(item.id);
       }}
     >
-      {src ? (
+      {src && !hasError ? (
         <img
           src={src}
           alt={item.name}
           loading="lazy"
           decoding="async"
           {...{ [OPTIONAL_IMAGE_ATTR]: "" }}
-          onError={() => setStatus("error")}
+          onError={() => {
+            onInvalidated(item.id, src);
+            setHasError(true);
+          }}
         />
       ) : (
         <span className="chat-img-skel">
           <ImageIcon size={16} />
-          <span className="truncate">{status === "error" ? `重试预览 · ${item.name}` : item.name}</span>
+          <span className="truncate">{hasError ? `重试预览 · ${item.name}` : item.name}</span>
         </span>
       )}
-      {showNamePill && src ? (
+      {showNamePill && src && !hasError ? (
         <span className="chat-img-name-pill truncate" aria-hidden="true">
           {item.name}
         </span>
@@ -512,8 +531,15 @@ export function InlineImageStrip({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [resolvedDirectMap, setResolvedDirectMap] = useState<Record<string, string>>({});
+  const [invalidatedDirectMap, setInvalidatedDirectMap] = useState<Record<string, string>>({});
   const [openDirectId, setOpenDirectId] = useState<string | null>(null);
   const handleDirectResolved = useCallback((id: string, src: string) => {
+    setInvalidatedDirectMap((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setResolvedDirectMap((prev) => (prev[id] === src ? prev : { ...prev, [id]: src }));
   }, []);
 
@@ -550,15 +576,40 @@ export function InlineImageStrip({
     };
   }, [directItems, expanded]);
 
+  const handleDirectInvalidated = useCallback(
+    (id: string, failedSrc: string) => {
+      const target = directSlice.items.find((it) => it.id === id);
+      target?.onEvictSrc?.();
+      setResolvedDirectMap((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setInvalidatedDirectMap((prev) => (prev[id] === failedSrc ? prev : { ...prev, [id]: failedSrc }));
+    },
+    [directSlice.items],
+  );
+
+  const effectiveDirectSrcOf = useCallback(
+    (item: InlineDirectImageItem): string | undefined => {
+      const candidate = resolvedDirectMap[item.id] ?? item.src;
+      if (!candidate) return undefined;
+      if (invalidatedDirectMap[item.id] === candidate) return undefined;
+      return candidate;
+    },
+    [invalidatedDirectMap, resolvedDirectMap],
+  );
+
   const directLightboxItems = useMemo<LightboxItem[]>(() => {
     if (!hasDirect) return [];
     return directSlice.items.map((item) => ({
       id: item.id,
       name: item.name,
       sizeLabel: item.size ? formatDropBytes(item.size) || undefined : undefined,
-      imageSrc: resolvedDirectMap[item.id] ?? item.src,
+      imageSrc: effectiveDirectSrcOf(item),
     }));
-  }, [directSlice.items, hasDirect, resolvedDirectMap]);
+  }, [directSlice.items, effectiveDirectSrcOf, hasDirect]);
 
   const openDirectIndex = openDirectId
     ? directSlice.items.findIndex((item) => item.id === openDirectId)
@@ -567,7 +618,7 @@ export function InlineImageStrip({
   useEffect(() => {
     if (!hasDirect || openDirectIndex < 0) return;
     const active = directSlice.items[openDirectIndex];
-    if (!active || resolvedDirectMap[active.id] || active.src || !active.loadSrc) return;
+    if (!active || effectiveDirectSrcOf(active) || !active.loadSrc) return;
     let alive = true;
     void active
       .loadSrc()
@@ -578,7 +629,7 @@ export function InlineImageStrip({
     return () => {
       alive = false;
     };
-  }, [directSlice.items, handleDirectResolved, hasDirect, openDirectIndex, resolvedDirectMap]);
+  }, [directSlice.items, effectiveDirectSrcOf, handleDirectResolved, hasDirect, openDirectIndex]);
 
   const { uniqueTargets, visibleTargets, hiddenCount, layoutMode, canCollapse } = useMemo(
     () => prepareInlineImageStripTargets(targets, expanded),
@@ -602,8 +653,9 @@ export function InlineImageStrip({
             <DirectInlineImageThumb
               key={item.id}
               item={item}
-              resolvedSrc={resolvedDirectMap[item.id] ?? item.src}
+              effectiveSrc={effectiveDirectSrcOf(item)}
               onResolved={handleDirectResolved}
+              onInvalidated={handleDirectInvalidated}
               onOpen={(id) => setOpenDirectId(id)}
               showNamePill={directSlice.layoutMode === "gallery"}
             />

@@ -398,6 +398,40 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM assistant_attachments WHERE id = ?").run(id).changes) > 0;
   }
 
+  listAssistantAttachments(): AssistantAttachmentRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, kind, name, mime, size, width, height, storage_key, created_at
+         FROM assistant_attachments ORDER BY created_at ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      kind: string;
+      name: string;
+      mime: string;
+      size: number;
+      width: number | null;
+      height: number | null;
+      storage_key: string;
+      created_at: number;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.kind === "file" ? "file" : "image",
+      name: row.name,
+      mime: row.mime,
+      size: row.size,
+      ...(typeof row.width === "number" ? { width: row.width } : {}),
+      ...(typeof row.height === "number" ? { height: row.height } : {}),
+      storageKey: row.storage_key,
+      createdAt: row.created_at,
+    }));
+  }
+
+  clearAssistantAttachments(): number {
+    return Number(this.db.prepare("DELETE FROM assistant_attachments").run().changes);
+  }
+
   close(): void {
     this.db.close();
   }

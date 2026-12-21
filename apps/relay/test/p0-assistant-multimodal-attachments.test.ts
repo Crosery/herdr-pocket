@@ -38,7 +38,10 @@ import {
   sniffRasterImageDimensions,
   sniffVerifiedRasterMime,
 } from "../src/assistant/attachments.ts";
-import { buildStructuredHandoffPacket } from "../src/assistant/contextHandoff.ts";
+import {
+  buildStructuredHandoffPacket,
+  evaluateProactiveHandoffUsage,
+} from "../src/assistant/contextHandoff.ts";
 import { makeLlm, type ContentBlock, type Llm, type LlmRequest, type LlmResult } from "../src/assistant/llm.ts";
 import { Relay } from "../src/server.ts";
 import { Store } from "../src/store.ts";
@@ -666,6 +669,288 @@ describe("P0 Relay Personal Assistant Real Multimodal Attachments & Security", (
       );
     } finally {
       await relay?.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
+    }
+  });
+
+  test("P1-1: 1.2 MiB real PNG on Turn 1 & Turn 2 triggers 0 false proactive handoffs and preserves warm stateful ACP session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-relay-p1-1-handoff-"));
+    const dbPath = join(dir, "relay.db");
+    const store = new Store(dbPath);
+    const attachments = new AssistantAttachmentStore({ store, dbPath });
+
+    // Build a valid 1.2 MiB PNG (>864 KiB raw, >1.5 MiB base64) that passes magic-byte validation
+    const LARGE_SCREENSHOT_BYTES = 1_228_800;
+    const largePng = Buffer.concat([
+      VALID_PNG_BYTES,
+      Buffer.alloc(LARGE_SCREENSHOT_BYTES - VALID_PNG_BYTES.length, 0x33),
+    ]);
+    const largePngB64 = largePng.toString("base64");
+
+    // 1. Direct unit check on evaluateProactiveHandoffUsage
+    const turn1Decision = evaluateProactiveHandoffUsage([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "请看第一张大截图" },
+          { type: "image", mimeType: "image/png", data: largePngB64 },
+        ],
+      },
+    ]);
+    assert.equal(turn1Decision.shouldTrigger, false, "Turn 1 fresh 1.2 MiB image must NEVER trigger proactive handoff");
+
+    const turn2Decision = evaluateProactiveHandoffUsage([
+      { role: "user", content: "第一轮短问题" },
+      { role: "assistant", content: "第一轮短回复" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "第二轮再看这张大截图" },
+          { type: "image", mimeType: "image/png", data: largePngB64 },
+        ],
+      },
+    ]);
+    assert.equal(turn2Decision.shouldTrigger, false, "Turn 2 fresh 1.2 MiB image after short Q&A must NEVER trigger proactive handoff");
+
+    // Heavy historical screenshots + fresh 1.2 MiB image MUST still trigger proactive handoff
+    const heavyHistoryMsgs = [];
+    for (let i = 0; i < 20; i += 1) {
+      heavyHistoryMsgs.push({
+        role: "user" as const,
+        content: [
+          { type: "text" as const, text: `历史截图 ${i + 1}` },
+          { type: "image" as const, mimeType: "image/jpeg", data: "A".repeat(48_000) },
+        ],
+      });
+      heavyHistoryMsgs.push({ role: "assistant" as const, content: `已看历史截图 ${i + 1}` });
+    }
+    heavyHistoryMsgs.push({
+      role: "user" as const,
+      content: [
+        { type: "text" as const, text: "现在看这张新大截图" },
+        { type: "image" as const, mimeType: "image/png", data: largePngB64 },
+      ],
+    });
+    const heavyDecision = evaluateProactiveHandoffUsage(heavyHistoryMsgs);
+    assert.equal(heavyDecision.shouldTrigger, true, "Genuine heavy historical screenshot bloat must still trigger handoff");
+    assert.equal(heavyDecision.compactableImages, 20);
+
+    // 2. End-to-end Assistant in stateful ACP mode across Turn 1 and Turn 2 with 1.2 MiB PNGs
+    const hostDevice: Device = {
+      id: "host-acp-warm",
+      name: "Warm Mac",
+      kind: "host",
+      platform: "darwin",
+      online: true,
+      createdAt: 1,
+      lastSeenAt: Date.now(),
+    };
+    const acpCalls: Array<{ forceNewSession?: boolean; imageCount: number; prompt: string }> = [];
+    const handoffLogs: string[] = [];
+
+    const asst = new Assistant({
+      store,
+      attachments,
+      executionMode: "acp",
+      acp: { harness: "omp", deviceId: hostDevice.id, model: "gemini-4-hydrogen", fallbackToModel: false },
+      host: {
+        devices: () => [hostDevice],
+        agents: () => [],
+        toViewers: () => {},
+        log: () => {},
+        event: (ev) => {
+          if (ev.kind === "assistant.context_handoff") handoffLogs.push(ev.msg);
+        },
+        call: async <M extends RpcMethod>(
+          _deviceId: string,
+          method: M,
+          params: RpcParams<M>,
+        ): Promise<RpcResult<M>> => {
+          if (method === "acp.prompt") {
+            const p = params as RpcParams<"acp.prompt">;
+            acpCalls.push({
+              forceNewSession: p.forceNewSession,
+              imageCount: p.images?.length ?? 0,
+              prompt: p.prompt,
+            });
+            return {
+              ok: true,
+              text: `第 ${acpCalls.length} 轮已看清 1.2MB 大图`,
+              usedHarness: "omp",
+              usedModel: "gemini-4-hydrogen",
+              steps: [],
+            } as RpcResult<M>;
+          }
+          throw new Error(`unexpected rpc ${method}`);
+        },
+      },
+    });
+
+    try {
+      const saved1 = attachments.saveImageBatch([{ name: "big-turn1.png", mime: "image/png", data: largePngB64 }]);
+      asst.say("第一轮请看这张大图", { id: "v1", name: "Desktop" }, undefined, saved1);
+      await waitFor(() =>
+        asst.state().items.find((it) => it.role === "assistant" && it.text.includes("第 1 轮已看清")),
+      );
+
+      const saved2 = attachments.saveImageBatch([{ name: "big-turn2.png", mime: "image/png", data: largePngB64 }]);
+      asst.say("第二轮再看这张大图", { id: "v1", name: "Desktop" }, undefined, saved2);
+      await waitFor(() =>
+        asst.state().items.find((it) => it.role === "assistant" && it.text.includes("第 2 轮已看清")),
+      );
+
+      assert.equal(acpCalls.length, 2);
+      assert.equal(acpCalls[0]!.forceNewSession, undefined, "Turn 1 must NOT force-reset ACP session");
+      assert.equal(acpCalls[0]!.imageCount, 1);
+      assert.equal(acpCalls[1]!.forceNewSession, undefined, "Turn 2 must preserve warm ACP session");
+      assert.equal(acpCalls[1]!.imageCount, 1);
+      assert.deepEqual(handoffLogs, [], "0 proactive context handoffs should fire on fresh Turn 1/2 screenshots");
+      for (const item of asst.state().items) {
+        const hasHandoffTrace = item.traceSteps?.some((s) => s.title.includes("已自动交接")) ?? false;
+        assert.equal(hasHandoffTrace, false, "No fake handoff trace step may appear on fresh screenshot turns");
+      }
+    } finally {
+      asst.close();
+      attachments.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
+    }
+  });
+
+  test("P1-2 + P2-1: DELETE /v1/assistant/thread & rolling >400 item prune delete disk files and SQLite rows, and TOCTOU missing disk file returns 404 (never 500)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-relay-p1-2-cleanup-"));
+    const dbPath = join(dir, "relay.db");
+    const attDir = join(dir, "assistant-attachments");
+
+    let relay: Relay | undefined;
+    try {
+      relay = new Relay({
+        dbPath,
+        assistantAttachmentsDir: attDir,
+        adminToken: "admin-secret",
+        llm: async () => makeTextReply("收到图片"),
+      });
+      const port = await relay.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const viewer = relay.store.createDevice({ name: "Cleanup Viewer", kind: "viewer", platform: "macos" });
+
+      // Upload 2 screenshots
+      const uploadRes = await fetch(`${base}/v1/assistant/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${viewer.token}` },
+        body: JSON.stringify({
+          text: "隐私截图",
+          images: [
+            { name: "secret-1.png", mime: "image/png", data: VALID_PNG_BYTES.toString("base64") },
+            { name: "secret-2.jpg", mime: "image/jpeg", data: VALID_JPEG_BYTES.toString("base64") },
+          ],
+        }),
+      });
+      assert.equal(uploadRes.status, 200);
+      const uploaded = (await uploadRes.json()) as { item: AssistantItem };
+      const [att1, att2] = uploaded.item.attachments!;
+      assert.ok(att1 && att2);
+      await waitFor(() => relay!.assistant.state().items.find((it) => it.role === "assistant"));
+
+      assert.equal(readdirSync(attDir).length, 2);
+      assert.equal(relay.store.listAssistantAttachments().length, 2);
+
+      // P2-1 TOCTOU check: delete one file from disk while DB row still exists -> must return 404, NEVER 500
+      const rec1 = relay.store.getAssistantAttachment(att1.id)!;
+      rmSync(join(attDir, rec1.storageKey), { force: true });
+      const toctouRes = await fetch(`${base}${att1.url}`, {
+        headers: { authorization: `Bearer ${viewer.token}` },
+      });
+      assert.equal(toctouRes.status, 404, "Missing disk file with stale DB row must return 404 cleanly");
+
+      // Second attachment is still downloadable before clear
+      const beforeClearRes = await fetch(`${base}${att2.url}`, {
+        headers: { authorization: `Bearer ${viewer.token}` },
+      });
+      assert.equal(beforeClearRes.status, 200);
+
+      // P1-2 Thread clear: DELETE /v1/assistant/thread must wipe ALL disk files & DB rows -> 404 on download
+      const delRes = await fetch(`${base}/v1/assistant/thread`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${viewer.token}` },
+      });
+      assert.equal(delRes.status, 200);
+      assert.deepEqual(readdirSync(attDir), [], "DELETE /v1/assistant/thread must leave 0 files on disk");
+      assert.deepEqual(relay.store.listAssistantAttachments(), [], "DELETE /v1/assistant/thread must leave 0 SQLite attachment rows");
+
+      const afterClearRes = await fetch(`${base}${att2.url}`, {
+        headers: { authorization: `Bearer ${viewer.token}` },
+      });
+      assert.equal(afterClearRes.status, 404, "Cleared attachment must return 404 after DELETE /v1/assistant/thread");
+    } finally {
+      await relay?.close();
+    }
+
+    // P1-2 Rolling >400 item prune check: oldest evicted attachment deleted from disk & DB while fresh attachment survives
+    const pruneDir = mkdtempSync(join(tmpdir(), "hp-relay-p1-2-prune-"));
+    const pruneDbPath = join(pruneDir, "relay.db");
+    const pruneStore = new Store(pruneDbPath);
+    const pruneAtts = new AssistantAttachmentStore({ store: pruneStore, dbPath: pruneDbPath });
+    try {
+      const [oldAtt] = pruneAtts.saveImageBatch([
+        { name: "oldest.png", mime: "image/png", data: VALID_PNG_BYTES.toString("base64") },
+      ]);
+      assert.ok(oldAtt);
+
+      // Seed 400 items so item #0 holds `oldAtt` and items #1..399 are text items
+      let ts = 1_000_000;
+      pruneStore.putAssistantItem("item-0-old-att", ts++, {
+        id: "item-0-old-att",
+        ts: ts - 1,
+        role: "user",
+        text: "最老的图片消息",
+        via: "text",
+        attachments: [oldAtt],
+      });
+      for (let i = 1; i < 400; i += 1) {
+        pruneStore.putAssistantItem(`item-${i}`, ts++, {
+          id: `item-${i}`,
+          ts: ts - 1,
+          role: i % 2 === 0 ? "user" : "assistant",
+          text: `消息 ${i}`,
+          via: "text",
+        });
+      }
+
+      const asst = new Assistant({
+        store: pruneStore,
+        attachments: pruneAtts,
+        llm: async () => makeTextReply("新回复"),
+        host: {
+          devices: () => [],
+          agents: () => [],
+          toViewers: () => {},
+          log: () => {},
+          call: async () => ({}) as never,
+        },
+        now: () => (ts += 1_000),
+      });
+      try {
+        const [freshAtt] = pruneAtts.saveImageBatch([
+          { name: "newest.jpg", mime: "image/jpeg", data: VALID_JPEG_BYTES.toString("base64") },
+        ]);
+        assert.ok(freshAtt);
+        // Pushing the 401st item triggers MAX_ITEMS=400 rolling prune -> evicts item-0-old-att
+        asst.say("触发滚动淘汰", { id: "v1", name: "Desktop" }, undefined, [freshAtt]);
+        await waitFor(() => asst.state().items.find((it) => it.role === "assistant" && it.text.includes("新回复")));
+
+        assert.equal(pruneStore.getAssistantAttachment(oldAtt.id), null, "Evicted item's attachment row must be pruned");
+        assert.equal(pruneAtts.readForDownload(oldAtt.id), null, "Evicted item's disk file must be deleted");
+        assert.ok(pruneStore.getAssistantAttachment(freshAtt.id), "Live item's attachment row must be preserved");
+        assert.ok(pruneAtts.readForDownload(freshAtt.id), "Live item's disk file must remain readable");
+        assert.equal(readdirSync(pruneAtts.directory).length, 1, "Only the 1 live attachment file should remain on disk");
+      } finally {
+        asst.close();
+      }
+    } finally {
+      pruneAtts.close();
+      pruneStore.close();
+      rmSync(pruneDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
       rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
     }
   });
