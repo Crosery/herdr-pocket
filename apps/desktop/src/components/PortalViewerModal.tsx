@@ -22,15 +22,18 @@ import {
   Globe,
   Hand,
   Keyboard,
+  Lock,
   Maximize2,
   Minimize2,
   Monitor,
   MousePointer,
   MousePointerClick,
   OctagonX,
+  Pencil,
   Play,
   RefreshCw,
   RotateCw,
+  Save,
   ShieldAlert,
   Smartphone,
   Trash2,
@@ -39,7 +42,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { Agent, BrowserSpaceOwnership, FileEntry, PortalInputAction, PortalItem, RemoteWindowInfo } from "@herdr-pocket/protocol";
-import { FileViewer } from "../views/WorkbenchView";
+import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClipboard } from "../lib/bridge";
 import { useLocalHostDeviceId } from "../lib/fonts";
@@ -287,6 +290,12 @@ export function PortalViewerModal({
     if (!open) return;
     return subscribeSecondTick(() => setTransportTick((n) => n + 1));
   }, [open]);
+  const [fileHead, setFileHead] = useState<FileViewerHeadState | null>(null);
+  const portalPlatform = detectPlatform();
+  useEffect(() => {
+    setFileHead(null);
+  }, [item?.hostId, item?.id, item?.targetPath]);
+
   const isRemoteHost = !isTauri() || !localHostId || (item ? item.hostId !== localHostId : hostId !== localHostId);
   const canOpenUrlLocally = Boolean(item?.url && (!isRemoteHost || !isLoopbackPortalUrl(item.url)));
   const isMacDesktop = isTauri() && detectPlatform() === "macos";
@@ -1554,6 +1563,92 @@ export function PortalViewerModal({
                 </span>
               )}
               <span className="mono truncate grow">{item.targetPath || item.title}</span>
+              {fileHead?.editing && fileHead.dirty ? (
+                <span className="file-head-dirty-pill">
+                  <span className="file-head-dirty-dot" aria-hidden="true" />
+                  <span>未保存</span>
+                </span>
+              ) : null}
+              {(fileHead?.canPreview || fileHead?.isMd) ? (
+                <div className="v3-mode-switch" role="group" aria-label="视图">
+                  <button
+                    type="button"
+                    className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && fileHead.preview ? " on" : ""}`}
+                    aria-pressed={!fileHead.editing && fileHead.preview}
+                    onClick={() => fileHead.setPreview(true)}
+                  >
+                    {fileHead.previewLabel || "预览"}
+                  </button>
+                  {!fileHead.canEdit || !fileHead.startEdit ? (
+                    <button
+                      type="button"
+                      className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && !fileHead.preview ? " on" : ""}`}
+                      aria-pressed={!fileHead.editing && !fileHead.preview}
+                      onClick={() => fileHead.setPreview(false)}
+                    >
+                      源码
+                    </button>
+                  ) : null}
+                  {fileHead.canEdit && fileHead.startEdit ? (
+                    <button
+                      type="button"
+                      className={`v3-mode-btn v3-pane-mode-text${fileHead.editing ? " on" : ""}`}
+                      aria-pressed={Boolean(fileHead.editing)}
+                      onClick={() => {
+                        if (!fileHead.editing) fileHead.startEdit?.();
+                      }}
+                    >
+                      编辑
+                    </button>
+                  ) : null}
+                </div>
+              ) : fileHead?.canEdit && !fileHead.editing && fileHead.startEdit ? (
+                <button
+                  type="button"
+                  className="file-head-btn soft"
+                  title="在线编辑该文件"
+                  onClick={() => fileHead.startEdit?.()}
+                >
+                  <Pencil size={12} />
+                  <span>编辑</span>
+                </button>
+              ) : null}
+              {fileHead?.readOnlyReason ? (
+                <button
+                  type="button"
+                  className="file-head-readonly-pill"
+                  data-testid="file-readonly-badge"
+                  title={`只读：${fileHead.readOnlyReason}`}
+                  aria-label={`只读：${fileHead.readOnlyReason}`}
+                  onClick={() => toast(`只读：${fileHead.readOnlyReason}`)}
+                >
+                  <Lock size={11} aria-hidden="true" />
+                  <span>只读</span>
+                </button>
+              ) : null}
+              {fileHead?.editing ? (
+                <>
+                  <button
+                    type="button"
+                    className="file-head-btn"
+                    disabled={Boolean(fileHead.saving)}
+                    onClick={() => fileHead.cancelEdit?.()}
+                  >
+                    <X size={12} />
+                    <span>{fileHead.dirty ? "放弃修改" : "退出编辑"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="file-head-btn primary"
+                    disabled={Boolean(fileHead.saving) || !fileHead.dirty}
+                    title={`保存（${portalPlatform === "macos" ? "⌘S" : "Ctrl+S"}）`}
+                    onClick={() => void fileHead.saveEdit?.()}
+                  >
+                    <Save size={12} />
+                    <span>{fileHead.saving ? "保存中…" : "保存"}</span>
+                  </button>
+                </>
+              ) : null}
               {agent && item.targetPath ? (
                 <PocketButton
                   size="sm"
@@ -1600,6 +1695,7 @@ export function PortalViewerModal({
                 tab={{ path: item.targetPath || item.title, title: item.title, absPath: item.targetPath, deviceId: item.hostId }}
                 agent={agent}
                 embedded
+                onHeadState={setFileHead}
               />
             </div>
           </div>

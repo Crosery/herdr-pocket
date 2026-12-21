@@ -35,12 +35,17 @@ import {
   setMobileUiStateSyncTransport,
 } from "./uiStateSync";
 import { isMockServer, mockLink, mockApi } from "./mock";
-import { currentVersion, notifyReleaseAvailable } from "./update";
-import { loadAssistant, onAssistantFrame } from "./assistant";
+import * as updateMod from "./update";
+import * as assistantMod from "./assistant";
 import { onLinkBack } from "./assistantConfig";
 import { applog } from "./applog";
 import { DirectError, DirectLink, classifyDirectAddr, type DirectHandlers } from "./direct";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
+import {
+  FOREGROUND_RESUME_PROBE_TIMEOUT_MS,
+  mobileLinkPriority,
+  type MobileSocketReadyState,
+} from "./mobileLinkPriority";
 import {
   computeMobileBackoffMs,
   createMobileHeartbeatPolicy,
@@ -288,8 +293,13 @@ export type StreamSubscription = (() => void) & {
   /** Updates the stored stream params used when rehoming or reconnecting this subscription. */
   updateParams?: (nextParams: unknown) => void;
 };
+export interface CallOptions {
+  /** `"interactive"` bypasses background probe deferral (e.g. user-opened HostMetricsSheet). */
+  priority?: "interactive" | "background";
+}
+
 export interface Link {
-  call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown>;
+  call(to: string, method: RpcMethod, params: unknown, timeoutMs: number, opts?: CallOptions): Promise<unknown>;
   subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription;
   directEndpoint?(to: string): { addr: string; port: number } | null;
   ping(): void;
@@ -527,13 +537,21 @@ class SocketLink implements Link {
   private seq = 0;
   private reconnectAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private foregroundReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private hb: MobileHeartbeatController;
   private readCoalescer = createMobileReadCoalescer();
   private appSub: NativeEventSubscription | null = null;
+  private priorityUnsub: (() => void) | null = null;
+  private deferredProbeWaiters = new Set<(aborted: boolean) => void>();
+  private pendingDirectResume = false;
+  private wasAssistantPriority = false;
+  private wasDirectDeferred = false;
   private closed = false;
   /** Set once the relay greets this socket; a close before that may mean a rejected token. */
   private welcomed = false;
+  /** True once any inbound frame has arrived on the current socket. */
+  private hasReceivedFrame = false;
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
   private direct = new Map<string, DirectLink>();
   private lastGoodDirectAddr = new Map<string, string>();
@@ -553,9 +571,28 @@ class SocketLink implements Link {
       maxMissedPongs: 2,
       sendPing: () => this.send({ type: "ping", t: Date.now() }),
       onDead: () => {
-        applog("warn", "link", `no pong after 2 probes (${PONG_WAIT_MS / 1000}s each), reconnecting`);
+        applog("warn", "link", `liveness probe timed out, reconnecting immediately`);
         this.reconnectNow();
       },
+    });
+    this.wasAssistantPriority = mobileLinkPriority.isAssistantPriorityActive();
+    this.wasDirectDeferred = mobileLinkPriority.shouldDeferBackgroundProbe("direct");
+    this.priorityUnsub = mobileLinkPriority.subscribe((snap) => {
+      if (this.closed) return;
+      const nowAssistantPriority = snap.assistantPriorityActive;
+      const nowDirectDeferred = snap.deferringBackgroundProbes;
+      if (!this.wasAssistantPriority && nowAssistantPriority) {
+        // Yield speculative background direct/WebRTC probes immediately while assistant is active.
+        this.cancelSpeculativeDials();
+      }
+      this.wasAssistantPriority = nowAssistantPriority;
+      if (this.wasDirectDeferred && !nowDirectDeferred) {
+        if (this.pendingDirectResume && this.ws?.readyState === WebSocket.OPEN && AppState.currentState === "active") {
+          this.pendingDirectResume = false;
+          this.tryDirectAll(false);
+        }
+      }
+      this.wasDirectDeferred = nowDirectDeferred;
     });
     this.open();
     this.pingTimer = setInterval(() => {
@@ -565,20 +602,47 @@ class SocketLink implements Link {
     }, 20_000);
     this.appSub = AppState.addEventListener("change", (s: AppStateStatus) => {
       if (this.closed) return;
-      if (s !== "active") {
-        // Timers stop in the background; a pong check started now would only misfire on return.
-        this.clearPongWait();
-        for (const d of this.direct.values()) d.setSuspended(true);
-        this.cancelDials();
-        return;
+      this.clearForegroundReconnectTimer();
+      const readyState = (this.ws ? this.ws.readyState : null) as MobileSocketReadyState;
+      const action = mobileLinkPriority.onAppStateChange(s, readyState);
+      switch (action.kind) {
+        case "suspend":
+          // Timers stop in the background; a pong check started now would only misfire on return.
+          this.clearPongWait();
+          for (const d of this.direct.values()) d.setSuspended(true);
+          this.cancelDials();
+          return;
+        case "probe_fast":
+          // Back in front on an OPEN socket: probe with a tight 1.5s deadline on both welcomed
+          // Relay sessions AND pre-welcome sockets that have never received an inbound frame
+          // (catching half-open dead sockets before the user's next send hits 1006).
+          for (const d of this.direct.values()) d.setSuspended(false);
+          if (this.welcomed || !this.hasReceivedFrame) {
+            this.pendingDirectResume = true;
+            this.hb.probeFast(action.timeoutMs || FOREGROUND_RESUME_PROBE_TIMEOUT_MS);
+          } else {
+            this.ping();
+            this.tryDirectAll(true);
+          }
+          return;
+        case "reconnect_now":
+          for (const d of this.direct.values()) d.setSuspended(false);
+          this.pendingDirectResume = true;
+          this.reconnectNow();
+          return;
+        case "defer_reconnect":
+          for (const d of this.direct.values()) d.setSuspended(false);
+          this.pendingDirectResume = true;
+          this.foregroundReconnectTimer = setTimeout(() => {
+            this.foregroundReconnectTimer = null;
+            if (!this.closed && AppState.currentState === "active") {
+              this.reconnectNow();
+            }
+          }, action.delayMs);
+          return;
+        case "ignore":
+          return;
       }
-      // Back in front: the phone may be on another network now. Check the direct links and try again at once.
-      for (const d of this.direct.values()) d.setSuspended(false);
-      this.tryDirectAll(true);
-      // Android often drops the connection of an app in the background without telling it. A socket that
-      // still says open is asked at once, so a dead one is replaced in seconds, not when a call times out.
-      if (this.ws?.readyState === WebSocket.OPEN) this.ping();
-      else if (!this.ws || this.ws.readyState > WebSocket.OPEN) this.reconnectNow();
     });
   }
 
@@ -596,10 +660,19 @@ class SocketLink implements Link {
     }
   }
 
+  private clearForegroundReconnectTimer() {
+    if (this.foregroundReconnectTimer) {
+      clearTimeout(this.foregroundReconnectTimer);
+      this.foregroundReconnectTimer = null;
+    }
+  }
+
   private open() {
     if (this.closed) return;
     useLive.setState({ link: "connecting", hasSnapshot: false });
     this.welcomed = false;
+    this.hasReceivedFrame = false;
+    mobileLinkPriority.onSocketConnecting();
     // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
     let ws: WebSocket;
     try {
@@ -620,8 +693,16 @@ class SocketLink implements Link {
       applog("info", "link", "socket open");
       this.reconnectAttempt = 0;
       this.hb.reset();
-      // appVersion lets the relay / logs show the real installed version instead of "?".
-      this.send({ type: "hello", version: PROTOCOL_VERSION, platform: "mobile", appVersion: currentVersion() });
+      mobileLinkPriority.onSocketOpen();
+      // appVersion + appBuild let relay logs and device views distinguish native builds cleanly.
+      const appBuild = (updateMod as { currentBuild?: () => string | undefined }).currentBuild?.();
+      this.send({
+        type: "hello",
+        version: PROTOCOL_VERSION,
+        platform: "mobile",
+        appVersion: updateMod.currentVersion(),
+        ...(appBuild ? { appBuild } : {}),
+      });
       // Under new ids: an older relay or computer may still hold the old ones and refuse them as duplicates.
       // Streams on a direct link stay there.
       for (const s of [...this.streams.values()]) {
@@ -636,8 +717,10 @@ class SocketLink implements Link {
     };
     ws.onmessage = (ev) => {
       if (this.closed || this.ws !== ws) return;
+      this.hasReceivedFrame = true;
       this.traffic.add("relay", "rx", ev.data);
       this.hb.onInboundActivity();
+      mobileLinkPriority.onInboundActivity();
       let frame: ServerFrame;
       try {
         const parsed = JSON.parse(String(ev.data)) as unknown;
@@ -655,6 +738,8 @@ class SocketLink implements Link {
       if (this.ws !== ws) return;
       this.ws = null;
       this.clearPongWait();
+      mobileLinkPriority.onSocketClose();
+      (assistantMod as { onAssistantSocketDisconnected?: () => void }).onAssistantSocketDisconnected?.();
       this.cancelDials();
       this.failPending("offline", "连接断开了");
       if (!this.closed) {
@@ -686,6 +771,10 @@ class SocketLink implements Link {
     applog("error", "link", "this phone's token was revoked or refused");
     this.closed = true;
     this.clearPongWait();
+    this.clearForegroundReconnectTimer();
+    this.releaseDeferredProbeWaiters(true);
+    this.priorityUnsub?.();
+    this.priorityUnsub = null;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -710,10 +799,13 @@ class SocketLink implements Link {
 
   private reconnectNow() {
     if (this.closed) return;
+    this.clearForegroundReconnectTimer();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.clearPongWait();
     this.reconnectAttempt = 0;
+    mobileLinkPriority.noteReconnectDispatched();
+    (assistantMod as { onAssistantSocketDisconnected?: () => void }).onAssistantSocketDisconnected?.();
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
@@ -744,6 +836,7 @@ class SocketLink implements Link {
     switch (f.type) {
       case "welcome": {
         this.welcomed = true;
+        mobileLinkPriority.onSocketWelcome();
         const mergedTutorial =
           f.tutorialStatus !== undefined
             ? mergeMobileTutorialStatus(useSettings.getState().tutorialStatus, f.tutorialStatus)
@@ -762,10 +855,10 @@ class SocketLink implements Link {
         } else {
           void hydrateMobileServerUiStateFallback();
         }
-        notifyReleaseAvailable(f.latestRelease || f.serverVersion);
+        updateMod.notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         // Catch up on anything the assistant said, config, and settings immediately on welcome
         // regardless of the active tab, so post-update onboarding and reminders fire on launch.
-        void loadAssistant();
+        void assistantMod.loadAssistant();
         void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
         void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
@@ -789,7 +882,7 @@ class SocketLink implements Link {
         break;
       }
       case "release_update":
-        notifyReleaseAvailable(f.version);
+        updateMod.notifyReleaseAvailable(f.version);
         break;
       case "snapshot": {
         const live = useLive.getState();
@@ -886,11 +979,11 @@ class SocketLink implements Link {
       case "tea_message":
       case "tea_room_update":
       case "tea_event":
-        onAssistantFrame(f);
+        assistantMod.onAssistantFrame(f);
         break;
       default:
         // Viewers never execute rpc; unknown frames are ignored (forward compatible).
-        onAssistantFrame(f);
+        assistantMod.onAssistantFrame(f);
         break;
     }
   }
@@ -1092,6 +1185,21 @@ class SocketLink implements Link {
     for (const to of this.directTry.keys()) this.cancelDial(to);
   }
 
+  /** Cancels speculative unsubscribed background direct dials when assistant priority engages. */
+  private cancelSpeculativeDials() {
+    let cancelled = false;
+    for (const [to, attempt] of this.directTry.entries()) {
+      if (this.subscribed(to)) continue;
+      if (attempt.dial || attempt.retry) {
+        this.cancelDial(to);
+        cancelled = true;
+      }
+    }
+    if (cancelled) {
+      this.pendingDirectResume = true;
+    }
+  }
+
   private hostOffline(to: string) {
     this.cancelDial(to);
     // A newly started host may now support one of the transports.
@@ -1134,6 +1242,20 @@ class SocketLink implements Link {
   /** Keep the relay active while negotiating. Every attempt belongs to exactly one device generation. */
   private tryDirect(to: string, now: boolean) {
     if (!this.canDial(to)) return;
+    const prioritySnap = mobileLinkPriority.getSnapshot();
+    const deferForRecovery =
+      this.welcomed &&
+      (prioritySnap.recoveryPhase === "probing" || prioritySnap.recoveryPhase === "stabilizing");
+    const deferForAssistant = prioritySnap.assistantPriorityActive;
+    // Never fire direct.offer / webrtc.offer on an unproven half-open welcomed socket, or speculatively
+    // while foreground recovery / assistant streaming owns cellular bandwidth.
+    if (
+      (this.welcomed && prioritySnap.recoveryPhase === "probing") ||
+      ((deferForRecovery || deferForAssistant) && !this.subscribed(to))
+    ) {
+      this.pendingDirectResume = true;
+      return;
+    }
     const t: DirectAttempt = this.directTry.get(to) ?? { next: 0, fails: 0 };
     this.directTry.set(to, t);
     if (t.dial || t.unsupported || t.next === Infinity) return;
@@ -1220,18 +1342,81 @@ class SocketLink implements Link {
     }
   }
 
-  call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
+  private releaseDeferredProbeWaiters(aborted: boolean): void {
+    if (this.deferredProbeWaiters.size === 0) return;
+    const waiters = [...this.deferredProbeWaiters];
+    this.deferredProbeWaiters.clear();
+    for (const wake of waiters) wake(aborted);
+  }
+
+  /**
+   * Holds non-critical background probe RPCs (`host.metrics`) off the wire while foreground recovery
+   * or an active assistant turn owns the cellular link, waking as soon as priority clears or link closes.
+   */
+  private waitForBackgroundProbeSlot(method: RpcMethod, timeoutMs: number): Promise<void> {
+    if (!mobileLinkPriority.shouldDeferRpcMethod(method)) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (aborted: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        this.deferredProbeWaiters.delete(done);
+        if (aborted || this.closed) {
+          reject(new RelayError("offline", "连接已关闭"));
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        unsub();
+        this.deferredProbeWaiters.delete(done);
+        reject(new RelayError("timeout", "电脑那边没有及时回应", true));
+      }, Math.max(100, timeoutMs));
+      const unsub = mobileLinkPriority.subscribe((snap) => {
+        if (!snap.deferringBackgroundProbes) done(false);
+      });
+      this.deferredProbeWaiters.add(done);
+      if (!mobileLinkPriority.shouldDeferRpcMethod(method)) {
+        done(false);
+      }
+    });
+  }
+
+  call(to: string, method: RpcMethod, params: unknown, timeoutMs: number, opts?: CallOptions): Promise<unknown> {
     if (method === "portal.input") {
       this.syncPortalStreamConfig(to, params);
     }
-    return this.readCoalescer.run(to, method, params, () => this.callOnce(to, method, params, timeoutMs).catch((err: unknown) => {
-      if (this.closed || !isTransientRetryableRpc(method, err as { code?: string })) throw err;
-      // One fast retry after brief cellular handoff if a socket is already open or reconnecting.
-      if (this.ws?.readyState === WebSocket.OPEN || this.direct.get(to)?.open) {
-        return this.callOnce(to, method, params, timeoutMs);
+    const bypassDeferral = opts?.priority === "interactive";
+    const execCall = () => {
+      const runWithRetry = (budgetMs: number, startedAt: number) =>
+        this.callOnce(to, method, params, budgetMs).catch((err: unknown) => {
+          if (this.closed || !isTransientRetryableRpc(method, err as { code?: string })) throw err;
+          // One fast retry after brief cellular handoff if a socket is already open or reconnecting.
+          if (this.ws?.readyState === WebSocket.OPEN || this.direct.get(to)?.open) {
+            const retryRemainingMs = Math.max(100, timeoutMs - Math.max(0, Date.now() - startedAt));
+            return this.callOnce(to, method, params, retryRemainingMs);
+          }
+          throw err;
+        });
+
+      const waitStartedAt = Date.now();
+      if (bypassDeferral || !mobileLinkPriority.shouldDeferRpcMethod(method)) {
+        return runWithRetry(timeoutMs, waitStartedAt);
       }
-      throw err;
-    }));
+      return this.waitForBackgroundProbeSlot(method, timeoutMs).then(() => {
+        const elapsedMs = Math.max(0, Date.now() - waitStartedAt);
+        const remainingTimeoutMs = timeoutMs - elapsedMs;
+        if (remainingTimeoutMs <= 0) {
+          throw new RelayError("timeout", "电脑那边没有及时回应", true);
+        }
+        return runWithRetry(remainingTimeoutMs, waitStartedAt);
+      });
+    };
+    return this.readCoalescer.run(to, method, params, execCall);
   }
 
   private callOnce(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -1287,6 +1472,10 @@ class SocketLink implements Link {
   close() {
     this.closed = true;
     this.clearPongWait();
+    this.clearForegroundReconnectTimer();
+    this.releaseDeferredProbeWaiters(true);
+    this.priorityUnsub?.();
+    this.priorityUnsub = null;
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
     this.cancelDials();
@@ -1332,7 +1521,7 @@ export function startLink(server: string, token: string) {
   currentAuthToken = token;
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
   if (isMockServer(server)) {
-    void loadAssistant();
+    void assistantMod.loadAssistant();
     void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
     void import("./mockConfig")
       .then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle()))
@@ -1348,6 +1537,7 @@ export function stopLink() {
   current = null;
   currentServerUrl = null;
   currentAuthToken = null;
+  mobileLinkPriority.reset();
   resetMobileUiStateSyncSession();
   useLive.getState().reset();
 }
@@ -1443,7 +1633,13 @@ export function pingNow() {
   current?.ping();
 }
 
-export function call<M extends RpcMethod>(to: string, method: M, params: RpcParams<M>, timeoutMs = 15_000): Promise<RpcResult<M>> {
+export function call<M extends RpcMethod>(
+  to: string,
+  method: M,
+  params: RpcParams<M>,
+  timeoutMs = 15_000,
+  opts?: CallOptions,
+): Promise<RpcResult<M>> {
   if (!current) return Promise.reject(new RelayError("offline", "还没连上服务器"));
-  return current.call(to, method, params, timeoutMs) as Promise<RpcResult<M>>;
+  return current.call(to, method, params, timeoutMs, opts) as Promise<RpcResult<M>>;
 }

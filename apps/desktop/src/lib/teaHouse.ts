@@ -82,6 +82,7 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   confirmInvite: TeaPendingConfirmInvite | null;
   createGroupOpen: boolean;
   e2eeModalOpen: boolean;
+  resetConfirmOpen: boolean;
   isDemoMode: boolean;
   /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
   vaultSyncKey: string | null;
@@ -95,6 +96,7 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   ready: false,
   initializing: false,
   vaultLocked: false,
+  vaultMeta: null,
   error: null,
   identity: null,
   peers: [],
@@ -115,6 +117,7 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   confirmInvite: null,
   createGroupOpen: false,
   e2eeModalOpen: false,
+  resetConfirmOpen: false,
   isDemoMode: false,
   vaultSyncKey: null,
   latestIncomingAlert: null,
@@ -229,12 +232,13 @@ function applyEngineSnapshot(snap: TeaEngineSnapshot): void {
           ? prev.activeRoomId
           : firstRoomId;
     const validSideThread =
-      prev.sideThreadRoomId && snap.rooms.some((r) => r.id === prev.sideThreadRoomId)
+      !snap.vaultLocked && prev.sideThreadRoomId && snap.rooms.some((r) => r.id === prev.sideThreadRoomId)
         ? prev.sideThreadRoomId
         : null;
     return {
       ...prev,
       ...snap,
+      ...(snap.vaultLocked ? { sideExpanded: false } : {}),
       activeRoomId: validActive,
       sideThreadRoomId: validSideThread,
     };
@@ -276,7 +280,7 @@ export function stopTeaHouse(): void {
   teaHouseStore.set({ ...INITIAL_TEA_STATE });
 }
 
-export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
+function attachTeaHouseEngine(): TeaHouseEngine | null {
   if (assistantStore.get().settings.teaHouseEnabled !== true) {
     if (activeEngine) stopTeaHouse();
     return null;
@@ -288,9 +292,6 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   const key = `${server}::${deviceId}`;
 
   if (activeEngine && activeServerKey === key) {
-    if (!activeEngine.getSnapshot().ready && !activeEngine.getSnapshot().initializing) {
-      await activeEngine.init();
-    }
     return activeEngine;
   }
 
@@ -395,7 +396,17 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
     });
   }
 
-  await engine.init();
+  return engine;
+}
+
+export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
+  const engine = attachTeaHouseEngine();
+  if (!engine) return null;
+
+  const snap = engine.getSnapshot();
+  if (!snap.ready && !snap.initializing) {
+    await engine.init();
+  }
 
   // Check if the page was opened via a ?teaInvite=...#k=... link
   const pendingUrl = capturePendingLocationInvite();
@@ -437,8 +448,25 @@ export function isAssistantConsultMessage(text: string): boolean {
   return ASSISTANT_CONSULT_MSG_RE.test(text.trim());
 }
 
-export function resolveTeaSelfName(identity: TeaPublicIdentity | null | undefined): string {
-  return identity?.displayName?.trim() || TEA_FALLBACK_DISPLAY_NAME;
+export function resolveTeaSelfName(
+  identity: TeaPublicIdentity | null | undefined,
+  opts?: {
+    vaultLocked?: boolean;
+    hasSocialData?: boolean;
+    assistantCustomName?: string | null;
+    deviceName?: string | null;
+  },
+): string {
+  const realName = identity?.displayName?.trim();
+  if (realName && realName !== TEA_FALLBACK_DISPLAY_NAME) return realName;
+  if (opts?.vaultLocked) {
+    return opts.hasSocialData === false ? "茶话会待初始化" : "多端同步待解锁";
+  }
+  const customAsst = opts?.assistantCustomName?.trim();
+  if (customAsst) return customAsst;
+  const devName = opts?.deviceName?.trim();
+  if (devName) return devName;
+  return realName || DEMO_DEFAULT_USER_NAME;
 }
 
 export function getTotalTeaUnread(state: Pick<TeaHouseStoreState, "unreadByRoom">): number {
@@ -467,10 +495,11 @@ export function setTeaSideSubView(view: TeaSideSubView): void {
 
 export function setTeaSideExpanded(expanded: boolean): void {
   const prev = teaHouseStore.get();
-  const nextRoomId = expanded
+  const effectiveExpanded = prev.vaultLocked ? false : expanded;
+  const nextRoomId = effectiveExpanded
     ? prev.sideThreadRoomId ?? prev.activeRoomId ?? prev.rooms[0]?.id ?? null
     : null;
-  if (expanded && nextRoomId) {
+  if (effectiveExpanded && nextRoomId) {
     activeEngine?.setActiveRoom(nextRoomId);
   }
   teaHouseStore.set((cur) => {
@@ -481,7 +510,7 @@ export function setTeaSideExpanded(expanded: boolean): void {
     }
     return {
       ...cur,
-      sideExpanded: expanded,
+      sideExpanded: effectiveExpanded,
       sideThreadRoomId: nextRoomId,
       ...(nextRoomId ? { activeRoomId: nextRoomId, unreadByRoom: nextUnread } : {}),
     };
@@ -765,6 +794,53 @@ export function setTeaCreateGroupOpen(open: boolean): void {
 
 export function setTeaE2eeModalOpen(open: boolean): void {
   teaHouseStore.set((prev) => ({ ...prev, e2eeModalOpen: open }));
+}
+
+export function setTeaResetConfirmOpen(open: boolean): void {
+  teaHouseStore.set((prev) => ({ ...prev, resetConfirmOpen: open }));
+}
+
+/**
+ * Resets the account's cloud Tea House identity via `POST /v1/tea/identity/reset` (`{ confirmReset: true }`),
+ * rotates a fresh client-only 256-bit vault sync key locally, generates brand-new Ed25519 + X25519 keys,
+ * binds this device, and uploads a freshly encrypted cloud vault.
+ */
+export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
+  const engine = attachTeaHouseEngine();
+  if (!engine) throw new Error("请先在实验性功能中开启茶话会");
+  const st = settingsStore.get();
+  const server = st.server || "demo://local";
+  const demoMode = isMockServer(server);
+  // Generate candidate sync key in memory ONLY; persist & swap strictly AFTER Relay confirms reset (200 OK).
+  const freshSecret = generateTeaVaultSyncKey();
+  const identity = await engine.resetAndReinitialize({
+    newPairSecret: freshSecret,
+    onResetConfirmed: () => {
+      if (demoMode) {
+        ephemeralDemoVaultSecret = freshSecret;
+      } else {
+        try {
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem(vaultSyncKeyStorageKey(server), freshSecret);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        vaultSyncKey: freshSecret,
+        activeInvite: null,
+        confirmInvite: null,
+      }));
+    },
+  });
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    e2eeModalOpen: false,
+    resetConfirmOpen: false,
+  }));
+  return identity;
 }
 
 /**

@@ -1430,6 +1430,7 @@ pub fn run() {
             commands::pick_files,
             commands::stage_local_attachment,
             commands::local_read_file,
+            commands::local_write_file,
             commands::local_search_files,
             commands::local_search_content,
             commands::register_local_preview_token,

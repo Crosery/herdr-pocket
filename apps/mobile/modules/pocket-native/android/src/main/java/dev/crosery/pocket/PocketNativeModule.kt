@@ -137,6 +137,11 @@ class PocketNativeModule : Module() {
       Updater.installedVersion(context)
     }
 
+    /** The installed versionCode, e.g. "304601". */
+    Function("appBuild") {
+      Updater.installedBuild(context)
+    }
+
     /**
      * Downloads a release APK into the cache; progress arrives as onUpdateProgress.
      * Runs on its own thread so a long download never holds up other native calls.

@@ -84,7 +84,7 @@ import {
 } from "../lib/videoAttachments";
 import { loadToken } from "../lib/auth";
 import { friendlyError } from "../lib/session";
-import { useSettings } from "../lib/store";
+import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { Md, MdImageContext } from "./md";
@@ -140,8 +140,57 @@ function hasGitPathSegment(p: string): boolean {
     .some((seg) => seg.toLowerCase() === ".git");
 }
 
+function stripMobileFileUri(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^file:\/\//i.test(trimmed)) return trimmed;
+  let rest = trimmed.replace(/^file:\/\//i, "");
+  if (/^localhost\//i.test(rest)) rest = rest.slice("localhost".length);
+  try {
+    rest = decodeURIComponent(rest);
+  } catch {
+    // Keep original string if malformed percent-encoding.
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(rest)) return rest.slice(1);
+  if (rest === "/~" || rest.startsWith("/~/")) return rest.slice(1);
+  return rest;
+}
+
+function normalizeMobileComparablePath(raw: string): { path: string; isAbs: boolean; winDrive: boolean } {
+  const unwrapped = stripMobileFileUri(raw).replace(/\\/g, "/");
+  if (!unwrapped) return { path: "", isAbs: false, winDrive: false };
+  const winDriveMatch = /^([A-Za-z]):(\/.*|$)/.exec(unwrapped);
+  const isHome = unwrapped === "~" || unwrapped.startsWith("~/");
+  const isUnixAbs = !winDriveMatch && unwrapped.startsWith("/");
+  const isAbs = Boolean(winDriveMatch || isUnixAbs || isHome);
+  const prefix = winDriveMatch ? `${winDriveMatch[1]!.toUpperCase()}:` : isHome ? "~" : isUnixAbs ? "/" : "";
+  const body = winDriveMatch ? (winDriveMatch[2] || "/") : isHome || isUnixAbs ? unwrapped.slice(1) : unwrapped;
+  const resolved: string[] = [];
+  for (const seg of body.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") resolved.pop();
+      else if (!isAbs) resolved.push("..");
+      continue;
+    }
+    resolved.push(seg);
+  }
+  let joined = winDriveMatch
+    ? `${prefix}/${resolved.join("/")}`
+    : isHome
+      ? resolved.length > 0
+        ? `~/${resolved.join("/")}`
+        : "~"
+      : isUnixAbs
+        ? `/${resolved.join("/")}`
+        : resolved.join("/");
+  if (isUnixAbs && /^\/private\/(?:var|tmp|etc)(?:\/|$)/.test(joined)) {
+    joined = joined.slice("/private".length);
+  }
+  return { path: joined, isAbs, winDrive: Boolean(winDriveMatch) };
+}
+
 function isAbsOrHomeLike(p: string): boolean {
-  return /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(p);
+  return /^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(p.trim());
 }
 
 export function resolveMobileWorkspaceRelPath(
@@ -149,7 +198,7 @@ export function resolveMobileWorkspaceRelPath(
   slicePath: string | undefined,
   workspaceRoot?: string | null,
 ): string | null {
-  const normRaw = rawPath.replace(/\\/g, "/");
+  const normRaw = stripMobileFileUri(rawPath).replace(/\\/g, "/");
   if (isAbsOrHomeLike(normRaw)) {
     const fromAbs = toWorkspaceRelative(normRaw, workspaceRoot);
     if (!fromAbs || fromAbs.split("/").includes("..")) return null;
@@ -181,17 +230,65 @@ export function canEditMobileFile(input: {
   return utf8ByteCount(input.fullText) <= FILES_LIMITS.writeMax;
 }
 
+export interface MobileFileEditability {
+  canEdit: boolean;
+  reason: string | null;
+}
+
+export function evaluateMobileFileEditability(input: {
+  slice: FileReadSlice | null;
+  fullText: string;
+  loadNotice: string | null;
+  isImage: boolean;
+  isVideo: boolean;
+  writePath: string | null;
+  hostOffline?: boolean;
+}): MobileFileEditability {
+  if (input.hostOffline) {
+    return { canEdit: false, reason: "远程主机当前离线，文件为只读状态" };
+  }
+  if (!input.slice) {
+    if (input.isImage || input.isVideo) {
+      return { canEdit: false, reason: "仅支持编辑纯文本或代码文件" };
+    }
+    return { canEdit: false, reason: "文件尚未加载完成" };
+  }
+  if (input.isImage || input.isVideo || input.slice.binary || (input.slice.kind && input.slice.kind !== "text")) {
+    return { canEdit: false, reason: "仅支持编辑纯文本或代码文件" };
+  }
+  if (input.slice.truncated || Boolean(input.loadNotice)) {
+    return { canEdit: false, reason: "文件未完整加载或已截断，禁止在线编辑" };
+  }
+  if (!input.writePath) {
+    return { canEdit: false, reason: "仅支持编辑 Agent 工作目录内的文件" };
+  }
+  if (hasGitPathSegment(input.writePath)) {
+    return { canEdit: false, reason: "为防止仓库损坏，禁止直接编辑 .git 内部文件" };
+  }
+  if (utf8ByteCount(input.fullText) > FILES_LIMITS.writeMax) {
+    return {
+      canEdit: false,
+      reason: `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`,
+    };
+  }
+  return { canEdit: true, reason: null };
+}
+
 function toWorkspaceRelative(absOrRel: string, root?: string | null): string | null {
-  const norm = absOrRel.replace(/\\/g, "/");
-  if (!norm.startsWith("/") && norm !== "~" && !norm.startsWith("~/") && !/^[A-Za-z]:\//.test(norm)) {
-    return normalizeRelPath(norm);
+  const normObj = normalizeMobileComparablePath(absOrRel);
+  if (!normObj.path) return null;
+  if (!normObj.isAbs) {
+    return normalizeRelPath(normObj.path);
   }
   if (!root) return null;
-  const cleanRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  const rootObj = normalizeMobileComparablePath(root);
+  const cleanRoot = rootObj.path.replace(/\/+$/, "");
   if (!cleanRoot) return null;
-  if (norm === cleanRoot) return "";
-  if (norm.startsWith(`${cleanRoot}/`)) {
-    return normalizeRelPath(norm.slice(cleanRoot.length + 1));
+  const normComparable = normObj.winDrive ? normObj.path.toLowerCase() : normObj.path;
+  const rootComparable = rootObj.winDrive ? cleanRoot.toLowerCase() : cleanRoot;
+  if (normComparable === rootComparable) return "";
+  if (normComparable.startsWith(`${rootComparable}/`)) {
+    return normalizeRelPath(normObj.path.slice(cleanRoot.length + 1));
   }
   return null;
 }
@@ -1864,14 +1961,17 @@ export function MobileFileViewerModal({
       (previewKind === "json" && previewMode === "preview" && jsonAsTable && jsonTable),
   );
 
+  const hostOffline = useLive((s) => s.devices[agent.deviceId]?.online === false);
   const writePath = useMemo(
     () => (activeTarget ? resolveMobileWorkspaceRelPath(activeTarget.path, slice?.path, agent.cwd) : null),
     [activeTarget, agent.cwd, slice?.path],
   );
-  const canEdit = useMemo(
-    () => canEditMobileFile({ slice, fullText, loadNotice, isImage, isVideo: isMedia, writePath }),
-    [fullText, isImage, isMedia, loadNotice, slice, writePath],
+  const editability = useMemo(
+    () => evaluateMobileFileEditability({ slice, fullText, loadNotice, isImage, isVideo: isMedia, writePath, hostOffline }),
+    [fullText, hostOffline, isImage, isMedia, loadNotice, slice, writePath],
   );
+  const canEdit = editability.canEdit;
+  const readOnlyReason = !loading && !error && Boolean(slice || mediaMeta) && !canEdit ? editability.reason : null;
   const canDelete = Boolean(writePath && !hasGitPathSegment(writePath));
   const dirty = editing && draft !== fullText;
 
@@ -2462,6 +2562,85 @@ export function MobileFileViewerModal({
             </Text>
           </View>
 
+          {editing ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={saving ? "保存中" : "保存修改"}
+              disabled={saving || !dirty}
+              onPress={() => void handleSaveEdit(false)}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                height: 32,
+                paddingHorizontal: 11,
+                borderRadius: radius.pill,
+                backgroundColor: dirty ? p.primary : p.surface2,
+                opacity: saving || !dirty ? 0.55 : pressed ? 0.85 : 1,
+              })}
+            >
+              <MaterialCommunityIcons
+                name="content-save-outline"
+                size={15}
+                color={dirty ? p.onPrimary : p.muted}
+              />
+              <Text
+                style={{
+                  color: dirty ? p.onPrimary : p.muted,
+                  fontFamily: fonts.bodyBold,
+                  fontSize: 12.5,
+                }}
+              >
+                {saving ? "保存中…" : "保存"}
+              </Text>
+            </Pressable>
+          ) : canEdit ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="编辑文件"
+              onPress={handleStartEdit}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                height: 32,
+                paddingHorizontal: 11,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.accentContainer : p.primary,
+              })}
+            >
+              <MaterialCommunityIcons name="pencil-outline" size={14} color={p.onPrimary} />
+              <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
+                编辑
+              </Text>
+            </Pressable>
+          ) : readOnlyReason ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`只读：${readOnlyReason}`}
+              onPress={() => setToastMsg(`只读：${readOnlyReason}`)}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                height: 28,
+                paddingHorizontal: 9,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <MaterialCommunityIcons name="lock-outline" size={13} color={p.muted} />
+              <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>
+                只读
+              </Text>
+            </Pressable>
+          ) : null}
+
           {!editing && !isImage && !isMedia && !slice?.binary ? (
             <Pressable
               accessibilityRole="button"
@@ -2651,7 +2830,13 @@ export function MobileFileViewerModal({
               ) : null}
 
               {canEdit ? (
-                <ToolbarChip icon="pencil-outline" label="编辑" active={false} onPress={handleStartEdit} />
+                <ToolbarChip icon="pencil-outline" label="编辑" active onPress={handleStartEdit} />
+              ) : readOnlyReason ? (
+                <ToolbarChip
+                  icon="lock-outline"
+                  label="只读"
+                  onPress={() => setToastMsg(`只读：${readOnlyReason}`)}
+                />
               ) : null}
 
               {hasRichPreviewToggle ? (
@@ -2712,6 +2897,28 @@ export function MobileFileViewerModal({
             </>
           )}
         </ScrollView>
+
+        {/* Explicit read-only explanation strip for non-editable text/code files */}
+        {!editing && readOnlyReason && slice && !slice.binary && !isImage && !isMedia ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingLeft: padLeft,
+              paddingRight: padRight,
+              paddingVertical: 6,
+              borderBottomWidth: 1,
+              borderBottomColor: p.divider,
+              backgroundColor: p.warnContainer,
+            }}
+          >
+            <MaterialCommunityIcons name="lock-outline" size={14} color={p.warn} />
+            <Text numberOfLines={2} style={{ flex: 1, color: p.warn, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>
+              {`只读 · ${readOnlyReason}`}
+            </Text>
+          </View>
+        ) : null}
 
         {/* In-file search bar */}
         {!editing && searchOpen && !isImage && !isMedia && !slice?.binary ? (

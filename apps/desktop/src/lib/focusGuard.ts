@@ -28,7 +28,7 @@ export interface AutoFocusDecisionInput {
 
 const INERT_OR_HIDDEN_SELECTOR = "[inert], .is-hidden, [aria-hidden='true']";
 const TRANSIENT_SURFACE_SELECTOR =
-  "[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [role='combobox'], .pk-modal, .pk-popover, .msd-popover, .pane-find-bar, .cv-overlay-bar, .tb-drawer";
+  "[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [role='combobox'], .pk-dialog, .pk-modal, .pk-popover, .msd-popover, .v3-palette, .pane-find-bar, .cv-overlay-bar, .tb-drawer";
 const PANE_CONTAINER_SELECTOR = ".v3-pane";
 
 const INTERACTIVE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"]);

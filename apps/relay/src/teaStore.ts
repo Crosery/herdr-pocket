@@ -33,6 +33,7 @@ import {
   type TeaCatchupResponse,
   type TeaDeviceVaultRecord,
   type TeaEncryptedMessageEnvelope,
+  type TeaIdentityResetResponse,
   type TeaInviteCreated,
   type TeaInviteKind,
   type TeaInvitePreview,
@@ -43,6 +44,7 @@ import {
   type TeaRoomMemberView,
   type TeaRoomSummary,
   type TeaSenderKeyWrapEnvelope,
+  type TeaVaultGetResponse,
 } from "@herdr-pocket/protocol";
 
 export class TeaHttpError extends Error {
@@ -592,10 +594,37 @@ export class TeaStore {
     });
   }
 
+  private listBoundDeviceNames(identityId: string, accountId: string): string[] {
+    const hasDevicesTable = Boolean(
+      this.db
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'devices'")
+        .get(),
+    );
+    if (!hasDevicesTable) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT d.name AS name
+         FROM tea_device_bindings b
+         JOIN devices d ON d.id = b.device_id
+         WHERE b.identity_id = ? OR b.account_id = ?
+         ORDER BY b.bound_at ASC, d.created_at ASC`,
+      )
+      .all(identityId, accountId) as Array<{ name: string | null }>;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const row of rows) {
+      const name = typeof row.name === "string" ? row.name.trim() : "";
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push(name);
+    }
+    return out;
+  }
+
   getVault(
     deviceId: string,
     accountIdRaw?: string,
-  ): { vault: TeaDeviceVaultRecord | null; identity: TeaPublicIdentity | null } {
+  ): TeaVaultGetResponse {
     const binding = this.db
       .prepare("SELECT account_id, identity_id FROM tea_device_bindings WHERE device_id = ?")
       .get(deviceId) as { account_id: string; identity_id: string } | undefined;
@@ -609,17 +638,308 @@ export class TeaStore {
     const vaultRow = this.db
       .prepare("SELECT * FROM tea_device_vault WHERE account_id = ?")
       .get(accountId) as VaultRow | undefined;
-    if (!vaultRow) return { vault: null, identity: null };
+    if (!vaultRow) {
+      return {
+        vault: null,
+        identity: null,
+        hasSocialData: false,
+        peerCount: 0,
+        roomCount: 0,
+        groupCount: 0,
+        messageCount: 0,
+        boundDeviceNames: [],
+      };
+    }
     if (binding && vaultRow.identity_id !== binding.identity_id) {
       throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他茶会身份，禁止读取该密钥保险箱");
     }
     const idRow = this.db
       .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
       .get(vaultRow.identity_id) as IdentityRow | undefined;
+
+    const targetId = vaultRow.identity_id;
+    const now = Date.now();
+    const peerRow = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT CASE WHEN owner_identity_id = ? THEN peer_identity_id ELSE owner_identity_id END) AS cnt
+         FROM tea_peers
+         WHERE owner_identity_id = ? OR peer_identity_id = ?`,
+      )
+      .get(targetId, targetId, targetId) as { cnt: number } | undefined;
+    const roomRow = this.db
+      .prepare(
+        `SELECT
+           COUNT(DISTINCT m.room_id) AS room_cnt,
+           COUNT(DISTINCT CASE WHEN r.kind = 'group' THEN m.room_id END) AS group_cnt
+         FROM tea_room_members m
+         JOIN tea_rooms r ON r.id = m.room_id
+         WHERE m.identity_id = ? AND m.left_at IS NULL`,
+      )
+      .get(targetId) as { room_cnt: number; group_cnt: number } | undefined;
+    const msgRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM tea_messages
+         WHERE (
+           sender_identity_id = ?
+           OR room_id IN (SELECT room_id FROM tea_room_members WHERE identity_id = ? AND left_at IS NULL)
+         ) AND expires_at > ?`,
+      )
+      .get(targetId, targetId, now) as { cnt: number } | undefined;
+
+    const peerCount = Number(peerRow?.cnt ?? 0);
+    const roomCount = Number(roomRow?.room_cnt ?? 0);
+    const groupCount = Number(roomRow?.group_cnt ?? 0);
+    const messageCount = Number(msgRow?.cnt ?? 0);
+    const hasSocialData = peerCount > 0 || roomCount > 0 || messageCount > 0;
+    const boundDeviceNames = this.listBoundDeviceNames(targetId, accountId);
+
     return {
       vault: this.mapVault(vaultRow),
       identity: idRow ? this.mapIdentity(idRow) : null,
+      hasSocialData,
+      peerCount,
+      roomCount,
+      groupCount,
+      messageCount,
+      boundDeviceNames,
     };
+  }
+
+  /**
+   * Atomically wipes all Tea House records scoped to a single account so a paired viewer device
+   * can cleanly re-initialize a fresh client-generated E2EE identity & vault without leaving
+   * orphan rows or affecting other accounts on the same Relay.
+   */
+  resetAccountIdentity(
+    deviceId: string,
+    params: { accountId?: string; confirmReset: unknown },
+  ): {
+    accountId: string;
+    resetAt: number;
+    accountDevices: string[];
+    otherAccountBoundDevices: ReadonlySet<string>;
+    peerRemovedNotifications: Array<{ targetDevices: string[]; peerIdentityId: string; roomId?: string }>;
+    groupMemberLeftNotifications: Array<{ targetDevices: string[]; roomId: string }>;
+    cleared: TeaIdentityResetResponse["cleared"];
+  } {
+    if (params.confirmReset !== true) {
+      throw new TeaHttpError(400, "confirm_reset_required", "重置茶会身份必须显式确认 confirmReset: true");
+    }
+
+    const binding = this.db
+      .prepare("SELECT account_id, identity_id FROM tea_device_bindings WHERE device_id = ?")
+      .get(deviceId) as { account_id: string; identity_id: string } | undefined;
+    const accountId =
+      params.accountId !== undefined
+        ? normalizeTeaAccountId(params.accountId)
+        : (binding?.account_id ?? TEA_DEFAULT_ACCOUNT_ID);
+    if (binding && binding.account_id !== accountId) {
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止重置该账号茶会身份");
+    }
+
+    const resetAt = Date.now();
+
+    return this.runInTx(() => {
+      const otherBoundRows = this.db
+        .prepare("SELECT DISTINCT device_id FROM tea_device_bindings WHERE account_id != ?")
+        .all(accountId) as Array<{ device_id: string }>;
+      const otherAccountBoundDevices = new Set(otherBoundRows.map((r) => r.device_id));
+
+      const idSet = new Set<string>();
+      for (const r of this.db
+        .prepare("SELECT identity_id FROM tea_identities WHERE account_id = ?")
+        .all(accountId) as Array<{ identity_id: string }>) {
+        idSet.add(r.identity_id);
+      }
+      for (const r of this.db
+        .prepare("SELECT identity_id FROM tea_device_vault WHERE account_id = ?")
+        .all(accountId) as Array<{ identity_id: string }>) {
+        idSet.add(r.identity_id);
+      }
+      for (const r of this.db
+        .prepare("SELECT identity_id FROM tea_device_bindings WHERE account_id = ?")
+        .all(accountId) as Array<{ identity_id: string }>) {
+        idSet.add(r.identity_id);
+      }
+      const identityIds = [...idSet];
+
+      const accountDeviceSet = new Set<string>();
+      for (const r of this.db
+        .prepare("SELECT DISTINCT device_id FROM tea_device_bindings WHERE account_id = ?")
+        .all(accountId) as Array<{ device_id: string }>) {
+        accountDeviceSet.add(r.device_id);
+      }
+      for (const devId of this.devicesForIdentities(identityIds)) {
+        accountDeviceSet.add(devId);
+      }
+
+      const peerRemovedNotifications: Array<{ targetDevices: string[]; peerIdentityId: string; roomId?: string }> = [];
+      const groupMemberLeftNotifications: Array<{ targetDevices: string[]; roomId: string }> = [];
+      const cleared: TeaIdentityResetResponse["cleared"] = {
+        identities: 0,
+        vaults: 0,
+        bindings: 0,
+        peers: 0,
+        rooms: 0,
+        roomMembers: 0,
+        messages: 0,
+        invites: 0,
+        consults: 0,
+      };
+
+      if (identityIds.length > 0) {
+        const ph = identityIds.map(() => "?").join(",");
+
+        // Capture former peer relationships so external peers can refresh cleanly after reset.
+        const peerLinks = this.db
+          .prepare(
+            `SELECT owner_identity_id, peer_identity_id
+             FROM tea_peers
+             WHERE owner_identity_id IN (${ph}) OR peer_identity_id IN (${ph})`,
+          )
+          .all(...identityIds, ...identityIds) as Array<{
+          owner_identity_id: string;
+          peer_identity_id: string;
+        }>;
+        const notifiedPairKeys = new Set<string>();
+        for (const link of peerLinks) {
+          const resetId = idSet.has(link.owner_identity_id) ? link.owner_identity_id : link.peer_identity_id;
+          const externalPeerId = resetId === link.owner_identity_id ? link.peer_identity_id : link.owner_identity_id;
+          if (idSet.has(externalPeerId)) continue;
+          const pairKey = `${resetId}::${externalPeerId}`;
+          if (notifiedPairKeys.has(pairKey)) continue;
+          notifiedPairKeys.add(pairKey);
+          const targetDevices = this.devicesForIdentities([externalPeerId]);
+          if (targetDevices.length > 0) {
+            peerRemovedNotifications.push({
+              targetDevices,
+              peerIdentityId: resetId,
+              roomId: deterministicTeaDmRoomId(resetId, externalPeerId),
+            });
+          }
+        }
+
+        // Collect all rooms touched by this account's identities.
+        const relatedRooms = this.db
+          .prepare(
+            `SELECT DISTINCT r.id, r.kind
+             FROM tea_rooms r
+             LEFT JOIN tea_room_members m ON m.room_id = r.id
+             WHERE r.created_by IN (${ph}) OR m.identity_id IN (${ph})`,
+          )
+          .all(...identityIds, ...identityIds) as Array<{ id: string; kind: string }>;
+
+        const dmRoomIds = relatedRooms.filter((r) => r.kind === "dm").map((r) => r.id);
+        const groupRoomIds = relatedRooms.filter((r) => r.kind !== "dm").map((r) => r.id);
+
+        // 1v1 DM rooms involving the reset identity are wiped completely.
+        if (dmRoomIds.length > 0) {
+          const dmPh = dmRoomIds.map(() => "?").join(",");
+          cleared.messages += Number(
+            this.db.prepare(`DELETE FROM tea_messages WHERE room_id IN (${dmPh})`).run(...dmRoomIds).changes,
+          );
+          cleared.roomMembers += Number(
+            this.db.prepare(`DELETE FROM tea_room_members WHERE room_id IN (${dmPh})`).run(...dmRoomIds).changes,
+          );
+          cleared.rooms += Number(
+            this.db.prepare(`DELETE FROM tea_rooms WHERE id IN (${dmPh})`).run(...dmRoomIds).changes,
+          );
+        }
+
+        // Remove this account's membership and authored messages from any group rooms,
+        // and wipe any group rooms that have zero remaining active members.
+        cleared.messages += Number(
+          this.db.prepare(`DELETE FROM tea_messages WHERE sender_identity_id IN (${ph})`).run(...identityIds).changes,
+        );
+        cleared.roomMembers += Number(
+          this.db.prepare(`DELETE FROM tea_room_members WHERE identity_id IN (${ph})`).run(...identityIds).changes,
+        );
+
+        for (const grpId of groupRoomIds) {
+          const remaining = this.db
+            .prepare("SELECT COUNT(*) AS cnt FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+            .get(grpId) as { cnt: number };
+          if (Number(remaining.cnt) === 0) {
+            cleared.invites += Number(
+              this.db.prepare("DELETE FROM tea_invites WHERE room_id = ?").run(grpId).changes,
+            );
+            cleared.messages += Number(
+              this.db.prepare("DELETE FROM tea_messages WHERE room_id = ?").run(grpId).changes,
+            );
+            cleared.roomMembers += Number(
+              this.db.prepare("DELETE FROM tea_room_members WHERE room_id = ?").run(grpId).changes,
+            );
+            cleared.rooms += Number(
+              this.db.prepare("DELETE FROM tea_rooms WHERE id = ?").run(grpId).changes,
+            );
+          } else {
+            // Remaining external members must ONLY receive tea_room_update(member_left), NEVER peer_removed(grpId).
+            const remainingMembers = this.db
+              .prepare("SELECT identity_id FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+              .all(grpId) as Array<{ identity_id: string }>;
+            const targetDevices = this.devicesForIdentities(remainingMembers.map((m) => m.identity_id));
+            if (targetDevices.length > 0) {
+              groupMemberLeftNotifications.push({
+                targetDevices,
+                roomId: grpId,
+              });
+            }
+          }
+        }
+
+        cleared.peers += Number(
+          this.db
+            .prepare(`DELETE FROM tea_peers WHERE owner_identity_id IN (${ph}) OR peer_identity_id IN (${ph})`)
+            .run(...identityIds, ...identityIds).changes,
+        );
+        cleared.invites += Number(
+          this.db
+            .prepare(`DELETE FROM tea_invites WHERE creator_identity_id IN (${ph}) OR consumed_by_identity_id IN (${ph})`)
+            .run(...identityIds, ...identityIds).changes,
+        );
+        cleared.consults += Number(
+          this.db
+            .prepare(`DELETE FROM tea_consults WHERE requester_identity_id IN (${ph}) OR target_identity_id IN (${ph})`)
+            .run(...identityIds, ...identityIds).changes,
+        );
+        cleared.bindings += Number(
+          this.db
+            .prepare(`DELETE FROM tea_device_bindings WHERE account_id = ? OR identity_id IN (${ph})`)
+            .run(accountId, ...identityIds).changes,
+        );
+        cleared.vaults += Number(
+          this.db
+            .prepare(`DELETE FROM tea_device_vault WHERE account_id = ? OR identity_id IN (${ph})`)
+            .run(accountId, ...identityIds).changes,
+        );
+        cleared.identities += Number(
+          this.db
+            .prepare(`DELETE FROM tea_identities WHERE account_id = ? OR identity_id IN (${ph})`)
+            .run(accountId, ...identityIds).changes,
+        );
+      } else {
+        cleared.bindings += Number(
+          this.db.prepare("DELETE FROM tea_device_bindings WHERE account_id = ?").run(accountId).changes,
+        );
+        cleared.vaults += Number(
+          this.db.prepare("DELETE FROM tea_device_vault WHERE account_id = ?").run(accountId).changes,
+        );
+        cleared.identities += Number(
+          this.db.prepare("DELETE FROM tea_identities WHERE account_id = ?").run(accountId).changes,
+        );
+      }
+
+      return {
+        accountId,
+        resetAt,
+        accountDevices: [...accountDeviceSet],
+        otherAccountBoundDevices,
+        peerRemovedNotifications,
+        groupMemberLeftNotifications,
+        cleared,
+      };
+    });
   }
 
   putVault(
@@ -635,7 +955,7 @@ export class TeaStore {
       kdf?: string;
       kdfIterations?: number;
     },
-  ): { vault: TeaDeviceVaultRecord; notifyDevices: string[] } {
+  ): { vault: TeaDeviceVaultRecord; notifyDevices: string[]; otherAccountBoundDevices: ReadonlySet<string> } {
     const caller = this.requireBoundIdentity(deviceId);
     const accountId = normalizeTeaAccountId(params.accountId ?? caller.accountId);
     if (caller.accountId !== accountId) {
@@ -697,7 +1017,11 @@ export class TeaStore {
       return this.mapVault(saved);
     });
     const notifyDevices = this.devicesForIdentities([caller.identityId]).filter((d) => d !== deviceId);
-    return { vault, notifyDevices };
+    const otherBoundRows = this.db
+      .prepare("SELECT DISTINCT device_id FROM tea_device_bindings WHERE account_id != ?")
+      .all(accountId) as Array<{ device_id: string }>;
+    const otherAccountBoundDevices = new Set(otherBoundRows.map((r) => r.device_id));
+    return { vault, notifyDevices, otherAccountBoundDevices };
   }
 
   private buildRoomSummary(roomRow: RoomRow, viewerIdentityId: string): TeaRoomSummary {

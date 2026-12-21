@@ -12,6 +12,7 @@ import { AlertTriangle, Columns2, Command, Search, WrapText } from "lucide-react
 import { copyToClipboard } from "../lib/bridge";
 import { useActiveColorScheme } from "../lib/colorScheme";
 import { LARGE_EDITOR_FAST_COPY_CHARS } from "../lib/editorLogicalEdit";
+import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import {
   evaluateLargeFileEditorProfile,
   MONACO_DEFAULT_TAB_SIZE,
@@ -20,7 +21,7 @@ import {
   resolveMonacoLanguageId,
 } from "../lib/monacoSetup";
 import type { CodeLanguage } from "../lib/syntaxHighlight";
-import { PocketSelect, useToast, type SelectOption } from "./PocketUI";
+import { PocketSelect, overlayStore, useToast, type SelectOption } from "./PocketUI";
 
 type MonacoModule = typeof MonacoNs;
 
@@ -52,6 +53,8 @@ export interface PocketMonacoEditorProps {
   /** O(1) per-keystroke line count & incremental byte size updates (avoids full-buffer TextEncoder/split per key). */
   onDocStatsChange?: (stats: { lineCount: number; byteSize: number }) => void;
   initialCursor?: MonacoInitialCursor | null;
+  /** Controls mount focus behavior: `true` always focuses, `"gentle"` focuses only when no other input/modal owns focus, `false` skips auto-focus. */
+  autoFocus?: boolean | "gentle";
   dirty: boolean;
   saving: boolean;
   active: boolean;
@@ -111,6 +114,16 @@ function formatIndentLabel(insertSpaces: boolean, tabSize: number): string {
   return `${insertSpaces ? "空格" : "Tab"}: ${tabSize}`;
 }
 
+function canGentleAutoFocusMonaco(stageEl: HTMLElement | null): boolean {
+  if (!stageEl || typeof document === "undefined") return false;
+  const openOverlays = overlayStore.get().open;
+  if (openOverlays > 0) return false;
+  if (document.querySelector(".pk-dialog, .v3-palette, [role='dialog'], [role='alertdialog']")) {
+    return false;
+  }
+  return canAutoFocusDomTarget(stageEl, openOverlays);
+}
+
 export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMonacoEditorProps>(
   function PocketMonacoEditor(
     {
@@ -124,6 +137,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       onAllSelectedChange,
       onDocStatsChange,
       initialCursor,
+      autoFocus = true,
       active,
     },
     ref,
@@ -154,6 +168,10 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     onDocStatsChangeRef.current = onDocStatsChange;
     const colorSchemeRef = useRef(colorScheme);
     colorSchemeRef.current = colorScheme;
+    const activeRef = useRef(active);
+    activeRef.current = active;
+    const autoFocusRef = useRef(autoFocus);
+    autoFocusRef.current = autoFocus;
 
     // Evaluate large-file profile strictly on file load (`fileKey`), never per keystroke (avoids O(N) TextEncoder/split lag).
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -209,7 +227,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       }
     }, []);
 
-    const applyCursorTarget = useCallback((target: MonacoInitialCursor) => {
+    const applyCursorTarget = useCallback((target: MonacoInitialCursor, shouldFocus = true) => {
       const ed = editorRef.current;
       const model = modelRef.current;
       if (!ed || !model || model.isDisposed()) return;
@@ -222,7 +240,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         ed.setScrollTop(target.scrollTop);
       }
       ed.revealPositionInCenterIfOutsideViewport({ lineNumber: clampedLine, column: clampedCol });
-      ed.focus();
+      if (shouldFocus) ed.focus();
     }, []);
 
     const openFindWidget = useCallback((seed?: string) => {
@@ -617,11 +635,15 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
           requestCoalescedLayout();
           syncCursorAndSelection();
 
+          const shouldFocusOnMount =
+            activeRef.current &&
+            (autoFocusRef.current === true ||
+              (autoFocusRef.current === "gentle" && canGentleAutoFocusMonaco(stageEl)));
           const initialTarget = pendingCursorRef.current;
           if (initialTarget) {
             pendingCursorRef.current = null;
-            applyCursorTarget(initialTarget);
-          } else {
+            applyCursorTarget(initialTarget, shouldFocusOnMount);
+          } else if (shouldFocusOnMount) {
             editor.focus();
           }
 
