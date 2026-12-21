@@ -9,6 +9,7 @@ import {
   StyleSheet,
   TextInput,
   View,
+  type ImageSourcePropType,
 } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -28,7 +29,6 @@ import {
   type TeaDecryptedMessage,
   type TeaInviteKind,
   type TeaPeerView,
-  type TeaProfileAvatarId,
   type TeaPublicIdentity,
   type TeaRoomSummary,
 } from "@herdr-pocket/protocol";
@@ -44,6 +44,8 @@ import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { resolveMobileCompanionStaticPoster } from "./MobileLivingCompanion";
 import { useAssistant } from "../lib/assistant";
 import { relTime } from "../lib/format";
+import { MOBILE_LIVE_AVATAR_ASSETS } from "../lib/liveAvatarPresets";
+import { useSettings } from "../lib/store";
 import { useTeaHouse } from "../lib/teaHouse";
 import {
   TEA_CARD_TEST_IDS,
@@ -61,15 +63,15 @@ import {
   formatTeaRoomPreview,
   isMobileAssistantConsultMessage,
   maskTeaVaultSyncKey,
+  resolveMobileSyncedTeaSelfAvatar,
   resolveTeaDmCounterpart,
   resolveTeaDmRoomId,
   resolveTeaGroupKeyEpoch,
   resolveTeaMonogram,
   resolveTeaPeerStatusLine,
-  resolveTeaProfileAvatarId,
-  resolveTeaProfileAvatarOption,
   resolveTeaRoomTitle,
   splitTeaRoomsByKind,
+  type MobileSyncedTeaSelfAvatar,
 } from "../lib/teaHouseHelpers";
 import { usePalette } from "../theme/theme";
 import { brand, fonts, radius, space } from "../theme/tokens";
@@ -131,19 +133,58 @@ const TEA_MOBILE_COMPAT_METADATA = {
 
 function TeaAvatar({
   avatarId,
+  syncedSelf,
   label,
   size = 44,
 }: {
   avatarId?: string | null;
+  syncedSelf?: MobileSyncedTeaSelfAvatar;
   label: string;
   size?: number;
 }) {
   const m = useTeaMonoTokens();
-  const option = resolveTeaProfileAvatarOption(avatarId);
   const half = size / 2;
-  if (option) {
-    const poster = resolveMobileCompanionStaticPoster(option.id, "idle");
-    const inner = size - 2;
+  const inner = size - 2;
+
+  if (syncedSelf) {
+    const source: ImageSourcePropType =
+      syncedSelf.sourceKind === "custom" && syncedSelf.customDataUrl
+        ? { uri: syncedSelf.customDataUrl }
+        : syncedSelf.sourceKind === "live-diy" && syncedSelf.liveAssetPath
+          ? (MOBILE_LIVE_AVATAR_ASSETS[syncedSelf.liveAssetPath] ??
+            resolveMobileCompanionStaticPoster(syncedSelf.builtInId, "idle"))
+          : resolveMobileCompanionStaticPoster(syncedSelf.builtInId, "idle");
+    return (
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: half,
+          backgroundColor: brand.white,
+          borderWidth: 1,
+          borderColor: m.hairline,
+          overflow: "hidden",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Image
+          source={source}
+          resizeMode="cover"
+          fadeDuration={0}
+          style={{ width: inner, height: inner, borderRadius: inner / 2 }}
+        />
+      </View>
+    );
+  }
+
+  const cleanPeerAvatarId = (avatarId ?? "").trim();
+  const peerOption = cleanPeerAvatarId
+    ? (TEA_PROFILE_AVATAR_OPTIONS.find((opt) => opt.id === cleanPeerAvatarId) ?? null)
+    : null;
+  if (peerOption) {
+    const poster = resolveMobileCompanionStaticPoster(peerOption.id, "idle");
     return (
       <View
         style={{
@@ -273,6 +314,21 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const m = useTeaMonoTokens();
 
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
+  const settingsHydrated = useSettings((s) => s.hydrated);
+  const companionId = useSettings((s) => s.companionId);
+  const lastBuiltInCompanionId = useSettings((s) => s.lastBuiltInCompanionId);
+  const liveAvatarDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
+  const liveAvatarRig = useSettings((s) => s.liveAvatarRig);
+  const syncedSelfAvatar = useMemo(
+    () =>
+      resolveMobileSyncedTeaSelfAvatar({
+        companionId,
+        lastBuiltInCompanionId,
+        liveAvatarDiyEnabled,
+        liveAvatarRig,
+      }),
+    [companionId, lastBuiltInCompanionId, liveAvatarDiyEnabled, liveAvatarRig],
+  );
   const ready = useTeaHouse((s) => s.ready);
   const initializing = useTeaHouse((s) => s.initializing);
   const vaultLocked = useTeaHouse((s) => s.vaultLocked);
@@ -293,16 +349,16 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const [refreshing, setRefreshing] = useState(false);
 
-  // Own profile editor state (strictly decoupled from assistant settings)
+  // Own profile editor state (avatar follows personal assistant appearance live)
   const [profileNameDraft, setProfileNameDraft] = useState("");
   const [profileStatusDraft, setProfileStatusDraft] = useState("");
   const [profileSpecialtiesDraft, setProfileSpecialtiesDraft] = useState<string[]>([]);
   const [profileBioDraft, setProfileBioDraft] = useState("");
-  const [profileAvatarId, setProfileAvatarId] = useState<TeaProfileAvatarId | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const prevIdentityRef = useRef<TeaPublicIdentity | null>(null);
   const lastIdentitySigRef = useRef<string>("");
   const lastAlertIdRef = useRef<string | null>(null);
+  const lastSyncedSelfBuiltInRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!latestIncomingAlert || latestIncomingAlert.id === lastAlertIdRef.current) return;
@@ -366,18 +422,47 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         statusText: profileStatusDraft,
         specialties: profileSpecialtiesDraft,
         bio: profileBioDraft,
-        avatarId: profileAvatarId,
+        avatarId: null,
       }) !== null;
     if (!hadUnsavedEdits) {
       setProfileNameDraft(identity.displayName);
       setProfileStatusDraft(identity.statusText ?? "");
       setProfileSpecialtiesDraft(identity.specialties ?? []);
       setProfileBioDraft(identity.bio ?? "");
-      setProfileAvatarId(resolveTeaProfileAvatarId(identity.avatarId));
     }
     prevIdentityRef.current = identity;
     lastIdentitySigRef.current = sig;
-  }, [identity, profileNameDraft, profileStatusDraft, profileSpecialtiesDraft, profileBioDraft, profileAvatarId]);
+  }, [identity, profileNameDraft, profileStatusDraft, profileSpecialtiesDraft, profileBioDraft]);
+
+  // Keep Relay Tea House avatar aligned with the user's selected built-in assistant avatar.
+  useEffect(() => {
+    if (!teaHouseEnabled || !settingsHydrated || !ready || vaultLocked || savingProfile || !identity) return;
+    const targetBuiltIn = syncedSelfAvatar.builtInId;
+    if (!targetBuiltIn || identity.avatarId === targetBuiltIn) {
+      lastSyncedSelfBuiltInRef.current = `${identity.identityId}:${targetBuiltIn}`;
+      return;
+    }
+    const syncKey = `${identity.identityId}:${targetBuiltIn}`;
+    if (lastSyncedSelfBuiltInRef.current === syncKey) return;
+    lastSyncedSelfBuiltInRef.current = syncKey;
+    void useTeaHouse
+      .getState()
+      .updateMobileTeaProfile({ avatarId: targetBuiltIn })
+      .catch(() => {
+        if (lastSyncedSelfBuiltInRef.current === syncKey) {
+          lastSyncedSelfBuiltInRef.current = null;
+        }
+      });
+  }, [
+    teaHouseEnabled,
+    settingsHydrated,
+    ready,
+    vaultLocked,
+    savingProfile,
+    identity?.identityId,
+    identity?.avatarId,
+    syncedSelfAvatar.builtInId,
+  ]);
 
   const activeRoom = useMemo(
     () => (activeRoomId ? rooms.find((r) => r.id === activeRoomId) ?? null : null),
@@ -461,9 +546,9 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         statusText: profileStatusDraft,
         specialties: profileSpecialtiesDraft,
         bio: profileBioDraft,
-        avatarId: profileAvatarId,
+        avatarId: null,
       }),
-    [identity, profileNameDraft, profileStatusDraft, profileSpecialtiesDraft, profileBioDraft, profileAvatarId],
+    [identity, profileNameDraft, profileStatusDraft, profileSpecialtiesDraft, profileBioDraft],
   );
   const profileNameValid = Boolean(normalizeTeaTitle(profileNameDraft));
   const profileCanSave = Boolean(ready && identity && profileNameValid && pendingProfilePatch !== null);
@@ -508,7 +593,6 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       setProfileStatusDraft(updated.statusText ?? "");
       setProfileSpecialtiesDraft(updated.specialties ?? []);
       setProfileBioDraft(updated.bio ?? "");
-      setProfileAvatarId(resolveTeaProfileAvatarId(updated.avatarId));
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       onToast("已保存茶话会账号资料并同步到各端");
     } catch (err) {
@@ -1418,7 +1502,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             {/* Identity Header: Avatar + Name + Current Status + Specialties */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
               <TeaAvatar
-                avatarId={profileAvatarId ?? identity?.avatarId}
+                syncedSelf={syncedSelfAvatar}
                 label={profileNameDraft || currentDisplayName}
                 size={50}
               />
@@ -1445,7 +1529,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   </View>
                 ) : (
                   <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 12, color: m.muted }}>
-                    {identity?.bio || "茶话会名片独立于助理设置，各端自动同步"}
+                    {identity?.bio || "名片资料各端自动同步，头像与私人助理保持一致"}
                   </Text>
                 )}
 
@@ -1479,73 +1563,46 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               </View>
             </View>
 
-            {/* Built-in Avatar Picker (TEA_PROFILE_AVATAR_IDS -> MOBILE_COMPANION_CHARACTERS) */}
+            {/* Synced Personal Assistant Avatar Row (replaces redundant 6-animal radio grid) */}
             <View style={{ gap: space.xs }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
                 我的头像
               </Text>
-              <ScrollView
+              <View
                 testID="tea-account-avatar-picker"
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: space.sm, paddingVertical: 2 }}
+                accessibilityLabel={`已同步私人助理头像：${syncedSelfAvatar.label}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: space.md,
+                  paddingHorizontal: space.md,
+                  paddingVertical: space.sm,
+                  borderRadius: radius.md,
+                  backgroundColor: m.surface2,
+                  borderWidth: 1,
+                  borderColor: m.line,
+                }}
               >
-                {TEA_PROFILE_AVATAR_OPTIONS.map((opt) => {
-                  const selected = profileAvatarId === opt.id;
-                  const poster = resolveMobileCompanionStaticPoster(opt.id, "idle");
-                  return (
-                    <Pressable
-                      key={opt.id}
-                      testID={`tea-account-avatar-option-${opt.id}`}
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected }}
-                      accessibilityLabel={`选择头像：${opt.tagline}`}
-                      disabled={!ready}
-                      onPress={() => {
-                        void Haptics.selectionAsync().catch(() => {});
-                        setProfileAvatarId(opt.id);
-                      }}
-                      style={({ pressed }) => ({
-                        width: 48,
-                        height: 48,
-                        borderRadius: 24,
-                        backgroundColor: brand.white,
-                        borderWidth: selected ? 2 : 1,
-                        borderColor: selected ? m.primary : m.hairline,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        opacity: !ready ? 0.5 : pressed ? 0.85 : 1,
-                      })}
-                    >
-                      <Image
-                        source={poster}
-                        resizeMode="cover"
-                        fadeDuration={0}
-                        style={{ width: 42, height: 42, borderRadius: 21 }}
-                      />
-                      {selected ? (
-                        <View
-                          style={{
-                            position: "absolute",
-                            right: -1,
-                            bottom: -1,
-                            width: 16,
-                            height: 16,
-                            borderRadius: 8,
-                            backgroundColor: m.primary,
-                            borderWidth: 1.5,
-                            borderColor: m.surface,
-                            alignItems: "center",
-                            justifyContent: "center",
-                          }}
-                        >
-                          <MaterialCommunityIcons name="check" size={10} color={m.onPrimary} />
-                        </View>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
+                <TeaAvatar
+                  syncedSelf={syncedSelfAvatar}
+                  label={profileNameDraft || currentDisplayName}
+                  size={40}
+                />
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: m.ink }}
+                  >
+                    已同步私人助理头像
+                  </Text>
+                  <Text
+                    numberOfLines={2}
+                    style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: m.muted }}
+                  >
+                    {`当前跟随「${syncedSelfAvatar.label}」，在助理形象设置中更换即可全局生效`}
+                  </Text>
+                </View>
+              </View>
             </View>
 
             {/* Editable 我的显示名称 */}
@@ -2737,7 +2794,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               />
               <View style={{ width: 44, height: 1, backgroundColor: m.hairline }} />
               <TeaAvatar
-                avatarId={identity?.avatarId}
+                syncedSelf={syncedSelfAvatar}
                 label={identity?.displayName || "我"}
                 size={54}
               />
