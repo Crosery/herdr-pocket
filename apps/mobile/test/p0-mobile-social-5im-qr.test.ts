@@ -250,6 +250,17 @@ test("Legacy unsealed WeChat & failed connectors never falsely render green 已�
     assert.notEqual(badge.tone, "good", `${conn.id} must NEVER render green good tone`);
     assert.notEqual(badge.label, "已启用", `${conn.id} must NEVER render 已启用`);
   }
+
+  // R2-P2: connected with ownerPaired === false must surface 待认主 (aligned with Desktop)
+  const unpairedConnected = mobileAssistant.formatMobileSocialLiveState({
+    id: "c_unpaired_live",
+    kind: "wechat",
+    label: "微信",
+    enabled: true,
+    liveState: "connected",
+    ownerPaired: false,
+  });
+  assert.deepEqual(unpairedConnected, { label: "待认主", tone: "soft" });
 });
 
 test("Mobile plugins screen wires 5-IM QRCode sheet, horizontal 6-tab bar, empty search guard, rescan CTA, and stays brand-clean", () => {

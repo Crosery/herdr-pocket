@@ -46,6 +46,8 @@ const WECHAT_DEFAULT_RECONNECT_BASE_MS = 3_000;
 const WECHAT_MAX_RECONNECT_DELAY_MS = 60_000;
 /** Slow retry cadence after iLink returns session-expired code (-14) so we never hammer upstream. */
 const WECHAT_EXPIRED_RETRY_DELAY_MS = 60_000;
+/** Minimum pacing floor when getupdates returns an instant HTTP 200 empty batch so a misbehaving proxy cannot spin CPU. */
+const WECHAT_EMPTY_POLL_MIN_PACE_MS = 500;
 const WECHAT_BACKOFF_JITTER_CAP_MS = 1_500;
 const WECHAT_SESSION_EXPIRED_CODE = -14;
 /** Inbound concurrency, dedup, chunking, and anti-spam bounds. */
@@ -140,6 +142,7 @@ export interface WechatBridgeDeps {
   probeTimeoutMs?: number;
   reconnectBaseMs?: number;
   expiredRetryDelayMs?: number;
+  emptyPollMinPaceMs?: number;
   now?: () => number;
 }
 
@@ -264,7 +267,7 @@ export class WechatBridgeManager {
     // or role==="im" without a custom third-party webhook URL) is managed by this bridge.
     const isIlinkConnector =
       Boolean(secret) ||
-      Boolean(conn.endpoint && /ilinkai\.weixin\.qq\.com|weixin\.qq\.com/i.test(conn.endpoint)) ||
+      Boolean(conn.endpoint && /ilinkai\.weixin\.qq\.com|weixin\.qq\.com|wechat\.com/i.test(conn.endpoint)) ||
       (conn.role === "im" && !conn.endpoint);
     if (!isIlinkConnector) return conn;
 
@@ -588,6 +591,7 @@ export class WechatBridgeManager {
   private async pollLoop(rt: ManagedWechatRuntime, gen: number): Promise<void> {
     const baseBackoff = this.deps.reconnectBaseMs ?? WECHAT_DEFAULT_RECONNECT_BASE_MS;
     const pollTimeoutMs = this.deps.longPollTimeoutMs ?? WECHAT_LONG_POLL_TIMEOUT_MS;
+    const emptyPollMinPaceMs = this.deps.emptyPollMinPaceMs ?? WECHAT_EMPTY_POLL_MIN_PACE_MS;
     let backoff = baseBackoff;
 
     while (!this.closed && rt.generation === gen && this.runtimes.get(rt.connectorId) === rt) {
@@ -595,6 +599,7 @@ export class WechatBridgeManager {
       if (prevState !== "connected" && prevState !== "expired") {
         rt.pollState = prevState === "reconnecting" ? "reconnecting" : "connecting";
       }
+      const pollStartedAt = this.now();
       try {
         const res = await this.fetchImpl(`${rt.baseUrl}/ilink/bot/getupdates`, {
           method: "POST",
@@ -622,10 +627,11 @@ export class WechatBridgeManager {
           rt.pollState = "connected";
           rt.pollError = undefined;
           backoff = baseBackoff;
+          const msgs = Array.isArray(body?.msgs) ? body.msgs : [];
           if (typeof body?.get_updates_buf === "string" && body.get_updates_buf && body.get_updates_buf !== rt.updatesBuf) {
             rt.updatesBuf = body.get_updates_buf;
             rt.secret.updatesBuf = body.get_updates_buf;
-            if ((body.msgs?.length ?? 0) > 0) {
+            if (msgs.length > 0) {
               this.deps.saveSecret(rt.connectorId, rt.secret, "wechat-cursor");
             }
           }
@@ -633,9 +639,16 @@ export class WechatBridgeManager {
             this.deps.onStateChanged?.();
             this.deps.onEvent?.("info", "wechat long-poll connected", { connectorId: rt.connectorId });
           }
-          for (const msg of body?.msgs ?? []) {
+          for (const msg of msgs) {
             if (msg && typeof msg === "object") {
               void this.handleWechatMessage(rt, msg);
+            }
+          }
+          if (msgs.length === 0 && emptyPollMinPaceMs > 0) {
+            const elapsedMs = Math.max(0, this.now() - pollStartedAt);
+            if (elapsedMs < emptyPollMinPaceMs) {
+              const cont = await this.waitRetry(rt, gen, emptyPollMinPaceMs - elapsedMs);
+              if (!cont) return;
             }
           }
           continue;

@@ -1819,6 +1819,9 @@ export function formatMobileSocialLiveState(c: AssistantConnectorConfig): {
   const brand = brandForMobileConnector(c);
   switch (c.liveState) {
     case "connected":
+      if (c.ownerPaired === false) {
+        return { label: "待认主", tone: "soft" };
+      }
       return { label: brand === "wechat" ? "长轮询在线" : "长连接在线", tone: "good" };
     case "needs_pairing":
       return { label: "待认主", tone: "soft" };

@@ -1080,7 +1080,7 @@ describe("Track 7: Bidirectional async bridges + chaos stress tests (WeChat, QQ,
       assert.ok(res.deliveredChannels.includes("wechat"));
       assert.ok(res.deliveredChannels.includes("qq"));
 
-      // Same-channel explicit reply MUST still route through sendOutbound with threadId
+      // Same-channel explicit reply MUST route through sendOutbound with threadId
       const replyRes = await internal.assistant.outboundGateway.sendChannelReply({
         targetChannel: "wechat",
         originChannel: "wechat",
@@ -1091,6 +1091,44 @@ describe("Track 7: Bidirectional async bridges + chaos stress tests (WeChat, QQ,
       assert.equal(replyRes.status, "sent");
       assert.equal(outboundCalls.length, 1);
       assert.equal((outboundCalls[0]!.opts as { threadId?: string }).threadId, "wx_peer_dm_1");
+
+      // R2-P0-1: App-initiated explicit directed replies (reply_feishu_group with confirmed:true,
+      // reply_qq with explicit chatId) MUST hit sendOutbound(threadId), NEVER misroute to owner DM!
+      const proactiveBeforeDirected = proactiveCalls.length;
+      const appFeishuGroup = await internal.assistant.outboundGateway.sendChannelReply({
+        targetChannel: "feishu",
+        originChannel: "app",
+        chatType: "group",
+        threadId: "oc_target_group_88",
+        confirmed: true,
+        text: "App 定向发送到飞书群",
+      });
+      assert.equal(appFeishuGroup.status, "sent");
+      const appQqTarget = await internal.assistant.outboundGateway.sendChannelReply({
+        targetChannel: "qq",
+        originChannel: "app",
+        chatType: "dm",
+        threadId: "qq_target_peer_1",
+        text: "App 定向发送到 QQ 会话",
+      });
+      assert.equal(appQqTarget.status, "sent");
+      assert.equal(
+        proactiveCalls.length,
+        proactiveBeforeDirected,
+        "App explicit reply_feishu_group / reply_qq with threadId MUST NOT fall back to sendProactiveToOwners",
+      );
+      assert.ok(
+        outboundCalls.some(
+          (c) => c.ch === "feishu" && (c.opts as { threadId?: string }).threadId === "oc_target_group_88",
+        ),
+        "reply_feishu_group must reach feishu sendOutbound with exact target chatId",
+      );
+      assert.ok(
+        outboundCalls.some(
+          (c) => c.ch === "qq" && (c.opts as { threadId?: string }).threadId === "qq_target_peer_1",
+        ),
+        "reply_qq must reach qq sendOutbound with exact target chatId",
+      );
     } finally {
       await relay.close();
       rmSync(dir, { recursive: true, force: true });
@@ -1562,7 +1600,7 @@ describe("Track 7: Bidirectional async bridges + chaos stress tests (WeChat, QQ,
     assert.equal(evilWxProv.poll(wxAttempt.id)?.errorCode, "invalid_qr");
     evilWxProv.close();
 
-    // 3. P1-6: ConnectorTester blocks unsaved ilinkai.weixin.qq.com without issuing raw DNS/HEAD probe
+    // 3. P1-6 & R2-P2: ConnectorTester blocks unsaved ilinkai.weixin.qq.com & wechat.com without issuing raw DNS/HEAD probe
     let testerLookups = 0;
     const tester = new ConnectorTester({
       lookup: async () => {
@@ -1570,10 +1608,50 @@ describe("Track 7: Bidirectional async bridges + chaos stress tests (WeChat, QQ,
         return [];
       },
     });
-    const wxProbe = await tester.check({ kind: "wechat", endpoint: "https://ilinkai.weixin.qq.com/" });
-    assert.equal(wxProbe.ok, false);
-    assert.match(wxProbe.message, /扫码|凭证/);
-    assert.equal(testerLookups, 0, "ConnectorTester must not probe ilinkai.weixin.qq.com without sealed secret");
+    for (const wxEp of ["https://ilinkai.weixin.qq.com/", "https://api.wechat.com/"]) {
+      const wxProbe = await tester.check({ kind: "wechat", endpoint: wxEp });
+      assert.equal(wxProbe.ok, false);
+      assert.match(wxProbe.message, /扫码|凭证/);
+    }
+    assert.equal(testerLookups, 0, "ConnectorTester must not probe weixin.qq.com / wechat.com without sealed secret");
+
+    // 3c. R2-P1-1: Instant HTTP 200 empty getupdates response MUST pace instead of tight-loop spinning CPU
+    const spinEnv = createTempConfig();
+    let emptyPollCount = 0;
+    const spinBridge = new WechatBridgeManager({
+      getSecret: (id) => spinEnv.config.getConnectorSecret(id),
+      saveSecret: (id, sec, actor) => spinEnv.config.setConnectorSecret(id, sec, actor),
+      askAssistant: async () => "ok",
+      emptyPollMinPaceMs: 120,
+      fetchImpl: async () => {
+        emptyPollCount += 1;
+        return jsonResp({ errcode: 0, ret: 0, msgs: [] });
+      },
+    });
+    try {
+      // Also verify wechat.com endpoint enriches to needs_credentials when secret is missing
+      const unsealedWechatCom = spinBridge.enrichConnector({
+        id: "c_wx_com_unsealed",
+        kind: "wechat",
+        label: "微信国际",
+        enabled: true,
+        endpoint: "https://ilink.wechat.com/",
+      });
+      assert.equal(unsealedWechatCom.liveState, "needs_credentials");
+
+      const spinConn: AssistantConnectorConfig = { id: "c_wx_empty_pace", kind: "wechat", role: "im", label: "微信", enabled: true };
+      spinEnv.config.setConnectorSecret(
+        spinConn.id,
+        { kind: "wechat", botToken: "tok_pace", baseUrl: "https://ilinkai.weixin.qq.com", ownerIlinkId: "wx_owner_pace" },
+        "tester",
+      );
+      spinBridge.sync([spinConn]);
+      await new Promise((r) => setTimeout(r, 280));
+      assert.ok(emptyPollCount >= 1 && emptyPollCount <= 4, `instant empty getupdates must be paced (got ${emptyPollCount} calls in 280ms)`);
+    } finally {
+      spinBridge.close();
+      spinEnv.cleanup();
+    }
 
     // 3b. #507 Spec: WeChat proactive send before any inbound message (!contextToken) returns clear Chinese hint
     const noCtxEnv = createTempConfig();

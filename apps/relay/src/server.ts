@@ -823,11 +823,12 @@ export class Relay {
     },
   ): OutboundChannelAdapter {
     return async (payload) => {
-      // Proactive notices (`payload.notice`) and cross-channel escalations MUST ALWAYS go to
-      // the owner via `sendProactiveToOwners()` so foreign/group `threadId`s never poison target
-      // channels. Reserve `sendOutbound()` strictly for same-channel explicit replies.
-      const isCrossChannel = Boolean(payload.sourceChannel && payload.sourceChannel !== payload.channel);
-      if (!payload.notice && !isCrossChannel && (payload.threadId || payload.replyToMessageId)) {
+      // Proactive notices (`payload.notice`, e.g. `notify_owner` / `dispatchProactiveNotice`)
+      // MUST ALWAYS route to the owner via `sendProactiveToOwners()` so foreign/group `threadId`s
+      // never poison target channels. Explicit `sendChannelReply` calls (no `payload.notice`)
+      // with a target `threadId` or `replyToMessageId` (including App -> `reply_feishu_group` /
+      // `reply_qq`) dispatch directly to that target via `sendOutbound()`.
+      if (!payload.notice && (payload.threadId || payload.replyToMessageId)) {
         return bridge.sendOutbound({
           text: payload.plainText,
           threadId: payload.threadId,
