@@ -100,19 +100,42 @@ describe("P0 file encoding auto-detection, explicit reopen, lossless roundtrip, 
       assert.equal(res.text?.startsWith("\uFEFF"), false, `${fx.name} decoded text must not leak BOM U+FEFF`);
     }
 
-    // Binary payloads MUST stay classified as binary
-    const binarySamples: Array<[string, Uint8Array]> = [
-      ["png.bin", Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])],
-      ["sqlite.bin", Buffer.from("SQLite format 3\0\x10\x00\x01\x01\x00\x40\x20\x20", "latin1")],
-      ["bare-bom.bin", Uint8Array.from([0xff, 0xfe])],
-      ["odd-utf16.bin", Uint8Array.from([0xff, 0xfe, 0x41])],
-      ["bad-utf8.bin", Uint8Array.from([0xff, 0xfe, 0xfd])],
-      ["utf32le.bin", Uint8Array.from([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00])],
-      ["c0-ctrl.bin", Uint8Array.from([0x41, 0x42, 0x03, 0x04, 0x45])],
-      ["c1-bin.bin", Uint8Array.from([0x80, 0x85, 0x90, 0x9f, 0x81])],
+    // Standalone looksBinary(2-byte BOM without totalSize) must remain true for legacy binary-sniff contract
+    assert.equal(looksBinary(Uint8Array.from([0xff, 0xfe])), true);
+    assert.equal(looksBinary(Uint8Array.from([0xfe, 0xff])), true);
+
+    // Binary payloads MUST stay classified as binary (including forged UTF-16 BOM binaries, C1/nonchar/PUA, and odd >8 KiB files)
+    const oddUtf16Over8KiB = new Uint8Array(8193);
+    oddUtf16Over8KiB[0] = 0xff;
+    oddUtf16Over8KiB[1] = 0xfe;
+    for (let i = 2; i < 8192; i += 2) {
+      oddUtf16Over8KiB[i] = 0x41;
+      oddUtf16Over8KiB[i + 1] = 0x00;
+    }
+    oddUtf16Over8KiB[8192] = 0x42;
+
+    const binarySamples: Array<[string, Uint8Array, boolean]> = [
+      ["png.bin", Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), true],
+      ["sqlite.bin", Buffer.from("SQLite format 3\0\x10\x00\x01\x01\x00\x40\x20\x20", "latin1"), true],
+      ["odd-utf16.bin", Uint8Array.from([0xff, 0xfe, 0x41]), true],
+      ["bad-utf8.bin", Uint8Array.from([0xff, 0xfe, 0xfd]), true],
+      ["forged-le-deadbeef.bin", Uint8Array.from([0xff, 0xfe, 0xde, 0xad, 0xbe, 0xef]), true],
+      ["forged-be-deadbeef.bin", Uint8Array.from([0xfe, 0xff, 0xde, 0xad, 0xbe, 0xef]), true],
+      ["utf16-nonchar-ffff.bin", Uint8Array.from([0xff, 0xfe, 0xff, 0xff]), true],
+      ["utf16-nonchar-fffe.bin", Uint8Array.from([0xff, 0xfe, 0xfe, 0xff]), true],
+      ["utf16-nonchar-fdd0.bin", Uint8Array.from([0xff, 0xfe, 0xd0, 0xfd]), true],
+      ["utf16-repl-fffd.bin", Uint8Array.from([0xff, 0xfe, 0xfd, 0xff]), true],
+      ["utf16-del.bin", Uint8Array.from([0xff, 0xfe, 0x7f, 0x00]), true],
+      ["utf16-c1.bin", Uint8Array.from([0xff, 0xfe, 0x85, 0x00]), true],
+      ["utf16-odd-8193.bin", oddUtf16Over8KiB, false],
+      ["utf32le.bin", Uint8Array.from([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]), true],
+      ["c0-ctrl.bin", Uint8Array.from([0x41, 0x42, 0x03, 0x04, 0x45]), true],
+      ["c1-bin.bin", Uint8Array.from([0x80, 0x85, 0x90, 0x9f, 0x81]), true],
     ];
-    for (const [name, bytes] of binarySamples) {
-      assert.equal(looksBinary(bytes), true, `${name} must satisfy looksBinary() === true`);
+    for (const [name, bytes, checkSniffLooksBinary] of binarySamples) {
+      if (checkSniffLooksBinary) {
+        assert.equal(looksBinary(bytes), true, `${name} must satisfy looksBinary() === true`);
+      }
       writeFileSync(join(root, name), bytes);
       const res = await readFileSlice(root, { path: name });
       assert.equal(res.binary, true, `${name} must read as binary`);
@@ -349,5 +372,67 @@ describe("P0 file encoding auto-detection, explicit reopen, lossless roundtrip, 
       assert.equal(det.binary, false);
       assert.equal(decodeBytesWithEncoding(raw, enc), "hello world\n");
     }
+  });
+
+  test("P2-3: saving empty string to UTF-16LE/UTF-16BE keeps 2-byte BOM editable without bricking into binary", async () => {
+    const cases: Array<{ name: string; encoding: FileEncoding; bom: Uint8Array }> = [
+      { name: "empty-utf16le.txt", encoding: "utf-16le", bom: UTF16LE_BOM_BYTES },
+      { name: "empty-utf16be.txt", encoding: "utf-16be", bom: UTF16BE_BOM_BYTES },
+    ];
+    for (const c of cases) {
+      writeFileSync(join(root, c.name), encodeTextWithEncoding("初始内容\n", c.encoding));
+      const cleared = await writeFileContent(root, { path: c.name, content: "", force: true });
+      assert.equal(cleared.encoding, c.encoding);
+      assert.equal(cleared.bom, true);
+      assert.deepEqual(readFileSync(join(root, c.name)), Buffer.from(c.bom));
+
+      const emptyRead = await readFileSlice(root, { path: c.name });
+      assert.equal(emptyRead.binary, false, `${c.name} must remain text after clearing to empty string`);
+      assert.equal(emptyRead.encoding, c.encoding);
+      assert.equal(emptyRead.bom, true);
+      assert.equal(emptyRead.text, "");
+
+      // Subsequent save without explicit encoding must still preserve UTF-16 + BOM
+      const rewritten = await writeFileContent(root, {
+        path: c.name,
+        content: "清空后重新写入\n",
+        expectedMtime: emptyRead.mtime,
+      });
+      assert.equal(rewritten.encoding, c.encoding);
+      assert.equal(rewritten.bom, true);
+      assert.deepEqual(
+        readFileSync(join(root, c.name)),
+        Buffer.from(encodeTextWithEncoding("清空后重新写入\n", c.encoding)),
+      );
+    }
+  });
+
+  test("P2-4: UTF-16 random-access mid-surrogate offset skips low surrogate with zero U+FFFD & Shift-JIS U+00A5 parity", async () => {
+    for (const enc of ["utf-16le", "utf-16be"] as const) {
+      const name = `surrogate-random-${enc}.txt`;
+      writeFileSync(join(root, name), encodeTextWithEncoding("🚀A", enc));
+
+      // offset=1 (inside BOM) aligns to byte 2 and reads full "🚀A"
+      const at1 = await readFileSlice(root, { path: name, offset: 1, maxBytes: 16 });
+      assert.equal(at1.offset, 2);
+      assert.equal(at1.text, "🚀A");
+      assert.equal(at1.text?.includes("\uFFFD"), false);
+
+      // offset=3 (odd inside high surrogate -> aligns to byte 4 = low surrogate -> skips to byte 6 = "A")
+      const at3 = await readFileSlice(root, { path: name, offset: 3, maxBytes: 16 });
+      assert.equal(at3.offset, 6);
+      assert.equal(at3.text, "A");
+      assert.equal(at3.text?.includes("\uFFFD"), false);
+
+      // offset=4 (directly on low surrogate -> skips to byte 6 = "A")
+      const at4 = await readFileSlice(root, { path: name, offset: 4, maxBytes: 16 });
+      assert.equal(at4.offset, 6);
+      assert.equal(at4.text, "A");
+      assert.equal(at4.text?.includes("\uFFFD"), false);
+    }
+
+    // WHATWG Shift_JIS encoder parity with Rust encoding_rs::SHIFT_JIS (U+00A5 -> 0x5C, U+203E -> 0x7E)
+    const sjisYen = encodeTextWithEncoding("¥100‾", "shift_jis");
+    assert.deepEqual(Array.from(sjisYen), [0x5c, 0x31, 0x30, 0x30, 0x7e]);
   });
 });

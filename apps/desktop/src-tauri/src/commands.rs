@@ -4016,7 +4016,8 @@ pub(crate) fn write_local_file_sync_with_roots_and_encoding(
     home_dir: Option<&std::path::Path>,
 ) -> Result<LocalWriteResult, String> {
     use crate::file_encoding::{
-        detect_file_encoding, encode_text_with_encoding, normalize_file_encoding, FileEncoding,
+        detect_file_encoding_with_size, encode_text_with_encoding, normalize_file_encoding,
+        FileEncoding,
     };
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4085,7 +4086,11 @@ pub(crate) fn write_local_file_sync_with_roots_and_encoding(
             let read_n = head_fh
                 .read(&mut head_buf)
                 .map_err(|e| format!("无法校验目标文件类型：{e}"))?;
-            let sniffed = detect_file_encoding(&head_buf[..read_n], (read_n as u64) < meta.len());
+            let sniffed = detect_file_encoding_with_size(
+                &head_buf[..read_n],
+                (read_n as u64) < meta.len(),
+                Some(meta.len()),
+            );
             if sniffed.binary {
                 return Err("目标文件为二进制文件，禁止按纯文本覆写".into());
             }
@@ -4288,7 +4293,7 @@ pub(crate) fn read_local_file_slice_with_encoding_sync(
     encoding: Option<&str>,
 ) -> Result<LocalFileSlice, String> {
     use crate::file_encoding::{
-        cut_encoded_chunk_boundary, decode_bytes_with_encoding, detect_file_encoding,
+        cut_encoded_chunk_boundary, decode_bytes_with_encoding, detect_file_encoding_with_size,
         normalize_file_encoding, FileEncoding, UTF16BE_BOM_BYTES, UTF16LE_BOM_BYTES,
         UTF8_BOM_BYTES,
     };
@@ -4537,7 +4542,11 @@ pub(crate) fn read_local_file_slice_with_encoding_sync(
         };
         (enc, bom_present)
     } else {
-        let detected = detect_file_encoding(&sniff_buf, (sniff_buf.len() as u64) < size);
+        let detected = detect_file_encoding_with_size(
+            &sniff_buf,
+            (sniff_buf.len() as u64) < size,
+            Some(size),
+        );
         if detected.binary {
             return Ok(LocalFileSlice {
                 path: display_path,
@@ -4590,7 +4599,7 @@ pub(crate) fn read_local_file_slice_with_encoding_sync(
     }
 
     let extra_head = if start_offset == 0 { bom_len } else { 0 };
-    let want = ((size - start_offset).min((limit.saturating_add(4).saturating_add(extra_head)) as u64)) as usize;
+    let want = ((size - start_offset).min((limit.saturating_add(6).saturating_add(extra_head)) as u64)) as usize;
     let mut buf = Vec::with_capacity(want);
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
@@ -4663,6 +4672,17 @@ pub(crate) fn read_local_file_slice_with_encoding_sync(
                 if (start_offset - bom_len as u64) % 2 != 0 && !buf.is_empty() {
                     skip = 1;
                     start_offset += 1;
+                }
+                if skip + 2 <= buf.len() {
+                    let unit = if active_encoding == FileEncoding::Utf16Le {
+                        u16::from_le_bytes([buf[skip], buf[skip + 1]])
+                    } else {
+                        u16::from_be_bytes([buf[skip], buf[skip + 1]])
+                    };
+                    if (0xDC00..=0xDFFF).contains(&unit) {
+                        skip += 2;
+                        start_offset += 2;
+                    }
                 }
             }
             _ => {}
@@ -7520,6 +7540,108 @@ mod tests {
         .unwrap_err();
         assert!(bin_err.contains("二进制"), "expected binary rejection, got: {bin_err}");
         assert_eq!(std::fs::read(&png_path).unwrap(), png_bytes);
+
+        // 6. P2-3: Saving empty string "" to existing UTF-16LE / UTF-16BE preserves 2-byte BOM without bricking
+        for (fname, enc, bom) in [
+            ("empty-le.txt", FileEncoding::Utf16Le, &UTF16LE_BOM_BYTES[..]),
+            ("empty-be.txt", FileEncoding::Utf16Be, &UTF16BE_BOM_BYTES[..]),
+        ] {
+            let fp = work.join(fname);
+            std::fs::write(&fp, encode_text_with_encoding("初始内容\n", enc)).unwrap();
+            let cleared = write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                fname,
+                "",
+                None,
+                None,
+                true,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert_eq!(cleared.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(cleared.bom, Some(true));
+            assert_eq!(std::fs::read(&fp).unwrap(), bom);
+
+            let read_empty = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                fname,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!read_empty.binary, "2-byte BOM empty {fname} must not brick to binary");
+            assert_eq!(read_empty.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(read_empty.bom, Some(true));
+            assert_eq!(read_empty.text.as_deref(), Some(""));
+
+            let refilled = write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                fname,
+                "恢复写入中文\n",
+                None,
+                Some(read_empty.mtime),
+                false,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert_eq!(refilled.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(
+                std::fs::read(&fp).unwrap(),
+                encode_text_with_encoding("恢复写入中文\n", enc)
+            );
+        }
+
+        // 7. P2-2: > 8 KiB odd-length UTF-16 BOM file and forged FF FE DE AD BE EF rejected as binary
+        let mut odd_u16 = vec![0xFFu8, 0xFEu8];
+        for _ in 0..4095 {
+            odd_u16.extend_from_slice(&[b'A', 0x00]);
+        }
+        odd_u16.push(b'A'); // total 8193 bytes (odd!)
+        std::fs::write(work.join("odd-8193.bin"), &odd_u16).unwrap();
+        std::fs::write(work.join("forged-deadbeef.bin"), [0xFF, 0xFE, 0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        for bin_name in ["odd-8193.bin", "forged-deadbeef.bin"] {
+            let r = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                bin_name,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(r.binary, "{bin_name} must be detected as binary");
+            assert!(write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                bin_name,
+                "overwrite",
+                None,
+                None,
+                true,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .is_err());
+        }
+
+        // 8. P2-4: Random access offset > 0 landing on UTF-16 low surrogate skips cleanly with 0 U+FFFD
+        let surr_file = work.join("utf16-surrogate.txt");
+        std::fs::write(&surr_file, encode_text_with_encoding("🚀A", FileEncoding::Utf16Le)).unwrap();
+        for start_off in [3u64, 4u64] {
+            let slice = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                "utf16-surrogate.txt",
+                Some(16),
+                Some(start_off),
+                None,
+            )
+            .unwrap();
+            assert!(!slice.binary);
+            assert_eq!(slice.offset, 6);
+            assert_eq!(slice.text.as_deref(), Some("A"));
+            assert!(!slice.text.as_deref().unwrap_or("").contains('\u{FFFD}'));
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

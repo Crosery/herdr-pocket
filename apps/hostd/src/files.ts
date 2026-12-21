@@ -1424,7 +1424,7 @@ export async function readFileSlice(
         (activeEncoding === "utf-16le" && sniffed >= 2 && sniffSlice[0] === 0xff && sniffSlice[1] === 0xfe) ||
         (activeEncoding === "utf-16be" && sniffed >= 2 && sniffSlice[0] === 0xfe && sniffSlice[1] === 0xff);
     } else {
-      const detected = detectFileEncoding(sniffSlice, { isTruncatedSniff: sniffed < size });
+      const detected = detectFileEncoding(sniffSlice, { isTruncatedSniff: sniffed < size, totalSize: size });
       if (detected.binary) {
         return { ...base, binary: true, kind: "binary", truncated: false, offset: 0, bytes: 0 };
       }
@@ -1447,7 +1447,7 @@ export async function readFileSlice(
       };
     }
 
-    const want = Math.min(maxBytes + 4 + (offset === 0 ? bomLen : 0), size - offset);
+    const want = Math.min(maxBytes + 6 + (offset === 0 ? bomLen : 0), size - offset);
     const buf = Buffer.alloc(want);
     const got = await readHandleSlice(fh, real, buf, 0, want, offset);
 
@@ -1481,6 +1481,16 @@ export async function readFileSlice(
       while (start < got && start < 4 && (buf[start]! & 0xc0) === 0x80) start++;
     } else if (activeEncoding === "utf-16le" || activeEncoding === "utf-16be") {
       if ((offset - bomLen) % 2 !== 0 && got > 0) start = 1;
+      // If aligned position lands on a trailing UTF-16 low surrogate (0xDC00..0xDFFF), skip 2 bytes to the next full scalar.
+      if (start + 2 <= got) {
+        const unit =
+          activeEncoding === "utf-16le"
+            ? buf[start]! | (buf[start + 1]! << 8)
+            : (buf[start]! << 8) | buf[start + 1]!;
+        if (unit >= 0xdc00 && unit <= 0xdfff) {
+          start += 2;
+        }
+      }
     }
     offset += start;
     const rawPayload = buf.subarray(start, got);
@@ -1823,6 +1833,7 @@ export async function writeFileContent(
           const sniffRead = await readHandleSlice(sniffFh, realTarget, sniffBuf, 0, sniffBuf.length, 0);
           const detected = detectFileEncoding(sniffBuf.subarray(0, sniffRead), {
             isTruncatedSniff: sniffRead < existingSize,
+            totalSize: existingSize,
           });
           if (!detected.binary) {
             targetEncoding = detected.encoding;

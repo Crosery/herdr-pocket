@@ -534,6 +534,14 @@ describe("P0 Editor Status Bar: Go-to-Line, Indent, EOL, Encoding Reopen/Save, L
                 path: p,
                 ...(encoding ? { encoding } : {}),
               }),
+            mutateMockFileExternally: (p: string, content: string, encoding?: string) =>
+              mockApi.call("dev-mac", "files.write", {
+                agent: DEMO_AGENT.key,
+                path: p,
+                content,
+                ...(encoding ? { encoding } : {}),
+                force: true,
+              }),
             getActiveModelState: async () => {
               const monaco = await loadMonacoEngine();
               const eds = monaco.editor.getEditors();
@@ -588,7 +596,6 @@ describe("P0 Editor Status Bar: Go-to-Line, Indent, EOL, Encoding Reopen/Save, L
               }}
             >
               <FileViewer
-                key={filePath}
                 tab={{ path: filePath, title: fileTitle, agentKey: DEMO_AGENT.key }}
                 agent={DEMO_AGENT}
                 active={true}
@@ -869,8 +876,16 @@ describe("P0 Editor Status Bar: Go-to-Line, Indent, EOL, Encoding Reopen/Save, L
     assert.equal(savedBom.bom, true);
     assert.ok(savedBom.text.includes("你好世界，编码切换无损保存"));
 
+    // P1-1 (same file): Reopening encoding popover after Save-with-Encoding MUST reset tab back to safe "reopen"
     await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
-    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-save"]') !== null`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-reopen"]') !== null`);
+    const sameFileTabState = await cdp.evalJson<{ reopenSelected: string | null; saveSelected: string | null }>(`({
+      reopenSelected: document.querySelector('[data-testid="monaco-encoding-tab-reopen"]')?.getAttribute('aria-selected') ?? null,
+      saveSelected: document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.getAttribute('aria-selected') ?? null,
+    })`);
+    assert.equal(sameFileTabState.reopenSelected, "true", "Encoding popover must reset to reopen tab after saving");
+    assert.equal(sameFileTabState.saveSelected, "false");
+
     await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.click()`);
     await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-opt-utf-16le"]')?.click()`);
     await cdp.waitFor(`(document.querySelector('[data-testid="monaco-status-encoding"]')?.textContent || '').trim() === 'UTF-16 LE'`);
@@ -880,6 +895,113 @@ describe("P0 Editor Status Bar: Go-to-Line, Indent, EOL, Encoding Reopen/Save, L
     assert.equal(savedUtf16.encoding, "utf-16le");
     assert.equal(savedUtf16.bom, true);
     assert.ok(savedUtf16.text.includes("你好世界，编码切换无损保存"));
+
+    // P1-1 (reused instance across file switch): Switch from src/gbk-demo.ts to src/indent-4.ts WITHOUT unmounting FileViewer
+    const indentBeforeSwitch = await cdp.evalJson<{ encoding: string; mtime: number }>(
+      `window.__statusBarHarness.readMockFile('src/indent-4.ts')`,
+    );
+    await cdp.evalJson(`window.__statusBarHarness.openFile('src/indent-4.ts', 'indent-4.ts')`);
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="pocket-monaco-editor"][data-monaco-ready="1"][data-monaco-encoding="utf-8"]') !== null`,
+    );
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-reopen"]') !== null`);
+    const switchedTabState = await cdp.evalJson<{ reopenSelected: string | null; saveSelected: string | null }>(`({
+      reopenSelected: document.querySelector('[data-testid="monaco-encoding-tab-reopen"]')?.getAttribute('aria-selected') ?? null,
+      saveSelected: document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.getAttribute('aria-selected') ?? null,
+    })`);
+    assert.equal(
+      switchedTabState.reopenSelected,
+      "true",
+      "Switching files on reused PocketMonacoEditor must default encoding popover to reopen",
+    );
+    assert.equal(switchedTabState.saveSelected, "false");
+    // Clicking an encoding must REOPEN (never silently overwrite disk!)
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-opt-iso-8859-1"]')?.click()`);
+    await cdp.waitFor(`(document.querySelector('[data-testid="monaco-status-encoding"]')?.textContent || '').trim() === 'Latin-1'`);
+    const indentAfterReopen = await cdp.evalJson<{ encoding: string; mtime: number }>(
+      `window.__statusBarHarness.readMockFile('src/indent-4.ts')`,
+    );
+    assert.equal(indentAfterReopen.encoding, indentBeforeSwitch.encoding, "Reopen click must not alter file encoding on disk");
+    assert.equal(indentAfterReopen.mtime, indentBeforeSwitch.mtime, "Reopen click must not write or bump mtime on disk");
+
+    // P1-1 (popover left open on Save tab during file switch): open Save tab, switch file without closing -> popover closes & resets to reopen
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-save"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.click()`);
+    await cdp.evalJson(`window.__statusBarHarness.openFile('src/gbk-demo.ts', 'gbk-demo.ts')`);
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="pocket-monaco-editor"][data-monaco-ready="1"][data-monaco-encoding="utf-16le"]') !== null`,
+    );
+    assert.equal(
+      await cdp.evalJson<boolean>(`document.querySelector('[data-testid="monaco-popover-encoding"]') === null`),
+      true,
+      "Switching files while encoding popover is open must close the popover",
+    );
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-reopen"]') !== null`);
+    assert.equal(
+      await cdp.evalJson<string | null>(
+        `document.querySelector('[data-testid="monaco-encoding-tab-reopen"]')?.getAttribute('aria-selected') ?? null`,
+      ),
+      "true",
+      "Encoding popover left on save tab before file switch must reset to reopen on new file",
+    );
+    await cdp.pressKey("Escape", "Escape", 27);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-popover-encoding"]') === null`);
+
+    // P2-1: Conflict modal forced overwrite preserves targetEncoding from "通过编码保存" & cancel clears pending encoding
+    await cdp.evalJson(
+      `window.__statusBarHarness.mutateMockFileExternally('src/gbk-demo.ts', '// external disk update\\n', 'utf-16le')`,
+    );
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-save"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.click()`);
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-opt-gb18030"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') !== null`);
+
+    const beforeForceConfirm = await cdp.evalJson<{ encoding: string }>(
+      `window.__statusBarHarness.readMockFile('src/gbk-demo.ts')`,
+    );
+    assert.equal(beforeForceConfirm.encoding, "utf-16le", "Conflict modal must block write until user chooses overwrite");
+
+    await cdp.evalJson(`document.querySelector('[data-testid="conflict-force-save-btn"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') === null`);
+    await cdp.waitFor(`(document.querySelector('[data-testid="monaco-status-encoding"]')?.textContent || '').trim() === 'GB18030'`);
+    const afterForceConfirm = await cdp.evalJson<{ encoding: string; bom: boolean; text: string }>(
+      `window.__statusBarHarness.readMockFile('src/gbk-demo.ts')`,
+    );
+    assert.equal(afterForceConfirm.encoding, "gb18030", "Forced overwrite after save-with-encoding conflict must preserve targetEncoding");
+    assert.equal(afterForceConfirm.bom, false);
+    assert.ok(afterForceConfirm.text.includes("你好世界，编码切换无损保存"));
+
+    // Verify canceling a save-with-encoding conflict does NOT leak targetEncoding into a subsequent normal Save conflict
+    await cdp.evalJson(
+      `window.__statusBarHarness.mutateMockFileExternally('src/gbk-demo.ts', '// external update 2\\n', 'gb18030')`,
+    );
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-encoding"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="monaco-encoding-tab-save"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-tab-save"]')?.click()`);
+    await cdp.evalJson(`document.querySelector('[data-testid="monaco-encoding-opt-utf-8-bom"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') !== null`);
+    await cdp.evalJson(`(() => {
+      const btn = Array.from(document.querySelectorAll('.pk-dialog button')).find((b) => (b.textContent || '').trim() === '取消');
+      btn?.click();
+    })()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') === null`);
+    await cdp.evalJson(`window.__statusBarHarness.appendLineInEditor('// normal-save-after-cancel\\n')`);
+    await cdp.waitFor(`document.querySelector('[data-testid="file-save-btn"]:not([disabled])') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="file-save-btn"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') !== null`);
+    await cdp.evalJson(`document.querySelector('[data-testid="conflict-force-save-btn"]')?.click()`);
+    await cdp.waitFor(`document.querySelector('[data-testid="conflict-force-save-btn"]') === null`);
+    await cdp.waitFor(`document.querySelector('.file-head-dirty-pill') === null`);
+    const afterNormalConflictSave = await cdp.evalJson<{ encoding: string; bom: boolean; text: string }>(
+      `window.__statusBarHarness.readMockFile('src/gbk-demo.ts')`,
+    );
+    assert.equal(afterNormalConflictSave.encoding, "gb18030", "Canceled save-with-encoding conflict must not leak target encoding");
+    assert.equal(afterNormalConflictSave.bom, false);
+    assert.ok(afterNormalConflictSave.text.includes("// normal-save-after-cancel"));
 
     // 6. Language switcher (PocketSelect, 0 native <select>)
     await cdp.evalJson(`document.querySelector('[data-testid="monaco-status-lang-wrap"] button')?.click()`);

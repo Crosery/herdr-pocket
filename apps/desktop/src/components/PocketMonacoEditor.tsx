@@ -344,13 +344,14 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       setLocalFallbackEncoding(encoding);
     }, [encoding]);
 
-    // Reset language, popovers, and initial cursor when switching files.
+    // Reset language, popovers, encoding action tab, and initial cursor when switching files.
     useEffect(() => {
       setLanguageId(detectedLangId);
       setMinimapEnabled(!largeProfileRef.current.disableMinimap);
       setWordWrap(false);
       setOpenMenu(null);
       setMenuPlacement(null);
+      setEncodingActionTab("reopen");
       pendingCursorRef.current = initialCursor ?? null;
     }, [detectedLangId, fileKey]);
 
@@ -363,15 +364,20 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     const closeStatusMenu = useCallback(() => {
       setOpenMenu(null);
       setMenuPlacement(null);
+      setEncodingActionTab("reopen");
     }, []);
 
     const toggleStatusMenu = useCallback((kind: StatusPopoverKind, trigger: HTMLElement | null) => {
       if (openMenuRef.current === kind) {
         setOpenMenu(null);
         setMenuPlacement(null);
+        setEncodingActionTab("reopen");
         return;
       }
       if (!trigger) return;
+      if (kind === "encoding") {
+        setEncodingActionTab("reopen");
+      }
       setMenuPlacement(computePopoverPlacement(trigger, kind));
       setOpenMenu(kind);
     }, []);
@@ -392,16 +398,14 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         if (!target) return;
         if (popoverRef.current?.contains(target)) return;
         if (triggerFor(openMenu)?.contains(target)) return;
-        setOpenMenu(null);
-        setMenuPlacement(null);
+        closeStatusMenu();
       };
 
       const onKeyDown = (ev: KeyboardEvent) => {
         if (ev.key === "Escape") {
           ev.preventDefault();
           ev.stopPropagation();
-          setOpenMenu(null);
-          setMenuPlacement(null);
+          closeStatusMenu();
           editorRef.current?.focus();
         }
       };
@@ -409,16 +413,14 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       const onResize = () => {
         const trigger = triggerFor(openMenu);
         if (!trigger) {
-          setOpenMenu(null);
-          setMenuPlacement(null);
+          closeStatusMenu();
           return;
         }
         setMenuPlacement(computePopoverPlacement(trigger, openMenu));
       };
 
       const onGlobalClose = () => {
-        setOpenMenu(null);
-        setMenuPlacement(null);
+        closeStatusMenu();
       };
 
       window.addEventListener("pointerdown", onPointerDown, true);
@@ -433,7 +435,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         window.removeEventListener("resize", onResize);
         window.removeEventListener("pocket:close-popovers", onGlobalClose);
       };
-    }, [openMenu]);
+    }, [closeStatusMenu, openMenu]);
 
     const scheduleLayout = useCallback(() => {
       const ed = editorRef.current;
@@ -689,8 +691,9 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
 
     const handleEncodingOptionSelect = useCallback(
       (targetEncoding: FileEncoding) => {
+        const action = encodingActionTab;
         closeStatusMenu();
-        if (encodingActionTab === "reopen") {
+        if (action === "reopen") {
           if (onReopenWithEncoding) {
             onReopenWithEncoding(targetEncoding);
           } else {
@@ -879,6 +882,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
                   ev.stopPropagation();
                   setOpenMenu(null);
                   setMenuPlacement(null);
+                  setEncodingActionTab("reopen");
                   return;
                 }
                 if (hasVisibleMonacoOverlay(hostRef.current)) {

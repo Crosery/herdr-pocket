@@ -2617,6 +2617,7 @@ export function FileViewer({
   const [saving, setSaving] = useState(false);
   const [saveRev, setSaveRev] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
+  const pendingConflictEncodingRef = useRef<FileEncoding | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [reloadingConflict, setReloadingConflict] = useState(false);
   const [mdSplitPreview, setMdSplitPreview] = useState(false);
@@ -2638,6 +2639,7 @@ export function FileViewer({
     setMdSplitPreview(false);
     autoEditAppliedKeyRef.current = null;
     userExitedEditKeyRef.current = null;
+    pendingConflictEncodingRef.current = null;
   }, [tab.absPath, tab.path]);
   useEffect(() => {
     if (!editing) {
@@ -3464,6 +3466,7 @@ export function FileViewer({
     userExitedEditKeyRef.current = null;
     setSaving(false);
     savingRef.current = false;
+    pendingConflictEncodingRef.current = null;
     setConflictOpen(false);
     setDiscardOpen(false);
     pendingExitPreviewRef.current = null;
@@ -3618,6 +3621,7 @@ export function FileViewer({
     setDraft(text);
     setInitialEditCursor(tab.line ? { lineNumber: tab.line, column: 1 } : null);
     setEditing(true);
+    pendingConflictEncodingRef.current = null;
     setConflictOpen(false);
     setDiscardOpen(false);
     pendingExitPreviewRef.current = null;
@@ -3641,6 +3645,7 @@ export function FileViewer({
       setDraft(text);
       setInitialEditCursor(cursor);
       setEditing(true);
+      pendingConflictEncodingRef.current = null;
       setConflictOpen(false);
       setDiscardOpen(false);
       pendingExitPreviewRef.current = null;
@@ -3875,12 +3880,14 @@ export function FileViewer({
               },
         );
         setSaveRev((v) => v + 1);
+        pendingConflictEncodingRef.current = null;
         setConflictOpen(false);
         toast(encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存");
         return true;
       } catch (e) {
         const err = e as RelayError;
         if (err?.code === "conflict") {
+          pendingConflictEncodingRef.current = targetEncoding ?? (force ? pendingConflictEncodingRef.current : null);
           setConflictOpen(true);
         } else {
           toast(fileError(e), true);
@@ -3903,6 +3910,7 @@ export function FileViewer({
         if (fresh) {
           setDraft(lastFullTextRef.current);
           setPendingReopenEncoding(null);
+          pendingConflictEncodingRef.current = null;
           setConflictOpen(false);
           toast(`已通过 ${getFileEncodingMeta(targetEncoding).label} 重新打开`);
         }
@@ -3940,6 +3948,7 @@ export function FileViewer({
       const fresh = await read();
       if (fresh) {
         setDraft(lastFullTextRef.current);
+        pendingConflictEncodingRef.current = null;
         setConflictOpen(false);
         toast("已重新加载最新内容");
       }
@@ -5290,7 +5299,10 @@ export function FileViewer({
       <PocketModal
         open={conflictOpen}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !saving && !reloadingConflict) setConflictOpen(false);
+          if (!nextOpen && !saving && !reloadingConflict) {
+            pendingConflictEncodingRef.current = null;
+            setConflictOpen(false);
+          }
         }}
         title="文件已被外部修改"
         subtitle="在你编辑期间，磁盘上的文件已被 Agent 或其他程序更新。请选择重新加载最新内容，或使用当前内容强制覆盖保存。"
@@ -5306,14 +5318,26 @@ export function FileViewer({
           </div>
         </div>
         <div className="file-modal-actions">
-          <PocketButton variant="ghost" disabled={saving || reloadingConflict} onClick={() => setConflictOpen(false)}>
+          <PocketButton
+            variant="ghost"
+            disabled={saving || reloadingConflict}
+            onClick={() => {
+              pendingConflictEncodingRef.current = null;
+              setConflictOpen(false);
+            }}
+          >
             取消
           </PocketButton>
           <PocketButton variant="soft" disabled={saving || reloadingConflict} onClick={() => void reloadLatestFromConflict()}>
             <RotateCw size={13} />
             <span>{reloadingConflict ? "重新加载中…" : "重新加载最新内容"}</span>
           </PocketButton>
-          <PocketButton variant="danger" disabled={saving || reloadingConflict} onClick={() => void saveEdit(true)}>
+          <PocketButton
+            variant="danger"
+            disabled={saving || reloadingConflict}
+            data-testid="conflict-force-save-btn"
+            onClick={() => void saveEdit(true, pendingConflictEncodingRef.current ?? undefined)}
+          >
             <Save size={13} />
             <span>{saving ? "覆盖保存中…" : "强制覆盖保存"}</span>
           </PocketButton>

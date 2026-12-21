@@ -2039,7 +2039,7 @@ export const mockApi = {
       if (!hit || hit.kind !== "file") throw Object.assign(new Error("没有这个文件"), { code: "not_found" });
       if (hit.private) throw Object.assign(new Error("这个文件可能含有密钥，不能查看"), { code: "forbidden" });
       const rawBytes = hit.rawBytes ?? encodeTextWithEncoding(hit.body ?? "", hit.encoding ?? "utf-8");
-      const detected = detectFileEncoding(rawBytes);
+      const detected = detectFileEncoding(rawBytes, { isTruncatedSniff: false, totalSize: rawBytes.byteLength });
       const activeEncoding: FileEncoding = explicitEncoding ?? (detected.binary ? "utf-8" : detected.encoding);
       const hasBom =
         (activeEncoding === "utf-8-bom" && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf) ||
@@ -2098,7 +2098,9 @@ export const mockApi = {
       const targetEncoding: FileEncoding =
         explicitEncoding ??
         hit?.encoding ??
-        (hit?.rawBytes ? detectFileEncoding(hit.rawBytes).encoding : "utf-8");
+        (hit?.rawBytes
+          ? detectFileEncoding(hit.rawBytes, { isTruncatedSniff: false, totalSize: hit.rawBytes.byteLength }).encoding
+          : "utf-8");
       const rawBytes = encodeTextWithEncoding(params.content, targetEncoding);
       const byteSize = rawBytes.byteLength;
       if (byteSize > FILES_LIMITS.writeMax) {

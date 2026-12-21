@@ -96,11 +96,33 @@ fn is_disallowed_control_code_unit(code: u16) -> bool {
     code == 0x00 || (0x01..=0x08).contains(&code) || (0x0E..=0x1A).contains(&code) || (0x1C..=0x1F).contains(&code)
 }
 
+fn is_disallowed_utf16_bmp_code_unit(code: u16) -> bool {
+    is_disallowed_control_code_unit(code)
+        || (0x007F..=0x009F).contains(&code)
+        || (0xE000..=0xF8FF).contains(&code)
+        || (0xFDD0..=0xFDEF).contains(&code)
+        || matches!(code, 0xFFFD | 0xFFFE | 0xFFFF)
+}
+
 fn has_disallowed_c0_control_bytes(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| is_disallowed_control_code_unit(b as u16))
 }
 
-fn is_valid_utf16_with_bom(bytes: &[u8], little_endian: bool, is_truncated_sniff: bool) -> bool {
+fn is_valid_utf16_with_bom(
+    bytes: &[u8],
+    little_endian: bool,
+    is_truncated_sniff: bool,
+    total_size: Option<u64>,
+) -> bool {
+    if let Some(sz) = total_size {
+        if sz % 2 != 0 {
+            return false;
+        }
+        // An exact 2-byte UTF-16 BOM file on disk is a valid empty UTF-16 text file.
+        if sz == 2 && bytes.len() == 2 {
+            return true;
+        }
+    }
     if bytes.len() < MIN_UTF16_BOM_TEXT_BYTES {
         return false;
     }
@@ -115,9 +137,6 @@ fn is_valid_utf16_with_bom(bytes: &[u8], little_endian: bool, is_truncated_sniff
         } else {
             u16::from_be_bytes([bytes[i], bytes[i + 1]])
         };
-        if is_disallowed_control_code_unit(unit) {
-            return false;
-        }
         if (0xD800..=0xDBFF).contains(&unit) {
             if i + 2 >= body_end {
                 return is_truncated_sniff;
@@ -130,10 +149,17 @@ fn is_valid_utf16_with_bom(bytes: &[u8], little_endian: bool, is_truncated_sniff
             if !(0xDC00..=0xDFFF).contains(&low) {
                 return false;
             }
+            let scalar = 0x10000u32 + (((unit as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
+            if scalar >= 0xF0000 || (scalar & 0xFFFF) == 0xFFFE || (scalar & 0xFFFF) == 0xFFFF {
+                return false;
+            }
             i += 4;
             continue;
         }
         if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        }
+        if is_disallowed_utf16_bmp_code_unit(unit) {
             return false;
         }
         i += 2;
@@ -365,6 +391,14 @@ fn looks_like_latin1_text(bytes: &[u8]) -> bool {
 }
 
 pub fn detect_file_encoding(head: &[u8], is_truncated_sniff: bool) -> DetectedFileEncoding {
+    detect_file_encoding_with_size(head, is_truncated_sniff, None)
+}
+
+pub fn detect_file_encoding_with_size(
+    head: &[u8],
+    is_truncated_sniff: bool,
+    total_size: Option<u64>,
+) -> DetectedFileEncoding {
     if head.is_empty() {
         return DetectedFileEncoding {
             binary: false,
@@ -401,7 +435,7 @@ pub fn detect_file_encoding(head: &[u8], is_truncated_sniff: bool) -> DetectedFi
     }
 
     if head.starts_with(&UTF16LE_BOM_BYTES) {
-        if is_valid_utf16_with_bom(head, true, is_truncated_sniff) {
+        if is_valid_utf16_with_bom(head, true, is_truncated_sniff, total_size) {
             return DetectedFileEncoding {
                 binary: false,
                 encoding: FileEncoding::Utf16Le,
@@ -416,7 +450,7 @@ pub fn detect_file_encoding(head: &[u8], is_truncated_sniff: bool) -> DetectedFi
     }
 
     if head.starts_with(&UTF16BE_BOM_BYTES) {
-        if is_valid_utf16_with_bom(head, false, is_truncated_sniff) {
+        if is_valid_utf16_with_bom(head, false, is_truncated_sniff, total_size) {
             return DetectedFileEncoding {
                 binary: false,
                 encoding: FileEncoding::Utf16Be,
@@ -719,6 +753,13 @@ mod tests {
             &[0xFF, 0xFE],
             &[0xFF, 0xFE, 0x41],
             &[0xFF, 0xFE, 0xFD],
+            &[0xFF, 0xFE, 0xDE, 0xAD, 0xBE, 0xEF],
+            &[0xFE, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF],
+            &[0xFF, 0xFE, 0xFF, 0xFF],
+            &[0xFF, 0xFE, 0xFE, 0xFF],
+            &[0xFF, 0xFE, 0xD0, 0xFD],
+            &[0xFF, 0xFE, 0x7F, 0x00],
+            &[0xFF, 0xFE, 0x85, 0x00],
             &[0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00],
             &[0x41, 0x00, 0x42, 0x43],
             &[0x80, 0x85, 0x90, 0x9F],
@@ -730,6 +771,25 @@ mod tests {
                 bytes
             );
         }
+
+        // Exact 2-byte UTF-16 BOM empty file on disk is accepted when total_size == Some(2)
+        let empty_le = detect_file_encoding_with_size(&UTF16LE_BOM_BYTES, false, Some(2));
+        assert!(!empty_le.binary && empty_le.encoding == FileEncoding::Utf16Le && empty_le.bom);
+        let empty_be = detect_file_encoding_with_size(&UTF16BE_BOM_BYTES, false, Some(2));
+        assert!(!empty_be.binary && empty_be.encoding == FileEncoding::Utf16Be && empty_be.bom);
+
+        // > 8 KiB odd-length UTF-16 BOM file MUST be rejected as binary
+        let mut odd_head = vec![0xFFu8, 0xFEu8];
+        for _ in 0..4095 {
+            odd_head.extend_from_slice(&[b'A', 0x00]);
+        }
+        assert!(detect_file_encoding_with_size(&odd_head, true, Some(8193)).binary);
+
+        // Shift-JIS U+00A5 parity -> 0x5C
+        assert_eq!(
+            encode_text_with_encoding("\u{00A5}100", FileEncoding::ShiftJis),
+            vec![0x5C, b'1', b'0', b'0']
+        );
     }
 
     #[test]

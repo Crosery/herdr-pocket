@@ -128,6 +128,18 @@ function isDisallowedControlCodeUnit(code: number): boolean {
   return false;
 }
 
+function isDisallowedUtf16BmpCodeUnit(code: number): boolean {
+  if (isDisallowedControlCodeUnit(code)) return true;
+  // Reject DEL and C1 control characters (U+007F..U+009F)
+  if (code >= 0x007f && code <= 0x009f) return true;
+  // Reject BMP Private Use Area (catches forged binary payloads such as FF FE DE AD BE EF)
+  if (code >= 0xe000 && code <= 0xf8ff) return true;
+  // Reject Unicode noncharacters (U+FDD0..U+FDEF, U+FFFE, U+FFFF) and replacement char (U+FFFD)
+  if (code >= 0xfdd0 && code <= 0xfdef) return true;
+  if (code === 0xfffd || code === 0xfffe || code === 0xffff) return true;
+  return false;
+}
+
 function hasDisallowedC0ControlBytes(bytes: Uint8Array): boolean {
   for (let i = 0; i < bytes.length; i += 1) {
     if (isDisallowedControlCodeUnit(bytes[i]!)) return true;
@@ -135,7 +147,17 @@ function hasDisallowedC0ControlBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
-function isValidUtf16WithBom(bytes: Uint8Array, littleEndian: boolean, isTruncatedSniff: boolean): boolean {
+function isValidUtf16WithBom(
+  bytes: Uint8Array,
+  littleEndian: boolean,
+  isTruncatedSniff: boolean,
+  totalSize?: number,
+): boolean {
+  if (totalSize !== undefined) {
+    if (totalSize % 2 !== 0) return false;
+    // An exact 2-byte UTF-16 BOM file on disk is a valid empty UTF-16 text file.
+    if (totalSize === 2 && bytes.length === 2) return true;
+  }
   if (bytes.length < MIN_UTF16_BOM_TEXT_BYTES) return false;
   if (!isTruncatedSniff && bytes.length % 2 !== 0) return false;
   const bodyEnd = bytes.length - ((bytes.length - 2) % 2);
@@ -144,7 +166,6 @@ function isValidUtf16WithBom(bytes: Uint8Array, littleEndian: boolean, isTruncat
     const unit = littleEndian
       ? bytes[i]! | (bytes[i + 1]! << 8)
       : (bytes[i]! << 8) | bytes[i + 1]!;
-    if (isDisallowedControlCodeUnit(unit)) return false;
     if (unit >= 0xd800 && unit <= 0xdbff) {
       if (i + 2 >= bodyEnd) {
         // Trailing high surrogate is valid only when truncated at the sniff window boundary.
@@ -154,12 +175,18 @@ function isValidUtf16WithBom(bytes: Uint8Array, littleEndian: boolean, isTruncat
         ? bytes[i + 2]! | (bytes[i + 3]! << 8)
         : (bytes[i + 2]! << 8) | bytes[i + 3]!;
       if (low < 0xdc00 || low > 0xdfff) return false;
+      const scalar = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+      // Reject supplementary PUA (Planes 15-16) and plane noncharacters (U+xFFFE / U+xFFFF).
+      if (scalar >= 0xf0000 || (scalar & 0xffff) === 0xfffe || (scalar & 0xffff) === 0xffff) {
+        return false;
+      }
       i += 4;
       continue;
     }
     if (unit >= 0xdc00 && unit <= 0xdfff) {
       return false;
     }
+    if (isDisallowedUtf16BmpCodeUnit(unit)) return false;
     i += 2;
   }
   return true;
@@ -366,9 +393,10 @@ function looksLikeLatin1Text(bytes: Uint8Array): boolean {
  */
 export function detectFileEncoding(
   head: Uint8Array,
-  opts?: { isTruncatedSniff?: boolean },
+  opts?: { isTruncatedSniff?: boolean; totalSize?: number },
 ): DetectedFileEncoding {
-  const isTruncatedSniff = Boolean(opts?.isTruncatedSniff);
+  const totalSize = opts?.totalSize;
+  const isTruncatedSniff = opts?.isTruncatedSniff ?? (totalSize !== undefined ? head.length < totalSize : false);
   if (head.length === 0) {
     return { binary: false, encoding: "utf-8", bom: false };
   }
@@ -391,14 +419,14 @@ export function detectFileEncoding(
   }
 
   if (head.length >= 2 && head[0] === 0xff && head[1] === 0xfe) {
-    if (isValidUtf16WithBom(head, true, isTruncatedSniff)) {
+    if (isValidUtf16WithBom(head, true, isTruncatedSniff, totalSize)) {
       return { binary: false, encoding: "utf-16le", bom: true };
     }
     return { binary: true, encoding: "utf-8", bom: false };
   }
 
   if (head.length >= 2 && head[0] === 0xfe && head[1] === 0xff) {
-    if (isValidUtf16WithBom(head, false, isTruncatedSniff)) {
+    if (isValidUtf16WithBom(head, false, isTruncatedSniff, totalSize)) {
       return { binary: false, encoding: "utf-16be", bom: true };
     }
     return { binary: true, encoding: "utf-8", bom: false };
@@ -593,6 +621,9 @@ function getCjkEncodeTables(encoding: CjkCandidate): CjkEncodeTables {
     tables = { twoByte };
   } else if (encoding === "shift_jis") {
     const single = new Map<string, number>();
+    // WHATWG Shift_JIS encoder parity with encoding_rs::SHIFT_JIS: U+00A5 -> 0x5C, U+203E -> 0x7E.
+    single.set("\u00a5", 0x5c);
+    single.set("\u203e", 0x7e);
     const td = new TextDecoder("shift_jis", { fatal: false });
     for (let b = 0xa1; b <= 0xdf; b += 1) {
       const ch = td.decode(new Uint8Array([b]));
