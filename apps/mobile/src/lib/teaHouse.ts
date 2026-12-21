@@ -70,6 +70,12 @@ export interface TeaPendingInvitePreview {
   handshakeKey?: string;
 }
 
+export interface TeaInviteSheetScope {
+  kind: TeaInviteKind;
+  roomId?: string;
+  roomTitle?: string;
+}
+
 export interface MobileTeaIncomingAlert {
   id: string;
   roomId: string;
@@ -99,9 +105,11 @@ export interface TeaHouseStoreState {
   vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
   accountEditorExpanded: boolean;
+  inviteSheetScope: TeaInviteSheetScope | null;
   latestIncomingAlert: MobileTeaIncomingAlert | null;
   setAccountEditorExpanded: (expanded: boolean) => void;
   toggleAccountEditor: () => void;
+  setInviteSheetScope: (scope: TeaInviteSheetScope | null) => void;
   dismissIncomingAlert: () => void;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
@@ -149,6 +157,7 @@ function emptyStoreData() {
     vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
     accountEditorExpanded: false,
+    inviteSheetScope: null as TeaInviteSheetScope | null,
     latestIncomingAlert: null as MobileTeaIncomingAlert | null,
   };
 }
@@ -615,6 +624,10 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     set((state) => ({ accountEditorExpanded: !state.accountEditorExpanded }));
   },
 
+  setInviteSheetScope(scope: TeaInviteSheetScope | null): void {
+    set({ inviteSheetScope: scope });
+  },
+
   dismissIncomingAlert(): void {
     set({ latestIncomingAlert: null });
   },
@@ -679,6 +692,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   async regenerateVaultSyncKey(): Promise<string> {
+    installMobileCryptoPolyfill();
     const fresh = generateTeaVaultSyncKey();
     await get().setCustomPairSecret(fresh);
     return fresh;
@@ -687,6 +701,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   async clearCustomPairSecret(): Promise<boolean> {
     const server = useSettings.getState().server;
     if (!server) return false;
+    installMobileCryptoPolyfill();
     const fresh = generateTeaVaultSyncKey();
     await get().setCustomPairSecret(fresh);
     return get().ready;
@@ -698,6 +713,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     }
     const { server, deviceId } = useSettings.getState();
     if (!server) return false;
+    installMobileCryptoPolyfill();
     const isDemo = isMockServer(server);
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
     const scopeKey = `${server}::${effectiveDeviceId}`;

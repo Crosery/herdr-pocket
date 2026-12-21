@@ -358,12 +358,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const queuedInviteLink = useTeaHouse((s) => s.queuedInviteLink);
   const vaultSyncKey = useTeaHouse((s) => s.vaultSyncKey);
   const accountEditorExpanded = useTeaHouse((s) => s.accountEditorExpanded);
+  const inviteSheetScope = useTeaHouse((s) => s.inviteSheetScope);
   const latestIncomingAlert = useTeaHouse((s) => s.latestIncomingAlert);
   const showAccountEditor = shouldExpandTeaAccountPanel({
     ready,
     vaultLocked,
     userExpanded: accountEditorExpanded,
   });
+  const inviteSheetOpen = inviteSheetScope !== null;
+  const inviteScope = inviteSheetScope ?? { kind: "dm" as TeaInviteKind };
 
   const [refreshing, setRefreshing] = useState(false);
 
@@ -396,10 +399,6 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const vaultSummary = useMemo(() => formatTeaVaultSummary(vaultMeta), [vaultMeta]);
 
   // Invite & Group sheet/dialog states
-  const [inviteSheetOpen, setInviteSheetOpen] = useState(false);
-  const [inviteScope, setInviteScope] = useState<{ kind: TeaInviteKind; roomId?: string; roomTitle?: string }>({
-    kind: "dm",
-  });
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
   const [invitePreviewBusy, setInvitePreviewBusy] = useState(false);
@@ -527,7 +526,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   // Dismiss invite sheet before showing confirmation dialog (prevents iOS modal stacking conflict).
   useEffect(() => {
     if (pendingInvitePreview) {
-      setInviteSheetOpen(false);
+      useTeaHouse.getState().setInviteSheetScope(null);
     }
   }, [pendingInvitePreview]);
 
@@ -606,15 +605,14 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
 
   const openScanForTeaInvite = useCallback(() => {
     Keyboard.dismiss();
-    setInviteSheetOpen(false);
+    useTeaHouse.getState().setInviteSheetScope(null);
     router.push("/scan");
   }, []);
 
   const openAddFriendSheet = useCallback(async () => {
     Keyboard.dismiss();
-    setInviteScope({ kind: "dm" });
     setInviteInput("");
-    setInviteSheetOpen(true);
+    useTeaHouse.getState().setInviteSheetScope({ kind: "dm" });
     const current = useTeaHouse.getState().activeInvite;
     const matchesDm =
       current &&
@@ -683,9 +681,8 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const openGroupInviteSheet = useCallback(
     async (roomId: string, roomTitle: string) => {
       Keyboard.dismiss();
-      setInviteScope({ kind: "group", roomId, roomTitle });
       setInviteInput("");
-      setInviteSheetOpen(true);
+      useTeaHouse.getState().setInviteSheetScope({ kind: "group", roomId, roomTitle });
       const current = useTeaHouse.getState().activeInvite;
       const matchesScope =
         current &&
@@ -731,7 +728,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     setInvitePreviewBusy(true);
     try {
       await useTeaHouse.getState().previewInvite(raw);
-      setInviteSheetOpen(false);
+      useTeaHouse.getState().setInviteSheetScope(null);
       setInviteInput("");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "邀请链接无效或已过期");
@@ -744,7 +741,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     setInvitePreviewBusy(true);
     try {
       await useTeaHouse.getState().previewDemoIncomingInvite();
-      setInviteSheetOpen(false);
+      useTeaHouse.getState().setInviteSheetScope(null);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "演示邀请生成失败");
     } finally {
@@ -1675,12 +1672,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   flex: 1,
                   height: 32,
                   borderRadius: radius.pill,
-                  backgroundColor: pressed ? m.surface3 : m.primary,
+                  backgroundColor: m.primary,
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
                   gap: 5,
-                  opacity: !ready ? 0.5 : 1,
+                  opacity: !ready ? 0.5 : pressed ? 0.82 : 1,
                 })}
               >
                 <MaterialCommunityIcons name="account-plus-outline" size={14} color={m.onPrimary} />
@@ -2931,10 +2928,10 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     <View style={{ flex: 1 }}>
       {activeRoom ? renderChatView(activeRoom) : renderRosterView()}
 
-      {/* Ephemeral Group Invite Sheet (triggered from inside an active Group Chat) */}
+      {/* Ephemeral Invite & Quick Add Friend Sheet */}
       <PocketSheet
         visible={inviteSheetOpen}
-        onDismiss={() => setInviteSheetOpen(false)}
+        onDismiss={() => useTeaHouse.getState().setInviteSheetScope(null)}
         title={inviteScope.kind === "group" ? "邀请加入群聊" : `${TEA_INVITE_TTL_MINUTES} 分钟临时邀请`}
         sub={
           inviteScope.kind === "group" && inviteScope.roomTitle

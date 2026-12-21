@@ -29,17 +29,21 @@ import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import {
   clearRouterPushes,
+  clearRouterReplaces,
   clearSharedPayloads,
   clickRenderedLabel,
   clickRenderedTestId,
   createOsCsprngProvider,
+  getCapturedPressedStyle,
   getLoadedModuleTrace,
   getRouterPushes,
+  getRouterReplaces,
   getSharedPayloads,
   getTopLevelImportSpecifiers,
   registerMobileTeaHermesHooks,
   renderThemedMobileTeaHouse,
   setHermesNativeCryptoProviders,
+  triggerScannedBarcode,
   withShadowedGlobalCrypto,
 } from "./_teaHermesRenderHelper.mjs";
 
@@ -65,11 +69,14 @@ const { useSettings } = await import("../src/lib/store.ts");
 const { setTeaHouseEnabled, useAssistant } = await import("../src/lib/assistant.ts");
 const {
   TEA_CARD_TEST_IDS,
+  TEA_SCAN_TARGET_ROUTE,
   TEA_UX_TEST_IDS,
+  parseScannedMobileTeaInviteUrl,
   shouldExpandTeaAccountPanel,
 } = await import("../src/lib/teaHouseHelpers.ts");
 const { ThemeRoot } = await import("../src/theme/theme.tsx");
 const { MobileTeaHouseView } = await import("../src/components/MobileTeaHouseView.tsx");
+const { default: ScanScreen } = await import("../src/app/scan.tsx");
 
 const { installMobileCryptoPolyfill, MOBILE_CRYPTO_MAX_CHUNK_BYTES } = cryptoPolyfillMod;
 const { useTeaHouse } = bootObservation.teaHouseMod;
@@ -264,10 +271,10 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
         const brokenCrypto = brokenTarget.crypto as Crypto;
         assert.throws(() => brokenCrypto.getRandomValues(new Uint8Array(16)), /SecRandomCopyBytes/);
 
-        // Short native CSPRNG return fails closed instead of leaving trailing zero bytes
-        const shortTarget: Record<string, unknown> = {};
+        // Short native CSPRNG return fails closed for BOTH randomBytes AND ExpoCrypto.getRandomValues
+        const shortRandomBytesTarget: Record<string, unknown> = {};
         installMobileCryptoPolyfill({
-          target: shortTarget,
+          target: shortRandomBytesTarget,
           provider: {
             randomBytes() {
               return new Uint8Array(4);
@@ -275,17 +282,71 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
           },
         });
         assert.throws(
-          () => (shortTarget.crypto as Crypto).getRandomValues(new Uint8Array(32)),
+          () => (shortRandomBytesTarget.crypto as Crypto).getRandomValues(new Uint8Array(32)),
           /invalid byte length/i,
         );
 
-        // Partial existing crypto object (no getRandomValues) gets patched cleanly & enforces guards
+        const shortExpoTarget: Record<string, unknown> = {};
+        installMobileCryptoPolyfill({
+          target: shortExpoTarget,
+          provider: {
+            getRandomValues<T extends ArrayBufferView>(): T {
+              return new Uint8Array(4) as unknown as T;
+            },
+          },
+        });
+        assert.throws(
+          () => (shortExpoTarget.crypto as Crypto).getRandomValues(new Uint8Array(32)),
+          /invalid byte length/i,
+        );
+
+        // Frozen empty crypto object is cleanly replaced with getRandomValues + randomUUID
         const { provider } = createOsCsprngProvider({ mode: "pocket-native" });
+        const frozenTarget: Record<string, unknown> = { crypto: Object.freeze({}) };
+        const frozenRes = installMobileCryptoPolyfill({ target: frozenTarget, provider });
+        assert.deepEqual(frozenRes, { installed: true, source: "pocket-native" });
+        const frozenCrypto = frozenTarget.crypto as Crypto;
+        assert.equal(frozenCrypto.getRandomValues(new Uint8Array(16)).some((b) => b !== 0), true);
+        assert.match(
+          frozenCrypto.randomUUID(),
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        );
+
+        // Existing crypto with getRandomValues but missing randomUUID gets randomUUID populated
+        const noUuidTarget: Record<string, unknown> = {
+          crypto: Object.freeze({
+            getRandomValues: frozenCrypto.getRandomValues,
+          }),
+        };
+        const noUuidRes = installMobileCryptoPolyfill({ target: noUuidTarget, provider });
+        assert.deepEqual(noUuidRes, { installed: false, source: "existing" });
+        assert.match(
+          (noUuidTarget.crypto as Crypto).randomUUID(),
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        );
+
+        // Partial existing crypto object (no getRandomValues) gets patched cleanly & enforces W3C guards
         const partialTarget: Record<string, unknown> = { crypto: { existingMarker: true } };
         const patchRes = installMobileCryptoPolyfill({ target: partialTarget, provider });
         assert.deepEqual(patchRes, { installed: true, source: "pocket-native" });
         const patchedCrypto = partialTarget.crypto as Crypto & { existingMarker?: boolean };
         assert.equal(patchedCrypto.existingMarker, true);
+
+        // All 9 W3C integer TypedArrays succeed
+        for (const view of [
+          new Int8Array(8),
+          new Uint8Array(8),
+          new Uint8ClampedArray(8),
+          new Int16Array(4),
+          new Uint16Array(4),
+          new Int32Array(2),
+          new Uint32Array(2),
+          new BigInt64Array(2),
+          new BigUint64Array(2),
+        ]) {
+          const out = patchedCrypto.getRandomValues(view);
+          assert.equal(out, view);
+        }
 
         // Non-zero byteOffset subarray fills only the subarray slice without corrupting neighbors
         const backing = new Uint8Array(48);
@@ -295,15 +356,33 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
         assert.equal(backing.subarray(32, 48).every((b) => b === 0), true);
         assert.equal(slice.some((b) => b !== 0), true);
 
-        // Zero-length buffer succeeds cleanly; floats / DataView / oversized chunk reject
+        // Zero-length buffer succeeds cleanly; Float16/Float32/Float64/DataView reject with TypeError;
+        // oversized (>65536B) rejects with QuotaExceededError
         const rawGetRandomValues = patchedCrypto.getRandomValues as unknown as (v: unknown) => unknown;
         assert.equal(patchedCrypto.getRandomValues(new Uint8Array(0)).byteLength, 0);
+        const Float16Ctor = (globalThis as unknown as { Float16Array?: new (len: number) => ArrayBufferView }).Float16Array;
+        if (typeof Float16Ctor === "function") {
+          assert.throws(() => rawGetRandomValues(new Float16Ctor(4)), TypeError);
+        }
         assert.throws(() => rawGetRandomValues(new Float32Array(4)), TypeError);
+        assert.throws(() => rawGetRandomValues(new Float64Array(4)), TypeError);
         assert.throws(() => rawGetRandomValues(new DataView(new ArrayBuffer(8))), TypeError);
         assert.throws(
           () => patchedCrypto.getRandomValues(new Uint8Array(MOBILE_CRYPTO_MAX_CHUNK_BYTES + 1)),
-          RangeError,
+          (err: unknown) => err instanceof Error && err.name === "QuotaExceededError",
         );
+
+        // Defensive polyfill inside teaHouse.ts regenerateVaultSyncKey / resetAndReinitialize
+        setHermesNativeCryptoProviders({ PocketNative: provider, ExpoCrypto: null });
+        useTeaHouse.getState().reset();
+        useSettings.getState().set({ server: "mock://demo", deviceId: "dev_hermes_defensive_rekey" });
+        await setTeaHouseEnabled(true);
+        const reinitOk = await useTeaHouse.getState().resetAndReinitialize();
+        assert.equal(reinitOk, true);
+        const regenerated = await useTeaHouse.getState().regenerateVaultSyncKey();
+        assert.ok(regenerated.length >= 43);
+        await setTeaHouseEnabled(false);
+        useTeaHouse.getState().reset();
       });
 
       assert.equal(mathRandomCalls, 0, "Math.random() must be invoked ZERO times");
@@ -436,8 +515,35 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
     assert.equal(collapsedAgainHtml.includes(`data-testid="${TEA_UX_TEST_IDS.accountEditorBody}"`), false);
     assert.ok(collapsedAgainHtml.includes('data-a11y-expanded="false"'));
 
-    // 4. Generate invite -> verify 一键分享 triggers Share.share & 扫码入座 navigates to /scan
-    const created = await useTeaHouse.getState().createInvite("dm");
+    // 4. Real click on + 加好友 opens the Add Friend & Scan Invite Sheet and keeps primary contrast on press
+    const lightBeforeSheet = renderMobileTea("light");
+    assert.equal(lightBeforeSheet.includes('data-rn-modal="true"'), false);
+    const pressedLight = getCapturedPressedStyle(TEA_UX_TEST_IDS.quickAddFriend);
+    assert.equal(pressedLight?.backgroundColor, "#18181b", "+ 加好友 pressed state must keep primary bg in Light");
+    assert.equal(pressedLight?.opacity, 0.82);
+
+    renderMobileTea("dark");
+    const pressedDark = getCapturedPressedStyle(TEA_UX_TEST_IDS.quickAddFriend);
+    assert.equal(pressedDark?.backgroundColor, "#fafafa", "+ 加好友 pressed state must keep primary bg in Dark");
+    assert.equal(pressedDark?.opacity, 0.82);
+
+    await clickRenderedTestId(TEA_UX_TEST_IDS.quickAddFriend);
+    assert.equal(useTeaHouse.getState().inviteSheetScope?.kind, "dm");
+    for (let i = 0; i < 20 && !useTeaHouse.getState().activeInvite; i += 1) {
+      await new Promise<void>((resolve) => {
+        setImmediate(() => resolve());
+      });
+    }
+    const activeAfterQuickAdd = useTeaHouse.getState().activeInvite;
+    assert.ok(activeAfterQuickAdd, "+ 加好友 must generate an active ephemeral invite");
+    assert.ok(activeAfterQuickAdd.url.includes("#k="), "+ 加好友 must generate a #k= ephemeral invite");
+    const sheetHtml = renderMobileTea("light");
+    assert.ok(sheetHtml.includes('data-rn-modal="true"'), "+ 加好友 must open PocketSheet modal");
+    assert.ok(sheetHtml.includes("通过邀请链接或扫码加入好友"));
+    assert.ok(sheetHtml.includes(activeAfterQuickAdd.url));
+
+    // Close sheet and verify 一键分享 triggers Share.share & 扫码入座 navigates to /scan
+    useTeaHouse.getState().setInviteSheetScope(null);
     clearSharedPayloads();
     clearRouterPushes();
     const inviteHtml = renderMobileTea("light");
@@ -447,13 +553,71 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
     await clickRenderedLabel("一键分享");
     const shared = getSharedPayloads();
     assert.equal(shared.length, 1);
-    assert.ok(shared[0]?.message?.includes(created.url));
+    assert.ok(shared[0]?.message?.includes(activeAfterQuickAdd.url));
 
     await clickRenderedLabel("扫码入座");
     assert.deepEqual(getRouterPushes(), ["/scan"]);
 
     await setTeaHouseEnabled(false);
     useTeaHouse.getState().reset();
+  });
+
+  test("9. ScanScreen strictly rejects bare tracking numbers/UUIDs/tokens and routes valid Tea House QR invites to /(tabs)?segment=teahouse", async () => {
+    // Pure strict QR URL parser checks
+    for (const nonTeaQr of [
+      "SF1234567890123",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "t_1234567890abcdef",
+      "https://example.com/order/SF1234567890123",
+      "https://example.com/profile?id=1234567890123",
+    ]) {
+      assert.equal(
+        parseScannedMobileTeaInviteUrl(nonTeaQr),
+        null,
+        `Must reject non-Tea-House QR payload: ${nonTeaQr}`,
+      );
+    }
+
+    for (const [raw, expectedPrefix] of [
+      ["herdr://tea/invite/t_1234567890abcdef#k=secret999999", "herdr://tea/invite/t_1234567890abcdef"],
+      ["herdrpocket://tea/invite/t_1234567890abcdef#k=secret999999", "herdr://tea/invite/t_1234567890abcdef"],
+      ["https://pocket.example.com/tea/invite/t_1234567890abcdef#k=secret999999", "https://pocket.example.com/tea/invite/"],
+      ["https://pocket.example.com/?teaInvite=t_1234567890abcdef#k=secret999999", "https://pocket.example.com/?teaInvite="],
+      ["https://pocket.example.com/#tea=t_1234567890abcdef&k=secret999999", "https://pocket.example.com/#tea="],
+    ] as const) {
+      const parsed = parseScannedMobileTeaInviteUrl(raw);
+      assert.ok(parsed && parsed.startsWith(expectedPrefix), `Expected valid Tea QR URL for ${raw}`);
+    }
+
+    // Real compiled <ScanScreen /> barcode callback tests
+    useTeaHouse.getState().reset();
+    useSettings.getState().set({ server: "mock://demo", deviceId: "dev_scan_tea" });
+    useAssistant.setState({ teaHouseEnabled: true });
+
+    try {
+      clearRouterReplaces();
+      renderThemedMobileTeaHouse(ThemeRoot, ScanScreen, {});
+
+      // Non-Tea barcodes MUST NOT queue an invite or hijack navigation
+      triggerScannedBarcode("SF1234567890123");
+      triggerScannedBarcode("550e8400-e29b-41d4-a716-446655440000");
+      triggerScannedBarcode("t_1234567890abcdef");
+      assert.equal(useTeaHouse.getState().queuedInviteLink, null);
+      assert.deepEqual(getRouterReplaces(), []);
+
+      // Valid explicit Tea House invite QR queues invite and routes directly to /(tabs)?segment=teahouse
+      const validQr = "herdrpocket://tea/invite/t_abcdef1234567890#k=handshakeKey1234";
+      triggerScannedBarcode(validQr);
+      assert.equal(
+        useTeaHouse.getState().queuedInviteLink,
+        "herdr://tea/invite/t_abcdef1234567890#k=handshakeKey1234",
+      );
+      assert.deepEqual(getRouterReplaces(), [TEA_SCAN_TARGET_ROUTE]);
+      assert.deepEqual(getRouterReplaces()[0], { pathname: "/(tabs)", params: { segment: "teahouse" } });
+    } finally {
+      useAssistant.setState({ teaHouseEnabled: false });
+      useTeaHouse.getState().reset();
+    }
   });
 
   test("7. vaultLocked === true auto-expands unlock & init guidance (empty-shell & populated vault) with zero red error banner", async () => {

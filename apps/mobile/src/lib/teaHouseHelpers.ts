@@ -16,6 +16,7 @@ import {
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
+  parseTeaInviteLink,
   type LiveAvatarBuiltinPresetId,
   type LiveAvatarRigConfigV1,
   type TeaDecryptedMessage,
@@ -467,3 +468,26 @@ export function normalizeMobileTeaInviteUrl(raw: string): string {
   }
   return trimmed;
 }
+
+const EXPLICIT_TEA_INVITE_QR_URL_RE =
+  /^(?:(?:herdr|herdrpocket):\/\/tea\/invite\/|https?:\/\/[^\s]*(?:\/tea\/|[?&]teaInvite=|#[^#\s]*\btea(?:Invite)?=))/i;
+
+/**
+ * Strictly parses QR code payloads for Tea House invitations in `scan.tsx`.
+ * Rejects bare tokens / arbitrary 12-96 char alphanumeric strings (e.g. courier tracking numbers,
+ * UUIDs, barcode IDs) so the camera scanner never hijacks unrelated QR codes as Tea House invites.
+ */
+export function parseScannedMobileTeaInviteUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !EXPLICIT_TEA_INVITE_QR_URL_RE.test(trimmed)) {
+    return null;
+  }
+  const normalized = normalizeMobileTeaInviteUrl(trimmed);
+  return parseTeaInviteLink(normalized) ? normalized : null;
+}
+
+/** Canonical Expo Router destination opening the Assistant Tea House tab directly from `/scan`. */
+export const TEA_SCAN_TARGET_ROUTE = {
+  pathname: "/(tabs)" as const,
+  params: { segment: "teahouse" as const },
+};

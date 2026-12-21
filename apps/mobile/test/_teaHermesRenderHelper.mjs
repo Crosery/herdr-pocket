@@ -17,8 +17,11 @@ let hooksRegistered = false;
 const loadedModuleTrace = [];
 const capturedHandlers = new Map();
 const capturedHandlersByLabel = new Map();
+const capturedPressedStyles = new Map();
 const sharedPayloads = [];
 const routerPushes = [];
+const routerReplaces = [];
+let capturedBarcodeHandler = null;
 
 export function createOsCsprngProvider(options = {}) {
   const { includeRandomUUID = true, mode = "pocket-native" } = options;
@@ -53,8 +56,13 @@ globalThis.__teaHermesNativeModules = {
 };
 globalThis.__teaHermesCapturedHandlers = capturedHandlers;
 globalThis.__teaHermesCapturedHandlersByLabel = capturedHandlersByLabel;
+globalThis.__teaHermesCapturedPressedStyles = capturedPressedStyles;
 globalThis.__teaHermesSharedPayloads = sharedPayloads;
 globalThis.__teaHermesRouterPushes = routerPushes;
+globalThis.__teaHermesRouterReplaces = routerReplaces;
+globalThis.__teaHermesSetBarcodeHandler = (fn) => {
+  capturedBarcodeHandler = fn;
+};
 
 export function setHermesNativeCryptoProviders(providers) {
   globalThis.__teaHermesNativeModules = {
@@ -85,6 +93,25 @@ export function getRouterPushes() {
 
 export function clearRouterPushes() {
   routerPushes.length = 0;
+}
+
+export function getRouterReplaces() {
+  return [...routerReplaces];
+}
+
+export function clearRouterReplaces() {
+  routerReplaces.length = 0;
+}
+
+export function getCapturedPressedStyle(testID) {
+  return capturedPressedStyles.get(testID) ?? null;
+}
+
+export function triggerScannedBarcode(data) {
+  if (typeof capturedBarcodeHandler !== "function") {
+    throw new Error("No CameraView onBarcodeScanned handler captured");
+  }
+  capturedBarcodeHandler({ data });
 }
 
 /**
@@ -172,6 +199,9 @@ const virtualModules = new Map([
             globalThis.__teaHermesCapturedHandlersByLabel.set(props.accessibilityLabel, props.onPress);
           }
         }
+        if (props.testID && typeof props.style === "function") {
+          globalThis.__teaHermesCapturedPressedStyles.set(props.testID, flattenStyle(props.style({ pressed: true })));
+        }
         const ch = typeof props.children === "function" ? props.children({ pressed: false }) : props.children;
         return React.createElement("button", { type: "button", ...cleanProps(props) }, ch);
       });
@@ -207,7 +237,7 @@ const virtualModules = new Map([
       export const RefreshControl = () => null;
       export const ActivityIndicator = () => React.createElement("span", { "data-rn-spinner": "true" });
       export const Keyboard = { dismiss() {}, addListener: () => ({ remove() {} }) };
-      export const Platform = { OS: "ios", select: (m) => m.ios ?? m.default };
+      export const Platform = { OS: "android", select: (m) => m.android ?? m.default };
       export const AppState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
       export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
       export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s, flatten: flattenStyle, absoluteFillObject: {} };
@@ -290,12 +320,27 @@ const virtualModules = new Map([
     `
       export const router = {
         push(target) { globalThis.__teaHermesRouterPushes.push(target); },
-        replace(target) { globalThis.__teaHermesRouterPushes.push(target); },
+        replace(target) { globalThis.__teaHermesRouterReplaces.push(target); },
         back() {},
-        canGoBack() { return false; },
+        canGoBack() { return true; },
       };
       export function useFocusEffect() {}
       export function useIsFocused() { return true; }
+    `,
+  ],
+  [
+    "expo-camera",
+    `
+      import React from "react";
+      export function useCameraPermissions() {
+        return [{ granted: true, canAskAgain: true }, async () => ({ granted: true })];
+      }
+      export function CameraView(props) {
+        if (typeof props.onBarcodeScanned === "function") {
+          globalThis.__teaHermesSetBarcodeHandler(props.onBarcodeScanned);
+        }
+        return React.createElement("div", { "data-camera-view": "true" }, props.children);
+      }
     `,
   ],
   ["expo-system-ui", `export async function setBackgroundColorAsync() {}`],
@@ -498,6 +543,8 @@ export function registerMobileTeaHermesHooks() {
 export function renderThemedMobileTeaHouse(ThemeRoot, MobileTeaHouseView, props) {
   capturedHandlers.clear();
   capturedHandlersByLabel.clear();
+  capturedPressedStyles.clear();
+  capturedBarcodeHandler = null;
   return renderToStaticMarkup(
     React.createElement(ThemeRoot, null, React.createElement(MobileTeaHouseView, props)),
   );

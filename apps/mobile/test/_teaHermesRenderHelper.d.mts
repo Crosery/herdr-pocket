@@ -24,6 +24,10 @@ export function getSharedPayloads(): Array<{ message?: string; url?: string; tit
 export function clearSharedPayloads(): void;
 export function getRouterPushes(): unknown[];
 export function clearRouterPushes(): void;
+export function getRouterReplaces(): unknown[];
+export function clearRouterReplaces(): void;
+export function getCapturedPressedStyle(testID: string): Record<string, unknown> | null;
+export function triggerScannedBarcode(data: string): void;
 export function withShadowedGlobalCrypto<T>(fn: () => Promise<T> | T): Promise<T>;
 export function getTopLevelImportSpecifiers(relPath: string): string[];
 export function registerMobileTeaHermesHooks(): void;

@@ -4,7 +4,7 @@ import { Text } from "react-native-paper";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { router } from "expo-router";
 import * as Haptics from "expo-haptics";
-import { parseJoinLink, parsePairLink, parseTeaInviteLink } from "@herdr-pocket/protocol";
+import { parseJoinLink, parsePairLink } from "@herdr-pocket/protocol";
 import { EmptyState, PageBackground } from "../components/ui";
 import { PocketButton } from "../components/pocket";
 import { usePalette } from "../theme/theme";
@@ -12,7 +12,10 @@ import { radius, space } from "../theme/tokens";
 import { useAssistant } from "../lib/assistant";
 import { markScannedInvite } from "../lib/session";
 import { useTeaHouse } from "../lib/teaHouse";
-import { normalizeMobileTeaInviteUrl } from "../lib/teaHouseHelpers";
+import {
+  TEA_SCAN_TARGET_ROUTE,
+  parseScannedMobileTeaInviteUrl,
+} from "../lib/teaHouseHelpers";
 
 export default function ScanScreen() {
   const p = usePalette();
@@ -54,28 +57,23 @@ export default function ScanScreen() {
         barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
         onBarcodeScanned={({ data }) => {
           if (handled.current) return;
-          // Three kinds of QR: device pair invite, device join request, and Tea House friend/group invite.
+          // Three kinds of QR: device pair invite, device join request, and explicit Tea House invite URL.
           const invite = parsePairLink(data);
           const join = invite ? null : parseJoinLink(data);
-          const normalizedTea = !invite && !join ? normalizeMobileTeaInviteUrl(data) : "";
-          const teaInvite = normalizedTea ? parseTeaInviteLink(normalizedTea) : null;
-          if (!invite && !join && !teaInvite) {
+          const teaInviteUrl = !invite && !join ? parseScannedMobileTeaInviteUrl(data) : null;
+          if (!invite && !join && !teaInviteUrl) {
             setHint("这不是 Herdr Pocket 的二维码哦");
             return;
           }
-          if (teaInvite) {
+          if (teaInviteUrl) {
             if (useAssistant.getState().teaHouseEnabled !== true) {
               setHint("请先在设置中开启茶话会后再扫码加入");
               return;
             }
             handled.current = true;
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-            useTeaHouse.getState().queueInviteLink(normalizedTea);
-            if (router.canGoBack()) {
-              router.back();
-            } else {
-              router.replace("/");
-            }
+            useTeaHouse.getState().queueInviteLink(teaInviteUrl);
+            router.replace(TEA_SCAN_TARGET_ROUTE);
             return;
           }
           handled.current = true;

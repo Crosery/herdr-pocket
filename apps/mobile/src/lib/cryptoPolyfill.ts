@@ -9,6 +9,8 @@
  * - Binds first-party `PocketNative.randomBytes` (`SecRandomCopyBytes` on iOS,
  *   `java.security.SecureRandom` on Android) or optional `ExpoCrypto.getRandomValues` when
  *   `globalThis.crypto.getRandomValues` is absent — adding ZERO extra npm/pod dependencies.
+ * - Enforces W3C WebCrypto's strict 9 integer TypedArray allowlist and `QuotaExceededError`
+ *   ceiling (65,536 bytes per call).
  * - NEVER falls back to `Math.random()` or any deterministic PRNG.
  * - Fails closed with an explicit error if no native OS CSPRNG is available or returns short data.
  */
@@ -70,6 +72,37 @@ type ExpoNativeModulesGlobal = {
   };
 };
 
+function isSupportedIntegerTypedArray(value: unknown): value is MobileCryptoIntegerTypedArray {
+  if (
+    value instanceof Int8Array ||
+    value instanceof Uint8Array ||
+    value instanceof Uint8ClampedArray ||
+    value instanceof Int16Array ||
+    value instanceof Uint16Array ||
+    value instanceof Int32Array ||
+    value instanceof Uint32Array
+  ) {
+    return true;
+  }
+  if (typeof BigInt64Array === "function" && value instanceof BigInt64Array) {
+    return true;
+  }
+  if (typeof BigUint64Array === "function" && value instanceof BigUint64Array) {
+    return true;
+  }
+  return false;
+}
+
+function createQuotaExceededError(byteLength: number): Error {
+  const message = `crypto.getRandomValues byteLength (${byteLength}) exceeds WebCrypto limit (${MOBILE_CRYPTO_MAX_CHUNK_BYTES})`;
+  if (typeof DOMException === "function") {
+    return new DOMException(message, "QuotaExceededError");
+  }
+  const err = new Error(message);
+  err.name = "QuotaExceededError";
+  return err;
+}
+
 function normalizeBytes(value: unknown): Uint8Array | null {
   if (value instanceof Uint8Array) return value;
   if (ArrayBuffer.isView(value)) {
@@ -106,22 +139,32 @@ function attachCryptoObject(target: Record<string, unknown>, value: CryptoLike):
   target.crypto = value;
 }
 
-function attachCryptoMethod<K extends "getRandomValues" | "randomUUID">(
+function tryAttachCryptoMethod<K extends "getRandomValues" | "randomUUID">(
   cryptoObj: CryptoLike,
   key: K,
   fn: CryptoLike[K],
-): void {
+): boolean {
   const desc = Object.getOwnPropertyDescriptor(cryptoObj, key);
-  if (!desc || desc.configurable) {
-    Object.defineProperty(cryptoObj, key, {
-      value: fn,
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-    return;
+  if (desc) {
+    if (!desc.configurable && !desc.writable) return false;
+  } else if (!Object.isExtensible(cryptoObj)) {
+    return false;
   }
-  cryptoObj[key] = fn;
+  try {
+    if (!desc || desc.configurable) {
+      Object.defineProperty(cryptoObj, key, {
+        value: fn,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    } else {
+      cryptoObj[key] = fn;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function resolveDefaultNativeCsprng(): {
@@ -163,9 +206,11 @@ function resolveDefaultNativeCsprng(): {
  * Ensures `target.crypto.getRandomValues` is backed by a real OS CSPRNG.
  *
  * - Returns `{ installed: false, source: "existing" }` when WebCrypto `getRandomValues` is
- *   already present (Node.js, browsers, newer JS engines).
+ *   already present (Node.js, browsers, newer JS engines), opportunistically filling missing
+ *   `randomUUID` from the existing `getRandomValues`.
  * - Binds `PocketNative.randomBytes` (iOS `SecRandomCopyBytes` / Android `SecureRandom`) or
  *   optional `ExpoCrypto.getRandomValues` when missing (React Native Hermes on iOS/Android).
+ * - Replaces frozen empty `target.crypto` objects cleanly rather than failing with extensibility errors.
  * - Throws fail-closed when neither WebCrypto nor a native OS CSPRNG is available.
  */
 export function installMobileCryptoPolyfill(
@@ -175,6 +220,18 @@ export function installMobileCryptoPolyfill(
   const existingCrypto = target.crypto as CryptoLike | undefined;
 
   if (existingCrypto && typeof existingCrypto.getRandomValues === "function") {
+    if (typeof existingCrypto.randomUUID !== "function") {
+      const existingGetRandomValues = existingCrypto.getRandomValues.bind(existingCrypto);
+      const fallbackRandomUUID = () =>
+        formatUuidV4FromBytes(existingGetRandomValues(new Uint8Array(UUID_V4_BYTE_LENGTH)));
+      if (!tryAttachCryptoMethod(existingCrypto, "randomUUID", fallbackRandomUUID)) {
+        attachCryptoObject(target, {
+          ...existingCrypto,
+          getRandomValues: existingGetRandomValues,
+          randomUUID: fallbackRandomUUID,
+        });
+      }
+    }
     return { installed: false, source: "existing" };
   }
 
@@ -207,20 +264,11 @@ export function installMobileCryptoPolyfill(
   }
 
   const boundGetRandomValues = <T extends ArrayBufferView>(typedArray: T): T => {
-    if (!ArrayBuffer.isView(typedArray)) {
-      throw new TypeError("crypto.getRandomValues requires an ArrayBufferView");
-    }
-    if (
-      typedArray instanceof Float32Array ||
-      typedArray instanceof Float64Array ||
-      typedArray instanceof DataView
-    ) {
-      throw new TypeError("crypto.getRandomValues requires an integer TypedArray");
+    if (!isSupportedIntegerTypedArray(typedArray)) {
+      throw new TypeError("crypto.getRandomValues requires a W3C integer TypedArray");
     }
     if (typedArray.byteLength > MOBILE_CRYPTO_MAX_CHUNK_BYTES) {
-      throw new RangeError(
-        `crypto.getRandomValues byteLength (${typedArray.byteLength}) exceeds WebCrypto limit (${MOBILE_CRYPTO_MAX_CHUNK_BYTES})`,
-      );
+      throw createQuotaExceededError(typedArray.byteLength);
     }
     if (typedArray.byteLength === 0) {
       return typedArray;
@@ -243,10 +291,15 @@ export function installMobileCryptoPolyfill(
       resolvedProvider,
       typedArray as unknown as MobileCryptoIntegerTypedArray,
     );
-    if (filled && (filled as unknown) !== (typedArray as unknown)) {
+    if (filled !== undefined && filled !== null && (filled as unknown) !== (typedArray as unknown)) {
+      const src = normalizeBytes(filled);
       const dst = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
-      const src = new Uint8Array(filled.buffer, filled.byteOffset, filled.byteLength);
-      dst.set(src.subarray(0, dst.byteLength));
+      if (!src || src.byteLength !== dst.byteLength) {
+        throw new Error(
+          `Native OS CSPRNG returned invalid byte length (expected ${dst.byteLength}, got ${src?.byteLength ?? 0})`,
+        );
+      }
+      dst.set(src);
     }
     return typedArray;
   };
@@ -258,9 +311,15 @@ export function installMobileCryptoPolyfill(
       : () => formatUuidV4FromBytes(boundGetRandomValues(new Uint8Array(UUID_V4_BYTE_LENGTH)));
 
   if (existingCrypto && typeof existingCrypto === "object") {
-    attachCryptoMethod(existingCrypto, "getRandomValues", boundGetRandomValues);
-    if (typeof existingCrypto.randomUUID !== "function") {
-      attachCryptoMethod(existingCrypto, "randomUUID", boundRandomUUID);
+    const attachedGrv = tryAttachCryptoMethod(existingCrypto, "getRandomValues", boundGetRandomValues);
+    const hasUuid = typeof existingCrypto.randomUUID === "function";
+    const attachedUuid = hasUuid || tryAttachCryptoMethod(existingCrypto, "randomUUID", boundRandomUUID);
+    if (!attachedGrv || !attachedUuid) {
+      attachCryptoObject(target, {
+        ...existingCrypto,
+        getRandomValues: boundGetRandomValues,
+        randomUUID: hasUuid ? existingCrypto.randomUUID : boundRandomUUID,
+      });
     }
   } else {
     attachCryptoObject(target, {
