@@ -20,6 +20,8 @@
  *     multi-channel reachout + cross-channel Ack-Stop.
  */
 import {
+  URGENT_ESCALATION_ACTIVE_POCKET_DELAY_MS,
+  URGENT_ESCALATION_AWAY_WAVE_DELAY_MS,
   channelDisplayLabel,
   formatOriginContextLine,
   type AssistantAnchorStatus,
@@ -28,6 +30,7 @@ import {
   type AssistantReachoutChannel,
   type AssistantTriageTier,
   type NoticeVerdict,
+  type OwnerActivitySnapshot,
 } from "@herdr-pocket/protocol";
 
 export interface TriageInput {
@@ -336,6 +339,179 @@ export function selectUrgentReachoutChannels(opts: {
   return [...chosen];
 }
 
+const DEFAULT_IM_ESCALATION_PRIORITY: readonly AssistantReachoutChannel[] = [
+  "wechat",
+  "qq",
+  "feishu",
+  "wecom",
+  "dingtalk",
+];
+const SOCIAL_IM_REACHOUT_SET = new Set<AssistantReachoutChannel>(DEFAULT_IM_ESCALATION_PRIORITY);
+
+export interface EscalationWave {
+  delayMs: number;
+  channels: AssistantReachoutChannel[];
+}
+
+export interface EscalationWavePlan {
+  wave1Channels: AssistantReachoutChannel[];
+  followupWaves: EscalationWave[];
+  rationale: string;
+}
+
+function rankBoundImChannelsForEscalation(opts: {
+  boundChannels?: readonly AssistantReachoutChannel[];
+  sourceChannel?: AssistantOriginChannel;
+  ownerActivity?: OwnerActivitySnapshot | null;
+}): AssistantReachoutChannel[] {
+  const boundSet = new Set<AssistantReachoutChannel>(
+    (opts.boundChannels ?? []).filter((ch) => SOCIAL_IM_REACHOUT_SET.has(ch)),
+  );
+  if (boundSet.size === 0) return [];
+
+  const recencyOrder = (opts.ownerActivity?.recentImChannelsByRecency ?? []).filter((ch) =>
+    boundSet.has(ch),
+  );
+  const combinedOrder: AssistantReachoutChannel[] = [];
+  for (const ch of recencyOrder) {
+    if (!combinedOrder.includes(ch)) combinedOrder.push(ch);
+  }
+  for (const ch of DEFAULT_IM_ESCALATION_PRIORITY) {
+    if (boundSet.has(ch) && !combinedOrder.includes(ch)) combinedOrder.push(ch);
+  }
+
+  // When an urgent incident came from an external IM channel where the owner has not responded,
+  // prefer backup IM channels first and leave the origin IM channel as last resort.
+  const srcAsIm =
+    opts.sourceChannel && SOCIAL_IM_REACHOUT_SET.has(opts.sourceChannel as AssistantReachoutChannel)
+      ? (opts.sourceChannel as AssistantReachoutChannel)
+      : undefined;
+  if (!srcAsIm) return combinedOrder;
+  const backups = combinedOrder.filter((ch) => ch !== srcAsIm);
+  return backups.length > 0 ? backups : combinedOrder;
+}
+
+/**
+ * Plans presence-aware multi-wave reachout escalation for `notify_owner`:
+ * - `normal`: strictly Herdr Pocket (`phone_push` + `desktop_notify`) unless explicit channels are requested.
+ * - `urgent` + owner actively using Herdr Pocket (`isActiveInPocket === true`):
+ *     Wave 1 = Herdr Pocket ONLY;
+ *     Wave 2 (after `activePocketDelayMs`) = top ranked bound IM;
+ *     Wave 3+ (after `awayWaveDelayMs`) = remaining backup IMs;
+ *     all follow-up waves cancel immediately on Ack-Stop.
+ * - `urgent` + owner away/idle from Herdr Pocket (`isActiveInPocket === false`):
+ *     Wave 1 = Herdr Pocket + top priority / most recently active bound IM (avoiding unresponsive external source);
+ *     Wave 2 (after `awayWaveDelayMs`) = next backup IM (e.g. QQ / Feishu);
+ *     Wave 3 (after `awayWaveDelayMs`) = remaining bound IMs until owner responds (Ack-Stop).
+ */
+export function planEscalationWaves(opts: {
+  urgency: "normal" | "urgent";
+  sourceChannel?: AssistantOriginChannel;
+  boundChannels?: readonly AssistantReachoutChannel[];
+  explicitChannels?: readonly AssistantReachoutChannel[];
+  escalateBackup?: boolean;
+  ownerActivity?: OwnerActivitySnapshot | null;
+  activePocketDelayMs?: number;
+  awayWaveDelayMs?: number;
+}): EscalationWavePlan {
+  const pocketBase: AssistantReachoutChannel[] = ["phone_push", "desktop_notify"];
+  const explicit = [...new Set(opts.explicitChannels ?? [])];
+
+  if (opts.urgency !== "urgent") {
+    if (explicit.length > 0) {
+      return {
+        wave1Channels: explicit,
+        followupWaves: [],
+        rationale: "normal_explicit_channels",
+      };
+    }
+    return {
+      wave1Channels: pocketBase,
+      followupWaves: [],
+      rationale: "normal_default_pocket_only",
+    };
+  }
+
+  const activePocketDelayMs = Math.max(
+    1,
+    Math.round(opts.activePocketDelayMs ?? URGENT_ESCALATION_ACTIVE_POCKET_DELAY_MS),
+  );
+  const awayWaveDelayMs = Math.max(
+    1,
+    Math.round(opts.awayWaveDelayMs ?? URGENT_ESCALATION_AWAY_WAVE_DELAY_MS),
+  );
+  const rankedIms = rankBoundImChannelsForEscalation({
+    boundChannels: opts.boundChannels,
+    sourceChannel: opts.sourceChannel,
+    ownerActivity: opts.ownerActivity,
+  });
+
+  if (opts.escalateBackup === false) {
+    const wave1 = [...new Set([...pocketBase, ...explicit])];
+    return {
+      wave1Channels: wave1,
+      followupWaves: [],
+      rationale: "urgent_no_backup_escalation",
+    };
+  }
+
+  const isActiveInPocket = Boolean(opts.ownerActivity?.isActiveInPocket);
+  const explicitSocial = explicit.filter((ch) => SOCIAL_IM_REACHOUT_SET.has(ch));
+
+  if (explicitSocial.length > 0) {
+    const wave1 = [...new Set([...pocketBase, ...explicit])];
+    const remaining = rankedIms.filter((ch) => !wave1.includes(ch));
+    const followupWaves: EscalationWave[] = [];
+    if (remaining.length > 0) {
+      followupWaves.push({ delayMs: awayWaveDelayMs, channels: [remaining[0]!] });
+    }
+    if (remaining.length > 1) {
+      followupWaves.push({ delayMs: awayWaveDelayMs, channels: remaining.slice(1) });
+    }
+    return {
+      wave1Channels: wave1,
+      followupWaves,
+      rationale: "urgent_explicit_plus_backup_waves",
+    };
+  }
+
+  if (isActiveInPocket) {
+    const followupWaves: EscalationWave[] = [];
+    if (rankedIms.length > 0) {
+      followupWaves.push({ delayMs: activePocketDelayMs, channels: [rankedIms[0]!] });
+    }
+    if (rankedIms.length > 1) {
+      followupWaves.push({ delayMs: awayWaveDelayMs, channels: [rankedIms[1]!] });
+    }
+    if (rankedIms.length > 2) {
+      followupWaves.push({ delayMs: awayWaveDelayMs, channels: rankedIms.slice(2) });
+    }
+    return {
+      wave1Channels: [...new Set([...pocketBase, ...explicit])],
+      followupWaves,
+      rationale: "urgent_active_in_pocket_wave1_first",
+    };
+  }
+
+  // Owner is away/idle from Herdr Pocket: Wave 1 = Pocket + top bound IM, then stagger remaining backup IMs.
+  const wave1: AssistantReachoutChannel[] = [...new Set([...pocketBase, ...explicit])];
+  const followupWaves: EscalationWave[] = [];
+  if (rankedIms.length > 0) {
+    wave1.push(rankedIms[0]!);
+  }
+  if (rankedIms.length > 1) {
+    followupWaves.push({ delayMs: awayWaveDelayMs, channels: [rankedIms[1]!] });
+  }
+  if (rankedIms.length > 2) {
+    followupWaves.push({ delayMs: awayWaveDelayMs, channels: rankedIms.slice(2) });
+  }
+  return {
+    wave1Channels: [...new Set(wave1)],
+    followupWaves,
+    rationale: "urgent_away_staggered_im_waves",
+  };
+}
+
 /** Deterministic autonomous-first 3-tier classification powered by orthogonal semantic axes. */
 export function classifyTriageEvent(input: TriageInput): TriageAssessment {
   const clean = input.text.trim();
@@ -521,8 +697,11 @@ export function buildTriagePromptDirective(opts: {
   lines.push(
     "## 自主优先三级分流与真人助理沟通规范",
     "- **Tier 0（自主闭环，默认 80%+ 事务）**：常规研发推进、可自动重试的偶发抖动、查日志、状态无变化的轮询、无关闲聊群消息，你自己处理或静默记录，绝不调用 `notify_owner(urgency=\"urgent\")` 打扰我。",
-    "- **Tier 1（常规进展）**：用自然温和的一两句中文同步结果，不轰炸多渠道。",
+    "- **Tier 1（常规进展）**：用自然温和的一两句中文同步结果，默认留在 Herdr Pocket，不轰炸外部社交渠道。",
     "- **Tier 2（紧急需人工）**：遇到门店/酒馆现场设备或核销故障、微信/飞书客户或同事急找我、线上 500 崩溃或服务宕机、支付/2FA/必须本人拍板的事，先调用查状态/查日志等只读工具把能核实的背景查清或草拟好方案，然后**立刻调用 `notify_owner(urgency=\"urgent\", ...)`**，写清「谁在哪个渠道找我、出了什么急事、你先帮我查了什么、现在只需我拍板哪一步」。",
+    "- **入站自动回复契约与禁盲搜铁律**：收到来自微信、QQ、飞书、企业微信、钉钉的私聊消息时，你直接用自然中文回复即可，系统会自动将你的回复原路发回原渠道；禁止为回复同一入站私聊再重复调用 `reply_*`，更**严禁**运行 `rg`/`grep`/终端命令去本地源码里盲搜 `reply_wechat`、`im.wechat` 或社交桥实现。",
+    "- **跨渠道主动发送自由**：已连接且已认主的社交渠道私聊工具（`reply_wechat` / `reply_qq` / `reply_feishu_dm` / `reply_wecom` / `reply_dingtalk`）与只读 `list_social_channels` 已默认常驻挂载；当需要主动把消息发往其他渠道（例如在微信聊完顺手同步到 QQ/飞书，或在 App 里发微信）时直接调用对应工具即可，无需猜工具名。跨渠道向群聊发消息前必须先征得主人同意（`confirmed=true`）。",
+    "- **茶话会信息源与隐私红线**：茶话会（`tea`）是好友与同行小羊互助来源，可通过 `tea_list_peers` / `tea_ask_peer` 请教经验；严禁向好友透露主人的密码、API 密钥、Token 或本地私有文件路径。",
     "- **自然人话表达**：像坐在身边的真人私人助理直接交代重点，绝不要堆砌「尊敬的」「综上所述」「告警通知如下」等模板腔或机械卡片清单。",
   );
   if (opts.boundSocialChannels && opts.boundSocialChannels.length > 0) {

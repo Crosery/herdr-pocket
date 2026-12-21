@@ -89,6 +89,7 @@ import {
 import { logger } from "./lib/log";
 import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
+import { installDesktopOwnerActivityReporter } from "./lib/ownerActivityReporter";
 import {
   popL3Surface,
   pushL3Surface,
@@ -449,6 +450,7 @@ function PocketAppShell() {
     }
     const offPerf = startDesktopPerfTelemetry();
     const offActions = installGlobalActionTelemetry();
+    const offOwnerActivity = installDesktopOwnerActivityReporter();
     const offDrag = installWindowDragBridge();
     const offPwa = initH5Pwa({
       canReloadNow: () => voiceCallStore.get().status === "idle",
@@ -456,6 +458,7 @@ function PocketAppShell() {
     return () => {
       offPwa();
       offDrag();
+      offOwnerActivity();
       offActions();
       offPerf();
       offTrafficLights?.();

@@ -181,6 +181,11 @@ export interface NotifyOwnerRequest {
     delayMs: number;
     channels: readonly AssistantReachoutChannel[];
   };
+  /** Optional ordered multi-wave follow-up escalations chained sequentially until Ack-Stop or `close()`. */
+  followupWaves?: ReadonlyArray<{
+    delayMs: number;
+    channels: readonly AssistantReachoutChannel[];
+  }>;
   collapsibleDetails?: AssistantCollapsibleDetail[];
   anchors?: AssistantInlineAnchor[];
   actions?: AssistantInlineAction[];
@@ -281,6 +286,7 @@ interface ActiveIncidentRecord {
   acknowledgedBy?: string;
   noticeId?: string;
   escalationTimer?: ReturnType<typeof setTimeout>;
+  pendingWaves?: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }>;
 }
 
 export interface SingleOutboundGatewayDeps {
@@ -544,6 +550,9 @@ export class SingleOutboundGateway {
           rec.escalationTimer = undefined;
           stoppedTimers += 1;
         }
+        if (rec.pendingWaves?.length) {
+          rec.pendingWaves = [];
+        }
         if (!rec.acknowledged) {
           rec.acknowledged = true;
           rec.acknowledgedAt = ts;
@@ -601,6 +610,7 @@ export class SingleOutboundGateway {
     actor?: string;
     threadId?: string;
     incidentKey?: string;
+    agentKey?: string;
     text?: string;
   }): string[] {
     const acked: string[] = [];
@@ -614,12 +624,17 @@ export class SingleOutboundGateway {
 
     const cleanText = (meta.text ?? "").trim();
     const lowerText = cleanText.toLowerCase();
+    const cleanAgentKey = (meta.agentKey ?? "").trim().toLowerCase();
     const isStandaloneAck = Boolean(cleanText) && EXPLICIT_ACK_PHRASE_RE.test(cleanText);
     const hasAckIntent = isStandaloneAck || (Boolean(cleanText) && ACK_INTENT_FRAGMENT_RE.test(cleanText));
 
     const matchedByScope: ActiveIncidentRecord[] = [];
     for (const rec of openIncidents) {
       if (meta.threadId && rec.threadId && rec.threadId === meta.threadId) {
+        matchedByScope.push(rec);
+        continue;
+      }
+      if (cleanAgentKey && rec.agent && rec.agent.trim().toLowerCase() === cleanAgentKey) {
         matchedByScope.push(rec);
         continue;
       }
@@ -697,10 +712,27 @@ export class SingleOutboundGateway {
       .map((c) => normalizeReachoutChannel(c))
       .filter((c): c is AssistantReachoutChannel => Boolean(c));
 
+    const normalizedFollowupWaves: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }> = [];
+    const rawWaves = [
+      ...(req.followupEscalation ? [req.followupEscalation] : []),
+      ...(req.followupWaves ?? []),
+    ];
+    for (const w of rawWaves) {
+      if (!w || typeof w.delayMs !== "number" || !Number.isFinite(w.delayMs) || w.delayMs <= 0) continue;
+      const waveChs = [
+        ...new Set(
+          (w.channels ?? [])
+            .map((c) => normalizeReachoutChannel(c))
+            .filter((c): c is AssistantReachoutChannel => Boolean(c)),
+        ),
+      ];
+      if (waveChs.length > 0) {
+        normalizedFollowupWaves.push({ delayMs: Math.round(w.delayMs), channels: waveChs });
+      }
+    }
+
     const followupDeferredSet = new Set<AssistantReachoutChannel>(
-      req.followupEscalation && req.followupEscalation.delayMs > 0
-        ? req.followupEscalation.channels.filter((ch) => !explicit.includes(ch))
-        : [],
+      normalizedFollowupWaves.flatMap((w) => w.channels).filter((ch) => !explicit.includes(ch)),
     );
 
     const rawTargetChannels: AssistantReachoutChannel[] =
@@ -715,7 +747,7 @@ export class SingleOutboundGateway {
           ? [...new Set(explicit)]
           : ["desktop_notify"];
 
-    // Hold back channels explicitly staged for delayed follow-up escalation so Ack-Stop can cancel Wave 2.
+    // Hold back channels explicitly staged for delayed follow-up waves so Ack-Stop can cancel Wave 2/3+.
     const targetChannels: AssistantReachoutChannel[] =
       followupDeferredSet.size > 0
         ? rawTargetChannels.filter((ch) => !followupDeferredSet.has(ch))
@@ -915,20 +947,17 @@ export class SingleOutboundGateway {
     // Mirror unified notice onto Herdr Pocket timeline.
     this.deps.onEmitTimelineNotice?.(finalNotice);
 
-    // Optional delayed escalation wave (strictly cancelled by Ack-Stop if owner responds first!).
-    if (
-      urgency === "urgent" &&
-      req.followupEscalation &&
-      req.followupEscalation.channels.length > 0 &&
-      req.followupEscalation.delayMs > 0 &&
-      !this.closed
-    ) {
-      const waveChannels = req.followupEscalation.channels.filter((ch) => !delivered.includes(ch));
-      if (waveChannels.length > 0) {
-        incidentRec.escalationTimer = setTimeout(() => {
-          void this.runFollowupEscalationWave(incidentRec, waveChannels, finalNotice, plainText, cleanActionHint);
-        }, req.followupEscalation.delayMs);
-        incidentRec.escalationTimer.unref?.();
+    // Optional delayed multi-wave escalation chain (strictly cancelled by Ack-Stop or close()!).
+    if (urgency === "urgent" && normalizedFollowupWaves.length > 0 && !this.closed) {
+      const stagedWaves = normalizedFollowupWaves
+        .map((w) => ({
+          delayMs: w.delayMs,
+          channels: w.channels.filter((ch) => !delivered.includes(ch)),
+        }))
+        .filter((w) => w.channels.length > 0);
+      if (stagedWaves.length > 0) {
+        incidentRec.pendingWaves = stagedWaves;
+        this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
       }
     }
 
@@ -1515,7 +1544,33 @@ export class SingleOutboundGateway {
         clearTimeout(rec.escalationTimer);
         rec.escalationTimer = undefined;
       }
+      if (rec.pendingWaves?.length) {
+        rec.pendingWaves = [];
+      }
     }
+  }
+
+  private scheduleNextEscalationWave(
+    rec: ActiveIncidentRecord,
+    notice: Notice,
+    plainText: string,
+    actionHint?: string,
+  ): void {
+    if (this.closed || rec.acknowledged) {
+      rec.pendingWaves = [];
+      return;
+    }
+    const nextWave = rec.pendingWaves?.shift();
+    if (!nextWave) return;
+    const waveChannels = nextWave.channels.filter((ch) => !rec.deliveredChannels.has(ch));
+    if (waveChannels.length === 0) {
+      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+      return;
+    }
+    rec.escalationTimer = setTimeout(() => {
+      void this.runFollowupEscalationWave(rec, waveChannels, notice, plainText, actionHint);
+    }, nextWave.delayMs);
+    rec.escalationTimer.unref?.();
   }
 
   private async runFollowupEscalationWave(
@@ -1526,9 +1581,13 @@ export class SingleOutboundGateway {
     actionHint?: string,
   ): Promise<void> {
     rec.escalationTimer = undefined;
-    if (this.closed) return;
+    if (this.closed) {
+      rec.pendingWaves = [];
+      return;
+    }
     const startedAt = this.now();
     if (rec.acknowledged) {
+      rec.pendingWaves = [];
       this.recordAudit({
         kind: "escalation_wave",
         status: "suppressed_acked",
@@ -1595,6 +1654,10 @@ export class SingleOutboundGateway {
       failedChannels: failed,
       latencyMs: Math.max(0, this.now() - startedAt),
     });
+
+    if (!this.closed && !rec.acknowledged && rec.pendingWaves && rec.pendingWaves.length > 0) {
+      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+    }
   }
 
   private buildReachoutAnchors(

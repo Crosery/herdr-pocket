@@ -31,6 +31,7 @@ import {
   normalizeTeaHouseEnabled,
   parseLiveAvatarRigConfig,
   sanitizeDecisionBackendConfig,
+  sanitizeViewerActivityFrame,
   ActionChainValidationError,
   type DecisionBackendConfig,
   pairLink,
@@ -108,6 +109,8 @@ import { SocialProvisioner, isSocialQrPlatform } from "./assistant/socialProvisi
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
 import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
+import { OwnerActivityTracker, inferPocketSurfaceFromDevice } from "./assistant/ownerActivity.ts";
+import type { TeaSourceSummary } from "./assistant/sourceAtlas.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
 import { ConfigError, ConfigStore, Sealer, type ConnectorSecretRecord, type EffectiveConfig } from "./assistant/configstore.ts";
@@ -481,6 +484,7 @@ export class Relay {
   private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
   readonly assistant: Assistant;
   readonly assistantAttachments: AssistantAttachmentStore;
+  readonly ownerActivity: OwnerActivityTracker;
   private sideAssistant: SideAssistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
@@ -579,11 +583,16 @@ export class Relay {
     setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
+    this.ownerActivity = new OwnerActivityTracker({
+      getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online),
+    });
     this.assistant = new Assistant({
       store: this.store,
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
       attachments: this.assistantAttachments,
+      ownerActivity: this.ownerActivity,
+      getTeaSourceSummary: () => this.getTeaSourceSummary(),
       webSearch: () => this.config.webSearch().effective,
       actionChainSecrets: {
         getKey: () => this.config.getActionChainApiKey(),
@@ -1015,6 +1024,33 @@ export class Relay {
     this.assistant.setRecurringAdvanceHook((taskId, dueAtMs) => {
       this.sideAssistant.advanceRecurringTask(taskId, dueAtMs);
     });
+    this.assistant.setSideSourceJudge(async (input) => {
+      return this.sideAssistant.evaluateInboundSourceEvent(input);
+    });
+  }
+
+  private getTeaSourceSummary(): TeaSourceSummary {
+    const enabled = this.store.getSetting("assistant.tea_house_enabled") === true;
+    const hasAny = this.tea.hasAnyPeers();
+    const active = enabled || hasAny;
+    if (!active) {
+      return { active: false, totalPeers: 0, onlinePeers: 0, specialties: [] };
+    }
+    const ownerId = this.tea.getPrimaryIdentity()?.identityId ?? null;
+    if (!ownerId) {
+      return { active, totalPeers: 0, onlinePeers: 0, specialties: [] };
+    }
+    const onlineDeviceIds = new Set(this.devices().filter((d) => d.online).map((d) => d.id));
+    const peers = this.tea.listPeersForIdentity(ownerId, onlineDeviceIds);
+    const onlinePeers = peers.filter((p) => p.online);
+    const specialties = [...new Set(peers.flatMap((p) => p.specialties).filter(Boolean))].slice(0, 12);
+    return {
+      active: true,
+      totalPeers: peers.length,
+      onlinePeers: onlinePeers.length,
+      specialties,
+      peerNames: onlinePeers.map((p) => p.displayName).slice(0, 8),
+    };
   }
 
   /** Primary configured reasoning effort following the active primary target (never leaking fallback effort onto an unconfigured primary). */
@@ -2259,6 +2295,13 @@ export class Relay {
             const { receipt, changed } = this.workspace.write(writeInput);
             sendJson(res, 200, receipt);
             if (changed && receipt.saved) {
+              this.ownerActivity.record({
+                surface: inferPocketSurfaceFromDevice(auth),
+                kind: "task_action",
+                label: receipt.row.kind === "task" ? "更新日程与任务" : "更新工作区记录",
+                deviceId: auth === "admin" ? "admin" : auth.id,
+                deviceName: auth === "admin" ? "admin" : auth.name,
+              });
               if (
                 prevTask?.status === "done" &&
                 receipt.row.kind === "task" &&
@@ -2874,6 +2917,47 @@ export class Relay {
         actor: typeof body?.actor === "string" && body.actor.trim() ? body.actor.trim() : auth === "admin" ? "admin" : auth.name,
       });
       sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+    if (path === "/v1/assistant/activity") {
+      if (req.method === "GET") {
+        sendJson(res, 200, { snapshot: this.ownerActivity.snapshot() });
+        return;
+      }
+      if (req.method === "POST") {
+        const body = await readJson(req, 8 * 1024);
+        const rawWithDefaultSurface =
+          body && typeof body === "object" && !Array.isArray(body)
+            ? {
+                type: "viewer_activity",
+                surface:
+                  typeof (body as Record<string, unknown>).surface === "string"
+                    ? (body as Record<string, unknown>).surface
+                    : inferPocketSurfaceFromDevice(auth),
+                ...(body as Record<string, unknown>),
+              }
+            : null;
+        const cleanFrame = sanitizeViewerActivityFrame(rawWithDefaultSurface);
+        if (!cleanFrame) {
+          sendError(res, 400, "bad_request", "invalid viewer_activity payload");
+          return;
+        }
+        const signal = this.ownerActivity.recordViewerActivity(cleanFrame, auth);
+        if (
+          cleanFrame.kind === "chat_send" ||
+          cleanFrame.kind === "terminal_input" ||
+          cleanFrame.kind === "task_action"
+        ) {
+          this.assistant.onOwnerActivityObserved({
+            channel: "app",
+            actor: auth === "admin" ? "admin" : auth.name,
+            agentKey: cleanFrame.agentKey,
+          });
+        }
+        sendJson(res, 200, { ok: true, signal, snapshot: this.ownerActivity.snapshot() });
+        return;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
       return;
     }
     if (req.method === "GET" && path === "/v1/assistant/side-audit") {
@@ -3952,6 +4036,13 @@ export class Relay {
             question: safeQ,
             waitMs,
           });
+          this.ownerActivity.record({
+            surface: "tea",
+            kind: "im_message",
+            label: "茶话会请教",
+            deviceId: auth.id,
+            deviceName: auth.name,
+          });
           sendJson(res, 200, { consult: result });
           return;
         }
@@ -4151,6 +4242,13 @@ export class Relay {
             aad: String(body.aad ?? ""),
           });
           if (!deduplicated) {
+            this.ownerActivity.record({
+              surface: "tea",
+              kind: "im_message",
+              label: "茶话会消息",
+              deviceId: auth.id,
+              deviceName: auth.name,
+            });
             const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
             this.sendToViewerDevices(targetDevices, {
               type: "tea_message",
@@ -4667,6 +4765,7 @@ export class Relay {
       this.endStreams(conn);
       if (curSet.size === 0) {
         this.viewerConns.delete(device.id);
+        this.ownerActivity.markViewerDisconnected();
         this.syncHeartbeat();
         this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
         const d = this.store.getDevice(device.id);
@@ -4812,6 +4911,24 @@ export class Relay {
         }
         return;
       }
+      case "viewer_activity": {
+        if (conn.device.kind !== "viewer") return;
+        const cleanFrame = sanitizeViewerActivityFrame(frame);
+        if (!cleanFrame) return;
+        this.ownerActivity.recordViewerActivity(cleanFrame, conn.device);
+        if (
+          cleanFrame.kind === "chat_send" ||
+          cleanFrame.kind === "terminal_input" ||
+          cleanFrame.kind === "task_action"
+        ) {
+          this.assistant.onOwnerActivityObserved({
+            channel: "app",
+            actor: conn.device.name,
+            agentKey: cleanFrame.agentKey,
+          });
+        }
+        return;
+      }
       default:
         return; // unknown frames are ignored (forward compatible)
     }
@@ -4950,7 +5067,51 @@ export class Relay {
       fail({ code: "timeout", message: "电脑端没有及时回应" });
     }, Math.max(this.opts.rpcTimeoutMs ?? 30_000, slowMs));
     this.pending.set(id, { caller, callerId: frame.id, target: target.device.id, targetConn: target, timer, method: frame.method, from: caller.device.id, params: frame.params, t0 });
+    if (caller.device.kind === "viewer") {
+      this.recordOwnerRpcActivity(caller.device, frame.method, frame.params);
+    }
     this.send(target, { type: "rpc", id, from: caller.device.id, method: frame.method, params: frame.params });
+  }
+
+  private recordOwnerRpcActivity(device: Device, method: RpcMethod, params: unknown): void {
+    const isTerminalInput =
+      method === "terminal.input" || method === "terminal.send" || method === "terminal.keys";
+    const isAgentSend =
+      method === "agent.operatorMessage" ||
+      method === "agent.create" ||
+      method === "agent.btw" ||
+      method === "subagent.send";
+    const isAgentView = method === "agent.seen";
+    if (!isTerminalInput && !isAgentSend && !isAgentView) return;
+    const p = params && typeof params === "object" && !Array.isArray(params)
+      ? (params as Record<string, unknown>)
+      : null;
+    const rawAgentKey =
+      typeof p?.agent === "string"
+        ? p.agent.trim()
+        : typeof p?.agentKey === "string"
+          ? p.agentKey.trim()
+          : undefined;
+    const matchedAgent = rawAgentKey ? this.allAgents().find((a) => a.key === rawAgentKey) : undefined;
+    const safeLabel =
+      matchedAgent?.title ||
+      matchedAgent?.name ||
+      (isTerminalInput ? "终端输入" : isAgentView ? "查看 Agent" : "发送 Agent 指令");
+    this.ownerActivity.record({
+      surface: inferPocketSurfaceFromDevice(device),
+      kind: isTerminalInput ? "terminal_input" : isAgentView ? "view_switch" : "chat_send",
+      label: safeLabel,
+      ...(rawAgentKey ? { agentKey: rawAgentKey } : {}),
+      deviceId: device.id,
+      deviceName: device.name,
+    });
+    if (rawAgentKey) {
+      this.assistant.onOwnerActivityObserved({
+        channel: "app",
+        actor: device.name,
+        agentKey: rawAgentKey,
+      });
+    }
   }
 
   private failPendingForHost(deviceId: string, targetConn?: Conn): void {

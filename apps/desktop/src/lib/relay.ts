@@ -24,6 +24,7 @@ import {
   type SyncedUiStateV1,
   type TutorialStatus,
   type UserLifecycleState,
+  type ViewerActivityFrame,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
@@ -2729,6 +2730,15 @@ class SocketClient {
     this.wake("user asked to reconnect");
   }
 
+  /** Sends a lightweight, privacy-safe `viewer_activity` presence frame over the active relay WS. */
+  sendViewerActivity(frame: Omit<ViewerActivityFrame, "type">): boolean {
+    if (this.closed || !this.welcomed) return false;
+    return this.send({
+      type: "viewer_activity",
+      ...frame,
+    });
+  }
+
   close(): void {
     this.closed = true;
     this.clearPong();
@@ -2857,6 +2867,13 @@ export function pingRelay(): void {
   } else {
     activeClient?.retryNow();
   }
+}
+
+/** Reports a throttled, privacy-safe viewer presence signal to Relay over the active socket. */
+export function sendViewerActivity(frame: Omit<ViewerActivityFrame, "type">): boolean {
+  const s = settingsStore.get();
+  if (s.server && isMockServer(s.server)) return false;
+  return activeClient?.sendViewerActivity(frame) ?? false;
 }
 
 /** Re-fetches `spaces.list` for a specific online host or all online hosts into `liveStore.spaces`. */

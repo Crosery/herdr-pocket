@@ -15,6 +15,7 @@ import { startLink, stopLink } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { applog, startAppLog } from "../lib/applog";
 import { createMobilePageTracker } from "../lib/pageTelemetry";
+import { installMobileOwnerActivityReporter, reportMobileOwnerActivity } from "../lib/ownerActivityReporter";
 import { startMobilePerfTelemetry } from "../lib/perfTelemetry";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
@@ -41,7 +42,8 @@ function useRoutePageTelemetry() {
   const segList = Array.isArray(segments) ? (segments as readonly string[]) : [];
   const segKey = segList.join("/");
   useEffect(() => {
-    mobilePageTracker.onRoute(pathname, segList);
+    const ctx = mobilePageTracker.onRoute(pathname, segList);
+    reportMobileOwnerActivity("view_switch", ctx.pagePath);
   }, [pathname, segKey]);
 }
 
@@ -77,6 +79,7 @@ const RootServices = memo(function RootServices() {
   useHarnessIconSync();
   useEffect(() => {
     ensureMobileQueueWatcher();
+    return installMobileOwnerActivityReporter();
   }, []);
   return null;
 });
