@@ -5427,6 +5427,237 @@ export interface AssistantMemoryMeshStats {
   totalUsefulHits?: number;
   effectiveUtilizationPct?: number;
   admissionBlockedCount?: number;
+  /** Unified hit-rate visualization summary (optional for backwards compatibility). */
+  activeNodes?: number;
+  totalRecalls?: number;
+  totalUseful?: number;
+  utilizationRatePct?: number;
+  highHitNodes?: number;
+  needsVerificationNodes?: number;
+  unhitNodes?: number;
+}
+
+/**
+ * Shared thresholds & scaling constants for memory hit-rate classification and sorting.
+ * - `percentScale`: converts [0, 1] ratios to integer 0..100 percentages.
+ * - `highHitRatePctThreshold`: minimum adoption/recall percentage (>= 50%) considered high-hit.
+ * - `attentionTieEpsilon`: float epsilon separating attention scores in canonical ordering.
+ */
+export const ASSISTANT_MEMORY_HIT_RATE = {
+  percentScale: 100,
+  highHitRatePctThreshold: 50,
+  attentionTieEpsilon: 1e-6,
+} as const;
+
+export type AssistantMemoryHitBucket = "high_hit" | "needs_verification" | "never_recalled";
+
+export type AssistantMemorySortKey =
+  | "default"
+  | "hit_rate_desc"
+  | "useful_desc"
+  | "recall_desc"
+  | "updated_desc";
+
+export interface AssistantMemoryHitSummary {
+  totalNodes: number;
+  activeNodes: number;
+  recalledNodes: number;
+  neverRecalledNodes: number;
+  usefulNodes: number;
+  unhitNodes: number;
+  highHitNodes: number;
+  needsVerificationNodes: number;
+  totalRecalls: number;
+  totalUseful: number;
+  utilizationRatePct: number;
+  recalledRatePct: number;
+  effectiveUtilizationPct: number;
+}
+
+export function normalizeMemoryHitCount(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
+/** Overall or per-item adoption/recall percentage bounded cleanly to [0, 100] with zero-recall safety. */
+export function computeMemoryUtilizationRatePct(totalUseful: number, totalRecalls: number): number {
+  const useful = normalizeMemoryHitCount(totalUseful);
+  const recalls = normalizeMemoryHitCount(totalRecalls);
+  if (recalls <= 0) return 0;
+  return Math.min(
+    ASSISTANT_MEMORY_HIT_RATE.percentScale,
+    Math.round((useful / recalls) * ASSISTANT_MEMORY_HIT_RATE.percentScale),
+  );
+}
+
+/** Returns integer hit-rate percentage [0, 100] for recalled nodes, or `null` when never recalled. */
+export function computeMemoryNodeHitRatePct(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): number | null {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  if (recalls <= 0) return null;
+  return computeMemoryUtilizationRatePct(node.usefulCount ?? 0, recalls);
+}
+
+/** Classifies a memory node into one of 3 disjoint hit-efficiency buckets. */
+export function classifyMemoryHitBucket(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): AssistantMemoryHitBucket {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  if (recalls <= 0) {
+    return useful > 0 ? "high_hit" : "never_recalled";
+  }
+  const ratePct = computeMemoryUtilizationRatePct(useful, recalls);
+  return useful > 0 && ratePct >= ASSISTANT_MEMORY_HIT_RATE.highHitRatePctThreshold
+    ? "high_hit"
+    : "needs_verification";
+}
+
+/** Formats canonical per-item usage pair (`采用 N 次 · 召回 M 次`). */
+export function formatMemoryUsagePair(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): string {
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  return `采用 ${useful} 次 · 召回 ${recalls} 次`;
+}
+
+/** Formats honest per-item hit-rate label without `NaN%` or misleading `0%` on never-recalled items. */
+export function formatMemoryHitRateBadge(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
+): string {
+  const recalls = normalizeMemoryHitCount(node.recallCount);
+  const useful = normalizeMemoryHitCount(node.usefulCount);
+  if (recalls <= 0) {
+    return useful > 0 ? `已采用 ${useful} 次` : "尚未召回";
+  }
+  const pct = computeMemoryUtilizationRatePct(useful, recalls);
+  return `命中率 ${pct}%`;
+}
+
+/** Returns true when a memory node is active (not archived as `historical`). */
+export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity">): boolean {
+  return node.validity !== "historical";
+}
+
+/** Single-source predicate matching hit-efficiency buckets & `unhit` strictly over active nodes. */
+export function matchesMemoryHitFilter(
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">,
+  hitFilter: AssistantMemoryHitBucket | "unhit",
+): boolean {
+  if (!isMemoryNodeActive(node)) return false;
+  if (hitFilter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
+  return classifyMemoryHitBucket(node) === hitFilter;
+}
+
+/**
+ * Computes aggregate hit-rate, adoption, recall, and disjoint bucket counts strictly over active
+ * (non-`historical`) memory nodes so archived duplicates never double-count or distort denominators.
+ * Guarantees:
+ * - `highHitNodes + needsVerificationNodes + neverRecalledNodes === activeNodes`
+ * - `usefulNodes + unhitNodes === activeNodes`
+ */
+export function computeMemoryMeshHitSummary(
+  nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">>,
+): AssistantMemoryHitSummary {
+  let totalNodes = 0;
+  let activeNodes = 0;
+  let recalledNodes = 0;
+  let neverRecalledNodes = 0;
+  let usefulNodes = 0;
+  let unhitNodes = 0;
+  let highHitNodes = 0;
+  let needsVerificationNodes = 0;
+  let totalRecalls = 0;
+  let totalUseful = 0;
+
+  for (const node of nodes) {
+    totalNodes += 1;
+    if (!isMemoryNodeActive(node)) continue;
+    activeNodes += 1;
+    const rc = normalizeMemoryHitCount(node.recallCount);
+    const uc = normalizeMemoryHitCount(node.usefulCount);
+    totalRecalls += rc;
+    totalUseful += uc;
+    if (rc > 0) recalledNodes += 1;
+    if (uc > 0) usefulNodes += 1;
+    else unhitNodes += 1;
+    const bucket = classifyMemoryHitBucket(node);
+    if (bucket === "high_hit") highHitNodes += 1;
+    else if (bucket === "needs_verification") needsVerificationNodes += 1;
+    else neverRecalledNodes += 1;
+  }
+
+  const scale = ASSISTANT_MEMORY_HIT_RATE.percentScale;
+  const recalledRatePct = activeNodes > 0 ? Number(((recalledNodes * scale) / activeNodes).toFixed(1)) : 0;
+  const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * scale) / activeNodes).toFixed(1)) : 0;
+  const utilizationRatePct = computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
+
+  return {
+    totalNodes,
+    activeNodes,
+    recalledNodes,
+    neverRecalledNodes,
+    usefulNodes,
+    unhitNodes,
+    highHitNodes,
+    needsVerificationNodes,
+    totalRecalls,
+    totalUseful,
+    utilizationRatePct,
+    recalledRatePct,
+    effectiveUtilizationPct,
+  };
+}
+
+/** Strict deterministic total-order comparator for memory list sorting across Desktop & Mobile. */
+export function compareMemoryNodesBySort(
+  a: AssistantMemoryNode,
+  b: AssistantMemoryNode,
+  sort: AssistantMemorySortKey,
+): number {
+  const usefulA = normalizeMemoryHitCount(a.usefulCount);
+  const usefulB = normalizeMemoryHitCount(b.usefulCount);
+  const recallA = normalizeMemoryHitCount(a.recallCount);
+  const recallB = normalizeMemoryHitCount(b.recallCount);
+  const rateRawA = computeMemoryNodeHitRatePct(a);
+  const rateRawB = computeMemoryNodeHitRatePct(b);
+  const rateRankA = rateRawA !== null ? rateRawA : usefulA > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
+  const rateRankB = rateRawB !== null ? rateRawB : usefulB > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
+
+  if (sort === "hit_rate_desc") {
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (recallA !== recallB) return recallB - recallA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "useful_desc") {
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (recallA !== recallB) return recallB - recallA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "recall_desc") {
+    if (recallA !== recallB) return recallB - recallA;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  }
+  if (sort === "updated_desc") {
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    if (usefulA !== usefulB) return usefulB - usefulA;
+    return a.id.localeCompare(b.id);
+  }
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  const attDiff = b.attention - a.attention;
+  if (Math.abs(attDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return attDiff;
+  const confDiff = b.confidence - a.confidence;
+  if (Math.abs(confDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return confDiff;
+  return a.id.localeCompare(b.id);
 }
 
 export interface AssistantMemoryConsolidationResult {

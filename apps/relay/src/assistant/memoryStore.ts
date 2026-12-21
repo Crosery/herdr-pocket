@@ -18,6 +18,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ASSISTANT_MEMORY_LIMITS,
+  compareMemoryNodesBySort,
+  computeMemoryMeshHitSummary,
+  matchesMemoryHitFilter,
+  normalizeMemoryHitCount,
   type AssistantMemoryAuthority,
   type AssistantMemoryConsolidationResult,
   type AssistantMemoryCreateInput,
@@ -26,6 +30,7 @@ import {
   type AssistantMemoryEdgeOrigin,
   type AssistantMemoryEdgeRelation,
   type AssistantMemoryEvolution,
+  type AssistantMemoryHitBucket,
   type AssistantMemoryListResponse,
   type AssistantMemoryMeshStats,
   type AssistantMemoryNode,
@@ -33,6 +38,7 @@ import {
   type AssistantMemoryResetResult,
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
+  type AssistantMemorySortKey,
   type AssistantMemorySource,
   type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
@@ -86,6 +92,19 @@ const VALID_SOURCE_KINDS = new Set<AssistantMemorySourceKind>([
   "calendar_task",
   "notice",
   "manual",
+]);
+const VALID_HIT_BUCKETS = new Set<AssistantMemoryHitBucket | "unhit">([
+  "high_hit",
+  "needs_verification",
+  "never_recalled",
+  "unhit",
+]);
+const VALID_SORT_KEYS = new Set<AssistantMemorySortKey>([
+  "default",
+  "hit_rate_desc",
+  "useful_desc",
+  "recall_desc",
+  "updated_desc",
 ]);
 
 const DEFAULT_CONFIDENCE_BY_AUTHORITY: Record<AssistantMemoryAuthority, number> = {
@@ -147,6 +166,8 @@ export interface MemoryMeshListFilter {
   agentKey?: string;
   taskId?: string;
   spaceName?: string;
+  hitBucket?: AssistantMemoryHitBucket | "unhit";
+  sort?: AssistantMemorySortKey;
   limit?: number;
   nowMs?: number;
 }
@@ -563,7 +584,13 @@ export class MemoryMeshStore {
       const a = attnMap.get(n.id);
       const attention = a ? clampUnit(a.attention) : n.pinned ? 1 : 0.5;
       const tier: AssistantMemoryTier = a ? a.tier : n.pinned ? "hot" : "warm";
-      out.set(n.id, { ...n, attention, tier });
+      out.set(n.id, {
+        ...n,
+        recallCount: normalizeMemoryHitCount(n.recallCount),
+        usefulCount: normalizeMemoryHitCount(n.usefulCount),
+        attention,
+        tier,
+      });
     }
     return out;
   }
@@ -577,27 +604,15 @@ export class MemoryMeshStore {
       historical: 0,
     };
     let pinnedCount = 0;
-    let recalledNodes = 0;
     let durableNodes = 0;
     let transientNodes = 0;
-    let totalRecallHits = 0;
     let coreNodes = 0;
     let archivalNodes = 0;
-    let usefulNodes = 0;
-    let totalUsefulHits = 0;
-    let activeNodes = 0;
     for (const n of projected.values()) {
       byTier[n.tier] += 1;
       byValidity[n.validity] += 1;
       if (n.pinned) pinnedCount += 1;
-      const rc = n.recallCount ?? 0;
-      totalRecallHits += rc;
-      if (rc > 0) recalledNodes += 1;
-      const uc = n.usefulCount ?? 0;
-      totalUsefulHits += uc;
       if (n.validity !== "historical") {
-        activeNodes += 1;
-        if (uc > 0) usefulNodes += 1;
         if (classifyCoreMemoryBlock(n) !== null) coreNodes += 1;
         else archivalNodes += 1;
       }
@@ -615,12 +630,9 @@ export class MemoryMeshStore {
         Boolean(n.sources?.some((s) => s.kind === "agent_turn"));
       if (isTransientAgentLog && n.validity !== "historical") transientNodes += 1;
     }
-    const totalNodes = projected.size;
-    const neverRecalledNodes = Math.max(0, totalNodes - recalledNodes);
-    const recalledRatePct = totalNodes > 0 ? Number(((recalledNodes * 100) / totalNodes).toFixed(1)) : 0;
-    const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * 100) / activeNodes).toFixed(1)) : 0;
+    const hitSummary = computeMemoryMeshHitSummary(projected.values());
     return {
-      totalNodes,
+      totalNodes: hitSummary.totalNodes,
       totalEdges: this.edges.size,
       byTier,
       byValidity,
@@ -629,18 +641,25 @@ export class MemoryMeshStore {
       engine: this.engine.backend,
       indexBuildMs: this.engine.indexBuildMs,
       lastQueryMs: this.engine.lastQueryMs,
-      recalledNodes,
-      neverRecalledNodes,
+      recalledNodes: hitSummary.recalledNodes,
+      neverRecalledNodes: hitSummary.neverRecalledNodes,
       durableNodes,
       transientNodes,
-      totalRecallHits,
-      recalledRatePct,
+      totalRecallHits: hitSummary.totalRecalls,
+      recalledRatePct: hitSummary.recalledRatePct,
       coreNodes,
       archivalNodes,
-      usefulNodes,
-      totalUsefulHits,
-      effectiveUtilizationPct,
+      usefulNodes: hitSummary.usefulNodes,
+      totalUsefulHits: hitSummary.totalUseful,
+      effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
       admissionBlockedCount: this.admissionBlockedCount,
+      activeNodes: hitSummary.activeNodes,
+      totalRecalls: hitSummary.totalRecalls,
+      totalUseful: hitSummary.totalUseful,
+      utilizationRatePct: hitSummary.utilizationRatePct,
+      highHitNodes: hitSummary.highHitNodes,
+      needsVerificationNodes: hitSummary.needsVerificationNodes,
+      unhitNodes: hitSummary.unhitNodes,
     };
   }
 
@@ -737,6 +756,12 @@ export class MemoryMeshStore {
     if (typeof filter.spaceName === "string" && filter.spaceName.trim()) {
       const wantSpace = filter.spaceName.trim().toLowerCase();
       list = list.filter((n) => n.sources?.some((s) => (s.spaceName ?? "").toLowerCase() === wantSpace));
+    }
+    if (filter.hitBucket && VALID_HIT_BUCKETS.has(filter.hitBucket)) {
+      list = list.filter((n) => matchesMemoryHitFilter(n, filter.hitBucket!));
+    }
+    if (!query && filter.sort && VALID_SORT_KEYS.has(filter.sort) && filter.sort !== "default") {
+      list.sort((a, b) => compareMemoryNodesBySort(a, b, filter.sort!));
     }
     if (typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0) {
       const cap = Math.min(Math.floor(filter.limit), ASSISTANT_MEMORY_LIMITS.maxNodes);
@@ -1603,11 +1628,24 @@ export class MemoryMeshStore {
           const mergedTags = normalizeTags([...latestKeep.tags, ...dup.tags]);
           const { merged: mergedSources, addedCount } = mergeMemorySources(latestKeep.sources, dup.sources);
           const mergedTaskIds = normalizeLinkedTaskIds([...(latestKeep.linkedTaskIds ?? []), ...(dup.linkedTaskIds ?? [])]);
+          const mergedRecallCount = normalizeMemoryHitCount(latestKeep.recallCount) + normalizeMemoryHitCount(dup.recallCount);
+          const mergedUsefulCount = normalizeMemoryHitCount(latestKeep.usefulCount) + normalizeMemoryHitCount(dup.usefulCount);
+          const mergedLastRecalledAt =
+            latestKeep.lastRecalledAt !== undefined && dup.lastRecalledAt !== undefined
+              ? Math.max(latestKeep.lastRecalledAt, dup.lastRecalledAt)
+              : (latestKeep.lastRecalledAt ?? dup.lastRecalledAt);
+          const mergedLastUsedAt =
+            latestKeep.lastUsedAt !== undefined && dup.lastUsedAt !== undefined
+              ? Math.max(latestKeep.lastUsedAt, dup.lastUsedAt)
+              : (latestKeep.lastUsedAt ?? dup.lastUsedAt);
           const nextKeep: StoredMemoryNode = {
             ...latestKeep,
             tags: mergedTags,
             sourceCount: latestKeep.sourceCount + addedCount,
-            usefulCount: (latestKeep.usefulCount ?? 0) + (dup.usefulCount ?? 0),
+            recallCount: mergedRecallCount,
+            usefulCount: mergedUsefulCount,
+            ...(mergedLastRecalledAt !== undefined ? { lastRecalledAt: mergedLastRecalledAt } : {}),
+            ...(mergedLastUsedAt !== undefined ? { lastUsedAt: mergedLastUsedAt } : {}),
             ...(mergedSources.length ? { sources: mergedSources } : {}),
             ...(mergedTaskIds.length ? { linkedTaskIds: mergedTaskIds } : {}),
             updatedAt: Math.max(latestKeep.updatedAt, dup.updatedAt),
