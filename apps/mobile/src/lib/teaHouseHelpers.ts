@@ -62,6 +62,33 @@ export const TEA_CARD_TEST_IDS = {
   invite: "tea-card-invite",
 } as const;
 
+/** Stable testIDs for compact first-screen identity controls and room badges. */
+export const TEA_UX_TEST_IDS = {
+  quickAddFriend: "tea-quick-add-friend-btn",
+  accountToggle: "tea-account-toggle-btn",
+  accountEditorBody: "tea-account-editor-body",
+  identityOnlineDot: "tea-identity-online-dot",
+  inviteShare: "tea-invite-share-btn",
+  inviteScan: "tea-invite-scan-btn",
+  assistantConsultBadge: "tea-msg-assistant-consult-badge",
+} as const;
+
+/**
+ * Resolves whether the full `我的账号` profile & vault sync editor should be expanded.
+ * - `vaultLocked === true`: always expanded so unlock/init guidance surfaces automatically.
+ * - `ready && !vaultLocked`: collapsed by default for a conversation-first first screen;
+ *   toggles bidirectionally via the `名片 / 同步` control.
+ */
+export function shouldExpandTeaAccountPanel(state: {
+  ready: boolean;
+  vaultLocked: boolean;
+  userExpanded: boolean;
+}): boolean {
+  if (state.vaultLocked) return true;
+  if (state.ready) return state.userExpanded;
+  return state.userExpanded;
+}
+
 export interface TeaProfileAvatarOption {
   id: TeaProfileAvatarId;
   tagline: string;

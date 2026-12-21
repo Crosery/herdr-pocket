@@ -1,3 +1,4 @@
+import "./cryptoPolyfill";
 /**
  * Mobile Tea House E2EE Zustand store wrapping `TeaHouseEngine` from `@herdr-pocket/protocol`.
  *
@@ -41,6 +42,7 @@ import {
   registerTeaReconnectListener,
   useAssistant,
 } from "./assistant";
+import { installMobileCryptoPolyfill } from "./cryptoPolyfill";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
 import { safeAsyncStorage, useLive, useSettings } from "./store";
@@ -96,7 +98,10 @@ export interface TeaHouseStoreState {
   queuedInviteLink: string | null;
   vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
+  accountEditorExpanded: boolean;
   latestIncomingAlert: MobileTeaIncomingAlert | null;
+  setAccountEditorExpanded: (expanded: boolean) => void;
+  toggleAccountEditor: () => void;
   dismissIncomingAlert: () => void;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
@@ -143,6 +148,7 @@ function emptyStoreData() {
     queuedInviteLink: null as string | null,
     vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
+    accountEditorExpanded: false,
     latestIncomingAlert: null as MobileTeaIncomingAlert | null,
   };
 }
@@ -372,6 +378,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
         }
+        installMobileCryptoPolyfill();
         const pairSecret = await getOrCreateLocalVaultSyncKey(server, isDemo);
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
@@ -598,6 +605,14 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   dismissPendingInvite(): void {
     set({ pendingInvitePreview: null });
+  },
+
+  setAccountEditorExpanded(expanded: boolean): void {
+    set({ accountEditorExpanded: expanded });
+  },
+
+  toggleAccountEditor(): void {
+    set((state) => ({ accountEditorExpanded: !state.accountEditorExpanded }));
   },
 
   dismissIncomingAlert(): void {
