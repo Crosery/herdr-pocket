@@ -15,6 +15,7 @@ import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
   ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
+  ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_MEMORY_LIMITS,
   CHANNEL_COALESCE_WINDOW_MS,
   HERDR_COMMANDS,
@@ -64,6 +65,7 @@ import {
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantTraceStep,
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
@@ -190,6 +192,7 @@ import {
   extractUrgencySignals,
   type TriageAssessment,
 } from "./triagePolicy.ts";
+import type { AssistantAttachmentStore } from "./attachments.ts";
 import {
   HANDOFF_CHECKPOINT_SETTING_KEY,
   HANDOFF_MESSAGE_PREFIX,
@@ -341,6 +344,8 @@ export interface AssistantOptions {
   workspace?: WorkspaceStore;
   /** Cloud SQLite associative memory mesh store (defaults to store.memoryMesh()). */
   memoryMesh?: MemoryMeshStore;
+  /** Controlled on-disk storage for multimodal assistant image attachments. */
+  attachments?: AssistantAttachmentStore;
   /** Resolves live multi-provider web search / fetch configuration. */
   webSearch?: () => WebSearchConfig;
   /** Sealed action-chain API key & assistant provider secret reuse (never exposed in plaintext). */
@@ -1044,6 +1049,7 @@ export class Assistant {
   private host: AssistantHost;
   private workspace?: WorkspaceStore;
   private memoryMesh: MemoryMeshStore;
+  private attachments?: AssistantAttachmentStore;
   private llm?: Llm;
   private opts: AssistantOptions;
   private items: AssistantItem[];
@@ -1138,6 +1144,7 @@ export class Assistant {
     this.host = opts.host;
     this.workspace = opts.workspace;
     this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
+    this.attachments = opts.attachments;
     this.llm = opts.llm;
     this.subLlm = opts.subLlm;
     this.executionMode = opts.executionMode === "acp" ? "acp" : "model";
@@ -2848,24 +2855,32 @@ export class Assistant {
     return stoppedText;
   }
 
-  /** A typed message: stored at once, answered in the background (preempting any stuck foreground turn). */
-  say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice): AssistantItem {
+  /** A typed (or image-attached) message: stored at once, answered in the background (preempting any stuck foreground turn). */
+  say(
+    text: string,
+    from?: Asker,
+    sourceDevice?: AssistantSourceDevice,
+    attachments?: AssistantItemAttachment[],
+  ): AssistantItem {
     this.preemptBackgroundWakes();
     if (this.activeForegroundTurn) {
       this.stopActiveTurn("user_steered");
     }
     this.queuedTurnCancelled = false;
+    const cleanText = text.slice(0, 4000);
+    const cleanAttachments = attachments?.length ? attachments.map((a) => ({ ...a })) : undefined;
     this.outboundGateway.acknowledgeFromOwnerActivity({
       channel: "app",
       actor: from?.name,
-      text,
+      text: cleanText || (cleanAttachments ? `[附带 ${cleanAttachments.length} 张图片]` : ""),
     });
     const item = this.put({
       id: newId("u"),
       ts: this.now(),
       role: "user",
-      text: text.slice(0, 4000),
+      text: cleanText,
       via: "text",
+      ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
       origin: {
         channel: "app",
         chatType: "dm",
@@ -3360,7 +3375,9 @@ export class Assistant {
     };
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
-    const asked = latestUser?.text ?? "";
+    const asked =
+      latestUser?.text?.trim() ||
+      (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : "");
     const turnSourceDevice = latestUser?.sourceDevice;
     try {
       const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
@@ -3828,10 +3845,48 @@ export class Assistant {
         sourceItems = freshItems.slice(sliceFrom).slice(-limit);
       }
     }
-    for (const it of sourceItems) {
+    let lastNonUserIdx = -1;
+    for (let idx = sourceItems.length - 1; idx >= 0; idx -= 1) {
+      const candidate = sourceItems[idx]!;
+      if (!candidate.error && candidate.role !== "user") {
+        lastNonUserIdx = idx;
+        break;
+      }
+    }
+    let loadedTurnImages = 0;
+    for (let idx = 0; idx < sourceItems.length; idx += 1) {
+      const it = sourceItems[idx]!;
       if (it.error) continue;
-      if (it.role === "user") pushUser(out, it.via === "voice" ? `[语音] ${it.text}` : it.text);
-      else if (it.role === "notice") pushAssistant(out, this.noticeLine(it));
+      if (it.role === "user") {
+        const baseText = it.via === "voice" ? `[语音] ${it.text}` : it.text;
+        const imageAtts = (it.attachments ?? []).filter((a) => a.kind === "image");
+        const isCurrentUserTurn = idx > lastNonUserIdx;
+        if (isCurrentUserTurn && imageAtts.length > 0 && this.attachments) {
+          const loaded: Array<{ mimeType: string; data: string }> = [];
+          const unavailableNames: string[] = [];
+          for (const att of imageAtts) {
+            if (loadedTurnImages >= ASSISTANT_ATTACHMENT_LIMITS.maxImages) break;
+            const img = this.attachments.readImageBase64(att.id);
+            if (img) {
+              loaded.push(img);
+              loadedTurnImages += 1;
+            } else {
+              unavailableNames.push(att.name);
+            }
+          }
+          const suffix =
+            unavailableNames.length > 0 ? `[部分附带图片暂不可读取：${unavailableNames.join("、")}]` : "";
+          const combinedText = [baseText.trim(), suffix].filter(Boolean).join("\n");
+          pushUserMultimodal(out, combinedText, loaded);
+        } else if (imageAtts.length > 0) {
+          const names = imageAtts.map((a) => a.name).join("、");
+          const historicalNote = `[此前附带图片：${names}]`;
+          const combinedText = [baseText.trim(), historicalNote].filter(Boolean).join("\n");
+          pushUser(out, combinedText);
+        } else if (baseText.trim()) {
+          pushUser(out, baseText);
+        }
+      } else if (it.role === "notice") pushAssistant(out, this.noticeLine(it));
       else if (it.action) pushAssistant(out, `${it.text ? `${it.text}\n` : ""}[操作 ${it.action.id}：${it.action.summary}；状态：${actionState(it.action.state)}${it.action.result ? `，${it.action.result}` : ""}]`);
       else if (it.text) pushAssistant(out, it.steps?.length ? `[已查：${it.steps.join("；")}]\n${it.text}` : it.text);
     }
@@ -4023,12 +4078,20 @@ export class Assistant {
     const trimmedUserQuery = currentUserQuery.trim();
     let priorEndIdx = this.items.length;
     if (trimmedUserQuery) {
+      let matchedUser = false;
       for (let i = this.items.length - 1; i >= 0; i -= 1) {
         const it = this.items[i]!;
         const itText = (it.text ?? "").trim();
         if (it.role === "user" && (itText === trimmedUserQuery || `[语音] ${itText}` === trimmedUserQuery)) {
           priorEndIdx = i;
+          matchedUser = true;
           break;
+        }
+      }
+      if (!matchedUser) {
+        const lastItem = this.items[this.items.length - 1];
+        if (lastItem?.role === "user" && (lastItem.attachments?.length ?? 0) > 0) {
+          priorEndIdx = this.items.length - 1;
         }
       }
     }
@@ -10413,10 +10476,47 @@ function span(ms: number): string {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`;
 }
 
+/** Default user prompt cue attached alongside pure-image turns (no typed text) so every LLM/ACP provider has clear intent. */
+const DEFAULT_PURE_IMAGE_USER_PROMPT = "请查看我附带的图片并结合上下文回复。";
+
 function pushUser(out: Msg[], text: string): void {
   const last = out[out.length - 1];
-  if (last && last.role === "user" && typeof last.content === "string") last.content += `\n\n${text}`;
-  else out.push({ role: "user", content: text });
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      last.content += `\n\n${text}`;
+    } else {
+      last.content.push({ type: "text", text });
+    }
+  } else {
+    out.push({ role: "user", content: text });
+  }
+}
+
+function pushUserMultimodal(
+  out: Msg[],
+  text: string,
+  images: ReadonlyArray<{ mimeType: string; data: string }>,
+): void {
+  const cleanText = text.trim();
+  if (images.length === 0) {
+    if (cleanText) pushUser(out, cleanText);
+    return;
+  }
+  const blocks: ContentBlock[] = [];
+  blocks.push({ type: "text", text: cleanText || DEFAULT_PURE_IMAGE_USER_PROMPT });
+  for (const img of images) {
+    blocks.push({ type: "image", mimeType: img.mimeType, data: img.data });
+  }
+  const last = out[out.length - 1];
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      last.content = [{ type: "text", text: last.content }, ...blocks];
+    } else {
+      last.content.push(...blocks);
+    }
+  } else {
+    out.push({ role: "user", content: blocks });
+  }
 }
 
 function pushAssistant(out: Msg[], text: string): void {

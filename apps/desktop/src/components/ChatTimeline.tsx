@@ -393,8 +393,107 @@ export function prepareInlineImageStripTargets(
   };
 }
 
+export interface InlineDirectImageItem {
+  id: string;
+  name: string;
+  mime?: string;
+  size?: number;
+  width?: number;
+  height?: number;
+  /** Immediate URL (`data:` or `blob:`) when already resolved. */
+  src?: string;
+  /** Optional async loader for authenticated Relay attachment blobs. */
+  loadSrc?: () => Promise<string | null>;
+}
+
+const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
+  item,
+  resolvedSrc,
+  onResolved,
+  onOpen,
+  showNamePill = false,
+}: {
+  item: InlineDirectImageItem;
+  resolvedSrc?: string;
+  onResolved: (id: string, src: string) => void;
+  onOpen: (id: string) => void;
+  showNamePill?: boolean;
+}) {
+  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">(
+    resolvedSrc || item.src ? "ready" : "idle",
+  );
+  const [retryNonce, setRetryNonce] = useState(0);
+  const src = resolvedSrc ?? item.src ?? null;
+
+  useEffect(() => {
+    if (src) {
+      setStatus("ready");
+      return;
+    }
+    if (!item.loadSrc) return;
+    let alive = true;
+    setStatus("loading");
+    void item
+      .loadSrc()
+      .then((loaded) => {
+        if (!alive) return;
+        if (loaded) {
+          onResolved(item.id, loaded);
+          setStatus("ready");
+        } else {
+          setStatus("error");
+        }
+      })
+      .catch(() => {
+        if (alive) setStatus("error");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [item, onResolved, retryNonce, src]);
+
+  return (
+    <button
+      type="button"
+      className={`chat-img-card${status === "loading" || (!src && status !== "error") ? " loading" : ""}${status === "error" ? " is-retry" : ""}`}
+      title={status === "error" ? `加载失败，点击重试 ${item.name}` : `查看图片 ${item.name}`}
+      aria-label={`查看图片 ${item.name}`}
+      onClick={() => {
+        if (status === "error" && !src) {
+          setStatus("idle");
+          setRetryNonce((n) => n + 1);
+          return;
+        }
+        onOpen(item.id);
+      }}
+    >
+      {src ? (
+        <img
+          src={src}
+          alt={item.name}
+          loading="lazy"
+          decoding="async"
+          {...{ [OPTIONAL_IMAGE_ATTR]: "" }}
+          onError={() => setStatus("error")}
+        />
+      ) : (
+        <span className="chat-img-skel">
+          <ImageIcon size={16} />
+          <span className="truncate">{status === "error" ? `重试预览 · ${item.name}` : item.name}</span>
+        </span>
+      )}
+      {showNamePill && src ? (
+        <span className="chat-img-name-pill truncate" aria-hidden="true">
+          {item.name}
+        </span>
+      ) : null}
+    </button>
+  );
+});
+
 export function InlineImageStrip({
   targets,
+  directItems,
   agentKey,
   deviceId,
   cwd,
@@ -403,6 +502,7 @@ export function InlineImageStrip({
   fallbackPath = false,
 }: {
   targets: string[];
+  directItems?: readonly InlineDirectImageItem[];
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -411,10 +511,135 @@ export function InlineImageStrip({
   fallbackPath?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [resolvedDirectMap, setResolvedDirectMap] = useState<Record<string, string>>({});
+  const [openDirectId, setOpenDirectId] = useState<string | null>(null);
+  const handleDirectResolved = useCallback((id: string, src: string) => {
+    setResolvedDirectMap((prev) => (prev[id] === src ? prev : { ...prev, [id]: src }));
+  }, []);
+
+  const hasDirect = Boolean(directItems && directItems.length > 0);
+  const directSlice = useMemo(() => {
+    if (!directItems || directItems.length === 0) {
+      return {
+        items: [] as InlineDirectImageItem[],
+        visibleItems: [] as InlineDirectImageItem[],
+        hiddenCount: 0,
+        layoutMode: "solo" as const,
+        canCollapse: false,
+      };
+    }
+    const deduped: InlineDirectImageItem[] = [];
+    const seen = new Set<string>();
+    for (const item of directItems) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      deduped.push(item);
+    }
+    const total = deduped.length;
+    const layoutMode: "solo" | "pair" | "gallery" =
+      total <= 1 ? "solo" : total === 2 ? "pair" : "gallery";
+    const canCollapse = total > CHAT_IMG_GALLERY_FOLD_LIMIT;
+    const visibleItems =
+      canCollapse && !expanded ? deduped.slice(0, CHAT_IMG_GALLERY_VISIBLE_WHEN_FOLDED) : deduped;
+    return {
+      items: deduped,
+      visibleItems,
+      hiddenCount: Math.max(0, total - visibleItems.length),
+      layoutMode,
+      canCollapse,
+    };
+  }, [directItems, expanded]);
+
+  const directLightboxItems = useMemo<LightboxItem[]>(() => {
+    if (!hasDirect) return [];
+    return directSlice.items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      sizeLabel: item.size ? formatDropBytes(item.size) || undefined : undefined,
+      imageSrc: resolvedDirectMap[item.id] ?? item.src,
+    }));
+  }, [directSlice.items, hasDirect, resolvedDirectMap]);
+
+  const openDirectIndex = openDirectId
+    ? directSlice.items.findIndex((item) => item.id === openDirectId)
+    : -1;
+
+  useEffect(() => {
+    if (!hasDirect || openDirectIndex < 0) return;
+    const active = directSlice.items[openDirectIndex];
+    if (!active || resolvedDirectMap[active.id] || active.src || !active.loadSrc) return;
+    let alive = true;
+    void active
+      .loadSrc()
+      .then((loaded) => {
+        if (alive && loaded) handleDirectResolved(active.id, loaded);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [directSlice.items, handleDirectResolved, hasDirect, openDirectIndex, resolvedDirectMap]);
+
   const { uniqueTargets, visibleTargets, hiddenCount, layoutMode, canCollapse } = useMemo(
     () => prepareInlineImageStripTargets(targets, expanded),
     [expanded, targets],
   );
+
+  if (hasDirect) {
+    const tileCount = directSlice.visibleItems.length + (directSlice.hiddenCount > 0 ? 1 : 0);
+    const stripStyle =
+      directSlice.layoutMode === "gallery"
+        ? ({ "--chat-img-tiles": Math.min(8, Math.max(3, tileCount)) } as CSSProperties)
+        : undefined;
+    return (
+      <>
+        <div
+          className={`chat-img-strip is-${directSlice.layoutMode}${inline ? " is-inline" : ""}`}
+          data-count={directSlice.items.length}
+          style={stripStyle}
+        >
+          {directSlice.visibleItems.map((item) => (
+            <DirectInlineImageThumb
+              key={item.id}
+              item={item}
+              resolvedSrc={resolvedDirectMap[item.id] ?? item.src}
+              onResolved={handleDirectResolved}
+              onOpen={(id) => setOpenDirectId(id)}
+              showNamePill={directSlice.layoutMode === "gallery"}
+            />
+          ))}
+          {directSlice.hiddenCount > 0 ? (
+            <button
+              type="button"
+              className="chat-img-more"
+              title={`展开全部 ${directSlice.items.length} 张图片`}
+              onClick={() => setExpanded(true)}
+            >
+              <span>+{directSlice.hiddenCount} 张</span>
+            </button>
+          ) : null}
+          {directSlice.canCollapse && expanded ? (
+            <button
+              type="button"
+              className="chat-img-collapse"
+              onClick={() => setExpanded(false)}
+            >
+              收起 (共 {directSlice.items.length} 张)
+            </button>
+          ) : null}
+        </div>
+        {openDirectIndex >= 0 ? (
+          <PocketLightbox
+            items={directLightboxItems}
+            index={openDirectIndex}
+            onIndexChange={(next) => setOpenDirectId(directSlice.items[next]?.id ?? null)}
+            onClose={() => setOpenDirectId(null)}
+          />
+        ) : null}
+      </>
+    );
+  }
+
   if (uniqueTargets.length === 0) return null;
   const tileCount = visibleTargets.length + (hiddenCount > 0 ? 1 : 0);
   const stripStyle =

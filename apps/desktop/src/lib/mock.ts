@@ -30,7 +30,9 @@ import {
   type AgentThinkingLevel,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantImageUploadInput,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantOnboardingPatch,
   type AssistantSettings,
   type AssistantSourceDevice,
@@ -4399,7 +4401,11 @@ export const mockApi = {
     items: [...demoAssistantState.items],
     memorySummary: getDemoMemorySummary(),
   }),
-  say(text: string, sourceHint?: AssistantSourceDeviceHint): AssistantItem {
+  say(
+    text: string,
+    sourceHint?: AssistantSourceDeviceHint,
+    images?: readonly AssistantImageUploadInput[],
+  ): AssistantItem {
     const nowTs = Date.now();
     const matchedHost =
       sourceHint?.localHostId
@@ -4420,12 +4426,25 @@ export const mockApi = {
             : {}),
         }
       : undefined;
+    const attachments: AssistantItemAttachment[] | undefined = images?.length
+      ? images.map((img, idx) => ({
+          id: `demo-att-${nowTs}-${idx}`,
+          kind: "image" as const,
+          name: img.name || `image-${idx + 1}.png`,
+          mime: img.mime || "image/png",
+          size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
+          ...(img.width !== undefined ? { width: img.width } : {}),
+          ...(img.height !== undefined ? { height: img.height } : {}),
+          previewUrl: `data:${img.mime || "image/png"};base64,${img.data}`,
+        }))
+      : undefined;
     const userItem: AssistantItem = {
       id: `u-${nowTs}`,
       ts: nowTs,
       role: "user",
       text,
       via: "text",
+      ...(attachments ? { attachments } : {}),
       ...(sourceDevice ? { sourceDevice } : {}),
     };
     const keepInFlight = text.includes("实时巡检家里的电脑与当前浏览器页面");
@@ -4444,7 +4463,21 @@ export const mockApi = {
             { id: "demo_st_2", title: "操作浏览器（家里的 Mac）", kind: "browser", status: "running" },
           ],
         }
-      : {
+      : attachments?.length
+        ? {
+            id: `a-${nowTs + 1}`,
+            ts: nowTs + 1,
+            role: "assistant",
+            text: `已收到你上传的 ${attachments.length} 张图片（${attachments.map((a) => a.name).join("、")}），图片像素已通过多模态通道完整接收。需要我重点分析哪一部分？`,
+            thinking: `读取并检查随消息上传的 ${attachments.length} 张真实图片附件，准备结合上下文回答。`,
+            thinkingStreaming: false,
+            streaming: false,
+            steps: [`解析 ${attachments.length} 张图片附件`],
+            traceSteps: [
+              { id: `demo_img_${nowTs}`, title: `解析 ${attachments.length} 张图片附件`, kind: "read", status: "done", durationMs: 24 },
+            ],
+          }
+        : {
           id: `a-${nowTs + 1}`,
           ts: nowTs + 1,
           role: "assistant",

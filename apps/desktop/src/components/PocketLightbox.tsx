@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, RotateCw, X, ZoomIn, ZoomOut } from "lucide-react";
 import { overlayStore, useToast } from "./PocketUI";
 import {
   canPan,
@@ -33,6 +33,9 @@ export interface LightboxItem {
 }
 
 const FOCUSABLE = 'button:not([disabled]), [href], iframe, video, audio, [tabindex]:not([tabindex="-1"])';
+/** Clockwise step per click for lightbox image rotation (matches mobile `MOBILE_LIGHTBOX_ROTATION_STEP_DEG`). */
+const LIGHTBOX_ROTATION_STEP_DEG = 90;
+const LIGHTBOX_FULL_ROTATION_DEG = 360;
 
 async function imageSrcToPngBlob(src: string): Promise<Blob> {
   const res = await fetch(src);
@@ -78,6 +81,7 @@ export function PocketLightbox({
   const [natural, setNatural] = useState<Size | null>(null);
   const [mode, setMode] = useState<"fit" | "manual">("fit");
   const [view, setView] = useState<ViewState>({ scale: 1, x: 0, y: 0 });
+  const [rotationDeg, setRotationDeg] = useState(0);
   const [animate, setAnimate] = useState(true);
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
@@ -94,6 +98,7 @@ export function PocketLightbox({
     setNatural(null);
     setMode("fit");
     setView({ scale: 1, x: 0, y: 0 });
+    setRotationDeg(0);
   }, [current?.id, imageSrc]);
 
   useEffect(() => {
@@ -225,7 +230,7 @@ export function PocketLightbox({
     ? ({
         width: natural.w,
         height: natural.h,
-        transform: `translate(-50%, -50%) translate3d(${shown.x}px, ${shown.y}px, 0) scale(${shown.scale})`,
+        transform: `translate(-50%, -50%) translate3d(${shown.x}px, ${shown.y}px, 0) scale(${shown.scale}) rotate(${rotationDeg}deg)`,
         "--lb-scale": String(shown.scale),
       } as CSSProperties)
     : undefined;
@@ -301,6 +306,7 @@ export function PocketLightbox({
             ref={imgRef}
             key={current.id}
             className={`pk-lb-img${natural ? " is-ready" : ""}${animate && !dragging ? " is-smooth" : ""}`}
+            data-rotation={rotationDeg}
             src={imageSrc}
             alt={current.name}
             draggable={false}
@@ -379,6 +385,19 @@ export function PocketLightbox({
             原尺寸
           </button>
           <span className="pk-lb-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="pk-lb-btn"
+            aria-label="顺时针旋转 90 度"
+            title="顺时针旋转 90°"
+            disabled={!natural}
+            onClick={() => {
+              setAnimate(true);
+              setRotationDeg((deg) => (deg + LIGHTBOX_ROTATION_STEP_DEG) % LIGHTBOX_FULL_ROTATION_DEG);
+            }}
+          >
+            <RotateCw size={15} />
+          </button>
           <button type="button" className="pk-lb-btn" aria-label="复制图片" title="复制图片" onClick={() => void copyImage()}>
             <Copy size={15} />
           </button>

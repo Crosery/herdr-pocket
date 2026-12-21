@@ -7,6 +7,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
   ACP_DISCOVERY_HTTP_TIMEOUT_MS,
+  ASSISTANT_ATTACHMENT_LIMITS,
+  ASSISTANT_ATTACHMENTS_PREFIX,
   PROTOCOL_VERSION,
   STATUS_INDICATOR_SKINS,
   TEA_FORBIDDEN_PLAINTEXT_FIELDS,
@@ -88,6 +90,12 @@ import {
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import {
+  ASSISTANT_ATTACHMENT_ID_RE,
+  ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
+  AssistantAttachmentError,
+  AssistantAttachmentStore,
+} from "./assistant/attachments.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
@@ -155,6 +163,8 @@ export interface RelayOptions {
   transcribeLimits?: { perMinute?: number; concurrent?: number };
   /** Directory and upstream override for the built-in release cache (`:memory:` tests isolate automatically). */
   releaseCacheDir?: string;
+  /** Optional directory override for Personal Assistant multimodal image attachments. */
+  assistantAttachmentsDir?: string;
   releaseUpstreamBases?: string[];
   releaseGithubApiBase?: string;
   releasePollIntervalMs?: number;
@@ -441,6 +451,7 @@ export class Relay {
   private notifyWss: WebSocketServer;
   private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
   readonly assistant: Assistant;
+  readonly assistantAttachments: AssistantAttachmentStore;
   private sideAssistant: SideAssistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
@@ -522,6 +533,11 @@ export class Relay {
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
+    this.assistantAttachments = new AssistantAttachmentStore({
+      store: this.store,
+      dbPath: opts.dbPath,
+      attachmentsDir: opts.assistantAttachmentsDir,
+    });
     this.tea = this.store.tea();
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -538,6 +554,7 @@ export class Relay {
       store: this.store,
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
+      attachments: this.assistantAttachments,
       webSearch: () => this.config.webSearch().effective,
       actionChainSecrets: {
         getKey: () => this.config.getActionChainApiKey(),
@@ -942,6 +959,7 @@ export class Relay {
     this.wss.close();
     await new Promise<void>((r) => this.http.close(() => r()));
     this.releases.close();
+    this.assistantAttachments.close();
     if (this.ownUiBundleSynced) {
       setWebDistDir(null);
       setAdminDistDir(null);
@@ -2203,15 +2221,85 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
-      const body = await readJson(req);
-      const text = str(body?.text, 4000)?.trim();
-      if (!text) {
+      const body = await readJson(req, ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes);
+      if (!body) {
+        sendError(res, 400, "bad_request", "请求体格式无效或超过附件大小上限");
+        return;
+      }
+      const rawText = typeof body.text === "string" ? body.text.slice(0, 4000).trim() : "";
+      if (body.images !== undefined && !Array.isArray(body.images)) {
+        sendError(res, 400, "bad_request", "images 需要是数组");
+        return;
+      }
+      if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+        sendError(res, 400, "bad_request", "attachments 需要是数组");
+        return;
+      }
+      const rawImages: unknown[] = [
+        ...(Array.isArray(body.images) ? body.images : []),
+        ...(Array.isArray(body.attachments) ? body.attachments : []),
+      ];
+      if (!rawText && rawImages.length === 0) {
         sendError(res, 400, "bad_request", "消息是空的");
         return;
       }
+      let savedAttachments;
+      try {
+        savedAttachments = this.assistantAttachments.saveImageBatch(rawImages);
+      } catch (err) {
+        if (err instanceof AssistantAttachmentError) {
+          sendError(res, err.status, err.code, err.message);
+          return;
+        }
+        throw err;
+      }
       const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
-      const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body?.sourceDevice, this.devices());
-      sendJson(res, 200, { item: this.assistant.say(text, asker, sourceDevice) });
+      const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body.sourceDevice, this.devices());
+      sendJson(res, 200, {
+        item: this.assistant.say(
+          rawText,
+          asker,
+          sourceDevice,
+          savedAttachments.length > 0 ? savedAttachments : undefined,
+        ),
+      });
+      return;
+    }
+    if (path === ASSISTANT_ATTACHMENTS_PREFIX || path.startsWith(`${ASSISTANT_ATTACHMENTS_PREFIX}/`)) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return;
+      }
+      if (!req.headers.authorization?.startsWith("Bearer ")) {
+        sendError(res, 401, "unauthorized", "需要有效的 Bearer 令牌访问附件");
+        return;
+      }
+      const rawSuffix = path.slice(`${ASSISTANT_ATTACHMENTS_PREFIX}/`.length);
+      let attachmentId = "";
+      try {
+        attachmentId = decodeURIComponent(rawSuffix);
+      } catch {
+        sendError(res, 400, "bad_request", "无效的附件标识");
+        return;
+      }
+      if (!ASSISTANT_ATTACHMENT_ID_RE.test(attachmentId)) {
+        sendError(res, 400, "bad_request", "无效的附件标识");
+        return;
+      }
+      const found = this.assistantAttachments.readForDownload(attachmentId);
+      if (!found) {
+        sendError(res, 404, "not_found", "附件不存在或已失效");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": found.record.mime,
+        "Content-Length": found.bytes.length,
+        "Content-Security-Policy": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.csp,
+        "X-Content-Type-Options": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.noSniff,
+        "Cache-Control": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.cacheControl,
+        "Referrer-Policy": "no-referrer",
+      });
+      res.end(req.method === "HEAD" ? undefined : found.bytes);
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/stop") {

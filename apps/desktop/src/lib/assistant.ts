@@ -23,7 +23,9 @@ import {
   type AssistantConfigView,
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
+  type AssistantImageUploadInput,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantOriginChannel,
   type AssistantOnboardingPatch,
   type AssistantSourceDeviceHint,
@@ -485,12 +487,15 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
 
 const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
+/** Extended HTTP upload timeout when sending multimodal image attachments over slow uplinks. */
+const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
 
 interface PendingOptimisticSend {
   optId: string;
   server: string;
   epoch: number;
   text: string;
+  attachmentCount: number;
   /** Canonical server user-item IDs already present before this send was dispatched. */
   baselineUserIds: ReadonlySet<string>;
   /** Set true once a canonical server item (WS or GET) confirms delivery of this send. */
@@ -577,13 +582,15 @@ function findMatchingPendingSend(
 ): PendingOptimisticSend | null {
   if (canonical.role !== "user" || isOptimisticUserItem(canonical)) return null;
   const targetText = canonical.text.trim();
+  const targetAttCount = canonical.attachments?.length ?? 0;
   for (const entry of pendingOptimisticSends.values()) {
     if (
       !entry.reconciled &&
       entry.server === server &&
       entry.epoch === epoch &&
       !entry.baselineUserIds.has(canonical.id) &&
-      entry.text.trim() === targetText
+      entry.text.trim() === targetText &&
+      entry.attachmentCount === targetAttCount
     ) {
       return entry;
     }
@@ -1098,12 +1105,30 @@ export function buildDesktopAssistantSourceDeviceHint(): AssistantSourceDeviceHi
   };
 }
 
-export async function sendToAssistant(text: string): Promise<void> {
+export interface SendToAssistantOptions {
+  images?: readonly AssistantImageUploadInput[];
+  previewAttachments?: readonly AssistantItemAttachment[];
+}
+
+export async function sendToAssistant(text: string, opts?: SendToAssistantOptions): Promise<void> {
   const server = settingsStore.get().server;
   if (!server) throw new Error("还没连上服务器");
+  const images = opts?.images?.length ? [...opts.images] : undefined;
+  const previewAttachments = opts?.previewAttachments?.length
+    ? opts.previewAttachments.map((a) => ({ ...a }))
+    : images?.map((img, idx) => ({
+        id: `opt-att-${Date.now().toString(36)}-${idx}`,
+        kind: "image" as const,
+        name: img.name,
+        mime: img.mime,
+        size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
+        ...(img.width !== undefined ? { width: img.width } : {}),
+        ...(img.height !== undefined ? { height: img.height } : {}),
+        previewUrl: `data:${img.mime};base64,${img.data}`,
+      }));
   const sourceDevice = buildDesktopAssistantSourceDeviceHint();
   if (isMockServer(server)) {
-    upsertAssistantItem(mockApi.say(text, sourceDevice));
+    upsertAssistantItem(mockApi.say(text, sourceDevice, images));
     applyAssistantState(mockApi.assistantState());
     return;
   }
@@ -1122,6 +1147,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     server,
     epoch: sendEpoch,
     text: cleanText,
+    attachmentCount: images?.length ?? 0,
     baselineUserIds,
     reconciled: false,
   };
@@ -1131,6 +1157,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     role: "user",
     text: cleanText,
     via: "text",
+    ...(previewAttachments?.length ? { attachments: previewAttachments } : {}),
   };
   pendingOptimisticSends.set(optId, sendRecord);
   const sendMutationSeq = ++liveMutationSeq;
@@ -1148,7 +1175,12 @@ export async function sendToAssistant(text: string): Promise<void> {
   });
   try {
     const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", {
-      body: { text, sourceDevice },
+      body: {
+        text: cleanText,
+        ...(images?.length ? { images } : {}),
+        sourceDevice,
+      },
+      timeoutMs: images?.length ? ASSISTANT_UPLOAD_TIMEOUT_MS : ASSISTANT_API_TIMEOUT_MS,
     });
     pendingOptimisticSends.delete(optId);
     if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {

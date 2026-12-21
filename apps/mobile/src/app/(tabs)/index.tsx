@@ -6,6 +6,7 @@ import {
   AppState,
   Easing,
   FlatList,
+  Image,
   Keyboard,
   Platform,
   Pressable,
@@ -26,8 +27,17 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { parseTeaInviteLink, type Agent, type AssistantAction, type AssistantItem, type AssistantTraceStep, type Device } from "@herdr-pocket/protocol";
+import {
+  parseTeaInviteLink,
+  type Agent,
+  type AssistantAction,
+  type AssistantItem,
+  type AssistantItemAttachment,
+  type AssistantTraceStep,
+  type Device,
+} from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
+import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { MobileCalendarTab } from "../../components/MobileCalendarTab";
@@ -91,6 +101,16 @@ import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { pingNow } from "../../lib/relay";
+import { loadToken } from "../../lib/auth";
+import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
+import {
+  MOBILE_ASSISTANT_MAX_IMAGES,
+  addAssistantPictures,
+  buildMobileAssistantImageSubmission,
+  getCachedMobileAssistantAttachmentUri,
+  loadMobileAssistantAttachmentUri,
+  toMobileAssistantLightboxItems,
+} from "../../lib/assistantAttachments";
 import {
   createLiveArrivalTracker,
   splitStableMarkdownPrefix,
@@ -349,16 +369,31 @@ export default function AssistantScreen() {
   const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const convoSlice = useMemo(() => extractCompanionConversationContext(items), [items]);
 
-  /** Sends `raw`; clears only matching composer text via optimistic generation-fenced assistant store (zero magic throttle). */
-  const send = useCallback(async (raw: string): Promise<boolean> => {
+  /** Sends `raw` (and optional images); clears matching composer state via optimistic generation-fenced assistant store. */
+  const send = useCallback(async (raw: string, pictures: readonly Attachment[] = []): Promise<boolean> => {
     const t = raw.trim();
-    if (!t || sendingRef.current) return false;
+    const stagedPics = pictures.length > 0 ? [...pictures] : [];
+    const hasImages = stagedPics.length > 0;
+    if ((!t && !hasImages) || sendingRef.current) return false;
+    const submission = hasImages ? buildMobileAssistantImageSubmission(stagedPics) : null;
+    if (!t && (!submission || submission.images.length === 0)) {
+      setToast("所选图片格式暂不支持，请换一张 PNG/JPEG/WebP/GIF 图片");
+      return false;
+    }
     sendingRef.current = true;
     setSending(true);
     try {
-      // Clear draft immediately when it still matches the submitted text; on error restore ONLY if user hasn't typed a new draft.
+      // Clear draft & staged pictures immediately when they still match submitted content; on error restore ONLY if untouched.
       useAssistantDraft.getState().applySendResult(raw, true);
-      const sendPromise = sendToAssistant(t);
+      if (hasImages) {
+        useAssistantDraft.getState().clearPictures();
+      }
+      const sendPromise = sendToAssistant(
+        t,
+        submission && submission.images.length > 0
+          ? { images: submission.images, previewAttachments: submission.previewAttachments }
+          : undefined,
+      );
       const latestItems = useAssistant.getState().items;
       let latestUserKey: string | null = null;
       for (let i = latestItems.length - 1; i >= 0; i -= 1) {
@@ -374,9 +409,13 @@ export default function AssistantScreen() {
       await sendPromise;
       return true;
     } catch (e) {
-      // Restore draft ONLY if the user has not already started typing a newer draft while the failed send was in flight.
-      if (useAssistantDraft.getState().draft === "") {
-        useAssistantDraft.getState().setDraft(raw);
+      // Restore draft / pictures ONLY if user has not already edited them while failed send was in flight.
+      const draftState = useAssistantDraft.getState();
+      if (raw && draftState.draft === "") {
+        draftState.setDraft(raw);
+      }
+      if (hasImages && draftState.pictures.length === 0) {
+        draftState.setPictures(stagedPics);
       }
       setToast((e as Error).message);
       return false;
@@ -697,6 +736,7 @@ export default function AssistantScreen() {
           onSend={send}
           onStop={handleStopTurn}
           onCall={() => void call_()}
+          onError={setToast}
           busy={busy}
           sending={sending}
           voice={voice || isMockServer(server)}
@@ -1134,21 +1174,23 @@ const AssistantChatBody = memo(function AssistantChatBody({
   );
 });
 
-/** Isolated composer container reading `useAssistantDraft` so typing NEVER re-renders AssistantScreen or FlatList. */
+/** Isolated composer container reading `useAssistantDraft` so typing or picking images NEVER re-renders AssistantScreen or FlatList. */
 const AssistantComposerSlot = memo(function AssistantComposerSlot({
   companionName,
   onSend,
   onStop,
   onCall,
+  onError,
   busy,
   sending,
   voice,
   inCall,
 }: {
   companionName: string;
-  onSend: (raw: string) => Promise<boolean>;
+  onSend: (raw: string, pictures?: readonly Attachment[]) => Promise<boolean>;
   onStop: () => void;
   onCall: () => void;
+  onError: (msg: string) => void;
   busy: boolean;
   sending: boolean;
   voice: boolean;
@@ -1156,19 +1198,86 @@ const AssistantComposerSlot = memo(function AssistantComposerSlot({
 }) {
   const draft = useAssistantDraft((s) => s.draft);
   const setDraft = useAssistantDraft((s) => s.setDraft);
+  const pictures = useAssistantDraft((s) => s.pictures);
+  const setPictures = useAssistantDraft((s) => s.setPictures);
+  const [picking, setPicking] = useState(false);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+
+  const handleAttach = useCallback(async () => {
+    if (!canPickImages()) {
+      onError("这个版本的 App 还不能选图片，更新 App 后再试");
+      return;
+    }
+    const room = MOBILE_ASSISTANT_MAX_IMAGES - useAssistantDraft.getState().pictures.length;
+    if (room <= 0) {
+      onError(`一次最多发 ${MOBILE_ASSISTANT_MAX_IMAGES} 张图片`);
+      return;
+    }
+    setPicking(true);
+    try {
+      const picked = await pickImages(room);
+      if (!picked.length) return;
+      let note: string | undefined;
+      setPictures((cur) => {
+        const res = addAssistantPictures(cur, picked);
+        note = res.note;
+        return res.list;
+      });
+      if (note) onError(note);
+    } catch (e) {
+      onError(`图片没读出来：${(e as Error).message}`);
+    } finally {
+      setPicking(false);
+    }
+  }, [onError, setPictures]);
+
+  const handleRemovePicture = useCallback(
+    (id: string) => {
+      setPictures((cur) => cur.filter((x) => x.id !== id));
+    },
+    [setPictures],
+  );
+
+  const lightboxItems = useMemo<MobileLightboxItem[]>(
+    () =>
+      pictures.map((pic) => ({
+        id: pic.id,
+        name: pic.name,
+        uri: `data:${pic.mime};base64,${pic.data}`,
+        mime: pic.mime,
+        sizeBytes: pic.bytes,
+      })),
+    [pictures],
+  );
+
   return (
-    <Composer
-      name={companionName}
-      value={draft}
-      onChangeText={setDraft}
-      onSend={onSend}
-      onStop={onStop}
-      onCall={onCall}
-      busy={busy}
-      sending={sending}
-      voice={voice}
-      inCall={inCall}
-    />
+    <>
+      <Composer
+        name={companionName}
+        value={draft}
+        pictures={pictures}
+        picking={picking}
+        canAttach={canPickImages()}
+        onChangeText={setDraft}
+        onAttach={() => void handleAttach()}
+        onRemovePicture={handleRemovePicture}
+        onPreviewPicture={setPreviewIdx}
+        onSend={(raw) => onSend(raw, pictures)}
+        onStop={onStop}
+        onCall={onCall}
+        busy={busy}
+        sending={sending}
+        voice={voice}
+        inCall={inCall}
+      />
+      <MobileLightboxModal
+        visible={previewIdx !== null && lightboxItems.length > 0}
+        items={lightboxItems}
+        index={previewIdx ?? 0}
+        onIndexChange={setPreviewIdx}
+        onClose={() => setPreviewIdx(null)}
+      />
+    </>
   );
 });
 
@@ -2490,6 +2599,122 @@ const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
   );
 });
 
+const MOBILE_BUBBLE_SOLO_IMG_WIDTH = 216;
+const MOBILE_BUBBLE_SOLO_IMG_HEIGHT = 152;
+const MOBILE_BUBBLE_PAIR_IMG_WIDTH = 112;
+const MOBILE_BUBBLE_PAIR_IMG_HEIGHT = 96;
+const MOBILE_BUBBLE_GRID_IMG_SIZE = 78;
+
+const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
+  attachments,
+}: {
+  attachments: readonly AssistantItemAttachment[];
+}) {
+  const p = usePalette();
+  const server = useSettings((s) => s.server);
+  const imageAtts = useMemo(
+    () => attachments.filter((att) => att.kind === "image"),
+    [attachments],
+  );
+  const [resolvedMap, setResolvedMap] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const att of imageAtts) {
+      const cached = getCachedMobileAssistantAttachmentUri(att, server);
+      if (cached) initial[att.id] = cached;
+    }
+    return initial;
+  });
+  const [openIndex, setOpenIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const missing = imageAtts.filter((att) => !resolvedMap[att.id] && !att.previewUrl && Boolean(att.url));
+    if (missing.length === 0) return;
+    void loadToken().then(async (token) => {
+      for (const att of missing) {
+        if (!alive) return;
+        const uri = await loadMobileAssistantAttachmentUri(att, server, token);
+        if (alive && uri) {
+          setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+        }
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [imageAtts, resolvedMap, server]);
+
+  const lightboxItems = useMemo<MobileLightboxItem[]>(
+    () => toMobileAssistantLightboxItems(imageAtts, resolvedMap),
+    [imageAtts, resolvedMap],
+  );
+
+  if (imageAtts.length === 0) return null;
+  const tileWidth =
+    imageAtts.length === 1
+      ? MOBILE_BUBBLE_SOLO_IMG_WIDTH
+      : imageAtts.length === 2
+        ? MOBILE_BUBBLE_PAIR_IMG_WIDTH
+        : MOBILE_BUBBLE_GRID_IMG_SIZE;
+  const tileHeight =
+    imageAtts.length === 1
+      ? MOBILE_BUBBLE_SOLO_IMG_HEIGHT
+      : imageAtts.length === 2
+        ? MOBILE_BUBBLE_PAIR_IMG_HEIGHT
+        : MOBILE_BUBBLE_GRID_IMG_SIZE;
+
+  return (
+    <>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          justifyContent: "flex-end",
+          gap: 6,
+          maxWidth: imageAtts.length >= 3 ? MOBILE_BUBBLE_GRID_IMG_SIZE * 3 + 12 : undefined,
+        }}
+      >
+        {imageAtts.map((att, idx) => {
+          const uri = resolvedMap[att.id] ?? att.previewUrl;
+          return (
+            <Pressable
+              key={att.id}
+              accessibilityRole="button"
+              accessibilityLabel={`查看图片 ${att.name}`}
+              onPress={() => setOpenIndex(idx)}
+              style={({ pressed }) => ({
+                width: tileWidth,
+                height: tileHeight,
+                borderRadius: radius.md,
+                overflow: "hidden",
+                backgroundColor: p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: pressed ? 0.84 : 1,
+              })}
+            >
+              {uri ? (
+                <Image source={{ uri }} resizeMode="cover" style={{ width: "100%", height: "100%" }} />
+              ) : (
+                <ActivityIndicator size="small" color={p.muted} />
+              )}
+            </Pressable>
+          );
+        })}
+      </View>
+      <MobileLightboxModal
+        visible={openIndex !== null && lightboxItems.length > 0}
+        items={lightboxItems}
+        index={openIndex ?? 0}
+        onIndexChange={setOpenIndex}
+        onClose={() => setOpenIndex(null)}
+      />
+    </>
+  );
+});
+
 const Bubble = memo(function Bubble({
   item,
   streaming = false,
@@ -2570,9 +2795,11 @@ const Bubble = memo(function Bubble({
 
   if (item.role === "user") {
     const originLabel = formatMobileOriginBadge(item.origin);
+    const hasImages = Boolean(item.attachments?.some((att) => att.kind === "image"));
+    const hasText = Boolean(item.text?.trim());
     return (
       <View
-        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
+        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 4, alignItems: "flex-end" }}
       >
         {originLabel ? (
           <View
@@ -2588,19 +2815,22 @@ const Bubble = memo(function Bubble({
             <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{originLabel}</Text>
           </View>
         ) : null}
-        <View
-          style={{
-            backgroundColor: p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.divider,
-            borderRadius: 18,
-            borderBottomRightRadius: 6,
-            paddingHorizontal: 14,
-            paddingVertical: 9,
-          }}
-        >
-          <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
-        </View>
+        {hasText || !hasImages ? (
+          <View
+            style={{
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+              borderRadius: 18,
+              borderBottomRightRadius: 6,
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+            }}
+          >
+            <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
+          </View>
+        ) : null}
+        {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
         <Meta item={item} />
       </View>
     );
@@ -2829,11 +3059,20 @@ function SaidLine({ said }: { said: string }) {
   );
 }
 
+const COMPOSER_THUMB_SIZE_PX = 60;
+const COMPOSER_THUMB_REMOVE_SIZE_PX = 22;
+
 /** Controlled composer isolated from AssistantScreen via AssistantComposerSlot. */
 function Composer({
   name,
   value,
+  pictures,
+  picking,
+  canAttach,
   onChangeText,
+  onAttach,
+  onRemovePicture,
+  onPreviewPicture,
   onSend,
   onStop,
   onCall,
@@ -2844,7 +3083,13 @@ function Composer({
 }: {
   name: string;
   value: string;
+  pictures: readonly Attachment[];
+  picking: boolean;
+  canAttach: boolean;
   onChangeText: (text: string) => void;
+  onAttach: () => void;
+  onRemovePicture: (id: string) => void;
+  onPreviewPicture: (index: number) => void;
   onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
   onCall: () => void;
@@ -2862,7 +3107,7 @@ function Composer({
   const { keyboardOpen } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const inputFocusedRef = useRef(false);
-  const empty = !value.trim();
+  const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
@@ -2873,86 +3118,159 @@ function Composer({
     void onSend(value);
   };
   return (
-    <View
-      style={{
-        flexShrink: 0,
-        flexDirection: "row",
-        alignItems: "flex-end",
-        gap: space.sm,
-        marginLeft: padLeft,
-        marginRight: padRight,
-        marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
-        backgroundColor: p.surface,
-        borderWidth: 1,
-        borderColor: p.divider,
-        borderRadius: radius.xl,
-        paddingLeft: space.lg,
-        paddingRight: 5,
-        paddingVertical: 5,
-        shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0.2 : 0.06,
-        shadowRadius: 12,
-        shadowOffset: { width: 0, height: 4 },
-        elevation: p.dark ? 0 : 2,
-      }}
-    >
-      <TextInput
-        ref={inputRef}
-        value={value}
-        onChangeText={onChangeText}
-        onFocus={() => {
-          inputFocusedRef.current = true;
-          bumpKeyboardShowSeq();
-        }}
-        onBlur={() => {
-          inputFocusedRef.current = false;
-        }}
-        blurOnSubmit={false}
-        placeholder={`和${name}说点什么…`}
-        placeholderTextColor={p.faint}
-        multiline
+    <View style={{ flexShrink: 0 }}>
+      {pictures.length > 0 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", marginBottom: space.xs }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              gap: space.md,
+              paddingLeft: padLeft,
+              paddingRight: space.sm,
+              paddingTop: 8,
+              paddingBottom: 2,
+            }}
+            keyboardShouldPersistTaps="always"
+          >
+            {pictures.map((x, i) => (
+              <View key={x.id} style={{ width: COMPOSER_THUMB_SIZE_PX, height: COMPOSER_THUMB_SIZE_PX }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
+                  onPress={() => onPreviewPicture(i)}
+                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
+                >
+                  <Image
+                    source={{ uri: `data:${x.mime};base64,${x.data}` }}
+                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
+                    style={{
+                      width: COMPOSER_THUMB_SIZE_PX,
+                      height: COMPOSER_THUMB_SIZE_PX,
+                      borderRadius: radius.sm,
+                      backgroundColor: p.surface2,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                    }}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => onRemovePicture(x.id)}
+                  hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel={`移除第 ${i + 1} 张图片`}
+                  style={({ pressed }) => ({
+                    position: "absolute",
+                    top: -7,
+                    right: -7,
+                    width: COMPOSER_THUMB_REMOVE_SIZE_PX,
+                    height: COMPOSER_THUMB_REMOVE_SIZE_PX,
+                    borderRadius: COMPOSER_THUMB_REMOVE_SIZE_PX / 2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: pressed ? p.primaryPressed : p.primary,
+                    borderWidth: 2,
+                    borderColor: p.surface,
+                  })}
+                >
+                  <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>
+            {`${pictures.length}/${MOBILE_ASSISTANT_MAX_IMAGES}`}
+          </Text>
+        </View>
+      ) : null}
+      <View
         style={{
-          flex: 1,
-          minWidth: 0,
-          fontFamily: fonts.body,
-          fontSize: 15.5 * textScale,
-          color: p.ink,
-          maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
-          paddingVertical: 9,
+          flexShrink: 0,
+          flexDirection: "row",
+          alignItems: "flex-end",
+          gap: space.sm,
+          marginLeft: padLeft,
+          marginRight: padRight,
+          marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
+          backgroundColor: p.surface,
+          borderWidth: 1,
+          borderColor: p.divider,
+          borderRadius: radius.xl,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingVertical: 5,
+          shadowColor: p.shadow,
+          shadowOpacity: p.dark ? 0.2 : 0.06,
+          shadowRadius: 12,
+          shadowOffset: { width: 0, height: 4 },
+          elevation: p.dark ? 0 : 2,
         }}
-        accessibilityLabel={`发给${name}的消息`}
-      />
-      {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-        {busy ? (
-          <>
-            {!empty ? (
-              <SendPill
-                width={metrics.sendWidth}
-                height={metrics.actionHeight}
-                disabled={sending}
-                a11y="发送并切换指令"
-                onPress={handlePressSend}
+      >
+        <IconTile
+          icon="image"
+          size={metrics.actionHeight}
+          disabled={!canAttach || picking || sending}
+          onPress={onAttach}
+          a11y="添加图片，和消息一起发给助理"
+        />
+        <TextInput
+          ref={inputRef}
+          value={value}
+          onChangeText={onChangeText}
+          onFocus={() => {
+            inputFocusedRef.current = true;
+            bumpKeyboardShowSeq();
+          }}
+          onBlur={() => {
+            inputFocusedRef.current = false;
+          }}
+          blurOnSubmit={false}
+          placeholder={`和${name}说点什么…`}
+          placeholderTextColor={p.faint}
+          multiline
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontFamily: fonts.body,
+            fontSize: 15.5 * textScale,
+            color: p.ink,
+            maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
+            paddingVertical: 9,
+          }}
+          accessibilityLabel={`发给${name}的消息`}
+        />
+        {/* Stable right-hand action slot wrapper so toggling empty/busy never alters TextInput's sibling tree or drops focus. */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+          {busy ? (
+            <>
+              {!empty ? (
+                <SendPill
+                  width={metrics.sendWidth}
+                  height={metrics.actionHeight}
+                  disabled={sending}
+                  a11y="发送并切换指令"
+                  onPress={handlePressSend}
+                />
+              ) : null}
+              <IconTile
+                icon="stop"
+                tone="danger"
+                size={metrics.actionHeight}
+                onPress={onStop}
+                a11y="停止当前回复"
               />
-            ) : null}
-            <IconTile
-              icon="stop"
-              tone="danger"
-              size={metrics.actionHeight}
-              onPress={onStop}
-              a11y="停止当前回复"
+            </>
+          ) : empty && voice && !inCall ? (
+            <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
+          ) : (
+            <SendPill
+              width={metrics.sendWidth}
+              height={metrics.actionHeight}
+              disabled={empty || sending}
+              onPress={handlePressSend}
             />
-          </>
-        ) : empty && voice && !inCall ? (
-          <IconTile icon="mic" tone="primary" size={metrics.actionHeight} onPress={onCall} a11y={`和${name}语音通话`} />
-        ) : (
-          <SendPill
-            width={metrics.sendWidth}
-            height={metrics.actionHeight}
-            disabled={empty || sending}
-            onPress={handlePressSend}
-          />
-        )}
+          )}
+        </View>
       </View>
     </View>
   );

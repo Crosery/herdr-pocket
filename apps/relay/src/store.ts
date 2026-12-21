@@ -67,6 +67,18 @@ interface DeviceRow {
   identity_fp: string | null;
 }
 
+export interface AssistantAttachmentRecord {
+  id: string;
+  kind: "image" | "file";
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+  storageKey: string;
+  createdAt: number;
+}
+
 export interface PasskeyAuthRecord {
   device: Device;
   publicKeySpki: string;
@@ -114,6 +126,18 @@ export class Store {
         ts INTEGER NOT NULL,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS assistant_attachments (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        storage_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS assistant_attachments_created ON assistant_attachments (created_at);
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         json TEXT NOT NULL
@@ -315,6 +339,63 @@ export class Store {
   noticesSince<T>(since: number, limit: number): T[] {
     const rows = this.db.prepare("SELECT json FROM assistant_notices WHERE ts > ? ORDER BY ts DESC LIMIT ?").all(since, limit) as Array<{ json: string }>;
     return rows.reverse().map((r) => JSON.parse(r.json) as T);
+  }
+
+  putAssistantAttachment(record: AssistantAttachmentRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO assistant_attachments
+         (id, kind, name, mime, size, width, height, storage_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.kind,
+        record.name,
+        record.mime,
+        record.size,
+        record.width ?? null,
+        record.height ?? null,
+        record.storageKey,
+        record.createdAt,
+      );
+  }
+
+  getAssistantAttachment(id: string): AssistantAttachmentRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, kind, name, mime, size, width, height, storage_key, created_at
+         FROM assistant_attachments WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          kind: string;
+          name: string;
+          mime: string;
+          size: number;
+          width: number | null;
+          height: number | null;
+          storage_key: string;
+          created_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      kind: row.kind === "file" ? "file" : "image",
+      name: row.name,
+      mime: row.mime,
+      size: row.size,
+      ...(typeof row.width === "number" ? { width: row.width } : {}),
+      ...(typeof row.height === "number" ? { height: row.height } : {}),
+      storageKey: row.storage_key,
+      createdAt: row.created_at,
+    };
+  }
+
+  deleteAssistantAttachment(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM assistant_attachments WHERE id = ?").run(id).changes) > 0;
   }
 
   close(): void {
