@@ -239,7 +239,13 @@ export function buildShortcutsForPlatform(isMac: boolean): Shortcut[] {
   ];
 }
 
-export const SHORTCUTS: Shortcut[] = buildShortcutsForPlatform(IS_MAC);
+export const MAC_SHORTCUTS: Shortcut[] = buildShortcutsForPlatform(true);
+export const NON_MAC_SHORTCUTS: Shortcut[] = buildShortcutsForPlatform(false);
+export const SHORTCUTS: Shortcut[] = IS_MAC ? MAC_SHORTCUTS : NON_MAC_SHORTCUTS;
+
+function defaultShortcutsForPlatform(isMac: boolean): readonly Shortcut[] {
+  return isMac ? MAC_SHORTCUTS : NON_MAC_SHORTCUTS;
+}
 
 const MAC_GLYPH: Record<string, string> = {
   Mod: "⌘",
@@ -399,11 +405,12 @@ export function trailingKeyChip(keys: string[], isMac = IS_MAC): string {
 
 export function shortcutsForChord(
   chord: ShortcutModifierChord,
-  shortcuts: readonly Shortcut[] = SHORTCUTS,
+  shortcuts?: readonly Shortcut[],
   isMac = IS_MAC,
 ): Array<{ shortcut: Shortcut; keys: string[]; actionChip: string }> {
+  const list = shortcuts ?? defaultShortcutsForPlatform(isMac);
   const out: Array<{ shortcut: Shortcut; keys: string[]; actionChip: string }> = [];
-  for (const shortcut of shortcuts) {
+  for (const shortcut of list) {
     const matched =
       chordOfKeys(shortcut.keys) === chord
         ? shortcut.keys
@@ -417,7 +424,7 @@ export function shortcutsForChord(
 export function shortcutsMatchingChordPrefix(
   heldPrefix: ShortcutModifierChord,
   isMac = IS_MAC,
-  shortcuts: readonly Shortcut[] = SHORTCUTS,
+  shortcuts: readonly Shortcut[] = defaultShortcutsForPlatform(isMac),
 ): Array<{ shortcut: Shortcut; keys: string[]; chord: ShortcutModifierChord; exact: boolean; actionChip: string }> {
   const out: Array<{
     shortcut: Shortcut;
@@ -476,7 +483,7 @@ export function nextModifierSteps(
           : [];
   return candidates
     .map(({ addChip, targetChord }) => {
-      const items = shortcutsForChord(targetChord);
+      const items = shortcutsForChord(targetChord, undefined, isMac);
       return {
         addChip,
         targetChord,
@@ -490,7 +497,7 @@ export function nextModifierSteps(
 export function matchShortcut(
   e: KeyboardEvent,
   isMac = IS_MAC,
-  shortcuts: readonly Shortcut[] = SHORTCUTS,
+  shortcuts: readonly Shortcut[] = defaultShortcutsForPlatform(isMac),
 ): ShortcutId | null {
   for (const s of shortcuts) {
     if (s.helpOnly) continue;

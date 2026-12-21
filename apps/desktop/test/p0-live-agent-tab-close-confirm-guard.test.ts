@@ -904,20 +904,28 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
     assert.match(batchCopy.subtitle, /unsaved\.ts/);
   });
 
-  test("runtime shortcut mapping distinguishes Cmd+W (closeTab) from Cmd+Shift+W (closeWholeTab) and dispatches live-agent guards cleanly", async () => {
+  test("runtime shortcut mapping distinguishes Cmd+W/Ctrl+W (closeTab) from Cmd+Shift+W/Ctrl+Alt+W (closeWholeTab) across macOS & Linux", async () => {
     const { matchShortcut } = await import("../src/shell/shortcuts.ts");
-    const fakeKeyEvent = (key: string, shiftKey = false) =>
+    const fakeKeyEvent = (
+      key: string,
+      opts: { metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean },
+    ) =>
       ({
         key,
         code: `Key${key.toUpperCase()}`,
-        metaKey: true,
-        ctrlKey: false,
-        altKey: false,
-        shiftKey,
+        metaKey: Boolean(opts.metaKey),
+        ctrlKey: Boolean(opts.ctrlKey),
+        altKey: Boolean(opts.altKey),
+        shiftKey: Boolean(opts.shiftKey),
       }) as unknown as KeyboardEvent;
 
-    assert.equal(matchShortcut(fakeKeyEvent("w", false), true), "closeTab");
-    assert.equal(matchShortcut(fakeKeyEvent("w", true), true), "closeWholeTab");
+    // macOS shortcut table
+    assert.equal(matchShortcut(fakeKeyEvent("w", { metaKey: true }), true), "closeTab");
+    assert.equal(matchShortcut(fakeKeyEvent("w", { metaKey: true, shiftKey: true }), true), "closeWholeTab");
+    // Linux / Windows shortcut table (works regardless of runner OS!)
+    assert.equal(matchShortcut(fakeKeyEvent("w", { ctrlKey: true, shiftKey: true }), false), "closeTab");
+    assert.equal(matchShortcut(fakeKeyEvent("w", { ctrlKey: true }), false), "closeTab");
+    assert.equal(matchShortcut(fakeKeyEvent("w", { ctrlKey: true, altKey: true }), false), "closeWholeTab");
     assert.equal(typeof requestCloseShellTab, "function");
     assert.equal(typeof requestCloseShellTabs, "function");
     assert.equal(typeof requestHideShellTab, "function");
@@ -1264,11 +1272,33 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
     );
 
     // 3. Cmd+W / Ctrl+W on working & blocked live Agents -> modal opens with accurate status copy
-    const isMac = process.platform === "darwin";
-    const modBit = isMac ? 4 : 2;
+    // Dispatch real DOM window keydown inside Chrome so Linux Chrome browser chrome never intercepts Ctrl+W and closes the CDP tab!
+    const dispatchPageShortcut = async (
+      key: string,
+      code: string,
+      opts: { metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean },
+    ) => {
+      await cdp.evalJson(`(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", {
+          key: ${JSON.stringify(key)},
+          code: ${JSON.stringify(code)},
+          metaKey: ${Boolean(opts.metaKey)},
+          ctrlKey: ${Boolean(opts.ctrlKey)},
+          altKey: ${Boolean(opts.altKey)},
+          shiftKey: ${Boolean(opts.shiftKey)},
+          bubbles: true,
+          cancelable: true,
+        }));
+      })()`);
+    };
+    const isMacPage = await cdp.evalJson<boolean>(
+      `Boolean(/mac/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent) && !/iphone|ipad|ipod|android/i.test(navigator.userAgent))`,
+    );
+    const closeTabCombo = isMacPage ? { metaKey: true } : { ctrlKey: true };
+    const closeWholeTabCombo = isMacPage ? { metaKey: true, shiftKey: true } : { ctrlKey: true, altKey: true };
 
     await cdp.evalJson(`window.__tabGuardHarness.selectTab('a:h1/hc:work-1')`);
-    await cdp.dispatchShortcut("w", "KeyW", modBit);
+    await dispatchPageShortcut("w", "KeyW", closeTabCombo);
     await cdp.waitFor(`document.querySelector('.pk-dialog.tab-close-confirm-modal') !== null`);
     modal = await readModalState();
     assert.match(modal.title + modal.subtitle, /正在运行/);
@@ -1276,7 +1306,7 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
     await cdp.waitFor(`document.querySelector('.pk-dialog.tab-close-confirm-modal') === null`);
 
     await cdp.evalJson(`window.__tabGuardHarness.selectTab('a:h1/hc:block-1')`);
-    await cdp.dispatchShortcut("w", "KeyW", modBit);
+    await dispatchPageShortcut("w", "KeyW", closeTabCombo);
     await cdp.waitFor(`document.querySelector('.pk-dialog.tab-close-confirm-modal') !== null`);
     modal = await readModalState();
     assert.match(modal.title + modal.subtitle, /正在等待确认/);
@@ -1363,8 +1393,15 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
           await cdp.evalJson(`(async () => {
             const dlg = document.querySelector('.pk-dialog.tab-close-confirm-modal');
             const anims = dlg && typeof dlg.getAnimations === 'function' ? dlg.getAnimations({ subtree: true }) : [];
-            if (anims.length > 0) {
-              await Promise.allSettled(anims.map((a) => a.finished));
+            const finiteAnims = anims.filter((a) => {
+              const timing = a.effect && typeof a.effect.getComputedTiming === 'function' ? a.effect.getComputedTiming() : null;
+              return timing && Number.isFinite(timing.endTime);
+            });
+            if (finiteAnims.length > 0) {
+              await Promise.race([
+                Promise.allSettled(finiteAnims.map((a) => a.finished)),
+                new Promise((r) => setTimeout(r, 250)),
+              ]);
             }
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             return true;
@@ -1468,10 +1505,9 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
       true,
     );
 
-    // 7. Cmd+Shift+W on mixed split tab [Split Agent | draft.ts] -> click 「保存文件并收起」 saves draft & 0 terminal.kill!
+    // 7. Cmd+Shift+W / Ctrl+Alt+W on mixed split tab [Split Agent | draft.ts] -> click 「保存文件并收起」 saves draft & 0 terminal.kill!
     await cdp.evalJson(`window.__tabGuardHarness.selectTab('a:h1/hc:split-mix')`);
-    // macOS: Cmd+Shift+W (modifiers: Meta=4 | Shift=8 = 12); Linux/Win: Ctrl+Alt+W (Ctrl=2 | Alt=1 = 3)
-    await cdp.dispatchShortcut("w", "KeyW", isMac ? 12 : 3);
+    await dispatchPageShortcut("w", "KeyW", closeWholeTabCombo);
     await cdp.waitFor(`document.querySelector('.pk-dialog.tab-close-confirm-modal') !== null`);
     modal = await readModalState();
     assert.match(modal.title, /1 个存活会话.*1 个未保存文件/);
