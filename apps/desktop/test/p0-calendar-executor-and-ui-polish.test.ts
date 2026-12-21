@@ -26,13 +26,17 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import {
   addDaysToDateKey,
+  createTaskCard,
   formatDateKey,
+  taskBoardStore,
+  updateTaskCard,
   type TaskCard,
 } from "../src/lib/taskBoardStore.ts";
 import {
   classifyTaskCategory,
   formatTaskDisplayTitle,
   formatTaskRecurrenceBadge,
+  formatTaskSourceBadge,
   resolveTaskExecutor,
   sortFocusHumanTasks,
 } from "../src/components/taskboard/taskCalendarFilter.ts";
@@ -170,7 +174,7 @@ function buildTrack13Dataset(todayKey: string, nowTs: number): TaskCard[] {
       createdAt: nowTs - 350_000,
       updatedAt: nowTs - 50_000,
     },
-    // 7. Group-extracted human follow-up with [群提取·P1] prefix + 120-char subtitle to stress Week View width!
+    // 7. Group-extracted human follow-up with [群提取·P1] prefix, raw feishu-group:oc_demo ref & 120-char subtitle to stress Week View width!
     {
       id: "side-group-release",
       title: "[群提取·P1] 核对飞书研发群发版窗口",
@@ -179,7 +183,7 @@ function buildTrack13Dataset(todayKey: string, nowTs: number): TaskCard[] {
       status: "todo",
       priority: "p1",
       source: "assistant",
-      sourceRef: "feishu:研发群",
+      sourceRef: "feishu-group:oc_demo",
       createdAt: nowTs - 300_000,
       updatedAt: nowTs - 40_000,
     },
@@ -551,12 +555,60 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
     assert.equal(resolveTaskExecutor(byId.get("human-t19")!), "human");
     assert.equal(classifyTaskCategory(byId.get("human-t19")!), "mine");
 
-    // Group-extracted human follow-up stays human + displays cleanly without [群提取·P1]
+    // Group-extracted human follow-up stays human + displays cleanly without [群提取·P1] or raw feishu-group:oc_demo (P1-1)
     const grp = byId.get("side-group-release")!;
     assert.equal(resolveTaskExecutor(grp), "human");
     assert.equal(classifyTaskCategory(grp), "group");
     assert.equal(formatTaskDisplayTitle(grp), "核对飞书研发群发版窗口");
     assert.equal(grp.title, "[群提取·P1] 核对飞书研发群发版窗口", "stored title must never be mutated");
+    assert.equal(formatTaskSourceBadge(grp, "助理创建"), "群聊提炼");
+    for (const rawRef of [
+      "feishu-group:oc_demo",
+      "wechat-group:wx_12345",
+      "wecom-group:ww_abc",
+      "dingtalk-group:cid_999",
+      "qq-group:123456789",
+      "feishu:oc_8b8af759f4cc938adf2dd28f0ee2166b",
+      "group:100200300",
+    ]) {
+      assert.equal(
+        formatTaskSourceBadge({ title: "[群提取·P1] 测试", source: "assistant", sourceRef: rawRef }, "助理创建"),
+        "群聊提炼",
+        `raw group ref "${rawRef}" must sanitize to 群聊提炼`,
+      );
+    }
+    assert.equal(
+      formatTaskSourceBadge({ title: "同步发版", source: "assistant", sourceRef: "feishu:研发群" }, "助理创建"),
+      "飞书 · 研发群",
+    );
+
+    // P0-3 & P1-3 Desktop Store regressions:
+    // 1) Editing legacy T24 (14:00-16:00, triggerAssistant: true) -> "14:00" locks executor="human" & triggerAssistant=false
+    // 2) Programmatic createTaskCard / updateTaskCard NEVER persist contradictory { executor: "human", triggerAssistant: true }
+    taskBoardStore.resetForTest({ tasks: [byId.get("human-t24")!], feeds: [] });
+    try {
+      const editedT24 = updateTaskCard("human-t24", { scheduledTime: "14:00" })!;
+      assert.equal(editedT24.scheduledTime, "14:00");
+      assert.equal(editedT24.executor, "human");
+      assert.equal(editedT24.triggerAssistant, false);
+      assert.equal(resolveTaskExecutor(editedT24), "human");
+
+      const createdHuman = createTaskCard({
+        title: "本人手动提醒不可唤醒助理",
+        dateKey: todayKey,
+        scheduledTime: "15:00",
+        executor: "human",
+        triggerAssistant: true,
+      });
+      assert.equal(createdHuman.executor, "human");
+      assert.equal(createdHuman.triggerAssistant, false);
+
+      const patchedContradiction = updateTaskCard(createdHuman.id, { triggerAssistant: true })!;
+      assert.equal(patchedContradiction.executor, "human");
+      assert.equal(patchedContradiction.triggerAssistant, false);
+    } finally {
+      taskBoardStore.resetForTest({ tasks: [], feeds: [] });
+    }
 
     // Focus human sort strictly obeys P0 -> P1 -> time -> P2
     const p2Timed: TaskCard = {
@@ -658,16 +710,19 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
       localStorage.setItem(${JSON.stringify(boardStorageKey)}, ${JSON.stringify(boardPayload)});
     `;
 
-    const verifyGeometryAndCards = async (label: string) => {
+    const verifyGeometryAndCards = async (label: string, extraPipSelectors: readonly string[] = []) => {
       const audit = await browser!.eval<{
         railCount: number;
         alignmentViolations: string[];
         presetLeak: boolean;
+        rawGroupLeak: boolean;
         pipFailures: string[];
       }>(`(() => {
         const root = document.querySelector('[data-testid="task-board-view"]');
         const railCount = root ? root.querySelectorAll(".tb-item-rail").length : -1;
-        const presetLeak = (root?.textContent || "").includes("preset:");
+        const text = root?.textContent || "";
+        const presetLeak = text.includes("preset:");
+        const rawGroupLeak = text.includes("feishu-group:") || text.includes("oc_demo");
         const alignmentViolations = [];
         for (const card of root?.querySelectorAll('[data-testid="task-board-card"]') || []) {
           const check = card.querySelector(".tb-check-btn");
@@ -705,6 +760,7 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
             '[data-testid="task-filter-mine"]',
             '[data-testid="task-filter-routine"]',
             '[data-testid="task-filter-group"]',
+            ...${JSON.stringify(extraPipSelectors)},
           ];
           for (const sel of selectors) {
             const el = document.querySelector(sel);
@@ -725,11 +781,12 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
         } finally {
           pipProbe.remove();
         }
-        return { railCount, alignmentViolations, presetLeak, pipFailures };
+        return { railCount, alignmentViolations, presetLeak, rawGroupLeak, pipFailures };
       })()`);
       assert.equal(audit.railCount, 0, `${label}: clunky .tb-item-rail must not exist`);
       assert.deepEqual(audit.alignmentViolations, [], `${label}: checkbox must align vertically with title`);
       assert.equal(audit.presetLeak, false, `${label}: zero raw preset: leakage`);
+      assert.equal(audit.rawGroupLeak, false, `${label}: zero raw feishu-group:/oc_demo leakage`);
       assert.deepEqual(audit.pipFailures, [], `${label}: zero clipping or PiP occlusion`);
     };
 
@@ -772,6 +829,7 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
         memoryHasAssistantBadge: boolean;
         manualCiHasAssistantBadge: boolean;
         groupCardTitle: string;
+        groupCardText: string;
       }>(`(() => {
         const side = document.querySelector(".tb-month-side");
         const chip = document.querySelector('[data-testid="task-month-cell-routine-${todayKey}"]');
@@ -796,6 +854,7 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
           memoryHasAssistantBadge: Boolean(memory?.querySelector('[data-testid="task-card-executor-badge"]')),
           manualCiHasAssistantBadge: Boolean(manualCi?.querySelector('[data-testid="task-card-executor-badge"]')),
           groupCardTitle: (grp?.querySelector('[data-testid="task-card-title-side-group-release"]')?.textContent || "").trim(),
+          groupCardText: (grp?.textContent || "").trim(),
         };
       })()`);
       if (vp.width >= 1440) {
@@ -813,6 +872,9 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
       assert.equal(monthAudit.memoryHasAssistantBadge, true);
       assert.equal(monthAudit.manualCiHasAssistantBadge, true, `${tag}: manual single-point triggerAssistant=true must show 助理定时 badge`);
       assert.equal(monthAudit.groupCardTitle, "核对飞书研发群发版窗口", `${tag}: [群提取·P1] prefix must be stripped in display`);
+      assert.equal(monthAudit.groupCardText.includes("群聊提炼"), true, `${tag}: feishu-group:oc_demo must render as 群聊提炼`);
+      assert.equal(monthAudit.groupCardText.includes("feishu-group:"), false);
+      assert.equal(monthAudit.groupCardText.includes("oc_demo"), false);
       await verifyGeometryAndCards(`${tag} Month`);
 
       // 2. Week view audit: ALL columns strictly bounded (<= 340px, ZERO ~1000px blowout even with 120-char subtitle!)
@@ -878,9 +940,68 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
       assert.match(focusAudit.summaryText, /助理定时\s*4\s*项/);
       assert.match(focusAudit.tomorrowText, /明日接口联调与灰度发布/);
       assert.match(focusAudit.doneToggleText, /今日已完成\s*1/);
-      await verifyGeometryAndCards(`${tag} Focus`);
+      // P0-2: Verify ALL Focus hero controls + assistant lane header have ZERO 352x220 PiP occlusion!
+      await verifyGeometryAndCards(`${tag} Focus`, [
+        '[data-testid="task-focus-progress"]',
+        '[data-testid="task-focus-quick-input"]',
+        '[data-testid="task-focus-quick-submit"]',
+        '[data-testid="task-focus-new-detail-btn"]',
+        '[data-testid="task-focus-postpone-overdue"]',
+        '[data-testid="task-focus-assistant-lane"] .tb-focus-lane-head',
+      ]);
 
       if (!runInteractions) return;
+
+      // 4b. P0-1: Top filter pills & 隐藏已完成 MUST drive real visible changes inside 今日聚焦!
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-group"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `(() => {
+          const ids = [...document.querySelectorAll('[data-testid="task-focus-human-lane"] [data-testid="task-board-card"]')].map((e) => e.getAttribute("data-task-id"));
+          return ids.length === 1 && ids[0] === "side-group-release" && !document.querySelector('[data-testid="task-focus-assistant-lane"]');
+        })()`,
+        "P0-1: 群聊提炼 filter isolates group-extracted items in Focus view",
+      );
+
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-mine"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `(() => {
+          const ids = [...document.querySelectorAll('[data-testid="task-focus-human-lane"] [data-testid="task-board-card"]')].map((e) => e.getAttribute("data-task-id"));
+          return ids.length === 2 && ids.includes("human-t24") && ids.includes("human-t19") && !ids.includes("side-group-release") && !document.querySelector('[data-testid="task-focus-assistant-lane"]');
+        })()`,
+        "P0-1: 我来做 filter isolates non-group human items & hides assistant lane in Focus view",
+      );
+
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-routine"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `(() => {
+          const asstIds = [...document.querySelectorAll('[data-testid="task-focus-assistant-lane"] [data-testid="task-board-card"]')].map((e) => e.getAttribute("data-task-id"));
+          return !document.querySelector('[data-testid="task-focus-human-lane"]') && asstIds.length === 4;
+        })()`,
+        "P0-1: 助理定时 filter isolates assistant routine lane in Focus view",
+      );
+
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-all"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="task-focus-human-lane"]')) && Boolean(document.querySelector('[data-testid="task-focus-assistant-lane"]'))`,
+        "P0-1: 全部 filter restores both lanes in Focus view",
+      );
+
+      // Toggle 隐藏已完成 OFF -> today's completed human card mounts visibly; toggle ON -> unmounts cleanly
+      assert.equal(
+        await browser!.eval<boolean>(`Boolean(document.querySelector('[data-testid="task-focus-human-lane"] [data-task-id="human-done-today"]'))`),
+        false,
+        "P0-1: hideDone=true keeps today done card collapsed",
+      );
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-hide-done"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `Boolean(document.querySelector('[data-testid="task-focus-human-lane"] [data-task-id="human-done-today"]'))`,
+        "P0-1: toggling 隐藏已完成 OFF reveals human-done-today in Focus view",
+      );
+      await browser!.eval(`document.querySelector('[data-testid="task-filter-hide-done"]').click()`);
+      await browser!.waitUntil<boolean>(
+        `!document.querySelector('[data-testid="task-focus-human-lane"] [data-task-id="human-done-today"]')`,
+        "P0-1: toggling 隐藏已完成 ON collapses human-done-today in Focus view",
+      );
 
       // 5. Interactive Focus actions: 1-click postpone overdue + quick-add + 1-click move to tomorrow
       await browser!.eval(`document.querySelector('[data-testid="task-focus-postpone-overdue"]').click()`);
@@ -920,6 +1041,18 @@ describe("P0 Track 13 Desktop: Executor Distinction, Focus View & Calendar UI Po
       assert.equal(beforeFlip.humanPressed, "true");
       assert.equal(beforeFlip.hasWakeSwitch, false, "human mode must NOT render competing wake switch");
       assert.equal(beforeFlip.hasHumanHint, true);
+
+      // P0-3 in Real Chrome: editing legacy T24 scheduledTime (14:00-16:00 -> 14:00) keeps T24 human!
+      await browser!.eval(`(() => {
+        const input = document.querySelector('[data-testid="task-detail-schedule-row"] .tb-time-custom-row input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(input, "14:00");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await browser!.waitUntil<boolean>(
+        `document.querySelector('[data-testid="task-detail-executor-human"]')?.getAttribute("aria-pressed") === "true" && !document.querySelector('[data-testid="task-detail-trigger-switch"]') && Boolean(document.querySelector('[data-testid="task-focus-human-lane"] [data-task-id="human-t24"]'))`,
+        "P0-3: editing legacy T24 from 14:00-16:00 to 14:00 keeps T24 in human lane without arming assistant",
+      );
 
       // Flip T24 to 助理自动做
       await browser!.eval(`document.querySelector('[data-testid="task-detail-executor-assistant"]').click()`);

@@ -1608,17 +1608,33 @@
 }
 
 .tb-focus-inner {
-  max-width: 1120px;
-  margin: 0 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
 }
 
+.tb-focus-hero-band {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+@media (min-width: 781px) {
+  /* Reserve the top-right 352px floating PiP safe lane so hero controls & progress stay 100% unobstructed. */
+  .tb-focus-hero-band {
+    padding-right: clamp(248px, 38vw, 372px);
+  }
+}
+
 .tb-focus-hero {
+  max-width: 1120px;
+  min-height: 148px;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 12px;
   padding: 15px 17px;
   border-radius: 15px;
@@ -1704,12 +1720,13 @@
 .tb-focus-hero-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
 
 .tb-focus-quick-form {
-  flex: 1 1 auto;
+  flex: 1 1 240px;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -1760,11 +1777,16 @@
 }
 
 .tb-focus-grid {
+  max-width: 1120px;
   display: grid;
   grid-template-columns: minmax(0, 1.75fr) minmax(280px, 1fr);
   gap: 16px;
   align-items: start;
   min-width: 0;
+}
+
+.tb-focus-grid.is-single-col {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @media (max-width: 860px) {

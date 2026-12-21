@@ -3,6 +3,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   resolveCalendarWallClockToEpochMs,
+  resolveTaskExecutor,
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
   type WorkspaceReceipt, type WorkspacePage, type TaskExecutor, type TaskPriority, type TaskStatus, type TaskSource,
@@ -687,15 +688,15 @@ export function createTaskCard(input: {
   const canSchedule = explicitTriggerAt !== undefined || computedTriggerAt !== undefined;
   const scheduledTime = validFormatSched && canSchedule ? validFormatSched : undefined;
   const triggerAt = explicitTriggerAt ?? computedTriggerAt;
+  const isExplicitHuman = input.executor === "human";
   const explicitTriggerFalse =
-    canSchedule && (input.triggerAssistant === false || (input.executor === "human" && input.triggerAssistant !== true));
+    canSchedule && (isExplicitHuman || input.triggerAssistant === false);
   const triggerAssistant =
+    !isExplicitHuman &&
     canSchedule &&
     (typeof input.triggerAssistant === "boolean"
       ? input.triggerAssistant
-      : input.executor === "human"
-        ? false
-        : Boolean(scheduledTime || triggerAt));
+      : Boolean(scheduledTime || triggerAt));
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
@@ -771,15 +772,31 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
         }
       }
     }
+    const hasValidSchedule =
+      next.triggerAt !== undefined || (next.dateKey !== "backlog" && Boolean(next.scheduledTime));
+    const scheduledTimeChanged =
+      Object.hasOwn(patch, "scheduledTime") && next.scheduledTime !== t.scheduledTime;
+    const lockInferredHumanOnTimeEdit =
+      scheduledTimeChanged &&
+      !Object.hasOwn(patch, "executor") &&
+      !Object.hasOwn(patch, "triggerAssistant") &&
+      resolveTaskExecutor(t) === "human";
+    if (lockInferredHumanOnTimeEdit) {
+      next.executor = "human";
+      if (hasValidSchedule) next.triggerAssistant = false;
+      else delete next.triggerAssistant;
+    }
     if (Object.hasOwn(patch, "executor") && !Object.hasOwn(patch, "triggerAssistant")) {
-      const hasValidSchedule =
-        next.triggerAt !== undefined || (next.dateKey !== "backlog" && Boolean(next.scheduledTime));
       if (patch.executor === "human") {
         if (hasValidSchedule) next.triggerAssistant = false;
         else delete next.triggerAssistant;
       } else if (patch.executor === "assistant" && hasValidSchedule) {
         next.triggerAssistant = true;
       }
+    }
+    if (next.executor === "human" && next.triggerAssistant === true) {
+      if (hasValidSchedule) next.triggerAssistant = false;
+      else delete next.triggerAssistant;
     }
     if (next.triggerAssistant !== undefined && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
       delete next.triggerAssistant;

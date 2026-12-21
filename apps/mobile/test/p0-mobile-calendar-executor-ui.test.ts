@@ -128,10 +128,11 @@ installMobileTsxHooks({
   },
 });
 
-const { formatDateKey } = await import("../src/lib/mobileCalendar.ts");
+const { applyWorkspaceTaskPatch, buildNewWorkspaceTask, formatDateKey } = await import("../src/lib/mobileCalendar.ts");
 const {
   classifyMobileTaskCategory,
   formatMobileRecurrenceBadge,
+  formatMobileSourceLabel,
   resolveTaskExecutor,
 } = await import("../src/lib/mobileCalendarFilter.ts");
 const { makePalette } = await import("../src/theme/tokens.ts");
@@ -163,7 +164,7 @@ function buildMobileTrack13Tasks(todayKey: string, nowTs: number): WorkspaceTask
       status: "todo",
       priority: "p1",
       source: "assistant",
-      sourceRef: "feishu:研发群",
+      sourceRef: "feishu-group:oc_demo",
       createdAt: nowTs - 350_000,
       updatedAt: nowTs - 40_000,
     },
@@ -298,7 +299,11 @@ describe("P0 Track 13 Mobile UI: Real <MobileCalendarTab /> & <TaskDetailSheet /
         (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "查看任务详情：核对飞书研发群发版窗口",
       )[0];
       assert.ok(groupCard, `dark=${dark}: [群提取·P1] task must display cleaned title`);
+      const groupCardText = collectText([groupCard]);
+      assert.equal(groupCardText.includes("群聊提炼"), true, `dark=${dark}: feishu-group:oc_demo must display as 群聊提炼`);
       assert.equal(fullText.includes("[群提取·P1]"), false, `dark=${dark}: raw [群提取·P1] prefix must not clutter list`);
+      assert.equal(fullText.includes("feishu-group:"), false, `dark=${dark}: raw feishu-group: prefix must never leak`);
+      assert.equal(fullText.includes("oc_demo"), false, `dark=${dark}: raw internal oc_demo chat ID must never leak`);
 
       // Assistant section holds all 4 assistant tasks (structured 晨报, legacy side-schedule-v1 晚报, preset, manual auto)
       const assistantGroup = findNodes(tree, (n) => n.props.testID === "mobile-calendar-assistant-group")[0];
@@ -399,6 +404,98 @@ describe("P0 Track 13 Mobile UI: Real <MobileCalendarTab /> & <TaskDetailSheet /
       const flippedBackHuman = writeLog[1]!.value!;
       assert.equal(flippedBackHuman.executor, "human");
       assert.notEqual(flippedBackHuman.triggerAssistant, true);
+
+      // 3. Backlog assistant task MUST disable 到点自动唤醒助理 Toggle with clear guidance (P2-1)
+      host.reset();
+      host.setDark(dark);
+      const backlogAssistantTask: WorkspaceTask = {
+        id: "mob-backlog-asst",
+        title: "待排期助理自动巡检",
+        dateKey: "backlog",
+        executor: "assistant",
+        status: "todo",
+        priority: "p2",
+        source: "assistant",
+        createdAt: nowTs - 10_000,
+        updatedAt: nowTs - 5_000,
+      };
+      const backlogTree = host.render(TaskDetailSheet, {
+        visible: true,
+        task: backlogAssistantTask,
+        todayKey,
+        onDismiss: () => {},
+        onDeleted: () => {},
+        onError: () => {},
+      });
+      const backlogWakeToggle = findNodes(
+        backlogTree,
+        (n) => n.tag === "Toggle" && n.props.label === "到点自动唤醒助理",
+      )[0];
+      assert.ok(backlogWakeToggle, `dark=${dark}: backlog assistant sheet must render wake Toggle`);
+      assert.equal(backlogWakeToggle.props.disabled, true, `dark=${dark}: backlog task wake Toggle MUST be disabled`);
+      assert.equal(backlogWakeToggle.props.value, false);
+      assert.match(
+        collectText(backlogTree),
+        /待排期任务需先指定具体日期和时间，才能开启到点自动执行/,
+        `dark=${dark}: backlog assistant task must explain date/time requirement`,
+      );
     }
+  });
+
+  test("mobile patch/builder regressions: legacy T24 range->point stays human (P0-3), human refuses triggerAssistant:true (P1-3), and raw group IDs sanitize to 群聊提炼 (P1-1)", () => {
+    const nowTs = Date.now();
+    const todayKey = formatDateKey(nowTs);
+    const legacyT24 = buildMobileTrack13Tasks(todayKey, nowTs)[0]!;
+
+    // P0-3: editing scheduledTime on inferred-human legacy T24 (14:00-16:00 -> 14:00) MUST NOT flip to assistant
+    const editedT24 = applyWorkspaceTaskPatch(legacyT24, { scheduledTime: "14:00" }, nowTs + 1_000);
+    assert.equal(editedT24.scheduledTime, "14:00");
+    assert.equal(editedT24.executor, "human");
+    assert.equal(editedT24.triggerAssistant, undefined);
+    assert.equal(editedT24.triggerAt, undefined);
+    assert.equal(resolveTaskExecutor(editedT24), "human");
+
+    // P1-3: buildNewWorkspaceTask & applyWorkspaceTaskPatch NEVER persist { executor: "human", triggerAssistant: true }
+    const createdHuman = buildNewWorkspaceTask({
+      title: "本人手动提醒",
+      dateKey: todayKey,
+      scheduledTime: "15:00",
+      executor: "human",
+      triggerAssistant: true,
+      now: nowTs,
+    });
+    assert.equal(createdHuman.executor, "human");
+    assert.equal(createdHuman.triggerAssistant, undefined);
+    assert.equal(createdHuman.triggerAt, undefined);
+
+    const patchedContradiction = applyWorkspaceTaskPatch(
+      createdHuman,
+      { executor: "human", triggerAssistant: true },
+      nowTs + 2_000,
+    );
+    assert.equal(patchedContradiction.executor, "human");
+    assert.equal(patchedContradiction.triggerAssistant, undefined);
+
+    // P1-1: raw group channel refs & internal chat IDs sanitize strictly to 群聊提炼
+    for (const rawRef of [
+      "feishu-group:oc_demo",
+      "wechat-group:wx_991122",
+      "wecom-group:ww_abc123",
+      "dingtalk-group:cid_xyz",
+      "qq-group:123456789",
+      "feishu:oc_8b8af759f4cc938adf2dd28f0ee2166b",
+      "group:100200300",
+    ]) {
+      const label = formatMobileSourceLabel({
+        source: "assistant",
+        sourceRef: rawRef,
+        title: "[群提取·P1] 测试群聊任务",
+      });
+      assert.equal(label, "群聊提炼", `expected ${rawRef} -> 群聊提炼, got "${label}"`);
+    }
+    assert.equal(
+      formatMobileSourceLabel({ source: "assistant", sourceRef: "feishu:研发群", title: "同步发版" }),
+      "飞书 · 研发群",
+    );
   });
 });

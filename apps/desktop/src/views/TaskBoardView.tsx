@@ -757,6 +757,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
             : false;
         updateTaskCard(detailTask.id, {
           scheduledTime: trimmed,
+          ...(detailExecutor === "human" ? { executor: "human" as const } : {}),
           triggerAssistant: nextWake,
         });
       }
@@ -1215,6 +1216,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
         <TaskFocusView
           tasks={focusTasks}
           todayKey={todayKey}
+          filterCategory={filterCategory}
+          hideDone={hideDone}
           selectedTaskId={detailTaskId}
           agentByKey={agentByKey}
           sync={sync}
@@ -1224,6 +1227,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
           onReschedule={handleRescheduleTask}
           onQuickCreateTodayHuman={handleQuickAddFocusToday}
           onCreateOnDate={openCreateModalForDate}
+          onToggleHideDone={() => setHideDone((v) => !v)}
+          onResetFilters={resetFilters}
         />
       ) : viewMode === "month" ? (
         <div className="tb-month-layout" data-testid="task-month-layout">

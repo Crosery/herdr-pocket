@@ -53,11 +53,13 @@ export interface TaskExecutionTrace {
 }
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
-const TASK_TIME_RANGE_WINDOW_RE = /^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$/;
+/** Read-only range detector for legacy human work blocks (supports spaces, ~, –, —, and single-digit hours). */
+const TASK_TIME_RANGE_WINDOW_RE =
+  /^(?:[01]?\d|2[0-3]):[0-5]\d\s*[-–—~～]\s*(?:[01]?\d|2[0-3]):[0-5]\d$/;
 const SIDE_SCHEDULE_MARKER = "side-schedule-v1:";
 const GROUP_CHAT_TITLE_PREFIX_RE = /^\s*[\[【]群提取(?:[·•:：\-\s][^\]】]*)?[\]】]\s*/i;
 const GROUP_CHAT_SOURCE_REF_RE =
-  /^(?:group:|chat:|feishu:|lark:|wechat:|qq:|slack:|telegram:|im:|channel:)|群聊|群消息|飞书|微信|钉钉|企微|提炼/i;
+  /^(?:group|chat|feishu|lark|wechat|wecom|dingtalk|qq|slack|telegram|im|channel)(?:-[a-z0-9_]+)?\s*:|群聊|群消息|飞书|微信|钉钉|企微|提炼/i;
 
 export interface LegacySideScheduleInfo {
   rule: string;

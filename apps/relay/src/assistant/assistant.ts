@@ -6671,16 +6671,17 @@ export class Assistant {
         }
         if (input.executor === "human" || input.executor === "assistant") {
           next.executor = input.executor;
-          if (input.trigger_assistant === undefined) {
-            if (input.executor === "human" && next.triggerAssistant === true) {
-              next.triggerAssistant = false;
-            } else if (input.executor === "assistant" && resolveScheduledTaskDueAt(next) !== null) {
-              next.triggerAssistant = true;
-            }
+          if (input.executor === "human") {
+            next.triggerAssistant = false;
+          } else if (input.trigger_assistant === undefined && resolveScheduledTaskDueAt(next) !== null) {
+            next.triggerAssistant = true;
           }
         }
         if (typeof input.trigger_assistant === "boolean") {
-          next.triggerAssistant = input.trigger_assistant;
+          next.triggerAssistant = next.executor === "human" ? false : input.trigger_assistant;
+        }
+        if (next.executor === "human" && next.triggerAssistant === true) {
+          next.triggerAssistant = false;
         }
         const nextDueAfterEdit = resolveScheduledTaskDueAt(next);
         if (nextDueAfterEdit === null) {
@@ -6798,16 +6799,17 @@ export class Assistant {
           }
           if (rec.executor === "human" || rec.executor === "assistant") {
             next.executor = rec.executor;
-            if (rec.trigger_assistant === undefined) {
-              if (rec.executor === "human" && next.triggerAssistant === true) {
-                next.triggerAssistant = false;
-              } else if (rec.executor === "assistant" && resolveScheduledTaskDueAt(next) !== null) {
-                next.triggerAssistant = true;
-              }
+            if (rec.executor === "human") {
+              next.triggerAssistant = false;
+            } else if (rec.trigger_assistant === undefined && resolveScheduledTaskDueAt(next) !== null) {
+              next.triggerAssistant = true;
             }
           }
           if (typeof rec.trigger_assistant === "boolean") {
-            next.triggerAssistant = rec.trigger_assistant;
+            next.triggerAssistant = next.executor === "human" ? false : rec.trigger_assistant;
+          }
+          if (next.executor === "human" && next.triggerAssistant === true) {
+            next.triggerAssistant = false;
           }
           if (typeof rec.execution_result === "string" && rec.execution_result.trim()) {
             const cleanRes = clip(noEmoji(rec.execution_result).trim(), 1200);
@@ -9935,6 +9937,7 @@ export class Assistant {
     const launched: Promise<void>[] = [];
     for (const { task } of this.workspace.listTasks()) {
       if (!task.triggerAssistant) continue;
+      if (resolveTaskExecutor(task) === "human") continue;
       const dueAt = resolveScheduledTaskDueAt(task, zone);
       if (dueAt === null || (task.lastTriggeredAt ?? 0) >= dueAt) continue;
       // A manually completed task (never triggered) stays disarmed; an auto-completed task that was
@@ -9989,8 +9992,8 @@ export class Assistant {
     const cur = found.task;
     // Fence 1: deleted & recreated with the same id -> different createdAt
     if (cur.createdAt !== fence.createdAt) return null;
-    // Fence 2: disarmed or completed while wake was in flight
-    if (!cur.triggerAssistant || cur.status === "done") return null;
+    // Fence 2: disarmed, completed, or switched to human ownership while wake was in flight
+    if (!cur.triggerAssistant || cur.status === "done" || resolveTaskExecutor(cur) === "human") return null;
     // Fence 3: rescheduled to a different instant (e.g. moved 09:30 -> 10:30)
     if (resolveScheduledTaskDueAt(cur) !== fence.dueAt) return null;
     // Fence 4: watermark cleared or superseded by another trigger
@@ -12029,10 +12032,10 @@ function buildCalendarTaskFromInput(
   const explicitExecutor: TaskExecutor | undefined =
     input.executor === "human" || input.executor === "assistant" ? input.executor : undefined;
   const triggerAssistant =
-    typeof input.trigger_assistant === "boolean"
-      ? input.trigger_assistant
-      : explicitExecutor === "human"
-        ? false
+    explicitExecutor === "human"
+      ? false
+      : typeof input.trigger_assistant === "boolean"
+        ? input.trigger_assistant
         : hasScheduleTarget;
   if (triggerAssistant && !hasScheduleTarget) {
     throw new Error("开启到点自动唤醒需要指定合法日期+时段（date_key + scheduled_time）或精确 ISO trigger_at");

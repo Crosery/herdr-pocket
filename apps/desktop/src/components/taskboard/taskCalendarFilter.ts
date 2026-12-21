@@ -64,12 +64,20 @@ const CHANNEL_PREFIX_LABELS: Readonly<Record<string, string>> = {
   feishu: "飞书",
   lark: "Lark",
   wechat: "微信",
+  wecom: "企微",
+  dingtalk: "钉钉",
   qq: "QQ",
   slack: "Slack",
   telegram: "Telegram",
   im: "群聊",
   channel: "渠道",
 };
+
+const RAW_GROUP_REF_RE =
+  /^(?:group|feishu-group|lark-group|wechat-group|wecom-group|dingtalk-group|qq-group|slack-group|telegram-group|im-group|channel-group)\s*:/i;
+
+const INTERNAL_CHAT_ID_RE =
+  /^(?:oc_[a-z0-9_-]+|ou_[a-z0-9_-]+|om_[a-z0-9_-]+|chat_[a-z0-9_-]+|gid_[a-z0-9_-]+|wxid_[a-z0-9_-]+|cid_[a-z0-9_-]+|[a-z]{1,4}_[a-z0-9_-]{4,}|[a-f0-9]{16,}|-?\d{6,})$/i;
 
 type ExecutorCheckTask = Pick<
   TaskCard,
@@ -249,7 +257,7 @@ export function formatTaskRecurrenceBadge(
 
 /**
  * Formats `sourceRef` into human-readable copy for cards and headers.
- * Never leaks internal `preset:*` or raw channel prefixes.
+ * Never leaks internal `preset:*`, raw `*-group:*` prefixes, or opaque chat IDs (`oc_*`, `wxid_*`, etc.).
  */
 export function formatTaskSourceBadge(
   task: Partial<ExecutorCheckTask>,
@@ -263,14 +271,27 @@ export function formatTaskSourceBadge(
   if (ref === "从助理") {
     return isRoutineTask(task) ? "助理定时" : "群聊提炼";
   }
+  if (RAW_GROUP_REF_RE.test(ref)) {
+    return "群聊提炼";
+  }
   const colonIdx = ref.indexOf(":");
   if (colonIdx > 0) {
     const rawPrefix = ref.slice(0, colonIdx).toLowerCase();
     const mapped = CHANNEL_PREFIX_LABELS[rawPrefix];
+    const rest = ref.slice(colonIdx + 1).trim();
+    if (!rest || INTERNAL_CHAT_ID_RE.test(rest)) {
+      if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref })) return "群聊提炼";
+      if (mapped) return mapped;
+    }
     if (mapped) {
-      const rest = ref.slice(colonIdx + 1).trim();
       return rest ? `${mapped} · ${rest}` : mapped;
     }
+    if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref })) {
+      return "群聊提炼";
+    }
+  }
+  if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref }) && INTERNAL_CHAT_ID_RE.test(ref)) {
+    return "群聊提炼";
   }
   return ref;
 }

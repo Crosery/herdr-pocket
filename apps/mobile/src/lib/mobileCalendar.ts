@@ -9,6 +9,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   resolveCalendarWallClockToEpochMs,
+  resolveTaskExecutor,
   type Reminder,
   type TaskExecutor,
   type TaskPriority,
@@ -313,8 +314,10 @@ export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTa
   }
   const rawNow = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
   const now = Math.max(0, Math.trunc(rawNow));
-  const triggerAssistant =
-    input.triggerAssistant !== undefined
+  const isExplicitHuman = input.executor === "human";
+  const triggerAssistant = isExplicitHuman
+    ? false
+    : input.triggerAssistant !== undefined
       ? Boolean(input.triggerAssistant)
       : input.executor === "assistant" && dateKey !== "backlog" && Boolean(scheduledTime);
   let triggerAt: number | undefined;
@@ -406,14 +409,25 @@ export function applyWorkspaceTaskPatch(
     (patch.dateKey !== undefined && nextDateKey !== prevDateKey) ||
     (patch.scheduledTime !== undefined && nextScheduledTime !== prevScheduledTime);
 
+  const lockInferredHumanOnScheduleEdit =
+    scheduleChanged &&
+    patch.executor === undefined &&
+    patch.triggerAssistant === undefined &&
+    resolveTaskExecutor(task) === "human";
+
   const nextGoal = patch.goal !== undefined ? patch.goal.trim() || undefined : task.goal;
   const nextNotes = patch.notes !== undefined ? patch.notes.trim() || undefined : task.notes;
-  const nextExecutor = patch.executor !== undefined ? patch.executor : task.executor;
+  const nextExecutor =
+    patch.executor !== undefined
+      ? patch.executor
+      : lockInferredHumanOnScheduleEdit
+        ? "human"
+        : task.executor;
   const nextTriggerAssistant =
-    patch.triggerAssistant !== undefined
-      ? patch.triggerAssistant
-      : patch.executor === "human"
-        ? false
+    nextExecutor === "human"
+      ? false
+      : patch.triggerAssistant !== undefined
+        ? patch.triggerAssistant
         : patch.executor === "assistant" && nextDateKey !== "backlog" && Boolean(nextScheduledTime)
           ? true
           : Boolean(task.triggerAssistant);
@@ -428,7 +442,7 @@ export function applyWorkspaceTaskPatch(
     } else {
       nextTriggerAt = patch.triggerAt;
     }
-  } else if (patch.triggerAssistant === false) {
+  } else if (patch.triggerAssistant === false || nextExecutor === "human") {
     nextTriggerAt = undefined;
   } else if (scheduleChanged) {
     if (nextTriggerAssistant && nextDateKey !== "backlog" && nextScheduledTime) {

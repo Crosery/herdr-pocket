@@ -120,6 +120,30 @@ describe("P0 Track 13 Protocol: resolveTaskExecutor, legacy side-schedule & disp
     });
     assert.equal(resolveTaskExecutor(legacyT19), "human");
 
+    // P1-2: relaxed range variants (spaces, tilde, en-dash, em-dash, single-digit hour) also resolve as human
+    for (const rangeVariant of ["14:00 - 16:00", "14:00~16:00", "14:00～16:00", "14:00–16:00", "14:00—16:00", "9:30-11:30"]) {
+      const legacyVariant = makeTask({
+        title: `范围变体 ${rangeVariant}`,
+        source: "manual",
+        scheduledTime: rangeVariant,
+        triggerAssistant: true,
+      });
+      assert.equal(resolveTaskExecutor(legacyVariant), "human", `range "${rangeVariant}" must stay human`);
+    }
+
+    // P1-1: hyphenated IM group sourceRefs (e.g. feishu-group:oc_demo) classify as group follow-ups (human)
+    for (const ref of ["feishu-group:oc_demo", "wechat-group:wx_123", "qq-group:888", "wecom-group:wc_1", "dingtalk-group:dt_2"]) {
+      const grpTask = makeTask({
+        title: "核对渠道发布节奏",
+        source: "assistant",
+        sourceRef: ref,
+        scheduledTime: "10:00",
+        triggerAssistant: true,
+      });
+      assert.equal(isGroupChatFollowUpTask(grpTask), true, `${ref} must be recognized as group follow-up`);
+      assert.equal(resolveTaskExecutor(grpTask), "human", `${ref} must stay human unless executor="assistant" explicitly`);
+    }
+
     // Manual single-point scheduled task with triggerAssistant: true -> assistant!
     const manualAutoPoint = makeTask({
       title: "到点自动检查 CI 状态",

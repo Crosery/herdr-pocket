@@ -1800,7 +1800,14 @@ export function TaskDetailSheet({
     setFormErr(null);
     let next: WorkspaceTask;
     try {
-      next = applyWorkspaceTaskPatch(task, { title, goal, notes, dateKey, scheduledTime });
+      next = applyWorkspaceTaskPatch(task, {
+        title,
+        goal,
+        notes,
+        dateKey,
+        scheduledTime,
+        ...(resolveTaskExecutor(task) === "human" ? { executor: "human" as const, triggerAssistant: false } : {}),
+      });
     } catch (e) {
       setFormErr((e as Error).message);
       return;
@@ -2100,50 +2107,55 @@ export function TaskDetailSheet({
               </View>
             )}
 
-            {detailExecutor === "assistant" ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: space.sm,
-                  paddingTop: space.xs,
-                  borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopColor: p.divider,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>到点自动唤醒助理</Text>
-                  <Text style={{ fontSize: 11.5, color: p.muted }}>
-                    {task.lastTriggeredAt
-                      ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
-                      : task.triggerAssistant
-                        ? typeof task.triggerAt === "number"
-                          ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
-                          : task.scheduledTime && task.dateKey !== "backlog"
-                            ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
-                            : "请补充具体时间（HH:MM）以触发定时唤醒"
-                        : "请补充日期与时间后由助理自动检查与汇报"}
-                  </Text>
+            {detailExecutor === "assistant" ? (() => {
+              const isBacklogTask = !task.dateKey || task.dateKey === "backlog";
+              return (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: space.sm,
+                    paddingTop: space.xs,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: p.divider,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>到点自动唤醒助理</Text>
+                    <Text style={{ fontSize: 11.5, color: p.muted }}>
+                      {isBacklogTask
+                        ? "待排期任务需先指定具体日期和时间，才能开启到点自动执行"
+                        : task.lastTriggeredAt
+                          ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
+                          : task.triggerAssistant
+                            ? typeof task.triggerAt === "number"
+                              ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
+                              : task.scheduledTime
+                                ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
+                                : "请补充具体时间（HH:MM）以触发定时唤醒"
+                            : "开启后将按设定日期与时间自动检查并汇报"}
+                    </Text>
+                  </View>
+                  <Toggle
+                    label="到点自动唤醒助理"
+                    value={Boolean(task.triggerAssistant) && !isBacklogTask}
+                    disabled={saving || isBacklogTask}
+                    onChange={(v) =>
+                      void applyQuickPatch(
+                        v
+                          ? {
+                              executor: "assistant",
+                              ...(task.dateKey !== "backlog" && !task.scheduledTime ? { scheduledTime: "09:30" } : {}),
+                              triggerAssistant: true,
+                            }
+                          : { executor: "human", triggerAssistant: false },
+                      )
+                    }
+                  />
                 </View>
-                <Toggle
-                  label="到点自动唤醒助理"
-                  value={Boolean(task.triggerAssistant)}
-                  disabled={saving}
-                  onChange={(v) =>
-                    void applyQuickPatch(
-                      v
-                        ? {
-                            executor: "assistant",
-                            ...(task.dateKey !== "backlog" && !task.scheduledTime ? { scheduledTime: "09:30" } : {}),
-                            triggerAssistant: true,
-                          }
-                        : { executor: "human", triggerAssistant: false },
-                    )
-                  }
-                />
-              </View>
-            ) : (
+              );
+            })() : (
               <View
                 style={{
                   paddingTop: space.xs,
