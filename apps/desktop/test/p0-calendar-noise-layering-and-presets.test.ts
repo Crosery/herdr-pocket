@@ -60,7 +60,12 @@ const CLEANUP_MAX_RETRIES = 15;
 const CLEANUP_RETRY_DELAY_MS = 100;
 
 const WIDE_VIEWPORT = { width: 1440, height: 900 } as const;
+const MID_VIEWPORT = { width: 1370, height: 900 } as const;
 const NARROW_VIEWPORT = { width: 1024, height: 768 } as const;
+const FLOATING_PIP_WIDTH_PX = 352;
+const FLOATING_PIP_RIGHT_PX = 12;
+const FLOATING_PIP_TOP_PX = 38;
+const FLOATING_PIP_HEIGHT_PX = 220;
 const MIXED_USER_COUNT = 22;
 const MIXED_GROUP_COUNT = 8;
 const COMPLETED_COUNT = 10;
@@ -778,54 +783,86 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
       );
       assert.match(subText, /已完成 4\/14/, `side subtitle must report full-day completed count 4/14 even with hideDone ON, got "${subText}"`);
 
-      // 3. Zero clipping & zero elementFromPoint occlusion on all visible filter controls, search box, topbar controls, and routine chip
+      // 3. Zero clipping & zero elementFromPoint occlusion on all visible filter controls, search box (center + right clear zone),
+      //    topbar controls, and routine chip — even with a real 352px top-right floating PiP mounted!
       const geomAudit = await browser!.eval<{ failures: string[] }>(`(() => {
-        const selectors = [
-          '[data-testid="task-board-view-month"]',
-          '[data-testid="task-board-view-week"]',
-          '[data-testid="task-board-view-agenda"]',
-          '[data-testid="task-board-new-btn"]',
-          '[data-testid="task-filter-all"]',
-          '[data-testid="task-filter-mine"]',
-          '[data-testid="task-filter-routine"]',
-          '[data-testid="task-filter-group"]',
-          '[data-testid="task-filter-hide-done"]',
-          '[data-testid="task-filter-priority-focus"]',
-          '[data-testid="task-board-search"]',
-          '[data-testid="task-month-cell-routine-${todayKey}"]',
-        ];
-        const failures = [];
-        for (const sel of selectors) {
-          const el = document.querySelector(sel);
-          if (!(el instanceof HTMLElement)) {
-            failures.push(sel + ":missing");
-            continue;
-          }
-          const r = el.getBoundingClientRect();
-          if (r.width < 4 || r.height < 4) {
-            failures.push(sel + ":zero-rect");
-            continue;
-          }
-          if (r.left < -0.5 || r.top < -0.5 || r.right > window.innerWidth + 0.5 || r.bottom > window.innerHeight + 0.5) {
-            failures.push(sel + ":clipped:" + JSON.stringify({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight }));
-            continue;
-          }
-          if (sel.includes("task-month-cell-routine-")) {
-            const cellEl = el.closest(".tb-month-cell");
-            if (cellEl) {
-              const cr = cellEl.getBoundingClientRect();
-              if (r.right > cr.right + 1 || r.bottom > cr.bottom + 1) {
-                failures.push(sel + ":clipped-in-cell:" + JSON.stringify({ r, cr }));
+        const pipProbe = document.createElement("div");
+        pipProbe.setAttribute("data-testid", "qa-pip-probe");
+        pipProbe.style.cssText = [
+          "position:fixed",
+          "top:${FLOATING_PIP_TOP_PX}px",
+          "right:${FLOATING_PIP_RIGHT_PX}px",
+          "width:${FLOATING_PIP_WIDTH_PX}px",
+          "height:${FLOATING_PIP_HEIGHT_PX}px",
+          "z-index:90",
+          "pointer-events:auto",
+        ].join(";");
+        document.body.appendChild(pipProbe);
+        try {
+          const pipRect = pipProbe.getBoundingClientRect();
+          const selectors = [
+            '[data-testid="task-board-view-month"]',
+            '[data-testid="task-board-view-week"]',
+            '[data-testid="task-board-view-agenda"]',
+            '[data-testid="task-board-new-btn"]',
+            '[data-testid="task-filter-all"]',
+            '[data-testid="task-filter-mine"]',
+            '[data-testid="task-filter-routine"]',
+            '[data-testid="task-filter-group"]',
+            '[data-testid="task-filter-hide-done"]',
+            '[data-testid="task-filter-priority-focus"]',
+            '[data-testid="task-board-search"]',
+            '[data-testid="task-month-cell-routine-${todayKey}"]',
+          ];
+          const failures = [];
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (!(el instanceof HTMLElement)) {
+              failures.push(sel + ":missing");
+              continue;
+            }
+            const r = el.getBoundingClientRect();
+            if (r.width < 4 || r.height < 4) {
+              failures.push(sel + ":zero-rect");
+              continue;
+            }
+            if (r.left < -0.5 || r.top < -0.5 || r.right > window.innerWidth + 0.5 || r.bottom > window.innerHeight + 0.5) {
+              failures.push(sel + ":clipped:" + JSON.stringify({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight }));
+              continue;
+            }
+            if (sel.includes("task-month-cell-routine-")) {
+              const cellEl = el.closest(".tb-month-cell");
+              if (cellEl) {
+                const cr = cellEl.getBoundingClientRect();
+                if (r.right > cr.right + 1 || r.bottom > cr.bottom + 1) {
+                  failures.push(sel + ":clipped-in-cell:" + JSON.stringify({ r, cr }));
+                  continue;
+                }
+              }
+            }
+            if (sel === '[data-testid="task-board-search"]') {
+              const overlapsPip = !(r.right <= pipRect.left || r.left >= pipRect.right || r.bottom <= pipRect.top || r.top >= pipRect.bottom);
+              if (overlapsPip) {
+                failures.push(sel + ":overlaps-352px-pip:" + JSON.stringify({ searchRight: r.right, pipLeft: pipRect.left, searchTop: r.top, pipTop: pipRect.top }));
+                continue;
+              }
+              const rightClearX = r.right - 6;
+              const rightClearEl = document.elementFromPoint(rightClearX, r.top + r.height / 2);
+              const wrap = el.closest(".tb-search-wrap") || el;
+              if (!rightClearEl || (rightClearEl !== el && !wrap.contains(rightClearEl))) {
+                failures.push(sel + ":right-clear-occluded-by:" + (rightClearEl ? (rightClearEl.getAttribute("data-testid") || rightClearEl.className || rightClearEl.tagName) : "null"));
                 continue;
               }
             }
+            const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (!topEl || (topEl !== el && !el.contains(topEl) && !topEl.contains(el))) {
+              failures.push(sel + ":occluded-by:" + (topEl ? (topEl.getAttribute("data-testid") || topEl.className || topEl.tagName) : "null"));
+            }
           }
-          const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          if (!topEl || (topEl !== el && !el.contains(topEl) && !topEl.contains(el))) {
-            failures.push(sel + ":occluded-by:" + (topEl ? (topEl.getAttribute("data-testid") || topEl.className || topEl.tagName) : "null"));
-          }
+          return { failures };
+        } finally {
+          pipProbe.remove();
         }
-        return { failures };
       })()`);
       assert.deepEqual(geomAudit.failures, [], `${theme} ${vp.width}x${vp.height}: geometry/hit-test failures`);
     };
@@ -926,10 +963,12 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
     }
     await browser.eval(`document.querySelector('[data-testid="task-board-view-month"]').click()`);
 
-    // Pass 2: Dark Wide (1440x900)
+    // Pass 2: Light Mid (1370x900) & Dark Wide (1440x900)
+    await openCalendarAndVerify("light", MID_VIEWPORT);
     await openCalendarAndVerify("dark", WIDE_VIEWPORT);
 
-    // Pass 3: Light Narrow (1024x768) & Dark Narrow (1024x768)
+    // Pass 3: Dark Mid (1370x900), Light Narrow (1024x768) & Dark Narrow (1024x768)
+    await openCalendarAndVerify("dark", MID_VIEWPORT);
     await openCalendarAndVerify("light", NARROW_VIEWPORT);
     await openCalendarAndVerify("dark", NARROW_VIEWPORT);
 

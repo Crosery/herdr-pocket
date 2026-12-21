@@ -140,7 +140,7 @@
   box-shadow: var(--shadow-sm);
 }
 
-/* ── Filter & Search Sub-Bar (left-grouped with right safe lane so top-right floating PiPs never block controls) */
+/* ── Filter & Search Sub-Bar (left-grouped with right safe lane so top-right 352px floating PiPs never block controls) */
 .tb-subbar {
   flex: none;
   display: flex;
@@ -148,15 +148,9 @@
   justify-content: flex-start;
   flex-wrap: wrap;
   gap: 7px 10px;
-  padding: 7px 16px;
+  padding: 7px clamp(248px, 38vw, 384px) 7px 16px;
   border-bottom: 1px solid var(--divider);
   background: color-mix(in srgb, var(--surface-2) 52%, var(--surface));
-}
-
-@media (max-width: 1360px) {
-  .tb-subbar {
-    padding-right: clamp(248px, 34%, 372px);
-  }
 }
 
 @media (max-width: 780px) {
