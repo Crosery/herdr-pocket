@@ -16,7 +16,7 @@
  *   node scripts/verify/hygiene.mjs [--json] [-h|--help]
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { scanBrandHygiene } from "./brand-hygiene-watchdog.mjs";
 import {
@@ -853,33 +853,888 @@ export function stripJsCommentsAndStrings(source) {
 }
 
 /**
- * Static anti-fake / anti-flake audit over test files.
- *
- * Hard failures:
- *   - Focused `.only(` calls (`test.only`, `it.only`, `describe.only`) anywhere
- *   - Assertion-free test files (no `assert` or `expect` calls)
- *   - Unseeded `Math.random()` or `process.exit(0)` inside `tests/**` or `safety-*.test.*`
- *
- * Advisories (non-failing visibility for legacy suites):
- *   - Legacy test files outside `tests/**` and `safety-*.test.*` calling `Math.random()`
+ * Strips JS/TS line & block comments (preserving line numbers) and builds a byte
+ * mask `inString` where `inString[i] === 1` iff index `i` is inside a string
+ * literal, template text chunk, or regex literal (excluding `${...}` code).
  */
-export function scanTestQuality() {
-  const dirsToScan = [
-    join(REPO_ROOT, "tests"),
-    join(REPO_ROOT, "packages"),
-    join(REPO_ROOT, "apps"),
-  ];
-  const testFiles = [];
-  for (const base of dirsToScan) {
-    for (const abs of walkCodeFiles(base)) {
-      if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(abs)) {
-        const rel = toPosixPath(abs.slice(REPO_ROOT.length + 1));
-        testFiles.push({ abs, rel });
+function stripJsCommentsWithMask(source) {
+  const len = source.length;
+  const out = new Array(len);
+  const inString = new Uint8Array(len);
+  const templateBraceDepths = [];
+  let i = 0;
+  let expectRegex = true;
+
+  const readIdentBack = (endIdx) => {
+    let p = endIdx - 1;
+    while (p >= 0 && /\s/.test(source[p])) p -= 1;
+    let start = p;
+    while (start >= 0 && /[A-Za-z0-9_$]/.test(source[start])) start -= 1;
+    return source.slice(start + 1, p + 1);
+  };
+
+  const scanTemplateChunk = () => {
+    while (i < len) {
+      const c = source[i];
+      if (c === "\\") {
+        out[i] = c;
+        inString[i] = 1;
+        i += 1;
+        if (i < len) {
+          out[i] = source[i];
+          inString[i] = 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (c === "`") {
+        out[i] = c;
+        inString[i] = 1;
+        i += 1;
+        expectRegex = false;
+        return;
+      }
+      if (c === "$" && source[i + 1] === "{") {
+        out[i] = "$";
+        inString[i] = 0;
+        i += 1;
+        out[i] = "{";
+        inString[i] = 0;
+        i += 1;
+        templateBraceDepths.push(1);
+        expectRegex = true;
+        return;
+      }
+      out[i] = c;
+      inString[i] = 1;
+      i += 1;
+    }
+  };
+
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (ch === "/" && next === "/") {
+      out[i] = " ";
+      i += 1;
+      out[i] = " ";
+      i += 1;
+      while (i < len && source[i] !== "\n") {
+        out[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      out[i] = " ";
+      i += 1;
+      out[i] = " ";
+      i += 1;
+      while (i < len) {
+        if (source[i] === "*" && source[i + 1] === "/") {
+          out[i] = " ";
+          i += 1;
+          out[i] = " ";
+          i += 1;
+          break;
+        }
+        out[i] = source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out[i] = ch;
+      inString[i] = 1;
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        if (c === "\\") {
+          out[i] = c;
+          inString[i] = 1;
+          i += 1;
+          if (i < len) {
+            out[i] = source[i];
+            inString[i] = 1;
+            i += 1;
+          }
+          continue;
+        }
+        out[i] = c;
+        inString[i] = 1;
+        i += 1;
+        if (c === q) break;
+      }
+      expectRegex = false;
+      continue;
+    }
+
+    if (ch === "`") {
+      out[i] = "`";
+      inString[i] = 1;
+      i += 1;
+      scanTemplateChunk();
+      continue;
+    }
+
+    if (ch === "/" && expectRegex) {
+      out[i] = ch;
+      inString[i] = 1;
+      i += 1;
+      let inClass = false;
+      while (i < len) {
+        const c = source[i];
+        if (c === "\\") {
+          out[i] = c;
+          inString[i] = 1;
+          i += 1;
+          if (i < len) {
+            out[i] = source[i];
+            inString[i] = 1;
+            i += 1;
+          }
+          continue;
+        }
+        if (c === "\n") {
+          out[i] = "\n";
+          i += 1;
+          break;
+        }
+        if (c === "[") inClass = true;
+        else if (c === "]" && inClass) inClass = false;
+        out[i] = c;
+        inString[i] = 1;
+        i += 1;
+        if (c === "/" && !inClass) {
+          while (i < len && /[a-z]/i.test(source[i])) {
+            out[i] = source[i];
+            inString[i] = 1;
+            i += 1;
+          }
+          break;
+        }
+      }
+      expectRegex = false;
+      continue;
+    }
+
+    if (ch === "{") {
+      if (templateBraceDepths.length > 0) {
+        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+      }
+      out[i] = ch;
+      i += 1;
+      expectRegex = true;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (templateBraceDepths.length > 0) {
+        templateBraceDepths[templateBraceDepths.length - 1] -= 1;
+        if (templateBraceDepths[templateBraceDepths.length - 1] === 0) {
+          templateBraceDepths.pop();
+          out[i] = ch;
+          i += 1;
+          scanTemplateChunk();
+          continue;
+        }
+      }
+      out[i] = ch;
+      i += 1;
+      expectRegex = true;
+      continue;
+    }
+
+    out[i] = ch;
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) {
+        out[i] = source[i];
+        i += 1;
+      }
+      const word = readIdentBack(i);
+      expectRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+
+    expectRegex = !(ch === ")" || ch === "]");
+    i += 1;
+  }
+
+  return { code: out.join(""), inString };
+}
+
+function lineNumberAt(str, idx) {
+  let line = 1;
+  for (let i = 0; i < idx && i < str.length; i += 1) {
+    if (str.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+function findMatchingCloseMasked(code, inString, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < code.length; i += 1) {
+    if (inString[i]) continue;
+    const ch = code[i];
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingCloseStripped(str, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+const ANTI_FAKE_RATCHET_PATH = new URL("./anti-fake-legacy-ratchet.json", import.meta.url);
+const ANTI_FAKE_RATCHET = JSON.parse(readFileSync(ANTI_FAKE_RATCHET_PATH, "utf8"));
+
+/**
+ * Frozen shrinking-only allowlist of pre-v0.3.46-beta.2 protected legacy test files
+ * (on `origin/main@1c1ef567`) that historically used variable-indirected `node:fs` import
+ * due to Expo mobile tsconfig lacking `@types/node`.
+ * ZERO v0.3.46-beta.2 or future test files may ever be added here; inline string-concat
+ * evasion (`import("node:" + "fs")`) has ZERO allowlist exemptions anywhere in the repo.
+ */
+export const LEGACY_DYNAMIC_FS_ALLOWLIST = new Set(ANTI_FAKE_RATCHET.legacyDynamicFsAllowlist ?? []);
+
+/**
+ * Frozen shrinking-only allowlist of pre-v0.3.46-beta.2 protected legacy UI test files
+ * (on `origin/main@1c1ef567`) that read `.tsx`/`.jsx` source text directly.
+ * ZERO v0.3.46-beta.2 or future test files may ever be added here.
+ */
+export const LEGACY_UI_SOURCE_GREP_ALLOWLIST = new Set(
+  ANTI_FAKE_RATCHET.legacyUiSourceGrepAllowlist ?? [],
+);
+
+const FS_MODULE_SPEC_RE = /^(?:node:)?fs(?:\/promises)?$/;
+
+function evalSimpleStringExpr(expr, stringVars = null, depth = 0) {
+  if (depth > 4) return null;
+  const trimmed = expr.trim();
+  const resolveToken = (tok) => {
+    const t = tok.trim();
+    const lit = /^["'`]([^"'`\n\\]*)["'`]$/.exec(t);
+    if (lit) return lit[1];
+    if (stringVars && /^[A-Za-z_$][\w$]*$/.test(t) && stringVars.has(t)) {
+      return stringVars.get(t);
+    }
+    return evalSimpleStringExpr(t, stringVars, depth + 1);
+  };
+
+  // String.fromCharCode(...) / String.fromCodePoint(...) with numeric (decimal/hex/binary/octal) args
+  const charCodeM = /^String\.(fromCharCode|fromCodePoint)\s*\(\s*([^)]+)\s*\)$/.exec(trimmed);
+  if (charCodeM) {
+    const method = charCodeM[1];
+    const rawArgs = charCodeM[2].split(/\s*,\s*/).filter(Boolean);
+    if (rawArgs.length > 0) {
+      const nums = [];
+      let ok = true;
+      for (const a of rawArgs) {
+        if (!/^(?:0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+)$/i.test(a)) {
+          ok = false;
+          break;
+        }
+        const n = Number(a);
+        if (!Number.isInteger(n) || n < 0 || n > 0x10ffff) {
+          ok = false;
+          break;
+        }
+        nums.push(n);
+      }
+      if (ok) {
+        try {
+          return method === "fromCodePoint"
+            ? String.fromCodePoint(...nums)
+            : String.fromCharCode(...nums);
+        } catch {
+          return null;
+        }
       }
     }
   }
-  testFiles.sort((a, b) => a.rel.localeCompare(b.rel));
 
+  // atob("bm9kZTpmcw==") base64 smuggling
+  const atobM = /^atob\s*\(\s*["'`]([A-Za-z0-9+/=]+)["'`]\s*\)$/.exec(trimmed);
+  if (atobM) {
+    try {
+      return Buffer.from(atobM[1], "base64").toString("utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  // Array .join(sep) including empty or short separators like ["node", "fs"].join(":") or ["fs", "promises"].join("/")
+  const joinM = /^\[\s*([^\]]+)\s*\]\.join\s*\(\s*["'`]([^"'`\n\\]{0,4})["'`]\s*\)$/.exec(trimmed);
+  if (joinM) {
+    const items = joinM[1].split(/\s*,\s*/).filter(Boolean);
+    const sep = joinM[2];
+    const resolvedItems = [];
+    for (const it of items) {
+      const val = resolveToken(it);
+      if (val === null) return null;
+      resolvedItems.push(val);
+    }
+    return resolvedItems.join(sep);
+  }
+
+  // Template literal with simple interpolation: `node:${"fs"}` or `node:${fsVar}`
+  if (trimmed.startsWith("`") && trimmed.endsWith("`") && trimmed.includes("${")) {
+    const inner = trimmed.slice(1, -1);
+    let ok = true;
+    const resolved = inner.replace(/\$\{([^}]+)\}/g, (_, e) => {
+      const val = resolveToken(e);
+      if (val === null) {
+        ok = false;
+        return "";
+      }
+      return val;
+    });
+    if (ok) return resolved;
+  }
+
+  // Binary string concatenation: "node:" + "fs", a + b, "node:" + String.fromCharCode(102, 115)
+  const parts = trimmed.split(/\s*\+\s*/);
+  if (parts.length >= 2) {
+    let acc = "";
+    for (const p of parts) {
+      const val = resolveToken(p);
+      if (val === null) return null;
+      acc += val;
+    }
+    return acc;
+  }
+
+  return null;
+}
+
+function detectDynamicFsEvasion(code, inString) {
+  const concatHits = [];
+  const indirectHits = [];
+  const fsLiteralVars = new Set();
+  const stringVars = new Map();
+
+  const varDeclRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g;
+  let m;
+  while ((m = varDeclRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const name = m[1];
+    const rhs = m[2].trim();
+    const litM = /^["'`]([^"'`\n\\]+)["'`]$/.exec(rhs);
+    if (litM) {
+      stringVars.set(name, litM[1]);
+      if (FS_MODULE_SPEC_RE.test(litM[1])) fsLiteralVars.add(name);
+      continue;
+    }
+    const evaluated = evalSimpleStringExpr(rhs, stringVars);
+    if (evaluated !== null) {
+      stringVars.set(name, evaluated);
+      if (FS_MODULE_SPEC_RE.test(evaluated)) {
+        concatHits.push({
+          line: lineNumberAt(code, m.index),
+          message: `Dynamic string assembly for "${evaluated}" in variable "${name}" evades static fs import scanning`,
+        });
+      }
+    }
+  }
+
+  const dynCallRe = /\b(?:import|require|dynImport)\s*\(/g;
+  while ((m = dynCallRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const arg = code.slice(openParen + 1, closeParen).trim();
+    const evaluated = evalSimpleStringExpr(arg, stringVars);
+    if (evaluated && FS_MODULE_SPEC_RE.test(evaluated)) {
+      concatHits.push({
+        line: lineNumberAt(code, m.index),
+        message: `Dynamic string assembly for "${evaluated}" inside ${m[0].trim()} evades static fs import scanning`,
+      });
+      continue;
+    }
+    if (fsLiteralVars.has(arg)) {
+      indirectHits.push({
+        line: lineNumberAt(code, m.index),
+        message: `Variable-indirected dynamic import/require(${arg}) smuggling node:fs (move loader hooks to a .mjs helper module)`,
+      });
+    }
+  }
+
+  const newFnRe = /\bnew\s+Function\s*\(/g;
+  while ((m = newFnRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const args = code.slice(openParen + 1, closeParen);
+    if (/\bimport\s*\(/.test(args) && /["'`](?:node:)?fs(?:\/promises)?["'`]/.test(code)) {
+      indirectHits.push({
+        line: lineNumberAt(code, m.index),
+        message: "new Function dynamic import wrapper used to smuggle node:fs",
+      });
+    }
+  }
+
+  return { concatHits, indirectHits };
+}
+
+function detectUiSourceGrep(rel, code, inString) {
+  if (/^tests\/(?:guardrails|bugs)\//.test(rel)) return [];
+  const inUiScope =
+    /^apps\/[^/]+\/test\//.test(rel) ||
+    /(?:^|\/)p0-[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(rel) ||
+    !/^(?:tests|packages|apps)\//.test(rel);
+  if (!inUiScope) return [];
+
+  let hasFsReader = false;
+  const readerCheckRe = /\b(?:readFileSync|readFile)\b/g;
+  let m;
+  while ((m = readerCheckRe.exec(code)) !== null) {
+    if (!inString[m.index]) {
+      hasFsReader = true;
+      break;
+    }
+  }
+  if (!hasFsReader) return [];
+
+  const helperNames = new Set(["readFileSync", "readFile"]);
+  const fnDefRe = /\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g;
+  while ((m = fnDefRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const name = m[1];
+    const parenClose = findMatchingCloseMasked(code, inString, m.index + m[0].length - 1, "(", ")");
+    if (parenClose < 0) continue;
+    const braceOpen = code.indexOf("{", parenClose);
+    if (braceOpen < 0 || inString[braceOpen]) continue;
+    const braceClose = findMatchingCloseMasked(code, inString, braceOpen, "{", "}");
+    if (braceClose > braceOpen) {
+      const body = code.slice(braceOpen, braceClose + 1);
+      if (/\b(?:readFileSync|readFile)\b/.test(body) && !/\btranspileModule\b/.test(body)) {
+        helperNames.add(name);
+      }
+    }
+  }
+
+  const arrowDefRe = /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>\s*/g;
+  while ((m = arrowDefRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const bodyStart = m.index + m[0].length;
+    let body = "";
+    if (code[bodyStart] === "{") {
+      const close = findMatchingCloseMasked(code, inString, bodyStart, "{", "}");
+      if (close > bodyStart) body = code.slice(bodyStart, close + 1);
+    } else {
+      const semi = code.indexOf(";", bodyStart);
+      body = semi > bodyStart ? code.slice(bodyStart, semi) : code.slice(bodyStart, bodyStart + 250);
+    }
+    if (/\b(?:readFileSync|readFile)\b/.test(body) && !/\btranspileModule\b/.test(body)) {
+      helperNames.add(m[1]);
+    }
+  }
+
+  const tsxPathVars = new Set();
+  const pathVarRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;]*)/g;
+  while ((m = pathVarRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const varName = m[1];
+    const rhs = m[2];
+    const litM = /["'`]([^"'`\n]*\.(?:tsx|jsx))["'`]/.exec(rhs);
+    if (!litM) continue;
+    if (/__[a-z0-9_]*harness|virtual/i.test(litM[1]) || /^\.(?:tsx|jsx)$/.test(litM[1])) continue;
+    tsxPathVars.add(varName);
+  }
+
+  const hits = [];
+  const helperAlt = [...helperNames]
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const callRe = new RegExp(`\\b(?:${helperAlt})\\s*\\(`, "g");
+  while ((m = callRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingCloseMasked(code, inString, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const args = code.slice(openParen + 1, closeParen);
+    const litM = /["'`]([^"'`\n]*\.(?:tsx|jsx))["'`]/.exec(args);
+    if (litM && !/__[a-z0-9_]*harness|virtual/i.test(litM[1]) && !/^\.(?:tsx|jsx)$/.test(litM[1])) {
+      hits.push({
+        line: lineNumberAt(code, m.index),
+        message: `UI test reads .tsx/.jsx source directly (${litM[1]}) instead of compiling/rendering the real component`,
+      });
+      continue;
+    }
+    for (const v of tsxPathVars) {
+      if (new RegExp(`\\b${v}\\b`).test(args)) {
+        hits.push({
+          line: lineNumberAt(code, m.index),
+          message: `UI test reads .tsx/.jsx source via variable "${v}" instead of compiling/rendering the real component`,
+        });
+        break;
+      }
+    }
+  }
+
+  return hits;
+}
+
+function detectTautologiesAndEmptyBlocks(rel, code, inString, stripped) {
+  const hits = [];
+  const tautPatterns = [
+    /\bassert(?:\.ok)?\s*\(\s*(?:true|1|!false)\s*(?:,|\))/g,
+    /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(\s*(?:(true|false|null|undefined)\s*,\s*\1\s*(?:,|\))|(-?\d+(?:\.\d+)?)\s*,\s*\2\s*(?:,|\))|(["'`])([^"'`\n\\]*)\3\s*,\s*\3\4\3\s*(?:,|\))|\{\s*\}\s*,\s*\{\s*\}\s*(?:,|\))|\[\s*\]\s*,\s*\[\s*\]\s*(?:,|\)))/g,
+    /\bexpect\s*\(\s*(?:(true|false|null|undefined)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)|(-?\d+(?:\.\d+)?)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\2\s*\)|(["'`])([^"'`\n\\]*)\3\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\3\4\3\s*\)|\{\s*\}\s*\)\s*\.(?:toEqual|toStrictEqual)\s*\(\s*\{\s*\}\s*\)|\[\s*\]\s*\)\s*\.(?:toEqual|toStrictEqual)\s*\(\s*\[\s*\]\s*\)|true\s*\)\s*\.toBeTruthy\s*\(\s*\)|false\s*\)\s*\.toBeFalsy\s*\(\s*\))/g,
+  ];
+  for (const re of tautPatterns) {
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      if (inString[m.index]) continue;
+      hits.push({
+        line: lineNumberAt(code, m.index),
+        message: `Tautological constant assertion detected: ${m[0].trim()}`,
+      });
+    }
+  }
+
+  const strictBlockScope =
+    /^tests\//.test(rel) ||
+    /(?:^|\/)(?:p0|safety)-[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(rel) ||
+    !/^(?:tests|packages|apps)\//.test(rel);
+  if (!strictBlockScope) return hits;
+
+  const fnBodies = new Map();
+  const fnDeclRe = /\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g;
+  let m;
+  while ((m = fnDeclRe.exec(stripped)) !== null) {
+    const name = m[1];
+    const parenClose = findMatchingCloseStripped(stripped, m.index + m[0].length - 1, "(", ")");
+    if (parenClose < 0) continue;
+    const braceOpen = stripped.indexOf("{", parenClose);
+    if (braceOpen < 0) continue;
+    const braceClose = findMatchingCloseStripped(stripped, braceOpen, "{", "}");
+    if (braceClose < 0) continue;
+    fnBodies.set(name, `${fnBodies.get(name) ?? ""}\n${stripped.slice(braceOpen, braceClose + 1)}`);
+  }
+  const arrowConstRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>\s*/g;
+  while ((m = arrowConstRe.exec(stripped)) !== null) {
+    const name = m[1];
+    const bodyStart = m.index + m[0].length;
+    let body = "";
+    if (stripped[bodyStart] === "{") {
+      const close = findMatchingCloseStripped(stripped, bodyStart, "{", "}");
+      if (close > bodyStart) body = stripped.slice(bodyStart, close + 1);
+    } else {
+      const semi = stripped.indexOf(";", bodyStart);
+      body = semi > bodyStart ? stripped.slice(bodyStart, semi) : stripped.slice(bodyStart, bodyStart + 200);
+    }
+    if (body) fnBodies.set(name, `${fnBodies.get(name) ?? ""}\n${body}`);
+  }
+
+  const reachesAssert = new Set();
+  for (const [name, body] of fnBodies) {
+    if (/\b(?:assert|expect)\b/.test(body)) reachesAssert.add(name);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, body] of fnBodies) {
+      if (reachesAssert.has(name)) continue;
+      for (const target of reachesAssert) {
+        if (new RegExp(`\\b${target}\\s*\\(`).test(body)) {
+          reachesAssert.add(name);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const importedAssertHelperRe = /\b(?:assert[A-Z]\w*|expect[A-Z]\w*)\s*\(/;
+  const testCallRe = /\b(?:test|it)\s*\(/g;
+  while ((m = testCallRe.exec(stripped)) !== null) {
+    const before = stripped.slice(Math.max(0, m.index - 20), m.index);
+    if (/\bfunction\s+$/.test(before)) continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingCloseStripped(stripped, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const callText = stripped.slice(openParen + 1, closeParen);
+    const arrowIdx = callText.indexOf("=>");
+    const fnIdx = callText.search(/\bfunction\b/);
+    if (arrowIdx < 0 && fnIdx < 0) continue;
+    // Skip method calls like regex.test(...) (which have no callback) while still inspecting t.test("...", () => {})
+    const cbStart = arrowIdx >= 0 ? arrowIdx + 2 : callText.indexOf("{", fnIdx);
+    if (cbStart < 0) continue;
+    const cbBody = callText.slice(cbStart);
+    if (/\b(?:assert|expect)\b/.test(cbBody)) continue;
+    if (/\b\w+\.(?:test|skip)\s*\(/.test(cbBody)) continue;
+    if (importedAssertHelperRe.test(cbBody)) continue;
+    let callsAssertHelper = false;
+    for (const helper of reachesAssert) {
+      if (new RegExp(`\\b${helper}\\s*\\(`).test(cbBody)) {
+        callsAssertHelper = true;
+        break;
+      }
+    }
+    if (!callsAssertHelper) {
+      hits.push({
+        line: lineNumberAt(stripped, m.index),
+        message: "Individual test()/it() block contains no assert/expect statements",
+      });
+    }
+  }
+
+  return hits;
+}
+
+/**
+ * Extracts all canonical RPC method string keys declared in `export interface RpcMethods { ... }`
+ * from `packages/protocol/src/index.ts`.
+ */
+export function extractProtocolRpcMethods(protocolSource) {
+  const { code, inString } = stripJsCommentsWithMask(protocolSource);
+  const declRe = /\bexport\s+interface\s+RpcMethods\s*\{/g;
+  const match = declRe.exec(code);
+  if (!match) return new Set();
+  const openBrace = match.index + match[0].length - 1;
+  const closeBrace = findMatchingCloseMasked(code, inString, openBrace, "{", "}");
+  if (closeBrace < 0) return new Set();
+
+  const methods = new Set();
+  let depth = 0;
+  for (let i = openBrace; i <= closeBrace; i += 1) {
+    if (!inString[i]) {
+      if (code[i] === "{") depth += 1;
+      else if (code[i] === "}") depth -= 1;
+      continue;
+    }
+    if (depth === 1 && (code[i] === '"' || code[i] === "'")) {
+      const m = /^["']([a-z][a-z0-9_.-]*)["']\s*:/i.exec(code.slice(i));
+      if (m) {
+        methods.add(m[1]);
+        i += m[0].length - 1;
+      }
+    }
+  }
+  return methods;
+}
+
+/**
+ * Extracts string literals from `new Set([ ... ])` declarations in a TS/JS source file,
+ * resolving local `...OTHER_SET` spreads defined in the same file.
+ */
+export function extractWebRtcRpcMethodSets(source, targetSetNames) {
+  const { code, inString } = stripJsCommentsWithMask(source);
+  const rawSets = new Map();
+  const setDeclRe = /\b(?:export\s+)?const\s+([A-Z0-9_]+)\s*(?::[^=]+)?=\s*new\s+Set(?:<[^>]*>)?\s*\(\s*\[/g;
+  let m;
+  while ((m = setDeclRe.exec(code)) !== null) {
+    if (inString[m.index]) continue;
+    const setName = m[1];
+    const openBracket = m.index + m[0].length - 1;
+    const closeBracket = findMatchingCloseMasked(code, inString, openBracket, "[", "]");
+    if (closeBracket < 0) continue;
+    const body = code.slice(openBracket + 1, closeBracket);
+    const items = [];
+    const spreads = [];
+    const strRe = /["']([^"'\n]+)["']/g;
+    let sm;
+    while ((sm = strRe.exec(body)) !== null) {
+      items.push({
+        method: sm[1],
+        line: lineNumberAt(code, openBracket + 1 + sm.index),
+      });
+    }
+    const spreadRe = /\.\.\.([A-Z0-9_]+)/g;
+    while ((sm = spreadRe.exec(body)) !== null) {
+      spreads.push(sm[1]);
+    }
+    rawSets.set(setName, { items, spreads, line: lineNumberAt(code, m.index) });
+  }
+
+  const resolved = new Map();
+  const resolveSet = (name, visiting = new Set()) => {
+    if (resolved.has(name)) return resolved.get(name);
+    const entry = rawSets.get(name);
+    if (!entry || visiting.has(name)) return [];
+    visiting.add(name);
+    const all = [];
+    for (const spreadName of entry.spreads) {
+      for (const item of resolveSet(spreadName, visiting)) {
+        all.push(item);
+      }
+    }
+    for (const item of entry.items) all.push(item);
+    resolved.set(name, all);
+    return all;
+  };
+
+  const out = {};
+  for (const name of targetSetNames) {
+    if (rawSets.has(name)) {
+      out[name] = resolveSet(name);
+    }
+  }
+  return out;
+}
+
+/**
+ * Cross-checks Hostd `WEBRTC_CONTROL_RPC_METHODS` and Desktop `WEBRTC_FAST_LANE_METHODS`
+ * (plus interactive/long WebRTC RPC sets) against canonical `RpcMethods` in
+ * `packages/protocol/src/index.ts`. Any unknown/fabricated RPC name hard-fails with
+ * rule `anti-fake-protocol-rpc`.
+ */
+export function scanProtocolRpcParity(options = {}) {
+  const {
+    rootDir = REPO_ROOT,
+    protocolFile,
+    hostdWebrtcFile,
+    desktopDirectFile,
+  } = options;
+
+  const isRealRepo = resolve(rootDir) === resolve(REPO_ROOT);
+  const candidateProto = protocolFile ?? join(rootDir, "packages/protocol/src/index.ts");
+  const resolvedProto = existsSync(candidateProto)
+    ? candidateProto
+    : join(REPO_ROOT, "packages/protocol/src/index.ts");
+
+  const violations = [];
+  if (!existsSync(resolvedProto)) {
+    violations.push({
+      file: toPosixPath(relative(rootDir, candidateProto) || candidateProto),
+      line: 1,
+      rule: "anti-fake-protocol-rpc",
+      message: "Protocol SSOT file packages/protocol/src/index.ts not found",
+    });
+    return { protocolMethodCount: 0, checkedSets: [], violations };
+  }
+
+  const protocolMethods = extractProtocolRpcMethods(readFileSync(resolvedProto, "utf8"));
+  if (protocolMethods.size === 0) {
+    violations.push({
+      file: "packages/protocol/src/index.ts",
+      line: 1,
+      rule: "anti-fake-protocol-rpc",
+      message: "Failed to parse any canonical RPC methods from export interface RpcMethods",
+    });
+    return { protocolMethodCount: 0, checkedSets: [], violations };
+  }
+
+  const targets = [
+    {
+      abs: hostdWebrtcFile ?? join(rootDir, "apps/hostd/src/webrtc.ts"),
+      defaultRel: "apps/hostd/src/webrtc.ts",
+      sets: ["WEBRTC_CONTROL_RPC_METHODS"],
+    },
+    {
+      abs: desktopDirectFile ?? join(rootDir, "apps/desktop/src/lib/direct.ts"),
+      defaultRel: "apps/desktop/src/lib/direct.ts",
+      sets: [
+        "WEBRTC_FAST_LANE_METHODS",
+        "WEBRTC_INTERACTIVE_INPUT_METHODS",
+        "WEBRTC_LONG_SERVER_METHODS",
+      ],
+    },
+  ];
+
+  const checkedSets = [];
+  for (const target of targets) {
+    if (!existsSync(target.abs)) {
+      if (isRealRepo || hostdWebrtcFile || desktopDirectFile) {
+        if ((target.defaultRel.includes("webrtc") && (isRealRepo || hostdWebrtcFile)) ||
+            (target.defaultRel.includes("direct") && (isRealRepo || desktopDirectFile))) {
+          violations.push({
+            file: target.defaultRel,
+            line: 1,
+            rule: "anti-fake-protocol-rpc",
+            message: `Missing WebRTC RPC registry file: ${target.defaultRel}`,
+          });
+        }
+      }
+      continue;
+    }
+
+    const rel = target.abs.startsWith(`${resolve(rootDir)}/`)
+      ? toPosixPath(target.abs.slice(resolve(rootDir).length + 1))
+      : target.defaultRel;
+    const src = readFileSync(target.abs, "utf8");
+    const extracted = extractWebRtcRpcMethodSets(src, target.sets);
+
+    for (const setName of target.sets) {
+      const entries = extracted[setName];
+      if (!entries) {
+        if (setName === "WEBRTC_CONTROL_RPC_METHODS" || setName === "WEBRTC_FAST_LANE_METHODS") {
+          violations.push({
+            file: rel,
+            line: 1,
+            rule: "anti-fake-protocol-rpc",
+            setName,
+            message: `Expected RPC method set "${setName}" not found in ${rel}`,
+          });
+        }
+        continue;
+      }
+      checkedSets.push({ file: rel, setName, count: entries.length });
+      if (entries.length === 0) {
+        violations.push({
+          file: rel,
+          line: 1,
+          rule: "anti-fake-protocol-rpc",
+          setName,
+          message: `RPC method set "${setName}" in ${rel} is unexpectedly empty`,
+        });
+        continue;
+      }
+      for (const { method, line } of entries) {
+        if (!protocolMethods.has(method)) {
+          violations.push({
+            file: rel,
+            line,
+            rule: "anti-fake-protocol-rpc",
+            method,
+            setName,
+            message: `Non-protocol / fabricated RPC method "${method}" in ${setName} does not exist in packages/protocol/src/index.ts RpcMethods`,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    protocolMethodCount: protocolMethods.size,
+    checkedSets,
+    violations,
+  };
+}
+
+/**
+ * Audits a single test file's content against all static anti-fake & anti-flake rules.
+ * Exported for isolated negative poison testing as well as full repo scans.
+ */
+export function auditTestFileContent(rel, content, options = {}) {
+  const { ignoreAllowlist = false } = options;
+  const normalizedRel = toPosixPath(rel);
   const violations = [];
   const advisories = [];
 
@@ -889,6 +1744,199 @@ export function scanTestQuality() {
   const processExitZeroRe = /\bprocess\.exit\s*\(\s*0\s*\)/;
   const strictSafetyScopeRe = /^tests\/|(?:^|\/)safety-[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
+  const stripped = stripJsCommentsAndStrings(content);
+  const { code: commentFree, inString } = stripJsCommentsWithMask(content);
+  const inStrictScope = strictSafetyScopeRe.test(normalizedRel);
+  const lines = stripped.split("\n");
+
+  if (!assertRe.test(stripped)) {
+    violations.push({
+      file: normalizedRel,
+      line: 1,
+      rule: "assertion-free-test",
+      message: "Test file contains no assert/expect statements",
+    });
+  }
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const lineNum = idx + 1;
+
+    if (onlyRe.test(line)) {
+      violations.push({
+        file: normalizedRel,
+        line: lineNum,
+        rule: "focused-test-only",
+        message: "Committed .only() skips sibling tests",
+      });
+    }
+
+    if (inStrictScope && processExitZeroRe.test(line)) {
+      violations.push({
+        file: normalizedRel,
+        line: lineNum,
+        rule: "early-process-exit",
+        message: "process.exit(0) in safety/root test can mask unexecuted tests",
+      });
+    }
+
+    if (mathRandomRe.test(line)) {
+      if (inStrictScope) {
+        violations.push({
+          file: normalizedRel,
+          line: lineNum,
+          rule: "unseeded-math-random",
+          message: "Use a deterministic seeded PRNG instead of Math.random() in safety/root tests",
+        });
+      } else {
+        advisories.push({
+          file: normalizedRel,
+          line: lineNum,
+          rule: "legacy-math-random",
+          message: "Legacy test uses Math.random() (prefer seeded PRNG on edits)",
+        });
+      }
+    }
+  }
+
+  // Rule 1: anti-fake-dynamic-fs-evasion
+  const { concatHits, indirectHits } = detectDynamicFsEvasion(commentFree, inString);
+  for (const h of concatHits) {
+    violations.push({
+      file: normalizedRel,
+      line: h.line,
+      rule: "anti-fake-dynamic-fs-evasion",
+      message: h.message,
+    });
+  }
+  const triggeredLegacyDynFs = indirectHits.length > 0;
+  if (triggeredLegacyDynFs && (ignoreAllowlist || !LEGACY_DYNAMIC_FS_ALLOWLIST.has(normalizedRel))) {
+    for (const h of indirectHits) {
+      violations.push({
+        file: normalizedRel,
+        line: h.line,
+        rule: "anti-fake-dynamic-fs-evasion",
+        message: h.message,
+      });
+    }
+  }
+
+  // Rule 2: anti-fake-ui-source-grep
+  const uiGrepHits = detectUiSourceGrep(normalizedRel, commentFree, inString);
+  const triggeredLegacyUiGrep = uiGrepHits.length > 0;
+  if (triggeredLegacyUiGrep && (ignoreAllowlist || !LEGACY_UI_SOURCE_GREP_ALLOWLIST.has(normalizedRel))) {
+    for (const h of uiGrepHits) {
+      violations.push({
+        file: normalizedRel,
+        line: h.line,
+        rule: "anti-fake-ui-source-grep",
+        message: h.message,
+      });
+    }
+  }
+
+  // Rule 3: anti-fake-tautology (global tautology + per-test empty block check)
+  const tautHits = detectTautologiesAndEmptyBlocks(normalizedRel, commentFree, inString, stripped);
+  for (const h of tautHits) {
+    violations.push({
+      file: normalizedRel,
+      line: h.line,
+      rule: "anti-fake-tautology",
+      message: h.message,
+    });
+  }
+
+  return {
+    violations,
+    advisories,
+    triggeredLegacyDynFs,
+    triggeredLegacyUiGrep,
+  };
+}
+
+/**
+ * Static anti-fake / anti-flake audit over test files (+ WebRTC protocol RPC parity).
+ *
+ * Supports optional `{ files, rootDir }` for isolated negative poison testing.
+ *
+ * Hard failures:
+ *   - Focused `.only(` calls (`test.only`, `it.only`, `describe.only`) anywhere
+ *   - Assertion-free test files (no `assert` or `expect` calls)
+ *   - Unseeded `Math.random()` or `process.exit(0)` inside `tests/**` or `safety-*.test.*`
+ *   - `anti-fake-dynamic-fs-evasion`: dynamic import/require smuggling of `node:fs` / `fs`
+ *   - `anti-fake-ui-source-grep`: UI tests reading `.tsx`/`.jsx` source text directly
+ *   - `anti-fake-tautology`: tautological constant assertions & empty `test()`/`it()` shells
+ *   - `anti-fake-protocol-rpc`: fabricated WebRTC RPC method names missing from protocol SSOT
+ */
+export function scanTestQuality(options = {}) {
+  const { files, rootDir = REPO_ROOT } = options;
+  const resolvedRoot = resolve(rootDir);
+  const isRealRepo = resolvedRoot === resolve(REPO_ROOT) && !files;
+
+  const testFiles = [];
+  const seenAbs = new Set();
+  const extraProtocolTargets = {};
+
+  if (Array.isArray(files)) {
+    for (const entry of files) {
+      const abs =
+        typeof entry === "string"
+          ? isAbsolute(entry)
+            ? resolve(entry)
+            : resolve(resolvedRoot, entry)
+          : resolve(entry.abs);
+      const rel =
+        typeof entry === "object" && entry.rel
+          ? toPosixPath(entry.rel)
+          : abs.startsWith(`${resolvedRoot}/`)
+            ? toPosixPath(abs.slice(resolvedRoot.length + 1))
+            : toPosixPath(abs);
+
+      if (rel.endsWith("apps/hostd/src/webrtc.ts") || rel.endsWith("/webrtc.ts")) {
+        extraProtocolTargets.hostdWebrtcFile = abs;
+        continue;
+      }
+      if (rel.endsWith("apps/desktop/src/lib/direct.ts") || rel.endsWith("/direct.ts")) {
+        extraProtocolTargets.desktopDirectFile = abs;
+        continue;
+      }
+      if (!seenAbs.has(abs)) {
+        seenAbs.add(abs);
+        testFiles.push({ abs, rel });
+      }
+    }
+  } else {
+    const dirsToScan = [
+      join(resolvedRoot, "tests"),
+      join(resolvedRoot, "packages"),
+      join(resolvedRoot, "apps"),
+    ];
+    for (const base of dirsToScan) {
+      for (const abs of walkCodeFiles(base)) {
+        if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(abs) && !seenAbs.has(abs)) {
+          seenAbs.add(abs);
+          const rel = toPosixPath(abs.slice(resolvedRoot.length + 1));
+          testFiles.push({ abs, rel });
+        }
+      }
+    }
+    if (!isRealRepo) {
+      for (const abs of walkCodeFiles(resolvedRoot)) {
+        if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(abs) && !seenAbs.has(abs)) {
+          seenAbs.add(abs);
+          const rel = toPosixPath(abs.slice(resolvedRoot.length + 1));
+          testFiles.push({ abs, rel });
+        }
+      }
+    }
+  }
+  testFiles.sort((a, b) => a.rel.localeCompare(b.rel));
+
+  const violations = [];
+  const advisories = [];
+  const seenLegacyDynFs = new Set();
+  const seenLegacyUiGrep = new Set();
+
   for (const { abs, rel } of testFiles) {
     let content;
     try {
@@ -897,65 +1945,62 @@ export function scanTestQuality() {
       continue;
     }
 
-    const stripped = stripJsCommentsAndStrings(content);
-    const inStrictScope = strictSafetyScopeRe.test(rel);
-    const lines = stripped.split("\n");
+    const res = auditTestFileContent(rel, content);
+    violations.push(...res.violations);
+    advisories.push(...res.advisories);
+    if (res.triggeredLegacyDynFs) seenLegacyDynFs.add(rel);
+    if (res.triggeredLegacyUiGrep) seenLegacyUiGrep.add(rel);
+  }
 
-    if (!assertRe.test(stripped)) {
-      violations.push({
-        file: rel,
-        line: 1,
-        rule: "assertion-free-test",
-        message: "Test file contains no assert/expect statements",
-      });
-    }
-
-    for (let idx = 0; idx < lines.length; idx++) {
-      const line = lines[idx];
-      const lineNum = idx + 1;
-
-      if (onlyRe.test(line)) {
+  // Enforce shrinking-only ratchet integrity on the real repo: every allowlisted entry must exist and still trigger.
+  if (isRealRepo) {
+    for (const entry of LEGACY_DYNAMIC_FS_ALLOWLIST) {
+      const abs = join(REPO_ROOT, entry);
+      if (!existsSync(abs) || !seenLegacyDynFs.has(entry)) {
         violations.push({
-          file: rel,
-          line: lineNum,
-          rule: "focused-test-only",
-          message: "Committed .only() skips sibling tests",
+          file: "scripts/verify/anti-fake-legacy-ratchet.json",
+          line: 1,
+          rule: "anti-fake-stale-allowlist",
+          message: `Stale LEGACY_DYNAMIC_FS_ALLOWLIST entry "${entry}" must be removed so the ratchet only shrinks`,
         });
       }
-
-      if (inStrictScope && processExitZeroRe.test(line)) {
+    }
+    for (const entry of LEGACY_UI_SOURCE_GREP_ALLOWLIST) {
+      const abs = join(REPO_ROOT, entry);
+      if (!existsSync(abs) || !seenLegacyUiGrep.has(entry)) {
         violations.push({
-          file: rel,
-          line: lineNum,
-          rule: "early-process-exit",
-          message: "process.exit(0) in safety/root test can mask unexecuted tests",
+          file: "scripts/verify/anti-fake-legacy-ratchet.json",
+          line: 1,
+          rule: "anti-fake-stale-allowlist",
+          message: `Stale LEGACY_UI_SOURCE_GREP_ALLOWLIST entry "${entry}" must be removed so the ratchet only shrinks`,
         });
       }
-
-      if (mathRandomRe.test(line)) {
-        if (inStrictScope) {
-          violations.push({
-            file: rel,
-            line: lineNum,
-            rule: "unseeded-math-random",
-            message: "Use a deterministic seeded PRNG instead of Math.random() in safety/root tests",
-          });
-        } else {
-          advisories.push({
-            file: rel,
-            line: lineNum,
-            rule: "legacy-math-random",
-            message: "Legacy test uses Math.random() (prefer seeded PRNG on edits)",
-          });
-        }
-      }
     }
+  }
+
+  // Rule 4: anti-fake-protocol-rpc cross-check whenever scanning the real repo or a rootDir/file set containing WebRTC RPC registries
+  let protocolRpcParity = null;
+  const hasRootWebrtcTargets =
+    !files &&
+    (isRealRepo ||
+      existsSync(join(resolvedRoot, "apps/hostd/src/webrtc.ts")) ||
+      existsSync(join(resolvedRoot, "apps/desktop/src/lib/direct.ts")));
+  const hasExplicitWebrtcTargets =
+    Boolean(extraProtocolTargets.hostdWebrtcFile || extraProtocolTargets.desktopDirectFile);
+
+  if (hasRootWebrtcTargets || hasExplicitWebrtcTargets) {
+    protocolRpcParity = scanProtocolRpcParity({
+      rootDir: resolvedRoot,
+      ...extraProtocolTargets,
+    });
+    violations.push(...protocolRpcParity.violations);
   }
 
   return {
     scannedTestFiles: testFiles.length,
     violations,
     advisories,
+    protocolRpcParity,
   };
 }
 
@@ -1003,6 +2048,7 @@ export function runHygiene(options = {}) {
       advisoryCount: testQuality.advisories.length,
       violations: testQuality.violations,
       advisories: testQuality.advisories,
+      protocolRpcParity: testQuality.protocolRpcParity,
     },
     leakScan: {
       scannedFiles: leakScan.scannedFiles,
@@ -1085,7 +2131,11 @@ export function runHygiene(options = {}) {
     `\n=== Test Anti-Fake / Anti-Flake Audit (${testQuality.scannedTestFiles} test files) ===\n`,
   );
   if (testQuality.violations.length === 0) {
-    process.stdout.write("PASS: Zero .only(), assertion-free, or strict anti-flake violations.\n");
+    const rpcCount = testQuality.protocolRpcParity?.protocolMethodCount ?? 0;
+    const setCount = testQuality.protocolRpcParity?.checkedSets?.length ?? 0;
+    process.stdout.write(
+      `PASS: Zero .only(), assertion-free, tautology, dynamic-fs evasion, UI source-grep, or protocol-RPC parity violations (${rpcCount} canonical RPCs, ${setCount} WebRTC sets verified).\n`,
+    );
   } else {
     process.stderr.write(
       `FAIL: ${testQuality.violations.length} test quality violation(s) detected:\n`,

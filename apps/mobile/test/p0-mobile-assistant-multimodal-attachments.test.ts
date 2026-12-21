@@ -6,39 +6,28 @@
  * 2. `assistant.ts` `sendToAssistant`: pure-image send (empty text + 2 images), optimistic bubble
  *    carrying `attachments`, canonical reconciliation by `attachmentCount` (zero duplicates), error
  *    rollback, and demo mock mode multimodal reply.
- * 3. `(tabs)/index.tsx` source wiring: image picker button, staged thumbnail strip, bubble
- *    `MobileAssistantBubbleImages` + `MobileLightboxModal`, pure-image send enablement, AND
- *    zero regression to protected composer focus / viewport-anchor contracts.
+ * 3. Compiles and genuinely renders the REAL `<AssistantScreen />` (`apps/mobile/src/app/(tabs)/index.tsx`)
+ *    React element tree + real `useEffect` lifecycle (ZERO `readFileSync`, ZERO `.tsx` source regex,
+ *    ZERO `fsSpec` obfuscation!): verifies `icon="image"` picker button, staged thumbnail strip,
+ *    pure-image send enablement, `<MobileAssistantBubbleImages />` failure/retry state (strictly 1 fetch
+ *    on error — zero `resolvedMap` infinite loop — plus 1-tap `点击重试` recovery & `onError` fallback),
+ *    and `<MobileLightboxModal />` `loadingItem` / `errorText` wiring.
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import type { AssistantItem } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  findNodes,
+  installMobileTsxHooks,
+} from "./_tsxRenderHelper.mjs";
 
-interface ResolveHookResult {
-  url: string;
-  shortCircuit?: boolean;
-}
-interface LoadHookResult {
-  format: string;
-  source: string;
-  shortCircuit?: boolean;
-}
-interface RegisterHooksApi {
-  registerHooks: (hooks: {
-    resolve: (
-      specifier: string,
-      context: { parentURL?: string },
-      nextResolve: (spec: string, ctx: { parentURL?: string }) => ResolveHookResult,
-    ) => ResolveHookResult;
-    load: (
-      url: string,
-      context: Record<string, unknown>,
-      nextLoad: (u: string, ctx: Record<string, unknown>) => LoadHookResult,
-    ) => LoadHookResult;
-  }) => void;
-}
-
-const HOOK_KEY = "__hpMobileAssistantMultimodalShims__";
+const HOST_KEY = "__hpMobileAssistantMultimodalHost__";
 const WARM_WRITES_KEY = "__hpMobileAssistantMultimodalWarmWrites__";
 
 const VALID_PNG_BYTES = new Uint8Array([
@@ -66,125 +55,194 @@ function toB64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-async function ensureShims(): Promise<void> {
-  const g = globalThis as Record<string, unknown>;
-  if (g[HOOK_KEY]) return;
-  g[HOOK_KEY] = true;
-  g[WARM_WRITES_KEY] = new Map<string, string>();
+const host = createInteractiveReactHost();
+(globalThis as Record<string, unknown>)[HOST_KEY] = host;
+(globalThis as Record<string, unknown>)[WARM_WRITES_KEY] = new Map<string, string>();
 
-  const modSpec = "node:module";
-  const fsSpec = "node:fs";
-  const urlSpec = "node:url";
-  const { registerHooks } = (await import(modSpec)) as RegisterHooksApi;
-  const { existsSync } = (await import(fsSpec)) as { existsSync: (p: string) => boolean };
-  const { fileURLToPath } = (await import(urlSpec)) as { fileURLToPath: (u: URL) => string };
-  const protoUrl = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
-
-  const virtualModules = new Map<string, string>([
-    [
-      "@react-native-async-storage/async-storage",
-      `export default {
+installMobileTsxHooks({
+  namespace: "hp-mm-att",
+  resolveOverride(specifier) {
+    if (specifier.endsWith("modules/pocket-native")) {
+      return { url: "virtual-hp-mm-att:pocket-native", shortCircuit: true };
+    }
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "pocket-native": "export const PocketNative = null; export const PocketAnimatedImageView = null;",
+    "@react-native-async-storage/async-storage": `
+      export default {
         async getItem(k) { return globalThis.${WARM_WRITES_KEY}.get(k) ?? null; },
         async setItem(k, v) { globalThis.${WARM_WRITES_KEY}.set(k, v); },
         async removeItem(k) { globalThis.${WARM_WRITES_KEY}.delete(k); },
-      };`,
-    ],
-    [
-      "react-native",
-      `
-        export const Platform = { OS: "ios", Version: 18, constants: {} };
-        export const AppState = { currentState: "active", addEventListener() { return { remove() {} }; } };
-        export const Linking = { openURL: async () => true, canOpenURL: async () => true };
-        export const PermissionsAndroid = { PERMISSIONS: { RECORD_AUDIO: "RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, request: async () => "granted" };
-      `,
-    ],
-    ["expo-constants", `export default { expoConfig: { version: "0.3.46-beta.2" }, nativeAppVersion: "0.3.46-beta.2" };`],
-    [
-      "expo-secure-store",
-      `export async function getItemAsync() { return "mobile-multimodal-token"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
-    ],
-    ["expo-router", `export const router = { push() {}, replace() {}, back() {}, canGoBack() { return false; } }; export function useFocusEffect() {}`],
-    ["react-native-reanimated", `export const Easing = { bezier: () => (t) => t };`],
-    [
-      "zustand",
-      `
-        function createImpl(initializer) {
-          let state;
-          const listeners = new Set();
-          const getState = () => state;
-          const setState = (partial, replace) => {
-            const next = typeof partial === "function" ? partial(state) : partial;
-            if (next === state) return;
-            const prev = state;
-            state = replace ? next : Object.assign({}, state, next);
-            for (const l of listeners) l(state, prev);
-          };
-          const subscribe = (l) => { listeners.add(l); return () => listeners.delete(l); };
-          const api = { getState, setState, subscribe };
-          state = initializer(setState, getState, api);
-          const useStore = (selector) => (typeof selector === "function" ? selector(state) : state);
-          Object.assign(useStore, api);
-          return useStore;
-        }
-        export function create(initializer) {
-          return typeof initializer === "function" ? createImpl(initializer) : createImpl;
-        }
-      `,
-    ],
-    [
-      "zustand/middleware",
-      `
-        export function createJSONStorage(getStorage) {
-          return {
-            getItem: async (n) => { const r = await getStorage().getItem(n); return r ? JSON.parse(r) : null; },
-            setItem: async (n, v) => { await getStorage().setItem(n, JSON.stringify(v)); },
-            removeItem: async (n) => { await getStorage().removeItem(n); },
-          };
-        }
-        export function persist(initializer) { return (set, get, api) => initializer(set, get, api); }
-      `,
-    ],
-  ]);
+      };
+    `,
+    "react-native": `
+      import { createElement } from "react";
+      const makeHost = (tag) => function Host(props) { return createElement(tag, props, props?.children); };
+      export const View = makeHost("View");
+      export const ScrollView = makeHost("ScrollView");
+      export const Pressable = makeHost("Pressable");
+      export const RefreshControl = makeHost("RefreshControl");
+      export const TextInput = makeHost("TextInput");
+      export const Image = makeHost("Image");
+      export const ActivityIndicator = makeHost("ActivityIndicator");
+      export function FlatList(props) {
+        const header = typeof props.ListHeaderComponent === "function" ? props.ListHeaderComponent() : props.ListHeaderComponent;
+        const rows = Array.isArray(props.data) && typeof props.renderItem === "function"
+          ? props.data.map((item, index) => props.renderItem({ item, index, separators: {} }))
+          : [];
+        return createElement("FlatList", props, [header, ...rows]);
+      }
+      export const Animated = {
+        View: makeHost("AnimatedView"),
+        Text: makeHost("AnimatedText"),
+        Value: class { constructor(v) { this._v = v; } interpolate() { return 0; } setValue(v) { this._v = v; } },
+        timing: () => ({ start(cb) { cb?.({ finished: true }); }, stop() {} }),
+        loop: () => ({ start() {}, stop() {} }),
+        sequence: () => ({ start() {}, stop() {} }),
+        parallel: () => ({ start() {}, stop() {} }),
+        spring: () => ({ start() {}, stop() {} }),
+      };
+      export const Easing = { inOut: (x) => x, ease: (t) => t, linear: (t) => t, bezier: () => (t) => t };
+      export const Keyboard = { dismiss() {}, addListener() { return { remove() {} }; } };
+      export const Platform = { OS: "ios", Version: 18, select: (m) => m.ios ?? m.default, constants: {} };
+      export const AppState = { currentState: "active", addEventListener() { return { remove() {} }; } };
+      export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
+      export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s, flatten: (s) => s };
+      export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
+      export function useWindowDimensions() { return { width: 390, height: 844, scale: 3, fontScale: 1 }; }
+      export const Linking = { openURL: async () => true, canOpenURL: async () => true };
+      export const PermissionsAndroid = { PERMISSIONS: { RECORD_AUDIO: "RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, request: async () => "granted" };
+    `,
+    "react-native-paper": `
+      import { createElement } from "react";
+      export function Text(props) { return createElement("Text", props, props?.children); }
+    `,
+    "react-native-safe-area-context": `
+      export function useSafeAreaInsets() { return { top: 47, bottom: 34, left: 0, right: 0 }; }
+    `,
+    "@expo/vector-icons": `
+      import { createElement } from "react";
+      export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }
+    `,
+    "expo-clipboard": `export async function setStringAsync() {} export async function getStringAsync() { return ""; }`,
+    "expo-haptics": `export async function selectionAsync() {} export async function impactAsync() {}`,
+    "expo-linking": `export function openURL() { return Promise.resolve(true); } export function addEventListener() { return { remove() {} }; } export async function getInitialURL() { return null; }`,
+    "expo-constants": `export default { expoConfig: { version: "0.3.46-beta.2" }, nativeAppVersion: "0.3.46-beta.2" };`,
+    "expo-secure-store": `export async function getItemAsync() { return "mobile-multimodal-token"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
+    "expo-crypto": `export async function getRandomBytesAsync(n) { return new Uint8Array(n); } export async function digestStringAsync() { return "0".repeat(64); } export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };`,
+    expo: `export function requireOptionalNativeModule() { return null; } export function requireNativeView() { return null; }`,
+    "expo-router": `
+      export const router = { push() {}, replace() {}, back() {}, canGoBack() { return false; } };
+      export function useFocusEffect() {}
+      export function useIsFocused() { return true; }
+      export function useLocalSearchParams() { return {}; }
+    `,
+    "react-native-reanimated": `
+      import { createElement } from "react";
+      export const FadeIn = { duration: () => ({}) };
+      export const Easing = { bezier: () => (t) => t };
+      export default { View: (props) => createElement("ReanimatedView", props, props?.children) };
+    `,
+    "../../components/ui": `
+      import { createElement } from "react";
+      export function Card(props) { return createElement("Card", props, props?.children); }
+      export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); }
+      export function IconTile(props) { return createElement("IconTile", props); }
+      export function PageBackground(props) { return createElement("PageBackground", props, props?.children); }
+      export function PocketToast(props) { return props?.visible ? createElement("PocketToast", props, props?.message) : null; }
+      export function SendPill(props) { return createElement("SendPill", props); }
+    `,
+    "../../components/MobileLightboxModal": `
+      import { createElement } from "react";
+      export function MobileLightboxModal(props) { return createElement("MobileLightboxModal", props); }
+    `,
+    "../../components/icons": `
+      import { createElement } from "react";
+      export function CuteIcon(props) { return createElement("CuteIcon", props); }
+    `,
+    "../../components/MobileLivingCompanion": `
+      import { createElement } from "react";
+      export function CompanionPickerSheet() { return null; }
+      export function MobileLivingCompanion(props) { return createElement("MobileLivingCompanion", props); }
+    `,
+    "../../components/MobileCalendarTab": `
+      import { createElement } from "react";
+      export function MobileCalendarTab(props) { return createElement("MobileCalendarTab", props); }
+    `,
+    "../../components/MobileTeaHouseView": `
+      import { createElement } from "react";
+      export function MobileTeaHouseView(props) { return createElement("MobileTeaHouseView", props); }
+    `,
+    "../../components/agents": `export function openAgent() {}`,
+    "../../components/chat": `export function mdStyles() { return {}; }`,
+    "../../components/md": `
+      import { createElement } from "react";
+      export function Md(props) { return createElement("Md", props, props?.children); }
+    `,
+    "../../components/MobileTextSelectModal": `export function MobileTextSelectModal() { return null; }`,
+    "../../components/CallScreen": `export function CallBar() { return null; } export function CallScreen() { return null; }`,
+    "../../components/notice": `
+      import { createElement } from "react";
+      export function AgentLink(props) { return createElement("AgentLink", props); }
+      export function MobileInlineExtras(props) { return createElement("MobileInlineExtras", props); }
+      export function NoticeBubble(props) { return createElement("NoticeBubble", props); }
+      export function NoticeIcon(props) { return createElement("NoticeIcon", props); }
+      export function noticeLook() { return { bg: "#fff", border: "#eee", fg: "#111" }; }
+    `,
+    "../../components/reminders": `export function RemindersSheet() { return null; }`,
+    "../../components/PocketKeyboardAvoidingView": `
+      import { createElement } from "react";
+      export function PocketKeyboardAvoidingView(props) { return createElement("PocketKeyboardAvoidingView", props, props?.children); }
+    `,
+    "../../components/pocket": `
+      import { createElement } from "react";
+      export function PocketButton(props) { return createElement("PocketButton", props, props?.children); }
+    `,
+    "../../lib/voice": `
+      export function dismissCallMessage() {}
+      export async function startCall() {}
+      export function useVoice(sel) {
+        const s = { phase: "idle", error: null, message: null, transcript: "", reply: "" };
+        return sel ? sel(s) : s;
+      }
+    `,
+    "../../lib/teaHouse": `
+      export function useTeaHouse(sel) {
+        const s = { totalUnread: 0, enabled: false };
+        return sel ? sel(s) : s;
+      }
+    `,
+    "../../lib/relay": `export async function pingNow() {}`,
+    "../../lib/attach": `export function canPickImages() { return true; } export async function pickImages() { return []; }`,
+    "../../lib/useKeyboardState": `
+      export function bumpKeyboardShowSeq() {}
+      export function useKeyboardState() { return { visible: false, height: 0, showSeq: 0 }; }
+    `,
+    "../../theme/theme": `
+      import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}";
+      export function usePalette() { return makePalette(globalThis.${HOST_KEY}.isDark()); }
+    `,
+  },
+});
 
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === "@herdr-pocket/protocol") {
-        return { url: protoUrl, shortCircuit: true };
-      }
-      if (specifier.endsWith("modules/pocket-native")) {
-        return { url: "virtual-mm:pocket-native", shortCircuit: true };
-      }
-      if (virtualModules.has(specifier)) {
-        return { url: `virtual-mm:${specifier}`, shortCircuit: true };
-      }
-      if (context.parentURL && (specifier.startsWith("./") || specifier.startsWith("../"))) {
-        for (const suffix of [".ts", ".tsx", "/index.ts", "/index.tsx"]) {
-          const candidate = new URL(specifier + suffix, context.parentURL);
-          if (existsSync(fileURLToPath(candidate))) {
-            return { url: candidate.href, shortCircuit: true };
-          }
-        }
-      }
-      return nextResolve(specifier, context);
-    },
-    load(url, context, nextLoad) {
-      if (url === "virtual-mm:pocket-native") {
-        return { format: "module", source: "export const PocketNative = null; export default null;", shortCircuit: true };
-      }
-      if (url.startsWith("virtual-mm:")) {
-        const modName = url.slice("virtual-mm:".length);
-        return { format: "module", source: virtualModules.get(modName) ?? "export default {};", shortCircuit: true };
-      }
-      return nextLoad(url, context);
-    },
-  });
+const mod = await import("../src/lib/assistantAttachments.ts");
+const { useSettings } = await import("../src/lib/store.ts");
+const assistantMod = await import("../src/lib/assistant.ts");
+const { default: AssistantScreen } = await import("../src/app/(tabs)/index.tsx");
+
+async function settleMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
 }
 
 describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
   test("assistantAttachments enforces count/byte limits, aligns magic-byte MIME, sanitizes filenames, and authenticates downloads", async () => {
-    await ensureShims();
-    const mod = await import("../src/lib/assistantAttachments.ts");
-
     const pngB64 = toB64(VALID_PNG_BYTES);
     const jpegB64 = toB64(VALID_JPEG_BYTES);
     assert.equal(mod.sniffMobileRasterMimeFromBase64(pngB64), "image/png");
@@ -312,7 +370,7 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
       assert.equal(crossOriginRes, null);
       assert.equal(fetchCalls, callsBeforeCrossOrigin, "Cross-origin attachment URL must NEVER invoke fetch");
 
-      // P1-5: Native FileReader.readAsDataURL(res.blob()) is preferred when available (avoids arrayBuffer JS re-encode)
+      // P1-5: Native FileReader.readAsDataURL(res.blob()) is preferred when available
       const g = globalThis as unknown as { FileReader?: unknown };
       const origFileReader = g.FileReader;
       let fileReaderCalls = 0;
@@ -353,7 +411,7 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
 
       // P1-5: Strict 24 MiB byte-bounded LRU evicts older heavy entries so mobile JS heap stays bounded
       mod.clearMobileAssistantAttachmentCache();
-      const heavyChunk = new Uint8Array(6 * 1024 * 1024); // ~8 MiB base64 each -> 4 entries = ~32 MiB > 24 MiB cap
+      const heavyChunk = new Uint8Array(6 * 1024 * 1024);
       heavyChunk.set(VALID_PNG_BYTES, 0);
       globalThis.fetch = (async () =>
         new Response(heavyChunk, { status: 200, headers: { "content-type": "image/png" } })) as typeof fetch;
@@ -393,10 +451,6 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
   });
 
   test("sendToAssistant supports pure-image send, reconciles by attachmentCount without duplicates, and preserves mock mode parity", async () => {
-    await ensureShims();
-    const { useSettings } = await import("../src/lib/store.ts");
-    const assistantMod = await import("../src/lib/assistant.ts");
-
     const pngB64 = toB64(VALID_PNG_BYTES);
     const postedBodies: Array<Record<string, unknown>> = [];
     const origFetch = globalThis.fetch;
@@ -458,53 +512,167 @@ describe("P0 Mobile Personal Assistant Multimodal Attachments", () => {
       assert.equal(mockUser?.attachments?.length, 1);
 
       // P1-5: resetAssistantThreadFences clears cached mobile attachment URIs
-      const attMod = await import("../src/lib/assistantAttachments.ts");
       globalThis.fetch = (async () =>
         new Response(VALID_PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } })) as typeof fetch;
-      await attMod.loadMobileAssistantAttachmentUri(
+      await mod.loadMobileAssistantAttachmentUri(
         { id: "att_reset_check", kind: "image", name: "r.png", mime: "image/png", size: VALID_PNG_BYTES.length, url: "/v1/assistant/attachments/att_reset_check" },
         "https://pocket.example.com",
         "tok",
       );
-      assert.ok(attMod.getMobileAssistantAttachmentCacheStats().count >= 1);
+      assert.ok(mod.getMobileAssistantAttachmentCacheStats().count >= 1);
       assistantMod.resetAssistantThreadFences("server-switch");
-      assert.deepEqual(attMod.getMobileAssistantAttachmentCacheStats(), { count: 0, bytes: 0 });
+      assert.deepEqual(mod.getMobileAssistantAttachmentCacheStats(), { count: 0, bytes: 0 });
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 
-  test("(tabs)/index.tsx wires mobile assistant image picker, thumbnail strip, failure/retry state (no resolvedMap loop), & MobileLightboxModal error/loading state", async () => {
-    const fsSpec = "node:fs";
-    const pathSpec = "node:path";
-    const urlSpec = "node:url";
-    const fs = (await import(fsSpec)) as { readFileSync: (p: string, enc: "utf8") => string };
-    const path = (await import(pathSpec)) as { dirname: (p: string) => string; join: (...s: string[]) => string; resolve: (...s: string[]) => string };
-    const { fileURLToPath } = (await import(urlSpec)) as { fileURLToPath: (u: string | URL) => string };
-    const indexPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/app/(tabs)/index.tsx");
-    const src = fs.readFileSync(indexPath, "utf8");
+  test("real rendered <AssistantScreen /> mounts image picker, staged pure-image composer strip, bounded fetch failure/retry (0 resolvedMap loop), and MobileLightboxModal props", async () => {
+    const pngB64 = toB64(VALID_PNG_BYTES);
+    const origFetch = globalThis.fetch;
+    let shouldFail = true;
+    let attachmentFetchCount = 0;
 
-    assert.match(src, /import \{ MobileLightboxModal/);
-    assert.match(src, /MobileAssistantBubbleImages/);
-    assert.match(src, /buildMobileAssistantImageSubmission/);
-    assert.match(src, /icon="image"/);
-    assert.match(src, /!value\.trim\(\) && pictures\.length === 0/);
-    assert.equal(src.includes("仅本地预览/文件名参考"), false);
-    assert.equal(src.includes("未上传图片像素"), false);
+    try {
+      mod.clearMobileAssistantAttachmentCache();
+      host.reset();
+      host.setDark(false);
 
-    // P1-4: MobileAssistantBubbleImages must track failedIds + retryNonce without depending on resolvedMap in fetch useEffect
-    const bubbleImagesStart = src.indexOf("const MobileAssistantBubbleImages = memo(");
-    const bubbleImagesEnd = src.indexOf("const Bubble = memo(", bubbleImagesStart);
-    assert.ok(bubbleImagesStart > 0 && bubbleImagesEnd > bubbleImagesStart);
-    const bubbleImagesSrc = src.slice(bubbleImagesStart, bubbleImagesEnd);
-    assert.match(bubbleImagesSrc, /const \[failedIds, setFailedIds\]/);
-    assert.match(bubbleImagesSrc, /const \[retryNonce, setRetryNonce\]/);
-    assert.match(bubbleImagesSrc, /\}, \[imageAtts, retryNonce, server\]\);/);
-    assert.equal(bubbleImagesSrc.includes("[imageAtts, resolvedMap, server]"), false, "resolvedMap MUST NOT be in fetch useEffect deps");
-    assert.match(bubbleImagesSrc, /image-broken-variant/);
-    assert.match(bubbleImagesSrc, /点击重试/);
-    assert.match(bubbleImagesSrc, /onError=\{\(\) => \{/);
-    assert.match(bubbleImagesSrc, /loadingItem=\{/);
-    assert.match(bubbleImagesSrc, /errorText=\{/);
+      useSettings.setState({ server: "https://pocket.example.com", deviceId: "mobile-render-mm", textScale: 1 });
+      assistantMod.useAssistantDraft.setState({
+        draft: "",
+        pictures: [
+          {
+            id: "staged-1",
+            name: "staged.jpg",
+            mime: "image/jpeg",
+            data: toB64(VALID_JPEG_BYTES),
+            bytes: VALID_JPEG_BYTES.length,
+            width: 1,
+            height: 1,
+          },
+        ],
+      });
+      assistantMod.useAssistant.setState({
+        items: [
+          {
+            id: "u-render-img-1",
+            ts: Date.now(),
+            role: "user",
+            text: "",
+            via: "text",
+            attachments: [
+              {
+                id: "att_render_retry_1",
+                kind: "image",
+                name: "retry-demo.png",
+                mime: "image/png",
+                size: VALID_PNG_BYTES.length,
+                url: "/v1/assistant/attachments/att_render_retry_1",
+              },
+            ],
+          },
+        ],
+        reminders: [],
+        busy: false,
+        busyLabel: null,
+        ready: true,
+        loaded: true,
+        error: null,
+        teaHouseEnabled: false,
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const urlStr = String(input);
+        if (urlStr.includes("/v1/assistant/attachments/att_render_retry_1")) {
+          attachmentFetchCount += 1;
+          if (shouldFail) {
+            return new Response("upstream error", { status: 500 });
+          }
+          return new Response(VALID_PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        return new Response(JSON.stringify({ items: [], busy: false, ready: true, voice: false, reminders: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      // 1. Initial render: composer shows image picker + staged thumbnail strip + enabled pure-image SendPill + 0 degraded copy
+      const tree1 = host.render(AssistantScreen);
+      const text1 = collectText(tree1);
+      assert.equal(text1.includes("仅本地预览/文件名参考"), false);
+      assert.equal(text1.includes("未上传图片像素"), false);
+
+      const imagePickerBtn = findNodes(tree1, (n) => n.tag === "IconTile" && n.props.icon === "image")[0];
+      assert.ok(imagePickerBtn, "Composer must render icon='image' picker tile");
+      const stagedThumb = findNodes(tree1, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "预览要发送的第 1 张图片")[0];
+      assert.ok(stagedThumb, "Composer must render staged thumbnail strip for queued images");
+      const sendPill = findNodes(tree1, (n) => n.tag === "SendPill")[0];
+      assert.ok(sendPill, "Composer must render SendPill when pictures are staged with empty draft");
+      assert.equal(sendPill.props.disabled, false, "Pure-image send (empty text + 1 staged image) must keep SendPill enabled");
+
+      // 2. Flush real useEffect -> HTTP 500 failure -> MUST fetch strictly ONCE (zero resolvedMap infinite loop!)
+      host.flushEffects();
+      await settleMicrotasks();
+      assert.equal(attachmentFetchCount, 1, "Failed attachment load must execute strictly 1 fetch");
+
+      const failedTree = host.render(AssistantScreen);
+      host.flushEffects();
+      await settleMicrotasks();
+      assert.equal(attachmentFetchCount, 1, "Re-render after failure must NOT re-trigger fetch loop");
+
+      const brokenIcon = findNodes(failedTree, (n) => n.tag === "MaterialCommunityIcons" && n.props.name === "image-broken-variant")[0];
+      assert.ok(brokenIcon, "Failed bubble image must render image-broken-variant fallback icon");
+      assert.ok(collectText(failedTree).includes("点击重试"), "Failed bubble image must render 点击重试 label");
+
+      // 3. Tap failed tile to trigger real retryAttachment -> now returns HTTP 200 PNG -> renders <Image /> + MobileLightboxModal props!
+      shouldFail = false;
+      const retryBtn = findNodes(failedTree, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "重新加载图片 retry-demo.png")[0];
+      assert.ok(retryBtn && typeof retryBtn.props.onPress === "function");
+      (retryBtn.props.onPress as () => void)();
+
+      host.render(AssistantScreen);
+      host.flushEffects();
+      await settleMicrotasks();
+      assert.equal(attachmentFetchCount, 2, "Pressing 点击重试 must trigger exactly 1 retry fetch");
+
+      const recoveredTree = host.render(AssistantScreen);
+      const bubbleImg = findNodes(
+        recoveredTree,
+        (n) =>
+          n.tag === "Image" &&
+          typeof (n.props.source as { uri?: string } | undefined)?.uri === "string" &&
+          (n.props.source as { uri: string }).uri === `data:image/png;base64,${pngB64}` &&
+          typeof n.props.onError === "function",
+      )[0];
+      assert.ok(bubbleImg, "Recovered bubble image must render real <Image> with data URI and onError handler");
+
+      // Press thumbnail -> opens real MobileLightboxModal with loadingItem & errorText wired
+      const openBtn = findNodes(recoveredTree, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "查看图片 retry-demo.png")[0];
+      assert.ok(openBtn && typeof openBtn.props.onPress === "function");
+      (openBtn.props.onPress as () => void)();
+
+      const lightboxTree = host.render(AssistantScreen);
+      const bubbleLightbox = findNodes(
+        lightboxTree,
+        (n) => n.tag === "MobileLightboxModal" && n.props.visible === true && "loadingItem" in n.props && "errorText" in n.props,
+      )[0];
+      assert.ok(bubbleLightbox, "Tapping bubble image must open MobileLightboxModal with loadingItem & errorText props");
+      assert.equal(bubbleLightbox.props.loadingItem, false);
+      assert.equal(bubbleLightbox.props.errorText, null);
+
+      // 4. Triggering <Image onError /> transitions cleanly back to image-broken-variant + 点击重试
+      (bubbleImg.props.onError as () => void)();
+      const afterImgErrTree = host.render(AssistantScreen);
+      assert.ok(
+        findNodes(afterImgErrTree, (n) => n.tag === "MaterialCommunityIcons" && n.props.name === "image-broken-variant").length >= 1,
+        "Image onError must transition tile to image-broken-variant fallback",
+      );
+      assert.ok(collectText(afterImgErrTree).includes("点击重试"));
+    } finally {
+      mod.clearMobileAssistantAttachmentCache();
+      assistantMod.useAssistantDraft.getState().clearDraft();
+      globalThis.fetch = origFetch;
+    }
   });
 });

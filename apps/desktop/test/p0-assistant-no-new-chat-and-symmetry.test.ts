@@ -340,21 +340,27 @@ class HeadlessCdpSession {
 }
 
 describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + topbar symmetry + real Chrome Light/Dark acceptance", () => {
-  test("source structural guard: AssistantView & PureAssistantStage contain 0 manual new-chat/clear UI while lib/assistant.ts preserves clearAssistantThread", () => {
-    const viewSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
-    const stageSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/components/PureAssistantStage.tsx"), "utf8");
-    const libSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/assistant.ts"), "utf8");
+  test("runtime maintenance contract: lib/assistant.ts exports working clearAssistantThread() and resets assistantStore cleanly in demo mode", async () => {
+    const { assistantStore, clearAssistantThread } = await import("../src/lib/assistant.ts");
+    const { settingsStore } = await import("../src/lib/store.ts");
+    const { DEMO_URL } = await import("../src/lib/mock.ts");
 
-    assert.equal(viewSrc.includes("开始新对话"), false, "AssistantView must not contain 开始新对话 UI copy");
-    assert.equal(viewSrc.includes("清空对话"), false, "AssistantView must not contain 清空对话 UI copy");
-    assert.equal(viewSrc.includes("confirmClear"), false, "AssistantView must not keep confirmClear modal state");
-    assert.equal(viewSrc.includes("Trash2"), false, "AssistantView must not render Trash2 clear button");
+    assert.equal(typeof clearAssistantThread, "function", "Underlying clearAssistantThread helper must remain exported for protocol/race protection");
 
-    assert.equal(stageSrc.includes("开始新对话"), false, "PureAssistantStage must not contain 开始新对话 UI copy");
-    assert.equal(stageSrc.includes("清空对话"), false, "PureAssistantStage must not contain 清空对话 menu item or modal");
-    assert.equal(stageSrc.includes("confirmClear"), false, "PureAssistantStage must not keep confirmClear modal state");
-
-    assert.match(libSrc, /export async function clearAssistantThread\b/, "Underlying clearAssistantThread helper must remain intact for protocol/race protection");
+    const prevServer = settingsStore.get().server;
+    const prevItems = assistantStore.get().items;
+    try {
+      settingsStore.set({ ...settingsStore.get(), server: DEMO_URL });
+      assistantStore.set({
+        ...assistantStore.get(),
+        items: [{ id: "u-t6-clear", ts: Date.now(), role: "user", text: "测试清空维护回调", via: "text" }],
+      });
+      await clearAssistantThread();
+      assert.equal(assistantStore.get().items.length, 0, "clearAssistantThread() must clear assistantStore items at runtime");
+    } finally {
+      settingsStore.set({ ...settingsStore.get(), server: prevServer });
+      assistantStore.set({ ...assistantStore.get(), items: prevItems });
+    }
   });
 
   test("real headless Chrome: populated private assistant renders 0 new-chat/clear controls, symmetric topbar, 0 clipping & 0 occlusion across Light/Dark & Wide/Narrow", async (t) => {
