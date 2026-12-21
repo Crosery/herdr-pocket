@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { ArrowUpRight, Check, ChevronDown, ChevronRight, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, CornerDownLeft, X } from "lucide-react";
 import {
   channelDisplayLabel,
   verdictToAnchorStatus,
@@ -140,6 +140,85 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
   );
 });
 
+const InlineActionButtons = memo(function InlineActionButtons({
+  actions,
+  acking,
+  onTrigger,
+}: {
+  actions: readonly AssistantInlineAction[];
+  acking: boolean;
+  onTrigger: (act: AssistantInlineAction) => void;
+}) {
+  if (actions.length === 0) return null;
+  return (
+    <div className="asst-inline-action-row" data-testid="inline-prose-actions">
+      {actions.map((act) => {
+        const isNav = act.kind === "open_agent" || act.kind === "open_task";
+        const isConfirm = act.kind === "ack" || act.kind === "confirm_action";
+        const isReply = act.kind === "reply_channel";
+        return (
+          <button
+            key={act.id}
+            type="button"
+            disabled={act.kind === "ack" && acking}
+            className={`asst-inline-action-btn${act.primary ? " is-primary" : ""}`}
+            data-testid={`inline-action-${act.kind}`}
+            onClick={() => onTrigger(act)}
+          >
+            {isConfirm ? <Check size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+            {isReply ? <CornerDownLeft size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+            <span>{act.label}</span>
+            {isNav ? <ArrowUpRight size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+});
+
+const InlineDetailCard = memo(function InlineDetailCard({
+  rows,
+  fallbackStatus,
+  onOpenAgent,
+  onOpenTask,
+}: {
+  rows: readonly AssistantCollapsibleDetail[];
+  fallbackStatus: AssistantInlineAnchor["status"];
+  onOpenAgent: (key: string) => void;
+  onOpenTask: (taskId?: string) => void;
+}) {
+  return (
+    <div className="asst-inline-peek-list" data-testid="inline-prose-detail-list">
+      {rows.map((row) => {
+        const clickable =
+          (row.targetKind === "agent" && Boolean(row.targetId)) || row.targetKind === "task";
+        return (
+          <div key={row.id} className="asst-inline-peek-row">
+            <span className={`asst-inline-dot is-${row.status ?? fallbackStatus}`} aria-hidden="true" />
+            <div className="asst-inline-peek-row-text">
+              <span className="asst-inline-peek-row-label">{row.label}</span>
+              <span className="asst-inline-peek-row-summary">{row.summary}</span>
+            </div>
+            {clickable ? (
+              <button
+                type="button"
+                className="asst-inline-row-jump"
+                onClick={() => {
+                  if (row.targetKind === "agent" && row.targetId) onOpenAgent(row.targetId);
+                  else if (row.targetKind === "task") onOpenTask(row.targetId);
+                }}
+              >
+                <span>直达</span>
+                <ArrowUpRight size={11} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 export const AssistantInlineExtras = memo(function AssistantInlineExtras({
   anchors,
   collapsibleDetails,
@@ -268,67 +347,37 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         </div>
       ) : null}
 
-      {hasDetails ? (
-        <div className="asst-inline-fold-wrap">
-          <button
-            type="button"
-            className="asst-inline-fold-btn"
-            data-testid="inline-prose-fold-toggle"
-            aria-expanded={detailsOpen}
-            onClick={() => setDetailsOpen((v) => !v)}
-          >
-            {detailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleDetails!.length} 项）`}</span>
-          </button>
-          {detailsOpen ? (
-            <div className="asst-inline-peek-list" data-testid="inline-prose-detail-list">
-              {collapsibleDetails!.map((row) => {
-                const clickable =
-                  (row.targetKind === "agent" && Boolean(row.targetId)) || row.targetKind === "task";
-                return (
-                  <div key={row.id} className="asst-inline-peek-row">
-                    <span className={`asst-inline-dot is-${row.status ?? "info"}`} aria-hidden="true" />
-                    <div className="asst-inline-peek-row-text">
-                      <span className="asst-inline-peek-row-label">{row.label}</span>
-                      <span className="asst-inline-peek-row-summary">{row.summary}</span>
-                    </div>
-                    {clickable ? (
-                      <button
-                        type="button"
-                        className="asst-inline-row-jump"
-                        onClick={() => {
-                          if (row.targetKind === "agent" && row.targetId) onOpenAgent(row.targetId);
-                          else if (row.targetKind === "task") onOpenTask(row.targetId);
-                        }}
-                      >
-                        <span>直达</span>
-                        <ArrowUpRight size={11} />
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+      {hasDetails || visibleActions.length > 0 ? (
+        <div className="asst-inline-controls-bar" data-testid="inline-prose-controls-bar">
+          {hasDetails ? (
+            <button
+              type="button"
+              className={`asst-inline-fold-btn${detailsOpen ? " is-open" : ""}`}
+              data-testid="inline-prose-fold-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((v) => !v)}
+            >
+              <ChevronRight size={12} className="asst-inline-fold-chevron" aria-hidden="true" />
+              <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleDetails!.length} 项）`}</span>
+            </button>
           ) : null}
+          <InlineActionButtons
+            actions={visibleActions}
+            acking={acking}
+            onTrigger={(act) => {
+              void handleAction(act);
+            }}
+          />
         </div>
       ) : null}
 
-      {visibleActions.length > 0 ? (
-        <div className="asst-inline-action-row" data-testid="inline-prose-actions">
-          {visibleActions.map((act) => (
-            <button
-              key={act.id}
-              type="button"
-              disabled={act.kind === "ack" && acking}
-              className={`asst-inline-action-btn${act.primary ? " is-primary" : ""}`}
-              data-testid={`inline-action-${act.kind}`}
-              onClick={() => void handleAction(act)}
-            >
-              {act.kind === "ack" ? <Check size={12} /> : null}
-              <span>{act.label}</span>
-            </button>
-          ))}
-        </div>
+      {detailsOpen && hasDetails ? (
+        <InlineDetailCard
+          rows={collapsibleDetails!}
+          fallbackStatus="info"
+          onOpenAgent={onOpenAgent}
+          onOpenTask={onOpenTask}
+        />
       ) : null}
 
       {ackError ? (
@@ -340,7 +389,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
       {acknowledged ? (
         <div className="asst-inline-meta">
           <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
-            <Check size={11} />
+            <Check size={10} aria-hidden="true" />
             <span>已收到，后续提醒已停止</span>
           </span>
         </div>
@@ -581,18 +630,6 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
               ))}
             </>
           ) : null}
-          {collapsibleRows.length > 0 ? (
-            <button
-              type="button"
-              className="asst-inline-fold-btn"
-              data-testid="inline-prose-fold-toggle"
-              aria-expanded={detailsOpen}
-              onClick={() => setDetailsOpen((v) => !v)}
-            >
-              {detailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleRows.length} 项）`}</span>
-            </button>
-          ) : null}
         </div>
 
         {peekAnchor ? (
@@ -612,53 +649,37 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
           </div>
         ) : null}
 
-        {detailsOpen && collapsibleRows.length > 0 ? (
-          <div className="asst-inline-peek-list" data-testid="inline-prose-detail-list">
-            {collapsibleRows.map((row) => {
-              const clickable =
-                (row.targetKind === "agent" && Boolean(row.targetId)) || row.targetKind === "task";
-              return (
-                <div key={row.id} className="asst-inline-peek-row">
-                  <span className={`asst-inline-dot is-${row.status ?? leadStatus}`} aria-hidden="true" />
-                  <div className="asst-inline-peek-row-text">
-                    <span className="asst-inline-peek-row-label">{row.label}</span>
-                    <span className="asst-inline-peek-row-summary">{row.summary}</span>
-                  </div>
-                  {clickable ? (
-                    <button
-                      type="button"
-                      className="asst-inline-row-jump"
-                      onClick={() => {
-                        if (row.targetKind === "agent" && row.targetId) onOpenAgent(row.targetId);
-                        else if (row.targetKind === "task") onOpenTask(row.targetId);
-                      }}
-                    >
-                      <span>直达</span>
-                      <ArrowUpRight size={11} />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
+        {collapsibleRows.length > 0 || humanActions.length > 0 ? (
+          <div className="asst-inline-controls-bar" data-testid="inline-prose-controls-bar">
+            {collapsibleRows.length > 0 ? (
+              <button
+                type="button"
+                className={`asst-inline-fold-btn${detailsOpen ? " is-open" : ""}`}
+                data-testid="inline-prose-fold-toggle"
+                aria-expanded={detailsOpen}
+                onClick={() => setDetailsOpen((v) => !v)}
+              >
+                <ChevronRight size={12} className="asst-inline-fold-chevron" aria-hidden="true" />
+                <span>{detailsOpen ? "收起明细" : `展开明细（${collapsibleRows.length} 项）`}</span>
+              </button>
+            ) : null}
+            <InlineActionButtons
+              actions={humanActions}
+              acking={acking}
+              onTrigger={(act) => {
+                void handleAction(act);
+              }}
+            />
           </div>
         ) : null}
 
-        {humanActions.length > 0 ? (
-          <div className="asst-inline-action-row" data-testid="inline-prose-actions">
-            {humanActions.map((act) => (
-              <button
-                key={act.id}
-                type="button"
-                disabled={act.kind === "ack" && acking}
-                className={`asst-inline-action-btn${act.primary ? " is-primary" : ""}`}
-                data-testid={`inline-action-${act.kind}`}
-                onClick={() => void handleAction(act)}
-              >
-                {act.kind === "ack" ? <Check size={12} /> : null}
-                <span>{act.label}</span>
-              </button>
-            ))}
-          </div>
+        {detailsOpen && collapsibleRows.length > 0 ? (
+          <InlineDetailCard
+            rows={collapsibleRows}
+            fallbackStatus={leadStatus}
+            onOpenAgent={onOpenAgent}
+            onOpenTask={onOpenTask}
+          />
         ) : null}
 
         {ackError ? (
@@ -669,10 +690,15 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
 
         <div className="asst-inline-meta">
           <span className="num">{fmtInlineClock(notice.ts)}</span>
-          {deliveredSummary ? <span className="truncate">{deliveredSummary}</span> : null}
+          {deliveredSummary ? (
+            <>
+              <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
+              <span className="truncate">{deliveredSummary}</span>
+            </>
+          ) : null}
           {notice.acknowledged ? (
             <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
-              <Check size={11} />
+              <Check size={10} aria-hidden="true" />
               <span>已收到，后续提醒已停止</span>
             </span>
           ) : null}
