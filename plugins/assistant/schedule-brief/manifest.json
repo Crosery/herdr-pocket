@@ -1,0 +1,38 @@
+{
+  "sdkVersion": 1,
+  "id": "schedule-brief",
+  "scope": "assistant",
+  "category": "automation",
+  "name": "Schedule Brief",
+  "nameZh": "晨晚报汇总编排",
+  "version": "1.0.0",
+  "summary": "Compose structured morning, evening, or weekly digests combining tasks and RSS feeds.",
+  "summaryZh": "按晨报、晚报或周报版式聚合待办任务与热点资讯，可自动联动 RSS 雷达",
+  "icon": "calendar-clock",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "briefStyle",
+      "label": "汇总风格",
+      "type": "select",
+      "defaultValue": "compact",
+      "options": [
+        { "value": "compact", "label": "精简速览" },
+        { "value": "detailed", "label": "详细分栏" }
+      ]
+    },
+    {
+      "key": "includeRss",
+      "label": "自动汇总订阅源",
+      "type": "boolean",
+      "defaultValue": true
+    },
+    {
+      "key": "defaultFeedUrl",
+      "label": "默认资讯源地址",
+      "type": "url",
+      "placeholder": "https://feeds.example.com/daily.xml"
+    }
+  ],
+  "tools": ["brief_compose_digest"]
+}

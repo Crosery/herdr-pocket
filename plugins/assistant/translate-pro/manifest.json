@@ -1,0 +1,28 @@
+{
+  "sdkVersion": 1,
+  "id": "translate-pro",
+  "scope": "assistant",
+  "category": "productivity",
+  "name": "Translate Pro",
+  "nameZh": "多语境精准翻译",
+  "version": "1.0.0",
+  "summary": "Prepare domain-aware translation briefs with locked glossaries and verify term consistency.",
+  "summaryZh": "构建带术语锁定的多语境翻译说明，自动校验占位符、数字与专有名词一致性",
+  "icon": "languages",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "defaultTone",
+      "label": "默认语气",
+      "type": "select",
+      "defaultValue": "natural",
+      "options": [
+        { "value": "natural", "label": "自然地道" },
+        { "value": "formal", "label": "正式商务" },
+        { "value": "technical", "label": "技术严谨" },
+        { "value": "casual", "label": "轻松口语" }
+      ]
+    }
+  ],
+  "tools": ["translate_prepare_brief", "translate_glossary_check"]
+}

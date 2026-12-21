@@ -43,7 +43,22 @@ export interface ExtensionUpstreamAttribution {
 
 export interface PluginCapabilityBinding {
   pocketPluginId?: "ai-browser" | "computer-use";
-  assistantPluginId?: "herdr" | "uniflo" | "browser" | "workspace" | "webfetch" | "webhooks";
+  assistantPluginId?:
+    | "herdr"
+    | "uniflo"
+    | "browser"
+    | "workspace"
+    | "webfetch"
+    | "webhooks"
+    | "image-gen"
+    | "video-gen"
+    | "sticker-studio"
+    | "audio-tts"
+    | "diagram-craft"
+    | "doc-digest"
+    | "translate-pro"
+    | "rss-radar"
+    | "schedule-brief";
   cli?: string;
   tools?: string[];
 }
@@ -211,7 +226,23 @@ const ICONS = new Set<PluginIconName>([
 ]);
 const PLATFORMS = new Set<PluginPlatform>(["desktop", "h5", "mobile"]);
 const POCKET_PLUGIN_IDS_ALLOWED = new Set(["ai-browser", "computer-use"]);
-const ASSISTANT_PLUGIN_IDS = new Set(["herdr", "uniflo", "browser", "workspace", "webfetch", "webhooks"]);
+const ASSISTANT_PLUGIN_IDS = new Set([
+  "herdr",
+  "uniflo",
+  "browser",
+  "workspace",
+  "webfetch",
+  "webhooks",
+  "image-gen",
+  "video-gen",
+  "sticker-studio",
+  "audio-tts",
+  "diagram-craft",
+  "doc-digest",
+  "translate-pro",
+  "rss-radar",
+  "schedule-brief",
+]);
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isStr = (v: unknown, min: number, max: number): v is string => typeof v === "string" && v.length >= min && v.length <= max;

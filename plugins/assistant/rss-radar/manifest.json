@@ -1,0 +1,29 @@
+{
+  "sdkVersion": 1,
+  "id": "rss-radar",
+  "scope": "assistant",
+  "category": "research",
+  "name": "RSS Radar",
+  "nameZh": "RSS 热点雷达",
+  "version": "1.0.0",
+  "summary": "Fetch RSS/Atom feeds with SSRF protection and aggregate topic digests.",
+  "summaryZh": "安全拉取公开 RSS/Atom 订阅源并按主题去重聚合，内置内网地址拦截",
+  "icon": "rss",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "defaultFeeds",
+      "label": "默认订阅地址",
+      "type": "string",
+      "placeholder": "多个地址用逗号分隔，例如 https://feeds.example.com/tech.xml"
+    },
+    {
+      "key": "maxItemsPerFeed",
+      "label": "单源拉取条数",
+      "type": "number",
+      "defaultValue": 10,
+      "placeholder": "10"
+    }
+  ],
+  "tools": ["rss_fetch_feed", "rss_digest_topics"]
+}

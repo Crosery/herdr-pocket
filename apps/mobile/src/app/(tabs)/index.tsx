@@ -49,6 +49,7 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
@@ -2977,6 +2978,13 @@ const Bubble = memo(function Bubble({
             <Md style={styles}>{displayedText}</Md>
           )}
         </View>
+      ) : null}
+      {item.attachments?.length ? (
+        <MobileAssistantMediaAttachments
+          attachments={item.attachments}
+          palette={p}
+          includeImages
+        />
       ) : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <MobileInlineExtras

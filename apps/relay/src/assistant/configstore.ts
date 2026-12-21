@@ -18,6 +18,7 @@ import {
   FEATURE_ANNOUNCEMENT_OUTCOMES,
   applyAssistantOnboardingPatch,
   getCommonAcpHarnessEntry,
+  getOfficialAssistantPluginMeta,
   isNonReasoningModelName,
   isValidFeatureAnnouncementId,
   recordFeatureAnnouncementReceipt,
@@ -34,6 +35,8 @@ import type {
   AssistantOnboardingPatch,
   AssistantOnboardingStatus,
   AssistantOnboardingStepId,
+  AssistantPluginConfigPatch,
+  AssistantPluginConfigView,
   AssistantSubAssistantConfig,
   ConfigSource,
   FeatureAnnouncementOutcome,
@@ -305,6 +308,7 @@ const CONFIG_KEY = "assistant.config";
 const PROMPTS_KEY = "assistant.prompts";
 const WEB_SEARCH_KEY = "assistant.webSearch";
 const CONNECTOR_SECRETS_KEY = "assistant.connectorSecrets";
+const PLUGIN_CONFIGS_KEY = "assistant.pluginConfigs";
 const LIFECYCLE_KEY = "assistant.lifecycle";
 const VALID_ONBOARDING_STATUSES = new Set<string>(ASSISTANT_ONBOARDING_STATUSES);
 const VALID_ONBOARDING_STEPS = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
@@ -399,6 +403,15 @@ function isValidConnectorSecretRecord(raw: unknown): raw is ConnectorSecretRecor
 }
 
 type SavedConnectorSecrets = Record<string, { sealed: Sealed; updatedAt: number; updatedBy: string }>;
+
+interface SavedPluginConfigEntry {
+  values: Record<string, string | number | boolean>;
+  secrets: Record<string, Sealed>;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+type SavedPluginConfigs = Record<string, SavedPluginConfigEntry>;
 
 interface SavedWebSearch {
   order?: WebSearchProviderId[];
@@ -1259,6 +1272,157 @@ export class ConfigStore {
       else changed = true;
     }
     if (changed) this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sealed Assistant SDK v1 Plugin Configs (secrets sealed at rest via AES-256-GCM)
+  // ---------------------------------------------------------------------------
+
+  getPluginConfigRaw(pluginId: string): {
+    values: Record<string, string | number | boolean>;
+    secrets: Record<string, string>;
+  } {
+    const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
+    const entry = saved[pluginId];
+    if (!entry) return { values: {}, secrets: {} };
+    const secrets: Record<string, string> = {};
+    for (const [k, sealed] of Object.entries(entry.secrets ?? {})) {
+      const opened = this.sealer.open(sealed);
+      if (opened) secrets[k] = opened;
+    }
+    return {
+      values: { ...(entry.values ?? {}) },
+      secrets,
+    };
+  }
+
+  getPluginConfigView(pluginId: string): AssistantPluginConfigView {
+    const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
+    const entry = saved[pluginId];
+    const meta = getOfficialAssistantPluginMeta(pluginId);
+    const values: Record<string, string | number | boolean> = {};
+    const secrets: Record<string, { set: boolean; hint: string | null }> = {};
+
+    for (const field of meta?.configFields ?? []) {
+      if (field.type === "secret") {
+        const opened = entry?.secrets?.[field.key] ? this.sealer.open(entry.secrets[field.key]) : undefined;
+        secrets[field.key] = opened
+          ? { set: true, hint: opened.length >= 4 ? opened.slice(-4) : null }
+          : { set: false, hint: null };
+      } else if (entry?.values && Object.hasOwn(entry.values, field.key)) {
+        values[field.key] = entry.values[field.key]!;
+      } else if (field.defaultValue !== undefined) {
+        values[field.key] = field.defaultValue;
+      }
+    }
+    return {
+      values,
+      secrets,
+      ...(entry?.updatedAt ? { updatedAt: entry.updatedAt } : {}),
+    };
+  }
+
+  getPluginConfigViews(): Record<string, AssistantPluginConfigView> {
+    const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
+    const out: Record<string, AssistantPluginConfigView> = {};
+    for (const pluginId of Object.keys(saved)) {
+      if (!getOfficialAssistantPluginMeta(pluginId)) continue;
+      out[pluginId] = this.getPluginConfigView(pluginId);
+    }
+    return out;
+  }
+
+  savePluginConfig(
+    pluginId: string,
+    patch: AssistantPluginConfigPatch,
+    by: string,
+  ): AssistantPluginConfigView {
+    const meta = getOfficialAssistantPluginMeta(pluginId);
+    if (!meta || !meta.isSdkPlugin) {
+      throw new ConfigError(404, "not_found", `未找到支持参数保存的插件：${pluginId}`);
+    }
+    const fields = meta.configFields ?? [];
+    const fieldByKey = new Map(fields.map((f) => [f.key, f] as const));
+    const saved = { ...(this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {}) };
+    const prev = saved[pluginId];
+    const nextValues: Record<string, string | number | boolean> = { ...(prev?.values ?? {}) };
+    const nextSecrets: Record<string, Sealed> = { ...(prev?.secrets ?? {}) };
+
+    if (patch.values && typeof patch.values === "object" && !Array.isArray(patch.values)) {
+      for (const [key, rawVal] of Object.entries(patch.values)) {
+        const field = fieldByKey.get(key);
+        if (!field || field.type === "secret") continue;
+        if (rawVal === null || rawVal === "") {
+          delete nextValues[key];
+          continue;
+        }
+        if (field.type === "url") {
+          if (typeof rawVal !== "string") {
+            throw new ConfigError(400, "bad_request", `${field.label}需要是字符串地址`);
+          }
+          const trimmed = rawVal.trim().replace(/\/+$/, "");
+          if (!urlOk(trimmed, ["http:", "https:"])) {
+            throw new ConfigError(400, "bad_request", `${field.label}必须以 http:// 或 https:// 开头`);
+          }
+          nextValues[key] = trimmed.slice(0, 400);
+        } else if (field.type === "select") {
+          const valStr = typeof rawVal === "string" ? rawVal.trim() : "";
+          const allowed = new Set((field.options ?? []).map((o) => o.value));
+          if (!allowed.has(valStr)) {
+            throw new ConfigError(400, "bad_request", `${field.label}选项无效`);
+          }
+          nextValues[key] = valStr;
+        } else if (field.type === "number") {
+          const num = typeof rawVal === "number" ? rawVal : Number(rawVal);
+          if (!Number.isFinite(num)) {
+            throw new ConfigError(400, "bad_request", `${field.label}需要是有效数字`);
+          }
+          nextValues[key] = num;
+        } else if (field.type === "boolean") {
+          if (typeof rawVal !== "boolean") {
+            throw new ConfigError(400, "bad_request", `${field.label}需要是布尔值`);
+          }
+          nextValues[key] = rawVal;
+        } else {
+          if (typeof rawVal !== "string") {
+            throw new ConfigError(400, "bad_request", `${field.label}需要是文本`);
+          }
+          nextValues[key] = rawVal.trim().slice(0, 500);
+        }
+      }
+    }
+
+    if (patch.secrets && typeof patch.secrets === "object" && !Array.isArray(patch.secrets)) {
+      for (const [key, rawSecret] of Object.entries(patch.secrets)) {
+        const field = fieldByKey.get(key);
+        if (!field || field.type !== "secret") continue;
+        if (rawSecret === null || rawSecret === "") {
+          delete nextSecrets[key];
+          continue;
+        }
+        if (typeof rawSecret !== "string") {
+          throw new ConfigError(400, "bad_request", `${field.label}需要是字符串`);
+        }
+        const trimmed = rawSecret.trim();
+        if (!trimmed) {
+          delete nextSecrets[key];
+          continue;
+        }
+        if (trimmed.length > 512 || /\s/.test(trimmed)) {
+          throw new ConfigError(400, "bad_request", `${field.label}格式无效（不能包含空格或超长）`);
+        }
+        nextSecrets[key] = this.sealer.seal(trimmed);
+      }
+    }
+
+    saved[pluginId] = {
+      values: nextValues,
+      secrets: nextSecrets,
+      updatedAt: Date.now(),
+      updatedBy: by,
+    };
+    this.store.putSetting(PLUGIN_CONFIGS_KEY, saved);
+    return this.getPluginConfigView(pluginId);
   }
 
   // ---------------------------------------------------------------------------

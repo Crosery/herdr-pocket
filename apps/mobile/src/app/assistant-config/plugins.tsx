@@ -27,6 +27,7 @@ import {
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
+import { MobileSdkPluginCenter } from "../../components/MobileSdkPluginCenter";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
@@ -39,10 +40,13 @@ import {
   filterMobileSocialPlatforms,
   formatMobileSocialLiveState,
   loadAssistant,
+  loadMobilePluginConfigs,
   pollSocialProvision,
   probeActionChainBackend,
+  saveMobilePluginConfig,
   shouldShowMobileSocialSection,
   startSocialProvision,
+  testMobilePluginConfig,
   testSocialConnector,
   updateActionChainSettings,
   updateAssistantPlugins,
@@ -214,6 +218,7 @@ export default function PluginsScreen() {
   const params = useLocalSearchParams<{ tab?: string }>();
   const mode = p.dark ? "dark" : "light";
   const plugins = useAssistant((s) => s.plugins);
+  const pluginConfigs = useAssistant((s) => s.pluginConfigs);
   const webhooks = useAssistant((s) => s.webhooks);
   const loaded = useAssistant((s) => s.loaded);
   const actionChainEnabled = useAssistant((s) => s.actionChainEnabled);
@@ -272,6 +277,7 @@ export default function PluginsScreen() {
 
   useEffect(() => {
     if (!assistantCfg) void loadConfig();
+    void loadMobilePluginConfigs().catch(() => undefined);
   }, [assistantCfg]);
 
   useEffect(() => {
@@ -1359,31 +1365,32 @@ export default function PluginsScreen() {
               </Card>
             )}
 
-            {filteredBasePlugins.length > 0 ? (
-              <>
-                <SectionHeader title="基础插件" />
-                <Card style={{ paddingVertical: space.xs }}>
-                  {filteredBasePlugins.map((item, idx) => (
-                    <View key={item.id}>
-                      {idx > 0 ? <RowDivider /> : null}
-                      <Row
-                        icon={item.icon}
-                        title={item.title}
-                        sub={item.sub}
-                        right={
-                          <Toggle
-                            value={plugins[item.id]}
-                            disabled={saving === item.id}
-                            label={item.title}
-                            onChange={(v) => void toggle(item.id, v)}
-                          />
-                        }
-                      />
-                    </View>
-                  ))}
-                </Card>
-              </>
-            ) : null}
+            <SectionHeader title="助理插件中心（15 个官方插件）" />
+            <MobileSdkPluginCenter
+              palette={p}
+              plugins={plugins}
+              pluginConfigs={pluginConfigs}
+              savingId={saving}
+              queryWords={queryWords}
+              onTogglePlugin={toggle}
+              onSavePluginConfig={saveMobilePluginConfig}
+              onTestPluginConfig={testMobilePluginConfig}
+              onToast={setToast}
+              ui={{
+                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                  <Input
+                    value={value}
+                    onChangeText={onChangeText}
+                    placeholder={placeholder}
+                    secureTextEntry={secureTextEntry}
+                    autoCapitalize="none"
+                  />
+                ),
+                renderToggle: ({ value, disabled, label, onChange }) => (
+                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                ),
+              }}
+            />
 
             {plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0 ? (
               <>

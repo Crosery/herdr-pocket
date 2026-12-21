@@ -14,7 +14,10 @@
 import { Platform } from "react-native";
 import { create } from "zustand";
 import {
+  ALL_ASSISTANT_PLUGIN_IDS,
+  SDK_ASSISTANT_PLUGIN_IDS,
   SOCIAL_QR_PLATFORMS,
+  getOfficialAssistantPluginMeta,
   isLiveAvatarId,
   normalizeAssistantViewerPlatform,
   normalizeLiveAvatarRigConfig,
@@ -32,7 +35,12 @@ import {
   type AssistantItem,
   type AssistantItemAttachment,
   type AssistantOriginChannel,
+  type AssistantPluginConfigPatch,
+  type AssistantPluginConfigView,
+  type AssistantPluginHealth,
   type AssistantPluginId,
+  type CoreAssistantPluginId,
+  type SdkAssistantPluginId,
   type AssistantSettings,
   type AssistantSourceDeviceHint,
   type AssistantState,
@@ -87,26 +95,52 @@ export {
   planMobilePresetSeedAndHeal,
 };
 
-export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
+export type MobileAssistantPluginMap = Record<CoreAssistantPluginId, boolean> &
+  Partial<Record<SdkAssistantPluginId, boolean>>;
+
+function buildMobileAssistantPluginMap(
+  core: Record<CoreAssistantPluginId, boolean>,
+  raw?: Partial<Record<AssistantPluginId, boolean>>,
+): MobileAssistantPluginMap {
+  const out: MobileAssistantPluginMap = { ...core };
+  for (const id of SDK_ASSISTANT_PLUGIN_IDS) {
+    if (raw?.[id] === true) {
+      out[id] = true;
+    } else {
+      Object.defineProperty(out, id, {
+        value: false,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+export const DEFAULT_ASSISTANT_PLUGINS: MobileAssistantPluginMap = buildMobileAssistantPluginMap({
   herdr: true,
   uniflo: true,
   browser: false,
   workspace: false,
   webfetch: false,
   webhooks: false,
-};
+});
 
 export function resolveAssistantPlugins(
   raw?: Partial<Record<AssistantPluginId, boolean>>,
-): Record<AssistantPluginId, boolean> {
-  return {
-    herdr: raw?.herdr !== false,
-    uniflo: raw?.uniflo !== false,
-    browser: raw?.browser === true,
-    workspace: raw?.workspace === true,
-    webfetch: raw?.webfetch === true,
-    webhooks: raw?.webhooks === true,
-  };
+): MobileAssistantPluginMap {
+  return buildMobileAssistantPluginMap(
+    {
+      herdr: raw?.herdr !== false,
+      uniflo: raw?.uniflo !== false,
+      browser: raw?.browser === true,
+      workspace: raw?.workspace === true,
+      webfetch: raw?.webfetch === true,
+      webhooks: raw?.webhooks === true,
+    },
+    raw,
+  );
 }
 
 interface AssistantStore {
@@ -119,7 +153,8 @@ interface AssistantStore {
   reminders: Reminder[];
   /** "always": the assistant asks before acting in typed chats. Unknown (older relay): null. Calls never wait. */
   confirm: AssistantConfirm | null;
-  plugins: Record<AssistantPluginId, boolean>;
+  plugins: MobileAssistantPluginMap;
+  pluginConfigs: Record<string, AssistantPluginConfigView>;
   webhooks: AssistantWebhookTool[];
   /** Experimental E2EE Tea House social flag (default OFF, synced via Relay assistant settings). */
   teaHouseEnabled: boolean;
@@ -142,7 +177,8 @@ export const useAssistant = create<AssistantStore>()(() => ({
   model: null,
   reminders: [],
   confirm: null,
-  plugins: { ...DEFAULT_ASSISTANT_PLUGINS },
+  plugins: resolveAssistantPlugins(),
+  pluginConfigs: {},
   webhooks: [],
   teaHouseEnabled: false,
   actionChainEnabled: false,
@@ -390,18 +426,14 @@ function isSameReminderList(a: readonly Reminder[], b: readonly Reminder[]): boo
 }
 
 function isSamePlugins(
-  a: Record<AssistantPluginId, boolean>,
-  b: Record<AssistantPluginId, boolean>,
+  a: MobileAssistantPluginMap,
+  b: MobileAssistantPluginMap,
 ): boolean {
   if (a === b) return true;
-  return (
-    a.herdr === b.herdr &&
-    a.uniflo === b.uniflo &&
-    a.browser === b.browser &&
-    a.workspace === b.workspace &&
-    a.webfetch === b.webfetch &&
-    a.webhooks === b.webhooks
-  );
+  for (const id of ALL_ASSISTANT_PLUGIN_IDS) {
+    if (Boolean(a[id]) !== Boolean(b[id])) return false;
+  }
+  return true;
 }
 
 function isSameWebhooks(a: readonly AssistantWebhookTool[], b: readonly AssistantWebhookTool[]): boolean {
@@ -1643,6 +1675,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
     return {
       confirm: nextConfirm,
       plugins: nextPlugins,
+      ...(r.pluginConfigs ? { pluginConfigs: r.pluginConfigs } : {}),
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTea,
       actionChainEnabled: nextActionChainEnabled,
@@ -2105,4 +2138,110 @@ export async function connectSocialManual(
   useAssistantConfig.setState({ config: res.config, configError: null, configStale: false });
   void loadConfig();
   return res;
+}
+
+function evaluateMobileMockPluginHealth(
+  pluginId: string,
+  view: AssistantPluginConfigView,
+): AssistantPluginHealth {
+  const meta = getOfficialAssistantPluginMeta(pluginId);
+  if (!meta) return { ok: false, state: "error", message: `未找到插件：${pluginId}` };
+  for (const field of (meta.configFields ?? []).filter((f) => f.required)) {
+    if (field.type === "secret") {
+      if (view.secrets?.[field.key]?.set !== true) {
+        return { ok: false, state: "needs_config", message: `待填写「${field.label}」` };
+      }
+    } else {
+      const val = view.values?.[field.key];
+      if (val === undefined || val === null || String(val).trim() === "") {
+        return { ok: false, state: "needs_config", message: `待填写「${field.label}」` };
+      }
+    }
+  }
+  return { ok: true, state: "ready", message: "参数检查通过（演示环境就绪）" };
+}
+
+export async function loadMobilePluginConfigs(): Promise<{
+  configs: Record<string, AssistantPluginConfigView>;
+  health: Record<string, AssistantPluginHealth>;
+}> {
+  const server = useSettings.getState().server;
+  if (!server || isMockServer(server)) {
+    const configs = useAssistant.getState().pluginConfigs;
+    const health: Record<string, AssistantPluginHealth> = {};
+    for (const [id, view] of Object.entries(configs)) {
+      health[id] = view.health ?? evaluateMobileMockPluginHealth(id, view);
+    }
+    return { configs, health };
+  }
+  const res = await api<{
+    configs: Record<string, AssistantPluginConfigView>;
+    health: Record<string, AssistantPluginHealth>;
+  }>("/v1/assistant/plugins/configs");
+  useAssistant.setState({ pluginConfigs: res.configs });
+  return res;
+}
+
+export async function saveMobilePluginConfig(
+  pluginId: string,
+  patch: AssistantPluginConfigPatch,
+): Promise<{ config: AssistantPluginConfigView; health: AssistantPluginHealth }> {
+  const server = useSettings.getState().server;
+  if (!server || isMockServer(server)) {
+    const prev = useAssistant.getState().pluginConfigs[pluginId] ?? { values: {}, secrets: {} };
+    const nextValues: Record<string, string | number | boolean> = { ...prev.values };
+    for (const [k, v] of Object.entries(patch.values ?? {})) {
+      if (v === null || v === "") delete nextValues[k];
+      else nextValues[k] = v;
+    }
+    const nextSecrets = { ...prev.secrets };
+    for (const [k, raw] of Object.entries(patch.secrets ?? {})) {
+      if (raw === null || raw === "") nextSecrets[k] = { set: false, hint: null };
+      else if (typeof raw === "string" && raw.trim()) {
+        const clean = raw.trim();
+        nextSecrets[k] = { set: true, hint: clean.length >= 4 ? clean.slice(-4) : null };
+      }
+    }
+    const draftView: AssistantPluginConfigView = {
+      values: nextValues,
+      secrets: nextSecrets,
+      updatedAt: Date.now(),
+    };
+    const health = evaluateMobileMockPluginHealth(pluginId, draftView);
+    const saved: AssistantPluginConfigView = { ...draftView, health };
+    useAssistant.setState((st) => ({
+      pluginConfigs: { ...st.pluginConfigs, [pluginId]: saved },
+    }));
+    return { config: saved, health };
+  }
+  const res = await api<{ config: AssistantPluginConfigView; health: AssistantPluginHealth }>(
+    `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/config`,
+    { body: patch },
+  );
+  useAssistant.setState((st) => ({
+    pluginConfigs: { ...st.pluginConfigs, [pluginId]: res.config },
+  }));
+  return res;
+}
+
+export async function testMobilePluginConfig(
+  pluginId: string,
+  draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
+): Promise<AssistantPluginHealth> {
+  const server = useSettings.getState().server;
+  if (!server || isMockServer(server)) {
+    const saved = useAssistant.getState().pluginConfigs[pluginId] ?? { values: {}, secrets: {} };
+    const mergedSecrets = { ...saved.secrets };
+    for (const [k, raw] of Object.entries(draft?.secrets ?? {})) {
+      if (raw.trim()) mergedSecrets[k] = { set: true, hint: raw.trim().slice(-4) };
+    }
+    return evaluateMobileMockPluginHealth(pluginId, {
+      values: { ...saved.values, ...(draft?.values ?? {}) },
+      secrets: mergedSecrets,
+    });
+  }
+  return api<AssistantPluginHealth>(
+    `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/test`,
+    { body: draft ?? {} },
+  );
 }

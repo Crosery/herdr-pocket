@@ -1,6 +1,7 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
+  ASSISTANT_MEDIA_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
@@ -671,9 +672,13 @@ export function resolveSameOriginAttachmentUrl(attUrl: string, server: string): 
   if (resolved.origin !== baseUrl.origin) return null;
   const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
   const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
+  const expectedMediaSubpathPrefix = `${basePath}${ASSISTANT_MEDIA_PREFIX}/`;
+  const expectedMediaRootPrefix = `${ASSISTANT_MEDIA_PREFIX}/`;
   if (
     !resolved.pathname.startsWith(expectedSubpathPrefix) &&
-    !resolved.pathname.startsWith(expectedRootPrefix)
+    !resolved.pathname.startsWith(expectedRootPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaSubpathPrefix) &&
+    !resolved.pathname.startsWith(expectedMediaRootPrefix)
   ) {
     return null;
   }
@@ -736,7 +741,15 @@ export async function loadAssistantAttachmentBlobUrl(
       const res = await fetch(fullUrl, { headers });
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
-      if (!ALLOWED_UPLOAD_IMAGE_MIME_SET.has(contentType)) return null;
+      const isMediaAssetUrl = fullUrl.includes(`${ASSISTANT_MEDIA_PREFIX}/`);
+      const allowedMediaMime =
+        ALLOWED_UPLOAD_IMAGE_MIME_SET.has(contentType) ||
+        (isMediaAssetUrl &&
+          (contentType === "image/svg+xml" ||
+            contentType === "video/mp4" ||
+            contentType === "video/webm" ||
+            contentType.startsWith("audio/")));
+      if (!allowedMediaMime) return null;
       const blob = await res.blob();
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
       const objectUrl = URL.createObjectURL(blob);

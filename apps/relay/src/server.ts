@@ -9,6 +9,8 @@ import {
   ACP_DISCOVERY_HTTP_TIMEOUT_MS,
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
+  ASSISTANT_MEDIA_ASSET_ID_RE,
+  ASSISTANT_MEDIA_PREFIX,
   PROTOCOL_VERSION,
   STATUS_INDICATOR_SKINS,
   TEA_FORBIDDEN_PLAINTEXT_FIELDS,
@@ -65,6 +67,7 @@ import {
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
+  type AssistantPluginConfigPatch,
   type AssistantPluginId,
   type LogLevel,
   type PasskeyAssertionPayload,
@@ -98,6 +101,11 @@ import {
   AssistantAttachmentError,
   AssistantAttachmentStore,
 } from "./assistant/attachments.ts";
+import {
+  ASSISTANT_MEDIA_SECURITY_HEADERS,
+  AssistantMediaStore,
+  AssistantPluginRuntime,
+} from "./assistant/pluginRuntime.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
@@ -481,6 +489,8 @@ export class Relay {
   private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
   readonly assistant: Assistant;
   readonly assistantAttachments: AssistantAttachmentStore;
+  readonly assistantMediaStore: AssistantMediaStore;
+  readonly assistantPluginRuntime: AssistantPluginRuntime;
   private sideAssistant: SideAssistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
@@ -567,6 +577,10 @@ export class Relay {
       dbPath: opts.dbPath,
       attachmentsDir: opts.assistantAttachmentsDir,
     });
+    this.assistantMediaStore = new AssistantMediaStore({
+      store: this.store,
+      dbPath: opts.dbPath,
+    });
     this.tea = this.store.tea();
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -576,6 +590,10 @@ export class Relay {
       live: opts.live,
       webSearch: opts.webSearch,
     });
+    this.assistantPluginRuntime = new AssistantPluginRuntime({
+      mediaStore: this.assistantMediaStore,
+      getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+    });
     setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
@@ -584,6 +602,8 @@ export class Relay {
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
       attachments: this.assistantAttachments,
+      pluginRuntime: this.assistantPluginRuntime,
+      pluginConfigViews: () => this.config.getPluginConfigViews(),
       webSearch: () => this.config.webSearch().effective,
       actionChainSecrets: {
         getKey: () => this.config.getActionChainApiKey(),
@@ -1218,6 +1238,8 @@ export class Relay {
     this.wss.close();
     await new Promise<void>((r) => this.http.close(() => r()));
     this.releases.close();
+    this.assistantPluginRuntime.close();
+    this.assistantMediaStore.close();
     this.assistantAttachments.close();
     if (this.ownUiBundleSynced) {
       setWebDistDir(null);
@@ -2620,6 +2642,109 @@ export class Relay {
       });
       res.end(req.method === "HEAD" ? undefined : found.bytes);
       return;
+    }
+    if (path === ASSISTANT_MEDIA_PREFIX || path.startsWith(`${ASSISTANT_MEDIA_PREFIX}/`)) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return;
+      }
+      if (!req.headers.authorization?.startsWith("Bearer ")) {
+        sendError(res, 401, "unauthorized", "需要有效的 Bearer 令牌访问媒体资产");
+        return;
+      }
+      const rawSuffix = path.slice(`${ASSISTANT_MEDIA_PREFIX}/`.length);
+      let assetId = "";
+      try {
+        assetId = decodeURIComponent(rawSuffix);
+      } catch {
+        sendError(res, 400, "bad_request", "无效的媒体资产标识");
+        return;
+      }
+      if (!ASSISTANT_MEDIA_ASSET_ID_RE.test(assetId)) {
+        sendError(res, 400, "bad_request", "无效的媒体资产标识");
+        return;
+      }
+      const found = this.assistantMediaStore.readForDownload(assetId);
+      if (!found) {
+        sendError(res, 404, "not_found", "媒体资产不存在或已失效");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": found.record.mimeType,
+        "Content-Length": found.bytes.length,
+        "Content-Security-Policy": ASSISTANT_MEDIA_SECURITY_HEADERS.csp,
+        "X-Content-Type-Options": ASSISTANT_MEDIA_SECURITY_HEADERS.noSniff,
+        "Cache-Control": ASSISTANT_MEDIA_SECURITY_HEADERS.cacheControl,
+        "Referrer-Policy": "no-referrer",
+      });
+      res.end(req.method === "HEAD" ? undefined : found.bytes);
+      return;
+    }
+    if (path === "/v1/assistant/plugins/configs" && req.method === "GET") {
+      const enabledPlugins = this.assistant.settings().plugins ?? {};
+      const configs = this.config.getPluginConfigViews();
+      const health: Record<string, Awaited<ReturnType<AssistantPluginRuntime["healthCheck"]>>> = {};
+      for (const def of this.assistantPluginRuntime.listPlugins()) {
+        health[def.manifest.id] = await this.assistantPluginRuntime.healthCheck(def.manifest.id, {
+          herdr: true,
+          uniflo: true,
+          ...enabledPlugins,
+        });
+      }
+      sendJson(res, 200, { configs, health });
+      return;
+    }
+    const pluginCfgMatch = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/(config|test)$/.exec(path);
+    if (pluginCfgMatch && req.method === "POST") {
+      const pluginId = pluginCfgMatch[1]!;
+      const action = pluginCfgMatch[2]!;
+      const body = ((await readJson(req, 64 * 1024)) ?? {}) as Record<string, unknown>;
+      const actorName = auth === "admin" ? "admin" : auth.name;
+      const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
+      if (action === "config") {
+        try {
+          const patch: AssistantPluginConfigPatch = {
+            ...(body.values && typeof body.values === "object" && !Array.isArray(body.values)
+              ? { values: body.values as AssistantPluginConfigPatch["values"] }
+              : {}),
+            ...(body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
+              ? { secrets: body.secrets as AssistantPluginConfigPatch["secrets"] }
+              : {}),
+          };
+          const savedView = this.config.savePluginConfig(pluginId, patch, actorName);
+          const health = await this.assistantPluginRuntime.healthCheck(pluginId, enabledPlugins);
+          this.events.record({ kind: "config", level: "info", msg: `${actorName}: updated plugin ${pluginId} params` });
+          this.toViewers({ type: "assistant_settings", settings: this.assistant.settings() });
+          sendJson(res, 200, { config: { ...savedView, health }, health });
+        } catch (err) {
+          if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);
+          else sendError(res, 500, "internal", (err as Error).message);
+        }
+        return;
+      }
+      if (action === "test") {
+        const draftValues =
+          body.values && typeof body.values === "object" && !Array.isArray(body.values)
+            ? (body.values as Record<string, string | number | boolean>)
+            : undefined;
+        const draftSecrets =
+          body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
+            ? Object.fromEntries(
+                Object.entries(body.secrets as Record<string, unknown>).filter(
+                  ([, v]) => typeof v === "string" && v.trim().length > 0,
+                ) as Array<[string, string]>,
+              )
+            : undefined;
+        const health = await this.assistantPluginRuntime.healthCheck(
+          pluginId,
+          enabledPlugins,
+          draftValues || draftSecrets
+            ? { values: draftValues ?? {}, secrets: draftSecrets ?? {} }
+            : undefined,
+        );
+        sendJson(res, 200, health);
+        return;
+      }
     }
     if (req.method === "POST" && path === "/v1/assistant/stop") {
       const result = this.assistant.stopActiveTurn();

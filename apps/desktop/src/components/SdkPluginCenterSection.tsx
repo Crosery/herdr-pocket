@@ -1,0 +1,490 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Blocks,
+  BookOpen,
+  CalendarClock,
+  ChevronDown,
+  ChevronUp,
+  Database,
+  FileText,
+  Film,
+  FolderSearch,
+  GitFork,
+  Globe,
+  Image as ImageIcon,
+  Languages,
+  Link2,
+  Rss,
+  SlidersHorizontal,
+  Smile,
+  Terminal,
+  Volume2,
+  Webhook,
+} from "lucide-react";
+import {
+  ASSISTANT_PLUGIN_CATEGORY_GROUPS,
+  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
+  getOfficialAssistantPluginMeta,
+  resolveAssistantPluginReadiness,
+  type AssistantPluginConfigView,
+  type AssistantPluginHealth,
+  type AssistantPluginId,
+  type OfficialAssistantPluginCatalogEntry,
+} from "@herdr-pocket/protocol";
+import {
+  loadAssistantPluginConfigs,
+  saveAssistantPluginConfig,
+  testAssistantPluginConfig,
+  type DesktopAssistantPluginMap,
+} from "../lib/assistant";
+import {
+  PocketBadge,
+  PocketButton,
+  PocketInput,
+  PocketSelect,
+  PocketSwitch,
+  useToast,
+} from "./PocketUI";
+
+const SDK_ICON_MAP: Record<string, typeof Blocks> = {
+  image: ImageIcon,
+  film: Film,
+  smile: Smile,
+  "volume-2": Volume2,
+  "git-fork": GitFork,
+  "file-text": FileText,
+  languages: Languages,
+  rss: Rss,
+  "calendar-clock": CalendarClock,
+  terminal: Terminal,
+  database: Database,
+  globe: Globe,
+  "folder-search": FolderSearch,
+  "book-open": BookOpen,
+  webhook: Webhook,
+  blocks: Blocks,
+};
+
+interface PluginFormDraft {
+  values: Record<string, string | number | boolean>;
+  secrets: Record<string, string>;
+  clearSecrets: Record<string, true>;
+}
+
+function buildInitialDraft(
+  entry: OfficialAssistantPluginCatalogEntry,
+  saved: AssistantPluginConfigView | undefined,
+): PluginFormDraft {
+  const values: Record<string, string | number | boolean> = {};
+  for (const field of entry.configFields ?? []) {
+    if (field.type === "secret") continue;
+    const savedVal = saved?.values?.[field.key];
+    if (savedVal !== undefined) values[field.key] = savedVal;
+    else if (field.defaultValue !== undefined) values[field.key] = field.defaultValue;
+    else if (field.type === "boolean") values[field.key] = false;
+    else values[field.key] = "";
+  }
+  return { values, secrets: {}, clearSecrets: {} };
+}
+
+export interface SdkPluginCenterSectionProps {
+  plugins: DesktopAssistantPluginMap;
+  pluginConfigs?: Record<string, AssistantPluginConfigView>;
+  serverConnected: boolean;
+  savingKey: string | null;
+  queryWords: readonly string[];
+  onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
+}
+
+export function SdkPluginCenterSection({
+  plugins,
+  pluginConfigs,
+  serverConnected,
+  savingKey,
+  queryWords,
+  onTogglePlugin,
+}: SdkPluginCenterSectionProps) {
+  const toast = useToast();
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, PluginFormDraft>>({});
+  const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, AssistantPluginHealth>>({});
+  const [loadedConfigs, setLoadedConfigs] = useState<Record<string, AssistantPluginConfigView>>({});
+
+  useEffect(() => {
+    if (!serverConnected) return;
+    let alive = true;
+    void loadAssistantPluginConfigs()
+      .then((res) => {
+        if (!alive) return;
+        const merged: Record<string, AssistantPluginConfigView> = {};
+        for (const [id, cfg] of Object.entries(res.configs)) {
+          merged[id] = { ...cfg, ...(res.health[id] ? { health: res.health[id] } : {}) };
+        }
+        setLoadedConfigs(merged);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [serverConnected]);
+
+  const effectiveConfigs = useMemo(() => {
+    const out: Record<string, AssistantPluginConfigView> = { ...loadedConfigs };
+    for (const [id, cfg] of Object.entries(pluginConfigs ?? {})) {
+      out[id] = {
+        ...(out[id] ?? { values: {}, secrets: {} }),
+        ...cfg,
+        ...(testResults[id] ? { health: testResults[id] } : {}),
+      };
+    }
+    for (const [id, health] of Object.entries(testResults)) {
+      out[id] = { ...(out[id] ?? { values: {}, secrets: {} }), health };
+    }
+    return out;
+  }, [loadedConfigs, pluginConfigs, testResults]);
+
+  const filteredCatalog = useMemo(() => {
+    if (queryWords.length === 0) return OFFICIAL_ASSISTANT_PLUGIN_CATALOG;
+    return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((item) => {
+      const hay = `${item.id} ${item.name} ${item.nameZh} ${item.summary} ${item.summaryZh} ${item.category} ${item.tools.join(" ")}`.toLowerCase();
+      return queryWords.every((w) => hay.includes(w));
+    });
+  }, [queryWords]);
+
+  const openOrToggleForm = (entry: OfficialAssistantPluginCatalogEntry) => {
+    if (expandedId === entry.id) {
+      setExpandedId(null);
+      return;
+    }
+    setDrafts((prev) => ({
+      ...prev,
+      [entry.id]: buildInitialDraft(entry, effectiveConfigs[entry.id]),
+    }));
+    setExpandedId(entry.id);
+  };
+
+  const updateFieldValue = (pluginId: string, key: string, value: string | number | boolean) => {
+    setDrafts((prev) => {
+      const entry = getOfficialAssistantPluginMeta(pluginId);
+      const cur = prev[pluginId] ?? (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
+      return {
+        ...prev,
+        [pluginId]: {
+          ...cur,
+          values: { ...cur.values, [key]: value },
+        },
+      };
+    });
+  };
+
+  const updateSecretValue = (pluginId: string, key: string, value: string) => {
+    setDrafts((prev) => {
+      const entry = getOfficialAssistantPluginMeta(pluginId);
+      const cur = prev[pluginId] ?? (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
+      const nextClear = { ...cur.clearSecrets };
+      delete nextClear[key];
+      return {
+        ...prev,
+        [pluginId]: {
+          ...cur,
+          secrets: { ...cur.secrets, [key]: value },
+          clearSecrets: nextClear,
+        },
+      };
+    });
+  };
+
+  const handleSaveForm = async (entry: OfficialAssistantPluginCatalogEntry) => {
+    const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
+    const valuesPayload: Record<string, string | number | boolean | null> = {};
+    const secretsPayload: Record<string, string | null> = {};
+    for (const field of entry.configFields ?? []) {
+      if (field.type === "secret") {
+        if (draft.clearSecrets[field.key]) {
+          secretsPayload[field.key] = null;
+        } else {
+          const raw = (draft.secrets[field.key] ?? "").trim();
+          if (raw) secretsPayload[field.key] = raw;
+        }
+      } else {
+        const raw = draft.values[field.key];
+        if (field.type === "number") {
+          const num = typeof raw === "number" ? raw : Number(raw);
+          valuesPayload[field.key] = Number.isFinite(num) ? num : null;
+        } else if (field.type === "boolean") {
+          valuesPayload[field.key] = raw === true;
+        } else {
+          const str = String(raw ?? "").trim();
+          valuesPayload[field.key] = str || null;
+        }
+      }
+    }
+
+    setBusyPluginId(entry.id);
+    try {
+      const res = await saveAssistantPluginConfig(entry.id, {
+        values: valuesPayload,
+        ...(Object.keys(secretsPayload).length > 0 ? { secrets: secretsPayload } : {}),
+      });
+      setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
+      setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
+      setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
+      toast(`已保存「${entry.nameZh}」参数`);
+    } catch (err) {
+      toast((err as Error).message || "保存参数失败", true);
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
+  const handleTestConnection = async (entry: OfficialAssistantPluginCatalogEntry) => {
+    const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
+    const values: Record<string, string | number | boolean> = {};
+    const secrets: Record<string, string> = {};
+    for (const field of entry.configFields ?? []) {
+      if (field.type === "secret") {
+        const raw = (draft.secrets[field.key] ?? "").trim();
+        if (raw) secrets[field.key] = raw;
+      } else {
+        const raw = draft.values[field.key];
+        if (raw !== undefined && raw !== "") values[field.key] = raw;
+      }
+    }
+    setTestingId(entry.id);
+    try {
+      const res = await testAssistantPluginConfig(entry.id, { values, secrets });
+      setTestResults((prev) => ({ ...prev, [entry.id]: res }));
+      toast(res.ok ? `${entry.nameZh}：${res.message}` : `${entry.nameZh}：${res.message}`, !res.ok);
+    } catch (err) {
+      const msg = (err as Error).message || "测试连接失败";
+      setTestResults((prev) => ({ ...prev, [entry.id]: { ok: false, state: "error", message: msg } }));
+      toast(msg, true);
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  if (filteredCatalog.length === 0) return null;
+
+  return (
+    <div className="sdk-plugin-center" data-testid="sdk-plugin-center">
+      {ASSISTANT_PLUGIN_CATEGORY_GROUPS.map((group) => {
+        const items = filteredCatalog.filter((entry) => entry.group === group.id);
+        if (items.length === 0) return null;
+        return (
+          <section
+            key={group.id}
+            className="sdk-plugin-group"
+            data-testid={`sdk-plugin-group-${group.id}`}
+          >
+            <div className="sdk-plugin-group-head">
+              <span className="sdk-plugin-group-title">
+                {group.labelZh}（{items.length}）
+              </span>
+              <span className="sdk-plugin-group-sub">{group.summaryZh}</span>
+            </div>
+            <div className="sdk-plugin-grid">
+              {items.map((entry) => {
+                const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
+                const enabled = plugins[entry.id] === true;
+                const savedCfg = effectiveConfigs[entry.id];
+                const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+                const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
+                const isExpanded = expandedId === entry.id;
+                const draft = drafts[entry.id] ?? buildInitialDraft(entry, savedCfg);
+                const testResult = testResults[entry.id];
+
+                return (
+                  <article
+                    key={entry.id}
+                    className={`sdk-plugin-card${enabled ? " is-enabled" : ""}`}
+                    data-testid={`sdk-plugin-card-${entry.id}`}
+                  >
+                    <div className="sdk-plugin-card-head">
+                      <div className="sdk-plugin-card-ident">
+                        <span className="sdk-plugin-icon-box" aria-hidden="true">
+                          <Icon size={16} />
+                        </span>
+                        <div className="sdk-plugin-title-col">
+                          <div className="sdk-plugin-title-row">
+                            <span className="sdk-plugin-name">{entry.nameZh}</span>
+                            <span className="sdk-plugin-ver mono">v{entry.version}</span>
+                            {entry.isSdkPlugin ? (
+                              <PocketBadge tone="lav">SDK v1</PocketBadge>
+                            ) : null}
+                          </div>
+                          <div className="sdk-plugin-badges">
+                            <PocketBadge tone={readiness.tone}>{readiness.label}</PocketBadge>
+                            {(entry.requires ?? []).map((depId) => {
+                              const depMeta = getOfficialAssistantPluginMeta(depId);
+                              return (
+                                <PocketBadge
+                                  key={depId}
+                                  tone={plugins[depId as AssistantPluginId] === true ? "mint" : "sky"}
+                                >
+                                  <Link2 size={10} style={{ marginRight: 3 }} />
+                                  联动 {depMeta?.nameZh ?? depId}
+                                </PocketBadge>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                      <PocketSwitch
+                        checked={enabled}
+                        disabled={!serverConnected || savingKey === entry.id}
+                        label={entry.nameZh}
+                        data-testid={`sdk-plugin-switch-${entry.id}`}
+                        onCheckedChange={(v) => void onTogglePlugin(entry.id, v)}
+                      />
+                    </div>
+
+                    <div className="sdk-plugin-summary">{entry.summaryZh}</div>
+
+                    <div className="sdk-plugin-tools" aria-label="工具清单">
+                      {entry.tools.slice(0, 4).map((tool) => (
+                        <span key={tool} className="sdk-plugin-tool-chip">
+                          {tool}
+                        </span>
+                      ))}
+                      {entry.tools.length > 4 ? (
+                        <span className="sdk-plugin-tool-chip">+{entry.tools.length - 4}</span>
+                      ) : null}
+                    </div>
+
+                    {hasFields ? (
+                      <div className="sdk-plugin-card-foot">
+                        <PocketButton
+                          size="sm"
+                          variant={isExpanded ? "soft" : "ghost"}
+                          data-testid={`sdk-plugin-params-btn-${entry.id}`}
+                          onClick={() => openOrToggleForm(entry)}
+                        >
+                          <SlidersHorizontal size={12} />
+                          <span>{isExpanded ? "收起参数" : "参数设置"}</span>
+                          {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </PocketButton>
+                        <PocketButton
+                          size="sm"
+                          variant="ghost"
+                          disabled={testingId === entry.id}
+                          data-testid={`sdk-plugin-test-btn-${entry.id}`}
+                          onClick={() => void handleTestConnection(entry)}
+                        >
+                          {testingId === entry.id ? "测试中…" : "测试连接"}
+                        </PocketButton>
+                      </div>
+                    ) : null}
+
+                    {hasFields && isExpanded ? (
+                      <div className="sdk-plugin-form" data-testid={`sdk-plugin-form-${entry.id}`}>
+                        {(entry.configFields ?? []).map((field) => {
+                          if (field.type === "select" && field.options) {
+                            const val = String(draft.values[field.key] ?? field.defaultValue ?? field.options[0]?.value ?? "");
+                            return (
+                              <div key={field.key} className="sdk-plugin-field">
+                                <span className="sdk-plugin-field-label">{field.label}</span>
+                                <PocketSelect
+                                  size="sm"
+                                  ariaLabel={field.label}
+                                  value={val}
+                                  options={field.options.map((opt) => ({ value: opt.value, label: opt.label }))}
+                                  onValueChange={(nextVal) => updateFieldValue(entry.id, field.key, nextVal)}
+                                />
+                              </div>
+                            );
+                          }
+                          if (field.type === "boolean") {
+                            const checked = draft.values[field.key] === true;
+                            return (
+                              <div key={field.key} className="sdk-plugin-field-inline">
+                                <span className="sdk-plugin-field-label">{field.label}</span>
+                                <PocketSwitch
+                                  checked={checked}
+                                  label={field.label}
+                                  onCheckedChange={(nextBool) => updateFieldValue(entry.id, field.key, nextBool)}
+                                />
+                              </div>
+                            );
+                          }
+                          if (field.type === "secret") {
+                            const secretView = savedCfg?.secrets?.[field.key];
+                            return (
+                              <div key={field.key} className="sdk-plugin-field">
+                                <div className="sdk-plugin-field-label">
+                                  <span>{field.label}</span>
+                                  {secretView?.set ? (
+                                    <PocketBadge tone="mint">
+                                      已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
+                                    </PocketBadge>
+                                  ) : null}
+                                </div>
+                                <PocketInput
+                                  type="password"
+                                  autoComplete="off"
+                                  value={draft.secrets[field.key] ?? ""}
+                                  placeholder={secretView?.set ? "留空保持已封存密钥不变" : field.placeholder || "输入密钥"}
+                                  data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
+                                  onChange={(e) => updateSecretValue(entry.id, field.key, e.target.value)}
+                                />
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={field.key} className="sdk-plugin-field">
+                              <span className="sdk-plugin-field-label">{field.label}</span>
+                              <PocketInput
+                                type={field.type === "number" ? "number" : "text"}
+                                value={String(draft.values[field.key] ?? "")}
+                                placeholder={field.placeholder ?? ""}
+                                data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
+                                onChange={(e) => updateFieldValue(entry.id, field.key, e.target.value)}
+                              />
+                            </div>
+                          );
+                        })}
+
+                        {testResult ? (
+                          <div
+                            className={`sdk-plugin-test-banner ${
+                              testResult.ok ? "is-ok" : testResult.state === "needs_config" ? "is-warn" : "is-err"
+                            }`}
+                            data-testid={`sdk-plugin-test-result-${entry.id}`}
+                          >
+                            {testResult.message}
+                          </div>
+                        ) : null}
+
+                        <div className="sdk-plugin-form-actions">
+                          <PocketButton
+                            size="sm"
+                            variant="soft"
+                            disabled={testingId === entry.id}
+                            onClick={() => void handleTestConnection(entry)}
+                          >
+                            {testingId === entry.id ? "测试中…" : "测试连接"}
+                          </PocketButton>
+                          <PocketButton
+                            size="sm"
+                            variant="primary"
+                            disabled={busyPluginId === entry.id}
+                            data-testid={`sdk-plugin-save-btn-${entry.id}`}
+                            onClick={() => void handleSaveForm(entry)}
+                          >
+                            {busyPluginId === entry.id ? "保存中…" : "保存参数"}
+                          </PocketButton>
+                        </div>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
+}

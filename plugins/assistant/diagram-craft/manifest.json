@@ -1,0 +1,27 @@
+{
+  "sdkVersion": 1,
+  "id": "diagram-craft",
+  "scope": "assistant",
+  "category": "creative",
+  "name": "Diagram Craft",
+  "nameZh": "矢量图表绘制",
+  "version": "1.0.0",
+  "summary": "Render crisp flowchart, sequence, bar chart, and comparison SVG graphics.",
+  "summaryZh": "一键绘制流程图、时序图、柱状图与方案对比矢量图，直接内联展示",
+  "icon": "git-fork",
+  "defaultEnabled": false,
+  "configFields": [
+    {
+      "key": "defaultTheme",
+      "label": "默认配色",
+      "type": "select",
+      "defaultValue": "pink",
+      "options": [
+        { "value": "pink", "label": "柔和樱粉" },
+        { "value": "light", "label": "浅色清爽" },
+        { "value": "dark", "label": "暗色高对比" }
+      ]
+    }
+  ],
+  "tools": ["diagram_render_svg"]
+}

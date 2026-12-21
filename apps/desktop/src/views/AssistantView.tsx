@@ -60,6 +60,7 @@ import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
+import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import {
   AssistantInlineExtras,
   AssistantInlineProseNotice,
@@ -2939,6 +2940,9 @@ const AssistantBubble = memo(function AssistantBubble({
       ) : null}
       {directImageItems.length > 0 ? (
         <InlineImageStrip targets={[]} directItems={directImageItems} />
+      ) : null}
+      {item.attachments?.length ? (
+        <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
         <AssistantInlineExtras
