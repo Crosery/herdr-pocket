@@ -769,6 +769,10 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
     if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
       delete next.lastTriggeredAt;
     }
+    if (t.status === "done" && next.status !== "done" && next.trace?.completionReceipt) {
+      const { completionReceipt: _stale, ...restTrace } = next.trace;
+      next.trace = restTrace;
+    }
     updated = next;
     return updated;
   });

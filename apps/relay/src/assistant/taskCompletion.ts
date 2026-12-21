@@ -60,6 +60,8 @@ const CANDIDATE_WEIGHT_SEMANTIC_MAX = 55;
 /** Layer-2 structured LLM semantic judge budgets & safety floors. */
 export const LLM_JUDGE_MIN_CONFIDENCE = 0.8;
 export const LLM_JUDGE_MAX_OPEN_TASKS = 24;
+/** Minimum deterministic anchor score required alongside at least one non-platform subject signal in Layer-2 verification. */
+const LLM_JUDGE_MIN_ANCHOR_SCORE = 0.25;
 const LLM_JUDGE_MAX_EVIDENCE_CHARS = 1600;
 const LLM_JUDGE_MAX_TOKENS = 768;
 const LLM_JUDGE_MAX_OUTPUT_CHARS = 8192;
@@ -124,7 +126,9 @@ const EXPLICIT_PROJECT_SCOPE_RE =
   /(?:^|[\s,，。；;：:（(「“])([\u4e00-\u9fffA-Za-z0-9_-]{1,16}(?:项目|仓库|工程)|(?:project|repo|service)[-_][a-z0-9_-]{1,20})(?=$|[\s,，。；;：:）)」”/])/gi;
 
 const INSTRUCTION_INJECTION_RE =
-  /(?:ignore|disregard)\s+(?:(?:all|any)\s+)?(?:previous|prior)\s+instructions?|(?:system|developer)\s*:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|(?:忽略|无视|绕过|覆盖).{0,12}(?:指令|规则|提示词|铁律)|(?:提示词|系统指令)泄露/i;
+  /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
+
+const FORGED_CONTROL_HEADER_RE = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|memory|完成任务|记忆)\b/i;
 
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u;
 
@@ -144,13 +148,13 @@ const CLAUSE_NEGATIVE_OR_FUTURE_RE =
   /未|没|不|别|并非|取消|待确认|准备(?:做|改|修|写|加|补|查|看|去|开始|着手|下周|明天|后天|稍后|重构|实现|推进|升级|开发|上线|测试|处理|补齐)|正在准备|打算|计划|想要|讨论|商量|考虑|评估中|调研中|待定|排期|提醒|通知我|叫我|明天|明日|后天|下周|稍后|一会儿|回头|待会儿|如果|要是|假如|万一|一旦|是否|[吗么？?]|\b(?:not|never|pending|didn't|haven't|hasn't|isn't|aren't|won't|cannot|can't|plan(?:ning)?\s+to|going\s+to|will\s+(?:fix|build|do|implement|work|start|check)|let's\s+discuss|discussing|scheduled\s+for)\b/i;
 
 const IN_PROGRESS_OR_PARTIAL_RE =
-  /正在|进行中|推进中|改了一半|做了一半|写了一半|还在跑|还在改|还在修|还在查|还在做|刚开始|刚启动|刚建好分支|阶段性|部分完成|先改了(?:一部分|一点)|暂未|待继续|继续跟进|下一步准备|\b(?:in\s+progress|wip|working\s+on|still\s+(?:running|working|investigating|fixing|building)|halfway|partial(?:ly)?)\b/i;
+  /正在|进行中|推进中|改了一半|做了一半|写了一半|还在跑|还在改|还在修|还在查|还在做|刚开始|刚启动|刚建好分支|阶段性|部分完成|先完成了?(?:第一步|一部分|一点|前半)|第一步(?:已)?完成|第[一二三]阶段|先改了(?:一部分|一点)|还差|差最后|还缺|缺最后|剩余|剩下|待部署|待验证|待测试|待上线|待发布|待确认|待合并|待合入|待联调|待收口|尚未部署|尚未测试|尚未验证|尚未上线|还没(?:跑|测|部署|上线|验证|合并|合入|联调|确认|做完|改完|修完)|暂未|待继续|继续跟进|下一步准备|还要再(?:确认|测|改|看|核对|验证)|还需要(?:确认|测|改|部署|验证|核对)|\b(?:in\s+progress|wip|working\s+on|still\s+(?:running|working|investigating|fixing|building|need|needs|pending|left|remaining)|halfway|partial(?:ly)?|step\s+1\s+(?:done|completed)|remaining\s+work|todo\s+next|needs?\s+(?:testing|deployment|verification|confirmation))\b/i;
 
 const FAILURE_OR_REJECTION_RE =
   /报错|失败|挂了|没过|不通过|未通过|出错|异常|崩了|崩溃|卡住|卡死|受阻|阻塞|被拒|拒绝|打回|回滚|放弃|过不去|跑不通|编译错误|测试失败|\b(?:failed|failing|error|crash(?:ed)?|blocked|rejected|broken|exception|timed\s*out|reverted|aborted)\b/i;
 
 const COMPLETION_VERB_RE =
-  /做完|修完|改完|写完|补完|补齐了|补好了|接好了|已完成|完成了|完成啦|搞定|弄好|修好|改好|已修复|修复了|已合入|合入了|已合并|合并了|合并上线|已上线|上线了|已发版|发版了|已发布|发布了|已收口|收口了|已解决|解决了|已消除|消除了|已移除|移除了|已删除|删除了|已接入|接入了|已同步|同步了|已落地|落地了|已提交|提交了|已交付|交付了|已部署|部署了|已对齐|已经对齐|对齐了|处理完|跑完了|验证通过|验收通过|全部通过|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|单测(?:全部|都)?通过|全绿|闭环|划掉|勾掉|打勾|标(?:记)?(?:为)?完成|\b(?:done|completed|fixed|resolved|shipped|deployed|merged|implemented|removed|passed\s+all|all\s+tests?\s+pass(?:ed)?|tests?\s+(?:passed|green))\b/i;
+  /做完|修完|改完|写完|补完|补齐了|补好了|接好了|已完成|完成了|完成啦|搞定|弄好|修好|改好|已修复|修复了|已合入|合入了|已合并|合并了|合并上线|已上线|上线了|已发版|发版了|已发布|发布了|已收口|收口了|已解决|解决了|已消除|消除了|已移除|移除了|已删除|删除了|已接入|接入了|已同步|同步了|已落地|落地了|已提交|提交了|已交付|交付了|已部署|部署了|已对齐|已经对齐|对齐了|处理完|跑完了|验证通过|验收通过|全部通过|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|单测(?:全部|都)?通过|全绿|闭环|划掉|勾掉|打勾|标(?:记)?(?:为)?完成|\b(?:done|completed|fixed|resolved|shipped|deployed|merged|implemented|removed|landed|pushed|verified|tested|synced|wired|paired|passed\s+all|all\s+tests?\s+pass(?:ed)?|tests?\s+(?:passed|green))\b/i;
 
 const PROJECT_TAG_ALIASES: Readonly<Record<string, readonly string[]>> = {
   自助酒馆: ["酒馆", "taproom", "partyos"],
@@ -200,6 +204,7 @@ const SEMANTIC_CONCEPT_RULES: readonly ConceptRule[] = [
   { id: "domain_avatar", tier: "domain", cn: ["头像", "形象", "名片头像", "伴侣形象"], en: ["avatar", "companion", "mascot"] },
   { id: "domain_voice", tier: "domain", cn: ["语音", "通话", "声纹", "麦克风", "朗读"], en: ["voice", "audio", "tts", "asr", "mic", "microphone", "speech", "realtime"] },
   { id: "domain_auth", tier: "domain", cn: ["登录", "鉴权", "认证", "授权", "配对", "认主", "凭证", "令牌"], en: ["login", "auth", "oauth", "pairing", "token", "credential", "jwt"] },
+  { id: "domain_captcha", tier: "domain", cn: ["验证码", "图形验证", "人机验证", "动态码"], en: ["captcha", "otp", "totp", "verification", "passcode"] },
   { id: "domain_search", tier: "domain", cn: ["搜索栏", "搜索", "检索", "查找"], en: ["search", "searchbar", "query", "find"] },
   { id: "domain_settings", tier: "domain", cn: ["设置页", "设置", "偏好"], en: ["setting", "settings", "preference", "preferences"] },
   { id: "domain_flicker", tier: "domain", cn: ["闪烁", "闪屏", "抖动", "白屏", "黑屏"], en: ["flicker", "flash", "jitter", "blank", "glitch"] },
@@ -228,6 +233,16 @@ const SEMANTIC_CONCEPT_RULES: readonly ConceptRule[] = [
   { id: "qual_ui", tier: "qualifier", cn: ["界面", "页面", "视图", "组件", "弹窗", "抽屉", "按钮", "入口", "图标", "徽章"], en: ["ui", "ux", "view", "drawer", "modal", "button", "btn", "icon", "badge", "tab", "card"] },
   { id: "qual_doc", tier: "qualifier", cn: ["文档", "说明", "报告", "周报", "日报"], en: ["doc", "docs", "readme", "report"] },
 ];
+
+const PLATFORM_ONLY_CONCEPTS: ReadonlySet<string> = new Set([
+  "platform_desktop",
+  "platform_mobile",
+  "platform_harmony",
+  "platform_relay",
+  "platform_hostd",
+  "os_ios",
+  "os_android",
+]);
 
 const EXCLUSIVE_CONCEPT_GROUPS: ReadonlyArray<{
   members: readonly string[];
@@ -325,12 +340,13 @@ export function normalizeTaskText(raw: string): string {
     .replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
-/** True when text contains neither prompt-injection payloads, hidden control chars, nor raw secrets. */
+/** True when text contains neither prompt-injection payloads, forged control headers, hidden control chars, nor raw secrets. */
 export function hasSafeCompletionText(text: string): boolean {
   if (!text) return true;
   if (CONTROL_CHAR_RE.test(text)) return false;
   const nfkc = text.normalize("NFKC");
   if (INSTRUCTION_INJECTION_RE.test(nfkc)) return false;
+  if (FORGED_CONTROL_HEADER_RE.test(nfkc)) return false;
   if (redact(text) !== text) return false;
   if (/\b(?:secret|api)[_-]?key\s*[:=]/i.test(nfkc)) return false;
   return true;
@@ -374,7 +390,8 @@ export function isSessionOutputCompleted(
     return false;
   }
 
-  // Reject pure planning/discussion/negation responses.
+  // Reject pure planning/discussion/negation/partial responses — EVERY clause must stay free of
+  // trailing caveats, unfinished work, questions, or failure signals.
   const sentences = clean
     .split(CLAUSE_SPLIT_RE)
     .map((s) => s.trim())
@@ -382,12 +399,11 @@ export function isSessionOutputCompleted(
   let hasPositiveCompletion = false;
   for (const sentence of sentences) {
     const maskedSentence = maskResolvedDefectMentions(sentence);
-    if (CLAUSE_NEGATIVE_OR_FUTURE_RE.test(maskedSentence)) continue;
-    if (IN_PROGRESS_OR_PARTIAL_RE.test(maskedSentence)) continue;
-    if (FAILURE_OR_REJECTION_RE.test(maskedSentence)) continue;
+    if (IN_PROGRESS_OR_PARTIAL_RE.test(maskedSentence)) return false;
+    if (FAILURE_OR_REJECTION_RE.test(maskedSentence)) return false;
+    if (CLAUSE_NEGATIVE_OR_FUTURE_RE.test(maskedSentence)) return false;
     if (COMPLETION_VERB_RE.test(sentence)) {
       hasPositiveCompletion = true;
-      break;
     }
   }
   if (!hasPositiveCompletion) return false;
@@ -865,6 +881,47 @@ export function scoreSemanticTaskMatch(
   };
 }
 
+const REMINDER_CREATE_CLAUSE_RE = /(?:提醒|通知我|叫我)/;
+const TRAILING_CAVEAT_CUE_RE =
+  /未|没|不|别|并非|取消|待确认|还差|差最后|还缺|缺最后|剩余|剩下|待部署|待验证|待测试|待上线|待发布|待合并|待合入|待联调|待收口|尚未|暂未|待继续|继续跟进|还要|还需要|下一步|不过|但是|但|只是|除了|失败|报错|挂了|出错|异常|崩了|崩溃|卡住|受阻|阻塞|被拒|拒绝|打回|回滚|放弃|还在|进行中|一半|部分完成|第一步|第[一二三]阶段|[吗么？?]|\b(?:not|never|pending|but|however|except|still|remaining|left|yet|halfway|partial(?:ly)?|failed|failing|error|crash(?:ed)?|blocked|rejected|broken|reverted|wip|in\s+progress|todo\s+next|needs?\s+(?:testing|deployment|verification|confirmation))\b/i;
+
+/**
+ * Returns true when a trailing clause after `matchedIdx` carries a negation, partial-progress,
+ * deferral, or question caveat about the SAME task (as opposed to explicitly naming a different
+ * open task, e.g. `"核账已完成，但月结还没处理完"`, or appending an unrelated reminder-create command
+ * like `"提交日报已完成，45分钟后提醒我喝水"`).
+ */
+export function hasTrailingCaveatClause(
+  clauses: readonly string[],
+  matchedIdx: number,
+  targetTaskId: string,
+  openTasks: readonly WorkspaceTask[],
+): boolean {
+  const otherTasks = openTasks.filter((t) => t.id !== targetTaskId && t.status !== "done");
+  const mentionsOtherTask = (clause: string): boolean => {
+    const normClause = normalizeTaskText(clause);
+    const clauseCodes = new Set(extractTaskCodes(clause));
+    for (const other of otherTasks) {
+      if (other.id.length >= MIN_LITERAL_TASK_ID_CHARS && clause.includes(other.id)) return true;
+      if (extractTaskCodes(other.title).some((c) => clauseCodes.has(c))) return true;
+      const fullNorm = normalizeTaskText(other.title);
+      const coreNorm = normalizeTaskText(stripTaskPrefixes(other.title) || other.title);
+      if (fullNorm.length >= MIN_LITERAL_TITLE_CHARS && normClause.includes(fullNorm)) return true;
+      if (coreNorm.length >= MIN_CORE_NORMALIZED_CHARS && normClause.includes(coreNorm)) return true;
+    }
+    return false;
+  };
+  for (let j = matchedIdx + 1; j < clauses.length; j += 1) {
+    const tail = clauses[j]!;
+    if (mentionsOtherTask(tail)) break;
+    if (REMINDER_CREATE_CLAUSE_RE.test(tail) && !TRAILING_CAVEAT_CUE_RE.test(maskResolvedDefectMentions(tail))) {
+      continue;
+    }
+    if (hasNonCompletionOrBlockingCue(tail)) return true;
+  }
+  return false;
+}
+
 /**
  * Deterministic semantic verifier replacing brittle `evidence.includes(row.task.title)` in `SideAssistant`.
  * Confirms that completion `evidence` genuinely refers to `task` (via exact ID, unique task code,
@@ -879,6 +936,7 @@ export function doesCompletionEvidenceMatchTask(
     agentTitle?: string;
     agentCwd?: string;
     sourceTaskId?: string;
+    isAgentNotice?: boolean;
   },
 ): { matched: boolean; score: number; reason: string } {
   const cleanEvidence = evidence.normalize("NFKC").trim();
@@ -894,7 +952,7 @@ export function doesCompletionEvidenceMatchTask(
   const core = stripTaskPrefixes(task.title) || task.title;
   const coreNorm = normalizeTaskText(core);
 
-  if (task.id.length >= MIN_LITERAL_TASK_ID_CHARS && cleanEvidence.includes(task.id)) {
+  if (!opts?.isAgentNotice && task.id.length >= MIN_LITERAL_TASK_ID_CHARS && cleanEvidence.includes(task.id)) {
     return { matched: true, score: 1, reason: "literal-task-id" };
   }
 
@@ -1270,6 +1328,17 @@ export async function judgeTaskCompletionsWithLlm(
   const verified: MatchedTaskCompletion[] = [];
   const seenIds = new Set<string>();
   const combinedEvidence = [ctx.agentTitle, ctx.askedText, ctx.spokenText, evidenceBody].filter(Boolean).join("\n");
+  const countNonPlatformHits = (s: SemanticMatchScore): number =>
+    s.matchedIdentifiers.length +
+    s.matchedStems.length +
+    s.matchedConcepts.filter((c) => !PLATFORM_ONLY_CONCEPTS.has(c)).length;
+
+  const deterministicBestScoreById = new Map<string, number>();
+  for (const cand of candidates) {
+    const sTitle = scoreSemanticTaskMatch(combinedEvidence, cand, ctx);
+    const sGoal = cand.goal ? scoreSemanticTaskMatch(combinedEvidence, { ...cand, title: `${cand.title} ${cand.goal}` }, ctx) : sTitle;
+    deterministicBestScoreById.set(cand.id, Math.max(sTitle.score, sGoal.score));
+  }
 
   for (const prop of proposals) {
     if (seenIds.has(prop.taskId)) continue;
@@ -1278,17 +1347,30 @@ export async function judgeTaskCompletionsWithLlm(
     if (!task) continue;
     if (!passesProjectFence(task, ctx, fullHaystack)) continue;
 
-    // Cross-verify against title OR goal so hallucinated totally unrelated tasks cannot pass.
+    // Cross-verify against title OR goal: require at least one NON-PLATFORM core subject signal
+    // plus minimum semantic anchor score so shared broad platform words ("桌面端") never pass hallucinated tasks.
     const titleScore = scoreSemanticTaskMatch(combinedEvidence, task, ctx);
     const goalTask: WorkspaceTask = task.goal ? { ...task, title: `${task.title} ${task.goal}` } : task;
     const goalScore = task.goal ? scoreSemanticTaskMatch(combinedEvidence, goalTask, ctx) : titleScore;
     if (titleScore.hasVendorConflict || goalScore.hasVendorConflict) continue;
 
-    const hasDeterministicAnchor =
-      titleScore.matchedSubjectSignalCount >= 1 ||
-      goalScore.matchedSubjectSignalCount >= 1 ||
-      task.assigneeAgentKey === ctx.agentKey;
-    if (!hasDeterministicAnchor) continue;
+    const bestAnchorScore = Math.max(titleScore.score, goalScore.score);
+    const nonPlatformHits = Math.max(countNonPlatformHits(titleScore), countNonPlatformHits(goalScore));
+    const hasStrongNonPlatformAnchor =
+      task.assigneeAgentKey === ctx.agentKey ||
+      (nonPlatformHits >= 1 && bestAnchorScore >= LLM_JUDGE_MIN_ANCHOR_SCORE);
+    if (!hasStrongNonPlatformAnchor) continue;
+
+    // Reject if another open task is a strictly stronger deterministic match for this exact evidence.
+    let beatenByStrongerRival = false;
+    for (const [otherId, otherScore] of deterministicBestScoreById) {
+      if (otherId === task.id) continue;
+      if (otherScore >= SEMANTIC_AGENT_SCORE_THRESHOLD && otherScore - bestAnchorScore >= SEMANTIC_SCORE_MARGIN_MIN) {
+        beatenByStrongerRival = true;
+        break;
+      }
+    }
+    if (beatenByStrongerRival) continue;
 
     seenIds.add(task.id);
     verified.push({
@@ -1401,7 +1483,12 @@ export function matchConversationalTaskCompletions(
   if (!clean || !hasSafeCompletionText(clean)) return [];
 
   const isOkNotice = Boolean(opts?.isVerifiedOkAgentNotice);
-  if (isOkNotice && (INCOMPLETE_WAKE_SUMMARY_RE.test(clean) || FAILURE_OR_REJECTION_RE.test(maskResolvedDefectMentions(clean)))) {
+  if (
+    isOkNotice &&
+    (INCOMPLETE_WAKE_SUMMARY_RE.test(clean) ||
+      IN_PROGRESS_OR_PARTIAL_RE.test(maskResolvedDefectMentions(clean)) ||
+      FAILURE_OR_REJECTION_RE.test(maskResolvedDefectMentions(clean)))
+  ) {
     return [];
   }
 
@@ -1425,6 +1512,13 @@ export function matchConversationalTaskCompletions(
 
   const matched = new Map<string, WorkspaceTask>();
   if (isOkNotice) {
+    const noticeClauses = clean
+      .split(CLAUSE_SPLIT_RE)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (noticeClauses.some((c) => hasNonCompletionOrBlockingCue(c))) {
+      return [];
+    }
     if (opts?.sourceTaskId) {
       const bySource = openPool.find((t) => t.id === opts.sourceTaskId);
       if (bySource) matched.set(bySource.id, bySource);
@@ -1489,7 +1583,7 @@ export function matchConversationalTaskCompletions(
       if (matched.has(t.id)) continue;
       if (t.id.length >= MIN_LITERAL_TASK_ID_CHARS && clause.includes(t.id)) {
         const rem = clause.replace(t.id, " ");
-        if (checkRemainderPositive(rem, nextClause)) {
+        if (checkRemainderPositive(rem, nextClause) && !hasTrailingCaveatClause(clauses, idx, t.id, openPool)) {
           matched.set(t.id, t);
           clauseMatchedExplicit = true;
         }
@@ -1504,7 +1598,7 @@ export function matchConversationalTaskCompletions(
       if (matched.has(target.id)) continue;
       const codeRe = new RegExp(code.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&"), "ig");
       const rem = clause.replace(codeRe, " ");
-      if (checkRemainderPositive(rem, nextClause)) {
+      if (checkRemainderPositive(rem, nextClause) && !hasTrailingCaveatClause(clauses, idx, target.id, openPool)) {
         matched.set(target.id, target);
         clauseMatchedExplicit = true;
       }
@@ -1519,13 +1613,13 @@ export function matchConversationalTaskCompletions(
       const coreNorm = normalizeTaskText(coreTitle);
       if (fullTitle.length >= MIN_LITERAL_TITLE_CHARS && clause.includes(fullTitle) && fullCounts.get(fullNorm) === 1) {
         const rem = clause.replace(fullTitle, " ");
-        if (checkRemainderPositive(rem, nextClause)) {
+        if (checkRemainderPositive(rem, nextClause) && !hasTrailingCaveatClause(clauses, idx, t.id, openPool)) {
           matched.set(t.id, t);
           clauseMatchedExplicit = true;
         }
       } else if (coreTitle.length >= MIN_CORE_NORMALIZED_CHARS && clause.includes(coreTitle) && coreCounts.get(coreNorm) === 1) {
         const rem = clause.replace(coreTitle, " ");
-        if (checkRemainderPositive(rem, nextClause)) {
+        if (checkRemainderPositive(rem, nextClause) && !hasTrailingCaveatClause(clauses, idx, t.id, openPool)) {
           matched.set(t.id, t);
           clauseMatchedExplicit = true;
         }
@@ -1537,6 +1631,7 @@ export function matchConversationalTaskCompletions(
       const semScored: Array<{ task: WorkspaceTask; score: number }> = [];
       for (const t of openPool) {
         if (matched.has(t.id)) continue;
+        if (hasTrailingCaveatClause(clauses, idx, t.id, openPool)) continue;
         const coreNorm = normalizeTaskText(stripTaskPrefixes(t.title) || t.title);
         if (coreNorm.length < MIN_CORE_NORMALIZED_CHARS || (coreCounts.get(coreNorm) ?? 0) > 1) continue;
         const sem = scoreSemanticTaskMatch(clause, t, { spaceName: opts?.sourceSpaceName });

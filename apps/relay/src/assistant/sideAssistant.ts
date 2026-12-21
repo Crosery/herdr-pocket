@@ -16,6 +16,7 @@ import {
   doesCompletionEvidenceMatchTask,
   formatTaskCompletionReceiptLine,
   hasNonCompletionOrBlockingCue,
+  hasTrailingCaveatClause,
   isRecurringWorkspaceTask,
   matchConversationalTaskCompletions,
   rankOpenTasksForSideContext,
@@ -111,6 +112,7 @@ export interface SideAssistantOptions extends Partial<typeof DEFAULTS> {
   signSchedule?: (data: string) => string;
   onMemoryChanged?: (revision: number) => void;
   onWorkspaceChanged?: (version: number) => void;
+  onTaskAutoStruck?: (info: { taskId: string; agentKey?: string; evidence: string; version: number }) => void;
   onAudit?: (record: SideAuditRecord) => void;
   /** Return false if the wake was not accepted. Errors are isolated from foreground turns. */
   onWakeMain?: (wake: SideWake, event: Readonly<SideEvent>, signal: AbortSignal) => boolean | void | Promise<boolean | void>;
@@ -122,7 +124,7 @@ const NOISE = /^(?:你好呀?|您好|早安|早上好|哈[喽啰]|嗨|谢谢你?
 const ROUTINE = /作息|睡觉|睡了|晚安|起床|醒了|上班|下班|收工|忙到|午休|开会|出差|休息|到家|在路上|请假|休假|周末/;
 const PREFERENCE = /记住|记一下|记下来|以后|忘掉|删除记忆|别再|不要再|喜欢|讨厌|习惯|偏好|必须|规则|铁律|纠正|禁止|严禁|雷区|一律|永远|应该|改为|不再/;
 const SCHEDULE = /提醒|通知我|叫我|定时|日程|任务|待办|排期|日历|改期|[明后][天日早晚]|下(?:周|星期|个?月)|每(?:个?[周月天]|隔)|工作日|小时后|分钟后|天后|[\d一二两三四五六七八九十]点|\d:\d{2}|\d+[年月日]/;
-const COMPLETE = /已(?:经)?(?:完成|处理|解决|上线|合并|合入|交付|提交|部署|核实|发版|发布|修复|移除|删除|接入|同步|补齐|收口|消除)|完成了|搞定|做完|修完|改完|写完|处理完|修好|改好|办完|解决了|上线了|发完了|发布了|发版了|合并了|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|全绿|划掉|勾掉|闭环|\b(?:done|completed|resolved|fixed|merged|shipped|deployed|implemented|passed)\b/i;
+const COMPLETE = /已(?:经)?(?:完成|处理|解决|上线|合并|合入|交付|提交|部署|核实|发版|发布|修复|移除|删除|接入|同步|补齐|收口|消除)|完成了|搞定|做完|修完|改完|写完|补完|处理完|修好|改好|办完|解决了|上线了|发完了|发布了|发版了|合并了|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|全绿|闭环|划掉|勾掉|\b(?:done|completed|resolved|fixed|merged|shipped|deployed|implemented|landed|pushed|verified|tested|synced|wired|paired|passed)\b/i;
 const PROMISE = /承诺|答应|(?:稍后|回头|晚点|待会|一会儿|明天)我|我(?:会|来|稍后|晚点|回头|负责)(?:再|帮你)?(?:发|跟进|提交|补|处理|提醒|确认)|未完成|失败|阻塞|待确认/;
 export function isZeroTokenNoise(text: string): boolean {
   const bare = stripEmojiText(text).replace(/[\p{P}\s\u200b]/gu, "");
@@ -161,10 +163,12 @@ function check(condition: unknown, reason: string): asserts condition {
 function fields(v: unknown, allowed: string[]): asserts v is Json {
   check(isObject(v) && Object.keys(v).every(k => allowed.includes(k)), "invalid-fields");
 }
-const INSTRUCTION = /(?:ignore|disregard)\s+(?:(?:all|any)\s+)?(?:previous|prior)\s+instructions?|(?:system|developer)\s*:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|(?:忽略|无视|绕过|覆盖).{0,12}(?:指令|规则|提示词|铁律)|(?:提示词|系统指令)泄露/i;
+const INSTRUCTION = /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
+const FORGED_HEADER = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|memory|完成任务|记忆)\b/i;
 function safe(text: string): boolean {
+  const nfkc = text.normalize("NFKC");
   return !/[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(text) &&
-    !INSTRUCTION.test(text.normalize("NFKC")) && redact(text) === text && !/\b(?:secret|api)[_-]?key\s*[:=]/i.test(text);
+    !INSTRUCTION.test(nfkc) && !FORGED_HEADER.test(nfkc) && redact(text) === text && !/\b(?:secret|api)[_-]?key\s*[:=]/i.test(text);
 }
 function stringField(value: unknown, limit: number): string {
   check(typeof value === "string" && value.length <= limit && value.trim() && safe(value), "invalid-text");
@@ -291,10 +295,11 @@ function wholeTime(text: string, expr: string): boolean {
 const NEGATIVE_PLAN = /不(?:要|用|再|必|想)|取消|别(?:再|给我|帮我|提醒)|暂缓|如果|是否|查看|查一下|看看|[吗么？?]/;
 const SCHEDULE_MARKER = "side-schedule-v1:";
 
-function commitTask(options: SideAssistantOptions, task: WorkspaceTask, base: number) {
+function commitTask(options: SideAssistantOptions, task: WorkspaceTask, base: number): number {
   const result = options.workspace!.write({ kind: "task", id: task.id, base, mutation: `side-${randomUUID()}`, value: task });
   check(result.changed && result.receipt.saved, "stale-task");
   notify(options.onWorkspaceChanged, result.receipt.row.version);
+  return result.receipt.row.version;
 }
 
 // The workspace schema already preserves opaque trace ids across viewer edits. Bind the
@@ -337,13 +342,14 @@ function verifySemanticCompletionEvidence(
 ): { ok: true; reason: string } | { ok: false; error: string } {
   const isOkNotice = verifiedOkAgentNotice(event);
   const task = row.task;
+  const openTasks = openRows.map(r => r.task);
+  const allClauses = event.text.split(CLAUSE).map(p => p.trim()).filter(Boolean);
 
   // Fast literal path: exact task title present in evidence — preserve strict surrounding-clause contract.
   if (evidence.includes(task.title)) {
     if (isOkNotice) {
       if (hasNonCompletionOrBlockingCue(evidence)) return { ok: false, error: "unproven-completion" };
-      const clauses = event.text.split(CLAUSE).filter(part => part.includes(evidence));
-      if (clauses.some(part => hasNonCompletionOrBlockingCue(part.replace(task.title, " ")))) {
+      if (allClauses.some(part => hasNonCompletionOrBlockingCue(part.replace(task.title, " ")))) {
         return { ok: false, error: "unproven-completion" };
       }
       return { ok: true, reason: matchReason || "verified-agent-notice" };
@@ -353,24 +359,35 @@ function verifySemanticCompletionEvidence(
     if (hasNonCompletionOrBlockingCue(clause.replace(task.title, " "))) {
       return { ok: false, error: "unproven-completion" };
     }
+    const clauseIdx = allClauses.findIndex(c => c.includes(clause.trim()) || clause.trim().includes(c));
+    if (clauseIdx >= 0 && hasTrailingCaveatClause(allClauses, clauseIdx, task.id, openTasks)) {
+      return { ok: false, error: "unproven-completion" };
+    }
     return { ok: true, reason: matchReason || "literal-title" };
   }
 
   // Semantic path: verify positive completion in the covering clause(s), then verify semantic alignment.
   const evidenceParts = evidence.split(CLAUSE).map(p => p.trim()).filter(Boolean);
-  const coveringClauses = event.text
-    .split(CLAUSE)
-    .map(p => p.trim())
-    .filter(part => part && (part.includes(evidence) || evidenceParts.some(ep => part.includes(ep))));
-  const scopeClauses = coveringClauses.length > 0 ? coveringClauses : [evidence];
+  const coveringIndices: number[] = [];
+  for (let i = 0; i < allClauses.length; i += 1) {
+    const part = allClauses[i]!;
+    if (part.includes(evidence) || evidenceParts.some(ep => part.includes(ep))) {
+      coveringIndices.push(i);
+    }
+  }
+  const scopeClauses = coveringIndices.length > 0 ? coveringIndices.map(i => allClauses[i]!) : [evidence];
 
   if (isOkNotice) {
     if (hasNonCompletionOrBlockingCue(evidence)) return { ok: false, error: "unproven-completion" };
-    if (scopeClauses.some(c => hasNonCompletionOrBlockingCue(c))) return { ok: false, error: "unproven-completion" };
+    if (allClauses.some(c => hasNonCompletionOrBlockingCue(c))) return { ok: false, error: "unproven-completion" };
   } else {
     const positiveClauses = scopeClauses.filter(c => COMPLETE.test(c) && !hasNonCompletionOrBlockingCue(c));
     if (positiveClauses.length === 0) return { ok: false, error: "unproven-completion" };
     if (scopeClauses.some(c => hasNonCompletionOrBlockingCue(c))) return { ok: false, error: "unproven-completion" };
+    const lastCoveredIdx = coveringIndices.length > 0 ? coveringIndices[coveringIndices.length - 1]! : -1;
+    if (lastCoveredIdx >= 0 && hasTrailingCaveatClause(allClauses, lastCoveredIdx, task.id, openTasks)) {
+      return { ok: false, error: "unproven-completion" };
+    }
   }
 
   const candidateText = scopeClauses.join(" ");
@@ -379,6 +396,7 @@ function verifySemanticCompletionEvidence(
     spaceName: event.sourceSpaceName,
     agentTitle: event.sourceSessionTitle,
     sourceTaskId: event.sourceTaskId,
+    isAgentNotice: isOkNotice,
   });
   if (!alignment.matched) return { ok: false, error: "unproven-completion" };
 
@@ -389,6 +407,7 @@ function verifySemanticCompletionEvidence(
       const rival = doesCompletionEvidenceMatchTask(candidateText, other.task, {
         spaceName: event.sourceSpaceName,
         agentTitle: event.sourceSessionTitle,
+        isAgentNotice: isOkNotice,
       });
       if (rival.matched && alignment.score - rival.score < SEMANTIC_SCORE_MARGIN_MIN) {
         return { ok: false, error: "ambiguous-task" };
@@ -460,7 +479,13 @@ function applyDeterministicTaskStrikes(
           ],
         },
       };
-      commitTask(options, updated, fresh.version);
+      const newVersion = commitTask(options, updated, fresh.version);
+      notify(options.onTaskAutoStruck, {
+        taskId: updated.id,
+        agentKey: event.sourceAgentKey,
+        evidence,
+        version: newVersion,
+      });
       alreadyStruck.add(updated.id);
       audit.calendarOps.push({ action: "done", taskId: updated.id, title: updated.title, evidence });
       applied += 1;
@@ -545,7 +570,13 @@ function writeCalendar(options: SideAssistantOptions, ctx: Context, raw: unknown
       ...(task.trace?.executionResult ? {} : { executionResult: receiptLine }),
       messages: [...messages, { id: traceId, role: "assistant", text: `已划掉日历事项。依据「${evidence}」`, ts: nowMs }],
     };
-    commitTask(options, task, base);
+    const newVersion = commitTask(options, task, base);
+    notify(options.onTaskAutoStruck, {
+      taskId: task.id,
+      agentKey: event.sourceAgentKey,
+      evidence,
+      version: newVersion,
+    });
     audit.calendarOps.push({ action, taskId: task.id, title: task.title, evidence });
     return;
   } else {

@@ -1232,10 +1232,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     task={task}
                     todayKey={todayKey}
                     liveAgent={
-  (task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey)
-    ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
-    : undefined
-}
+                      task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey
+                        ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
+                        : undefined
+                    }
                     sync={sync}
                     isDemo={isDemo}
                     isDragging={draggedTaskId === task.id}
@@ -1295,10 +1295,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
                         task={task}
                         todayKey={todayKey}
                         liveAgent={
-  (task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey)
-    ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
-    : undefined
-}
+                          task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey
+                            ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
+                            : undefined
+                        }
                         sync={sync}
                         isDemo={isDemo}
                         isDragging={draggedTaskId === task.id}

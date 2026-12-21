@@ -1188,13 +1188,60 @@ function NewCalendarTaskSheet({
   );
 }
 
+function isRedundantMobileReceiptText(
+  text: string,
+  receipt: NonNullable<NonNullable<WorkspaceTask["trace"]>["completionReceipt"]> | undefined,
+): boolean {
+  if (!receipt) return false;
+  const cleanText = text.trim();
+  const cleanSummary = receipt.summary.trim();
+  if (!cleanText || !cleanSummary) return false;
+  return (
+    cleanText === cleanSummary ||
+    (cleanText.startsWith("自动核销 · 来自") && cleanText.includes(cleanSummary)) ||
+    (cleanText.startsWith("已划掉日历事项。") && cleanText.includes(cleanSummary))
+  );
+}
+
+export function MobileTaskCompletionReceiptCard({
+  task,
+}: {
+  task: Pick<WorkspaceTask, "status" | "trace">;
+}) {
+  const p = usePalette();
+  const receipt = task.status === "done" ? task.trace?.completionReceipt : undefined;
+  if (!receipt) return null;
+  const originLabel =
+    [receipt.deviceName, receipt.sessionTitle].filter(Boolean).join(" / ") || "在线会话";
+  return (
+    <View
+      testID="mobile-task-completion-receipt"
+      style={{
+        padding: space.sm,
+        borderRadius: radius.sm,
+        backgroundColor: p.surface2,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: p.divider,
+        gap: 3,
+      }}
+    >
+      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+        自动核销回执 · {originLabel} · {formatFullTimestamp(receipt.completedAt)}
+      </Text>
+      <Text selectable style={{ fontSize: 13, lineHeight: 19, color: p.ink }}>
+        {receipt.summary}
+      </Text>
+    </View>
+  );
+}
+
 /**
  * Rich, spacious Task Detail swipe-down `PocketSheet`:
  * - Full readable title, goal, notes, status & priority pills, schedule & auto-wake switch.
  * - AI execution trace timeline when present.
  * - Instant edit mode + safe `PocketDialog` delete confirmation.
  */
-function TaskDetailSheet({
+export function TaskDetailSheet({
   visible,
   task,
   todayKey,
@@ -1284,11 +1331,19 @@ function TaskDetailSheet({
   }, [onDeleted, onError, task.id]);
 
   const trace = task.trace;
+  const visibleCompletionReceipt = task.status === "done" ? trace?.completionReceipt : undefined;
+  const visibleExecutionResult =
+    trace?.executionResult && !isRedundantMobileReceiptText(trace.executionResult, visibleCompletionReceipt)
+      ? trace.executionResult
+      : undefined;
+  const visibleTraceMessages = (trace?.messages ?? []).filter(
+    (msg) => !isRedundantMobileReceiptText(msg.text, visibleCompletionReceipt),
+  );
   const hasTrace = Boolean(
-    trace?.executionResult ||
+    visibleExecutionResult ||
       trace?.sessionSnapshot ||
-      trace?.completionReceipt ||
-      (trace?.messages && trace.messages.length > 0),
+      visibleCompletionReceipt ||
+      visibleTraceMessages.length > 0,
   );
 
   return (
@@ -1597,30 +1652,8 @@ function TaskDetailSheet({
                   {trace.sessionSnapshot.spaceName ? ` / ${trace.sessionSnapshot.spaceName}` : ""}
                 </Text>
               ) : null}
-              {trace?.completionReceipt ? (
-                <View
-                  style={{
-                    padding: space.sm,
-                    borderRadius: radius.sm,
-                    backgroundColor: p.surface2,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
-                    gap: 3,
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
-                    自动核销回执 ·{" "}
-                    {[trace.completionReceipt.deviceName, trace.completionReceipt.sessionTitle]
-                      .filter(Boolean)
-                      .join(" / ") || "在线会话"}{" "}
-                    · {formatFullTimestamp(trace.completionReceipt.completedAt)}
-                  </Text>
-                  <Text selectable style={{ fontSize: 13, lineHeight: 19, color: p.ink }}>
-                    {trace.completionReceipt.summary}
-                  </Text>
-                </View>
-              ) : null}
-              {trace?.executionResult ? (
+              <MobileTaskCompletionReceiptCard task={task} />
+              {visibleExecutionResult ? (
                 <View
                   style={{
                     padding: space.sm,
@@ -1631,11 +1664,11 @@ function TaskDetailSheet({
                   }}
                 >
                   <Text selectable style={{ fontSize: 13.5, lineHeight: 20, color: p.ink }}>
-                    {trace.executionResult}
+                    {visibleExecutionResult}
                   </Text>
                 </View>
               ) : null}
-              {trace?.messages?.map((msg) => (
+              {visibleTraceMessages.map((msg) => (
                 <View
                   key={msg.id}
                   style={{

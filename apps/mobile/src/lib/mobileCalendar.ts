@@ -454,5 +454,9 @@ export function applyWorkspaceTaskPatch(
   else delete updated.triggerAssistant;
   if (nextTriggerAt !== undefined) updated.triggerAt = nextTriggerAt;
   else delete updated.triggerAt;
+  if (task.status === "done" && updated.status !== "done" && updated.trace?.completionReceipt) {
+    const { completionReceipt: _stale, ...restTrace } = updated.trace;
+    updated.trace = restTrace;
+  }
   return updated;
 }

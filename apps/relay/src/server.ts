@@ -15,6 +15,7 @@ import {
   WORKSPACE_LIMITS,
   type AcpHarnessInfoView,
   type HostTasksWriteResponse,
+  type WorkspaceTask,
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
   isJoinId,
@@ -684,6 +685,7 @@ export class Relay {
       signSchedule: (data) => this.config.hmacAnchor(data),
       onMemoryChanged: (revision) => this.toViewers({ type: "assistant_memories", revision, by: "assistant" }),
       onWorkspaceChanged: (version) => this.toViewers({ type: "assistant_workspace", version }),
+      onTaskAutoStruck: (info) => this.assistant.recordExternalAutoStrike(info),
       onAudit: (rec: SideAuditRecord) => {
         this.assistant.recordSideAudit({
           id: rec.id,
@@ -1892,8 +1894,18 @@ export class Relay {
             sendJson(res, 200, preview);
             return;
           }
+          const reopenedHostTasks: Array<{ id: string; prev: WorkspaceTask }> = [];
+          for (const nextTask of tasks) {
+            const prevTask = this.workspace.getTask(nextTask.id)?.task ?? null;
+            if (prevTask?.status === "done" && nextTask.status !== "done") {
+              reopenedHostTasks.push({ id: nextTask.id, prev: prevTask });
+            }
+          }
           const batchTag = randomBytes(6).toString("hex");
           const rows = this.workspace.upsertTasks(tasks, { mutationPrefix: `hrp-${callerId}-${batchTag}` });
+          for (const reopened of reopenedHostTasks) {
+            this.assistant.notifyTaskReopened(reopened.id, reopened.prev);
+          }
           const lastVersion = rows.length > 0 ? rows[rows.length - 1]!.version : 0;
           if (lastVersion > 0) {
             this.toViewers({ type: "assistant_workspace", version: lastVersion });
@@ -1947,7 +1959,35 @@ export class Relay {
               typeof (body as { id?: unknown }).id === "string"
                 ? this.workspace.getTask((body as { id: string }).id)?.task ?? null
                 : null;
-            const { receipt, changed } = this.workspace.write(body);
+            let writeInput: unknown = body;
+            if (
+              prevTask?.status === "done" &&
+              body &&
+              typeof body === "object" &&
+              !Array.isArray(body) &&
+              (body as { kind?: unknown }).kind === "task"
+            ) {
+              const rawVal = (body as { value?: unknown }).value;
+              if (
+                rawVal &&
+                typeof rawVal === "object" &&
+                !Array.isArray(rawVal) &&
+                (rawVal as { status?: unknown }).status !== "done"
+              ) {
+                const rawTrace = (rawVal as { trace?: unknown }).trace;
+                if (rawTrace && typeof rawTrace === "object" && !Array.isArray(rawTrace) && "completionReceipt" in rawTrace) {
+                  const { completionReceipt: _stale, ...cleanTrace } = rawTrace as Record<string, unknown>;
+                  writeInput = {
+                    ...(body as Record<string, unknown>),
+                    value: {
+                      ...(rawVal as Record<string, unknown>),
+                      trace: cleanTrace,
+                    },
+                  };
+                }
+              }
+            }
+            const { receipt, changed } = this.workspace.write(writeInput);
             sendJson(res, 200, receipt);
             if (changed && receipt.saved) {
               if (
@@ -1956,7 +1996,7 @@ export class Relay {
                 receipt.row.value &&
                 receipt.row.value.status !== "done"
               ) {
-                this.assistant.notifyTaskReopened(receipt.row.id);
+                this.assistant.notifyTaskReopened(receipt.row.id, prevTask);
               }
               this.toViewers({ type: "assistant_workspace", version: receipt.row.version });
             }

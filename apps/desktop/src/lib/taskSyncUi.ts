@@ -339,7 +339,7 @@ export function deriveBoardSyncBanner(input: {
 }
 
 export function deriveTaskTraceSyncState(input: {
-  task: Pick<TaskCard, "id" | "trace">;
+  task: Pick<TaskCard, "id" | "trace"> & { status?: TaskCard["status"] };
   sync?: BoardSync;
   isDemo: boolean;
 }): TaskTraceSyncPresentation {
@@ -351,7 +351,7 @@ export function deriveTaskTraceSyncState(input: {
       (Boolean(task.trace.executionResult?.trim()) ||
         (task.trace.messages?.length ?? 0) > 0 ||
         Boolean(task.trace.sessionSnapshot) ||
-        Boolean(task.trace.completionReceipt)),
+        Boolean(task.status === "done" && task.trace.completionReceipt)),
   );
 
   if (hasConflict) {
