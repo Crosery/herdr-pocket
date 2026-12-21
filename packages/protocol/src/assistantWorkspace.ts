@@ -30,10 +30,24 @@ export interface TaskTraceMessage {
   text: string;
   ts: number;
 }
+export interface TaskCompletionReceipt {
+  sourceKind: "agent_session" | "owner_chat" | "voice_call" | "agent_notice" | "calendar_trigger";
+  deviceId?: string;
+  deviceName?: string;
+  agentKey?: string;
+  sessionTitle?: string;
+  sessionKey?: string;
+  spaceName?: string;
+  harness?: string;
+  summary: string;
+  matchReason?: string;
+  completedAt: number;
+}
 export interface TaskExecutionTrace {
   sessionSnapshot?: TaskSessionSnapshot;
   messages: TaskTraceMessage[];
   executionResult?: string;
+  completionReceipt?: TaskCompletionReceipt;
 }
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;

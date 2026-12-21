@@ -363,6 +363,15 @@ function buildOneHostTask(
     (existing.scheduledTime ?? "") === scheduledTime &&
     existing.triggerAt === triggerAt;
 
+  const preservedTrace = existing?.trace
+    ? existing.status === "done" && status !== "done" && existing.trace.completionReceipt
+      ? (() => {
+          const { completionReceipt: _stale, ...rest } = existing.trace;
+          return rest;
+        })()
+      : existing.trace
+    : undefined;
+
   const task: WorkspaceTask = {
     id: taskId,
     title,
@@ -385,7 +394,7 @@ function buildOneHostTask(
     source: "hrp",
     sourceRef,
     ...(sourceUrl ? { sourceUrl } : {}),
-    ...(existing?.trace ? { trace: existing.trace } : {}),
+    ...(preservedTrace ? { trace: preservedTrace } : {}),
     createdAt: existing?.createdAt ?? opts.now,
     updatedAt: opts.now,
   };

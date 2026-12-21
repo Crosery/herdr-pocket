@@ -114,7 +114,8 @@ export const TaskAgendaView = memo(function TaskAgendaView({
 
               <div className="tb-agenda-items">
                 {group.tasks.map((task) => {
-                  const liveAgent = task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined;
+                  const agentKey = task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey;
+                  const liveAgent = agentKey ? agentByKey.get(agentKey) : undefined;
                   return (
                     <div key={task.id} className="tb-agenda-row">
                       <div className="tb-agenda-time-col mono">

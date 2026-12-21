@@ -61,6 +61,21 @@ import { formatTaskDetailSourceRef } from "./taskCalendarFilter";
 const COPY_FEEDBACK_MS = 1600;
 const PRIORITY_LIST: readonly TaskPriority[] = ["p0", "p1", "p2"] as const;
 
+function isRedundantCompletionReceiptText(
+  text: string,
+  receipt: NonNullable<NonNullable<TaskCard["trace"]>["completionReceipt"]> | undefined,
+): boolean {
+  if (!receipt) return false;
+  const cleanText = text.trim();
+  const cleanSummary = receipt.summary.trim();
+  if (!cleanText || !cleanSummary) return false;
+  return (
+    cleanText === cleanSummary ||
+    (cleanText.startsWith("自动核销 · 来自") && cleanText.includes(cleanSummary)) ||
+    (cleanText.startsWith("已划掉日历事项。") && cleanText.includes(cleanSummary))
+  );
+}
+
 export interface TaskDetailDrawerProps {
   task: TaskCard | null;
   todayKey: string;
@@ -183,8 +198,15 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [task, editingTitle, titleDraft, hasDirtyText, onUpdateTask, onSaveEdits]);
 
+  const visibleCompletionReceipt =
+    task?.status === "done" ? task.trace?.completionReceipt : undefined;
   const quickTargets = useMemo(() => computeQuickRescheduleTargets(todayKey), [todayKey]);
-  const timelineEntries = useMemo(() => (task ? buildTaskTimelineEntries(task) : []), [task]);
+  const timelineEntries = useMemo(() => {
+    if (!task) return [];
+    const all = buildTaskTimelineEntries(task);
+    if (!visibleCompletionReceipt) return all;
+    return all.filter((entry) => !isRedundantCompletionReceiptText(entry.text, visibleCompletionReceipt));
+  }, [task, visibleCompletionReceipt]);
 
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
@@ -706,7 +728,31 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   </div>
                 ) : null}
 
-                {/* AI Execution Result sub-card */}
+                {visibleCompletionReceipt ? (
+                  <div className="tb-trace-result-block" data-testid="task-detail-completion-receipt">
+                    <div className="tb-detail-section-head">
+                      <span className="tb-trace-sub-label">完成回执</span>
+                      <PocketBadge tone="mint">
+                        {formatTimestampFull(visibleCompletionReceipt.completedAt)}
+                      </PocketBadge>
+                    </div>
+                    <div className="tb-trace-result-card">
+                      <small className="mono">
+                        来源：
+                        {[visibleCompletionReceipt.deviceName, visibleCompletionReceipt.sessionTitle]
+                          .filter(Boolean)
+                          .join(" / ") || "在线会话"}
+                      </small>
+                      <p style={{ margin: "4px 0 0", overflowWrap: "anywhere" }}>
+                        {visibleCompletionReceipt.summary}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* AI Execution Result sub-card (suppressed when identical to rendered completion receipt) */}
+                {editingResult ||
+                !isRedundantCompletionReceiptText(activeDraft.values.executionResult, visibleCompletionReceipt) ? (
                 <div className="tb-trace-result-block">
                   <div className="tb-detail-section-head">
                     <span className="tb-trace-sub-label">AI 执行结论</span>
@@ -759,6 +805,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   )}
                   {renderRemoteHint("executionResult")}
                 </div>
+                ) : null}
 
                 {/* Chronological Timeline */}
                 {timelineEntries.length > 0 ? (

@@ -476,5 +476,9 @@ export function applyWorkspaceTaskPatch(
       updated.recurrence = { ...updated.recurrence, times: [startSlot] };
     }
   }
+  if (task.status === "done" && updated.status !== "done" && updated.trace?.completionReceipt) {
+    const { completionReceipt: _stale, ...restTrace } = updated.trace;
+    updated.trace = restTrace;
+  }
   return updated;
 }
