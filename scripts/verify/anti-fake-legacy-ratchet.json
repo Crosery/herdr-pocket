@@ -306,6 +306,7 @@
     "apps/desktop/src/views/settings/FramePanes.tsx": 2,
     "apps/desktop/test/media-folder-fast-read.test.ts": 1,
     "apps/desktop/test/onboarding-launch-trigger-and-animated-diy.test.ts": 1,
+    "apps/hostd/src/host.ts": 1,
     "apps/hostd/src/spatialLayout.ts": 1,
     "apps/hostd/test/hrpIndexSkillLogs.test.ts": 1,
     "apps/mobile/test/mobile-portal-perf-and-ux-0328.test.ts": 1,

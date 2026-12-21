@@ -149,6 +149,9 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\ntest("template_and_join_tsx", () => {\n  const dir = "../src/views";\n  const s = readFileSync(`${dir}/${["Bar", "jsx"].join(".")}`, "utf8");\n  assert.ok(s.includes("Bar"));\n});',
       // Semicolon-free multiline path.join with spread array
       'import assert from "node:assert/strict"\nimport fs from "node:fs"\nimport path from "node:path"\ntest("asi_multiline_join_spread", () => {\n  const p = path.join(\n    process.cwd(),\n    ...["src", "Pane" + ".tsx"]\n  )\n  const s = fs.readFileSync(p, "utf8")\n  assert.ok(s.includes("Pane"))\n})',
+      // path.resolve / destructured resolve with template-variable interpolation for .jsx/.tsx
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\nimport path from "node:path";\ntest("path_resolve_template_ext", () => {\n  const ext = ".jsx";\n  const p = path.resolve(dir, `Bar${ext}`);\n  const s = readFileSync(p, "utf8");\n  assert.ok(s.includes("Bar"));\n});',
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\nimport { resolve } from "node:path";\ntest("destructured_resolve_template_ext", () => {\n  const ext = ".tsx";\n  const p = resolve(baseDir, `Panel${ext}`);\n  const s = readFileSync(p, "utf8");\n  assert.ok(s.includes("Panel"));\n});',
     ];
     for (const [idx, code] of variants.entries()) {
       const r = auditTestFileContent(`apps/desktop/test/p0-ui-grep-${idx}.test.ts`, code);
@@ -283,19 +286,25 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
     writeFileSync(
       join(srcDir, "BadDeadVoid.tsx"),
       [
-        "export function BadDeadVoid({ onClear, dead, other }: { onClear?: () => void; dead?: number; other?: string }) {",
+        "export function BadDeadVoid({ onClear, dead, other, obj, fn }: { onClear?: () => void; dead?: number; other?: string; obj: { p: number }; fn: () => void }) {",
         "  const handleMaintenanceThreadReset = () => {};",
         "  void onClear;",
         "  void handleMaintenanceThreadReset;",
         "  void (dead);",
-        "  void ((dead));",
+        "  void(dead);",
+        "  void((dead));",
+        "  (void dead);",
         "  void (0, dead);",
         "  void (dead, 0);",
         "  void (dead, other);",
+        "  void(fn(), dead);",
+        "  void(0, obj.p);",
+        "  void (\n    dead\n  );",
+        "  if (other) { void dead; }",
         "  void [dead, other];",
         "  void { dead };",
         "  void (dead as unknown);",
-        "  return null;",
+        "  void dead; return null;",
         "}",
       ].join("\n"),
       "utf8",
@@ -315,7 +324,7 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
         "  void obj.sync();",
         "  void await Promise.resolve(1);",
         "  void 0;",
-        "  const literal = 'void onClear; void (dead);';",
+        "  const literal = 'void onClear; void (dead); (void dead);';",
         "  // void commentedOut; void (0, commentedOut);",
         "  return literal || void 0;",
         "}",
@@ -325,7 +334,7 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
 
     const poisonScan = scanDeadVoidIdentifiers({ rootDir: tmpRoot });
     const badViolations = poisonScan.violations.filter((v) => v.file.endsWith("BadDeadVoid.tsx"));
-    assert.equal(badViolations.length, 10, `Must catch all 10 standalone dead void forms (incl. parens/comma/array/object/as), got ${JSON.stringify(poisonScan.violations)}`);
+    assert.equal(badViolations.length, 17, `Must catch all 17 standalone dead void forms (incl. void(x)/(void x)/void(fn(),x)/void(0,obj.p)/multiline/inline), got ${JSON.stringify(poisonScan.violations)}`);
     assert.ok(badViolations.every((v) => v.rule === "anti-fake-void-dead-identifier"));
 
     const goodAudit = auditDeadVoidIdentifiers(

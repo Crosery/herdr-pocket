@@ -1145,8 +1145,11 @@ function evalSimpleStringExpr(expr, stringVars = null, depth = 0) {
   const trimmed = expr.trim();
   const resolveToken = (tok) => {
     const t = tok.trim();
-    const lit = /^["'`]([^"'`\n\\]*)["'`]$/.exec(t);
+    const lit = /^["']([^"'\n\\]*)["']$/.exec(t);
     if (lit) return lit[1];
+    if (t.startsWith("`") && t.endsWith("`") && !t.includes("${") && !t.includes("\n")) {
+      return t.slice(1, -1);
+    }
     if (stringVars && /^[A-Za-z_$][\w$]*$/.test(t) && stringVars.has(t)) {
       return stringVars.get(t);
     }
@@ -1543,8 +1546,11 @@ function evalPathStringExpr(expr, stringVars, depth = 0) {
   if (trimmed.startsWith("...")) trimmed = stripBalancedOuterParens(trimmed.slice(3));
   if (!trimmed) return null;
 
-  const lit = /^["'`]([^"'`\n\\]*)["'`]$/.exec(trimmed);
+  const lit = /^["']([^"'\n\\]*)["']$/.exec(trimmed);
   if (lit) return lit[1];
+  if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.includes("${") && !trimmed.includes("\n")) {
+    return trimmed.slice(1, -1);
+  }
 
   if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
     return stringVars.has(trimmed) ? stringVars.get(trimmed) : null;
@@ -2239,9 +2245,24 @@ export function auditTestFileContent(rel, content, options = {}) {
  *   - `anti-fake-tautology`: tautological constant assertions & empty `test()`/`it()` shells
  *   - `anti-fake-protocol-rpc`: fabricated WebRTC RPC method names missing from protocol SSOT
  */
-const DEAD_VOID_STATEMENT_RE = /^[ \t]*void(?=[ \t(])([^\n;]*);[ \t]*$/gm;
 const INERT_LITERAL_RE = /^(?:0x[0-9a-f]+|0b[01]+|0o[0-7]+|-?\d+(?:\.\d+)?|undefined|null|true|false|["'][^"'\n\\]*["']|`[^`\n\\$]*`)$/i;
-const DEAD_IDENT_RE = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*!)?(?:\s+(?:as|satisfies)\s+[A-Za-z_$][\w$.<>,\s|&[\]]*)?$/;
+const DEAD_IDENT_OR_MEMBER_RE =
+  /^([A-Za-z_$][A-Za-z0-9_$]*(?:\s*(?:\?\.|\.)\s*[A-Za-z_$][A-Za-z0-9_$]*)*)(?:\s*!)?(?:\s+(?:as|satisfies)\s+[A-Za-z_$][\w$.<>,\s|&[\]]*)?$/;
+const VOID_EXPR_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "yield",
+  "await",
+  "case",
+  "typeof",
+  "delete",
+  "void",
+  "in",
+  "of",
+  "new",
+]);
+
+const DOM_REFLOW_MEMBER_RE = /\.(?:offsetWidth|offsetHeight|offsetTop|offsetLeft|clientWidth|clientHeight|scrollWidth|scrollHeight|scrollTop|scrollLeft)$/;
 
 function analyzeDeadVoidExpr(expr, depth = 0) {
   if (depth > 8) return { isDead: false, hasIdent: false, label: "" };
@@ -2250,28 +2271,42 @@ function analyzeDeadVoidExpr(expr, depth = 0) {
   if (INERT_LITERAL_RE.test(unwrapped)) {
     return { isDead: true, hasIdent: false, label: "" };
   }
-  const identM = DEAD_IDENT_RE.exec(unwrapped);
+  const identM = DEAD_IDENT_OR_MEMBER_RE.exec(unwrapped);
   if (identM) {
-    const ident = identM[1];
+    const ident = identM[1].replace(/\s+/g, "");
     if (ident === "undefined" || ident === "null" || ident === "true" || ident === "false") {
       return { isDead: true, hasIdent: false, label: "" };
     }
+    // Allow intentional DOM layout reflow triggers such as `void el.offsetWidth;` at top level
+    if (depth === 0 && DOM_REFLOW_MEMBER_RE.test(ident)) {
+      return { isDead: false, hasIdent: false, label: "" };
+    }
     return { isDead: true, hasIdent: true, label: ident };
   }
-  // Sequence expression: `void (0, dead);`, `void (dead, 0);`, `void (a, b);`
+  // Sequence expression: `void (0, dead);`, `void (0, obj.p);`, `void (fn(), dead);`, `void (a, b);`
   const seqParts = splitTopLevelByChar(unwrapped, ",");
   if (seqParts.length >= 2) {
+    let allDead = true;
     let anyIdent = false;
     const labels = [];
     for (const part of seqParts) {
       const sub = analyzeDeadVoidExpr(part, depth + 1);
-      if (!sub.isDead) return { isDead: false, hasIdent: false, label: "" };
-      if (sub.hasIdent) {
+      if (!sub.isDead) {
+        allDead = false;
+      } else if (sub.hasIdent) {
         anyIdent = true;
         if (sub.label) labels.push(sub.label);
       }
     }
-    return { isDead: anyIdent, hasIdent: anyIdent, label: labels.join(", ") };
+    if (allDead && anyIdent) {
+      return { isDead: true, hasIdent: true, label: labels.join(", ") };
+    }
+    // Also catch sequence expressions whose trailing discarded item is an inert identifier/member (`void (fn(), x);`)
+    const tail = analyzeDeadVoidExpr(seqParts[seqParts.length - 1], depth + 1);
+    if (tail.isDead && tail.hasIdent) {
+      return { isDead: true, hasIdent: true, label: tail.label };
+    }
+    return { isDead: false, hasIdent: false, label: "" };
   }
   // Inert array discard: `void [a, b];`
   if (unwrapped.startsWith("[") && unwrapped.endsWith("]")) {
@@ -2313,25 +2348,142 @@ function analyzeDeadVoidExpr(expr, depth = 0) {
 }
 
 /**
- * Detects standalone dead-code compiler-silencing statements (`void x;`, `void (x);`,
- * `void ((x));`, `void (0, x);`, `void (a, b);`, `void [a, b];`) while strictly allowing
- * legitimate `void fn(...)`, `void obj.m(...)`, `void (async () => ...)()`, `void (0, fn)()`,
- * `void await ...`, `void 0;`, and string/comment occurrences.
+ * Detects standalone dead-code compiler-silencing statements (`void x;`, `void(x);`, `void((x));`,
+ * `(void x);`, `void(\n x\n);`, `void(fn(), x);`, `void(0, obj.p);`, `{ void x; }`, `void x; return 1;`,
+ * `void [a, b];`, `void { a };`) while strictly allowing legitimate `void fn(...)`, `void obj.m(...)`,
+ * `void (async () => ...)()`, `void (0, fn)()`, `void await ...`, `void 0;`, and value-position `void 0`.
  */
 function detectDeadVoidIdentifiers(commentFree, inString) {
   const hits = [];
-  DEAD_VOID_STATEMENT_RE.lastIndex = 0;
+  const voidKwRe = /\bvoid\b/g;
   let m;
-  while ((m = DEAD_VOID_STATEMENT_RE.exec(commentFree)) !== null) {
-    const keywordOffset = m.index + m[0].indexOf("void");
-    if (inString[keywordOffset]) continue;
-    const rawExpr = m[1].trim();
+  while ((m = voidKwRe.exec(commentFree)) !== null) {
+    const kwStart = m.index;
+    const kwEnd = kwStart + 4;
+    if (inString[kwStart]) continue;
+
+    // Must be followed by whitespace or `(` (e.g. `void x`, `void(x)`, `void (\n x\n)`)
+    const nextCh = commentFree[kwEnd];
+    if (!nextCh || !/[\s(]/.test(nextCh)) continue;
+
+    // Skip TypeScript return/generic/property type annotations such as `: void`, `<void>`, `Promise<void>`
+    // Walk backward across optional whitespace and outer statement-wrapping `(` such as `(void x);`
+    let back = kwStart - 1;
+    let wrappedParens = 0;
+    while (back >= 0) {
+      while (back >= 0 && /[ \t]/.test(commentFree[back])) back -= 1;
+      if (back >= 0 && commentFree[back] === "(" && !inString[back]) {
+        wrappedParens += 1;
+        back -= 1;
+        continue;
+      }
+      break;
+    }
+    while (back >= 0 && /\s/.test(commentFree[back])) back -= 1;
+
+    if (back >= 0) {
+      const prevCh = commentFree[back];
+      // Property access `obj.void` or non-statement expression operators (`=`, `:`, `?`, `,`, `(`, `[`, `+`, etc.)
+      if (prevCh === "." || prevCh === ":" || prevCh === "=" || prevCh === "?" || prevCh === "," || prevCh === "[" || prevCh === "+" || prevCh === "-" || prevCh === "*" || prevCh === "/" || prevCh === "%" || prevCh === "&" || prevCh === "|" || prevCh === "!" || prevCh === "~" || prevCh === "<" || prevCh === ">") {
+        continue;
+      }
+      if (/[A-Za-z0-9_$]/.test(prevCh)) {
+        let wordStart = back;
+        while (wordStart > 0 && /[A-Za-z0-9_$]/.test(commentFree[wordStart - 1])) wordStart -= 1;
+        const prevWord = commentFree.slice(wordStart, back + 1);
+        if (VOID_EXPR_PRECEDING_KEYWORDS.has(prevWord)) continue;
+        // Also reject `function foo(): void` or identifier before `void` unless separated by newline
+        const between = commentFree.slice(back + 1, kwStart);
+        if (!between.includes("\n")) continue;
+      }
+      if (prevCh !== ";" && prevCh !== "{" && prevCh !== "}" && prevCh !== ")" && !/[A-Za-z0-9_$]/.test(prevCh)) {
+        continue;
+      }
+    }
+
+    // Extract the full operand expression across balanced parens/brackets/braces & newlines
+    let pos = kwEnd;
+    while (pos < commentFree.length && /\s/.test(commentFree[pos])) pos += 1;
+    const exprStart = pos;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let exprEnd = pos;
+    let closedWrap = 0;
+    let terminatedByExprContext = false;
+
+    while (pos < commentFree.length) {
+      const ch = commentFree[pos];
+      if (!inString[pos]) {
+        if (ch === "(") paren += 1;
+        else if (ch === ")") {
+          if (paren === 0) {
+            if (wrappedParens > 0) {
+              exprEnd = pos;
+              let afterPos = pos;
+              while (afterPos < commentFree.length && closedWrap < wrappedParens) {
+                while (afterPos < commentFree.length && /\s/.test(commentFree[afterPos])) afterPos += 1;
+                if (commentFree[afterPos] === ")" && !inString[afterPos]) {
+                  closedWrap += 1;
+                  afterPos += 1;
+                } else {
+                  break;
+                }
+              }
+              while (afterPos < commentFree.length && /[ \t]/.test(commentFree[afterPos])) afterPos += 1;
+              const trailing = commentFree[afterPos];
+              // If `(void x)` is used inside a larger expression like `(void x) || y` or `(void x), y`, skip
+              if (trailing && trailing !== ";" && trailing !== "\n" && trailing !== "}") {
+                terminatedByExprContext = true;
+              }
+              break;
+            }
+            // Unmatched `)` means `void ...` was inside an outer call/condition expression like `foo(void x)`
+            terminatedByExprContext = true;
+            break;
+          }
+          paren -= 1;
+        } else if (ch === "[") bracket += 1;
+        else if (ch === "]") {
+          if (bracket === 0) {
+            terminatedByExprContext = true;
+            break;
+          }
+          bracket -= 1;
+        } else if (ch === "{") brace += 1;
+        else if (ch === "}") {
+          if (brace === 0 && paren === 0 && bracket === 0) {
+            exprEnd = pos;
+            break;
+          }
+          brace = Math.max(0, brace - 1);
+        } else if (ch === ";" && paren === 0 && bracket === 0 && brace === 0) {
+          exprEnd = pos;
+          break;
+        } else if (ch === "\n" && paren === 0 && bracket === 0 && brace === 0) {
+          const rest = commentFree.slice(pos + 1).trimStart();
+          if (!/^(?:\.|\?\.|\(|\[|as\b|satisfies\b)/.test(rest)) {
+            exprEnd = pos;
+            break;
+          }
+        }
+      }
+      pos += 1;
+      exprEnd = pos;
+    }
+
+    if (terminatedByExprContext) continue;
+    if (wrappedParens > 0 && closedWrap !== wrappedParens) continue;
+
+    const rawExpr = commentFree.slice(exprStart, exprEnd).trim();
+    if (!rawExpr) continue;
     const verdict = analyzeDeadVoidExpr(rawExpr);
     if (!verdict.isDead || !verdict.hasIdent) continue;
+    const displayStmt = wrappedParens > 0 ? `(void ${rawExpr})` : `void ${rawExpr}`;
     hits.push({
-      line: lineNumberAt(commentFree, keywordOffset),
+      line: lineNumberAt(commentFree, kwStart),
       identifier: verdict.label || rawExpr,
-      message: `Standalone dead-code silencer "void ${rawExpr};" is forbidden (wire real UI/runtime behavior or delete unused code; valid async discards like "void fn()" remain allowed)`,
+      message: `Standalone dead-code silencer "${displayStmt};" is forbidden (wire real UI/runtime behavior or delete unused code; valid async discards like "void fn()" remain allowed)`,
     });
   }
   return hits;
