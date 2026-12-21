@@ -108,7 +108,7 @@ const NAMED_XML_ENTITIES: Readonly<Record<string, string>> = {
 };
 
 const DANGEROUS_SVG_ELEMENT_RE =
-  /<(?:[a-z0-9_-]+:)?(?:script|foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set|handler|style|use|applet|meta|link|base|form|input|textarea|button|audio|video)\b/i;
+  /<(?:[^\s/<>:=]+:)?(?:script|foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set|handler|style|use|applet|meta|link|base|form|input|textarea|button|audio|video)\b/i;
 
 const DANGEROUS_SVG_DIRECTIVES_AND_SCHEMES = [
   /<\?xml-stylesheet\b/i,
@@ -118,9 +118,10 @@ const DANGEROUS_SVG_DIRECTIVES_AND_SCHEMES = [
   /javascript\s*:/i,
   /vbscript\s*:/i,
   /data\s*:\s*(?:text\/html|image\/svg|application\/)/i,
+  /\burl\s*\(\s*['"]?\s*(?!#)/i,
 ] as const;
 
-const SVG_HREF_ATTR_RE = /(?:^|[\s"'<>])(?:[a-z0-9_-]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+const SVG_HREF_ATTR_RE = /(?:^|[\s"'<>])(?:[^\s"'<>:=]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
 
 function decodeXmlEntitiesRepeated(raw: string): string {
   let cur = raw;
@@ -740,6 +741,7 @@ export class AssistantPluginRuntime {
       host.endsWith(".local") ||
       host.endsWith(".internal") ||
       host.endsWith(".localhost") ||
+      host.endsWith(".arpa") ||
       (isIP(host) !== 0 && isBlockedIp(host))
     ) {
       throw new Error(`出于安全限制，不允许访问内网、回环或保留地址（${host}）`);

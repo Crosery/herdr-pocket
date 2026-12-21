@@ -543,6 +543,11 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
         ["xml-stylesheet", '<?xml-stylesheet type="text/xsl" href="https://evil.example/x.xsl"?><svg xmlns="http://www.w3.org/2000/svg"></svg>'],
         ["dtd-entity", '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"></svg>'],
         ["external-href", '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.example/phish"><text>x</text></a></svg>'],
+        ["dotted-ns-script", '<svg xmlns="http://www.w3.org/2000/svg"><a.b:script>alert(1)</a.b:script></svg>'],
+        ["unicode-ns-script", '<svg xmlns="http://www.w3.org/2000/svg"><ä:script>alert(1)</ä:script></svg>'],
+        ["dotted-ns-foreignobject", '<svg xmlns="http://www.w3.org/2000/svg"><s.1:foreignObject><div/></s.1:foreignObject></svg>'],
+        ["dotted-ns-href", '<svg xmlns="http://www.w3.org/2000/svg"><a x.l:href="https://evil.example/phish"><text>x</text></a></svg>'],
+        ["style-external-url", '<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(https://evil.example/leak)"/></svg>'],
       ];
       for (const [vecName, payload] of redTeamSvgs) {
         assert.throws(
@@ -558,6 +563,15 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
           `Expected SVG XSS gate to block red-team vector: ${vecName}`,
         );
       }
+      // Positive control: internal `#arrow` marker-end url(#arrow) MUST still be allowed
+      const safeMarkerSvg = runtime.mediaStore.save({
+        bytes: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><defs><marker id="arrow"><path d="M0,0 L6,3 L0,6 Z"/></marker></defs><line x1="10" y1="20" x2="100" y2="20" marker-end="url(#arrow)"/></svg>',
+        encoding: "utf8",
+        mimeType: "image/svg+xml",
+        kind: "svg",
+        label: "safe-marker-arrow",
+      });
+      assert.match(safeMarkerSvg.assetId, ASSISTANT_MEDIA_ASSET_ID_RE);
     } finally {
       runtime.close();
     }
@@ -838,11 +852,13 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
       assert.equal(ticketGet.headers.get("cache-control"), "private, no-store");
       assert.deepEqual(Buffer.from(await ticketGet.arrayBuffer()), VALID_MP4_BYTES);
 
-      // Range 206 playback over signed ticket
+      // Range 206 playback over signed ticket + malformed Range: bytes=- / bytes=-0 -> 416
       const rangeGet = await fetch(`${baseUrl}${ticketJson.url}`, { headers: { range: "bytes=0-7" } });
       assert.equal(rangeGet.status, 206);
       assert.equal(rangeGet.headers.get("content-range"), `bytes 0-7/${VALID_MP4_BYTES.length}`);
       assert.deepEqual(Buffer.from(await rangeGet.arrayBuffer()), VALID_MP4_BYTES.subarray(0, 8));
+      assert.equal((await fetch(`${baseUrl}${ticketJson.url}`, { headers: { range: "bytes=-" } })).status, 416);
+      assert.equal((await fetch(`${baseUrl}${ticketJson.url}`, { headers: { range: "bytes=-0" } })).status, 416);
 
       // Tampered signature, wrong assetId replay, and expired timestamp MUST fail with 401
       const tamperedUrl = `${ticketJson.url.slice(0, -2)}00`;
@@ -861,12 +877,14 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
       assert.equal(svgTicketGet.status, 200);
       assert.match(svgTicketGet.headers.get("content-disposition") ?? "", /^attachment;/);
 
-      // P1-3: URL validation on save & healthCheck + draft/save origin-change secret isolation
+      // P1-3 + P2-2: URL validation on save & healthCheck (incl. .arpa / .home.arpa) + draft/save/clear origin-change secret isolation
       for (const badUrl of [
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data",
         "http://127.0.0.1:8080/v1",
         "https://user:pass@api.example.com/v1",
+        "https://router.home.arpa/v1",
+        "https://1.0.0.127.in-addr.arpa/v1",
         "not-a-valid-url",
       ]) {
         const badSave = await fetch(`${baseUrl}/v1/assistant/plugins/image-gen/config`, {
@@ -908,6 +926,24 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
         config: { secrets: Record<string, { set: boolean }> };
       };
       assert.equal(originChangedView.config.secrets.apiKey?.set, false);
+
+      // P2-2: Clearing saved baseUrl (null) MUST also clear previously sealed apiKey
+      await fetch(`${baseUrl}/v1/assistant/plugins/image-gen/config`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          values: { baseUrl: "https://custom-endpoint.example.com/v1" },
+          secrets: { apiKey: "test-clear-url-secret-3344" },
+        }),
+      });
+      assert.equal(relay.config.getPluginConfigRaw("image-gen").secrets.apiKey, "test-clear-url-secret-3344");
+      const clearUrlRes = await fetch(`${baseUrl}/v1/assistant/plugins/image-gen/config`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ values: { baseUrl: null } }),
+      });
+      assert.equal(clearUrlRes.status, 200);
+      assert.equal(relay.config.getPluginConfigRaw("image-gen").secrets.apiKey, undefined);
 
       // P0-3: ConfigStore reset: true MUST wipe sealed plugin secrets completely
       await fetch(`${baseUrl}/v1/assistant/plugins/image-gen/config`, {

@@ -1356,7 +1356,13 @@ export class ConfigStore {
         const field = fieldByKey.get(key);
         if (!field || field.type === "secret") continue;
         if (rawVal === null || rawVal === "") {
+          const hadSavedUrl = field.type === "url" && typeof prev?.values?.[key] === "string" && String(prev.values[key]).trim().length > 0;
           delete nextValues[key];
+          if (hadSavedUrl) {
+            for (const sf of fields) {
+              if (sf.type === "secret") delete nextSecrets[sf.key];
+            }
+          }
           continue;
         }
         if (field.type === "url") {
@@ -1382,6 +1388,7 @@ export class ConfigStore {
             host.endsWith(".local") ||
             host.endsWith(".internal") ||
             host.endsWith(".localhost") ||
+            host.endsWith(".arpa") ||
             (isIP(host) !== 0 && isBlockedIp(host))
           ) {
             throw new ConfigError(400, "bad_request", `${field.label}不允许使用内网、回环或保留地址（${host}）`);

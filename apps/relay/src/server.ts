@@ -533,10 +533,20 @@ export class Relay {
     if (rangeMatch && total > 0) {
       const startRaw = rangeMatch[1];
       const endRaw = rangeMatch[2];
+      if (!startRaw && !endRaw) {
+        res.writeHead(416, { ...baseHeaders, "Content-Range": `bytes */${total}` });
+        res.end();
+        return;
+      }
       let start = startRaw ? Number.parseInt(startRaw, 10) : 0;
       let end = endRaw ? Number.parseInt(endRaw, 10) : total - 1;
       if (!startRaw && endRaw) {
         const suffixLen = Number.parseInt(endRaw, 10);
+        if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+          res.writeHead(416, { ...baseHeaders, "Content-Range": `bytes */${total}` });
+          res.end();
+          return;
+        }
         start = Math.max(0, total - suffixLen);
         end = total - 1;
       }

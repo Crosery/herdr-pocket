@@ -2835,13 +2835,22 @@ const Bubble = memo(function Bubble({
   );
   const openSignedMedia = useCallback(
     async (att: AssistantItemAttachment) => {
-      const token = await loadToken();
-      const signedUrl = await requestMobileMediaSignedUrl(att, server, token);
-      if (!signedUrl) {
+      let targetUrl: string | null = null;
+      if (att.url) {
+        const token = await loadToken();
+        targetUrl = await requestMobileMediaSignedUrl(att, server, token);
+      } else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) {
+        targetUrl = att.previewUrl;
+      }
+      if (!targetUrl) {
         onError("无法获取媒体播放链接，请稍后重试");
         return;
       }
-      await Linking.openURL(signedUrl);
+      try {
+        await Linking.openURL(targetUrl);
+      } catch {
+        onError("无法打开媒体，请稍后重试");
+      }
     },
     [onError, server],
   );
