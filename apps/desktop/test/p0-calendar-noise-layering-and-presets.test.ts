@@ -522,7 +522,7 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
 
     const mb = dataset.find((t) => t.sourceRef === "preset:morning_briefing")!;
     assert.equal(formatTaskRecurrenceBadge(mb), "每天 09:30 · 自动执行");
-    assert.equal(formatTaskSourceBadge(mb, "助理创建"), "助理例行");
+    assert.equal(formatTaskSourceBadge(mb, "助理创建"), "助理定时");
     assert.equal(formatTaskDetailSourceRef(mb, "助理创建"), "每天 09:30 · 自动执行");
     assert.equal(classifyTaskCategory(mb), "routine");
     assert.equal(
@@ -771,8 +771,8 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
         true,
         `today 3 month-cell slots must hold core incomplete tasks only, got ${JSON.stringify(todayCellAudit.pillIds)}`,
       );
-      assert.equal(todayCellAudit.routineChipText, "例行 3");
-      assert.equal(todayCellAudit.routineGroupPresent, true, "side panel must render dedicated 助理每日例行 group");
+      assert.equal(todayCellAudit.routineChipText, "助理定时 3");
+      assert.equal(todayCellAudit.routineGroupPresent, true, "side panel must render dedicated 助理定时 group");
       assert.equal(todayCellAudit.routineBadges.includes("每天 09:30 · 自动执行"), true);
       assert.equal(todayCellAudit.routineBadges.includes("每天 14:00 · 自动执行"), true);
       assert.equal(todayCellAudit.routineBadges.includes("每天 22:30 · 自动执行"), true);
@@ -936,20 +936,29 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
     await browser.eval(`document.querySelector('[data-testid="task-filter-priority-focus"]').click()`);
     await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
-    // Click collapse toggle on routine group, then click month-cell routine chip (`例行 3`) -> re-expands cleanly
+    // Click collapse toggle on routine group twice (collapse -> expand), then click month-cell routine chip (`助理定时 3`) -> switches cleanly to 助理定时 filter
     await browser.eval(`document.querySelector('[data-testid="task-side-routine-toggle"]').click()`);
     await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
     assert.equal(
       await browser.eval<string>(`document.querySelector('[data-testid="task-side-routine-toggle"]').getAttribute("aria-expanded")`),
       "false",
     );
-    await browser.eval(`document.querySelector('[data-testid="task-month-cell-routine-${todayKey}"]').click()`);
+    await browser.eval(`document.querySelector('[data-testid="task-side-routine-toggle"]').click()`);
     await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
     assert.equal(
       await browser.eval<string>(`document.querySelector('[data-testid="task-side-routine-toggle"]').getAttribute("aria-expanded")`),
       "true",
-      "clicking month-cell routine chip must expand 助理每日例行 group",
+      "toggling routine header must re-expand 助理定时 group",
     );
+    await browser.eval(`document.querySelector('[data-testid="task-month-cell-routine-${todayKey}"]').click()`);
+    await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    assert.equal(
+      await browser.eval<string>(`document.querySelector('[data-testid="task-filter-routine"]').getAttribute("aria-pressed")`),
+      "true",
+      "clicking month-cell 助理定时 chip must switch directly into 助理定时 view",
+    );
+    await browser.eval(`document.querySelector('[data-testid="task-filter-all"]').click()`);
+    await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
     // Verify Week view and Agenda view render cleanly with 0 raw `preset:` strings
     for (const [tabTestId, layoutTestId] of [

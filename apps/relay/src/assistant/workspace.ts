@@ -93,11 +93,12 @@ function validChange(p: unknown): p is WorkspaceWrite {
       optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
-  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant recurrence scheduledAction lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
+  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant executor recurrence scheduledAction lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
     text(v.title) && text(v.dateKey) && (v.dateKey === "backlog" || isValidCalendarDateKey(v.dateKey)) &&
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
     (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&
+    (v.executor === undefined || oneOf(v.executor, "human assistant")) &&
     (v.triggerAssistant !== true || timestamp(v.triggerAt) || (v.dateKey !== "backlog" && text(v.scheduledTime) && TASK_SCHEDULED_TIME_RE.test(v.scheduledTime))) &&
     (v.recurrence === undefined || validRecurrence(v.recurrence)) &&
     (v.scheduledAction === undefined || validScheduledAction(v.scheduledAction)) &&

@@ -1,17 +1,25 @@
 /**
  * Pure task calendar classification, noise-layering filter, daily onboarding preset
- * recurrence planner, and dynamic semantic badge formatting for Mobile Calendar.
+ * recurrence planner, human-vs-assistant ownership helpers, and dynamic semantic badge
+ * formatting for Mobile Calendar.
  *
  * Kept strictly free of React Native runtime imports so every helper is directly
  * unit-testable in Node.
  */
 import {
+  formatTaskDisplayTitle,
+  isGroupChatFollowUpTask,
+  parseLegacySideScheduleMarker,
   resolveCalendarWallClockToEpochMs,
+  resolveTaskExecutor,
+  type TaskExecutor,
   type TaskPriority,
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 import { addDaysToDateKey } from "./mobileCalendar";
+
+export { formatTaskDisplayTitle, resolveTaskExecutor, type TaskExecutor };
 
 export type MobileCalendarCategory = "all" | "mine" | "routine" | "group";
 export type MobilePriorityFilter = "all" | "focus";
@@ -35,8 +43,8 @@ export const MOBILE_CALENDAR_CATEGORY_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "all", label: "全部" },
-  { value: "mine", label: "我的待办" },
-  { value: "routine", label: "助理例行" },
+  { value: "mine", label: "我来做" },
+  { value: "routine", label: "助理定时" },
   { value: "group", label: "群聊提炼" },
 ];
 
@@ -84,11 +92,9 @@ const HHMM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const MAX_BADGE_TIMES = 2;
 const MINUTE_MS = 60_000;
 const HOURS_PER_DAY = 24;
+const DAILY_INTERVAL_MS = HOURS_PER_DAY * 60 * MINUTE_MS;
 const MIN_TZ_OFFSET_MINUTES = -720;
 const MAX_TZ_OFFSET_MINUTES = 840;
-
-const GROUP_SOURCE_REF_RE =
-  /^(?:从助理|group:|chat:|feishu:|lark:|wechat:|qq:|slack:|telegram:|im:|channel:)|群聊|群消息|飞书|微信|钉钉|企微|提炼/i;
 
 const CHANNEL_PREFIX_LABELS: Readonly<Record<string, string>> = {
   group: "群聊",
@@ -96,12 +102,33 @@ const CHANNEL_PREFIX_LABELS: Readonly<Record<string, string>> = {
   feishu: "飞书",
   lark: "Lark",
   wechat: "微信",
+  wecom: "企微",
+  dingtalk: "钉钉",
   qq: "QQ",
   slack: "Slack",
   telegram: "Telegram",
   im: "群聊",
   channel: "渠道",
 };
+
+const RAW_GROUP_REF_RE =
+  /^(?:group|feishu-group|lark-group|wechat-group|wecom-group|dingtalk-group|qq-group|slack-group|telegram-group|im-group|channel-group)\s*:/i;
+
+const INTERNAL_CHAT_ID_RE =
+  /^(?:oc_[a-z0-9_-]+|ou_[a-z0-9_-]+|om_[a-z0-9_-]+|chat_[a-z0-9_-]+|gid_[a-z0-9_-]+|wxid_[a-z0-9_-]+|cid_[a-z0-9_-]+|[a-z]{1,4}_[a-z0-9_-]{4,}|[a-f0-9]{16,}|-?\d{6,})$/i;
+
+type MobileExecutorCheckTask = Pick<
+  WorkspaceTask,
+  | "executor"
+  | "title"
+  | "source"
+  | "sourceRef"
+  | "recurrence"
+  | "scheduledAction"
+  | "scheduledTime"
+  | "triggerAssistant"
+  | "trace"
+>;
 
 function normalizeHHMM(raw: string | undefined): string {
   if (!raw) return "";
@@ -193,20 +220,35 @@ export function isMobilePresetTask(task: Pick<WorkspaceTask, "sourceRef">): bool
   return typeof task.sourceRef === "string" && task.sourceRef.startsWith(PRESET_REF_PREFIX);
 }
 
-export function isMobileRoutineTask(task: Pick<WorkspaceTask, "sourceRef" | "recurrence">): boolean {
-  return isMobilePresetTask(task) || Boolean(task.recurrence);
+export function isMobileRoutineTask(task: Partial<MobileExecutorCheckTask>): boolean {
+  return (
+    resolveTaskExecutor({
+      executor: task.executor,
+      title: task.title ?? "",
+      source: task.source ?? "manual",
+      sourceRef: task.sourceRef,
+      recurrence: task.recurrence,
+      scheduledAction: task.scheduledAction,
+      scheduledTime: task.scheduledTime,
+      triggerAssistant: task.triggerAssistant,
+      trace: task.trace,
+    }) === "assistant"
+  );
 }
 
-export function isMobileGroupTask(task: Pick<WorkspaceTask, "id" | "sourceRef" | "recurrence">): boolean {
+export function isMobileGroupTask(
+  task: Pick<WorkspaceTask, "id"> & Partial<MobileExecutorCheckTask>,
+): boolean {
   if (isMobileRoutineTask(task)) return false;
+  if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: task.sourceRef })) return true;
   const ref = task.sourceRef?.trim() ?? "";
-  if (ref && GROUP_SOURCE_REF_RE.test(ref)) return true;
+  if (ref === "从助理") return true;
   if (task.id.startsWith("side-")) return true;
   return false;
 }
 
 export function classifyMobileTaskCategory(
-  task: Pick<WorkspaceTask, "id" | "sourceRef" | "recurrence">,
+  task: Pick<WorkspaceTask, "id"> & Partial<MobileExecutorCheckTask>,
 ): Exclude<MobileCalendarCategory, "all"> {
   if (isMobileRoutineTask(task)) return "routine";
   if (isMobileGroupTask(task)) return "group";
@@ -222,7 +264,7 @@ export function matchesMobilePriorityFilter(
 }
 
 function extractMobilePrimaryTimes(
-  task: Pick<WorkspaceTask, "recurrence" | "scheduledTime" | "sourceRef">,
+  task: Pick<WorkspaceTask, "recurrence" | "scheduledTime" | "sourceRef" | "trace">,
 ): string[] {
   const recTimes = task.recurrence?.times
     ?.map((t) => normalizeHHMM(t))
@@ -230,6 +272,17 @@ function extractMobilePrimaryTimes(
   if (recTimes && recTimes.length > 0) return [...new Set(recTimes)];
   const sched = normalizeHHMM(task.scheduledTime);
   if (sched) return [sched];
+  const legacySide = parseLegacySideScheduleMarker(task);
+  if (legacySide?.cronExpr) {
+    const cronParts = legacySide.cronExpr.trim().split(/\s+/);
+    if (cronParts.length === 5 && /^\d{1,2}$/.test(cronParts[0]!) && /^\d{1,2}$/.test(cronParts[1]!)) {
+      const hh = Number(cronParts[1]);
+      const mm = Number(cronParts[0]);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        return [`${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`];
+      }
+    }
+  }
   if (isMobilePresetTask(task)) {
     const presetId = task.sourceRef!.slice(PRESET_REF_PREFIX.length);
     const fallback = PRESET_DEFAULT_TIME_BY_ID[presetId];
@@ -238,13 +291,41 @@ function extractMobilePrimaryTimes(
   return [];
 }
 
+function formatLegacyMobileSideBadge(
+  task: Pick<WorkspaceTask, "recurrence" | "scheduledTime" | "sourceRef" | "trace">,
+  timeText: string,
+): string | null {
+  const legacySide = parseLegacySideScheduleMarker(task);
+  if (!legacySide?.isRecurring) return null;
+  if (legacySide.cronExpr) {
+    const parts = legacySide.cronExpr.trim().split(/\s+/);
+    const dow = parts.length === 5 ? parts[4]! : "";
+    if (dow === "*") return timeText ? `每天 ${timeText} · 自动执行` : "每天 · 自动执行";
+    if (dow === "1-5") return timeText ? `工作日 ${timeText} · 自动执行` : "工作日 · 自动执行";
+    if (/^[0-7](?:,[0-7])*$/.test(dow)) {
+      const days = [...new Set(dow.split(",").map((d) => Number(d) % 7))]
+        .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        .map((d) => WEEKDAY_SHORT_ZH[d]!)
+        .join("/");
+      const dayLabel = days ? `每${days}` : "每周";
+      return timeText ? `${dayLabel} ${timeText} · 自动执行` : `${dayLabel} · 自动执行`;
+    }
+    return timeText ? `周期 ${timeText} · 自动执行` : "周期调度 · 自动执行";
+  }
+  if (legacySide.intervalMs === DAILY_INTERVAL_MS) {
+    return timeText ? `每天 ${timeText} · 自动执行` : "每天 · 自动执行";
+  }
+  return timeText ? `周期 ${timeText} · 自动执行` : "周期定时 · 自动执行";
+}
+
 /**
- * Dynamically formats recurring/preset tasks into human-readable semantic copy
+ * Dynamically formats recurring/preset/legacy-side-schedule tasks into human-readable semantic copy
  * (e.g. `"每天 09:30 · 自动执行"`), never exposing raw `preset:*` identifiers.
  */
 export function formatMobileRecurrenceBadge(
-  task: Pick<WorkspaceTask, "recurrence" | "scheduledTime" | "triggerAssistant" | "sourceRef">,
+  task: Pick<WorkspaceTask, "recurrence" | "scheduledTime" | "triggerAssistant" | "sourceRef" | "trace" | "executor">,
 ): string | null {
+  if (task.executor === "human") return null;
   const rec = task.recurrence;
   const times = extractMobilePrimaryTimes(task);
   const timeText =
@@ -272,23 +353,23 @@ export function formatMobileRecurrenceBadge(
       prefix = timeText ? `周期 ${timeText}` : "周期调度";
     }
     if (rec.paused) return `${prefix} · 已暂停`;
-    return task.triggerAssistant ? `${prefix} · 自动执行` : `${prefix} · 例行`;
+    return task.triggerAssistant !== false ? `${prefix} · 自动执行` : `${prefix} · 定时`;
   }
 
   if (isMobilePresetTask(task)) {
-    const prefix = timeText ? `每天 ${timeText}` : "每日例行";
+    const prefix = timeText ? `每天 ${timeText}` : "每日定时";
     return task.triggerAssistant !== false ? `${prefix} · 自动执行` : prefix;
   }
 
-  return null;
+  return formatLegacyMobileSideBadge(task, timeText);
 }
 
 /**
  * Humanizes task source & `sourceRef` for mobile list badges and detail sheets.
- * Strictly strips raw internal `preset:*` and channel prefixes.
+ * Strictly strips raw internal `preset:*`, raw `*-group:*` prefixes, and opaque chat IDs (`oc_*`, etc.).
  */
 export function formatMobileSourceLabel(
-  task: Pick<WorkspaceTask, "source" | "sourceRef" | "recurrence" | "scheduledTime" | "triggerAssistant">,
+  task: Partial<MobileExecutorCheckTask> & Pick<WorkspaceTask, "source">,
   sourceFallbackLabels: Readonly<Record<WorkspaceTask["source"], string>> = {
     manual: "手动创建",
     assistant: "助理创建",
@@ -297,16 +378,25 @@ export function formatMobileSourceLabel(
   },
 ): string {
   const ref = task.sourceRef?.trim() ?? "";
-  if (ref.startsWith(PRESET_REF_PREFIX)) return "助理例行";
-  if (ref === "从助理") return "群聊提炼";
+  if (ref.startsWith(PRESET_REF_PREFIX)) return "助理定时";
+  if (ref === "从助理") return isMobileRoutineTask(task) ? "助理定时" : "群聊提炼";
   if (ref) {
+    if (RAW_GROUP_REF_RE.test(ref)) return "群聊提炼";
     const colonIdx = ref.indexOf(":");
     if (colonIdx > 0) {
       const mapped = CHANNEL_PREFIX_LABELS[ref.slice(0, colonIdx).toLowerCase()];
+      const rest = ref.slice(colonIdx + 1).trim();
+      if (!rest || INTERNAL_CHAT_ID_RE.test(rest)) {
+        if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref })) return "群聊提炼";
+        if (mapped) return mapped;
+      }
       if (mapped) {
-        const rest = ref.slice(colonIdx + 1).trim();
         return rest ? `${mapped} · ${rest}` : mapped;
       }
+      if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref })) return "群聊提炼";
+    }
+    if (isGroupChatFollowUpTask({ title: task.title ?? "", sourceRef: ref }) && INTERNAL_CHAT_ID_RE.test(ref)) {
+      return "群聊提炼";
     }
     return ref;
   }
@@ -317,8 +407,10 @@ function matchesMobileQuery(task: WorkspaceTask, normalizedQuery: string): boole
   if (!normalizedQuery) return true;
   const recBadge = formatMobileRecurrenceBadge(task) ?? "";
   const srcLabel = formatMobileSourceLabel(task);
+  const displayTitle = formatTaskDisplayTitle(task);
   const haystack = [
     task.title,
+    displayTitle,
     task.goal ?? "",
     task.notes ?? "",
     task.assigneeLabel ?? "",
@@ -415,8 +507,9 @@ export interface MobilePresetSeedPlan {
 
 /**
  * Pure idempotent planner for Mobile preset task seeding & legacy self-healing:
- * ensures every requested `preset:*` task carries daily `recurrence` + `triggerAssistant: true`,
- * deduplicates legacy duplicates, and revives expired/done rows to today's upcoming slot or tomorrow.
+ * ensures every requested `preset:*` task carries daily `recurrence` + `triggerAssistant: true`
+ * + `executor: "assistant"`, deduplicates legacy duplicates, and revives expired/done rows
+ * to today's upcoming slot or tomorrow.
  */
 export function planMobilePresetSeedAndHeal(
   existingTasks: readonly WorkspaceTask[],
@@ -513,6 +606,7 @@ export function planMobilePresetSeedAndHeal(
         scheduledTime: winner.scheduledTime || effectiveTime,
         ...(needsAdvance && upcoming.triggerAt !== undefined ? { triggerAt: upcoming.triggerAt } : {}),
         triggerAssistant: true,
+        executor: winner.executor ?? "assistant",
         recurrence: targetRecurrence,
         updatedAt: now + i,
       };
@@ -538,6 +632,7 @@ export function planMobilePresetSeedAndHeal(
       scheduledTime: spec.scheduledTime,
       ...(upcoming.triggerAt !== undefined ? { triggerAt: upcoming.triggerAt } : {}),
       triggerAssistant: true,
+      executor: "assistant",
       recurrence,
       status: "todo",
       priority: spec.priority,

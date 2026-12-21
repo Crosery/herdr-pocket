@@ -20,7 +20,7 @@ import {
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
-import type { Agent, Device, Reminder, TaskPriority, WorkspaceTask } from "@herdr-pocket/protocol";
+import type { Agent, Device, Reminder, TaskExecutor, TaskPriority, WorkspaceTask } from "@herdr-pocket/protocol";
 import { cancelReminder } from "../lib/assistant";
 import {
   syncAssistantWorkspace,
@@ -62,7 +62,10 @@ import {
   filterMobileCalendarTasks,
   formatMobileRecurrenceBadge,
   formatMobileSourceLabel,
+  formatTaskDisplayTitle,
+  isMobileGroupTask,
   partitionMobileDayTasks,
+  resolveTaskExecutor,
   type MobileCalendarCategory,
   type MobilePriorityFilter,
 } from "../lib/mobileCalendarFilter";
@@ -272,6 +275,20 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
 
   const pendingOnDay = selectedTasks.filter((t) => t.status !== "done").length;
   const doneOnDay = selectedTasks.length - pendingOnDay;
+  const selectedHumanCount = filterCategory === "routine" ? 0 : selectedDaySplit.primary.length;
+  const selectedAssistantCount =
+    filterCategory === "routine" ? selectedDaySplit.primary.length : selectedDaySplit.routines.length;
+  const overdueHumanCount = useMemo(
+    () =>
+      allTasks.filter(
+        (t) =>
+          t.dateKey !== "backlog" &&
+          t.dateKey < todayKey &&
+          t.status !== "done" &&
+          resolveTaskExecutor(t) === "human",
+      ).length,
+    [allTasks, todayKey],
+  );
 
   return (
     <>
@@ -707,6 +724,48 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
           </View>
         </View>
 
+        {/* Today Focus Summary Strip */}
+        <View
+          testID="mobile-calendar-focus-strip"
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            borderRadius: radius.md,
+            backgroundColor: p.surface,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+          }}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>
+              {selectedDateKey === todayKey ? `今天我要做 ${selectedHumanCount} 项` : `当日我来做 ${selectedHumanCount} 项`}
+            </Text>
+            <Text style={{ fontSize: 12, color: p.faint }}>·</Text>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.accentText }}>
+              助理定时 {selectedAssistantCount} 项
+            </Text>
+          </View>
+          {selectedDateKey === todayKey && overdueHumanCount > 0 ? (
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+                borderRadius: radius.pill,
+                backgroundColor: p.warnContainer,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.almaBlockedText }}>
+                过期未完 {overdueHumanCount} 项
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
         {/* Selected Day Task List Header */}
         <View
           style={{
@@ -746,176 +805,235 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
         {selectedTasks.length > 0 ? (
           <View style={{ gap: space.sm }}>
             {selectedDaySplit.primary.length > 0 ? (
-              <View
-                style={{
-                  backgroundColor: p.surface,
-                  borderRadius: radius.md,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
-                }}
-              >
-                {selectedDaySplit.primary.map((task, idx) => {
-                  const done = task.status === "done";
-                  const recurrenceBadge = formatMobileRecurrenceBadge(task);
-                  const sourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
-                  return (
-                    <Pressable
-                      key={task.id}
-                      accessibilityRole="button"
-                      accessibilityLabel={`查看任务详情：${task.title}`}
-                      onPress={() => setDetailTaskId(task.id)}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "flex-start",
-                        gap: 11,
-                        paddingHorizontal: 13,
-                        paddingVertical: 12,
-                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-                        borderTopColor: p.divider,
-                        backgroundColor: pressed ? p.surface2 : "transparent",
-                      })}
-                    >
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: filterCategory === "routine" ? p.accentText : p.ink }}>
+                    {filterCategory === "routine"
+                      ? selectedDateKey === todayKey
+                        ? "助理今日定时"
+                        : "助理定时"
+                      : selectedDateKey === todayKey
+                        ? "今天我要做"
+                        : "我来做"}
+                  </Text>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+                    {selectedDaySplit.primary.length}
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    backgroundColor: p.surface,
+                    borderRadius: radius.md,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                    overflow: "hidden",
+                  }}
+                >
+                  {selectedDaySplit.primary.map((task, idx) => {
+                    const done = task.status === "done";
+                    const isAssistant = resolveTaskExecutor(task) === "assistant";
+                    const isGroup = isMobileGroupTask(task);
+                    const displayTitle = formatTaskDisplayTitle(task);
+                    const recurrenceBadge = isAssistant ? formatMobileRecurrenceBadge(task) : null;
+                    const sourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
+                    return (
                       <Pressable
-                        accessibilityRole="checkbox"
-                        accessibilityState={{ checked: done }}
-                        accessibilityLabel={done ? `标记「${task.title}」为待办` : `完成「${task.title}」`}
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          void handleToggleDone(task);
-                        }}
-                        hitSlop={10}
-                        style={{
-                          width: 22,
-                          height: 22,
-                          marginTop: 1,
-                          borderRadius: 11,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          backgroundColor: done ? p.primary : "transparent",
-                          borderWidth: done ? 0 : 1.5,
-                          borderColor: task.priority === "p0" ? p.almaDotBlocked : p.faint,
-                        }}
+                        key={task.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`查看任务详情：${displayTitle}`}
+                        onPress={() => setDetailTaskId(task.id)}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 11,
+                          paddingHorizontal: 13,
+                          paddingVertical: 12,
+                          borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
+                          borderTopColor: p.divider,
+                          backgroundColor: pressed
+                            ? p.surface2
+                            : isAssistant
+                              ? p.lavenderContainer
+                              : "transparent",
+                        })}
                       >
-                        {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
-                      </Pressable>
-
-                      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                        <Text
-                          numberOfLines={2}
+                        <Pressable
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: done }}
+                          accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            void handleToggleDone(task);
+                          }}
+                          hitSlop={10}
                           style={{
-                            fontFamily: fonts.bodyBold,
-                            fontSize: 14.5,
-                            lineHeight: 20,
-                            color: done ? p.muted : p.ink,
-                            textDecorationLine: done ? "line-through" : "none",
+                            width: 22,
+                            height: 22,
+                            marginTop: 1,
+                            borderRadius: 11,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor: done ? p.primary : "transparent",
+                            borderWidth: done ? 0 : 1.5,
+                            borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
                           }}
                         >
-                          {task.title}
-                        </Text>
-                        {task.goal ? (
-                          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                            {task.goal}
-                          </Text>
-                        ) : null}
-                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                          {recurrenceBadge ? (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                gap: 3,
-                                paddingHorizontal: 7,
-                                paddingVertical: 2,
-                                borderRadius: radius.pill,
-                                backgroundColor: p.accentContainer,
-                                borderWidth: StyleSheet.hairlineWidth,
-                                borderColor: p.divider,
-                              }}
-                            >
-                              <MaterialCommunityIcons name="repeat" size={11.5} color={p.accentText} />
-                              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
-                                {recurrenceBadge}
-                              </Text>
-                            </View>
-                          ) : task.scheduledTime ? (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                gap: 3,
-                                paddingHorizontal: 7,
-                                paddingVertical: 2,
-                                borderRadius: radius.pill,
-                                backgroundColor: p.surface2,
-                                borderWidth: StyleSheet.hairlineWidth,
-                                borderColor: p.divider,
-                              }}
-                            >
-                              <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.muted} />
-                              <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>{task.scheduledTime}</Text>
-                            </View>
-                          ) : null}
-                          <View
+                          {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
+                        </Pressable>
+
+                        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                          <Text
+                            numberOfLines={2}
                             style={{
-                              paddingHorizontal: 7,
-                              paddingVertical: 2,
-                              borderRadius: radius.pill,
-                              backgroundColor: task.priority === "p0" && !done ? p.warnContainer : p.surface2,
-                              borderWidth: StyleSheet.hairlineWidth,
-                              borderColor: p.divider,
+                              fontFamily: fonts.bodyBold,
+                              fontSize: 14.5,
+                              lineHeight: 20,
+                              color: done ? p.muted : p.ink,
+                              textDecorationLine: done ? "line-through" : "none",
                             }}
                           >
-                            <Text
+                            {displayTitle}
+                          </Text>
+                          {task.goal ? (
+                            <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
+                              {task.goal}
+                            </Text>
+                          ) : null}
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                            {isAssistant ? (
+                              <>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 3,
+                                    paddingHorizontal: 7,
+                                    paddingVertical: 2,
+                                    borderRadius: radius.pill,
+                                    backgroundColor: p.accentContainer,
+                                    borderWidth: StyleSheet.hairlineWidth,
+                                    borderColor: p.accentBorder,
+                                  }}
+                                >
+                                  <MaterialCommunityIcons name="robot-outline" size={11.5} color={p.accentText} />
+                                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.accentText }}>
+                                    助理定时
+                                  </Text>
+                                </View>
+                                {recurrenceBadge ? (
+                                  <View
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      gap: 3,
+                                      paddingHorizontal: 7,
+                                      paddingVertical: 2,
+                                      borderRadius: radius.pill,
+                                      backgroundColor: p.surface,
+                                      borderWidth: StyleSheet.hairlineWidth,
+                                      borderColor: p.divider,
+                                    }}
+                                  >
+                                    <MaterialCommunityIcons name="repeat" size={11.5} color={p.accentText} />
+                                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
+                                      {recurrenceBadge}
+                                    </Text>
+                                  </View>
+                                ) : (
+                                  <View
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      gap: 3,
+                                      paddingHorizontal: 7,
+                                      paddingVertical: 2,
+                                      borderRadius: radius.pill,
+                                      backgroundColor: p.surface,
+                                      borderWidth: StyleSheet.hairlineWidth,
+                                      borderColor: p.divider,
+                                    }}
+                                  >
+                                    <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.accentText} />
+                                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.accentText }}>
+                                      {task.scheduledTime || "定时"} · 助理自动执行
+                                    </Text>
+                                  </View>
+                                )}
+                              </>
+                            ) : task.scheduledTime ? (
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 3,
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: radius.pill,
+                                  backgroundColor: p.surface2,
+                                  borderWidth: StyleSheet.hairlineWidth,
+                                  borderColor: p.divider,
+                                }}
+                              >
+                                <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.muted} />
+                                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>{task.scheduledTime}</Text>
+                              </View>
+                            ) : null}
+                            <View
                               style={{
-                                fontFamily: fonts.monoBold,
-                                fontSize: 10.5,
-                                color: task.priority === "p0" && !done ? p.almaBlockedText : p.muted,
+                                paddingHorizontal: 7,
+                                paddingVertical: 2,
+                                borderRadius: radius.pill,
+                                backgroundColor: task.priority === "p0" && !done ? p.warnContainer : p.surface2,
+                                borderWidth: StyleSheet.hairlineWidth,
+                                borderColor: p.divider,
                               }}
                             >
-                              {taskPriorityShort(task.priority)}
-                            </Text>
+                              <Text
+                                style={{
+                                  fontFamily: fonts.monoBold,
+                                  fontSize: 10.5,
+                                  color: task.priority === "p0" && !done ? p.almaBlockedText : p.muted,
+                                }}
+                              >
+                                {taskPriorityShort(task.priority)}
+                              </Text>
+                            </View>
+                            {task.status !== "todo" && task.status !== "done" ? (
+                              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.almaWorkingText }}>
+                                {taskStatusLabel(task.status)}
+                              </Text>
+                            ) : null}
+                            {!isAssistant && (isGroup || task.source === "upstream") ? (
+                              <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
+                                {sourceLabel}
+                              </Text>
+                            ) : null}
+                            {task.trace?.executionResult || (task.trace?.messages?.length ?? 0) > 0 ? (
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                <MaterialCommunityIcons name="timeline-text-outline" size={12} color={p.muted} />
+                                <Text style={{ fontSize: 11, color: p.muted }}>有执行记录</Text>
+                              </View>
+                            ) : null}
                           </View>
-                          {task.status !== "todo" && task.status !== "done" ? (
-                            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.almaWorkingText }}>
-                              {taskStatusLabel(task.status)}
-                            </Text>
-                          ) : null}
-                          {!recurrenceBadge && task.triggerAssistant ? (
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                              <MaterialCommunityIcons name="bell-ring-outline" size={12} color={p.accentText} />
-                              <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.accentText }}>自动唤醒</Text>
-                            </View>
-                          ) : null}
-                          {task.source === "assistant" || task.source === "upstream" ? (
-                            <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
-                              {sourceLabel}
-                            </Text>
-                          ) : null}
-                          {task.trace?.executionResult || (task.trace?.messages?.length ?? 0) > 0 ? (
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                              <MaterialCommunityIcons name="timeline-text-outline" size={12} color={p.muted} />
-                              <Text style={{ fontSize: 11, color: p.muted }}>有执行记录</Text>
-                            </View>
-                          ) : null}
                         </View>
-                      </View>
 
-                      <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} style={{ marginTop: 2 }} />
-                    </Pressable>
-                  );
-                })}
+                        <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} style={{ marginTop: 2 }} />
+                      </Pressable>
+                    );
+                  })}
+                </View>
               </View>
             ) : null}
 
-            {/* Dedicated Collapsible Group for Daily Assistant Routines */}
+            {/* Dedicated Collapsible Group for Assistant Scheduled Tasks */}
             {selectedDaySplit.routines.length > 0 ? (
               <View
+                testID="mobile-calendar-assistant-group"
                 style={{
-                  backgroundColor: p.surface2,
+                  backgroundColor: p.lavenderContainer,
                   borderRadius: radius.md,
                   borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
+                  borderColor: p.accentBorder,
                   overflow: "hidden",
                 }}
               >
@@ -933,25 +1051,26 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                   })}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <MaterialCommunityIcons name="repeat" size={15} color={p.accentText} />
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
-                      助理每日例行 · 自动执行 ({selectedDaySplit.routines.length})
+                    <MaterialCommunityIcons name="robot-outline" size={15} color={p.accentText} />
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText }}>
+                      {selectedDateKey === todayKey ? "助理今日定时" : "助理定时"} · 自动执行 ({selectedDaySplit.routines.length})
                     </Text>
                   </View>
                   <MaterialCommunityIcons
                     name={routineGroupOpen ? "chevron-up" : "chevron-down"}
                     size={18}
-                    color={p.faint}
+                    color={p.accentText}
                   />
                 </Pressable>
                 {routineGroupOpen
                   ? selectedDaySplit.routines.map((task) => {
                       const recBadge = formatMobileRecurrenceBadge(task);
+                      const displayTitle = formatTaskDisplayTitle(task);
                       return (
                         <Pressable
                           key={task.id}
                           accessibilityRole="button"
-                          accessibilityLabel={`查看例行任务：${task.title}`}
+                          accessibilityLabel={`查看助理定时任务：${displayTitle}`}
                           onPress={() => setDetailTaskId(task.id)}
                           style={({ pressed }) => ({
                             flexDirection: "row",
@@ -964,15 +1083,31 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                             backgroundColor: pressed ? p.surface3 : p.surface,
                           })}
                         >
-                          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                             <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>
-                              {task.title}
+                              {displayTitle}
                             </Text>
-                            {recBadge ? (
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 3,
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1.5,
+                                  borderRadius: radius.pill,
+                                  backgroundColor: p.accentContainer,
+                                }}
+                              >
+                                <MaterialCommunityIcons name="robot-outline" size={11} color={p.accentText} />
+                                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: p.accentText }}>
+                                  助理定时
+                                </Text>
+                              </View>
                               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
-                                {recBadge}
+                                {recBadge ?? `${task.scheduledTime || "定时"} · 助理自动执行`}
                               </Text>
-                            ) : null}
+                            </View>
                           </View>
                           <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
                         </Pressable>
@@ -1251,6 +1386,7 @@ function NewCalendarTaskSheet({
   const [dateKey, setDateKey] = useState(defaultDateKey);
   const [scheduledTime, setScheduledTime] = useState("");
   const [priority, setPriority] = useState<TaskPriority>("p1");
+  const [executor, setExecutor] = useState<TaskExecutor>("human");
   const [triggerAssistant, setTriggerAssistant] = useState(false);
   const [goal, setGoal] = useState("");
   const [notes, setNotes] = useState("");
@@ -1276,7 +1412,8 @@ function NewCalendarTaskSheet({
         dateKey,
         scheduledTime,
         priority,
-        triggerAssistant,
+        executor,
+        triggerAssistant: executor === "assistant" && triggerAssistant,
         goal,
         notes,
       });
@@ -1295,7 +1432,7 @@ function NewCalendarTaskSheet({
     } finally {
       setSaving(false);
     }
-  }, [dateKey, goal, notes, onCreated, onError, priority, saving, scheduledTime, title, triggerAssistant]);
+  }, [dateKey, executor, goal, notes, onCreated, onError, priority, saving, scheduledTime, title, triggerAssistant]);
 
   return (
     <PocketSheet
@@ -1423,27 +1560,99 @@ function NewCalendarTaskSheet({
           </View>
         </View>
 
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: space.md,
-            padding: space.md,
-            borderRadius: radius.md,
-            backgroundColor: p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.divider,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>到点自动唤醒助理</Text>
+        <View style={{ gap: 6 }}>
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>执行方</Text>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            {[
+              { value: "human" as const, label: "我来做" },
+              { value: "assistant" as const, label: "助理自动做" },
+            ].map((opt) => {
+              const on = executor === opt.value;
+              return (
+                <Pressable
+                  key={opt.value}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: on }}
+                  accessibilityLabel={`执行方：${opt.label}`}
+                  onPress={() => {
+                    setExecutor(opt.value);
+                    if (opt.value === "human") {
+                      setTriggerAssistant(false);
+                    } else {
+                      if (!scheduledTime.trim()) setScheduledTime("09:30");
+                      setTriggerAssistant(true);
+                    }
+                  }}
+                  style={{
+                    flex: 1,
+                    minHeight: 38,
+                    borderRadius: radius.pill,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: on ? (opt.value === "assistant" ? p.accentContainer : p.primary) : p.surface2,
+                    borderWidth: on ? (opt.value === "assistant" ? 1 : 0) : StyleSheet.hairlineWidth,
+                    borderColor: on && opt.value === "assistant" ? p.accentBorder : p.divider,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: fonts.bodyBold,
+                      fontSize: 12.5,
+                      color: on ? (opt.value === "assistant" ? p.accentText : p.onPrimary) : p.ink,
+                    }}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        {executor === "assistant" ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: space.md,
+              padding: space.md,
+              borderRadius: radius.md,
+              backgroundColor: p.lavenderContainer,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.accentBorder,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.accentText }}>到点自动唤醒助理</Text>
+              <Text style={{ fontSize: 12, color: p.muted }}>
+                设置日期与时间后，到点将由助理自动巡检并汇报
+              </Text>
+            </View>
+            <Toggle
+              label="到点自动唤醒助理"
+              value={triggerAssistant}
+              onChange={(v) => {
+                setTriggerAssistant(v);
+                if (!v) setExecutor("human");
+              }}
+            />
+          </View>
+        ) : (
+          <View
+            style={{
+              padding: space.sm,
+              borderRadius: radius.md,
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+            }}
+          >
             <Text style={{ fontSize: 12, color: p.muted }}>
-              设置日期与时间后，到点将由助理自动巡检并汇报
+              当前为「我来做」，时间段仅作日程提醒，不触发助理自动执行。
             </Text>
           </View>
-          <Toggle label="到点自动唤醒助理" value={triggerAssistant} onChange={setTriggerAssistant} />
-        </View>
+        )}
 
         <View style={{ gap: 6 }}>
           <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>目标（可选）</Text>
@@ -1591,7 +1800,14 @@ export function TaskDetailSheet({
     setFormErr(null);
     let next: WorkspaceTask;
     try {
-      next = applyWorkspaceTaskPatch(task, { title, goal, notes, dateKey, scheduledTime });
+      next = applyWorkspaceTaskPatch(task, {
+        title,
+        goal,
+        notes,
+        dateKey,
+        scheduledTime,
+        ...(resolveTaskExecutor(task) === "human" ? { executor: "human" as const, triggerAssistant: false } : {}),
+      });
     } catch (e) {
       setFormErr((e as Error).message);
       return;
@@ -1637,7 +1853,9 @@ export function TaskDetailSheet({
       visibleCompletionReceipt ||
       visibleTraceMessages.length > 0,
   );
-  const detailRecurrenceBadge = formatMobileRecurrenceBadge(task);
+  const detailExecutor = resolveTaskExecutor(task);
+  const detailDisplayTitle = formatTaskDisplayTitle(task);
+  const detailRecurrenceBadge = detailExecutor === "assistant" ? formatMobileRecurrenceBadge(task) : null;
   const detailSourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
 
   return (
@@ -1712,7 +1930,7 @@ export function TaskDetailSheet({
             </View>
           ) : (
             <Text selectable style={{ fontFamily: fonts.bodyBold, fontSize: 19, lineHeight: 26, color: p.ink }}>
-              {task.title}
+              {detailDisplayTitle}
             </Text>
           )}
 
@@ -1769,6 +1987,61 @@ export function TaskDetailSheet({
                   >
                     <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
                       {pr.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          {/* Executor pill selector (unified with triggerAssistant — zero dual-switch conflict) */}
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>执行方</Text>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {[
+                { value: "human" as const, label: "我来做" },
+                { value: "assistant" as const, label: "助理自动做" },
+              ].map((opt) => {
+                const on = detailExecutor === opt.value;
+                return (
+                  <Pressable
+                    key={opt.value}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: on }}
+                    accessibilityLabel={`任务执行方：${opt.label}`}
+                    disabled={saving}
+                    onPress={() => {
+                      if (opt.value === "human") {
+                        void applyQuickPatch({ executor: "human", triggerAssistant: false });
+                      } else if (task.dateKey !== "backlog") {
+                        void applyQuickPatch({
+                          executor: "assistant",
+                          scheduledTime: task.scheduledTime || "09:30",
+                          triggerAssistant: true,
+                        });
+                      } else {
+                        void applyQuickPatch({ executor: "assistant" });
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      minHeight: 36,
+                      borderRadius: radius.pill,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: on ? (opt.value === "assistant" ? p.accentContainer : p.primary) : p.surface2,
+                      borderWidth: on ? (opt.value === "assistant" ? 1 : 0) : StyleSheet.hairlineWidth,
+                      borderColor: on && opt.value === "assistant" ? p.accentBorder : p.divider,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: fonts.bodyBold,
+                        fontSize: 12.5,
+                        color: on ? (opt.value === "assistant" ? p.accentText : p.onPrimary) : p.ink,
+                      }}
+                    >
+                      {opt.label}
                     </Text>
                   </Pressable>
                 );
@@ -1834,38 +2107,67 @@ export function TaskDetailSheet({
               </View>
             )}
 
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: space.sm,
-                paddingTop: space.xs,
-                borderTopWidth: StyleSheet.hairlineWidth,
-                borderTopColor: p.divider,
-              }}
-            >
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>到点自动唤醒助理</Text>
+            {detailExecutor === "assistant" ? (() => {
+              const isBacklogTask = !task.dateKey || task.dateKey === "backlog";
+              return (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: space.sm,
+                    paddingTop: space.xs,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: p.divider,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>到点自动唤醒助理</Text>
+                    <Text style={{ fontSize: 11.5, color: p.muted }}>
+                      {isBacklogTask
+                        ? "待排期任务需先指定具体日期和时间，才能开启到点自动执行"
+                        : task.lastTriggeredAt
+                          ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
+                          : task.triggerAssistant
+                            ? typeof task.triggerAt === "number"
+                              ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
+                              : task.scheduledTime
+                                ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
+                                : "请补充具体时间（HH:MM）以触发定时唤醒"
+                            : "开启后将按设定日期与时间自动检查并汇报"}
+                    </Text>
+                  </View>
+                  <Toggle
+                    label="到点自动唤醒助理"
+                    value={Boolean(task.triggerAssistant) && !isBacklogTask}
+                    disabled={saving || isBacklogTask}
+                    onChange={(v) =>
+                      void applyQuickPatch(
+                        v
+                          ? {
+                              executor: "assistant",
+                              ...(task.dateKey !== "backlog" && !task.scheduledTime ? { scheduledTime: "09:30" } : {}),
+                              triggerAssistant: true,
+                            }
+                          : { executor: "human", triggerAssistant: false },
+                      )
+                    }
+                  />
+                </View>
+              );
+            })() : (
+              <View
+                style={{
+                  paddingTop: space.xs,
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: p.divider,
+                }}
+              >
                 <Text style={{ fontSize: 11.5, color: p.muted }}>
-                  {task.lastTriggeredAt
-                    ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
-                    : task.triggerAssistant
-                      ? typeof task.triggerAt === "number"
-                        ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
-                        : task.scheduledTime && task.dateKey !== "backlog"
-                          ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
-                          : "请补充具体时间（HH:MM）以触发定时唤醒"
-                      : "开启后到点由助理自动检查与汇报"}
+                  当前由「我来做」执行，时段仅作日程提醒；在上方切为「助理自动做」即可到点自动执行。
                 </Text>
               </View>
-              <Toggle
-                label="到点自动唤醒助理"
-                value={Boolean(task.triggerAssistant)}
-                disabled={saving}
-                onChange={(v) => void applyQuickPatch({ triggerAssistant: v })}
-              />
-            </View>
+            )}
           </View>
 
           {/* Goal & Notes */}

@@ -13,6 +13,8 @@ export const WORKSPACE_LIMITS = { bytes: 512 * 1024, pageRows: 64, pageBytes: 10
 export type TaskStatus = "todo" | "doing" | "review" | "done";
 export type TaskPriority = "p0" | "p1" | "p2";
 export type TaskSource = "manual" | "assistant" | "hrp" | "upstream";
+/** Who executes the task: the user personally (`"human"`) or the assistant automatically (`"assistant"`). */
+export type TaskExecutor = "human" | "assistant";
 export type UpstreamFeedKind = "github-issues" | "github-releases" | "rss";
 export interface TaskSessionSnapshot {
   agentKey: string;
@@ -51,6 +53,134 @@ export interface TaskExecutionTrace {
 }
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
+/** Read-only range detector for legacy human work blocks (supports spaces, ~, –, —, and single-digit hours). */
+const TASK_TIME_RANGE_WINDOW_RE =
+  /^(?:[01]?\d|2[0-3]):[0-5]\d\s*[-–—~～]\s*(?:[01]?\d|2[0-3]):[0-5]\d$/;
+const SIDE_SCHEDULE_MARKER = "side-schedule-v1:";
+const GROUP_CHAT_TITLE_PREFIX_RE = /^\s*[\[【]群提取(?:[·•:：\-\s][^\]】]*)?[\]】]\s*/i;
+const GROUP_CHAT_SOURCE_REF_RE =
+  /^(?:group|chat|feishu|lark|wechat|wecom|dingtalk|qq|slack|telegram|im|channel)(?:-[a-z0-9_]+)?\s*:|群聊|群消息|飞书|微信|钉钉|企微|提炼/i;
+
+export interface LegacySideScheduleInfo {
+  rule: string;
+  isRecurring: boolean;
+  cronExpr?: string;
+  intervalMs?: number;
+}
+
+/**
+ * Inspects the latest `side-schedule-v1:` trace marker written by SideAssistant (if any).
+ * Marker payload format: `side-schedule-v1:<nonce>:<tzOffset>:<dueMs>:<rule>:<proof>`
+ * where `<rule>` is `"once"`, a 5-field cron expression, or a numeric interval in ms.
+ */
+export function parseLegacySideScheduleMarker(
+  task: Pick<WorkspaceTask, "trace">,
+): LegacySideScheduleInfo | null {
+  const msgs = task.trace?.messages;
+  if (!msgs || msgs.length === 0) return null;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const id = msgs[i]?.id;
+    if (!id || !id.startsWith(SIDE_SCHEDULE_MARKER)) continue;
+    const parts = id.slice(SIDE_SCHEDULE_MARKER.length).split(":");
+    const rule = (parts[3] ?? "").trim();
+    if (!rule) return null;
+    if (rule === "once") {
+      return { rule, isRecurring: false };
+    }
+    if (/^\d+$/.test(rule)) {
+      const intervalMs = Number(rule);
+      const validInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0;
+      return {
+        rule,
+        isRecurring: validInterval,
+        ...(validInterval ? { intervalMs } : {}),
+      };
+    }
+    return { rule, isRecurring: true, cronExpr: rule };
+  }
+  return null;
+}
+
+/** True when a task carries a legacy SideAssistant recurring (`cron` / interval) schedule marker. */
+export function hasLegacyRecurringSideSchedule(task: Pick<WorkspaceTask, "trace">): boolean {
+  return parseLegacySideScheduleMarker(task)?.isRecurring === true;
+}
+
+/** True when a task is a human follow-up distilled from a group chat / IM conversation. */
+export function isGroupChatFollowUpTask(
+  task: Pick<WorkspaceTask, "title" | "sourceRef">,
+): boolean {
+  if (typeof task.title === "string" && GROUP_CHAT_TITLE_PREFIX_RE.test(task.title)) {
+    return true;
+  }
+  const ref = task.sourceRef?.trim() ?? "";
+  return Boolean(ref && GROUP_CHAT_SOURCE_REF_RE.test(ref));
+}
+
+/**
+ * Display-only title cleaner: strips redundant leading `[群提取]` / `[群提取·P0/P1/P2]`
+ * bracket prefixes without mutating stored `task.title`.
+ */
+export function formatTaskDisplayTitle(task: Pick<WorkspaceTask, "title">): string {
+  const raw = typeof task.title === "string" ? task.title.trim() : "";
+  if (!raw) return "";
+  const cleaned = raw.replace(GROUP_CHAT_TITLE_PREFIX_RE, "").trim();
+  return cleaned || raw;
+}
+
+/**
+ * Single-source-of-truth deterministic task executor classifier (`"assistant"` vs `"human"`).
+ *
+ * Precedence:
+ * 1. Explicit `task.executor` (`"assistant"` | `"human"`).
+ * 2. Onboarding daily presets (`sourceRef` starting with `"preset:"`), `scheduledAction`,
+ *    structured `recurrence` (unless explicitly disabled with `triggerAssistant === false` while unpaused),
+ *    or non-group-chat legacy `side-schedule-v1:` markers (recurring rules, or one-shot with `triggerAssistant !== false`).
+ * 3. One-off `triggerAssistant === true` (including `source: "manual"`) when NOT a group-chat follow-up
+ *    AND `scheduledTime` is NOT a human work-block range `HH:MM-HH:MM` (preserving legacy `T24 14:00-16:00`
+ *    / `T19 09:30-11:30` records as `"human"` unless explicitly marked `executor: "assistant"`).
+ * 4. Everything else -> `"human"`.
+ */
+export function resolveTaskExecutor(
+  task: Pick<
+    WorkspaceTask,
+    | "executor"
+    | "title"
+    | "source"
+    | "sourceRef"
+    | "recurrence"
+    | "scheduledAction"
+    | "scheduledTime"
+    | "triggerAssistant"
+    | "trace"
+  >,
+): TaskExecutor {
+  if (task.executor === "assistant") return "assistant";
+  if (task.executor === "human") return "human";
+  if (typeof task.sourceRef === "string" && task.sourceRef.startsWith("preset:")) {
+    return "assistant";
+  }
+  if (task.scheduledAction) {
+    return "assistant";
+  }
+  if (task.recurrence && (task.triggerAssistant !== false || task.recurrence.paused === true)) {
+    return "assistant";
+  }
+  const legacySide = parseLegacySideScheduleMarker(task);
+  if (legacySide && !isGroupChatFollowUpTask(task)) {
+    if (legacySide.isRecurring || task.triggerAssistant !== false) {
+      return "assistant";
+    }
+  }
+  if (task.triggerAssistant === true && !isGroupChatFollowUpTask(task)) {
+    const sched = task.scheduledTime?.trim() ?? "";
+    if (sched && TASK_TIME_RANGE_WINDOW_RE.test(sched)) {
+      return "human";
+    }
+    return "assistant";
+  }
+  return "human";
+}
 
 const TASK_EMOJI_RE = /( ?)[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{20E3}\u{1F3FB}-\u{1F3FF}]+( ?)/gu;
 const TASK_CONTROL_CHAR_RE = /[\x00-\x08\x0b-\x1f\x7f]/g;
@@ -237,6 +367,8 @@ export interface WorkspaceTask {
   triggerAt?: number;
   /** When true, arriving at `triggerAt` (or `dateKey` + `scheduledTime`) wakes Xiaoyang to inspect, analyze and reply. */
   triggerAssistant?: boolean;
+  /** Explicit execution owner: `"human"` (user does it) or `"assistant"` (assistant runs automatically). */
+  executor?: TaskExecutor;
   /** Structured recurring schedule (cron / weekdays / holiday skip / multi-time slots). */
   recurrence?: WorkspaceTaskRecurrence;
   /** Optional deterministic scheduled dispatch action executed when the task triggers. */
@@ -267,6 +399,7 @@ export interface HostTaskInput {
   scheduledTime?: string;
   triggerAt?: number | string;
   triggerAssistant?: boolean;
+  executor?: TaskExecutor;
   recurrence?: WorkspaceTaskRecurrence;
   scheduledAction?: WorkspaceTaskScheduledAction;
   status?: TaskStatus;
