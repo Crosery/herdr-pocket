@@ -106,7 +106,7 @@ export interface NotifyOwnerRequest {
 }
 
 export interface ChannelReplyRequest {
-  targetChannel: "wechat" | "feishu" | "qq";
+  targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk";
   chatType: "dm" | "group";
   threadId?: string;
   replyToMessageId?: string;
@@ -399,6 +399,11 @@ export class SingleOutboundGateway {
   /** Registers or replaces an outbound delivery adapter (e.g., Feishu bridge, WeChat, QQ, phone push). */
   registerAdapter(channel: AssistantReachoutChannel, adapter: OutboundChannelAdapter): void {
     this.adapters[channel] = adapter;
+  }
+
+  /** Removes a previously registered outbound delivery adapter when its connector is disabled or removed. */
+  unregisterAdapter(channel: AssistantReachoutChannel): void {
+    delete this.adapters[channel];
   }
 
   /** Returns all channels currently capable of outbound delivery (bound connectors + registered adapters). */

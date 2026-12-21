@@ -1,6 +1,7 @@
 import {
   ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
+  SOCIAL_QR_PLATFORMS,
   STATUS_INDICATOR_SKINS,
   normalizeLiveAvatarRigConfig,
   normalizeAssistantViewerPlatform,
@@ -31,6 +32,9 @@ import {
   type AssistantSourceDeviceHint,
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
+  type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView,
+  type SocialProvisionStatus,
+  type SocialQrPlatform,
   type UserLifecycleState,
 
   type AssistantMemoryConsolidationResult,
@@ -2427,45 +2431,52 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   return { config: assistantConfigStore.get().config, lifecycle, seededTasks, existingPresets: existing, settingsUnavailable };
 }
 
-export type SocialQrPlatform = "wechat" | "feishu" | "wecom" | "dingtalk";
+export { SOCIAL_QR_PLATFORMS, type SocialProvisionStatus, type SocialQrPlatform };
 
-export type SocialProvisionStatus =
-  | "starting"
-  | "pending"
-  | "scanned"
-  | "slow_down"
-  | "saving"
-  | "connected"
-  | "failed"
-  | "cancelled"
-  | "expired";
-
-export interface SocialProvisionAttemptView {
-  id: string;
-  platform: SocialQrPlatform;
-  status: SocialProvisionStatus;
-  qrUrl?: string;
-  instruction: string;
-  statusText?: string;
-  expiresAt: number;
-  createdAt: number;
-  error?: string;
-  errorCode?: string;
-  stage?: "qr.begin" | "qr.poll" | "credentials.save";
-  hint?: string;
-  httpStatus?: number;
-  providerCode?: string;
-  referenceId?: string;
-  connectorId?: string;
-  connectorLabel?: string;
+export interface SocialProvisionAttemptView extends ProtocolSocialProvisionAttemptView {
   demoMode?: boolean;
 }
 
-const DEMO_QR_META: Record<SocialQrPlatform, { label: string; kind: AssistantConnectorConfig["kind"]; instruction: string }> = {
-  wechat: { label: "微信", kind: "wechat", instruction: "用手机微信扫一扫，确认授权后自动接入私人助理。" },
-  feishu: { label: "飞书", kind: "feishu", instruction: "用手机飞书 / Lark 扫一扫，确认创建机器人应用后自动接入。" },
-  wecom: { label: "企业微信", kind: "wechat", instruction: "用企业微信扫一扫，确认创建智能机器人后自动接入。" },
-  dingtalk: { label: "钉钉", kind: "webhook", instruction: "用手机钉钉扫一扫，确认授权机器人应用后自动接入。" },
+const DEMO_QR_TTL_MS = 5 * 60_000;
+const SOCIAL_PROVISION_START_TIMEOUT_MS = 18_000;
+const SOCIAL_PROVISION_POLL_TIMEOUT_MS = 12_000;
+const SOCIAL_PROVISION_CANCEL_TIMEOUT_MS = 8_000;
+const SOCIAL_CONNECT_TIMEOUT_MS = 20_000;
+
+const DEMO_QR_META: Record<
+  SocialQrPlatform,
+  { label: string; kind: AssistantConnectorConfig["kind"]; instruction: string; endpointPrefix: string }
+> = {
+  wechat: {
+    label: "微信",
+    kind: "wechat",
+    instruction: "用手机微信扫一扫，确认授权后自动接入私人助理。",
+    endpointPrefix: "https://ilinkai.weixin.qq.com/",
+  },
+  feishu: {
+    label: "飞书",
+    kind: "feishu",
+    instruction: "用手机飞书 / Lark 扫一扫，确认创建机器人应用后自动接入。",
+    endpointPrefix: "feishu://feishu/",
+  },
+  qq: {
+    label: "QQ",
+    kind: "qq",
+    instruction: "用手机 QQ 扫一扫，按提示确认创建并绑定 QQ 机器人后自动接入。",
+    endpointPrefix: "qq://bot/",
+  },
+  wecom: {
+    label: "企业微信",
+    kind: "wecom",
+    instruction: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
+    endpointPrefix: "wecom://bot/",
+  },
+  dingtalk: {
+    label: "钉钉",
+    kind: "dingtalk",
+    instruction: "用手机钉钉扫一扫，确认授权机器人应用后自动接入。",
+    endpointPrefix: "dingtalk://app/",
+  },
 };
 
 const demoSocialAttempts = new Map<string, SocialProvisionAttemptView>();
@@ -2484,7 +2495,7 @@ export async function startSocialProvision(platform: SocialQrPlatform): Promise<
       instruction: meta.instruction,
       statusText: "演示模式：二维码已生成，可点击下方按钮体验扫码接入完成",
       createdAt: now,
-      expiresAt: now + 5 * 60_000,
+      expiresAt: now + DEMO_QR_TTL_MS,
       demoMode: true,
     };
     demoSocialAttempts.set(id, view);
@@ -2492,7 +2503,7 @@ export async function startSocialProvision(platform: SocialQrPlatform): Promise<
   }
   return await assistantApi<SocialProvisionAttemptView>("/v1/assistant/social/provision/start", {
     body: { platform },
-    timeoutMs: 18_000,
+    timeoutMs: SOCIAL_PROVISION_START_TIMEOUT_MS,
   });
 }
 
@@ -2505,7 +2516,7 @@ export async function pollSocialProvision(id: string): Promise<SocialProvisionAt
   }
   return await assistantApi<SocialProvisionAttemptView>(
     `/v1/assistant/social/provision/${encodeURIComponent(id)}`,
-    { timeoutMs: 12_000 },
+    { timeoutMs: SOCIAL_PROVISION_POLL_TIMEOUT_MS },
   );
 }
 
@@ -2517,7 +2528,7 @@ export async function cancelSocialProvision(id: string): Promise<void> {
   }
   await assistantApi(`/v1/assistant/social/provision/${encodeURIComponent(id)}/cancel`, {
     body: {},
-    timeoutMs: 8_000,
+    timeoutMs: SOCIAL_PROVISION_CANCEL_TIMEOUT_MS,
   }).catch(() => {});
 }
 
@@ -2526,14 +2537,18 @@ export async function completeDemoSocialProvision(id: string): Promise<SocialPro
   if (!cur) return null;
   const meta = DEMO_QR_META[cur.platform];
   const cfg = assistantConfigStore.get().config;
+  const demoAccount = `${cur.platform}_demo`;
   const nextItem: AssistantConnectorConfig = {
     id: `conn_${crypto.randomUUID().slice(0, 12)}`,
     kind: meta.kind,
     role: "im",
     label: meta.label,
     enabled: true,
-    accountHint: `${cur.platform}-demo`,
-    note: `${meta.label}扫码快速接入 · 自动汇总私信与提醒`,
+    endpoint: cur.platform === "wechat" ? meta.endpointPrefix : `${meta.endpointPrefix}${demoAccount}`,
+    accountHint: demoAccount,
+    ownerPaired: true,
+    liveState: "connected",
+    note: `${meta.label}扫码快速接入 · 双向收发`,
     lastTestedAt: Date.now(),
     lastTestOk: true,
     lastTestMessage: "扫码快速接入成功",
@@ -2566,12 +2581,12 @@ export async function testAssistantConnector(connector: {
 }): Promise<AssistantConnectorTestResult> {
   const server = settingsStore.get().server;
   if (server && isMockServer(server)) {
-    return { ok: true, message: "本地演示模式：连接格式校验通过", testedAt: Date.now() };
+    return { ok: true, message: "本地演示模式：通道连通校验通过", testedAt: Date.now() };
   }
   try {
     return await assistantApi<AssistantConnectorTestResult>("/v1/assistant/connectors/test", {
       body: connector,
-      timeoutMs: 12_000,
+      timeoutMs: SOCIAL_PROVISION_POLL_TIMEOUT_MS,
     });
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
@@ -2584,34 +2599,55 @@ export async function testAssistantConnector(connector: {
         testedAt: Date.now(),
       };
     }
-    return { ok: false, message: assistantActionError(err, "连接测试失败"), testedAt: Date.now() };
+    return { ok: false, message: assistantActionError(err, "连通测试失败"), testedAt: Date.now() };
   }
 }
 
-export async function connectFeishuManual(input: {
-  appId: string;
-  appSecret: string;
-  region: "feishu" | "lark";
-  label?: string;
-  connectorId?: string;
-}): Promise<{ config: AssistantConfigView; connector: AssistantConnectorConfig }> {
+export type SocialManualConnectInput =
+  | { platform: "feishu"; appId: string; appSecret: string; region: "feishu" | "lark"; label?: string; connectorId?: string }
+  | { platform: "qq"; appId: string; appSecret: string; ownerOpenId?: string; label?: string; connectorId?: string }
+  | { platform: "wechat"; botToken: string; baseUrl?: string; ownerIlinkId?: string; label?: string; connectorId?: string }
+  | { platform: "wecom"; botId: string; secret: string; wsUrl?: string; label?: string; connectorId?: string }
+  | { platform: "dingtalk"; clientId: string; clientSecret: string; label?: string; connectorId?: string };
+
+export async function connectSocialManual(
+  input: SocialManualConnectInput,
+): Promise<{ config: AssistantConfigView; connector: AssistantConnectorConfig }> {
   const server = settingsStore.get().server;
   if (server && isMockServer(server)) {
     const cur = assistantConfigStore.get().config;
-    const id = input.connectorId || `conn_feishu_${Math.random().toString(36).slice(2, 10)}`;
+    const meta = DEMO_QR_META[input.platform];
+    const id = input.connectorId || `conn_${input.platform}_${Math.random().toString(36).slice(2, 10)}`;
+    const hint =
+      input.platform === "feishu" || input.platform === "qq"
+        ? input.appId.trim()
+        : input.platform === "wecom"
+          ? input.botId.trim()
+          : input.platform === "dingtalk"
+            ? input.clientId.trim()
+            : input.ownerIlinkId?.trim() || "wechat-bot";
+    const ownerPaired =
+      input.platform === "qq"
+        ? Boolean(input.ownerOpenId?.trim())
+        : input.platform === "wechat"
+          ? Boolean(input.ownerIlinkId?.trim())
+          : false;
     const nextConn: AssistantConnectorConfig = {
       id,
-      kind: "feishu",
+      kind: meta.kind,
       role: "im",
-      label: input.label?.trim() || (input.region === "lark" ? "Lark" : "飞书"),
+      label: input.label?.trim() || meta.label,
       enabled: true,
-      region: input.region,
-      endpoint: `feishu://${input.region}/${input.appId.trim()}`,
-      accountHint: input.appId.trim(),
-      ownerPaired: false,
-      pairingCode: "HP-DEMO42",
-      liveState: "needs_pairing",
-      note: "飞书长连接机器人 · 双向收发（演示模式）",
+      ...(input.platform === "feishu" ? { region: input.region } : {}),
+      endpoint:
+        input.platform === "wechat"
+          ? input.baseUrl?.trim() || meta.endpointPrefix
+          : `${meta.endpointPrefix}${hint}`,
+      accountHint: hint,
+      ownerPaired,
+      ...(!ownerPaired ? { pairingCode: "HP-DEMO42" } : {}),
+      liveState: ownerPaired ? "connected" : "needs_pairing",
+      note: `${meta.label}机器人 · 双向收发（演示模式）`,
     };
     const prevList = cur?.connectors ?? [];
     const nextList = prevList.some((c) => c.id === id)
@@ -2624,8 +2660,27 @@ export async function connectFeishuManual(input: {
     return { config: nextCfg, connector: nextConn };
   }
   const res = await assistantApi<{ config: AssistantConfigView; connector: AssistantConnectorConfig }>(
+    "/v1/assistant/social/connect",
+    { body: input, timeoutMs: SOCIAL_CONNECT_TIMEOUT_MS },
+  );
+  assistantConfigStore.set((s) => ({ ...s, config: res.config, loaded: true, error: null }));
+  return res;
+}
+
+export async function connectFeishuManual(input: {
+  appId: string;
+  appSecret: string;
+  region: "feishu" | "lark";
+  label?: string;
+  connectorId?: string;
+}): Promise<{ config: AssistantConfigView; connector: AssistantConnectorConfig }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return connectSocialManual({ platform: "feishu", ...input });
+  }
+  const res = await assistantApi<{ config: AssistantConfigView; connector: AssistantConnectorConfig }>(
     "/v1/assistant/social/feishu/connect",
-    { body: input, timeoutMs: 20_000 },
+    { body: input, timeoutMs: SOCIAL_CONNECT_TIMEOUT_MS },
   );
   assistantConfigStore.set((s) => ({ ...s, config: res.config, loaded: true, error: null }));
   return res;

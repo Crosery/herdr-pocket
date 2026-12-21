@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Linking, Pressable, ScrollView, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
+import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import QRCode from "react-native-qrcode-svg";
 import {
   ACTION_CHAIN_DESKTOP_BENCHMARK,
   ACTION_CHAIN_PLUGIN_ID,
@@ -17,22 +19,38 @@ import {
   runActionChainBuiltInSelfCheck,
   validateActionChainManualForm,
   type ActionChainSelfCheckResult,
+  type AssistantConnectorConfig,
   type AssistantPluginId,
   type AssistantWebhookTool,
   type PluginCapabilityBinding,
   type PluginIconName,
+  type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
 import {
+  MOBILE_SOCIAL_PLATFORMS,
+  brandForMobileConnector,
+  cancelSocialProvision,
+  completeDemoSocialProvision,
+  connectSocialManual,
+  filterMobileSocialPlatforms,
+  formatMobileSocialLiveState,
   loadAssistant,
+  pollSocialProvision,
   probeActionChainBackend,
+  shouldShowMobileSocialSection,
+  startSocialProvision,
+  testSocialConnector,
   updateActionChainSettings,
   updateAssistantPlugins,
   useAssistant,
+  type MobileSocialPlatformSpec,
+  type MobileSocialProvisionAttemptView,
 } from "../../lib/assistant";
+import { changeConfig, loadConfig, useAssistantConfig } from "../../lib/assistantConfig";
 import {
   DEFAULT_MOBILE_THEME_ID,
   MOBILE_BUILTIN_ACTION_CHAIN_PACK,
@@ -56,7 +74,22 @@ import {
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
-type MarketTab = "all" | "themes" | "plugins" | "installed" | "sources";
+type MarketTab = "all" | "social" | "themes" | "plugins" | "installed" | "sources";
+
+/** Per-tab minimum pill width (px) so 6-tab bar scrolls cleanly on 360px phones instead of clipping labels. */
+const MARKET_TAB_MIN_ITEM_WIDTH_PX = 74;
+const MARKET_TABS: Array<{ value: MarketTab; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "social", label: "社交账号" },
+  { value: "themes", label: "主题" },
+  { value: "plugins", label: "插件" },
+  { value: "installed", label: "已安装" },
+  { value: "sources", label: "扩展源" },
+];
+
+const SOCIAL_QR_POLL_FAST_MS = 800;
+const SOCIAL_QR_POLL_NORMAL_MS = 1_800;
+const SOCIAL_QR_POLL_SLOW_MS = 4_000;
 
 const CAPABILITY_PLUGIN_AVATARS: Readonly<{
   aiBrowser: ImageSourcePropType;
@@ -123,7 +156,7 @@ function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
 
 function parseTabParam(raw: string | string[] | undefined): MarketTab {
   const v = Array.isArray(raw) ? raw[0] : raw;
-  if (v === "themes" || v === "plugins" || v === "installed" || v === "sources" || v === "all") return v;
+  if (v === "social" || v === "themes" || v === "plugins" || v === "installed" || v === "sources" || v === "all") return v;
   return "all";
 }
 
@@ -214,6 +247,234 @@ export default function PluginsScreen() {
   const [acProbing, setAcProbing] = useState(false);
   const [acProbeNote, setAcProbeNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [acChecks, setAcChecks] = useState<ActionChainSelfCheckResult[] | null>(null);
+
+  const assistantCfg = useAssistantConfig((s) => s.config);
+  const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
+  const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
+  const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
+  const [socialQrStarting, setSocialQrStarting] = useState(false);
+  const [socialQrError, setSocialQrError] = useState<string | null>(null);
+  const [socialManualRegion, setSocialManualRegion] = useState<"feishu" | "lark">("feishu");
+  const [socialManualLabel, setSocialManualLabel] = useState("");
+  const [socialManualId, setSocialManualId] = useState("");
+  const [socialManualSecret, setSocialManualSecret] = useState("");
+  const [socialManualExtra, setSocialManualExtra] = useState("");
+  const [socialSaving, setSocialSaving] = useState(false);
+  const [socialTestingId, setSocialTestingId] = useState<string | null>(null);
+  const socialAttemptIdRef = useRef<string | null>(null);
+  const socialStartSeqRef = useRef(0);
+
+  const allConnectors = useMemo(() => assistantCfg?.connectors ?? [], [assistantCfg?.connectors]);
+  const activeSocialConns = useMemo(
+    () => (activeSocial ? allConnectors.filter((c) => brandForMobileConnector(c) === activeSocial.id) : []),
+    [activeSocial, allConnectors],
+  );
+
+  useEffect(() => {
+    if (!assistantCfg) void loadConfig();
+  }, [assistantCfg]);
+
+  useEffect(() => {
+    socialAttemptIdRef.current = socialQr?.id ?? null;
+  }, [socialQr?.id]);
+
+  const stopSocialQr = useCallback(() => {
+    socialStartSeqRef.current += 1;
+    if (socialAttemptIdRef.current) {
+      void cancelSocialProvision(socialAttemptIdRef.current);
+      socialAttemptIdRef.current = null;
+    }
+    setSocialQr(null);
+    setSocialQrError(null);
+  }, []);
+
+  const beginSocialQr = useCallback(
+    async (platform: SocialQrPlatform) => {
+      stopSocialQr();
+      const seq = ++socialStartSeqRef.current;
+      setSocialQrStarting(true);
+      setSocialQrError(null);
+      try {
+        const attempt = await startSocialProvision(platform);
+        if (socialStartSeqRef.current !== seq) {
+          void cancelSocialProvision(attempt.id);
+          return;
+        }
+        socialAttemptIdRef.current = attempt.id;
+        setSocialQr(attempt);
+        if (attempt.status === "failed" && attempt.error) {
+          setSocialQrError(attempt.error);
+        }
+      } catch (e) {
+        if (socialStartSeqRef.current !== seq) return;
+        setSocialQrError((e as Error).message || "暂时无法生成二维码，请重试或手动填写凭证");
+        setSocialQr(null);
+      } finally {
+        if (socialStartSeqRef.current === seq) setSocialQrStarting(false);
+      }
+    },
+    [stopSocialQr],
+  );
+
+  useEffect(() => {
+    const id = socialQr?.id;
+    const st = socialQr?.status;
+    if (!id || !st) return;
+    if (st !== "starting" && st !== "pending" && st !== "scanned" && st !== "slow_down" && st !== "saving") return;
+    let alive = true;
+    const cadence =
+      st === "starting" || st === "saving"
+        ? SOCIAL_QR_POLL_FAST_MS
+        : st === "slow_down"
+          ? SOCIAL_QR_POLL_SLOW_MS
+          : SOCIAL_QR_POLL_NORMAL_MS;
+    const timer = setInterval(() => {
+      void pollSocialProvision(id)
+        .then((next) => {
+          if (!alive || socialAttemptIdRef.current !== id) return;
+          setSocialQr(next);
+          if (next.status === "failed" && next.error) setSocialQrError(next.error);
+          else if (next.status !== "expired") setSocialQrError(null);
+          if (next.status === "connected") {
+            setToast(`已接入「${next.connectorLabel || "社交账号"}」`);
+            void loadConfig();
+          }
+        })
+        .catch(() => {});
+    }, cadence);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [socialQr?.id, socialQr?.status]);
+
+  useEffect(() => () => stopSocialQr(), [stopSocialQr]);
+
+  const openSocialSheet = (spec: MobileSocialPlatformSpec) => {
+    stopSocialQr();
+    setActiveSocial(spec);
+    setSocialMode("qr");
+    setSocialManualRegion("feishu");
+    setSocialManualLabel(spec.name);
+    setSocialManualId("");
+    setSocialManualSecret("");
+    setSocialManualExtra("");
+    void beginSocialQr(spec.id);
+  };
+
+  const closeSocialSheet = () => {
+    stopSocialQr();
+    setSocialManualSecret("");
+    setActiveSocial(null);
+  };
+
+  const handleSaveMobileSocialManual = async () => {
+    if (!activeSocial || socialSaving) return;
+    const primary = socialManualId.trim();
+    const secretVal = socialManualSecret.trim();
+    const extra = socialManualExtra.trim();
+    if (activeSocial.id === "wechat") {
+      if (!secretVal) {
+        setToast("请填写微信 Bot Token");
+        return;
+      }
+    } else if (!primary || !secretVal) {
+      setToast("请填写完整的账号标识与密钥");
+      return;
+    }
+    setSocialSaving(true);
+    try {
+      const res = await connectSocialManual(
+        activeSocial.id === "feishu"
+          ? {
+              platform: "feishu",
+              appId: primary,
+              appSecret: secretVal,
+              region: socialManualRegion,
+              label: socialManualLabel.trim() || undefined,
+            }
+          : activeSocial.id === "qq"
+            ? {
+                platform: "qq",
+                appId: primary,
+                appSecret: secretVal,
+                ...(extra ? { ownerOpenId: extra } : {}),
+                label: socialManualLabel.trim() || undefined,
+              }
+            : activeSocial.id === "wechat"
+              ? {
+                  platform: "wechat",
+                  botToken: secretVal,
+                  ...(primary ? { baseUrl: primary } : {}),
+                  ...(extra ? { ownerIlinkId: extra } : {}),
+                  label: socialManualLabel.trim() || undefined,
+                }
+              : activeSocial.id === "wecom"
+                ? {
+                    platform: "wecom",
+                    botId: primary,
+                    secret: secretVal,
+                    label: socialManualLabel.trim() || undefined,
+                  }
+                : {
+                    platform: "dingtalk",
+                    clientId: primary,
+                    clientSecret: secretVal,
+                    label: socialManualLabel.trim() || undefined,
+                  },
+      );
+      setSocialManualSecret("");
+      setToast(
+        res.connector.ownerPaired
+          ? `已接入「${res.connector.label}」，双向通道已启动`
+          : "凭证验证通过，请把认主配对码发给机器人完成绑定",
+      );
+    } catch (e) {
+      setToast((e as Error).message || "验证机器人凭证失败");
+    } finally {
+      setSocialSaving(false);
+    }
+  };
+
+  const handleToggleMobileConnector = async (c: AssistantConnectorConfig, nextEnabled: boolean) => {
+    setSocialSaving(true);
+    try {
+      await changeConfig({
+        connectors: allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: nextEnabled } : x)),
+      });
+      setToast(`${c.label} 已${nextEnabled ? "启用" : "暂停"}`);
+    } catch (e) {
+      setToast((e as Error).message || "更新失败");
+    } finally {
+      setSocialSaving(false);
+    }
+  };
+
+  const handleRemoveMobileConnector = async (c: AssistantConnectorConfig) => {
+    setSocialSaving(true);
+    try {
+      await changeConfig({
+        connectors: allConnectors.filter((x) => x.id !== c.id),
+      });
+      setToast(`已移除「${c.label}」`);
+    } catch (e) {
+      setToast((e as Error).message || "移除失败");
+    } finally {
+      setSocialSaving(false);
+    }
+  };
+
+  const handleTestMobileConnector = async (c: AssistantConnectorConfig) => {
+    setSocialTestingId(c.id);
+    try {
+      const res = await testSocialConnector({ id: c.id, kind: c.kind, label: c.label, endpoint: c.endpoint });
+      setToast(res.message);
+    } catch (e) {
+      setToast((e as Error).message || "连通测试失败");
+    } finally {
+      setSocialTestingId(null);
+    }
+  };
 
   useEffect(() => {
     setAcProvider(initialAcDraft.provider);
@@ -714,30 +975,69 @@ export default function PluginsScreen() {
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
 
+  const filteredSocialPlatforms = useMemo(() => filterMobileSocialPlatforms(query), [query]);
+  const showSocialSection = shouldShowMobileSocialSection(tab, filteredSocialPlatforms.length);
+
   return (
     <PageBackground>
       <Stack.Screen options={{ title: "扩展市场" }} />
       <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
-        <PocketSegmented
-          compact
-          segments={[
-            { value: "all", label: "全部" },
-            { value: "themes", label: "主题" },
-            { value: "plugins", label: "插件" },
-            { value: "installed", label: "已安装" },
-            { value: "sources", label: "扩展源" },
-          ]}
-          value={tab}
-          onChange={(v) => setTab(v as MarketTab)}
-        />
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ flexGrow: 1 }}
+        >
+          <PocketSegmented
+            compact
+            style={{ minWidth: MARKET_TABS.length * MARKET_TAB_MIN_ITEM_WIDTH_PX, flexGrow: 1 }}
+            segments={MARKET_TABS}
+            value={tab}
+            onChange={(v) => setTab(v as MarketTab)}
+          />
+        </ScrollView>
 
         {!showSources ? (
           <Input
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索主题或插件"
+            placeholder="搜索社交账号、主题或插件"
             autoCapitalize="none"
           />
+        ) : null}
+
+        {showSocialSection ? (
+          <>
+            {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码一键接入）" /> : null}
+            {filteredSocialPlatforms.length === 0 ? (
+              <Card style={{ padding: space.lg }}>
+                <Text style={{ color: p.muted, textAlign: "center" }}>无匹配社交平台</Text>
+              </Card>
+            ) : (
+              <Card style={{ paddingVertical: space.xs }}>
+                {filteredSocialPlatforms.map((spec, idx) => {
+                  const linked = allConnectors.find((c) => c.enabled && brandForMobileConnector(c) === spec.id);
+                  const live = linked ? formatMobileSocialLiveState(linked) : null;
+                  return (
+                    <View key={spec.id}>
+                      {idx > 0 ? <RowDivider /> : null}
+                      <Row
+                        icon={spec.icon as RowIcon}
+                        title={spec.name}
+                        sub={linked?.liveError || spec.tagline}
+                        right={
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Pill text={live ? live.label : "扫码接入"} tone={live ? live.tone : "soft"} />
+                            <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} />
+                          </View>
+                        }
+                        onPress={() => openSocialSheet(spec)}
+                      />
+                    </View>
+                  );
+                })}
+              </Card>
+            )}
+          </>
         ) : null}
 
         {showThemes ? (
@@ -1498,6 +1798,254 @@ export default function PluginsScreen() {
             </Text>
           </Card>
         </View>
+      </PocketSheet>
+
+      <PocketSheet
+        visible={Boolean(activeSocial)}
+        onDismiss={closeSocialSheet}
+        title={activeSocial ? `${activeSocial.name} · 扫码接入` : "社交账号"}
+        sub={activeSocial?.tagline}
+      >
+        {activeSocial ? (
+          <View style={{ gap: space.md, paddingBottom: space.lg }}>
+            {activeSocialConns.length > 0 ? (
+              <Card style={{ padding: space.md, gap: space.sm }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>已接入账号</Text>
+                {activeSocialConns.map((c) => {
+                  const status = formatMobileSocialLiveState(c);
+                  return (
+                    <View key={c.id} style={{ gap: space.xs }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{c.label}</Text>
+                            <Pill text={status.label} tone={status.tone} />
+                          </View>
+                          <Text style={{ fontSize: 12, color: p.muted }} numberOfLines={2}>
+                            {c.liveError || c.note || c.accountHint || activeSocial.name}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Toggle
+                            label={c.label}
+                            value={c.enabled}
+                            disabled={socialSaving}
+                            onChange={(v) => void handleToggleMobileConnector(c, v)}
+                          />
+                          <RowAction
+                            icon="trash-can-outline"
+                            danger
+                            a11y={`移除 ${c.label}`}
+                            onPress={() => void handleRemoveMobileConnector(c)}
+                          />
+                        </View>
+                      </View>
+                      <View style={{ flexDirection: "row", gap: space.xs, flexWrap: "wrap" }}>
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          loading={socialTestingId === c.id}
+                          onPress={() => void handleTestMobileConnector(c)}
+                        >
+                          <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>测试连通</Text>
+                        </PocketButton>
+                        {c.liveState === "expired" ||
+                        c.liveState === "needs_credentials" ||
+                        c.liveState === "failed" ||
+                        !c.liveState ? (
+                          <PocketButton
+                            size="sm"
+                            variant="primary"
+                            onPress={() => {
+                              setSocialMode("qr");
+                              void beginSocialQr(activeSocial.id);
+                            }}
+                          >
+                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                              重新扫码接入
+                            </Text>
+                          </PocketButton>
+                        ) : null}
+                      </View>
+                      {c.pairingCode && !c.ownerPaired ? (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: space.sm,
+                            padding: space.sm,
+                            borderRadius: radius.sm,
+                            backgroundColor: p.surface2,
+                          }}
+                        >
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>
+                              {`认主配对码：${c.pairingCode}`}
+                            </Text>
+                            <Text style={{ fontSize: 11.5, color: p.muted }}>
+                              {`打开${activeSocial.name}私聊机器人发送该口令即可完成绑定`}
+                            </Text>
+                          </View>
+                          <PocketButton
+                            size="sm"
+                            variant="soft"
+                            onPress={() => {
+                              void Clipboard.setStringAsync(c.pairingCode!).then(() => setToast("已复制配对码"));
+                            }}
+                          >
+                            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>复制</Text>
+                          </PocketButton>
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </Card>
+            ) : null}
+
+            <PocketSegmented
+              compact
+              segments={[
+                { value: "qr", label: "扫码接入" },
+                { value: "manual", label: "手动填凭证" },
+              ]}
+              value={socialMode}
+              onChange={(v) => {
+                const next = v as "qr" | "manual";
+                setSocialMode(next);
+                if (next === "qr") {
+                  if (!socialQr || socialQr.platform !== activeSocial.id || socialQr.status === "failed" || socialQr.status === "expired") {
+                    void beginSocialQr(activeSocial.id);
+                  }
+                } else {
+                  stopSocialQr();
+                }
+              }}
+            />
+
+            {socialMode === "qr" ? (
+              <Card style={{ padding: space.lg, alignItems: "center", gap: space.md }}>
+                <View
+                  style={{
+                    width: 216,
+                    height: 216,
+                    borderRadius: radius.md,
+                    backgroundColor: "#FFFFFF",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: 12,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                  }}
+                >
+                  {socialQr?.qrUrl ? (
+                    <QRCode value={socialQr.qrUrl} size={188} color="#111827" backgroundColor="#FFFFFF" />
+                  ) : socialQr?.status === "connected" ? (
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.accentText }}>已接入</Text>
+                  ) : (
+                    <Text style={{ fontSize: 12.5, color: p.muted, textAlign: "center" }}>
+                      {socialQrError || socialQr?.error || (socialQrStarting ? "正在申请二维码…" : "等待生成二维码")}
+                    </Text>
+                  )}
+                </View>
+                <Text style={{ fontSize: 13, color: p.ink, textAlign: "center", lineHeight: 19 }}>
+                  {activeSocial.instruction}
+                </Text>
+                <Text style={{ fontSize: 12, color: p.muted, textAlign: "center" }}>
+                  {socialQrError || socialQr?.statusText || (socialQrStarting ? "正在连接平台…" : "等待扫码")}
+                </Text>
+                <View style={{ flexDirection: "row", gap: space.sm, flexWrap: "wrap", justifyContent: "center" }}>
+                  {socialQr?.demoMode && socialQr.status !== "connected" ? (
+                    <PocketButton
+                      size="sm"
+                      variant="primary"
+                      onPress={() => {
+                        void completeDemoSocialProvision(socialQr.id).then((done) => {
+                          if (done) {
+                            setSocialQr(done);
+                            setToast(`已接入「${done.connectorLabel || activeSocial.name}」（演示模式）`);
+                          }
+                        });
+                      }}
+                    >
+                      <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>模拟扫码确认</Text>
+                    </PocketButton>
+                  ) : null}
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    loading={socialQrStarting}
+                    onPress={() => void beginSocialQr(activeSocial.id)}
+                  >
+                    <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>刷新二维码</Text>
+                  </PocketButton>
+                </View>
+              </Card>
+            ) : (
+              <Card style={{ padding: space.md, gap: space.md }}>
+                {activeSocial.id === "feishu" ? (
+                  <PocketSegmented
+                    compact
+                    segments={[
+                      { value: "feishu", label: "飞书中国版" },
+                      { value: "lark", label: "Lark 国际版" },
+                    ]}
+                    value={socialManualRegion}
+                    onChange={(v) => setSocialManualRegion(v as "feishu" | "lark")}
+                  />
+                ) : null}
+                <Field title="显示名称（可选）">
+                  <Input
+                    value={socialManualLabel}
+                    onChangeText={setSocialManualLabel}
+                    placeholder={`例如：${activeSocial.name}私人助理`}
+                  />
+                </Field>
+                <Field title={activeSocial.idLabel}>
+                  <Input
+                    mono
+                    value={socialManualId}
+                    onChangeText={setSocialManualId}
+                    placeholder={activeSocial.idPlaceholder}
+                    autoCapitalize="none"
+                  />
+                </Field>
+                <Field title={activeSocial.secretLabel}>
+                  <Input
+                    mono
+                    value={socialManualSecret}
+                    onChangeText={setSocialManualSecret}
+                    placeholder={activeSocial.secretPlaceholder}
+                    autoCapitalize="none"
+                    secureTextEntry
+                  />
+                </Field>
+                {activeSocial.extraLabel ? (
+                  <Field title={activeSocial.extraLabel}>
+                    <Input
+                      mono
+                      value={socialManualExtra}
+                      onChangeText={setSocialManualExtra}
+                      placeholder={activeSocial.extraPlaceholder}
+                      autoCapitalize="none"
+                    />
+                  </Field>
+                ) : null}
+                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                  <PocketButton
+                    size="sm"
+                    variant="primary"
+                    loading={socialSaving}
+                    onPress={() => void handleSaveMobileSocialManual()}
+                  >
+                    <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>验证并接入</Text>
+                  </PocketButton>
+                </View>
+              </Card>
+            )}
+          </View>
+        ) : null}
       </PocketSheet>
 
       <ConfigSnackbar message={toast} onDismiss={() => setToast(null)} />

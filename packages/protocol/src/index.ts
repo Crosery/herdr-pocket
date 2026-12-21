@@ -4279,8 +4279,74 @@ export interface AssistantSubAssistantConfig {
   debounceMs?: number;
 }
 
-export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "slack", "telegram", "qq", "discord", "email", "rss", "webhook"] as const;
+export const ASSISTANT_CONNECTOR_KINDS = [
+  "feishu",
+  "wechat",
+  "wecom",
+  "dingtalk",
+  "slack",
+  "telegram",
+  "qq",
+  "discord",
+  "email",
+  "rss",
+  "webhook",
+] as const;
 export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
+
+export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "qq", "wecom", "dingtalk"] as const;
+export type SocialQrPlatform = (typeof SOCIAL_QR_PLATFORMS)[number];
+
+export type SocialProvisionStatus =
+  | "starting"
+  | "pending"
+  | "scanned"
+  | "slow_down"
+  | "saving"
+  | "connected"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export type SocialProvisionStage = "qr.begin" | "qr.poll" | "credentials.save";
+
+export type SocialProvisionErrorCode =
+  | "network_error"
+  | "timeout"
+  | "http_error"
+  | "provider_rejected"
+  | "invalid_qr"
+  | "invalid_response"
+  | "access_denied"
+  | "expired"
+  | "verify_required"
+  | "verify_blocked"
+  | "credentials_invalid"
+  | "credentials_save_failed"
+  | "provision_failed";
+
+export interface SocialProvisionAttemptView {
+  id: string;
+  platform: SocialQrPlatform;
+  status: SocialProvisionStatus;
+  /** Verified platform QR target URL; encoded to PNG/SVG locally by the client UI. */
+  qrUrl?: string;
+  /** Human-friendly scanning instruction. */
+  instruction: string;
+  /** Optional status detail shown under the QR code. */
+  statusText?: string;
+  expiresAt: number;
+  createdAt: number;
+  error?: string;
+  errorCode?: SocialProvisionErrorCode;
+  stage?: SocialProvisionStage;
+  hint?: string;
+  httpStatus?: number;
+  providerCode?: string;
+  referenceId?: string;
+  connectorId?: string;
+  connectorLabel?: string;
+}
 
 export interface AssistantConnectorTestResult {
   ok: boolean;
@@ -4294,6 +4360,7 @@ export type AssistantConnectorLiveState =
   | "reconnecting"
   | "needs_pairing"
   | "needs_credentials"
+  | "expired"
   | "failed"
   | "paused";
 

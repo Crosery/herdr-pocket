@@ -229,7 +229,7 @@ function inferReplyChatType(
   input: Record<string, unknown>,
   threadId: string | undefined,
   origin: AssistantOrigin | undefined,
-  targetChannel: "wechat" | "feishu" | "qq",
+  targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk",
 ): "dm" | "group" {
   // Security-first priority: structural group indicators ALWAYS take precedence over
   // caller-supplied chatType="dm" or isGroup=false (callers may never downgrade a group ID).
@@ -383,6 +383,8 @@ export interface AssistantOptions {
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
+  /** Live enriched snapshot of all social IM connectors (aggregated from active bridge runtimes). */
+  getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
   model?: string;
   /** Primary cloud HTTP model's configured reasoning effort (for adaptive turn convergence & latency telemetry). */
   configuredEffort?: string;
@@ -1997,6 +1999,11 @@ export class Assistant {
     this.outboundGateway.registerAdapter(channel, adapter);
   }
 
+  /** Unregisters an outbound delivery adapter when no enabled connectors remain for that channel. */
+  unregisterOutboundAdapter(channel: AssistantReachoutChannel): void {
+    this.outboundGateway.unregisterAdapter(channel);
+  }
+
   /** Marks an incident acknowledged (Ack-Stop) from any client or channel, halting follow-up escalations. */
   acknowledgeIncident(
     incidentKey: string,
@@ -2014,10 +2021,33 @@ export class Assistant {
   }
 
   /** Returns currently bound reachout channels derived from enabled social connectors. */
+  private currentSocialSnapshots(): AssistantConnectorConfig[] {
+    return this.opts.getSocialChannelSnapshots?.() ?? this.connectors;
+  }
+
   boundReachoutChannels(): AssistantReachoutChannel[] {
     const out = new Set<AssistantReachoutChannel>(["phone_push", "desktop_notify"]);
-    for (const c of this.connectors) {
+    for (const c of this.currentSocialSnapshots()) {
       if (!c.enabled) continue;
+      const ep = (c.endpoint || "").toLowerCase();
+      const managedImChannel: AssistantReachoutChannel | null =
+        c.kind === "wecom" || ep.startsWith("wecom://")
+          ? "wecom"
+          : c.kind === "dingtalk" || ep.startsWith("dingtalk://")
+            ? "dingtalk"
+            : c.kind === "wechat"
+              ? "wechat"
+              : c.kind === "feishu"
+                ? "feishu"
+                : c.kind === "qq"
+                  ? "qq"
+                  : null;
+      if (managedImChannel) {
+        // Strict reachout gate for all 5 managed IM bridges: MUST be live connected AND paired.
+        if (c.liveState !== "connected" || c.ownerPaired === false) continue;
+        out.add(managedImChannel);
+        continue;
+      }
       const ch = normalizeReachoutChannel(c.kind);
       if (ch) out.add(ch);
     }
@@ -6975,26 +7005,35 @@ export class Assistant {
       case CHANNEL_REPLY_TOOL_MAP.wechat:
       case CHANNEL_REPLY_TOOL_MAP.feishu_dm:
       case CHANNEL_REPLY_TOOL_MAP.feishu_group:
-      case CHANNEL_REPLY_TOOL_MAP.qq: {
+      case CHANNEL_REPLY_TOOL_MAP.qq:
+      case CHANNEL_REPLY_TOOL_MAP.wecom:
+      case CHANNEL_REPLY_TOOL_MAP.dingtalk: {
         const text = typeof input.text === "string" ? input.text.trim() : "";
         if (!text) throw new Error(`${name} 需要提供 text`);
-        const targetChannel: "wechat" | "feishu" | "qq" =
+        const targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk" =
           name === CHANNEL_REPLY_TOOL_MAP.wechat
             ? "wechat"
             : name === CHANNEL_REPLY_TOOL_MAP.qq
               ? "qq"
-              : "feishu";
+              : name === CHANNEL_REPLY_TOOL_MAP.wecom
+                ? "wecom"
+                : name === CHANNEL_REPLY_TOOL_MAP.dingtalk
+                  ? "dingtalk"
+                  : "feishu";
+        const sameOriginChannel = turn.origin?.channel === targetChannel;
         const threadId =
           (typeof input.chatId === "string" && input.chatId.trim()) ||
           (typeof input.openId === "string" && input.openId.trim()) ||
           (typeof input.threadId === "string" && input.threadId.trim()) ||
-          turn.origin?.threadId ||
+          (sameOriginChannel ? turn.origin?.threadId : undefined) ||
           undefined;
         const chatType = inferReplyChatType(name, input, threadId, turn.origin, targetChannel);
         const replyToMessageId =
           typeof input.replyTo === "string" && input.replyTo.trim()
             ? input.replyTo.trim()
-            : turn.origin?.externalMessageId;
+            : sameOriginChannel
+              ? turn.origin?.externalMessageId
+              : undefined;
         const res = await this.outboundGateway.sendChannelReply({
           targetChannel,
           chatType,
@@ -9670,8 +9709,59 @@ export class Assistant {
       ...section("跑完还没看的：", g.done, 4, (a) => `${forMs(a)}前停的`),
       ...this.alertBoardLines(t, hosts),
       ...this.calendarBoardLines(t),
+      ...this.socialChannelBoardLines(),
       "空闲的没有列出，要看用 list_agents。",
     ].join("\n");
+  }
+
+  private socialChannelBoardLines(): string[] {
+    const snapshots = this.currentSocialSnapshots();
+    if (!snapshots.length) return [];
+    const entries: string[] = [];
+    for (const c of snapshots) {
+      const ep = (c.endpoint || "").toLowerCase();
+      const platform =
+        c.kind === "wecom" || ep.startsWith("wecom://")
+          ? "企业微信"
+          : c.kind === "dingtalk" || ep.startsWith("dingtalk://")
+            ? "钉钉"
+            : c.kind === "wechat"
+              ? "微信"
+              : c.kind === "feishu"
+                ? c.region === "lark"
+                  ? "Lark"
+                  : "飞书"
+                : c.kind === "qq"
+                  ? "QQ"
+                  : null;
+      if (!platform) continue;
+      const display =
+        c.label && c.label !== platform && c.label !== "飞书" && c.label !== "Lark"
+          ? `${platform}「${c.label}」`
+          : platform;
+      let status: string;
+      if (!c.enabled || c.liveState === "paused") {
+        status = "已暂停";
+      } else if (c.liveState === "needs_credentials") {
+        status = "缺少凭证，需重新扫码";
+      } else if (c.liveState === "expired") {
+        status = "登录已过期，需重新扫码";
+      } else if (c.liveState === "failed") {
+        status = "连接异常，需重新扫码或排查";
+      } else if (c.liveState === "needs_pairing") {
+        status = "待认主";
+      } else if (c.liveState === "connecting" || c.liveState === "reconnecting") {
+        status = c.ownerPaired ? "连接中·已认主" : "连接中";
+      } else if (c.liveState === "connected") {
+        status = c.ownerPaired === false ? "待认主" : "已连接·已认主";
+      } else {
+        // Never falsely claim "已启用" or "已连接" for a managed social connector whose liveState is missing.
+        status = "未建立连接，需重新扫码或检查凭证";
+      }
+      entries.push(`${display}（${status}）`);
+    }
+    if (!entries.length) return [];
+    return [`已接入社交渠道：${entries.join("、")}`];
   }
 
   private alertBoardLines(now: number, hosts: readonly Device[]): string[] {
