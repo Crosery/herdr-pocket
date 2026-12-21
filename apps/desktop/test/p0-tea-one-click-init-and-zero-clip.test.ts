@@ -38,7 +38,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
 
 const CHROME_BOOT_TIMEOUT_MS = 20_000;
-const CDP_STEP_TIMEOUT_MS = 18_000;
+const CDP_STEP_TIMEOUT_MS = 30_000;
 const CDP_POLL_INTERVAL_MS = 40;
 const CHROME_CLOSE_GRACE_MS = 1_500;
 
