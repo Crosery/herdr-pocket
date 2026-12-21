@@ -149,6 +149,7 @@ import { fonts, radius, space, statusColors, type Palette } from "../theme/token
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
+import { MobileTextSelectModal } from "./MobileTextSelectModal";
 import { Md, MdImageContext } from "./md";
 import { DocumentImage } from "./DocumentImage";
 import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
@@ -1240,6 +1241,7 @@ const AssistantBlock = memo(function AssistantBlock({
   const styles = mdStyles(p, scale);
   const subs = useContext(SubCtx);
   const [copied, setCopied] = useState(false);
+  const [selectOpen, setSelectOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const explicitPartial = Boolean(streaming);
   const activeStreaming = explicitPartial || Boolean(liveTail);
@@ -1312,6 +1314,18 @@ const AssistantBlock = memo(function AssistantBlock({
               </Text>
             </View>
           ) : null}
+          {text.trim().length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="选择文本"
+              hitSlop={6}
+              onPress={() => setSelectOpen(true)}
+              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+            >
+              <MaterialCommunityIcons name="cursor-text" size={11.5} color={p.faint} />
+              <Text style={{ color: p.faint, fontSize: 11 }}>选择</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="复制回复内容"
@@ -1323,6 +1337,9 @@ const AssistantBlock = memo(function AssistantBlock({
             <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
           </Pressable>
         </View>
+      ) : null}
+      {selectOpen ? (
+        <MobileTextSelectModal visible text={text} onClose={() => setSelectOpen(false)} />
       ) : null}
     </View>
   );

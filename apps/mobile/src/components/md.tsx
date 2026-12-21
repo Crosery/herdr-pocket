@@ -539,6 +539,11 @@ const RULES = {
       ) => React.ReactNode
     )(node, children, parent, styles, inheritedStyles);
   },
+  textgroup: (node: MdAstNode, children: React.ReactNode, _parent: unknown, styles: StyleMap) => (
+    <Text key={node.key} selectable style={styles.textgroup}>
+      {children}
+    </Text>
+  ),
   text: (
     node: MdAstNode,
     _children: unknown,
@@ -577,7 +582,7 @@ const RULES = {
     const clean = decodeHtmlEntities(stripStrayHtmlTags(node.content ?? "")).trim();
     if (!clean) return null;
     return (
-      <Text key={node.key} style={[inheritedStyles, styles.text]}>
+      <Text key={node.key} selectable style={[inheritedStyles, styles.text]}>
         {clean}
       </Text>
     );

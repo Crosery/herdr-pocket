@@ -35,6 +35,7 @@ import { MobileTeaHouseView } from "../../components/MobileTeaHouseView";
 import { openAgent } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
+import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
@@ -2545,6 +2546,7 @@ const Bubble = memo(function Bubble({
     [activeStream, displayedText],
   );
   const [copied, setCopied] = useState(false);
+  const [selectOpen, setSelectOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -2599,7 +2601,7 @@ const Bubble = memo(function Bubble({
             paddingVertical: 9,
           }}
         >
-          <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
+          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
         </View>
         <Meta item={item} />
       </View>
@@ -2700,19 +2702,34 @@ const Bubble = memo(function Bubble({
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
           <Meta item={item} />
           {item.text?.trim() ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="复制回复内容"
-              hitSlop={6}
-              onPress={handleCopy}
-              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
-            >
-              <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
-              <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
-            </Pressable>
+            <>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="选择文本"
+                hitSlop={6}
+                onPress={() => setSelectOpen(true)}
+                style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+              >
+                <MaterialCommunityIcons name="cursor-text" size={11.5} color={p.faint} />
+                <Text style={{ color: p.faint, fontSize: 11 }}>选择</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制回复内容"
+                hitSlop={6}
+                onPress={handleCopy}
+                style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+              >
+                <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
+                <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+              </Pressable>
+            </>
           ) : null}
         </View>
       )}
+      {selectOpen && item.text ? (
+        <MobileTextSelectModal visible text={item.text} onClose={() => setSelectOpen(false)} />
+      ) : null}
     </View>
   );
 });
