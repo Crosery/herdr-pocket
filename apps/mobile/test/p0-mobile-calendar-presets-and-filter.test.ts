@@ -11,36 +11,65 @@
  *    zero emojis, zero bright green indicators, and zero banned copy.
  */
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
-import { resolve } from "node:path";
-import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import test, { describe } from "node:test";
 import type { WorkspaceTask } from "@herdr-pocket/protocol";
 
+interface ResolveHookResult {
+  url: string;
+  shortCircuit?: boolean;
+}
+interface RegisterHooksApi {
+  registerHooks: (hooks: {
+    resolve: (
+      specifier: string,
+      context: { parentURL?: string },
+      nextResolve: (spec: string, ctx: { parentURL?: string }) => ResolveHookResult,
+    ) => ResolveHookResult;
+  }) => void;
+}
+interface NodeFsApi {
+  existsSync: (p: string) => boolean;
+  readFileSync: (p: string | URL, enc: "utf8") => string;
+}
+interface NodeUrlApi {
+  fileURLToPath: (u: string | URL) => string;
+}
+
+const HOOK_KEY = "__hpMobileTrack2CalendarHooksInstalled__";
 const PROTO_URL = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@herdr-pocket/protocol") {
-      return { url: PROTO_URL, shortCircuit: true };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !/\.[a-z0-9]+$/i.test(specifier) &&
-      context.parentURL
-    ) {
-      const base = new URL(specifier, context.parentURL);
-      for (const ext of [".ts", ".tsx"]) {
-        const candidate = new URL(base.href + ext);
-        if (existsSync(fileURLToPath(candidate))) {
-          return nextResolve(candidate.href, context);
+const modSpec = "node:module";
+const fsSpec = "node:fs";
+const urlSpec = "node:url";
+const { registerHooks } = (await import(modSpec)) as RegisterHooksApi;
+const { existsSync, readFileSync } = (await import(fsSpec)) as NodeFsApi;
+const { fileURLToPath } = (await import(urlSpec)) as NodeUrlApi;
+
+const globalState = globalThis as Record<string, unknown>;
+if (!globalState[HOOK_KEY]) {
+  globalState[HOOK_KEY] = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "@herdr-pocket/protocol") {
+        return { url: PROTO_URL, shortCircuit: true };
+      }
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        !/\.[a-z0-9]+$/i.test(specifier) &&
+        context.parentURL
+      ) {
+        const base = new URL(specifier, context.parentURL);
+        for (const ext of [".ts", ".tsx"]) {
+          const candidate = new URL(base.href + ext);
+          if (existsSync(fileURLToPath(candidate))) {
+            return nextResolve(candidate.href, context);
+          }
         }
       }
-    }
-    return nextResolve(specifier, context);
-  },
-});
+      return nextResolve(specifier, context);
+    },
+  });
+}
 
 const {
   DEFAULT_MOBILE_CALENDAR_FILTER,
@@ -59,7 +88,6 @@ const { addDaysToDateKey, buildNewWorkspaceTask, applyWorkspaceTaskPatch } = awa
   "../src/lib/mobileCalendar.ts"
 );
 
-const MOBILE_ROOT = resolve(import.meta.dirname, "..");
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 
 const USER_ACTIVE_COUNT = 22;
@@ -272,8 +300,8 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
   });
 
   test("MobileCalendarTab.tsx wires layered filtering, daily routine grouping, semantic badges, and zero raw sourceRef/emoji/banned copy", () => {
-    const calSrc = readFileSync(resolve(MOBILE_ROOT, "src/components/MobileCalendarTab.tsx"), "utf8");
-    const filterSrc = readFileSync(resolve(MOBILE_ROOT, "src/lib/mobileCalendarFilter.ts"), "utf8");
+    const calSrc = readFileSync(new URL("../src/components/MobileCalendarTab.tsx", import.meta.url), "utf8");
+    const filterSrc = readFileSync(new URL("../src/lib/mobileCalendarFilter.ts", import.meta.url), "utf8");
 
     assert.match(calSrc, /MOBILE_CALENDAR_CATEGORY_OPTIONS/);
     assert.match(calSrc, /filterMobileCalendarTasks/);
