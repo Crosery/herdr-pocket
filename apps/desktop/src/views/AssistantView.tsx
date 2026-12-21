@@ -30,7 +30,6 @@ import {
   Plus,
   Settings,
   Sparkles,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -130,7 +129,6 @@ import {
   assistantConfigStore,
   assistantMemoryStore,
   assistantStore,
-  clearAssistantThread,
   decideAssistantAction,
   deleteAssistantReminder,
   fetchAcpHarnesses,
@@ -150,7 +148,6 @@ import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
   appendAgentDriverNotice,
   assistantDriverStore,
-  clearAgentDriverThread,
   resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
@@ -856,7 +853,6 @@ export function AssistantView({
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -1784,11 +1780,6 @@ export function AssistantView({
                   <Phone size={14} />
                 </PocketIconButton>
               ) : null}
-              {items.length > 0 ? (
-                <PocketIconButton tooltip="开始新对话" size="sm" onClick={() => setConfirmClear(true)}>
-                  <Trash2 size={14} />
-                </PocketIconButton>
-              ) : null}
             </div>
           </div>
         ) : (
@@ -1852,11 +1843,6 @@ export function AssistantView({
                   <Phone size={13} />
                   <span>语音通话</span>
                 </PocketButton>
-              ) : null}
-              {items.length > 0 ? (
-                <PocketIconButton tooltip="清空对话" size="sm" onClick={() => setConfirmClear(true)}>
-                  <Trash2 size={14} />
-                </PocketIconButton>
               ) : null}
             </div>
           ) : null}
@@ -2394,27 +2380,6 @@ export function AssistantView({
       {inCall && callExpanded ? (
         <CallOverlay onMinimize={() => setCallExpanded(false)} duration={callDuration} />
       ) : null}
-
-      <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="开始新对话？" subtitle="聊天记录会清空，已设好的提醒不受影响。" width={380}>
-        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
-          <PocketButton variant="ghost" onClick={() => setConfirmClear(false)}>取消</PocketButton>
-          <PocketButton
-            variant="danger"
-            onClick={async () => {
-              setConfirmClear(false);
-              try {
-                await clearAssistantThread();
-                clearAgentDriverThread();
-                toast("已开始新对话");
-              } catch (e) {
-                toast(assistantActionError(e, "清空对话失败"), true);
-              }
-            }}
-          >
-            清空
-          </PocketButton>
-        </div>
-      </PocketModal>
 
       <PocketModal open={showReminders} onOpenChange={setShowReminders} title="提醒事项" width={460}>
         <div className="stack">

@@ -5,7 +5,7 @@ import {
   type AssistantMemoryNode, type AssistantMemorySource, type AssistantMemorySourceKind, type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
-import type { Llm, LlmResult } from "./llm.ts";
+import { formatPromptCacheKey, type Llm, type LlmResult } from "./llm.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES, SCHEDULE_MINUTE_MS, parseScheduleTime, scheduleWallTime, type ParsedScheduleTime,
@@ -102,7 +102,9 @@ export interface SideAssistantOptions extends Partial<typeof DEFAULTS> {
   isReplied?: (event: Readonly<SideEvent>) => boolean;
 }
 
-const NOISE = /^(?:你好呀?|您好|早安|早上好|哈[喽啰]|嗨|谢谢你?|谢了|再见|好的?[呀啊呢哒]?|收到[了啦]?|知道了|明白了?|是的?|行|可以|嗯+|哦+|啊+|哈+|在吗|好嘞|赞|表情|图片|心跳|ok(?:ay)?|hi|hello|thanks?|ping|pong|heartbeat(?:_ok)?)$/i;
+const NOISE = /^(?:你好呀?|您好|早安|早上好|哈[喽啰]|嗨|谢谢你?|谢了|再见|好的?[呀啊呢哒]?|好的好的|收到[了啦]?|收到收到|知道了|明白了?|明白啦|是的?|行|可以|嗯+|哦+|啊+|哈+|在吗|在不在|在呢|好嘞|赞|表情|图片|心跳|测试|辛苦[了啦]?|没问题|不错|挺好|可以的|ok(?:ay|了)?|hi|hello|thanks?|thx|ping|pong|test|nice|cool|great|gotit|roger|lgtm|heartbeat(?:_ok)?|\d{1,3})$/i;
+/** Stable OpenAI prompt cache routing key for background SideAssistant reviews. */
+const SIDE_ASSISTANT_PROMPT_CACHE_KEY = formatPromptCacheKey("side", 1);
 const ROUTINE = /作息|睡觉|睡了|晚安|起床|醒了|上班|下班|收工|忙到|午休|开会|出差|休息|到家|在路上|请假|休假|周末/;
 const PREFERENCE = /记住|记一下|记下来|以后|忘掉|删除记忆|别再|不要再|喜欢|讨厌|习惯|偏好|必须|规则|铁律|纠正|禁止|严禁|雷区|一律|永远|应该|改为|不再/;
 const SCHEDULE = /提醒|通知我|叫我|定时|日程|任务|待办|排期|日历|改期|[明后][天日早晚]|下(?:周|星期|个?月)|每(?:个?[周月天]|隔)|工作日|小时后|分钟后|天后|[\d一二两三四五六七八九十]点|\d:\d{2}|\d+[年月日]/;
@@ -690,7 +692,8 @@ export class SideAssistant {
     for (const model of models) {
       try {
         const result = await this.bounded(signal => model({ system: SYSTEM, messages: [{ role: "user", content }],
-          tools: [], toolChoice: "none", maxTokens: MAX_OUTPUT_TOKENS, signal }));
+          tools: [], toolChoice: "none", adaptiveLightweightEffort: true, promptCacheKey: SIDE_ASSISTANT_PROMPT_CACHE_KEY,
+          maxTokens: MAX_OUTPUT_TOKENS, signal }));
         audit.modelUsed = redact(result.model).slice(0, MAX_TITLE_CHARS);
         output = parseOutput(result);
         break;

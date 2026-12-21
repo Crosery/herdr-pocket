@@ -44,7 +44,6 @@ import {
 import {
   assistantActionError,
   assistantStore,
-  clearAssistantThread,
   loadAssistantSettings,
   loadAssistantWebSearch,
   openAssistantOnboardingModal,
@@ -102,7 +101,7 @@ import {
 import { liveStore, settingsStore } from "../lib/store";
 import { acknowledgeAgentAttention, attentionStore, isRuntimeAgentAttentionDismissed } from "../lib/attentionCenter";
 import type { AssistantTab } from "../views/settings/AssistantSettings";
-import { assistantDriverStore, clearAgentDriverThread } from "../lib/assistantDriver";
+import { assistantDriverStore } from "../lib/assistantDriver";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
 import {
@@ -139,7 +138,6 @@ import {
   PocketHintButton,
   PocketIconButton,
   PocketInput,
-  PocketModal,
   PocketSelect,
   PocketSwitch,
   useToast,
@@ -223,7 +221,8 @@ export const AssistantHeader = memo(function AssistantHeader({
   openSources?: () => void;
   openTasks: () => void;
   onCall: () => void;
-  onClear: () => void;
+  /** Retained optional prop for backwards-compatible test callers; private assistant uses continuous Handoff instead of manual thread clear. */
+  onClear?: () => void;
   tuckedBrowserLabel?: string | null;
   tuckedBrowserUrgent?: boolean;
   onRestoreTuckedBrowser?: () => void;
@@ -235,6 +234,7 @@ export const AssistantHeader = memo(function AssistantHeader({
   void working;
   void blocked;
   void openSources;
+  void onClear;
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -355,7 +355,6 @@ export const AssistantHeader = memo(function AssistantHeader({
             <PocketButton variant="ghost" role="menuitem" data-testid="assistant-onboarding-trigger-btn"
               onClick={() => choose(() => openAssistantOnboardingModal())}><Sparkles size={14} />使用引导</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openBrowserHub)}><Globe size={14} />AI 浏览器</PocketButton>
-            <PocketButton variant="ghost" role="menuitem" onClick={() => choose(onClear)}><Trash2 size={14} />清空对话</PocketButton>
           </div>
         )}
       </div>
@@ -619,10 +618,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [teaStageOpen, setTeaStageOpen] = useState(false);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
-  const [confirmClear, setConfirmClear] = useState(false);
   const [activeSheet] = useState<null>(null);
   void activeSheet;
-  const [clearing, setClearing] = useState(false);
   type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
   const [profileOpen, setProfileOpen] = useState(false);
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
@@ -1014,7 +1011,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     shellStore.set((s) => ({ ...s, returnToAssistantFromAgent: "tasks" }));
   }, []);
 
-  const onClear = useCallback(() => setConfirmClear(true), []);
   const onCall = useCallback(async () => {
     if (voiceCallStore.get().status !== "idle") { hangupVoiceCall(); return; }
     setActiveSpace("chat");
@@ -1101,7 +1097,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage" onMouseDownCapture={(e) => clearResidualStageSelection(e.target)}>
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
-        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear}
+        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall}
         tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip}
         teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
@@ -1252,22 +1248,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       </div>
       </AssistantInlineBrowserContext.Provider>
       {teaHouseEnabled ? <TeaHouseModals /> : null}
-      <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
-        <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
-        <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <PocketButton variant="ghost" disabled={clearing} onClick={() => setConfirmClear(false)}>取消</PocketButton>
-          <PocketButton variant="danger" disabled={clearing} onClick={async () => {
-            setClearing(true);
-            try {
-              await clearAssistantThread();
-              clearAgentDriverThread();
-              setConfirmClear(false);
-              toast("对话已清空");
-            } catch (e) { toast(assistantActionError(e, "清空失败"), true); }
-            finally { setClearing(false); }
-          }}>清空</PocketButton>
-        </div>
-      </PocketModal>
     </div>
   );
 });
