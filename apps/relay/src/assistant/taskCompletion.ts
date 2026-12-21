@@ -98,10 +98,11 @@ export function normalizeTaskText(raw: string): string {
     .replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
-/** True when a task has an active structured recurrence or a recurring SideAssistant schedule marker. */
+/** True when a task has an active structured recurrence, onboarding daily preset marker, or recurring SideAssistant schedule marker. */
 export function isRecurringWorkspaceTask(task: WorkspaceTask): boolean {
   if (task.recurrence && !task.recurrence.paused) return true;
   if (task.recurrence) return true;
+  if (task.sourceRef?.startsWith("preset:")) return true;
   const msgs = task.trace?.messages;
   if (!msgs || msgs.length === 0) return false;
   for (let i = msgs.length - 1; i >= 0; i -= 1) {

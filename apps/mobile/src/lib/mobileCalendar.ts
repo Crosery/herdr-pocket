@@ -15,6 +15,7 @@ import {
   type TaskStatus,
   type WorkspaceState,
   type WorkspaceTask,
+  type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 
 export type MobileCalendarViewMode = "week" | "month";
@@ -285,7 +286,9 @@ export interface NewWorkspaceTaskInput {
   status?: TaskStatus;
   triggerAssistant?: boolean;
   triggerAt?: number;
+  recurrence?: WorkspaceTaskRecurrence;
   source?: TaskSource;
+  sourceRef?: string;
   now?: number;
   timeZone?: string;
 }
@@ -335,9 +338,11 @@ export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTa
     ...(scheduledTime ? { scheduledTime } : {}),
     ...(triggerAssistant ? { triggerAssistant: true } : {}),
     ...(triggerAt !== undefined ? { triggerAt } : {}),
+    ...(input.recurrence ? { recurrence: input.recurrence } : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     source: input.source ?? "manual",
+    ...(input.sourceRef?.trim() ? { sourceRef: input.sourceRef.trim() } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -353,6 +358,7 @@ export interface WorkspaceTaskPatch {
   priority?: TaskPriority;
   triggerAssistant?: boolean;
   triggerAt?: number | null;
+  recurrence?: WorkspaceTaskRecurrence | null;
 }
 
 /**
@@ -454,5 +460,21 @@ export function applyWorkspaceTaskPatch(
   else delete updated.triggerAssistant;
   if (nextTriggerAt !== undefined) updated.triggerAt = nextTriggerAt;
   else delete updated.triggerAt;
+  if (patch.recurrence !== undefined) {
+    if (patch.recurrence === null) delete updated.recurrence;
+    else updated.recurrence = patch.recurrence;
+  } else if (
+    patch.scheduledTime !== undefined &&
+    nextScheduledTime &&
+    nextScheduledTime !== prevScheduledTime &&
+    updated.recurrence &&
+    updated.recurrence.kind !== "cron" &&
+    (!updated.recurrence.times || updated.recurrence.times.length <= 1)
+  ) {
+    const startSlot = nextScheduledTime.split("-")[0]?.trim() || "";
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(startSlot)) {
+      updated.recurrence = { ...updated.recurrence, times: [startSlot] };
+    }
+  }
   return updated;
 }

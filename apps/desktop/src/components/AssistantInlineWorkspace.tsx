@@ -1985,7 +1985,7 @@ export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {
             <div key={preset.id} className="v3-asst-preset-row" data-preset={preset.id}>
               <div className="v3-asst-preset-meta">
                 <strong>{preset.title}</strong>
-                <span className="faint">{task ? [task.dateKey, task.scheduledTime].filter(Boolean).join(" ") : preset.schedule} · {preset.desc}</span>
+                <span className="faint">每天 {task?.scheduledTime || preset.schedule} · 自动执行 · {preset.desc}</span>
               </div>
               {onSchedule ? (
                 <PocketSwitch label={preset.title} checked={!!task} disabled={seedingId !== null}

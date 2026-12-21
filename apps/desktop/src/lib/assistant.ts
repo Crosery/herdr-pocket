@@ -54,6 +54,7 @@ import {
   type Reminder,
   type ServerFrame,
   type VoiceCatalogResponse,
+  type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import {
@@ -72,7 +73,7 @@ import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import {
-  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, formatDateKey, syncTaskBoard, taskBoardStore,
+  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard, formatDateKey, syncTaskBoard, taskBoardStore, updateTaskCard,
   type TaskCard,
 } from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
@@ -1774,8 +1775,42 @@ export const PRESET_AUTOMATIONS = [
     desc: "只提醒重要的新消息。" },
 ] as const;
 
+const DESKTOP_HHMM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+
+function normalizeDesktopStartHHMM(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const first = raw.split("-")[0]?.trim() ?? "";
+  const m = DESKTOP_HHMM_RE.exec(first);
+  if (!m) return null;
+  return `${String(Number(m[1])).padStart(2, "0")}:${m[2]}`;
+}
+
+export function buildDesktopDailyPresetRecurrence(schedule: string, now: number = Date.now()): WorkspaceTaskRecurrence {
+  const norm = normalizeDesktopStartHHMM(schedule) ?? "09:30";
+  const offset = -new Date(now).getTimezoneOffset();
+  return {
+    kind: "daily",
+    times: [norm],
+    tzOffsetMinutes: offset === 0 ? 0 : offset,
+  };
+}
+
 export function activePresetTask(tasks: readonly TaskCard[], id: string) {
   return tasks.find(t => t.status !== "done" && t.sourceRef === `preset:${id}`);
+}
+
+function isHealthyActivePreset(tasks: readonly TaskCard[], id: string, todayKey: string): boolean {
+  const marker = `preset:${id}`;
+  const matches = tasks.filter(t => t.sourceRef === marker);
+  if (matches.length !== 1) return false;
+  const task = matches[0]!;
+  if (task.recurrence?.paused) return true;
+  if (task.status === "done") return false;
+  if (!task.recurrence) return false;
+  if (task.triggerAssistant !== true) return false;
+  if (task.dateKey === "backlog" || task.dateKey < todayKey) return false;
+  if (task.triggerAt !== undefined && (task.lastTriggeredAt ?? 0) >= task.triggerAt) return false;
+  return true;
 }
 
 function missingAssistantRoute(error: unknown): boolean {
@@ -2156,7 +2191,8 @@ export function applyAssistantOnboarding(payload: OnboardingInput): Promise<Onbo
   const { presets = [], ...settings } = payload;
   const ids = [...new Set(presets)];
   const tasks = taskBoardStore.get().tasks;
-  const existing = ids.filter(id => activePresetTask(tasks, id));
+  const todayKey = formatDateKey();
+  const existing = ids.filter(id => isHealthyActivePreset(tasks, id, todayKey));
   const missing = ids.filter(id => !existing.includes(id));
   if (ids.length && !missing.length && !Object.keys(settings).length) {
     return Promise.resolve({ config: assistantConfigStore.get().config, seededTasks: 0, existingPresets: existing });
@@ -2270,18 +2306,88 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   let seededTasks = 0;
   const now = Date.now();
   const today = formatDateKey(now);
-  for (const id of presets) {
+  const uniquePresets = [...new Set(presets)];
+  for (const id of uniquePresets) {
     const spec = PRESET_AUTOMATIONS.find(p => p.id === id);
     if (!spec) continue;
+    const marker = `preset:${id}`;
     // Re-read after every await: the board or another overlapping request may have won.
-    if (activePresetTask(taskBoardStore.get().tasks, id)) {
+    const matching = taskBoardStore.get().tasks.filter(t => t.sourceRef === marker);
+    const activeMatches = matching
+      .filter(t => t.status !== "done" || t.recurrence?.paused === true)
+      .sort((a, b) => Number(a.status === "done") - Number(b.status === "done") || Number(Boolean(b.recurrence)) - Number(Boolean(a.recurrence)) || b.updatedAt - a.updatedAt);
+    if (activeMatches.length > 0) {
+      const winner = activeMatches[0]!;
+      for (const dup of matching) {
+        if (dup.id !== winner.id) deleteTaskCard(dup.id);
+      }
+      if (winner.recurrence?.paused) {
+        existing.push(id);
+        continue;
+      }
+      const effectiveSchedule =
+        normalizeDesktopStartHHMM(winner.recurrence?.times?.[0]) ??
+        normalizeDesktopStartHHMM(winner.scheduledTime) ??
+        spec.schedule;
+      const recurrence = winner.recurrence
+        ? winner.recurrence.kind === "daily" && (!winner.recurrence.times || winner.recurrence.times.length === 0)
+          ? { ...winner.recurrence, times: [effectiveSchedule] }
+          : winner.recurrence
+        : buildDesktopDailyPresetRecurrence(effectiveSchedule, now);
+      const isStale =
+        winner.dateKey === "backlog" ||
+        winner.dateKey < today ||
+        !winner.recurrence ||
+        winner.triggerAssistant !== true ||
+        (winner.triggerAt !== undefined && (winner.lastTriggeredAt ?? 0) >= winner.triggerAt);
+      if (isStale) {
+        const at = computeTaskTriggerAt(today, effectiveSchedule);
+        const nextDateKey = at && at > now ? today : addDaysToDateKey(today, 1);
+        updateTaskCard(winner.id, {
+          dateKey: winner.dateKey < today || winner.dateKey === "backlog" || !winner.recurrence ? nextDateKey : winner.dateKey,
+          scheduledTime: winner.scheduledTime || effectiveSchedule,
+          recurrence,
+          triggerAssistant: true,
+        });
+      }
       existing.push(id);
       continue;
     }
-    const at = computeTaskTriggerAt(today, spec.schedule);
-    const dateKey = at && at > now ? today : addDaysToDateKey(today, 1);
-    createTaskCard({ title: spec.title, goal: spec.desc, source: "assistant", sourceRef: `preset:${id}`,
-      priority: "p2", dateKey, scheduledTime: spec.schedule, triggerAssistant: true });
+    if (matching.length > 0) {
+      // Revive latest legacy done preset task in-place while preserving any custom user schedule time.
+      const sortedDone = [...matching].sort((a, b) => b.updatedAt - a.updatedAt);
+      const survivor = sortedDone[0]!;
+      for (const dup of sortedDone.slice(1)) deleteTaskCard(dup.id);
+      const effectiveSchedule =
+        normalizeDesktopStartHHMM(survivor.recurrence?.times?.[0]) ??
+        normalizeDesktopStartHHMM(survivor.scheduledTime) ??
+        spec.schedule;
+      const recurrence = buildDesktopDailyPresetRecurrence(effectiveSchedule, now);
+      const at = computeTaskTriggerAt(today, effectiveSchedule);
+      const dateKey = at && at > now ? today : addDaysToDateKey(today, 1);
+      updateTaskCard(survivor.id, {
+        status: "todo",
+        dateKey,
+        scheduledTime: survivor.scheduledTime || effectiveSchedule,
+        triggerAssistant: true,
+        recurrence,
+      });
+    } else {
+      const recurrence = buildDesktopDailyPresetRecurrence(spec.schedule, now);
+      const at = computeTaskTriggerAt(today, spec.schedule);
+      const dateKey = at && at > now ? today : addDaysToDateKey(today, 1);
+      createTaskCard({
+        title: spec.title,
+        goal: spec.desc,
+        source: "assistant",
+        sourceRef: marker,
+        priority: "p2",
+        dateKey,
+        scheduledTime: spec.schedule,
+        triggerAssistant: true,
+        recurrence,
+      });
+    }
     seededTasks++;
   }
   return { config: assistantConfigStore.get().config, lifecycle, seededTasks, existingPresets: existing, settingsUnavailable };
