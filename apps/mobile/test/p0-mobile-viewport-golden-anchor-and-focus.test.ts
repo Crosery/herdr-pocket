@@ -13,6 +13,25 @@
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
+import type { AssistantItem } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  findNodes,
+  flattenStyle,
+  installMobileTsxHooks,
+  nodeChildProcess,
+  nodeFs,
+  nodeHttp,
+  nodeOs,
+  nodePath,
+  readMobileModuleAsJs,
+  type NodeChildProcLike,
+} from "./_tsxRenderHelper.mjs";
 
 import {
   MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX,
@@ -39,95 +58,219 @@ import {
   type MobileTraceStepInput,
 } from "../src/lib/mobileCompanion.ts";
 
-interface NodeFsApi {
-  existsSync: (p: string) => boolean;
-  mkdirSync: (p: string, opts?: { recursive?: boolean }) => void;
-  mkdtempSync: (prefix: string) => string;
-  readFileSync: (p: string | URL, enc: "utf8") => string;
-  rmSync: (
-    p: string,
-    opts?: { recursive?: boolean; force?: boolean; maxRetries?: number; retryDelay?: number },
-  ) => void;
-  writeFileSync: (p: string, data: Uint8Array | string) => void;
-}
-interface NodePathApi {
-  dirname: (p: string) => string;
-  join: (...parts: string[]) => string;
-  resolve: (...parts: string[]) => string;
-}
-interface NodeOsApi {
-  tmpdir: () => string;
-}
-interface NodeUrlApi {
-  fileURLToPath: (u: string | URL) => string;
-}
-interface NodeModuleApi {
-  stripTypeScriptTypes: (code: string, opts?: { mode?: "strip" | "transform" }) => string;
-}
-interface NodeStreamPipe {
-  resume?: () => void;
-  removeAllListeners?: () => void;
-  destroy?: () => void;
-  on?: (ev: "data", cb: (chunk: Uint8Array) => void) => void;
-}
-interface NodeChildProc {
-  pid?: number;
-  exitCode: number | null;
-  signalCode: string | null;
-  stdout: NodeStreamPipe | null;
-  stderr: NodeStreamPipe | null;
-  once: (ev: "exit", cb: (code: number | null) => void) => void;
-  kill: (signal?: string) => boolean;
-  unref?: () => void;
-}
-interface NodeChildProcessApi {
-  spawn: (cmd: string, args: string[], opts: { stdio: [string, string, string] }) => NodeChildProc;
-  spawnSync: (cmd: string, args: string[], opts?: { stdio?: string }) => { status: number | null };
-}
-interface NodeHttpReq {
-  url?: string;
-}
-interface NodeHttpRes {
-  writeHead: (status: number, headers?: Record<string, string>) => NodeHttpRes;
-  end: (body?: string) => void;
-}
-interface NodeHttpServer {
-  listen: (port: number, host: string, cb: () => void) => void;
-  address: () => { port: number } | string | null;
-  closeAllConnections?: () => void;
-  close: () => void;
-}
-interface NodeHttpApi {
-  createServer: (handler: (req: NodeHttpReq, res: NodeHttpRes) => void) => NodeHttpServer;
-}
+const { spawn, spawnSync } = nodeChildProcess;
+const fs = nodeFs;
+const { createServer } = nodeHttp;
+const { tmpdir } = nodeOs;
+const path = nodePath;
+type NodeChildProc = NodeChildProcLike;
 
-const childProcessSpec = "node:child_process";
-const fsSpec = "node:fs";
-const httpSpec = "node:http";
-const modSpec = "node:module";
-const osSpec = "node:os";
-const pathSpec = "node:path";
-const urlSpec = "node:url";
-
-const { spawn, spawnSync } = (await import(childProcessSpec)) as NodeChildProcessApi;
-const fs = (await import(fsSpec)) as NodeFsApi;
-const { createServer } = (await import(httpSpec)) as NodeHttpApi;
-const { stripTypeScriptTypes } = (await import(modSpec)) as NodeModuleApi;
-const { tmpdir } = (await import(osSpec)) as NodeOsApi;
-const path = (await import(pathSpec)) as NodePathApi;
-const { fileURLToPath } = (await import(urlSpec)) as NodeUrlApi;
-
-const THIS_FILE = path.resolve(fileURLToPath(import.meta.url));
-const MOBILE_ROOT = path.resolve(path.dirname(THIS_FILE), "..");
 const textDecoder = new TextDecoder();
 
-function readMobileFile(relPath: string): string {
-  return fs.readFileSync(path.join(MOBILE_ROOT, relPath), "utf8");
-}
+const HOST_KEY = "__HP_MOBILE_T8_FLOW_HOST__";
+const WARM_KEY = "__HP_MOBILE_T8_FLOW_WARM__";
+const host = createInteractiveReactHost();
+(globalThis as Record<string, unknown>)[HOST_KEY] = host;
+(globalThis as Record<string, unknown>)[WARM_KEY] = new Map<string, string>();
+let blurCount = 0;
+let focusCount = 0;
+let keyboardDismissCount = 0;
+(globalThis as Record<string, unknown>).__HP_MOBILE_T8_BLUR__ = () => {
+  blurCount += 1;
+};
+(globalThis as Record<string, unknown>).__HP_MOBILE_T8_FOCUS__ = () => {
+  focusCount += 1;
+};
+(globalThis as Record<string, unknown>).__HP_MOBILE_T8_KB_DISMISS__ = () => {
+  keyboardDismissCount += 1;
+};
 
-function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-}
+installMobileTsxHooks({
+  namespace: "hp-t8-flow",
+  resolveOverride(specifier) {
+    if (specifier.endsWith("modules/pocket-native")) {
+      return { url: "virtual-hp-t8-flow:pocket-native", shortCircuit: true };
+    }
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "pocket-native": "export const PocketNative = null; export const PocketAnimatedImageView = null;",
+    "@react-native-async-storage/async-storage": `
+      export default {
+        async getItem(k) { return globalThis.${WARM_KEY}.get(k) ?? null; },
+        async setItem(k, v) { globalThis.${WARM_KEY}.set(k, v); },
+        async removeItem(k) { globalThis.${WARM_KEY}.delete(k); },
+      };
+    `,
+    "react-native": `
+      import { createElement } from "react";
+      const makeHost = (tag) => function Host(props) { return createElement(tag, props, props?.children); };
+      export const View = makeHost("View");
+      export const ScrollView = makeHost("ScrollView");
+      export const Pressable = makeHost("Pressable");
+      export const RefreshControl = makeHost("RefreshControl");
+      export function TextInput(props) {
+        if (props?.ref && typeof props.ref === "object") {
+          props.ref.current = {
+            blur: () => globalThis.__HP_MOBILE_T8_BLUR__(),
+            focus: () => globalThis.__HP_MOBILE_T8_FOCUS__(),
+          };
+        }
+        return createElement("TextInput", props, props?.children);
+      }
+      export const Image = makeHost("Image");
+      export const ActivityIndicator = makeHost("ActivityIndicator");
+      export function FlatList(props) {
+        if (props?.ref && typeof props.ref === "object") {
+          props.ref.current = { scrollToOffset() {} };
+        }
+        const header = typeof props.ListHeaderComponent === "function" ? props.ListHeaderComponent() : props.ListHeaderComponent;
+        const rows = Array.isArray(props.data) && typeof props.renderItem === "function"
+          ? props.data.map((item, index) => props.renderItem({ item, index, separators: {} }))
+          : [];
+        return createElement("FlatList", props, [header, ...rows]);
+      }
+      export const Animated = {
+        View: makeHost("AnimatedView"),
+        Text: makeHost("AnimatedText"),
+        Value: class { constructor(v) { this._v = v; } interpolate() { return 0; } setValue(v) { this._v = v; } },
+        timing: () => ({ start(cb) { cb?.({ finished: true }); }, stop() {} }),
+        loop: () => ({ start() {}, stop() {} }),
+        sequence: () => ({ start() {}, stop() {} }),
+        parallel: () => ({ start() {}, stop() {} }),
+        spring: () => ({ start() {}, stop() {} }),
+      };
+      export const Easing = { inOut: (x) => x, ease: (t) => t, linear: (t) => t, bezier: () => (t) => t };
+      export const Keyboard = { dismiss() { globalThis.__HP_MOBILE_T8_KB_DISMISS__(); }, addListener() { return { remove() {} }; } };
+      export const Platform = { OS: "ios", Version: 18, select: (m) => m.ios ?? m.default, constants: {} };
+      export const AppState = { currentState: "active", addEventListener() { return { remove() {} }; } };
+      export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
+      export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s, flatten: (s) => s };
+      export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
+      export function useWindowDimensions() { return { width: 390, height: 844, scale: 3, fontScale: 1 }; }
+      export const Linking = { openURL: async () => true, canOpenURL: async () => true };
+      export const PermissionsAndroid = { PERMISSIONS: { RECORD_AUDIO: "RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, request: async () => "granted" };
+    `,
+    "react-native-paper": `
+      import { createElement } from "react";
+      export function Text(props) { return createElement("Text", props, props?.children); }
+    `,
+    "react-native-safe-area-context": `
+      export function useSafeAreaInsets() { return { top: 47, bottom: 34, left: 0, right: 0 }; }
+    `,
+    "@expo/vector-icons": `
+      import { createElement } from "react";
+      export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }
+    `,
+    "expo-clipboard": `export async function setStringAsync() {} export async function getStringAsync() { return ""; }`,
+    "expo-haptics": `export async function selectionAsync() {} export async function impactAsync() {}`,
+    "expo-linking": `export function openURL() { return Promise.resolve(true); } export function addEventListener() { return { remove() {} }; } export async function getInitialURL() { return null; }`,
+    "expo-constants": `export default { expoConfig: { version: "0.3.46-beta.2" }, nativeAppVersion: "0.3.46-beta.2" };`,
+    "expo-secure-store": `export async function getItemAsync() { return "mobile-t8-token"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
+    "expo-crypto": `export async function getRandomBytesAsync(n) { return new Uint8Array(n); } export async function digestStringAsync() { return "0".repeat(64); } export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };`,
+    expo: `export function requireOptionalNativeModule() { return null; } export function requireNativeView() { return null; }`,
+    "expo-router": `
+      export const router = { push() {}, replace() {}, back() {}, canGoBack() { return false; } };
+      export function useFocusEffect() {}
+      export function useIsFocused() { return true; }
+      export function useLocalSearchParams() { return {}; }
+    `,
+    "react-native-reanimated": `
+      import { createElement } from "react";
+      export const FadeIn = { duration: () => ({}) };
+      export const Easing = { bezier: () => (t) => t };
+      export default { View: (props) => createElement("ReanimatedView", props, props?.children) };
+    `,
+    "../../components/ui": `
+      import { createElement } from "react";
+      export function Card(props) { return createElement("Card", props, props?.children); }
+      export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); }
+      export function IconTile(props) { return createElement("IconTile", props); }
+      export function PageBackground(props) { return createElement("PageBackground", props, props?.children); }
+      export function PocketToast(props) { return props?.visible ? createElement("PocketToast", props, props?.message) : null; }
+      export function SendPill(props) { return createElement("SendPill", props); }
+    `,
+    "../../components/MobileLightboxModal": `
+      import { createElement } from "react";
+      export function MobileLightboxModal(props) { return createElement("MobileLightboxModal", props); }
+    `,
+    "../../components/icons": `
+      import { createElement } from "react";
+      export function CuteIcon(props) { return createElement("CuteIcon", props); }
+    `,
+    "../../components/MobileLivingCompanion": `
+      import { createElement } from "react";
+      export function CompanionPickerSheet() { return null; }
+      export function MobileLivingCompanion(props) { return createElement("MobileLivingCompanion", props); }
+    `,
+    "../../components/MobileCalendarTab": `
+      import { createElement } from "react";
+      export function MobileCalendarTab(props) { return createElement("MobileCalendarTab", props); }
+    `,
+    "../../components/MobileTeaHouseView": `
+      import { createElement } from "react";
+      export function MobileTeaHouseView(props) { return createElement("MobileTeaHouseView", props); }
+    `,
+    "../../components/agents": `export function openAgent() {}`,
+    "../../components/chat": `export function mdStyles() { return {}; }`,
+    "../../components/md": `
+      import { createElement } from "react";
+      export function Md(props) { return createElement("Md", props, props?.children); }
+    `,
+    "../../components/MobileTextSelectModal": `export function MobileTextSelectModal() { return null; }`,
+    "../../components/CallScreen": `export function CallBar() { return null; } export function CallScreen() { return null; }`,
+    "../../components/notice": `
+      import { createElement } from "react";
+      export function AgentLink(props) { return createElement("AgentLink", props); }
+      export function MobileInlineExtras(props) { return createElement("MobileInlineExtras", props); }
+      export function NoticeBubble(props) { return createElement("NoticeBubble", props); }
+      export function NoticeIcon(props) { return createElement("NoticeIcon", props); }
+      export function noticeLook() { return { bg: "#fff", border: "#eee", fg: "#111" }; }
+    `,
+    "../../components/reminders": `export function RemindersSheet() { return null; }`,
+    "../../components/PocketKeyboardAvoidingView": `
+      import { createElement } from "react";
+      export function PocketKeyboardAvoidingView(props) { return createElement("PocketKeyboardAvoidingView", props, props?.children); }
+    `,
+    "../../components/pocket": `
+      import { createElement } from "react";
+      export function PocketButton(props) { return createElement("PocketButton", props, props?.children); }
+    `,
+    "../../lib/voice": `
+      export function dismissCallMessage() {}
+      export async function startCall() {}
+      export function useVoice(sel) {
+        const s = { phase: "idle", error: null, message: null, transcript: "", reply: "" };
+        return sel ? sel(s) : s;
+      }
+    `,
+    "../../lib/teaHouse": `
+      export function useTeaHouse(sel) {
+        const s = { totalUnread: 0, enabled: false };
+        return sel ? sel(s) : s;
+      }
+    `,
+    "../../lib/relay": `export async function pingNow() {}`,
+    "../../lib/attach": `export function canPickImages() { return true; } export async function pickImages() { return []; }`,
+    "../../lib/useKeyboardState": `
+      export function bumpKeyboardShowSeq() {}
+      export function useKeyboardState() { return { visible: false, height: 0, showSeq: 0 }; }
+    `,
+    "../../theme/theme": `
+      import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}";
+      export function usePalette() { return makePalette(globalThis.${HOST_KEY}.isDark()); }
+    `,
+  },
+});
+
+const { useSettings } = await import("../src/lib/store.ts");
+const { useAssistant, useAssistantDraft } = await import("../src/lib/assistant.ts");
+const { space } = await import("../src/theme/tokens.ts");
+const { default: AssistantScreen } = await import("../src/app/(tabs)/index.tsx");
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -648,99 +791,124 @@ describe("P0 Mobile Tool Trace Hygiene: zero raw JSON parameters on compact rows
 });
 
 // ---------------------------------------------------------------------------
-// 3. Real RN FlatList/FlashList Props, Unified Footer & Protected-Contract Audit
+// 3. Real Compiled <AssistantScreen /> RN FlatList Props, Drag-Yield, Send-Blur & Clean Tool Trace
 // ---------------------------------------------------------------------------
 
-describe("P0 Mobile Natural ChatUI Flow: real RN FlatList/FlashList wiring across index.tsx, chat.tsx, and detail.tsx", () => {
-  test("(tabs)/index.tsx removes 500px bottom spacer, disables MVCP conflict, wires drag-yield + 到最新 + blur() + clean tool rows + single-line live footer", () => {
-    const indexRaw = readMobileFile("src/app/(tabs)/index.tsx");
-    const indexSrc = stripComments(indexRaw);
+describe("P0 Mobile Natural ChatUI Flow: real compiled <AssistantScreen /> FlatList, Composer & AssistantExecChain", () => {
+  test("real rendered <AssistantScreen /> configures inverted FlatList with 0 bottom spacer & disabled MVCP, shows 到最新 on drag, blurs input on send, and renders clean compact tool rows + 1 live spinner", () => {
+    const now = Date.now();
+    const traceItem: AssistantItem = {
+      id: "a-flow-live",
+      ts: now - 5_000,
+      role: "assistant",
+      text: "",
+      via: "text",
+      thinking: "正在整理前沿快讯重点…",
+      traceSteps: [
+        {
+          id: "st-1",
+          title: "搜索了「site:linux.do/c/news/34 」",
+          kind: "search",
+          status: "done",
+          detail: '参数: {"query":"site:linux.do/c/news/34","limit":10}\n结果: 搜索源：tavily | URL: https://linux.do/t/1',
+        },
+        {
+          id: "st-2",
+          title: "添加日历提醒",
+          kind: "schedule",
+          status: "done",
+          detail: '参数: {"title":"明早10点发版"}\n结果: 已添加日历提醒',
+        },
+      ],
+    };
 
-    // 1. ZERO 500px dynamic bottom spacer / golden top-anchor code left anywhere
-    assert.equal(indexSrc.includes("bottomSpacerHeight"), false, "index.tsx must completely remove dynamic bottomSpacerHeight");
-    assert.equal(indexSrc.includes("anchorSpacerHeight"), false, "index.tsx must have ZERO anchorSpacerHeight");
-    assert.equal(indexSrc.includes("AssistantMeasuredRow"), false, "index.tsx must remove per-row spacer height wrapper");
-    assert.equal(indexSrc.includes("createChatViewportAnchorState"), false, "index.tsx must remove old top-anchor state machine");
-    assert.equal(indexSrc.includes("computeViewportAnchorMetrics"), false, "index.tsx must remove old top-anchor spacer calculator");
+    useSettings.setState({ server: "mock://demo", deviceId: "mobile-t8-render", textScale: 1 });
+    useAssistantDraft.setState({ draft: "继续汇报进展", pictures: [] });
+    useAssistant.setState({
+      items: [
+        { id: "u-flow-1", ts: now - 10_000, role: "user", text: "给我今天的新闻", via: "text" },
+        traceItem,
+      ],
+      reminders: [],
+      busy: true,
+      busyLabel: "深度思考中",
+      ready: true,
+      loaded: true,
+      error: null,
+      teaHouseEnabled: false,
+    });
 
-    // 2. Native MVCP disabled (`undefined`) so inverted FlatList NEVER fights scrollToOffset(0), while preserving 0330 prop syntax
-    assert.match(
-      indexSrc,
-      /const ASSISTANT_MAINTAIN_VISIBLE_POS[^=]*=\s*undefined;/,
-      "ASSISTANT_MAINTAIN_VISIBLE_POS must be explicitly undefined to disable conflicting native MVCP",
-    );
-    const chatBodyStart = indexSrc.indexOf("const AssistantChatBody = memo(");
-    const chatBodyEnd = indexSrc.indexOf("const AssistantComposerSlot = memo(");
-    assert.ok(chatBodyStart > 0 && chatBodyEnd > chatBodyStart);
-    const chatBody = indexSrc.slice(chatBodyStart, chatBodyEnd);
+    host.reset();
+    host.setDark(false);
+    blurCount = 0;
+    focusCount = 0;
+    keyboardDismissCount = 0;
 
-    assert.match(chatBody, /maintainVisibleContentPosition=\{ASSISTANT_MAINTAIN_VISIBLE_POS\}/);
-    assert.match(chatBody, /inverted/);
-    assert.match(chatBody, /paddingVertical:\s*space\.md/);
-    assert.match(chatBody, /createChatScrollFlowState\(/);
-    assert.match(chatBody, /reduceChatScrollBeginDrag\(/);
-    assert.match(chatBody, /reduceChatScrollMetrics\(/);
-    assert.match(chatBody, /reduceChatScrollEndDrag\(/);
-    assert.match(chatBody, /reduceChatVisibilityHidden\(/);
-    assert.match(chatBody, /if \(!\(nextHeight > 0\)\) return;/);
-    assert.match(chatBody, /resolveSendScrollAction\(/);
-    assert.match(chatBody, /resolveJumpToLatestAction\(/);
-    assert.match(chatBody, /shouldAutoFollowOnContentGrowth\(/);
-    assert.match(chatBody, /createChatScrollDragProps</);
-    assert.match(chatBody, /\{\.\.\.scrollDragProps\}/);
-    assert.match(chatBody, /accessibilityLabel="到最新"/);
-    assert.match(chatBody, /showStandaloneThinking \? <Thinking label=\{busyLabel\} name=\{companionName\} \/> : undefined/);
-    assert.equal(chatBody.includes("spacerHeight"), false, "ListHeaderComponent must contain ZERO empty spacer View");
-
-    // Protected 0330 constraint: zero literal onScrollBeginDrag/onScrollEndDrag in index.tsx
-    assert.equal(indexSrc.includes("onScrollBeginDrag"), false);
-    assert.equal(indexSrc.includes("onScrollEndDrag"), false);
-
-    // 3. Composer keeps send-blur keyboard dismissal & protected focus test compatibility
-    const compStart = indexSrc.indexOf("function Composer(");
-    assert.ok(compStart > 0);
-    const compBody = indexSrc.slice(compStart);
-    assert.match(compBody, /inputRef\.current\?\.blur\?\.\(\)/);
-    assert.equal(compBody.includes("inputRef.current?.focus?.()"), false);
-    assert.equal(compBody.includes("Keyboard.dismiss"), false);
-    assert.match(compBody, /blurOnSubmit=\{false\}/);
-
-    // 4. [Red Line 3a & 3b] AssistantExecChain strips raw JSON on compact rows AND merges stacked double thinking rows into one single live footer
-    const execStart = indexSrc.indexOf("const AssistantExecChain = memo(");
-    const execEnd = indexSrc.indexOf("const AssistantLiveElapsed = memo(");
-    assert.ok(execStart > 0 && execEnd > execStart);
-    const execBody = indexSrc.slice(execStart, execEnd);
-    assert.match(execBody, /formatMobileToolCompactPreview\(entry\.preview,\s*entry\.title\)/);
-    assert.match(execBody, /resolveMobileExecLivePresentation\(/);
-    assert.match(execBody, /isRunningThinking && livePresentation\.inlineElapsedOnRunningThinking/);
-    assert.match(execBody, /livePresentation\.showFooter/);
-    assert.match(execBody, /livePresentation\.footerUsesSpinner/);
-    assert.match(execBody, /isExpanded && entry\.fullText/);
+    // 1. Real FlatList props: inverted=true, MVCP=undefined, compact paddingVertical, 0 giant spacer
+    const tree = host.render(AssistantScreen);
+    const flatList = findNodes(tree, (n) => n.tag === "FlatList")[0];
+    assert.ok(flatList, "AssistantScreen must render real RN FlatList");
+    assert.equal(flatList.props.inverted, true, "FlatList must remain inverted");
     assert.equal(
-      execBody.includes("思考中… · {planningLabel}"),
-      false,
-      "AssistantExecChain must NOT render a stacked duplicate `思考中… · {planningLabel}` row above AssistantLiveElapsed",
+      flatList.props.maintainVisibleContentPosition,
+      undefined,
+      "FlatList maintainVisibleContentPosition must be undefined so native MVCP never fights scrollToOffset(0)",
     );
-    assert.match(execBody, /<AssistantLiveElapsed\b/);
-    assert.match(execBody, /深度推演中，用时 /);
-    assert.match(execBody, /调用工具中，用时 /);
-  });
+    const contentStyle = flattenStyle(flatList.props.contentContainerStyle);
+    assert.equal(contentStyle.paddingVertical, space.md, "FlatList contentContainerStyle must use compact space.md padding");
+    assert.equal(flatList.props.ListHeaderComponent, undefined, "ListHeaderComponent must contain 0 giant spacer when inline exec chain is live");
+    assert.equal(typeof flatList.props.onScrollBeginDrag, "function", "scrollDragProps must wire onScrollBeginDrag");
+    assert.equal(typeof flatList.props.onScrollEndDrag, "function", "scrollDragProps must wire onScrollEndDrag");
 
-  test("components/chat.tsx removes anchorSpacerHeight void, restores keepReading, sends smoothly when away from bottom, and keeps detail.tsx intact", () => {
-    const chatSrc = stripComments(readMobileFile("src/components/chat.tsx"));
-    assert.equal(chatSrc.includes("anchorSpacerHeight"), false, "chat.tsx must completely remove anchorSpacerHeight");
-    assert.equal(chatSrc.includes("bottomSpacerHeight"), false, "chat.tsx must completely remove bottomSpacerHeight");
-    assert.equal(chatSrc.includes("createChatViewportAnchorState"), false, "chat.tsx must remove old viewportAnchor state");
-    assert.match(chatSrc, /const NO_MVCP = \{ disabled: true \};/);
-    assert.match(chatSrc, /maintainVisibleContentPosition=\{NO_MVCP\}/);
-    assert.match(chatSrc, /onCommitLayoutEffect=\{keepReading\}/);
-    assert.match(chatSrc, /MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX/);
-    assert.match(chatSrc, /if \(!wasAtBottom\) \{\s*listRef\.current\?\.scrollToOffset\(\{ offset: 0, animated: true \}\);/);
-    assert.match(chatSrc, /label=\{unread \? `到最新，\$\{unread\} 条新消息` : "到最新"\}/);
+    // 2. Real drag + scroll upward on overflowing viewport reveals 「到最新」 capsule; tapping it hides capsule cleanly
+    assert.equal(
+      findNodes(tree, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "到最新").length,
+      0,
+      "到最新 capsule must be hidden at offset 0",
+    );
+    (flatList.props.onLayout as (ev: { nativeEvent: { layout: { height: number } } }) => void)({
+      nativeEvent: { layout: { height: 680 } },
+    });
+    (flatList.props.onContentSizeChange as (w: number, h: number) => void)(390, 2600);
+    (flatList.props.onScrollBeginDrag as () => void)();
+    (flatList.props.onScroll as (ev: { nativeEvent: { contentOffset: { y: number }; contentSize: { height: number }; layoutMeasurement: { height: number } } }) => void)({
+      nativeEvent: { contentOffset: { y: 420 }, contentSize: { height: 2600 }, layoutMeasurement: { height: 680 } },
+    });
+    (flatList.props.onScrollEndDrag as (ev: { nativeEvent: { contentOffset: { y: number }; contentSize: { height: number }; layoutMeasurement: { height: number } } }) => void)({
+      nativeEvent: { contentOffset: { y: 420 }, contentSize: { height: 2600 }, layoutMeasurement: { height: 680 } },
+    });
 
-    // Protected detail.tsx V3 composer contract remains intact
-    const detailSrc = readMobileFile("src/components/detail.tsx");
-    assert.match(detailSrc, /v3InputRef\.current\?\.focus\?\.\(\)/);
+    const scrolledTree = host.render(AssistantScreen);
+    const jumpBtn = findNodes(scrolledTree, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "到最新")[0];
+    assert.ok(jumpBtn && typeof jumpBtn.props.onPress === "function", "Scrolling up on overflowing list must render 到最新 capsule");
+    (jumpBtn.props.onPress as () => void)();
+    const afterJumpTree = host.render(AssistantScreen);
+    assert.equal(
+      findNodes(afterJumpTree, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "到最新").length,
+      0,
+      "Tapping 到最新 must immediately hide the capsule",
+    );
+
+    // 3. Real Composer blur-on-send without Keyboard.dismiss or re-focus
+    const textInput = findNodes(tree, (n) => n.tag === "TextInput")[0];
+    assert.ok(textInput, "Composer must render real TextInput");
+    assert.equal(textInput.props.blurOnSubmit, false, "Composer TextInput must preserve blurOnSubmit={false}");
+    const sendPill = findNodes(tree, (n) => n.tag === "SendPill")[0];
+    assert.ok(sendPill && typeof sendPill.props.onPress === "function");
+    (sendPill.props.onPress as () => void)();
+    assert.equal(blurCount, 1, "Pressing SendPill must blur composer TextInput once");
+    assert.equal(focusCount, 0, "Pressing SendPill must NOT call focus()");
+    assert.equal(keyboardDismissCount, 0, "Pressing SendPill must NOT call Keyboard.dismiss()");
+
+    // 4. Real rendered AssistantExecChain: 0 raw JSON params on compact rows, 0 stacked duplicate thinking rows, <= 1 live spinner
+    const renderedText = collectText(tree);
+    assert.equal(renderedText.includes("参数:"), false, "Compact rendered tool rows must NEVER leak raw 参数:");
+    assert.equal(renderedText.includes('{"query"'), false, "Compact rendered tool rows must NEVER leak raw JSON");
+    assert.ok(renderedText.includes("搜索了「site:linux.do/c/news/34」"), "Sanitized tool title must be visible");
+    assert.ok(renderedText.includes("已添加日历提醒"), "Clean concise result summary must be visible");
+    assert.equal(renderedText.includes("思考中… · "), false, "Must NOT render duplicate stacked thinking row");
+    const spinners = findNodes(tree, (n) => n.tag === "ActivityIndicator");
+    assert.ok(spinners.length <= 1, `Live exec chain must render at most 1 spinner, got ${spinners.length}`);
   });
 });
 
@@ -767,8 +935,8 @@ describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Da
     });
 
     // Serve ACTUAL production TypeScript modules stripped directly to browser-native ESM JS
-    const flowJsModule = stripTypeScriptTypes(readMobileFile("src/lib/chatViewportAnchor.ts"), { mode: "strip" });
-    const companionJsModule = stripTypeScriptTypes(readMobileFile("src/lib/mobileCompanion.ts"), { mode: "strip" });
+    const flowJsModule = readMobileModuleAsJs("src/lib/chatViewportAnchor.ts");
+    const companionJsModule = readMobileModuleAsJs("src/lib/mobileCompanion.ts");
 
     const harnessHtml = `<!doctype html>
 <html lang="zh-CN" data-theme="light">

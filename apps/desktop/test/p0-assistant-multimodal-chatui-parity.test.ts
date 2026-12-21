@@ -527,19 +527,39 @@ describe("P0 Desktop Assistant Multimodal Attachments & ChatUI Parity", () => {
       assert.equal(getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"), null);
       const reloadedUrl = await loadAssistantAttachmentBlobUrl(attOk, "https://pocket.example.com", "viewer-bearer-token");
       assert.equal(reloadedUrl, "blob:test-img-2");
+
+      // P1-3 runtime cache invalidation: switching server & calling clearAssistantThread() both flush cached blob URLs
+      const { clearAssistantThread } = await import("../src/lib/assistant.ts");
+      const { settingsStore } = await import("../src/lib/store.ts");
+      const { DEMO_URL } = await import("../src/lib/mock.ts");
+      const prevServer = settingsStore.get().server;
+      try {
+        assert.equal(getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"), "blob:test-img-2");
+        settingsStore.set({ ...settingsStore.get(), server: DEMO_URL });
+        assert.equal(
+          getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"),
+          null,
+          "Switching server must invoke resetAssistantThreadFences('server-switch') and flush cached blob URLs",
+        );
+
+        const reloadedForClear = await loadAssistantAttachmentBlobUrl(attOk, "https://pocket.example.com", "viewer-bearer-token");
+        assert.equal(reloadedForClear, "blob:test-img-3");
+        assert.equal(getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"), "blob:test-img-3");
+        await clearAssistantThread();
+        assert.equal(
+          getCachedAssistantAttachmentUrl(attOk, "https://pocket.example.com"),
+          null,
+          "clearAssistantThread() must invoke resetAssistantThreadFences('reset-clear') and flush cached attachment blob URLs",
+        );
+      } finally {
+        settingsStore.set({ ...settingsStore.get(), server: prevServer });
+      }
     } finally {
       clearAssistantAttachmentBlobCache();
       globalThis.fetch = origFetch;
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
     }
-
-    // P1-3 & P2-2 source wiring assertions
-    const assistantStoreSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/assistant.ts"), "utf8");
-    const assistantViewSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
-    assert.match(assistantStoreSrc, /resetAssistantThreadFences[\s\S]*?clearAssistantAttachmentBlobCache\(\)/);
-    assert.match(assistantViewSrc, /getActiveToken\(server\)/);
-    assert.match(assistantViewSrc, /attachNativeClipboardItems[\s\S]*?prepareAssistantBrowserFiles\(/);
   });
 
   test("Headless Chrome (Light + Dark, Wide + Narrow): DropRail -> pure & mixed image send -> InlineImageStrip -> PocketLightbox zoom/rotate/next -> 0 degraded text, 0 clipping, 0 occlusion", async (t) => {

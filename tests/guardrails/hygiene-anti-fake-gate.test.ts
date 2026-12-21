@@ -1,0 +1,272 @@
+/**
+ * Permanent Negative Poison & Ratchet Self-Test Suite (`v0.3.46-beta.2` Track 12):
+ * Feeds live temporary poisoned samples (in `os.tmpdir()`) into `auditTestFileContent`,
+ * `scanTestQuality({ files, rootDir })`, and `scanProtocolRpcParity({ rootDir })` to prove
+ * all 4 anti-fake security gate rules trigger HARD FAIL while clean real-render & unit tests
+ * pass with 0 false positives.
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  LEGACY_DYNAMIC_FS_ALLOWLIST,
+  LEGACY_UI_SOURCE_GREP_ALLOWLIST,
+  auditTestFileContent,
+  scanProtocolRpcParity,
+  scanTestQuality,
+} from "../../scripts/verify/hygiene.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", () => {
+  test("Poison 1: dynamic fs evasion (fsSpec variable, string concat, template, array join, new Function) triggers anti-fake-dynamic-fs-evasion & anti-fake-ui-source-grep", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-p1-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const testDir = join(tmpRoot, "apps/mobile/test");
+    mkdirSync(testDir, { recursive: true });
+
+    // (a) Classic sneaky `const fsSpec = "node:fs"; await import(fsSpec)` reading .tsx
+    const sneakyFile = join(testDir, "p0-sneaky-fs-grep.test.ts");
+    writeFileSync(
+      sneakyFile,
+      [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        'test("sneaky fake ui test", async () => {',
+        '  const fsSpec = "node:fs";',
+        '  const { readFileSync } = await import(fsSpec);',
+        '  const src = readFileSync("../src/app/(tabs)/index.tsx", "utf8");',
+        '  assert.equal(src.includes("newChat"), false);',
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = scanTestQuality({ rootDir: tmpRoot });
+    const rules = new Set(res.violations.map((v) => v.rule));
+    assert.ok(rules.has("anti-fake-dynamic-fs-evasion"), `Must catch fsSpec evasion, got ${JSON.stringify(res.violations)}`);
+    assert.ok(rules.has("anti-fake-ui-source-grep"), `Must also catch .tsx readFileSync grep, got ${JSON.stringify(res.violations)}`);
+
+    // (b) All concat / template / join / bare "fs" / require / new Function evasion variants
+    const evasionVariants = [
+      'import assert from "node:assert/strict";\ntest("c1", async () => { const m = await import("node:" + "fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c2", async () => { const m = await import("f" + "s"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c3", async () => { const m = await import(`node:${"fs"}`); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c4", async () => { const m = await import(["node:", "fs"].join("")); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c5", async () => { const a = "node:"; const b = "fs"; const m = await import(a + b); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c6", async () => { const mod = "fs"; const m = await import(mod); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c7", () => { const m = require("node:" + "fs/promises"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c8", async () => { const dyn = new Function("s", "return import(s)"); const m = await dyn("node:fs"); assert.ok(m); });',
+    ];
+    for (const [idx, variant] of evasionVariants.entries()) {
+      const r = auditTestFileContent(`apps/desktop/test/p0-evasion-${idx}.test.ts`, variant);
+      assert.ok(
+        r.violations.some((v) => v.rule === "anti-fake-dynamic-fs-evasion"),
+        `Evasion variant #${idx} must trigger anti-fake-dynamic-fs-evasion, got ${JSON.stringify(r.violations)}`,
+      );
+    }
+
+    // (c) String-concat evasion has ZERO allowlist exemptions even if rel matches a legacy allowlist path
+    const legacyRel = [...LEGACY_DYNAMIC_FS_ALLOWLIST][0]!;
+    const concatOnLegacy = auditTestFileContent(
+      legacyRel,
+      'import assert from "node:assert/strict";\ntest("c", async () => { const m = await import("node:" + "fs"); assert.ok(m); });',
+    );
+    assert.ok(
+      concatOnLegacy.violations.some((v) => v.rule === "anti-fake-dynamic-fs-evasion"),
+      "String-concat dynamic fs evasion must NEVER be exempted by legacy allowlist",
+    );
+  });
+
+  test("Poison 2: direct, multiline, indirect-variable, and helper-wrapped readFileSync on .tsx/.jsx triggers anti-fake-ui-source-grep", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-p2-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const filePath = join(tmpRoot, "apps/mobile/test/p0-direct-grep.test.ts");
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(
+      filePath,
+      [
+        'import assert from "node:assert/strict";',
+        'import { readFileSync } from "node:fs";',
+        'import test from "node:test";',
+        'test("direct regex grep on tsx", () => {',
+        '  const src = readFileSync("../src/components/Foo.tsx", "utf8");',
+        '  assert.match(src, /Foo/);',
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const directScan = scanTestQuality({ files: [filePath], rootDir: tmpRoot });
+    assert.ok(
+      directScan.violations.some((v) => v.rule === "anti-fake-ui-source-grep"),
+      `Direct .tsx readFileSync must trigger anti-fake-ui-source-grep, got ${JSON.stringify(directScan.violations)}`,
+    );
+
+    const variants = [
+      // Multiline readFileSync
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\ntest("ml", () => {\n  const s = readFileSync(\n    "../src/views/Bar.jsx",\n    "utf8",\n  );\n  assert.ok(s.includes("Bar"));\n});',
+      // Two-step variable path
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\ntest("var", () => {\n  const target = new URL("../src/components/Widget.tsx", import.meta.url);\n  const s = readFileSync(target, "utf8");\n  assert.ok(s.length > 0);\n});',
+      // Helper-wrapped reader
+      'import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\nfunction loadView(p: string) { return readFileSync(p, "utf8"); }\ntest("helper", () => {\n  const s = loadView("../src/views/Screen.tsx");\n  assert.match(s, /Screen/);\n});',
+    ];
+    for (const [idx, code] of variants.entries()) {
+      const r = auditTestFileContent(`apps/desktop/test/p0-ui-grep-${idx}.test.ts`, code);
+      assert.ok(
+        r.violations.some((v) => v.rule === "anti-fake-ui-source-grep"),
+        `UI source-grep variant #${idx} must trigger anti-fake-ui-source-grep, got ${JSON.stringify(r.violations)}`,
+      );
+    }
+  });
+
+  test("Poison 3: tautological assertions & empty test()/it() shells inside multi-test files trigger anti-fake-tautology", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-p3-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const tautCases = [
+      "assert.ok(true);",
+      'assert.ok(true, "fake");',
+      "assert(true);",
+      "assert.equal(true, true);",
+      "assert.strictEqual(1, 1);",
+      'assert.strictEqual("a", "a");',
+      "assert.deepEqual(false, false);",
+      "expect(true).toBe(true);",
+      "expect(1).toBe(1);",
+      'expect("ok").toEqual("ok");',
+      "expect(true).toBeTruthy();",
+    ];
+    for (const stmt of tautCases) {
+      const src = `import assert from "node:assert/strict";\ntest("taut", () => { ${stmt} });\n`;
+      const r = auditTestFileContent("apps/relay/test/taut.test.ts", src);
+      assert.ok(
+        r.violations.some((v) => v.rule === "anti-fake-tautology"),
+        `Tautology "${stmt}" must trigger anti-fake-tautology, got ${JSON.stringify(r.violations)}`,
+      );
+    }
+
+    // Multi-test file mixing 1 real test with 2 assertion-free shells
+    const mixedFile = join(tmpRoot, "p0-mixed-empty.test.ts");
+    writeFileSync(
+      mixedFile,
+      [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        "function noopHelper() { return 1 + 1; }",
+        'test("real test", () => { assert.equal(noopHelper(), 2); });',
+        'test("empty shell", () => {});',
+        'test("noop helper shell", async () => { noopHelper(); });',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const mixedRes = scanTestQuality({ files: [mixedFile], rootDir: tmpRoot });
+    const emptyHits = mixedRes.violations.filter((v) => v.rule === "anti-fake-tautology");
+    assert.equal(
+      emptyHits.length,
+      2,
+      `Expected 2 anti-fake-tautology hits for empty & noop test shells, got ${JSON.stringify(mixedRes.violations)}`,
+    );
+  });
+
+  test("Poison 4: fabricated RPC method injected into WEBRTC_CONTROL_RPC_METHODS triggers anti-fake-protocol-rpc", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-p4-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const webrtcDir = join(tmpRoot, "apps/hostd/src");
+    mkdirSync(webrtcDir, { recursive: true });
+    writeFileSync(
+      join(webrtcDir, "webrtc.ts"),
+      'export const WEBRTC_CONTROL_RPC_METHODS = new Set<string>(["host.info", "quotas"]);\n',
+      "utf8",
+    );
+
+    const directParity = scanProtocolRpcParity({ rootDir: tmpRoot });
+    assert.ok(
+      directParity.violations.some((v) => v.rule === "anti-fake-protocol-rpc" && v.method === "quotas"),
+      `scanProtocolRpcParity must catch fabricated "quotas", got ${JSON.stringify(directParity.violations)}`,
+    );
+
+    const viaQuality = scanTestQuality({ rootDir: tmpRoot });
+    assert.ok(
+      viaQuality.violations.some((v) => v.rule === "anti-fake-protocol-rpc" && v.method === "quotas"),
+      `scanTestQuality({ rootDir }) must catch fabricated "quotas", got ${JSON.stringify(viaQuality.violations)}`,
+    );
+  });
+
+  test("Clean controls (real renderToStaticMarkup, same-file assertion helpers, and fixture strings) pass with 0 violations", (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "hp-antifake-clean-"));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const cleanDir = join(tmpRoot, "apps/mobile/test");
+    mkdirSync(cleanDir, { recursive: true });
+
+    writeFileSync(
+      join(cleanDir, "p0-clean-render.test.ts"),
+      [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        'import React from "react";',
+        'import { renderToStaticMarkup } from "./_tsxRenderHelper.mjs";',
+        'import { SampleWidget } from "../src/components/SampleWidget.tsx";',
+        "function verifyMarkup(html: string) { assert.ok(html.includes('Sample')); }",
+        'test("renders real React component via renderToStaticMarkup", () => {',
+        "  const html = renderToStaticMarkup(React.createElement(SampleWidget, { label: 'Sample' }));",
+        "  verifyMarkup(html);",
+        "});",
+        'test("string fixtures mentioning banned snippets do not false-positive", () => {',
+        '  const note = "Never write assert.ok(true) or readFileSync(\'Foo.tsx\') or const fsSpec = \'node:fs\'";',
+        "  assert.equal(note.length > 0, true);",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = scanTestQuality({ rootDir: tmpRoot });
+    assert.deepEqual(res.violations, [], `Clean control suite must produce 0 violations, got ${JSON.stringify(res.violations)}`);
+  });
+
+  test("shrinking-only legacy ratchet integrity: every allowlisted entry exists, actively triggers, and contains 0 v0.3.46-beta.2 files", () => {
+    const beta2ForbiddenInAllowlist = [
+      "apps/mobile/test/p0-mobile-assistant-no-new-chat-and-symmetry.test.ts",
+      "apps/mobile/test/p0-mobile-calendar-presets-and-filter.test.ts",
+      "apps/mobile/test/p0-mobile-assistant-multimodal-attachments.test.ts",
+      "apps/mobile/test/p0-mobile-memory-hitrate.test.ts",
+      "apps/mobile/test/p0-mobile-social-5im-qr.test.ts",
+      "apps/mobile/test/p0-mobile-viewport-golden-anchor-and-focus.test.ts",
+      "apps/desktop/test/p0-assistant-multimodal-chatui-parity.test.ts",
+      "apps/desktop/test/p0-assistant-no-new-chat-and-symmetry.test.ts",
+      "apps/desktop/test/p0-live-agent-tab-close-confirm-guard.test.ts",
+    ];
+    for (const rel of beta2ForbiddenInAllowlist) {
+      assert.equal(LEGACY_DYNAMIC_FS_ALLOWLIST.has(rel), false, `${rel} must NEVER be in LEGACY_DYNAMIC_FS_ALLOWLIST`);
+      assert.equal(LEGACY_UI_SOURCE_GREP_ALLOWLIST.has(rel), false, `${rel} must NEVER be in LEGACY_UI_SOURCE_GREP_ALLOWLIST`);
+    }
+
+    for (const rel of LEGACY_DYNAMIC_FS_ALLOWLIST) {
+      const abs = join(REPO_ROOT, rel);
+      assert.ok(existsSync(abs), `Stale LEGACY_DYNAMIC_FS_ALLOWLIST path does not exist: ${rel}`);
+      const audit = auditTestFileContent(rel, readFileSync(abs, "utf8"), { ignoreAllowlist: true });
+      assert.ok(
+        audit.violations.some((v) => v.rule === "anti-fake-dynamic-fs-evasion"),
+        `Allowlisted file no longer triggers anti-fake-dynamic-fs-evasion (remove from ratchet): ${rel}`,
+      );
+    }
+
+    for (const rel of LEGACY_UI_SOURCE_GREP_ALLOWLIST) {
+      const abs = join(REPO_ROOT, rel);
+      assert.ok(existsSync(abs), `Stale LEGACY_UI_SOURCE_GREP_ALLOWLIST path does not exist: ${rel}`);
+      const audit = auditTestFileContent(rel, readFileSync(abs, "utf8"), { ignoreAllowlist: true });
+      assert.ok(
+        audit.violations.some((v) => v.rule === "anti-fake-ui-source-grep"),
+        `Allowlisted file no longer triggers anti-fake-ui-source-grep (remove from ratchet): ${rel}`,
+      );
+    }
+  });
+});

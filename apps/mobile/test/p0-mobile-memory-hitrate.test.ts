@@ -17,138 +17,37 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import type { AssistantMemoryNode } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  findNodes,
+  installMobileTsxHooks,
+  type RenderedNode,
+} from "./_tsxRenderHelper.mjs";
 
-interface NodeFsApi {
-  existsSync: (p: string) => boolean;
-  readFileSync: (p: string | URL, enc: "utf8") => string;
-}
-interface NodePathApi {
-  resolve: (...parts: string[]) => string;
-  dirname: (p: string) => string;
-}
-interface RegisterHooksApi {
-  registerHooks: (hooks: {
-    resolve: (
-      specifier: string,
-      context: { parentURL?: string },
-      nextResolve: (spec: string, ctx: { parentURL?: string }) => { url: string; shortCircuit?: boolean },
-    ) => { url: string; shortCircuit?: boolean };
-    load: (
-      url: string,
-      context: Record<string, unknown>,
-      nextLoad: (u: string, ctx: Record<string, unknown>) => { format: string; source: string; shortCircuit?: boolean },
-    ) => { format: string; source: string; shortCircuit?: boolean };
-  }) => void;
-  createRequire: (p: string | URL) => (id: string) => unknown;
-}
+const HOST_KEY = "__MOBILE_MEM_TEST_HOST__";
+const hookHost = createInteractiveReactHost();
+(globalThis as unknown as Record<string, unknown>)[HOST_KEY] = hookHost;
 
-const fsSpec = "node:fs";
-const pathSpec = "node:path";
-const modSpec = "node:module";
-const nodeFs = (await import(fsSpec)) as NodeFsApi;
-const nodePath = (await import(pathSpec)) as NodePathApi;
-const { registerHooks, createRequire } = (await import(modSpec)) as RegisterHooksApi;
-
-const mobilePkgUrl = new URL("../package.json", import.meta.url);
-const mobileRequire = createRequire(mobilePkgUrl);
-const tsCompiler = mobileRequire("typescript") as {
-  transpileModule: (
-    input: string,
-    opts: { fileName: string; compilerOptions: Record<string, unknown> },
-  ) => { outputText: string };
-  ModuleKind: { ESNext: number };
-  ScriptTarget: { ES2022: number };
-  JsxEmit: { ReactJSX: number };
-};
-
-const protoUrl = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
-
-// Interactive lightweight hook host so we can render the REAL `<AssistantMemoriesScreen />`,
-// inspect rendered elements, invoke real `onPress` callbacks, and re-render cleanly!
-interface InteractiveHost {
-  reset(): void;
-  beginRender(): void;
-  useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
-  useRef<T>(init: T): { current: T };
-  setDark(dark: boolean): void;
-  isDark(): boolean;
-}
-
-const hookHost: InteractiveHost = (() => {
-  let states: unknown[] = [];
-  let refs: Array<{ current: unknown }> = [];
-  let stateCursor = 0;
-  let refCursor = 0;
-  let darkMode = false;
-  return {
-    reset() {
-      states = [];
-      refs = [];
-      stateCursor = 0;
-      refCursor = 0;
-    },
-    beginRender() {
-      stateCursor = 0;
-      refCursor = 0;
-    },
-    useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-      const idx = stateCursor++;
-      if (idx >= states.length) {
-        states[idx] = typeof init === "function" ? (init as () => T)() : init;
-      }
-      const setState = (next: T | ((prev: T) => T)) => {
-        states[idx] = typeof next === "function" ? (next as (prev: T) => T)(states[idx] as T) : next;
-      };
-      return [states[idx] as T, setState];
-    },
-    useRef<T>(init: T): { current: T } {
-      const idx = refCursor++;
-      if (idx >= refs.length) refs[idx] = { current: init };
-      return refs[idx] as { current: T };
-    },
-    setDark(dark: boolean) {
-      darkMode = dark;
-    },
-    isDark() {
-      return darkMode;
-    },
-  };
-})();
-
-(globalThis as unknown as Record<string, unknown>).__MOBILE_MEM_TEST_HOST__ = hookHost;
-
-const virtualModules = new Map<string, string>([
-  [
-    "react",
-    `
-      const H = globalThis.__MOBILE_MEM_TEST_HOST__;
-      export function useState(init) { return H.useState(init); }
-      export function useRef(init) { return H.useRef(init); }
-      export function useCallback(fn) { return fn; }
-      export function useMemo(fn) { return fn(); }
-      export function useEffect() {}
-      export function memo(c) { return c; }
-      export const Fragment = Symbol.for("react.fragment");
-      export function createElement(type, props, ...children) {
-        const flat = children.length === 0 ? undefined : children.length === 1 ? children[0] : children;
-        return { $$type: "el", type, props: { ...(props || {}), ...(flat !== undefined ? { children: flat } : {}) } };
-      }
-      export default { useState, useRef, useCallback, useMemo, useEffect, memo, Fragment, createElement };
-    `,
-  ],
-  [
-    "react/jsx-runtime",
-    `
-      export const Fragment = Symbol.for("react.fragment");
-      export function jsx(type, props, key) {
-        return { $$type: "el", type, key, props: props || {} };
-      }
-      export const jsxs = jsx;
-    `,
-  ],
-  [
-    "react-native",
-    `
+installMobileTsxHooks({
+  namespace: "mob-mem-hitrate",
+  resolveOverride(specifier) {
+    if (specifier.endsWith("modules/pocket-native")) {
+      return { url: "virtual-mob-mem-hitrate:pocket-native", shortCircuit: true };
+    }
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "pocket-native": "export const PocketNative = null; export const PocketAnimatedImageView = null;",
+    "react-native": `
       import { createElement } from "react";
       const makeHost = (tag) => function Host(props) { return createElement(tag, props, props?.children); };
       export const View = makeHost("View");
@@ -162,41 +61,23 @@ const virtualModules = new Map<string, string>([
       export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s };
       export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
     `,
-  ],
-  [
-    "react-native-paper",
-    `
+    "react-native-paper": `
       import { createElement } from "react";
       export function Text(props) { return createElement("Text", props, props?.children); }
     `,
-  ],
-  [
-    "expo-router",
-    `
+    "expo-router": `
       import { createElement } from "react";
       export const router = { push() {}, replace() {}, back() {}, canGoBack() { return false; } };
       export const Stack = { Screen: (props) => createElement("StackScreen", props) };
       export function useFocusEffect() {}
     `,
-  ],
-  [
-    "@expo/vector-icons",
-    `
+    "@expo/vector-icons": `
       import { createElement } from "react";
       export function MaterialCommunityIcons(props) { return createElement("Icon", props); }
     `,
-  ],
-  [
-    "expo-haptics",
-    `export async function selectionAsync() {} export async function impactAsync() {}`,
-  ],
-  [
-    "react-native-reanimated",
-    `export const Easing = { bezier: () => (t) => t };`,
-  ],
-  [
-    "@react-native-async-storage/async-storage",
-    `
+    "expo-haptics": `export async function selectionAsync() {} export async function impactAsync() {}`,
+    "react-native-reanimated": `export const Easing = { bezier: () => (t) => t };`,
+    "@react-native-async-storage/async-storage": `
       const mem = new Map();
       export default {
         getItem: async (k) => mem.get(k) ?? null,
@@ -204,92 +85,35 @@ const virtualModules = new Map<string, string>([
         removeItem: async (k) => { mem.delete(k); },
       };
     `,
-  ],
-  [
-    "expo-secure-store",
-    `
+    "expo-secure-store": `
       export async function getItemAsync() { return "test-bearer-token"; }
       export async function setItemAsync() {}
       export async function deleteItemAsync() {}
     `,
-  ],
-  ["expo-constants", `export default { expoConfig: { version: "0.3.46" } };`],
-  [
-    "expo-crypto",
-    `
+    "expo-constants": `export default { expoConfig: { version: "0.3.46" } };`,
+    "expo-crypto": `
       export async function getRandomBytesAsync(n) { return new Uint8Array(n); }
       export async function digestStringAsync() { return "0".repeat(64); }
       export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };
     `,
-  ],
-  [
-    "expo",
-    `
+    expo: `
       export function requireOptionalNativeModule() { return null; }
       export function requireNativeView() { return null; }
     `,
-  ],
-  [
-    "zustand",
-    `
-      function createImpl(initializer) {
-        let state;
-        const listeners = new Set();
-        const getState = () => state;
-        const setState = (partial, replace) => {
-          const next = typeof partial === "function" ? partial(state) : partial;
-          if (next === state) return;
-          const prev = state;
-          state = replace ? next : Object.assign({}, state, next);
-          for (const l of listeners) l(state, prev);
-        };
-        const subscribe = (l) => { listeners.add(l); return () => listeners.delete(l); };
-        const api = { getState, setState, subscribe };
-        state = initializer(setState, getState, api);
-        const useStore = (selector) => (typeof selector === "function" ? selector(state) : state);
-        Object.assign(useStore, api);
-        return useStore;
-      }
-      export function create(initializer) {
-        return typeof initializer === "function" ? createImpl(initializer) : createImpl;
-      }
-    `,
-  ],
-  [
-    "zustand/middleware",
-    `
-      export function createJSONStorage(getStorage) {
-        return {
-          getItem: async (n) => { const r = await getStorage().getItem(n); return r ? JSON.parse(r) : null; },
-          setItem: async (n, v) => { await getStorage().setItem(n, JSON.stringify(v)); },
-          removeItem: async (n) => { await getStorage().removeItem(n); },
-        };
-      }
-      export function persist(initializer) { return (set, get, api) => initializer(set, get, api); }
-    `,
-  ],
-  [
-    "virtual-mob:ui",
-    `
+    "../../components/ui": `
       import { createElement } from "react";
       export function Card(props) { return createElement("Card", props, props?.children); }
       export function PageBackground(props) { return createElement("PageBackground", props, props?.children); }
       export function PocketToast(props) { return props?.visible ? createElement("PocketToast", props, props?.message) : null; }
     `,
-  ],
-  [
-    "virtual-mob:configParts",
-    `
+    "../../components/configParts": `
       import { createElement } from "react";
       export function ConfigSnackbar() { return null; }
       export function Field(props) { return createElement("Field", props, props?.children); }
       export function Input(props) { return createElement("Input", props); }
       export function LoadState(props) { return createElement("LoadState", props, props?.error || "loading"); }
     `,
-  ],
-  [
-    "virtual-mob:pocket",
-    `
+    "../../components/pocket": `
       import { createElement } from "react";
       export function PocketButton(props) { return createElement("PocketButton", props, props?.children); }
       export function PocketCheck(props) { return createElement("PocketCheck", props); }
@@ -301,65 +125,12 @@ const virtualModules = new Map<string, string>([
       export function PocketSheet(props) { return props?.visible ? createElement("PocketSheet", props, props?.children) : null; }
       export function PocketSpinner(props) { return createElement("PocketSpinner", props); }
     `,
-  ],
-  [
-    "virtual-mob:theme",
-    `
+    "../../theme/theme": `
       import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}";
       export function usePalette() {
         return makePalette(globalThis.__MOBILE_MEM_TEST_HOST__.isDark());
       }
     `,
-  ],
-]);
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@herdr-pocket/protocol") return { url: protoUrl, shortCircuit: true };
-    if (specifier.endsWith("modules/pocket-native")) return { url: "virtual-mob:pocket-native", shortCircuit: true };
-    if (specifier === "../../components/ui") return { url: "virtual-mob:ui", shortCircuit: true };
-    if (specifier === "../../components/configParts") return { url: "virtual-mob:configParts", shortCircuit: true };
-    if (specifier === "../../components/pocket") return { url: "virtual-mob:pocket", shortCircuit: true };
-    if (specifier === "../../theme/theme") return { url: "virtual-mob:theme", shortCircuit: true };
-    if (virtualModules.has(specifier)) return { url: `virtual-mob:${specifier}`, shortCircuit: true };
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !/\.[a-z0-9]+$/i.test(specifier) &&
-      context.parentURL
-    ) {
-      const base = new URL(specifier, context.parentURL);
-      for (const ext of [".ts", ".tsx"]) {
-        const cand = new URL(base.href + ext);
-        if (nodeFs.existsSync(cand.pathname)) return nextResolve(cand.href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "virtual-mob:pocket-native") {
-      return { format: "module", source: "export const PocketNative = null; export const PocketAnimatedImageView = null;", shortCircuit: true };
-    }
-    if (url.startsWith("virtual-mob:")) {
-      const key = virtualModules.has(url) ? url : url.slice("virtual-mob:".length);
-      return { format: "module", source: virtualModules.get(key)!, shortCircuit: true };
-    }
-    if (url.startsWith("file://") && !url.includes("/node_modules/")) {
-      const clean = url.split("?")[0]!.split("#")[0]!;
-      if (clean.endsWith(".tsx")) {
-        const fsPath = decodeURIComponent(new URL(clean).pathname);
-        const src = nodeFs.readFileSync(fsPath, "utf8");
-        const out = tsCompiler.transpileModule(src, {
-          fileName: fsPath,
-          compilerOptions: {
-            module: tsCompiler.ModuleKind.ESNext,
-            target: tsCompiler.ScriptTarget.ES2022,
-            jsx: tsCompiler.JsxEmit.ReactJSX,
-          },
-        });
-        return { format: "module", source: out.outputText, shortCircuit: true };
-      }
-    }
-    return nextLoad(url, context);
   },
 });
 
@@ -369,66 +140,8 @@ const configMod = await import("../src/lib/assistantConfig.ts");
 const storeMod = await import("../src/lib/store.ts");
 const { default: AssistantMemoriesScreen } = await import("../src/app/assistant-config/memories.tsx");
 
-void nodePath;
-
-interface RenderedNode {
-  tag: string;
-  props: Record<string, unknown>;
-  children: Array<RenderedNode | string>;
-}
-
-function expandElement(node: unknown): Array<RenderedNode | string> {
-  if (node === null || node === undefined || typeof node === "boolean") return [];
-  if (typeof node === "string" || typeof node === "number") return [String(node)];
-  if (Array.isArray(node)) return node.flatMap(expandElement);
-  if (typeof node === "object" && (node as { $$type?: string }).$$type === "el") {
-    const el = node as { type: unknown; props: Record<string, unknown> };
-    if (typeof el.type === "function") {
-      return expandElement((el.type as (p: Record<string, unknown>) => unknown)(el.props));
-    }
-    if (typeof el.type === "symbol") {
-      return expandElement(el.props.children);
-    }
-    return [
-      {
-        tag: String(el.type),
-        props: el.props,
-        children: expandElement(el.props.children),
-      },
-    ];
-  }
-  return [];
-}
-
-function collectText(nodes: readonly (RenderedNode | string)[]): string {
-  let out = "";
-  for (const n of nodes) {
-    if (typeof n === "string") out += n;
-    else out += collectText(n.children);
-  }
-  return out;
-}
-
-function findNodes(
-  nodes: readonly (RenderedNode | string)[],
-  pred: (n: RenderedNode) => boolean,
-): RenderedNode[] {
-  const out: RenderedNode[] = [];
-  const walk = (list: readonly (RenderedNode | string)[]) => {
-    for (const item of list) {
-      if (typeof item === "string") continue;
-      if (pred(item)) out.push(item);
-      walk(item.children);
-    }
-  };
-  walk(nodes);
-  return out;
-}
-
 function renderScreen(): RenderedNode[] {
-  hookHost.beginRender();
-  const root = AssistantMemoriesScreen();
-  return expandElement(root).filter((x): x is RenderedNode => typeof x !== "string");
+  return hookHost.render(AssistantMemoriesScreen);
 }
 
 const PBT_ROUNDS = 200;

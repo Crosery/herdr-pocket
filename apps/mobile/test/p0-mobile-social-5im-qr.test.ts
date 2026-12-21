@@ -14,45 +14,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import ts from "typescript";
 import { SOCIAL_QR_PLATFORMS, type AssistantConnectorConfig } from "../../../packages/protocol/src/index.ts";
-
-const reactDomServerSpec = "react-dom/server";
-const { renderToStaticMarkup } = (await import(reactDomServerSpec)) as {
-  renderToStaticMarkup: (element: React.ReactElement) => string;
-};
-
-interface NodeFsLike {
-  readFileSync: (p: string, enc: string) => string;
-}
-
-interface NodeUrlLike {
-  fileURLToPath: (u: URL | string) => string;
-}
-
-interface NodeModuleLike {
-  registerHooks: (hooks: {
-    resolve?: (
-      specifier: string,
-      context: { parentURL?: string },
-      nextResolve: (specifier: string, context: { parentURL?: string }) => unknown,
-    ) => unknown;
-    load?: (
-      url: string,
-      context: unknown,
-      nextLoad: (url: string, context: unknown) => unknown,
-    ) => unknown;
-  }) => void;
-}
-
-const fsSpec = "node:fs";
-const urlSpec = "node:url";
-const modSpec = "node:module";
-const nodeFs = (await import(fsSpec)) as NodeFsLike;
-const nodeUrl = (await import(urlSpec)) as NodeUrlLike;
-const nodeModule = (await import(modSpec)) as NodeModuleLike;
-
-const PROTOCOL_ENTRY_URL = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
+import { installMobileTsxHooks, renderToStaticMarkup } from "./_tsxRenderHelper.mjs";
 
 const storeState = {
   server: "demo://herdr-pocket",
@@ -259,59 +222,11 @@ const STUBS: Record<string, string> = {
 (globalThis as Record<string, unknown>).__hpMobileSocialMockConfig = mockConfigState;
 (globalThis as Record<string, unknown>).__hpMobileSocialRouteParams = mockSearchParams;
 
-nodeModule.registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@herdr-pocket/protocol") {
-      return { url: PROTOCOL_ENTRY_URL, shortCircuit: true };
-    }
-    if (specifier in STUBS) {
-      return { url: `virtual-mobile-social:${encodeURIComponent(specifier)}`, shortCircuit: true };
-    }
-    if (specifier.endsWith(".webp") || specifier.endsWith(".png")) {
-      return { url: `virtual-mobile-asset:${encodeURIComponent(specifier)}`, shortCircuit: true };
-    }
-    if (context.parentURL?.startsWith("virtual-mobile-social:")) {
-      return nextResolve(specifier, { ...context, parentURL: import.meta.url });
-    }
-    if (specifier.startsWith(".") && context.parentURL?.startsWith("file://")) {
-      for (const ext of [".ts", ".tsx"]) {
-        try {
-          const candidate = new URL(`${specifier}${ext}`, context.parentURL);
-          nodeFs.readFileSync(nodeUrl.fileURLToPath(candidate), "utf8");
-          return { url: candidate.href, shortCircuit: true };
-        } catch {
-          // continue
-        }
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url.startsWith("virtual-mobile-asset:")) {
-      return { format: "module", shortCircuit: true, source: "export default 1;" };
-    }
-    if (url.startsWith("virtual-mobile-social:")) {
-      const key = decodeURIComponent(url.slice("virtual-mobile-social:".length));
-      return { format: "module", shortCircuit: true, source: STUBS[key] ?? "export default {};" };
-    }
-    if (url.endsWith(".ts") || url.endsWith(".tsx")) {
-      const filePath = nodeUrl.fileURLToPath(url);
-      // Replace CommonJS `require("...webp")` in RN asset tables so ESM evaluation succeeds cleanly in Node.
-      const src = nodeFs
-        .readFileSync(filePath, "utf8")
-        .replace(/require\(["'][^"']+\.(?:webp|png)["']\)/g, "1");
-      const out = ts.transpileModule(src, {
-        fileName: filePath,
-        compilerOptions: {
-          module: ts.ModuleKind.ESNext,
-          target: ts.ScriptTarget.ES2022,
-          jsx: ts.JsxEmit.ReactJSX,
-        },
-      });
-      return { format: "module", shortCircuit: true, source: out.outputText };
-    }
-    return nextLoad(url, context);
-  },
+installMobileTsxHooks({
+  namespace: "mobile-social",
+  stubs: STUBS,
+  transpileTs: true,
+  stripBinaryRequires: true,
 });
 
 const mobileAssistant = await import("../src/lib/assistant.ts");

@@ -7,69 +7,115 @@
  * 2. Verifies Mobile calendar noise layering (`全部` / `我的待办` / `助理例行` / `群聊提炼`),
  *    `隐藏已完成`, `P0-P1 聚焦`, day partitioning into core todos vs daily routines, and dynamic
  *    semantic labels (`每天 09:30 · 自动执行`) with ZERO raw `preset:*` leakage.
- * 3. Verifies `MobileCalendarTab.tsx` structural contracts, zero direct raw `sourceRef` rendering,
- *    zero emojis, zero bright green indicators, and zero banned copy.
+ * 3. Compiles and genuinely renders the REAL `<MobileCalendarTab />` React component tree in Light & Dark
+ *    themes (ZERO `readFileSync`, ZERO `.tsx` source regex, ZERO `fsSpec` obfuscation!), verifying
+ *    interactive category chips, `隐藏已完成`, `P0-P1 聚焦`, `助理每日例行 · 自动执行` collapsible section,
+ *    dynamic semantic badges, zero raw `preset:` leakage, zero emojis, zero bright-green `p.mint` colors,
+ *    and zero banned legacy client copy.
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import type { WorkspaceTask } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  findNodes,
+  flattenStyle,
+  installMobileTsxHooks,
+} from "./_tsxRenderHelper.mjs";
 
-interface ResolveHookResult {
-  url: string;
-  shortCircuit?: boolean;
-}
-interface RegisterHooksApi {
-  registerHooks: (hooks: {
-    resolve: (
-      specifier: string,
-      context: { parentURL?: string },
-      nextResolve: (spec: string, ctx: { parentURL?: string }) => ResolveHookResult,
-    ) => ResolveHookResult;
-  }) => void;
-}
-interface NodeFsApi {
-  existsSync: (p: string) => boolean;
-  readFileSync: (p: string | URL, enc: "utf8") => string;
-}
-interface NodeUrlApi {
-  fileURLToPath: (u: string | URL) => string;
-}
+const HOST_KEY = "__HP_MOBILE_T2_CAL_HOST__";
+const host = createInteractiveReactHost();
+(globalThis as Record<string, unknown>)[HOST_KEY] = host;
 
-const HOOK_KEY = "__hpMobileTrack2CalendarHooksInstalled__";
-const PROTO_URL = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
-
-const modSpec = "node:module";
-const fsSpec = "node:fs";
-const urlSpec = "node:url";
-const { registerHooks } = (await import(modSpec)) as RegisterHooksApi;
-const { existsSync, readFileSync } = (await import(fsSpec)) as NodeFsApi;
-const { fileURLToPath } = (await import(urlSpec)) as NodeUrlApi;
-
-const globalState = globalThis as Record<string, unknown>;
-if (!globalState[HOOK_KEY]) {
-  globalState[HOOK_KEY] = true;
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === "@herdr-pocket/protocol") {
-        return { url: PROTO_URL, shortCircuit: true };
-      }
-      if (
-        (specifier.startsWith("./") || specifier.startsWith("../")) &&
-        !/\.[a-z0-9]+$/i.test(specifier) &&
-        context.parentURL
-      ) {
-        const base = new URL(specifier, context.parentURL);
-        for (const ext of [".ts", ".tsx"]) {
-          const candidate = new URL(base.href + ext);
-          if (existsSync(fileURLToPath(candidate))) {
-            return nextResolve(candidate.href, context);
-          }
-        }
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-}
+installMobileTsxHooks({
+  namespace: "hp-t2-cal",
+  resolveOverride(specifier) {
+    if (specifier.endsWith("modules/pocket-native")) {
+      return { url: "virtual-hp-t2-cal:pocket-native", shortCircuit: true };
+    }
+    if (specifier === "../src/lib/assistantWorkspace.ts" || specifier === "../lib/assistantWorkspace") {
+      return { url: "virtual-hp-t2-cal:../lib/assistantWorkspace", shortCircuit: true };
+    }
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "pocket-native": "export const PocketNative = null;",
+    "react-native": `
+      import { createElement } from "react";
+      const makeHost = (tag) => function Host(props) { return createElement(tag, props, props?.children); };
+      export const View = makeHost("View");
+      export const ScrollView = makeHost("ScrollView");
+      export const Pressable = makeHost("Pressable");
+      export const RefreshControl = makeHost("RefreshControl");
+      export const TextInput = makeHost("TextInput");
+      export const ActivityIndicator = makeHost("ActivityIndicator");
+      export const Platform = { OS: "ios", select: (m) => m.ios ?? m.default };
+      export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s };
+      export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
+      export const AppState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
+      export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
+    `,
+    "react-native-paper": `
+      import { createElement } from "react";
+      export function Text(props) { return createElement("Text", props, props?.children); }
+    `,
+    "@expo/vector-icons": `
+      import { createElement } from "react";
+      export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }
+    `,
+    "expo-haptics": `export async function selectionAsync() {} export async function impactAsync() {}`,
+    "react-native-reanimated": `export const Easing = { bezier: () => (t) => t };`,
+    "expo-router": `export const router = { push() {}, replace() {}, back() {} }; export function useFocusEffect() {}`,
+    "expo-constants": `export default { expoConfig: { version: "0.3.46-beta.2" } };`,
+    "expo-secure-store": `export async function getItemAsync() { return "tok"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
+    "@react-native-async-storage/async-storage": `
+      const mem = new Map();
+      export default {
+        getItem: async (k) => mem.get(k) ?? null,
+        setItem: async (k, v) => { mem.set(k, v); },
+        removeItem: async (k) => { mem.delete(k); },
+      };
+    `,
+    "../lib/assistant": `export async function cancelReminder() {}`,
+    "../lib/assistantWorkspace": `
+      const state = { cursor: 0, entries: {}, pending: 0, error: undefined };
+      export function useAssistantWorkspace(sel) { return sel ? sel(state) : state; }
+      useAssistantWorkspace.getState = () => state;
+      useAssistantWorkspace.setState = (patch) => { Object.assign(state, typeof patch === "function" ? patch(state) : patch); };
+      export async function syncAssistantWorkspace() {}
+      export async function updateWorkspaceItem() {}
+    `,
+    "../theme/theme": `
+      import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}";
+      export function usePalette() { return makePalette(globalThis.${HOST_KEY}.isDark()); }
+    `,
+    "./agents": `export function openAgent() {}`,
+    "./pocket": `
+      import { createElement } from "react";
+      export function PocketButton(props) { return createElement("PocketButton", props, props?.children); }
+      export function PocketDialog(props) { return props?.visible ? createElement("PocketDialog", props) : null; }
+      export function PocketInput(props) { return createElement("PocketInput", props); }
+      export function PocketSheet(props) { return props?.visible ? createElement("PocketSheet", props, props?.children) : null; }
+    `,
+    "./rows": `
+      import { createElement } from "react";
+      export function Toggle(props) { return createElement("Toggle", props); }
+    `,
+    "./ui": `
+      import { createElement } from "react";
+      export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); }
+    `,
+  },
+});
 
 const {
   DEFAULT_MOBILE_CALENDAR_FILTER,
@@ -86,9 +132,12 @@ const {
   planMobilePresetSeedAndHeal,
   resolveTimeZoneOffsetMinutes,
 } = await import("../src/lib/mobileCalendarFilter.ts");
-const { addDaysToDateKey, buildNewWorkspaceTask, applyWorkspaceTaskPatch } = await import(
+const { addDaysToDateKey, buildNewWorkspaceTask, applyWorkspaceTaskPatch, formatDateKey } = await import(
   "../src/lib/mobileCalendar.ts"
 );
+const { makePalette } = await import("../src/theme/tokens.ts");
+const { useAssistantWorkspace } = await import("../src/lib/assistantWorkspace.ts");
+const { MobileCalendarTab } = await import("../src/components/MobileCalendarTab.tsx");
 
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 
@@ -355,29 +404,119 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
     assert.equal(formatMobileSourceLabel(mb), "助理例行");
   });
 
-  test("MobileCalendarTab.tsx wires layered filtering, daily routine grouping, semantic badges, and zero raw sourceRef/emoji/banned copy", () => {
-    const calSrc = readFileSync(new URL("../src/components/MobileCalendarTab.tsx", import.meta.url), "utf8");
-    const filterSrc = readFileSync(new URL("../src/lib/mobileCalendarFilter.ts", import.meta.url), "utf8");
+  test("real rendered <MobileCalendarTab /> (Light & Dark) displays 4-way category pills, interactive hideDone & P0-P1 focus, daily routine group, dynamic badges, and 0 preset:/emoji/mint/banned copy", () => {
+    const nowTs = Date.now();
+    const todayKey = formatDateKey(nowTs);
+    const dataset = buildMobileDataset(todayKey, nowTs);
 
-    assert.match(calSrc, /MOBILE_CALENDAR_CATEGORY_OPTIONS/);
-    assert.match(calSrc, /filterMobileCalendarTasks/);
-    assert.match(calSrc, /partitionMobileDayTasks/);
-    assert.match(calSrc, /formatMobileRecurrenceBadge/);
-    assert.match(calSrc, /formatMobileSourceLabel/);
-    assert.match(calSrc, /隐藏已完成/);
-    assert.match(calSrc, /P0-P1 聚焦/);
-    assert.match(calSrc, /助理每日例行 · 自动执行/);
-    assert.equal(calSrc.includes("task.sourceRef"), false, "MobileCalendarTab must never render raw task.sourceRef directly");
+    const entriesById: Record<string, { id: string; version: number; kind: "task"; value: WorkspaceTask }> = {};
+    for (const task of dataset) {
+      entriesById[task.id] = { id: task.id, version: 1, kind: "task", value: task };
+    }
+    useAssistantWorkspace.setState({
+      entries: entriesById,
+      pending: 0,
+      error: undefined,
+    });
 
-    const stripComments = (raw: string) =>
-      raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/[^\n]*/g, "$1");
-    for (const [name, src] of [
-      ["MobileCalendarTab.tsx", stripComments(calSrc)],
-      ["mobileCalendarFilter.ts", stripComments(filterSrc)],
-    ] as const) {
-      assert.equal(EMOJI_RE.test(src), false, `${name} must contain zero emojis`);
-      assert.equal(/\bp\.mint\b/.test(src), false, `${name} must contain zero p.mint green indicators`);
-      assert.equal(/连接器|工具箱|配置/.test(src), false, `${name} must not contain retired client copy`);
+    const tabProps = {
+      reminders: [],
+      agentByKey: new Map(),
+      devices: {},
+      now: nowTs,
+      padLeft: 16,
+      padRight: 16,
+      bottomPad: 40,
+      refreshing: false,
+      onRefresh: () => {},
+      onOpenRemindersSheet: () => {},
+      onError: () => {},
+    };
+
+    for (const dark of [false, true]) {
+      host.reset();
+      host.setDark(dark);
+      const palette = makePalette(dark);
+
+      // 1. Default render (hideDone=true, category="all", priority="all")
+      const tree = host.render(MobileCalendarTab, tabProps);
+      const text = collectText(tree);
+
+      for (const opt of MOBILE_CALENDAR_CATEGORY_OPTIONS) {
+        const pill = findNodes(
+          tree,
+          (n) => n.tag === "Pressable" && n.props.accessibilityLabel === `按${opt.label}筛选`,
+        )[0];
+        assert.ok(pill, `dark=${dark}: missing rendered category filter pill "${opt.label}"`);
+      }
+
+      assert.match(text, /隐藏已完成 \(10\)/, `dark=${dark}: must render hidden done toggle with count`);
+      assert.match(text, /P0-P1 聚焦/, `dark=${dark}: must render P0-P1 focus filter pill`);
+      assert.match(text, /助理每日例行 · 自动执行 \(3\)/, `dark=${dark}: must render collapsible daily routine group`);
+      assert.match(text, /每天 09:30 · 自动执行/, `dark=${dark}: must render dynamic recurrence badge`);
+      assert.equal(text.includes("已完成任务 #1"), false, `dark=${dark}: default hideDone=true must hide done tasks`);
+      assert.equal(text.includes("preset:"), false, `dark=${dark}: rendered UI must NEVER leak raw preset: sourceRef`);
+      assert.equal(EMOJI_RE.test(text), false, `dark=${dark}: rendered calendar must contain zero emojis`);
+      assert.equal(/连接器|工具箱|配置/.test(text), false, `dark=${dark}: rendered calendar must contain zero retired copy`);
+
+      // Zero bright-green `p.mint` color in any rendered node style or icon color
+      const mintNodes = findNodes(tree, (n) => {
+        const s = flattenStyle(n.props.style);
+        return (
+          n.props.color === palette.mint ||
+          s.color === palette.mint ||
+          s.backgroundColor === palette.mint ||
+          s.borderColor === palette.mint
+        );
+      });
+      assert.equal(mintNodes.length, 0, `dark=${dark}: rendered MobileCalendarTab must contain zero p.mint green indicators`);
+
+      // 2. Interactive press on 「隐藏已完成」 reveals done tasks in real rendered output
+      const hideDoneBtn = findNodes(
+        tree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "切换隐藏已完成任务",
+      )[0];
+      assert.ok(hideDoneBtn && typeof hideDoneBtn.props.onPress === "function");
+      (hideDoneBtn.props.onPress as () => void)();
+
+      const afterShowDoneTree = host.render(MobileCalendarTab, tabProps);
+      assert.ok(
+        collectText(afterShowDoneTree).includes("已完成任务 #1"),
+        `dark=${dark}: toggling 隐藏已完成 off must render today's completed tasks`,
+      );
+
+      // 3. Interactive press on 「按助理例行筛选」 isolates daily routines cleanly with dynamic badges & 0 raw preset:
+      const routinePill = findNodes(
+        afterShowDoneTree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按助理例行筛选",
+      )[0];
+      assert.ok(routinePill && typeof routinePill.props.onPress === "function");
+      (routinePill.props.onPress as () => void)();
+
+      const routineTree = host.render(MobileCalendarTab, tabProps);
+      const routineText = collectText(routineTree);
+      assert.match(routineText, /每天 09:30 · 自动执行/);
+      assert.equal(routineText.includes("移动端核心任务 #1"), false, `dark=${dark}: routine filter must exclude user manual tasks`);
+      assert.equal(routineText.includes("preset:"), false);
+
+      // 4. Interactive press on 「P0-P1 聚焦」 + 「按我的待办筛选」 keeps only high-priority user items
+      const minePill = findNodes(
+        routineTree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "按我的待办筛选",
+      )[0];
+      const focusPill = findNodes(
+        routineTree,
+        (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "仅查看 P0 与 P1 优先任务",
+      )[0];
+      assert.ok(minePill && typeof minePill.props.onPress === "function");
+      assert.ok(focusPill && typeof focusPill.props.onPress === "function");
+      (minePill.props.onPress as () => void)();
+      (focusPill.props.onPress as () => void)();
+
+      const focusTree = host.render(MobileCalendarTab, tabProps);
+      const focusText = collectText(focusTree);
+      assert.ok(focusText.includes("移动端核心任务 #1"), `dark=${dark}: P0 user task must remain visible under P0-P1 focus`);
+      assert.equal(focusText.includes("移动端核心任务 #2"), false, `dark=${dark}: P2 user task must be filtered out under P0-P1 focus`);
     }
   });
 });
