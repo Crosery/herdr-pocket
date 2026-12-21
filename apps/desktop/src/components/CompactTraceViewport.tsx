@@ -66,11 +66,15 @@ const compactTraceCssReady: Promise<unknown> | null =
   typeof document !== "undefined" ? import("../styles/compact-trace.css").catch(() => {}) : null;
 
 const TRACE_IO_PREVIEW_LIMIT = 3600;
+/** Cap raw JSON payload string length before pretty-printing on click to prevent 80-100ms main-thread jank. */
+const TRACE_RAW_JSON_FORMAT_MAX_CHARS = TRACE_IO_PREVIEW_LIMIT * 2;
 
 /**
  * Non-destructive dual-layer shimmer text: base glyphs always paint at 100% concrete
  * foreground color (never transparent / never background-clip: text), while an
  * aria-hidden mask-image overlay sweeps a crisp highlight across the text.
+ * The highlight overlay renders via CSS `::before { content: attr(data-text) }` so
+ * DOM `textContent` / `innerText` / screen-readers / click telemetry NEVER see duplicate text.
  * Under pause, blur, hidden, or prefers-reduced-motion, the overlay hides via display:none.
  */
 export const TraceShimmerText = memo(function TraceShimmerText({
@@ -99,8 +103,8 @@ export const TraceShimmerText = memo(function TraceShimmerText({
     >
       <span className="ctv-shimmer-base">{children}</span>
       <span className="ctv-shimmer-decor" aria-hidden="true">
-        <span className="ctv-shimmer-sweep">
-          <span className="ctv-shimmer-hi">{children}</span>
+        <span className="ctv-shimmer-sweep" aria-hidden="true">
+          <span className="ctv-shimmer-hi" aria-hidden="true" data-text={children} />
         </span>
       </span>
     </span>
@@ -251,6 +255,14 @@ export const CompactTraceStyleControl = memo(function CompactTraceStyleControl({
   );
 });
 
+function formatTraceIoFast(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw === "string" && raw.length > TRACE_RAW_JSON_FORMAT_MAX_CHARS) {
+    return truncateTraceIo(raw);
+  }
+  return truncateTraceIo(prettyMaybeJson(raw));
+}
+
 function InlineToolDetail({
   step,
   onOpenFile,
@@ -265,8 +277,8 @@ function InlineToolDetail({
     return null;
   }, [step.input]);
   const diffLines = useMemo(() => extractInlineEditDiff(step), [step]);
-  const formattedInput = useMemo(() => prettyMaybeJson(step.input), [step.input]);
-  const formattedOutput = useMemo(() => (step.result ? prettyMaybeJson(step.result.output) : ""), [step.result]);
+  const formattedInput = useMemo(() => formatTraceIoFast(step.input), [step.input]);
+  const formattedOutput = useMemo(() => (step.result ? formatTraceIoFast(step.result.output) : ""), [step.result]);
   // Avoid repeating identical strings across IN and OUT when host/relay detail mirrors output
   const showInput = Boolean(formattedInput && formattedInput !== formattedOutput);
   const showOutput = Boolean(formattedOutput);
@@ -299,7 +311,7 @@ function InlineToolDetail({
           {showInput ? (
             <div className="ctv-ds-io-section">
               <span className="ctv-ds-io-label">IN</span>
-              <pre className="ctv-ds-io-text">{truncateTraceIo(formattedInput)}</pre>
+              <pre className="ctv-ds-io-text">{formattedInput}</pre>
             </div>
           ) : null}
           {showInput && (showOutput || step.running) ? <div className="ctv-ds-io-divider" /> : null}
@@ -307,7 +319,7 @@ function InlineToolDetail({
             <div className="ctv-ds-io-section">
               <span className="ctv-ds-io-label">OUT</span>
               <pre className={`ctv-ds-io-text${step.isError ? " is-error" : ""}`}>
-                {truncateTraceIo(formattedOutput)}
+                {formattedOutput}
               </pre>
             </div>
           ) : step.running ? (
@@ -422,14 +434,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   }, [groupActive, mode, row.defaultOpen, row.hasFollowingAssistant]);
 
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleEntry = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
 
   const [singleDetailOpen, setSingleDetailOpen] = useState<boolean>(() =>
     Boolean(!groupActive && row.defaultOpen && !row.hasFollowingAssistant),
@@ -447,21 +451,38 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
 
   // Smart auto-follow scroll + soft top/bottom fade masks for the fixed-height compact viewport.
   // Combines inline maxHeight (frame-0 clamp), dynamic CSS-ready settle, and ResizeObserver so
-  // cold-open / slow CSS / resize ALWAYS snaps to bottom unless the user scrolled up.
+  // cold-open / slow CSS / resize ALWAYS snaps to bottom unless the user scrolled up or expanded a step.
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const userPausedRef = useRef(false);
   const programmaticScrollRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
   const [pausedUp, setPausedUp] = useState(false);
   const [fadeMask, setFadeMask] = useState<"none" | "top" | "bottom" | "both">("none");
+
+  const toggleEntry = useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+        // Pause auto-follow when the user expands a step during streaming so incoming tokens
+        // never yank the expanded detail out of view.
+        userPausedRef.current = true;
+        setPausedUp(true);
+      }
+      return next;
+    });
+  }, []);
 
   const syncScrollMasks = useCallback((fromUserScroll = false) => {
     const el = viewportRef.current;
     if (!el) return;
     const overflow = el.scrollHeight - el.clientHeight > 6;
     if (!overflow) {
-      setFadeMask("none");
+      setFadeMask((prev) => (prev === "none" ? prev : "none"));
       userPausedRef.current = false;
-      setPausedUp(false);
+      setPausedUp((prev) => (prev ? false : prev));
       return;
     }
     const atTop = el.scrollTop <= 4;
@@ -472,14 +493,13 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     });
     if (fromUserScroll && !programmaticScrollRef.current) {
       userPausedRef.current = !atBottom;
-    } else if (atBottom) {
+    } else if (atBottom && !userPausedRef.current) {
       userPausedRef.current = false;
     }
-    setPausedUp(userPausedRef.current);
-    if (!atTop && !atBottom) setFadeMask("both");
-    else if (!atTop) setFadeMask("top");
-    else if (!atBottom) setFadeMask("bottom");
-    else setFadeMask("none");
+    const nextPaused = userPausedRef.current;
+    setPausedUp((prev) => (prev === nextPaused ? prev : nextPaused));
+    const nextFade = !atTop && !atBottom ? "both" : !atTop ? "top" : !atBottom ? "bottom" : "none";
+    setFadeMask((prev) => (prev === nextFade ? prev : nextFade));
   }, []);
 
   const snapToBottomIfFollowing = useCallback(() => {
@@ -502,6 +522,27 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     syncScrollMasks(false);
   }, [syncScrollMasks]);
 
+  const scheduleSnapToBottom = useCallback(() => {
+    if (typeof requestAnimationFrame !== "function") {
+      snapToBottomIfFollowing();
+      return;
+    }
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      snapToBottomIfFollowing();
+    });
+  }, [snapToBottomIfFollowing]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
   const handleViewportScroll = useCallback(() => {
     syncScrollMasks(true);
   }, [syncScrollMasks]);
@@ -516,24 +557,15 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   useIsomorphicLayoutEffect(() => {
     if (mode !== "deepseek" || !open) return;
     snapToBottomIfFollowing();
-    if (typeof requestAnimationFrame !== "function") return;
-    const rafId = requestAnimationFrame(() => {
-      snapToBottomIfFollowing();
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [lastEntryFingerprint, mode, open, snapToBottomIfFollowing]);
+    scheduleSnapToBottom();
+  }, [lastEntryFingerprint, mode, open, scheduleSnapToBottom, snapToBottomIfFollowing]);
 
   useEffect(() => {
     if (mode !== "deepseek" || !open) return;
     let alive = true;
     const settleAfterCss = () => {
       if (!alive) return;
-      snapToBottomIfFollowing();
-      if (typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(() => {
-          if (alive) snapToBottomIfFollowing();
-        });
-      }
+      scheduleSnapToBottom();
     };
     void compactTraceCssReady?.then(settleAfterCss);
     if (typeof document !== "undefined" && document.fonts?.ready) {
@@ -546,14 +578,14 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       };
     }
     const ro = new ResizeObserver(() => {
-      if (alive) snapToBottomIfFollowing();
+      if (alive) scheduleSnapToBottom();
     });
     ro.observe(vp);
     return () => {
       alive = false;
       ro.disconnect();
     };
-  }, [mode, open, snapToBottomIfFollowing]);
+  }, [mode, open, scheduleSnapToBottom]);
 
   const jumpToBottom = useCallback(() => {
     const el = viewportRef.current;
@@ -755,6 +787,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     const singleRawEntry = entryById.get(singleItem.id);
     const singleSummary = singleItem.summary.trim();
     const singleHasBody = Boolean(singleRawEntry && singleRawEntry.kind === "thinking" && singleRawEntry.text.trim());
+    const singleExpandable = Boolean(singleHasBody || singleSummary || groupActive);
     const singleDurationLabel = groupActive
       ? formatCompactDuration(Math.max(1, elapsedSec))
       : settledSeconds >= 1
@@ -774,11 +807,12 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             type="button"
             className={`ctv-ds-head-btn is-thinking-head is-single-thinking-row${!groupActive ? " is-settled-trigger" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
             data-testid="compact-trace-deepseek-header"
-            aria-expanded={singleHasBody ? singleDetailOpen : undefined}
-            disabled={!singleHasBody}
+            aria-expanded={singleExpandable ? singleDetailOpen : undefined}
+            disabled={!singleExpandable}
             onClick={() => {
-              if (!singleHasBody) return;
+              if (!singleExpandable) return;
               singleUserToggledRef.current = true;
+              userToggledRef.current = true;
               setSingleDetailOpen((v) => !v);
             }}
           >
@@ -805,7 +839,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               {singleDurationLabel}
             </span>
             {groupActive ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
-            {singleHasBody ? (
+            {singleExpandable ? (
               <ChevronRight
                 size={13}
                 className={`ctv-ds-head-chev is-trailing${singleDetailOpen ? " is-open" : ""}`}
@@ -814,17 +848,23 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             ) : null}
           </button>
         </div>
-        {singleDetailOpen && singleHasBody && singleRawEntry ? (
+        {singleDetailOpen && singleExpandable ? (
           <div
             className="ctv-ds-single-thought"
             data-testid="compact-trace-deepseek-viewport"
             style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
           >
-            <InlineEntryDetail
-              entry={singleRawEntry}
-              onOpenFile={onOpenFile}
-              renderThinkingBody={renderThinkingBody}
-            />
+            {singleHasBody && singleRawEntry ? (
+              <InlineEntryDetail
+                entry={singleRawEntry}
+                onOpenFile={onOpenFile}
+                renderThinkingBody={renderThinkingBody}
+              />
+            ) : (
+              <div className="ctv-ds-detail is-thinking" data-testid="compact-trace-expanded-detail">
+                <div className="ctv-ds-thinking-body">{singleSummary || "正在持续推理中…"}</div>
+              </div>
+            )}
           </div>
         ) : null}
         {renderExtras}

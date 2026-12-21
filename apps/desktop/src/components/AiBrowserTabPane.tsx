@@ -140,6 +140,8 @@ import {
 } from "../lib/browserPreviewGuard";
 import {
   portalStore,
+  selectPortalFrame,
+  selectPortalItem,
   subscribeHostPortals,
   subscribePortalFrameDirect,
   subscribePortalFrames,
@@ -610,13 +612,14 @@ export function AiBrowserTabPane({
   const localHostId = useLocalHostDeviceId();
   const resolvedPortalId = portalId || `ptl-aib-${spaceId}`;
   // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
-  const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
+  const portalItem = portalStore.use((s) => selectPortalItem(s, hostId, resolvedPortalId));
   const livePageLabel = portalItem?.aiBrowserPageLabel;
   const livePageLabelRef = useRef(livePageLabel);
   livePageLabelRef.current = livePageLabel;
   const isDirectLink = liveStore.use((s) => Boolean(s.direct[hostId]));
   const directLinkKind = liveStore.use((s) => s.directMeta[hostId]?.linkKind ?? null);
-  const isLocalHost = Boolean((localHostId && hostId === localHostId) || directLinkKind === "local");
+  const isStrictLocalHost = Boolean(localHostId && hostId === localHostId);
+  const isLocalHost = Boolean(isStrictLocalHost || directLinkKind === "local");
   const isRemoteHost = Boolean(localHostId && hostId !== localHostId && directLinkKind !== "local");
   const overlays = overlayStore.use((s) => s.open);
   const statusSeqRef = useRef(0);
@@ -1744,7 +1747,7 @@ export function AiBrowserTabPane({
       }
     }
 
-    const frame = stableFrameRef.current ?? portalStore.get().framesById[resolvedPortalId];
+    const frame = stableFrameRef.current ?? selectPortalFrame(portalStore.get(), hostId, resolvedPortalId);
     if (frame) {
       const mime = frame.mime || "image/jpeg";
       if (frame.data) {
@@ -3255,15 +3258,18 @@ export function AiBrowserTabPane({
   const showMultiTabs = pages.length >= 1;
 
   // Auto-hydrate local AI/CEF browser spaces on mount while strictly skipping remote hosts
+  // (strictly requires `localHostId === hostId` so LAN peers never receive automatic cookie dumps)
   // and isolating ephemeral CEF contexts via `spaceId`.
   useEffect(() => {
-    if (!isLocalHost || !native.cookieImportSupported() || isBlankEphemeralSpace(spaceId)) return;
+    if (!isStrictLocalHost || !native.cookieImportSupported() || isBlankEphemeralSpace(spaceId)) return;
     if (cefTab) {
       const ephemeral = Boolean(cefTab.ephemeral || isEphemeralProfile);
       void autoCookieSync.syncTarget({
         target: "cef",
         ...(ephemeral ? { spaceId } : {}),
-        isLocalHost,
+        isLocalHost: isStrictLocalHost,
+        localHostId,
+        targetHostId: hostId,
         trigger: "space-open",
         reloadPanels: false,
       });
@@ -3272,11 +3278,13 @@ export function AiBrowserTabPane({
     void autoCookieSync.syncTarget({
       target: "cdp",
       spaceId,
-      isLocalHost,
+      isLocalHost: isStrictLocalHost,
+      localHostId,
+      targetHostId: hostId,
       trigger: "space-open",
       reloadPanels: false,
     });
-  }, [cefTab, isEphemeralProfile, isLocalHost, spaceId]);
+  }, [cefTab, hostId, isEphemeralProfile, isStrictLocalHost, localHostId, spaceId]);
 
   const handleOpenDevTools = useCallback(async () => {
     const currentCef = cefTabRef.current;

@@ -25,6 +25,9 @@ import type {
 import { stateDir } from "@herdr-pocket/update";
 import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 import {
+  CDP_EVAL_AUXILIARY_TIMEOUT_MS,
+  CDP_EVAL_DEFAULT_TIMEOUT_MS,
+  CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS,
   CdpBrowserPool,
   CdpSession,
   clampMaxBodyBytes,
@@ -94,6 +97,8 @@ const MAX_BATCH_STEP_REPEAT = 16;
 const MAX_BATCH_EXPANDED_ACTIONS = 64;
 /** Maximum delay between repeated sub-step iterations inside `op: "batch"` (milliseconds). */
 const MAX_BATCH_REPEAT_INTERVAL_MS = 5_000;
+/** Total wall-clock budget for one `op: "batch"` call so heavy SPAs cannot stall a batch for 45s+. */
+export const BATCH_TOTAL_TIME_BUDGET_MS = 25_000;
 /** Default wait timeout when neither `durationMs`, `ms`, nor `timeoutMs` is supplied (milliseconds). */
 const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
 /** Lower and upper bounds for `op: "wait"` durations and timeouts (milliseconds). */
@@ -3347,7 +3352,34 @@ export class AiBrowserEngine {
     const seq = ++curPg.snapshotSeq;
     const generation = curPg.documentGeneration;
     curPg.snapshotId = undefined;
-    const res = await curSess.evalJson<SnapshotEvalResult>(`(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`);
+    let res: SnapshotEvalResult;
+    let degradedFallback = false;
+    try {
+      res = await curSess.evalJson<SnapshotEvalResult>(
+        `(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`,
+        CDP_EVAL_DEFAULT_TIMEOUT_MS,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        /超时|timeout|CDP_CONCURRENCY_TIMEOUT/i.test(msg) &&
+        typeof curSess.captureLightweightDomFallback === "function"
+      ) {
+        const fb = await curSess.captureLightweightDomFallback(CDP_LIGHTWEIGHT_FALLBACK_TIMEOUT_MS);
+        res = {
+          url: fb.url,
+          title: fb.title,
+          text: fb.text,
+          lines: fb.lines,
+          authGate: null,
+          viewportW: curSess.viewportW,
+          viewportH: curSess.viewportH,
+        };
+        degradedFallback = true;
+      } else {
+        throw err;
+      }
+    }
     if (
       curPg.snapshotSeq !== seq ||
       curPg.documentGeneration !== generation ||
@@ -3382,6 +3414,7 @@ export class AiBrowserEngine {
       snapshotId: sid,
       snapshot: diffText.length <= maxChars ? diffText : res.text,
       ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
+      ...(degradedFallback ? { note: "页面主线程繁忙，已降级为轻量无障碍/DOM 摘要；如需视觉确认请使用 screenshot" } : {}),
       ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
     };
   }
@@ -3558,8 +3591,24 @@ export class AiBrowserEngine {
       let ranMutatingStep = false;
       let batchEndedCleanly = false;
 
+      const batchStartedAt = Date.now();
+      const batchBudgetMs =
+        typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+          ? Math.max(1_000, Math.min(BATCH_TOTAL_TIME_BUDGET_MS, Math.round(params.timeoutMs)))
+          : BATCH_TOTAL_TIME_BUDGET_MS;
+
       try {
         for (let i = 0; i < expandedSteps.length; i += 1) {
+          if (i > 0 && Date.now() - batchStartedAt >= batchBudgetMs) {
+            batchResults.push({
+              index: i,
+              op: String(expandedSteps[i]?.step?.op ?? "unknown"),
+              ok: false,
+              code: "BATCH_TIME_BUDGET_EXCEEDED",
+              note: `批量操作耗时超过总预算（${batchBudgetMs}ms），已提前中止后续 ${expandedSteps.length - i} 步以避免页面长时间挂起`,
+            });
+            break;
+          }
           const { step, delayBeforeMs } = expandedSteps[i]!;
           if (delayBeforeMs > 0) {
             await delay(delayBeforeMs);
@@ -3680,7 +3729,7 @@ export class AiBrowserEngine {
           if (endSess) touchedSessions.add(endSess);
           if (endPg && endSess && typeof endSess.evalJson === "function") {
             const endGateReason = await endSess
-              .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
+              .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
               .catch(() => null);
             if (typeof endGateReason === "string" && endGateReason.trim()) {
               const prevOwnership = endSp.ownership;
@@ -4740,9 +4789,17 @@ export class AiBrowserEngine {
           throw makeEngineError("forbidden", "仅用户操作允许导入浏览器登录态 Cookie");
         }
         const rawCookies = Array.isArray(params.cookies) ? params.cookies : [];
-        let setRes: number | { applied: number; rejected: number; domains?: number };
+        const cookieScopeKey = sp.browserContextId ? `ephemeral:${sp.browserContextId}` : `profile:${sp.profileId || "default"}`;
+        const profileDigestMap =
+          typeof sp.pool.getCookieDigestMap === "function"
+            ? sp.pool.getCookieDigestMap(cookieScopeKey)
+            : undefined;
+        let setRes: number | { applied: number; rejected: number; domains?: number; unchanged?: number; chunks?: number };
         try {
-          setRes = await curSess.setCookies(rawCookies);
+          setRes = await curSess.setCookies(
+            rawCookies,
+            profileDigestMap ? { profileDigestMap } : undefined,
+          );
         } catch (err) {
           const rawMsg = err instanceof Error ? err.message : String(err);
           const safeMsg = scrubCookieValuesFromText(rawMsg, rawCookies);
@@ -4751,12 +4808,14 @@ export class AiBrowserEngine {
         }
         const applied = typeof setRes === "number" ? setRes : (setRes?.applied ?? 0);
         const rejected = typeof setRes === "number" ? 0 : (setRes?.rejected ?? 0);
+        const unchanged = typeof setRes === "number" ? 0 : (setRes?.unchanged ?? 0);
+        const chunks = typeof setRes === "number" ? (applied > 0 ? 1 : 0) : (setRes?.chunks ?? (applied > 0 ? 1 : 0));
         const domains =
           typeof setRes === "object" && setRes !== null && typeof setRes.domains === "number"
             ? setRes.domains
             : countDistinctCookieDomains(rawCookies);
         const srcLabel = params.sourceLabel?.trim();
-        if (srcLabel && applied > 0) {
+        if (srcLabel && (applied > 0 || unchanged > 0)) {
           sp.profileLabel = srcLabel.includes("登录态") ? srcLabel : `${srcLabel} 登录态`;
           sp.revision += 1;
           sp.updatedAt = Date.now();
@@ -4776,12 +4835,16 @@ export class AiBrowserEngine {
           documentGeneration: curPg.documentGeneration,
           applied,
           rejected,
+          unchanged,
+          chunks,
           domains,
           note:
-            rejected > 0
-              ? `已导入 ${applied} 条 Cookie（${domains} 个站点，跳过 ${rejected} 条无效项）`
-              : `已导入 ${applied} 条 Cookie（${domains} 个站点）`,
-        } as RpcResult<"browser.act"> & { applied: number; rejected: number; domains: number };
+            applied === 0 && unchanged > 0 && rejected === 0
+              ? `Cookie 均无变化（已跳过 ${unchanged} 条重复写入）`
+              : rejected > 0
+                ? `已导入 ${applied} 条 Cookie（${domains} 个站点，跳过 ${rejected} 条无效项${unchanged > 0 ? `，未变化 ${unchanged} 条` : ""}）`
+                : `已导入 ${applied} 条 Cookie（${domains} 个站点${unchanged > 0 ? `，未变化 ${unchanged} 条` : ""}）`,
+        } as RpcResult<"browser.act"> & { applied: number; rejected: number; unchanged: number; chunks: number; domains: number };
       }
 
       if (op === "navigate") {
@@ -5722,7 +5785,9 @@ export class AiBrowserEngine {
             : { x: Math.round(curSess.viewportW / 2), y: Math.round(curSess.viewportH / 2), coordSpace: "css" as const, outOfBounds: false };
         const cx = scrollPt.x;
         const cy = scrollPt.y;
-        const beforeY = await curSess.evalJson<number>(`(${buildPageHelperBootstrap()}).beginScroll(${cx},${cy})`).catch(() => 0);
+        const beforeY = await curSess
+          .evalJson<number>(`(${buildPageHelperBootstrap()}).beginScroll(${cx},${cy})`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
+          .catch(() => 0);
         recordCursor(cx, cy, curSess.viewportW, curSess.viewportH, params.label || (dy >= 0 ? "向下滚动页面" : "向上滚动页面"));
         let value: { beforeY: number; afterY: number; moved: boolean };
         let sent = false;
@@ -5730,8 +5795,13 @@ export class AiBrowserEngine {
           await curSess.wheelAt(cx, cy, dx, dy);
           sent = true;
         } finally {
-          value = await curSess.evalJson<typeof value>(`window.__hpCdpHelper?.finishScroll(${sent ? `${dx},${dy}` : ""})`).catch(() => null)
-            ?? { beforeY, afterY: beforeY, moved: false };
+          value =
+            (await curSess
+              .evalJson<typeof value>(
+                `window.__hpCdpHelper?.finishScroll(${sent ? `${dx},${dy}` : ""})`,
+                CDP_EVAL_AUXILIARY_TIMEOUT_MS,
+              )
+              .catch(() => null)) ?? { beforeY, afterY: beforeY, moved: false };
         }
         // A forced surface capture can stall the next wheel even with no viewer.
         if (curSess.hasActiveWatchers?.()) void curSess.captureOnce(true).catch(() => {});
@@ -5761,7 +5831,7 @@ export class AiBrowserEngine {
       // Enforce auth/login/captcha gate before ANY mutating agent action (including raw coordinate clicks/keys/drags).
       if (!isUserActor && !params.__skipAuthGate && AUTH_GATE_GUARDED_OPS.has(op) && typeof curSess.evalJson === "function") {
         const authGateReason = await curSess
-          .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
+          .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
           .catch(() => null);
         if (typeof authGateReason === "string" && authGateReason.trim()) {
           await releaseAllHeldInputs(curSess).catch(() => {});
@@ -7359,6 +7429,9 @@ export class AiBrowserEngine {
               ? `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`
               : fnOrExpr;
           const r = await actOn("eval", { expression });
+          if (!r.ok) {
+            throw makeEngineError(r.code || "EVAL_FAILED", r.note || r.code || "页面脚本执行被拒绝");
+          }
           return r.value;
         },
         fetch: async (
@@ -7589,11 +7662,26 @@ export class AiBrowserEngine {
         page: (label = "p1") => makePageHandle(sp.id, label),
         pages: async () => sp.pages.map((p) => makePageHandle(sp.id, p.label)),
         tabs: async () =>
-          this.summarizeSpace(sp, false).pages.map((t) => ({
-            ...t,
-            page: t.label,
-            openedBy: sp.pages.find((p) => p.label === t.label)?.openedBy ?? "user",
-          })),
+          this.summarizeSpace(sp, false).pages.map((t) => {
+            const tabEntry = {
+              ...t,
+              page: t.label,
+              openedBy: sp.pages.find((p) => p.label === t.label)?.openedBy ?? "user",
+            };
+            // Non-enumerable `evaluate` compatibility wrapper: keeps JSON serialization & deepEqual
+            // identical while preventing `p.evaluate is not a function` when scripts iterate `tabs()`.
+            Object.defineProperty(tabEntry, "evaluate", {
+              enumerable: false,
+              configurable: false,
+              writable: false,
+              value: (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
+                makePageHandle(sp.id, t.label).evaluate(fnOrExpr, arg),
+            });
+            return tabEntry;
+          }),
+        /** Compatibility wrapper delegating `space.evaluate(...)` to the space's active page (lease-checked). */
+        evaluate: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
+          makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1").evaluate(fnOrExpr, arg),
         /** The tab the user last focused in this space (adopt-free: every tab here is already labelled). */
         userPage: () => makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1"),
         /**
@@ -7852,6 +7940,142 @@ export class AiBrowserEngine {
     };
     const takeOverTaskSpace = claimTaskSpace;
 
+    // Safe frozen top-level `page` alias bound lazily to the script's space/active page.
+    // Strictly obeys lease/takeover checks via `taskSpace()` + `makePageHandle()`, exposes only
+    // allowlisted page operations, and is shadowed cleanly by user `const page = ...` inside block scope.
+    let cachedDefaultPage: Promise<ReturnType<typeof makePageHandle>> | null = null;
+    const resolveDefaultPage = (): Promise<ReturnType<typeof makePageHandle>> => {
+      assertLeaseActive();
+      if (!cachedDefaultPage) {
+        const pending = (async () => {
+          const spHandle = await taskSpace(params.spaceId?.trim() || undefined);
+          return spHandle.userPage();
+        })();
+        pending.catch(() => {
+          if (cachedDefaultPage === pending) cachedDefaultPage = null;
+        });
+        cachedDefaultPage = pending;
+      }
+      return cachedDefaultPage;
+    };
+    const defaultPageAlias = Object.freeze({
+      get spaceId(): string | undefined {
+        return lastSpaceId ?? params.spaceId?.trim() ?? undefined;
+      },
+      url: async () => (await resolveDefaultPage()).url(),
+      title: async () => (await resolveDefaultPage()).title(),
+      info: async () => (await resolveDefaultPage()).info(),
+      goto: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).goto(url, opts),
+      reload: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).reload(opts),
+      goBack: async () => (await resolveDefaultPage()).goBack(),
+      goForward: async () => (await resolveDefaultPage()).goForward(),
+      snapshot: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshot(opts),
+      snapshotFull: async (opts?: SnapshotOptions) => (await resolveDefaultPage()).snapshotFull(opts),
+      describe: async (target: string) => (await resolveDefaultPage()).describe(target),
+      text: async (selector?: string, opts?: { maxChars?: number }) => (await resolveDefaultPage()).text(selector, opts),
+      links: async (opts?: { root?: string; limit?: number; includeHash?: boolean }) =>
+        (await resolveDefaultPage()).links(opts),
+      forms: async (opts?: { root?: string; limit?: number }) => (await resolveDefaultPage()).forms(opts),
+      timeline: async (opts?: { limit?: number }) => (await resolveDefaultPage()).timeline(opts),
+      screenshot: async (opts?: { path?: string; fullPage?: boolean; format?: "png" | "jpeg"; quality?: number }) =>
+        (await resolveDefaultPage()).screenshot(opts),
+      click: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).click(target, opts),
+      dblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).dblclick(target, opts),
+      hover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).hover(target, opts),
+      fill: async (target: string, value: string) => (await resolveDefaultPage()).fill(target, value),
+      type: async (target: string, text: string) => (await resolveDefaultPage()).type(target, text),
+      press: async (targetOrKey: string, maybeKey?: string) => (await resolveDefaultPage()).press(targetOrKey, maybeKey),
+      focus: async (target: string) => (await resolveDefaultPage()).focus(target),
+      selectOption: async (target: string, val: unknown) =>
+        (await resolveDefaultPage()).selectOption(target, val as never),
+      dragAndDrop: async (source: string, target: string, opts?: { label?: string }) =>
+        (await resolveDefaultPage()).dragAndDrop(source, target, opts),
+      setInputFiles: async (target: string, files: string[]) => (await resolveDefaultPage()).setInputFiles(target, files),
+      tryClick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryClick(target, opts),
+      tryDblclick: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryDblclick(target, opts),
+      tryHover: async (target: string, opts?: { label?: string }) => (await resolveDefaultPage()).tryHover(target, opts),
+      tryFill: async (target: string, value: string) => (await resolveDefaultPage()).tryFill(target, value),
+      tryType: async (target: string, text: string) => (await resolveDefaultPage()).tryType(target, text),
+      trySelectOption: async (target: string, val: unknown) =>
+        (await resolveDefaultPage()).trySelectOption(target, val as never),
+      scroll: async (deltaY?: number, deltaX?: number, opts?: ScrollOptions) =>
+        (await resolveDefaultPage()).scroll(deltaY, deltaX, opts),
+      waitForURL: async (url: string, opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForURL(url, opts),
+      waitForSelector: async (
+        target: string,
+        opts?: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" },
+      ) => (await resolveDefaultPage()).waitForSelector(target, opts),
+      waitForResponse: async (
+        filter: string,
+        opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean },
+      ) => (await resolveDefaultPage()).waitForResponse(filter, opts),
+      waitForFunction: async (
+        fnOrExpr: string | ((arg?: unknown) => unknown),
+        argOrOpts?: unknown,
+        maybeOpts?: { timeout?: number; polling?: number | "raf" },
+      ) => (await resolveDefaultPage()).waitForFunction(fnOrExpr, argOrOpts, maybeOpts),
+      waitForLoadState: async (state?: BrowserLoadState, opts?: { timeout?: number }) =>
+        (await resolveDefaultPage()).waitForLoadState(state, opts),
+      waitForTimeout: async (ms: number) => (await resolveDefaultPage()).waitForTimeout(ms),
+      waitForEvent: async (
+        event: "popup" | "dialog" | "download" | "console" | "pageerror",
+        opts?: { timeout?: number },
+      ) => (await resolveDefaultPage()).waitForEvent(event, opts),
+      waitForFileChooser: async (opts?: { timeout?: number }) => (await resolveDefaultPage()).waitForFileChooser(opts),
+      waitForHuman: async (opts?: { selector?: string; timeout?: number }) =>
+        (await resolveDefaultPage()).waitForHuman(opts),
+      verify: async (expect: NonNullable<RpcMethods["browser.act"]["params"]["expect"]>) =>
+        (await resolveDefaultPage()).verify(expect),
+      evaluate: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown) =>
+        (await resolveDefaultPage()).evaluate(fnOrExpr, arg),
+      fetch: async (url: string, opts?: Parameters<ReturnType<typeof makePageHandle>["fetch"]>[1]) =>
+        (await resolveDefaultPage()).fetch(url, opts),
+      cdp: async (cdpMethod: string, cdpParams: Record<string, unknown> = {}) =>
+        (await resolveDefaultPage()).cdp(cdpMethod, cdpParams),
+      acceptDialog: async (promptText?: string) => (await resolveDefaultPage()).acceptDialog(promptText),
+      dismissDialog: async () => (await resolveDefaultPage()).dismissDialog(),
+      events: async (opts?: { since?: number; kinds?: CdpPageEvent["kind"][]; limit?: number }) =>
+        (await resolveDefaultPage()).events(opts),
+      console: async (opts?: { since?: number; limit?: number }) => (await resolveDefaultPage()).console(opts),
+      close: async () => (await resolveDefaultPage()).close(),
+      mouse: Object.freeze({
+        click: async (x: number, y: number, opts?: { label?: string }) =>
+          (await resolveDefaultPage()).mouse.click(x, y, opts),
+        move: async (x: number, y: number, opts?: { label?: string }) =>
+          (await resolveDefaultPage()).mouse.move(x, y, opts),
+        down: async (opts?: { button?: "left" | "right" | "middle" }) =>
+          (await resolveDefaultPage()).mouse.down(opts),
+        up: async (opts?: { button?: "left" | "right" | "middle" }) =>
+          (await resolveDefaultPage()).mouse.up(opts),
+        wheel: async (deltaX: number, deltaY: number, opts?: ScrollOptions & { label?: string }) =>
+          (await resolveDefaultPage()).mouse.wheel(deltaX, deltaY, opts),
+        drag: async (x: number, y: number, toX: number, toY: number) =>
+          (await resolveDefaultPage()).mouse.drag(x, y, toX, toY),
+      }),
+      keyboard: Object.freeze({
+        press: async (key: string) => (await resolveDefaultPage()).keyboard.press(key),
+        down: async (key: string) => (await resolveDefaultPage()).keyboard.down(key),
+        up: async (key: string) => (await resolveDefaultPage()).keyboard.up(key),
+        type: async (text: string) => (await resolveDefaultPage()).keyboard.type(text),
+        insertText: async (text: string) => (await resolveDefaultPage()).keyboard.insertText(text),
+        paste: async (content: string | { text: string; html?: string }) =>
+          (await resolveDefaultPage()).keyboard.paste(content),
+      }),
+      network: Object.freeze({
+        list: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["list"]>[0]) =>
+          (await resolveDefaultPage()).network.list(opts),
+        summary: async (opts?: Parameters<ReturnType<typeof makePageHandle>["network"]["summary"]>[0]) =>
+          (await resolveDefaultPage()).network.summary(opts),
+        body: async (requestId: string, opts?: { maxBytes?: number; saveAs?: string }) =>
+          (await resolveDefaultPage()).network.body(requestId, opts),
+        wait: async (
+          filter: string,
+          opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean },
+        ) => (await resolveDefaultPage()).network.wait(filter, opts),
+        clear: async () => (await resolveDefaultPage()).network.clear(),
+      }),
+    });
+
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
       ...args: string[]
     ) => (...vals: unknown[]) => Promise<unknown>;
@@ -7867,10 +8091,19 @@ export class AiBrowserEngine {
         "takeOverTaskSpace",
         "console",
         "help",
-        params.script,
+        "page",
+        `{\n${params.script}\n}`,
       );
       if (params.spaceId?.trim() && scriptAgentKey) bindScriptSpace(this.resolveSpace(params.spaceId));
-      const execPromise = fn(taskSpace, listTaskSpaces, claimTaskSpace, takeOverTaskSpace, fakeConsole, helpOut);
+      const execPromise = fn(
+        taskSpace,
+        listTaskSpaces,
+        claimTaskSpace,
+        takeOverTaskSpace,
+        fakeConsole,
+        helpOut,
+        defaultPageAlias,
+      );
       execPromise.catch(() => {});
       const result = await Promise.race([
         execPromise,

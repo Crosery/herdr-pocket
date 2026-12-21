@@ -120,12 +120,38 @@ export interface AutoCookieSyncTargetRequest {
   target: AutoCookieTarget;
   spaceId?: string;
   isLocalHost?: boolean;
+  /** Local computer's deviceId; required to match `targetHostId` for automatic cookie sync. */
+  localHostId?: string | null;
+  /** Target host's deviceId; automatic cookie sync strictly refuses any remote host (`localHostId !== targetHostId`). */
+  targetHostId?: string | null;
   trigger: AutoCookieSyncTrigger;
   interactive?: boolean;
   reloadPanels?: boolean;
   force?: boolean;
   /** Optional target URL being opened; local/preview URLs (`pocket-local://`, `file://`, `localhost`, `127.0.0.1`, `about:blank`, `blob:`, `data:`) skip Chrome cookie sync with 0 backend calls. */
   targetUrl?: string;
+}
+
+/**
+ * Strict local-host boundary for automatic Chrome cookie sync:
+ * - Any explicit `isLocalHost === false` is always denied.
+ * - Whenever `targetHostId` is provided, automatic triggers (`trigger !== "manual"`) MUST strictly
+ *   verify `localHostId === targetHostId` (both non-empty), preventing silent cross-host cookie floods.
+ */
+export function isStrictLocalHostCookieSyncAllowed(opts: {
+  isLocalHost?: boolean;
+  localHostId?: string | null;
+  targetHostId?: string | null;
+  trigger: AutoCookieSyncTrigger;
+}): boolean {
+  if (opts.isLocalHost === false) return false;
+  const targetHost = opts.targetHostId?.trim();
+  if (!targetHost) return true;
+  const localHost = opts.localHostId?.trim();
+  if (opts.trigger !== "manual") {
+    return Boolean(localHost && localHost === targetHost);
+  }
+  return Boolean(!localHost || localHost === targetHost || opts.isLocalHost === true);
 }
 
 /** Returns true when `url` is a local preview/loopback/data URL that never needs system browser cookies. */
@@ -387,8 +413,15 @@ export function createAutoCookieSyncController(
     const reloadPanels = Boolean(req.reloadPanels);
     const force = Boolean(req.force);
 
-    // 1. Remote host boundary: never read or transmit cookies for remote hosts.
-    if (req.isLocalHost === false) {
+    // 1. Strict local-host boundary: never auto-sync local Chrome cookies to a remote computer.
+    if (
+      !isStrictLocalHostCookieSyncAllowed({
+        isLocalHost: req.isLocalHost,
+        localHostId: req.localHostId,
+        targetHostId: req.targetHostId,
+        trigger: req.trigger,
+      })
+    ) {
       return finishImmediate({
         status: "remote_skipped",
         target: req.target,

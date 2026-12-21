@@ -31,6 +31,7 @@ import {
   getFloatingPipAiActionAt,
   getNativeBrowserSurfaceCount,
   isPortraitComputerUseFrame,
+  makeFloatingPipItemKey,
   orderFloatingPipSpacePills,
   resolveAutoFocusFloatingPipItem,
   selectFloatingAiBrowserItems,
@@ -48,7 +49,10 @@ import {
   clearFloatingAiBrowserLayer,
   countTotalActiveFloatingOverlays,
   floatingDockStore,
+  isSpaceFloatingTucked,
+  makeFloatingDockSpaceKey,
   setAgentFloatingTucked,
+  setSpaceFloatingTucked,
   tuckAll,
   updateFloatingAiBrowserLayer,
 } from "../lib/floatingDock";
@@ -59,7 +63,11 @@ import {
   closePortalSurface,
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
+  makePortalKey,
   portalStore,
+  selectPortalFrame,
+  selectPortalItem,
+  selectPortalOpenSeq,
   subscribePortalFrames,
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
@@ -85,8 +93,8 @@ import {
 } from "../lib/pipMotion";
 import { browserHubCacheStore } from "./BrowserSpacesHub";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
-import { overlayStore, PocketHintButton, PocketTooltip, useToast } from "./PocketUI";
-import { PortalRemoteStage } from "./PortalRemoteStage";
+import { modalStackStore, overlayStore, PocketHintButton, PocketTooltip, useToast } from "./PocketUI";
+import { PORTAL_STAGE_RECHECK_EVENT, PortalRemoteStage } from "./PortalRemoteStage";
 import "../styles/ai-browser-pip.css";
 
 const DRAG_THRESHOLD_PX = 3;
@@ -167,15 +175,43 @@ function releaseFloatingAibPipClass(mainEl: Element | null, token: symbol): void
   }
 }
 
+/**
+ * Synchronous pre-mount gate for floating PiP rendering and `pip.show` telemetry.
+ * Prevents 21-23ms ghost flashes where PiP briefly mounts before `PocketModal` / drawer /
+ * overlay occlusion hides it on the next effect cycle.
+ */
+export function shouldRenderFloatingPip(params: {
+  hasActiveItem: boolean;
+  modalOpen: boolean;
+  overlaysOpen: number;
+  modalStackCount: number;
+  drawerOpen: boolean;
+  isTucked: boolean;
+  suspendedByInline: boolean;
+  occludedByNative: boolean;
+}): boolean {
+  return Boolean(
+    params.hasActiveItem &&
+      !params.modalOpen &&
+      params.overlaysOpen <= 0 &&
+      params.modalStackCount <= 0 &&
+      !params.drawerOpen &&
+      !params.isTucked &&
+      !params.suspendedByInline &&
+      !params.occludedByNative,
+  );
+}
+
 /** Frame traffic and cursor expiry should only invalidate the preview, not the whole window. */
 function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden: boolean; streamFps: number }) {
-  const rawFrame = portalStore.use((s) => s.framesById[item.id]);
+  const rawFrame = portalStore.use((s) => selectPortalFrame(s, item.hostId, item.id));
   const frameGuardRef = useRef<ReturnType<typeof createFrameDimensionGuard> | null>(null);
-  const guardPortalIdRef = useRef<string>(item.id);
+  const itemCompositeKey = makePortalKey(item.hostId, item.id);
+  const guardPortalIdRef = useRef<string>(itemCompositeKey);
   const stableFrameRef = useRef<PortalFramePayload | undefined>(undefined);
-  if (!frameGuardRef.current || guardPortalIdRef.current !== item.id) {
+  if (!frameGuardRef.current || guardPortalIdRef.current !== itemCompositeKey) {
     frameGuardRef.current = createFrameDimensionGuard();
-    guardPortalIdRef.current = item.id;
+    guardPortalIdRef.current = itemCompositeKey;
     stableFrameRef.current = undefined;
   }
 
@@ -307,22 +343,26 @@ export interface AiBrowserFloatingPiPProps {
   scopeAgentKeys?: readonly string[];
   /** When true, only surface portals explicitly matching `scopeAgentKeys`. */
   strictScopeOnly?: boolean;
+  /** Optional synchronous gate when a parent drawer/overlay sheet is currently open. */
+  drawerOpen?: boolean;
 }
 
 export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
-  const { scopeAgentKeys, strictScopeOnly = false } = props;
+  const { scopeAgentKeys, strictScopeOnly = false, drawerOpen = false } = props;
   const inlineBrowserCtx = useContext(AssistantInlineBrowserContext);
   const suspendedByInline = Boolean(inlineBrowserCtx?.suspended);
   const toast = useToast();
-  const itemsById = portalStore.use((s) => s.itemsById);
-  const openSeqById = portalStore.use((s) => s.openSeqById);
+  const itemsByKey = portalStore.use((s) => s.itemsByKey);
+  const openSeqByKey = portalStore.use((s) => s.openSeqByKey);
   const localHostId = useLocalHostDeviceId();
   const overlaysOpen = overlayStore.use((s) => s.open);
+  const modalStackCount = modalStackStore.use((s) => s.stack.length);
 
   const activeTab = shellStore.use((s) => scopeAgentKeys ? null : s.tabs.find((t) => t.id === s.active) ?? null);
   const modalOpen = shellStore.use((s) =>
-    Boolean(s.browserHubOpen || s.settings || s.palette || s.peek),
+    Boolean(s.browserHubOpen || s.settings || s.palette || s.peek || s.recoveryOpen),
   );
+  const effectiveModalOpen = modalOpen || drawerOpen || modalStackCount > 0;
 
   const [nativeCefSurfaceCount, setNativeCefSurfaceCount] = useState<number>(() =>
     getNativeBrowserSurfaceCount(),
@@ -407,7 +447,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   const nativeSurfaceOccluded = nativeCefSurfaceCount > 0 || nativeWebViewActive;
 
-  const portalList = useMemo(() => Object.values(itemsById), [itemsById]);
+  const portalList = useMemo(() => Object.values(itemsByKey), [itemsByKey]);
 
   // Clear local handoff-dismiss lock if a space exits handoff or emits a newer handoff timestamp
   useEffect(() => {
@@ -416,17 +456,17 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       if (keys.length === 0) return prev;
       let changed = false;
       const next: Record<string, number> = { ...prev };
-      for (const id of keys) {
-        const it = itemsById[id];
+      for (const compositeKey of keys) {
+        const it = itemsByKey[compositeKey];
         const effOwnership = it?.computerUse?.ownership ?? it?.aiBrowserOwnership;
-        if (!it || effOwnership !== "agentHandoff" || it.updatedAt > prev[id]!) {
-          delete next[id];
+        if (!it || effOwnership !== "agentHandoff" || it.updatedAt > prev[compositeKey]!) {
+          delete next[compositeKey];
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [itemsById]);
+  }, [itemsByKey]);
 
   const selection = useMemo(
     () =>
@@ -457,18 +497,18 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         activeAgentKeys,
         strictScopeOnly,
         dismissedById,
-        openSeqById,
+        openSeqById: openSeqByKey,
         overlaysOpen,
-        modalOpen,
+        modalOpen: effectiveModalOpen,
         nativeSurfaceOccluded,
       }),
     [
       activeAgentKeys,
       activeTab,
       dismissedById,
-      modalOpen,
+      effectiveModalOpen,
       nativeSurfaceOccluded,
-      openSeqById,
+      openSeqByKey,
       overlaysOpen,
       portalList,
       scopeAgentKeys,
@@ -487,7 +527,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       selection.items.filter((it) => {
         const effOwnership = it.computerUse?.ownership ?? it.aiBrowserOwnership;
         if (effOwnership !== "agentHandoff") return true;
-        const hiddenAt = dismissedHandoffAtById[it.id];
+        const compositeKey = makePortalKey(it.hostId, it.id);
+        const hiddenAt = dismissedHandoffAtById[compositeKey] ?? dismissedHandoffAtById[it.id];
         return hiddenAt === undefined || it.updatedAt > hiddenAt;
       }),
     [dismissedHandoffAtById, selection.items],
@@ -517,22 +558,23 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       }),
     [items, manualSelectionBaselines, selectedId],
   );
+  const activeItemKey = activeItem ? makeFloatingPipItemKey(activeItem) : null;
 
   useLayoutEffect(() => {
-    lastStickyActiveIdRef.current = activeItem?.id ?? null;
+    lastStickyActiveIdRef.current = activeItemKey;
     const nextActionMap: Record<string, number> = {};
     for (const it of items) {
-      nextActionMap[it.id] = getFloatingPipAiActionAt(it);
+      nextActionMap[makeFloatingPipItemKey(it)] = getFloatingPipAiActionAt(it);
     }
     prevActionAtByIdRef.current = nextActionMap;
-  }, [activeItem?.id, items]);
+  }, [activeItemKey, items]);
 
   useEffect(() => {
-    if (selectedId && activeItem && activeItem.id !== selectedId) {
+    if (selectedId && activeItemKey && activeItemKey !== selectedId) {
       setSelectedId(null);
       setManualSelectionBaselines(null);
     }
-  }, [activeItem, selectedId]);
+  }, [activeItemKey, selectedId]);
 
   // Ensure every newly opened AI Browser / OpenCU floating session starts expanded (never stuck collapsed).
   const lastOpenedPipSigRef = useRef<string>("");
@@ -541,16 +583,34 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       lastOpenedPipSigRef.current = "";
       return;
     }
-    const seq = openSeqById[activeItem.id] ?? 0;
-    const sig = `${activeItem.id}:${seq}`;
+    const seq = selectPortalOpenSeq(portalStore.get(), activeItem.hostId, activeItem.id);
+    const sig = `${makePortalKey(activeItem.hostId, activeItem.id)}:${seq}`;
     if (lastOpenedPipSigRef.current !== sig) {
       lastOpenedPipSigRef.current = sig;
       setCollapsed(false);
     }
-  }, [activeItem, openSeqById]);
+  }, [activeItem, openSeqByKey]);
 
   const dockAgentKey = activeItem?.agentKey ?? activeAgentKeys[0] ?? FLOATING_DOCK_WORKSPACE_KEY;
-  const isTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[dockAgentKey]));
+  const activeSpaceKey = activeItem
+    ? makeFloatingDockSpaceKey(
+        activeItem.hostId,
+        activeItem.aiBrowserSpaceId ?? activeItem.computerUse?.sessionId ?? activeItem.id,
+      )
+    : null;
+  const isTucked = floatingDockStore.use((s) =>
+    Boolean(s.tuckedByAgent[dockAgentKey] || (activeSpaceKey && isSpaceFloatingTucked(s, activeSpaceKey))),
+  );
+  const canDisplayPip = shouldRenderFloatingPip({
+    hasActiveItem: Boolean(activeItem),
+    modalOpen,
+    overlaysOpen,
+    modalStackCount,
+    drawerOpen,
+    isTucked,
+    suspendedByInline,
+    occludedByNative: selection.occludedByNative,
+  });
   const totalOverlays = floatingDockStore.use((s) => {
     const activeTotal = countTotalActiveFloatingOverlays(s);
     const localLayer = s.layersByAgent[dockAgentKey];
@@ -563,19 +623,20 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   );
   const isDirect = liveStore.use((s) => Boolean(activeItem?.hostId && s.direct[activeItem.hostId]));
   const streamFps = previewFps(activeItem?.hostId, localHostId, isDirect);
-  const portraitGuardRef = useRef<{ portalId: string | null; guard: ReturnType<typeof createFrameDimensionGuard> }>({
-    portalId: null,
+  const portraitGuardRef = useRef<{ portalKey: string | null; guard: ReturnType<typeof createFrameDimensionGuard> }>({
+    portalKey: null,
     guard: createFrameDimensionGuard(),
   });
   const isPortraitCu = portalStore.use((s) => {
     if (!activeItem?.computerUse) return false;
-    if (portraitGuardRef.current.portalId !== activeItem.id) {
+    const key = makePortalKey(activeItem.hostId, activeItem.id);
+    if (portraitGuardRef.current.portalKey !== key) {
       portraitGuardRef.current = {
-        portalId: activeItem.id,
+        portalKey: key,
         guard: createFrameDimensionGuard(),
       };
     }
-    const frame = s.framesById[activeItem.id];
+    const frame = selectPortalFrame(s, activeItem.hostId, activeItem.id);
     const rawW =
       frame && frame.logicalWidth && frame.logicalWidth > 0
         ? frame.logicalWidth
@@ -614,7 +675,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       }
       return;
     }
-    if (modalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
+    if (effectiveModalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
     if (registeredDock.current && (!activeItem || registeredDock.current !== dockAgentKey)) {
       clearFloatingAiBrowserLayer(registeredDock.current);
       registeredDock.current = null;
@@ -632,9 +693,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     activeItem,
     collapsed,
     dockAgentKey,
+    effectiveModalOpen,
     hasUrgentHandoff,
     items.length,
-    modalOpen,
     overlaysOpen,
     dockSize?.paneWidth,
     reportedDockHeight,
@@ -696,13 +757,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
-    if (!activeItem || collapsed || isTucked || suspendedByInline || selection.occludedByNative || docHidden) return;
+    if (!canDisplayPip || !activeItem || collapsed || docHidden) return;
     return subscribePortalFrames(activeItem.hostId, activeItem.id, {
       fps: streamFps,
       maxWidth: PIP_STREAM_MAX_WIDTH,
       quality: PIP_STREAM_QUALITY,
     });
-  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative, streamFps, suspendedByInline]);
+  }, [activeItem?.hostId, activeItem?.id, canDisplayPip, collapsed, docHidden, streamFps]);
 
   // Telemetry: browser.pip.scope_mismatch (edge-triggered per suppressed portal, never re-spammed per agent tab click)
   useEffect(() => {
@@ -733,13 +794,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // Default strictly to floating upper-right (below `.v3-pane-head`) with zero full-height split column.
   const isDocked = false;
 
-  // Telemetry: browser.pip.show & browser.pip.hide
+  // Telemetry: browser.pip.show & browser.pip.hide (strictly gated on canDisplayPip to prevent 21ms ghost flash)
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (activeItem) {
+    if (canDisplayPip && activeItem) {
       const effSpaceId = activeItem.aiBrowserSpaceId ?? activeItem.computerUse?.sessionId ?? "";
       const effOwnership = activeItem.computerUse?.ownership ?? activeItem.aiBrowserOwnership ?? "";
-      const sig = `${activeItem.id}:${effOwnership}`;
+      const sig = `${makePortalKey(activeItem.hostId, activeItem.id)}:${effOwnership}`;
       if (lastShowSigRef.current !== sig) {
         lastShowSigRef.current = sig;
         logPipEvent({
@@ -756,7 +817,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
           detail: `tab=${activeTab?.kind ?? "none"}`,
         });
       }
-      if (!lastVisibleRef.current || lastVisibleRef.current.portalId !== activeItem.id) {
+      if (
+        !lastVisibleRef.current ||
+        lastVisibleRef.current.portalId !== activeItem.id ||
+        lastVisibleRef.current.hostId !== activeItem.hostId
+      ) {
         lastVisibleRef.current = {
           portalId: activeItem.id,
           spaceId: effSpaceId,
@@ -778,22 +843,30 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         l.content.hostId === prev.hostId &&
         l.content.spaceId === prev.spaceId,
     );
+    const prevCompositeKey = makePortalKey(prev.hostId, prev.portalId);
     const wasSuppressed = suppressedByScope.some((s) => s.id === prev.portalId);
-    const liveItem = itemsById[prev.portalId];
+    const liveItem = selectPortalItem(portalStore.get(), prev.hostId, prev.portalId);
     const reason =
-      modalOpen || overlaysOpen > 0
+      effectiveModalOpen || overlaysOpen > 0
         ? "modal_open"
-        : selection.occludedByNative
-          ? "native_occluded"
-          : dismissedById[prev.portalId] !== undefined || dismissedHandoffAtById[prev.portalId] !== undefined
-            ? "dismissed"
-            : openedInTab
-              ? "opened_in_tab"
-              : wasSuppressed
-                ? "scope_mismatch"
-                : liveItem?.aiBrowserOwnership === "user"
-                  ? "ownership_user"
-                  : "destroyed";
+        : isTucked
+          ? "tucked"
+          : suspendedByInline
+            ? "inline_suspended"
+            : selection.occludedByNative
+              ? "native_occluded"
+              : dismissedById[prevCompositeKey] !== undefined ||
+                  dismissedById[prev.portalId] !== undefined ||
+                  dismissedHandoffAtById[prevCompositeKey] !== undefined ||
+                  dismissedHandoffAtById[prev.portalId] !== undefined
+                ? "dismissed"
+                : openedInTab
+                  ? "opened_in_tab"
+                  : wasSuppressed
+                    ? "scope_mismatch"
+                    : liveItem?.aiBrowserOwnership === "user"
+                      ? "ownership_user"
+                      : "destroyed";
     logPipEvent({
       event: "hide",
       portalId: prev.portalId,
@@ -806,15 +879,18 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     activeAgentKeys,
     activeItem,
     activeTab,
+    canDisplayPip,
     collapsed,
     dismissedById,
     dismissedHandoffAtById,
+    effectiveModalOpen,
     isDocked,
-    itemsById,
-    modalOpen,
+    isTucked,
+    itemsByKey,
     overlaysOpen,
     selection.occludedByNative,
     suppressedByScope,
+    suspendedByInline,
     visibleLeaves,
   ]);
 
@@ -822,6 +898,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     (
       action:
         | "dismiss"
+        | "tuck"
         | "collapse"
         | "expand"
         | "expand_tab"
@@ -894,12 +971,12 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   }, [activeItem, emitPipAction, inlineBrowserCtx]);
 
   const recordManualFocus = useCallback(
-    (portalId: string) => {
+    (portalKey: string) => {
       const baselines: Record<string, number> = {};
       for (const it of items) {
-        baselines[it.id] = getFloatingPipAiActionAt(it);
+        baselines[makeFloatingPipItemKey(it)] = getFloatingPipAiActionAt(it);
       }
-      setSelectedId(portalId);
+      setSelectedId(portalKey);
       setManualSelectionBaselines(baselines);
     },
     [items],
@@ -914,7 +991,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       if (!isAgentOwned && cu.ownership !== "user") return;
       const op = isAgentOwned ? "takeover" : "resume";
       emitPipAction(op, activeItem);
-      if (op === "takeover") recordManualFocus(activeItem.id);
+      if (op === "takeover") recordManualFocus(makeFloatingPipItemKey(activeItem));
       setBusyAction(true);
       try {
         if (op === "takeover") {
@@ -952,7 +1029,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       activeItem.aiBrowserOwnership === "agentHandoff";
     const op = isAgentOwned ? "takeover" : "resume";
     emitPipAction(op, activeItem);
-    if (op === "takeover") recordManualFocus(activeItem.id);
+    if (op === "takeover") recordManualFocus(makeFloatingPipItemKey(activeItem));
     setBusyAction(true);
     try {
       await rpcCall(activeItem.hostId, "browser.act", {
@@ -1020,16 +1097,17 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const handleDismiss = useCallback(() => {
     if (!activeItem) return;
     emitPipAction("dismiss", activeItem);
-    const seq = openSeqById[activeItem.id] ?? Date.now();
-    setDismissedById((prev) => ({ ...prev, [activeItem.id]: seq }));
+    const compositeKey = makePortalKey(activeItem.hostId, activeItem.id);
+    const seq = selectPortalOpenSeq(portalStore.get(), activeItem.hostId, activeItem.id) || Date.now();
+    setDismissedById((prev) => ({ ...prev, [compositeKey]: seq }));
     const effOwnership = activeItem.computerUse?.ownership ?? activeItem.aiBrowserOwnership;
     if (effOwnership === "agentHandoff") {
-      setDismissedHandoffAtById((prev) => ({ ...prev, [activeItem.id]: activeItem.updatedAt }));
+      setDismissedHandoffAtById((prev) => ({ ...prev, [compositeKey]: activeItem.updatedAt }));
     }
     // Pressing × permanently closes and destroys the portal surface (and its backing OpenCU / AI Browser session on hostd)
     // so stopped or finished floating windows never reappear across tab switches.
     void closePortalSurface(activeItem.hostId, activeItem.id);
-  }, [activeItem, emitPipAction, openSeqById]);
+  }, [activeItem, emitPipAction]);
 
   function startGesture(e: React.PointerEvent<HTMLDivElement>, edge?: PipResizeEdge) {
     if (e.button !== 0 || cancelGesture.current || (edge && collapsed)) return;
@@ -1100,7 +1178,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // Mirror `.aib-pip:not(.is-docked):not([style*="left:"])` onto `.v3-main` via explicit class
   // instead of a costly `.v3-main:has(> .aib-pip...)` ancestor selector in terminal.css.
   const isFloatingTopRightPip = Boolean(
-    activeItem && !isTucked && !suspendedByInline && !isDocked && (box.x === null || box.y === null),
+    canDisplayPip && !isDocked && (box.x === null || box.y === null),
   );
 
   const pendingFlipRef = useRef<{ rect: PipRectLike; durationMs: number; easing: string } | null>(null);
@@ -1138,12 +1216,17 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   useIsomorphicLayoutEffect(() => {
     const prevTucked = wasTuckedRef.current;
     wasTuckedRef.current = Boolean(isTucked);
-    if (!activeItem || isTucked || suspendedByInline) return;
+    if (!canDisplayPip || !activeItem) return;
     const el = rootRef.current;
     if (!el) return;
+    const notifyStageRecheck = () => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(PORTAL_STAGE_RECHECK_EVENT));
+      }
+    };
     const origin = !isDocked && (box.x === null || box.y === null) ? "top right" : "top left";
     if (prevTucked && !isTucked) {
-      return animatePipRestoreEnter(el, origin);
+      return animatePipRestoreEnter(el, origin, notifyStageRecheck);
     }
     const pending = pendingFlipRef.current;
     if (pending) {
@@ -1152,9 +1235,10 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         durationMs: pending.durationMs,
         easing: pending.easing,
         origin,
+        onSettled: notifyStageRecheck,
       });
     }
-  }, [activeItem, box.x, box.y, collapsed, isDocked, isTucked, suspendedByInline]);
+  }, [activeItem, box.x, box.y, canDisplayPip, collapsed, isDocked, isTucked]);
 
   useIsomorphicLayoutEffect(() => {
     if (!isFloatingTopRightPip) return;
@@ -1167,7 +1251,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
   }, [isFloatingTopRightPip]);
 
-  if (!activeItem || isTucked || suspendedByInline) return null;
+  if (!canDisplayPip || !activeItem) return null;
 
   const cu = activeItem.computerUse;
   const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
@@ -1243,8 +1327,16 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                 aria-label="全部收起"
                 data-testid="aib-pip-tuck-all-btn"
                 onClick={() => {
-                  emitPipAction("collapse", activeItem);
-                  triggerAnimatedTuck(() => tuckAll());
+                  emitPipAction("tuck", activeItem);
+                  const spaceKeys = items
+                    .map((it) =>
+                      makeFloatingDockSpaceKey(
+                        it.hostId,
+                        it.aiBrowserSpaceId ?? it.computerUse?.sessionId ?? it.id,
+                      ),
+                    )
+                    .filter((k): k is string => Boolean(k));
+                  triggerAnimatedTuck(() => tuckAll(spaceKeys));
                 }}
               >
                 <span>全部收起</span>
@@ -1257,8 +1349,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               aria-label="收入顶栏（不遮挡）"
               data-testid="aib-pip-tuck-btn"
               onClick={() => {
-                emitPipAction("collapse", activeItem);
-                triggerAnimatedTuck(() => setAgentFloatingTucked(dockAgentKey, true));
+                emitPipAction("tuck", activeItem);
+                triggerAnimatedTuck(() => {
+                  setAgentFloatingTucked(dockAgentKey, true);
+                  if (activeSpaceKey) setSpaceFloatingTucked(activeSpaceKey, true);
+                });
               }}
             >
               <Minimize2 size={12} />
@@ -1297,20 +1392,23 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             <div className="aib-pip-subrow">
               {orderedSpaceItems.length > 1 ? (
                 <div className="aib-pip-spaces" aria-label="活跃浮窗会话">
-                  {orderedSpaceItems.map((sp, idx) => (
-                    <PocketHintButton
-                      key={sp.id}
-                      type="button"
-                      className={`aib-pip-space-pill mono${sp.id === activeItem.id ? " is-active" : ""}`}
-                      tooltip={formatPortalTooltipTitle(sp)}
-                      onClick={() => {
-                        recordManualFocus(sp.id);
-                        emitPipAction("switch_space", sp);
-                      }}
-                    >
-                      #{idx + 1}
-                    </PocketHintButton>
-                  ))}
+                  {orderedSpaceItems.map((sp, idx) => {
+                    const spKey = makeFloatingPipItemKey(sp);
+                    return (
+                      <PocketHintButton
+                        key={spKey}
+                        type="button"
+                        className={`aib-pip-space-pill mono${spKey === activeItemKey ? " is-active" : ""}`}
+                        tooltip={formatPortalTooltipTitle(sp)}
+                        onClick={() => {
+                          recordManualFocus(spKey);
+                          emitPipAction("switch_space", sp);
+                        }}
+                      >
+                        #{idx + 1}
+                      </PocketHintButton>
+                    );
+                  })}
                 </div>
               ) : cu ? (
                 <span className="aib-pip-mode-pill" title={cuModeLabel}>
@@ -1359,7 +1457,12 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               title={inlineBrowserCtx?.openInline ? "点击在当前助理页直接展开查看与操作" : undefined}
               onClick={inlineBrowserCtx?.openInline ? handleExpandTab : undefined}
             >
-              <PipPreviewStage key={activeItem.id} item={activeItem} hidden={docHidden} streamFps={streamFps} />
+              <PipPreviewStage
+                key={makePortalKey(activeItem.hostId, activeItem.id)}
+                item={activeItem}
+                hidden={docHidden}
+                streamFps={streamFps}
+              />
             </div>
 
             <div className="aib-pip-foot">

@@ -110,6 +110,9 @@ export interface DirectQueueStats {
   sctpSentChunks?: number;
   sctpFlightBytes?: number;
   dcQueueLen?: number;
+  pendingPortalFrames?: number;
+  droppedPortalFrames?: number;
+  sentPortalFrames?: number;
 }
 
 /** One phone connected directly. */

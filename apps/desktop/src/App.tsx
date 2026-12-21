@@ -603,35 +603,32 @@ function PocketAppShell() {
             trigger: "startup",
             reloadPanels: false,
           });
-          void autoCookieSync.syncTarget({
-            target: "cdp",
-            isLocalHost: true,
-            trigger: "startup",
-            reloadPanels: false,
-          });
         }
         const syncedLocalCdpSpaces = new Set<string>();
         const syncLocalAiBrowserPortals = () => {
           if (!isAutoCookieEnabled()) return;
           const localId = localHostIdStore.get();
           if (!localId) return;
-          const activeLocalSids = new Set<string>();
-          for (const item of Object.values(portalStore.get().itemsById)) {
+          const activeLocalSpaceKeys = new Set<string>();
+          for (const item of Object.values(portalStore.get().itemsByKey)) {
             const sid = item.aiBrowserSpaceId?.trim();
             if (!sid || item.hostId !== localId) continue;
-            activeLocalSids.add(sid);
-            if (syncedLocalCdpSpaces.has(sid) || isBlankEphemeralSpace(sid)) continue;
-            syncedLocalCdpSpaces.add(sid);
+            const spaceKey = `${item.hostId}:${sid}`;
+            activeLocalSpaceKeys.add(spaceKey);
+            if (syncedLocalCdpSpaces.has(spaceKey) || isBlankEphemeralSpace(sid)) continue;
+            syncedLocalCdpSpaces.add(spaceKey);
             void autoCookieSync.syncTarget({
               target: "cdp",
               spaceId: sid,
               isLocalHost: true,
+              localHostId: localId,
+              targetHostId: item.hostId,
               trigger: "startup",
               reloadPanels: false,
             });
           }
-          for (const prevSid of [...syncedLocalCdpSpaces]) {
-            if (!activeLocalSids.has(prevSid)) syncedLocalCdpSpaces.delete(prevSid);
+          for (const prevKey of [...syncedLocalCdpSpaces]) {
+            if (!activeLocalSpaceKeys.has(prevKey)) syncedLocalCdpSpaces.delete(prevKey);
           }
         };
         syncLocalAiBrowserPortals();

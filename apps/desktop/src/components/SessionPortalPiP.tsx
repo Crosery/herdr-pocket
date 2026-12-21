@@ -42,8 +42,13 @@ import {
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
   isLoopbackPortalUrl,
+  makePortalKey,
   portalStore,
   resolvePortalTransport,
+  selectPortalFrame,
+  selectPortalHeartbeat,
+  selectPortalOpenSeq,
+  selectPortalOpenedAt,
   sendPortalInput,
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
@@ -238,8 +243,8 @@ function PortalMiniCard({
   onExpandPortal,
   onClosePortal,
 }: PortalMiniCardProps) {
-  const frame = portalStore.use((s) => s.framesById[item.id]);
-  const heartbeat = portalStore.use((s) => s.heartbeatsById[item.id]);
+  const frame = portalStore.use((s) => selectPortalFrame(s, item.hostId, item.id));
+  const heartbeat = portalStore.use((s) => selectPortalHeartbeat(s, item.hostId, item.id));
   const agentsMap = liveStore.use((s) => s.agents);
   liveStore.use((s) => s.direct);
   const localHostId = useLocalHostDeviceId();
@@ -275,7 +280,7 @@ function PortalMiniCard({
   useEffect(() => {
     if (!visible || collapsed || !canPreview) return;
     if (fps <= 0) {
-      if (!bitmapCacheRef.current.has(item.id) && !portalStore.get().framesById[item.id]) {
+      if (!bitmapCacheRef.current.has(item.id) && !selectPortalFrame(portalStore.get(), item.hostId, item.id)) {
         void capturePortalFrameOnce(item.hostId, item.id, { maxWidth, quality }).catch(() => {});
       }
       return;
@@ -1050,11 +1055,11 @@ export function SessionPortalPiP({
   excludeAiBrowser?: boolean;
   onExpandPortal: (portalId: string, hostId: string) => void;
 }) {
-  const itemsById = portalStore.use((s) => s.itemsById);
+  const itemsByKey = portalStore.use((s) => s.itemsByKey);
   const dismissedIds = portalStore.use((s) => s.dismissedIds);
   const manualIds = portalStore.use((s) => s.manualIds);
-  const openSeqById = portalStore.use((s) => s.openSeqById);
-  const openedAtById = portalStore.use((s) => s.openedAtById);
+  const openSeqByKey = portalStore.use((s) => s.openSeqByKey);
+  const openedAtByKey = portalStore.use((s) => s.openedAtByKey);
   const localHostId = useLocalHostDeviceId();
   const isTauriApp = isTauri();
 
@@ -1086,7 +1091,8 @@ export function SessionPortalPiP({
     const sortStable = (arr: PortalItem[]) =>
       arr.sort(
         (a, b) =>
-          (openedAtById[b.id] ?? b.updatedAt) - (openedAtById[a.id] ?? a.updatedAt) ||
+          (openedAtByKey[makePortalKey(b.hostId, b.id)] ?? b.updatedAt) -
+            (openedAtByKey[makePortalKey(a.hostId, a.id)] ?? a.updatedAt) ||
           a.id.localeCompare(b.id),
       );
 
@@ -1096,10 +1102,10 @@ export function SessionPortalPiP({
     if (effectiveHostIds.length === 1 && effectiveAgentKeys.length <= 1 && agent) {
       return maybeExcludeAi(
         filterVisiblePortalItems({
-          itemsById,
+          itemsById: itemsByKey,
           dismissedIds,
           manualIds,
-          openedAtById,
+          openedAtById: openedAtByKey,
           agent,
           isTauriApp,
           localHostId,
@@ -1112,20 +1118,20 @@ export function SessionPortalPiP({
     for (const hid of effectiveHostIds) {
       for (const aKey of effectiveAgentKeys) {
         for (const it of filterVisiblePortalItems({
-          itemsById,
+          itemsById: itemsByKey,
           dismissedIds,
           manualIds,
-          openedAtById,
+          openedAtById: openedAtByKey,
           agent: { deviceId: hid, key: aKey },
           isTauriApp,
           localHostId,
         })) {
-          matched.set(it.id, it);
+          matched.set(makePortalKey(it.hostId, it.id), it);
         }
       }
     }
     return sortStable(maybeExcludeAi([...matched.values()]));
-  }, [agent, dismissedIds, effectiveAgentKeys, effectiveHostIds, excludeAiBrowser, isTauriApp, itemsById, localHostId, manualIds, openedAtById]);
+  }, [agent, dismissedIds, effectiveAgentKeys, effectiveHostIds, excludeAiBrowser, isTauriApp, itemsByKey, localHostId, manualIds, openedAtByKey]);
 
   const preferredMode = settingsStore.use((s) => s.portalDisplayMode);
   const initialLayout: "fan" | "tile" | "cascade" = preferredMode === "collapsed" ? "fan" : preferredMode;
@@ -1230,12 +1236,13 @@ export function SessionPortalPiP({
 
     let promotedId: string | null = null;
     let promotedTs = -1;
+    const snap = portalStore.get();
     for (const it of items) {
-      const seq = openSeqById[it.id] ?? 0;
+      const seq = selectPortalOpenSeq(snap, it.hostId, it.id);
       const seenSeq = seenOpenSeqRef.current.get(it.id) ?? 0;
       if (seq > seenSeq) {
         seenOpenSeqRef.current.set(it.id, seq);
-        const ts = openedAtById[it.id] ?? it.updatedAt;
+        const ts = selectPortalOpenedAt(snap, it.hostId, it.id) ?? it.updatedAt;
         if (ts >= promotedTs) {
           promotedTs = ts;
           promotedId = it.id;
@@ -1254,7 +1261,7 @@ export function SessionPortalPiP({
     } else if (selectedId && !liveIds.has(selectedId)) {
       setSelectedId(items[0]?.id ?? null);
     }
-  }, [items, openSeqById, openedAtById, preferredMode, selectedId]);
+  }, [items, openSeqByKey, openedAtByKey, preferredMode, selectedId]);
 
   useEffect(() => {
     return () => {

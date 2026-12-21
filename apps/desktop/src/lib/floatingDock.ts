@@ -55,6 +55,8 @@ export type AgentWithRuntime = Agent & { runtime?: AgentRuntimeInfo };
 
 export const FLOATING_DOCK_STORAGE_KEY = "herdr-pocket-floating-dock-tucked-v1";
 export const FLOATING_DOCK_PINNED_STORAGE_KEY = "herdr-pocket-floating-dock-pinned-v1";
+/** Per-space (`${hostId}:${spaceId}`) persistent user tuck preference storage key. */
+export const FLOATING_DOCK_SPACE_TUCKED_STORAGE_KEY = "herdr-pocket-floating-dock-space-tucked-v1";
 export const FLOATING_DOCK_WORKSPACE_KEY = "__workspace__";
 
 /** Auto-tuck floating overlays when simultaneous floating layers/items reach this count. */
@@ -88,6 +90,8 @@ export interface FloatingDockState {
   tuckedByAgent: Record<string, boolean>;
   pinnedOpenByAgent: Record<string, boolean>;
   layersByAgent: Record<string, FloatingOverlayLayer>;
+  /** Persistent user tuck intent keyed by composite `${hostId}:${spaceId}` (never auto-popped back by modal close or tab switch). */
+  tuckedBySpace?: Record<string, boolean>;
 }
 
 export interface FloatingOverlaySummary {
@@ -159,6 +163,30 @@ function readSessionBoolMap(storageKey: string): Record<string, boolean> {
   }
 }
 
+function readPersistentBoolMap(storageKey: string): Record<string, boolean> {
+  const stores: Array<Storage | undefined> = [
+    typeof localStorage !== "undefined" ? localStorage : undefined,
+    typeof sessionStorage !== "undefined" ? sessionStorage : undefined,
+  ];
+  for (const store of stores) {
+    if (!store) continue;
+    try {
+      const raw = store.getItem(storageKey);
+      if (!raw) continue;
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") out[k] = v;
+      }
+      return capRecordLru(out, MAX_DOCK_AGENT_ENTRIES);
+    } catch {
+      // try fallback store
+    }
+  }
+  return {};
+}
+
 function writeSessionBoolMap(storageKey: string, map: Record<string, boolean>): void {
   if (typeof sessionStorage === "undefined") return;
   try {
@@ -172,6 +200,36 @@ function writeSessionBoolMap(storageKey: string, map: Record<string, boolean>): 
   }
 }
 
+function writePersistentBoolMap(storageKey: string, map: Record<string, boolean>): void {
+  const stores: Array<Storage | undefined> = [
+    typeof localStorage !== "undefined" ? localStorage : undefined,
+    typeof sessionStorage !== "undefined" ? sessionStorage : undefined,
+  ];
+  for (const store of stores) {
+    if (!store) continue;
+    try {
+      if (Object.keys(map).length === 0) {
+        store.removeItem(storageKey);
+      } else {
+        store.setItem(storageKey, JSON.stringify(map));
+      }
+    } catch {
+      // ignore private-mode or quota errors
+    }
+  }
+}
+
+/** Builds a collision-free composite `${hostId}:${spaceId}` key for persistent floating tuck state. */
+export function makeFloatingDockSpaceKey(
+  hostId: string | null | undefined,
+  spaceOrPortalId: string | null | undefined,
+): string | null {
+  const sid = spaceOrPortalId?.trim();
+  if (!sid) return null;
+  const hid = hostId?.trim();
+  return hid ? `${hid}:${sid}` : sid;
+}
+
 let dockPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDockPersistState: FloatingDockState | null = null;
 let lastDockPersistAt = 0;
@@ -179,6 +237,7 @@ let lastDockPersistAt = 0;
 function writeDockPrefsNow(state: FloatingDockState): void {
   writeSessionBoolMap(FLOATING_DOCK_STORAGE_KEY, state.tuckedByAgent);
   writeSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY, state.pinnedOpenByAgent);
+  writePersistentBoolMap(FLOATING_DOCK_SPACE_TUCKED_STORAGE_KEY, state.tuckedBySpace ?? {});
 }
 
 /** Flushes any coalesced floating dock sessionStorage write immediately (also invoked on pagehide/beforeunload). */
@@ -195,7 +254,7 @@ export function flushFloatingDockPersistNow(): void {
 }
 
 function persistDockPrefs(state: FloatingDockState): void {
-  if (typeof sessionStorage === "undefined") return;
+  if (typeof sessionStorage === "undefined" && typeof localStorage === "undefined") return;
   const now = Date.now();
   if (
     dockPersistTimer === null &&
@@ -303,6 +362,7 @@ export const floatingDockStore = createStore<FloatingDockState>({
   tuckedByAgent: readSessionBoolMap(FLOATING_DOCK_STORAGE_KEY),
   pinnedOpenByAgent: readSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY),
   layersByAgent: {},
+  tuckedBySpace: readPersistentBoolMap(FLOATING_DOCK_SPACE_TUCKED_STORAGE_KEY),
 });
 
 function layersEqual(a: FloatingOverlayLayer | undefined, b: FloatingOverlayLayer): boolean {
@@ -465,8 +525,49 @@ export function toggleTuck(agentKey: string | null | undefined): boolean {
   return nextVal;
 }
 
-/** Tucks all active floating overlays across every tracked agent off the canvas in 1 click. */
-export function tuckAll(): void {
+/** Persists explicit user tuck/untuck intent for a specific `${hostId}:${spaceId}` floating surface. */
+export function setSpaceFloatingTucked(
+  spaceKey: string | null | undefined,
+  tucked: boolean,
+): void {
+  const key = spaceKey?.trim();
+  if (!key) return;
+  const prev = floatingDockStore.get();
+  const prevSpaces = prev.tuckedBySpace ?? {};
+  let nextSpaces: Record<string, boolean>;
+  if (tucked) {
+    nextSpaces = setLruEntry(prevSpaces, key, true, MAX_DOCK_AGENT_ENTRIES);
+  } else {
+    if (!(key in prevSpaces)) return;
+    nextSpaces = { ...prevSpaces };
+    delete nextSpaces[key];
+  }
+  const nextState: FloatingDockState = {
+    ...prev,
+    tuckedBySpace: nextSpaces,
+  };
+  floatingDockStore.set(nextState);
+  persistDockPrefs(nextState);
+}
+
+/** Checks whether a specific `${hostId}:${spaceId}` surface has been explicitly tucked by the user. */
+export function isSpaceFloatingTucked(
+  state: FloatingDockState,
+  spaceKey: string | null | undefined,
+): boolean {
+  const key = spaceKey?.trim();
+  if (!key) return false;
+  return Boolean(state.tuckedBySpace?.[key]);
+}
+
+/** Returns true when ANY agent layer or explicit per-space floating surface is currently tucked. */
+export function hasAnyTuckedFloatingSurface(state: FloatingDockState): boolean {
+  if (Object.values(state.tuckedByAgent).some(Boolean)) return true;
+  return Object.values(state.tuckedBySpace ?? {}).some(Boolean);
+}
+
+/** Tucks all active floating overlays across every tracked agent (and optional space keys) off the canvas in 1 click. */
+export function tuckAll(spaceKeys?: readonly string[]): void {
   const prev = floatingDockStore.get();
   const keys = new Set<string>([
     ...Object.keys(prev.layersByAgent),
@@ -475,22 +576,31 @@ export function tuckAll(): void {
   if (keys.size === 0) keys.add(FLOATING_DOCK_WORKSPACE_KEY);
   const nextTucked: Record<string, boolean> = { ...prev.tuckedByAgent };
   const nextPinned: Record<string, boolean> = { ...prev.pinnedOpenByAgent };
+  const nextSpaces: Record<string, boolean> = { ...(prev.tuckedBySpace ?? {}) };
   for (const k of keys) {
     nextTucked[k] = true;
     delete nextPinned[k];
   }
+  if (spaceKeys) {
+    for (const sk of spaceKeys) {
+      const clean = sk?.trim();
+      if (clean) nextSpaces[clean] = true;
+    }
+  }
   capRecordLru(nextTucked, MAX_DOCK_AGENT_ENTRIES);
   capRecordLru(nextPinned, MAX_DOCK_AGENT_ENTRIES);
+  capRecordLru(nextSpaces, MAX_DOCK_AGENT_ENTRIES);
   const nextState: FloatingDockState = {
     ...prev,
     tuckedByAgent: nextTucked,
     pinnedOpenByAgent: nextPinned,
+    tuckedBySpace: nextSpaces,
   };
   floatingDockStore.set(nextState);
   persistDockPrefs(nextState);
 }
 
-/** Expands all tracked floating overlays across every agent and pins them open. */
+/** Expands all tracked floating overlays across every agent and space and pins them open. */
 export function expandAll(): void {
   const prev = floatingDockStore.get();
   const keys = new Set<string>([
@@ -509,6 +619,7 @@ export function expandAll(): void {
     ...prev,
     tuckedByAgent: nextTucked,
     pinnedOpenByAgent: nextPinned,
+    tuckedBySpace: {},
   };
   floatingDockStore.set(nextState);
   persistDockPrefs(nextState);
@@ -571,6 +682,7 @@ export function hydrateFloatingDockFromStorage(): void {
     ...prev,
     tuckedByAgent: readSessionBoolMap(FLOATING_DOCK_STORAGE_KEY),
     pinnedOpenByAgent: readSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY),
+    tuckedBySpace: readPersistentBoolMap(FLOATING_DOCK_SPACE_TUCKED_STORAGE_KEY),
   });
 }
 

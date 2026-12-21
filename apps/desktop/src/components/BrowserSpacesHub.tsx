@@ -36,9 +36,12 @@ import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native, type CefTabSummary, type CookieSource } from "../lib/native";
 import {
+  makePortalKey,
   portalStore,
   reconcileHostAiBrowserPortals,
   removeAiBrowserSpacePortals,
+  selectPortalFrame,
+  selectPortalItem,
   subscribePortalFrames,
 } from "../lib/portalClient";
 import { computeCoverFrameRect } from "../lib/portalStageCoords";
@@ -409,8 +412,8 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
   const { space } = entry;
   const portalId = space.portalId || `ptl-aib-${space.id}`;
   // Subscribe only to this card's own screencast frame and live portal state so updates never re-render sibling cards.
-  const frame = portalStore.use((s) => (entry.engineKind === "native" ? undefined : s.framesById[portalId]));
-  const livePortal = portalStore.use((s) => (entry.engineKind === "native" ? undefined : s.itemsById[portalId]));
+  const frame = portalStore.use((s) => (entry.engineKind === "native" ? undefined : selectPortalFrame(s, entry.hostId, portalId)));
+  const livePortal = portalStore.use((s) => (entry.engineKind === "native" ? undefined : selectPortalItem(s, entry.hostId, portalId)));
   const liveFrameSrc = frame?.data ? `data:${frame.mime || "image/jpeg"};base64,${frame.data}` : null;
   const [imgFailed, setImgFailed] = useState(false);
   const previewRef = useRef<HTMLDivElement | null>(null);
@@ -748,7 +751,7 @@ export function BrowserSpacesHub({
   const autoCookieCfg = readBrowserAutoCookieConfig(clientBrowserCfg);
   const defaultInheritCookies = autoCookieCfg.cookieImport !== "off" && autoCookieCfg.autoImportCookies;
   const cache = browserHubCacheStore.use((s) => s);
-  const portalItems = portalStore.use((s) => s.itemsById);
+  const portalItems = portalStore.use((s) => s.itemsByKey);
   const localNativeState = useBrowserSpaces();
   const nativeSupported = native.browserSupported();
   const cefSupported = native.cefSupported();
@@ -976,7 +979,7 @@ export function BrowserSpacesHub({
         seenRemoteKeys.add(remoteKey);
         seenHostdIds.add(rawSpace.id);
         const portalId = rawSpace.portalId || `ptl-aib-${rawSpace.id}`;
-        const livePortal = portalItems[portalId];
+        const livePortal = portalItems[makePortalKey(host.id, portalId)] ?? portalItems[portalId];
         const merged: BrowserSpaceSummary = livePortal
           ? {
               ...rawSpace,
@@ -1028,7 +1031,7 @@ export function BrowserSpacesHub({
           const isLocal = Boolean(hostId === "__local__" || (localHostId && hostId === localHostId));
           const hostName = dev?.name || (isLocal ? "本机" : hostId);
           const portalId = c.portalId || `ptl-aib-${spaceId}`;
-          const livePortal = portalItems[portalId];
+          const livePortal = portalItems[makePortalKey(hostId, portalId)] ?? portalItems[portalId];
           const portalPages = readPortalAiBrowserPages(livePortal);
           const localCefList = isLocal ? cefTabsBySpaceId.get(spaceId) : undefined;
           const pages =
@@ -1118,7 +1121,7 @@ export function BrowserSpacesHub({
       seenHostdIds.add(spaceId);
       const primary = cefTabs[0]!;
       const portalId = `ptl-aib-${spaceId}`;
-      const livePortal = portalItems[portalId];
+      const livePortal = portalItems[makePortalKey(localHostKey, portalId)] ?? portalItems[portalId];
       out.push({
         hostId: localHostKey,
         hostName: localHostName,
@@ -1617,6 +1620,8 @@ export function BrowserSpacesHub({
                 target: "cdp",
                 spaceId,
                 isLocalHost: targetIsStrictLocal,
+                localHostId,
+                targetHostId: targetHost,
                 trigger: "space-open",
                 reloadPanels: false,
               });

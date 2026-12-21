@@ -198,6 +198,127 @@ export function isLoopbackPortalUrl(url?: string | null): boolean {
   }
 }
 
+/** Canonical separator for host-scoped composite keys (`${hostId}:${portalId}` / `${hostId}:${spaceId}`). */
+export const PORTAL_COMPOSITE_KEY_SEP = ":";
+
+/** Builds a collision-free host-scoped portal key (`${hostId}:${portalId}`), falling back to bare `portalId` when `hostId` is absent. */
+export function makePortalKey(hostId: string | null | undefined, portalId: string): string {
+  const hid = typeof hostId === "string" ? hostId.trim() : "";
+  return hid ? `${hid}${PORTAL_COMPOSITE_KEY_SEP}${portalId}` : portalId;
+}
+
+/** Builds a collision-free host-scoped browser space key (`${hostId}:${spaceId}`). */
+export function makeSpaceKey(hostId: string | null | undefined, spaceId: string): string {
+  const hid = typeof hostId === "string" ? hostId.trim() : "";
+  return hid ? `${hid}${PORTAL_COMPOSITE_KEY_SEP}${spaceId}` : spaceId;
+}
+
+/** Extracts `(hostId, portalId)` from a composite portal key (supports portalIds without colons or with host prefix). */
+export function parsePortalKey(key: string): { hostId: string | null; portalId: string } {
+  const idx = key.indexOf(PORTAL_COMPOSITE_KEY_SEP);
+  if (idx <= 0) return { hostId: null, portalId: key };
+  return { hostId: key.slice(0, idx), portalId: key.slice(idx + 1) };
+}
+
+function projectHostScopedRecord<T>(
+  byKey: Record<string, T>,
+  bareIdOf: (key: string, val: T) => string,
+): Record<string, T> {
+  const counts = new Map<string, number>();
+  const entries = Object.entries(byKey);
+  for (const [k, v] of entries) {
+    const bare = bareIdOf(k, v);
+    counts.set(bare, (counts.get(bare) ?? 0) + 1);
+  }
+  const out: Record<string, T> = {};
+  for (const [k, v] of entries) {
+    const bare = bareIdOf(k, v);
+    out[(counts.get(bare) ?? 0) > 1 ? k : bare] = v;
+  }
+  return out;
+}
+
+/** Looks up a `PortalItem` strictly scoped by `(hostId, portalId)` so identical bare IDs across hosts never collide. */
+export function selectPortalItem(
+  s: Pick<PortalState, "itemsById"> & Partial<Pick<PortalState, "itemsByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): PortalItem | undefined {
+  if (!portalId) return undefined;
+  const key = makePortalKey(hostId, portalId);
+  const direct = s.itemsByKey?.[key];
+  if (direct) return direct;
+  const bare = s.itemsById[portalId];
+  if (bare && (!hostId || !bare.hostId || bare.hostId === hostId)) return bare;
+  const fromIdByComposite = s.itemsById[key];
+  if (fromIdByComposite) return fromIdByComposite;
+  return undefined;
+}
+
+/** Looks up a `PortalFramePayload` strictly scoped by `(hostId, portalId)`. */
+export function selectPortalFrame(
+  s: Pick<PortalState, "framesById"> & Partial<Pick<PortalState, "framesByKey" | "itemsById" | "itemsByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): PortalFramePayload | undefined {
+  if (!portalId) return undefined;
+  const key = makePortalKey(hostId, portalId);
+  const direct = s.framesByKey?.[key];
+  if (direct) return direct;
+  const compositeInBare = s.framesById[key];
+  if (compositeInBare) return compositeInBare;
+  const bare = s.framesById[portalId];
+  if (!bare) return undefined;
+  if (!hostId) return bare;
+  const owner = s.itemsByKey?.[key] ?? s.itemsById?.[portalId];
+  if (!owner || !owner.hostId || owner.hostId === hostId) return bare;
+  return undefined;
+}
+
+/** Looks up a `PortalHeartbeatPayload` strictly scoped by `(hostId, portalId)`. */
+export function selectPortalHeartbeat(
+  s: Pick<PortalState, "heartbeatsById"> & Partial<Pick<PortalState, "heartbeatsByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): PortalHeartbeatPayload | undefined {
+  if (!portalId) return undefined;
+  const key = makePortalKey(hostId, portalId);
+  return s.heartbeatsByKey?.[key] ?? s.heartbeatsById[key] ?? s.heartbeatsById[portalId];
+}
+
+/** Looks up `openSeq` strictly scoped by `(hostId, portalId)`. */
+export function selectPortalOpenSeq(
+  s: Pick<PortalState, "openSeqById"> & Partial<Pick<PortalState, "openSeqByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): number {
+  if (!portalId) return 0;
+  const key = makePortalKey(hostId, portalId);
+  return s.openSeqByKey?.[key] ?? s.openSeqById[key] ?? s.openSeqById[portalId] ?? 0;
+}
+
+/** Looks up `openedAt` strictly scoped by `(hostId, portalId)`. */
+export function selectPortalOpenedAt(
+  s: Pick<PortalState, "openedAtById"> & Partial<Pick<PortalState, "openedAtByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): number | undefined {
+  if (!portalId) return undefined;
+  const key = makePortalKey(hostId, portalId);
+  return s.openedAtByKey?.[key] ?? s.openedAtById[key] ?? s.openedAtById[portalId];
+}
+
+/** Looks up a `PortalFileTicket` strictly scoped by `(hostId, portalId)`. */
+export function selectPortalTicket(
+  s: Pick<PortalState, "ticketsById"> & Partial<Pick<PortalState, "ticketsByKey">>,
+  hostId: string | null | undefined,
+  portalId: string | null | undefined,
+): PortalFileTicket | undefined {
+  if (!portalId) return undefined;
+  const key = makePortalKey(hostId, portalId);
+  return s.ticketsByKey?.[key] ?? s.ticketsById[key] ?? s.ticketsById[portalId];
+}
+
 export function filterVisiblePortalItems(opts: {
   itemsById: Record<string, PortalItem>;
   dismissedIds: Record<string, true>;
@@ -212,12 +333,14 @@ export function filterVisiblePortalItems(opts: {
     .filter((i) => {
       if (i.hostId !== opts.agent.deviceId) return false;
       if (i.agentKey !== opts.agent.key) return false;
-      if (opts.dismissedIds[i.id]) return false;
+      const key = makePortalKey(i.hostId, i.id);
+      if (opts.dismissedIds[key] || opts.dismissedIds[i.id]) return false;
       return true;
     })
     .sort(
       (a, b) =>
-        (opts.openedAtById?.[b.id] ?? b.updatedAt) - (opts.openedAtById?.[a.id] ?? a.updatedAt) ||
+        (opts.openedAtById?.[makePortalKey(b.hostId, b.id)] ?? opts.openedAtById?.[b.id] ?? b.updatedAt) -
+          (opts.openedAtById?.[makePortalKey(a.hostId, a.id)] ?? opts.openedAtById?.[a.id] ?? a.updatedAt) ||
         a.id.localeCompare(b.id),
     );
 }
@@ -515,12 +638,21 @@ interface PortalState {
   framesById: Record<string, PortalFramePayload>;
   heartbeatsById: Record<string, PortalHeartbeatPayload>;
   ticketsById: Record<string, PortalFileTicket>;
+  /** Authoritative host-scoped maps keyed by `${hostId}:${portalId}` so identical bare IDs across hosts never collide. */
+  itemsByKey: Record<string, PortalItem>;
+  framesByKey: Record<string, PortalFramePayload>;
+  heartbeatsByKey: Record<string, PortalHeartbeatPayload>;
+  ticketsByKey: Record<string, PortalFileTicket>;
   capsByHost: Record<string, HostPortalCapabilities>;
   windowsByHost: Record<string, RemoteWindowInfo[]>;
   dismissedIds: Record<string, true>;
   manualIds: Record<string, true>;
   openSeqById: Record<string, number>;
   openedAtById: Record<string, number>;
+  dismissedByKey: Record<string, true>;
+  manualByKey: Record<string, true>;
+  openSeqByKey: Record<string, number>;
+  openedAtByKey: Record<string, number>;
 }
 
 const initialState: PortalState = {
@@ -528,12 +660,20 @@ const initialState: PortalState = {
   framesById: {},
   heartbeatsById: {},
   ticketsById: {},
+  itemsByKey: {},
+  framesByKey: {},
+  heartbeatsByKey: {},
+  ticketsByKey: {},
   capsByHost: {},
   windowsByHost: {},
   dismissedIds: {},
   manualIds: {},
   openSeqById: {},
   openedAtById: {},
+  dismissedByKey: {},
+  manualByKey: {},
+  openSeqByKey: {},
+  openedAtByKey: {},
 };
 
 export interface PortalResolvedTransport {
@@ -690,9 +830,14 @@ function rawCursorSignature(c: BrowserCursorOverlay): string {
   return `${c.at}|${c.x}|${c.y}|${c.op ?? ""}|${c.label ?? ""}|${c.fromX ?? ""}|${c.fromY ?? ""}`;
 }
 
-function clearPortalCursorCache(portalId: string): void {
-  lastRawCursorByKey.delete(`${portalId}:aib`);
-  lastRawCursorByKey.delete(`${portalId}:cu`);
+function clearPortalCursorCache(portalId: string, hostId?: string): void {
+  const key = makePortalKey(hostId, portalId);
+  lastRawCursorByKey.delete(`${key}:aib`);
+  lastRawCursorByKey.delete(`${key}:cu`);
+  if (key !== portalId) {
+    lastRawCursorByKey.delete(`${portalId}:aib`);
+    lastRawCursorByKey.delete(`${portalId}:cu`);
+  }
 }
 
 /**
@@ -739,25 +884,26 @@ function normalizePortalItemCursors(
   isOpened: boolean,
   nowMs = Date.now(),
 ): PortalItem {
+  const itemKey = makePortalKey(item.hostId, item.id);
   if (isOpened) {
-    clearPortalCursorCache(item.id);
+    clearPortalCursorCache(item.id, item.hostId);
   }
   const nextAibCursor = normalizePortalCursorClock(
     item.aiBrowserCursor,
     isOpened ? undefined : prevItem?.aiBrowserCursor,
-    `${item.id}:aib`,
+    `${itemKey}:aib`,
     nowMs,
   );
   const nextCuCursor = item.computerUse
     ? normalizePortalCursorClock(
         item.computerUse.cursor,
         isOpened ? undefined : prevItem?.computerUse?.cursor,
-        `${item.id}:cu`,
+        `${itemKey}:cu`,
         nowMs,
       )
     : undefined;
   if (!item.computerUse) {
-    lastRawCursorByKey.delete(`${item.id}:cu`);
+    lastRawCursorByKey.delete(`${itemKey}:cu`);
   }
   const aibChanged = nextAibCursor !== item.aiBrowserCursor;
   const cuChanged = Boolean(item.computerUse && nextCuCursor !== item.computerUse.cursor);
@@ -794,7 +940,52 @@ export function resetPortalClientStateForTest(): void {
 }
 
 function setState(updater: (prev: PortalState) => PortalState): void {
-  state = updater(state);
+  const prev = state;
+  let next = updater(prev);
+  if (next === prev) return;
+  const itemsChanged = next.itemsByKey !== prev.itemsByKey;
+  const framesChanged = next.framesByKey !== prev.framesByKey;
+  const heartbeatsChanged = next.heartbeatsByKey !== prev.heartbeatsByKey;
+  const ticketsChanged = next.ticketsByKey !== prev.ticketsByKey;
+  const dismissedChanged = next.dismissedByKey !== prev.dismissedByKey;
+  const manualChanged = next.manualByKey !== prev.manualByKey;
+  const openSeqChanged = next.openSeqByKey !== prev.openSeqByKey;
+  const openedAtChanged = next.openedAtByKey !== prev.openedAtByKey;
+  if (
+    itemsChanged ||
+    framesChanged ||
+    heartbeatsChanged ||
+    ticketsChanged ||
+    dismissedChanged ||
+    manualChanged ||
+    openSeqChanged ||
+    openedAtChanged
+  ) {
+    next = {
+      ...next,
+      ...(itemsChanged ? { itemsById: projectHostScopedRecord(next.itemsByKey, (_k, v) => v.id) } : {}),
+      ...(framesChanged ? { framesById: projectHostScopedRecord(next.framesByKey, (_k, v) => v.portalId) } : {}),
+      ...(heartbeatsChanged
+        ? { heartbeatsById: projectHostScopedRecord(next.heartbeatsByKey, (_k, v) => v.portalId) }
+        : {}),
+      ...(ticketsChanged
+        ? { ticketsById: projectHostScopedRecord(next.ticketsByKey, (k) => parsePortalKey(k).portalId) }
+        : {}),
+      ...(dismissedChanged
+        ? { dismissedIds: projectHostScopedRecord(next.dismissedByKey, (k) => parsePortalKey(k).portalId) }
+        : {}),
+      ...(manualChanged
+        ? { manualIds: projectHostScopedRecord(next.manualByKey, (k) => parsePortalKey(k).portalId) }
+        : {}),
+      ...(openSeqChanged
+        ? { openSeqById: projectHostScopedRecord(next.openSeqByKey, (k) => parsePortalKey(k).portalId) }
+        : {}),
+      ...(openedAtChanged
+        ? { openedAtById: projectHostScopedRecord(next.openedAtByKey, (k) => parsePortalKey(k).portalId) }
+        : {}),
+    };
+  }
+  state = next;
   for (const fn of listeners) fn();
 }
 
@@ -875,30 +1066,30 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   if (!ev || typeof ev !== "object") return;
   const e = ev as Partial<PortalStreamEvent>;
   if (e.kind === "portal_event" && e.item) {
-    const item = e.item;
-    const resolvedHostId = item.hostId || hostId || "";
+    const rawItem = e.item;
+    const resolvedHostId = rawItem.hostId || hostId || "";
+    const item: PortalItem = resolvedHostId && !rawItem.hostId ? { ...rawItem, hostId: resolvedHostId } : rawItem;
+    const key = makePortalKey(resolvedHostId, item.id);
     if (e.action === "closed") {
-      const prevItem = state.itemsById[item.id];
+      const prevItem = selectPortalItem(state, resolvedHostId, item.id);
       const closedItem: PortalItem = prevItem
         ? { ...prevItem, ...item, ...(resolvedHostId ? { hostId: resolvedHostId } : {}) }
-        : resolvedHostId && !item.hostId
-          ? { ...item, hostId: resolvedHostId }
-          : item;
-      clearPortalCursorCache(item.id);
+        : item;
+      clearPortalCursorCache(item.id, resolvedHostId);
       recordPortalClosedTombstone(resolvedHostId, item.id);
       setState((prev) => {
-        if (!prev.itemsById[item.id] && !prev.framesById[item.id] && !prev.heartbeatsById[item.id]) return prev;
-        const itemsById = { ...prev.itemsById };
-        delete itemsById[item.id];
-        const framesById = { ...prev.framesById };
-        delete framesById[item.id];
-        const heartbeatsById = { ...prev.heartbeatsById };
-        delete heartbeatsById[item.id];
-        const ticketsById = { ...prev.ticketsById };
-        delete ticketsById[item.id];
-        const openedAtById = { ...prev.openedAtById };
-        delete openedAtById[item.id];
-        return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
+        if (!prev.itemsByKey[key] && !prev.framesByKey[key] && !prev.heartbeatsByKey[key]) return prev;
+        const itemsByKey = { ...prev.itemsByKey };
+        delete itemsByKey[key];
+        const framesByKey = { ...prev.framesByKey };
+        delete framesByKey[key];
+        const heartbeatsByKey = { ...prev.heartbeatsByKey };
+        delete heartbeatsByKey[key];
+        const ticketsByKey = { ...prev.ticketsByKey };
+        delete ticketsByKey[key];
+        const openedAtByKey = { ...prev.openedAtByKey };
+        delete openedAtByKey[key];
+        return { ...prev, itemsByKey, framesByKey, heartbeatsByKey, ticketsByKey, openedAtByKey };
       });
       notifyPortalClosed(closedItem);
     } else {
@@ -910,10 +1101,10 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
       }
       const nowMs = Date.now();
       setState((prev) => {
-        const dismissedIds = { ...prev.dismissedIds };
-        const openSeqById = { ...prev.openSeqById };
-        const openedAtById = { ...prev.openedAtById };
-        const prevItem = prev.itemsById[item.id];
+        const dismissedByKey = { ...prev.dismissedByKey };
+        const openSeqByKey = { ...prev.openSeqByKey };
+        const openedAtByKey = { ...prev.openedAtByKey };
+        const prevItem = prev.itemsByKey[key];
         const normalizedItem = normalizePortalItemCursors(
           item,
           prevItem,
@@ -921,11 +1112,12 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
           nowMs,
         );
         if (e.action === "opened") {
-          delete dismissedIds[item.id];
-          openSeqById[item.id] = (openSeqById[item.id] ?? 0) + 1;
-          openedAtById[item.id] = e.at ?? normalizedItem.updatedAt ?? nowMs;
-        } else if (openedAtById[item.id] === undefined) {
-          openedAtById[item.id] = prevItem?.updatedAt ?? normalizedItem.updatedAt ?? normalizedItem.createdAt;
+          delete dismissedByKey[key];
+          delete dismissedByKey[item.id];
+          openSeqByKey[key] = (openSeqByKey[key] ?? 0) + 1;
+          openedAtByKey[key] = e.at ?? normalizedItem.updatedAt ?? nowMs;
+        } else if (openedAtByKey[key] === undefined) {
+          openedAtByKey[key] = prevItem?.updatedAt ?? normalizedItem.updatedAt ?? normalizedItem.createdAt;
         }
         const storedItem =
           e.action === "opened" || !prevItem
@@ -933,10 +1125,10 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
             : mergePortalItemUpdatedAt(prevItem, normalizedItem, e.at);
         return {
           ...prev,
-          itemsById: { ...prev.itemsById, [item.id]: storedItem },
-          dismissedIds,
-          openSeqById,
-          openedAtById,
+          itemsByKey: { ...prev.itemsByKey, [key]: storedItem },
+          dismissedByKey,
+          openSeqByKey,
+          openedAtByKey,
         };
       });
     }
@@ -946,9 +1138,10 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
     const hb = e as PortalHeartbeatPayload;
     const hbHostId = hostId || state.itemsById[hb.portalId]?.hostId || "";
     if (hbHostId && isPortalMarkedClosed(hbHostId, hb.portalId)) return;
+    const hbKey = makePortalKey(hbHostId, hb.portalId);
     setState((prev) => ({
       ...prev,
-      heartbeatsById: { ...prev.heartbeatsById, [hb.portalId]: hb },
+      heartbeatsByKey: { ...prev.heartbeatsByKey, [hbKey]: hb },
     }));
     return;
   }
@@ -956,6 +1149,7 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
     const raw = e as PortalFramePayload;
     const frameHostId = hostId || state.itemsById[raw.portalId]?.hostId || "";
     if (frameHostId && isPortalMarkedClosed(frameHostId, raw.portalId)) return;
+    const frameKey = makePortalKey(frameHostId, raw.portalId);
     const resolvedTransport =
       raw.transport ??
       (hostId ? (getDirectLink(hostId)?.linkKind ?? "relay") : undefined);
@@ -967,14 +1161,14 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         (raw.data ? Math.floor((raw.data.length * 3) / 4) : 0),
       ...(resolvedTransport ? { transport: resolvedTransport } : {}),
     };
-    const directActive = hasDirectFrameListeners(hostId, frame.portalId);
+    const directActive = hasDirectFrameListeners(frameHostId || hostId, frame.portalId);
     if (directActive) {
-      dispatchDirectFrame(hostId, frame);
+      dispatchDirectFrame(frameHostId || hostId, frame);
       // Throttle React store updates while direct canvas listeners own high-FPS rendering.
-      const dKey = directFrameKey(hostId, frame.portalId);
+      const dKey = directFrameKey(frameHostId || hostId, frame.portalId);
       const prevState = portalStore.get();
-      const curFrame = prevState.framesById[frame.portalId];
-      const existing = prevState.itemsById[frame.portalId];
+      const curFrame = prevState.framesByKey[frameKey];
+      const existing = prevState.itemsByKey[frameKey];
       const metaChanged = Boolean(
         !curFrame ||
           (existing &&
@@ -991,9 +1185,9 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
       lastDirectStoreCommitAt.set(dKey, now);
     }
     setState((prev) => {
-      const cur = prev.framesById[frame.portalId];
+      const cur = prev.framesByKey[frameKey];
       if (cur && cur.seq >= frame.seq && cur.at >= frame.at) return prev;
-      const existing = prev.itemsById[frame.portalId];
+      const existing = prev.itemsByKey[frameKey];
       let nextItem: PortalItem | undefined;
       if (existing) {
         const isEgo = Boolean(existing.egoSpace);
@@ -1017,8 +1211,8 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
       }
       return {
         ...prev,
-        framesById: { ...prev.framesById, [frame.portalId]: frame },
-        ...(nextItem ? { itemsById: { ...prev.itemsById, [frame.portalId]: nextItem } } : {}),
+        framesByKey: { ...prev.framesByKey, [frameKey]: frame },
+        ...(nextItem ? { itemsByKey: { ...prev.itemsByKey, [frameKey]: nextItem } } : {}),
       };
     });
   }
@@ -1047,7 +1241,7 @@ export function subscribePortalFrameDirect(
     directFrameListeners.set(key, set);
   }
   set.add(cb);
-  const existing = portalStore.get().framesById[portalId];
+  const existing = selectPortalFrame(portalStore.get(), hostId, portalId);
   if (existing) cb(existing);
   return () => {
     const s = directFrameListeners.get(key);
@@ -1082,22 +1276,44 @@ function dispatchDirectFrame(hostId: string | undefined, frame: PortalFramePaylo
 
 /**
  * Pure snapshot reconciliation for one host's portal map: removes any portals belonging to `hostId`
- * that disappeared from the authoritative `liveItems` list and upserts all live entries.
+ * that disappeared from the authoritative `liveItems` list and upserts all live entries without
+ * colliding with identical bare IDs owned by other hosts.
  */
 export function reconcilePortalItemsForHost(
   prevItemsById: Record<string, PortalItem>,
   hostId: string,
   liveItems: readonly PortalItem[],
 ): Record<string, PortalItem> {
+  const byKey: Record<string, PortalItem> = {};
   const liveIds = new Set(liveItems.map((it) => it.id));
-  const next: Record<string, PortalItem> = {};
-  for (const [id, it] of Object.entries(prevItemsById)) {
-    if (it.hostId === hostId && !liveIds.has(id)) continue;
-    next[id] = it;
+  for (const it of Object.values(prevItemsById)) {
+    if (it.hostId === hostId && !liveIds.has(it.id)) continue;
+    byKey[makePortalKey(it.hostId, it.id)] = it;
   }
-  for (const item of liveItems) {
-    const prevItem = prevItemsById[item.id];
-    next[item.id] = mergePortalItemUpdatedAt(prevItem, item);
+  for (const rawItem of liveItems) {
+    const item = rawItem.hostId ? rawItem : { ...rawItem, hostId };
+    const key = makePortalKey(item.hostId, item.id);
+    const prevItem = byKey[key];
+    byKey[key] = mergePortalItemUpdatedAt(prevItem, item);
+  }
+  return projectHostScopedRecord(byKey, (_k, v) => v.id);
+}
+
+function reconcilePortalItemsByKeyForHost(
+  prevItemsByKey: Record<string, PortalItem>,
+  hostId: string,
+  liveItems: readonly PortalItem[],
+): Record<string, PortalItem> {
+  const liveKeys = new Set(liveItems.map((it) => makePortalKey(it.hostId || hostId, it.id)));
+  const next: Record<string, PortalItem> = {};
+  for (const [key, it] of Object.entries(prevItemsByKey)) {
+    if (it.hostId === hostId && !liveKeys.has(key)) continue;
+    next[key] = it;
+  }
+  for (const rawItem of liveItems) {
+    const item = rawItem.hostId ? rawItem : { ...rawItem, hostId };
+    const key = makePortalKey(item.hostId, item.id);
+    next[key] = mergePortalItemUpdatedAt(prevItemsByKey[key], item);
   }
   return next;
 }
@@ -1127,21 +1343,28 @@ export function pruneAiBrowserPortalsNotInSpaces(
 export function reconcileHostAiBrowserPortals(hostId: string, liveSpaceIds: ReadonlySet<string>): void {
   if (!hostId) return;
   setState((prev) => {
-    const nextItems = pruneAiBrowserPortalsNotInSpaces(prev.itemsById, hostId, liveSpaceIds);
-    if (nextItems === prev.itemsById) return prev;
-    const framesById = { ...prev.framesById };
-    const heartbeatsById = { ...prev.heartbeatsById };
-    const ticketsById = { ...prev.ticketsById };
-    const openedAtById = { ...prev.openedAtById };
-    for (const id of Object.keys(prev.itemsById)) {
-      if (!nextItems[id]) {
-        delete framesById[id];
-        delete heartbeatsById[id];
-        delete ticketsById[id];
-        delete openedAtById[id];
+    const nextItemsByKey = pruneAiBrowserPortalsNotInSpaces(prev.itemsByKey, hostId, liveSpaceIds);
+    if (nextItemsByKey === prev.itemsByKey) return prev;
+    const framesByKey = { ...prev.framesByKey };
+    const heartbeatsByKey = { ...prev.heartbeatsByKey };
+    const ticketsByKey = { ...prev.ticketsByKey };
+    const openedAtByKey = { ...prev.openedAtByKey };
+    for (const key of Object.keys(prev.itemsByKey)) {
+      if (!nextItemsByKey[key]) {
+        delete framesByKey[key];
+        delete heartbeatsByKey[key];
+        delete ticketsByKey[key];
+        delete openedAtByKey[key];
       }
     }
-    return { ...prev, itemsById: nextItems, framesById, heartbeatsById, ticketsById, openedAtById };
+    return {
+      ...prev,
+      itemsByKey: nextItemsByKey,
+      framesByKey,
+      heartbeatsByKey,
+      ticketsByKey,
+      openedAtByKey,
+    };
   });
 }
 
@@ -1150,33 +1373,34 @@ export function removeAiBrowserSpacePortals(hostId: string, spaceId: string): vo
   if (!hostId || !spaceId) return;
   const canonicalId = `ptl-aib-${spaceId}`;
   setState((prev) => {
-    const doomedIds: string[] = [];
-    for (const [id, it] of Object.entries(prev.itemsById)) {
-      if (it.hostId === hostId && (it.aiBrowserSpaceId === spaceId || id === canonicalId)) {
-        doomedIds.push(id);
+    const doomedKeys: string[] = [];
+    for (const [key, it] of Object.entries(prev.itemsByKey)) {
+      if (it.hostId === hostId && (it.aiBrowserSpaceId === spaceId || it.id === canonicalId)) {
+        doomedKeys.push(key);
       }
     }
-    if (!doomedIds.length) return prev;
-    const itemsById = { ...prev.itemsById };
-    const framesById = { ...prev.framesById };
-    const heartbeatsById = { ...prev.heartbeatsById };
-    const ticketsById = { ...prev.ticketsById };
-    const openedAtById = { ...prev.openedAtById };
-    for (const id of doomedIds) {
-      delete itemsById[id];
-      delete framesById[id];
-      delete heartbeatsById[id];
-      delete ticketsById[id];
-      delete openedAtById[id];
+    if (!doomedKeys.length) return prev;
+    const itemsByKey = { ...prev.itemsByKey };
+    const framesByKey = { ...prev.framesByKey };
+    const heartbeatsByKey = { ...prev.heartbeatsByKey };
+    const ticketsByKey = { ...prev.ticketsByKey };
+    const openedAtByKey = { ...prev.openedAtByKey };
+    for (const key of doomedKeys) {
+      delete itemsByKey[key];
+      delete framesByKey[key];
+      delete heartbeatsByKey[key];
+      delete ticketsByKey[key];
+      delete openedAtByKey[key];
     }
-    return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
+    return { ...prev, itemsByKey, framesByKey, heartbeatsByKey, ticketsByKey, openedAtByKey };
   });
 }
 
-export function dismissPortalInUi(portalId: string): void {
+export function dismissPortalInUi(portalId: string, hostId?: string): void {
+  const key = makePortalKey(hostId, portalId);
   setState((prev) => ({
     ...prev,
-    dismissedIds: { ...prev.dismissedIds, [portalId]: true },
+    dismissedByKey: { ...prev.dismissedByKey, [key]: true },
   }));
 }
 
@@ -1222,38 +1446,41 @@ export async function refreshHostPortals(
       throw err;
     }
     setState((prev) => {
-      const nextItems = { ...prev.itemsById };
-      const nextOpenedAt = { ...prev.openedAtById };
+      const nextItemsByKey = { ...prev.itemsByKey };
+      const nextOpenedAtByKey = { ...prev.openedAtByKey };
+      const liveKeySet = new Set(res.items.map((x) => makePortalKey(x.hostId || hostId, x.id)));
       if (agentKey) {
-        for (const [id, it] of Object.entries(nextItems)) {
-          if (it.hostId === hostId && it.agentKey === agentKey && !res.items.some((x) => x.id === id)) {
-            delete nextItems[id];
-            delete nextOpenedAt[id];
+        for (const [key, it] of Object.entries(nextItemsByKey)) {
+          if (it.hostId === hostId && it.agentKey === agentKey && !liveKeySet.has(key)) {
+            delete nextItemsByKey[key];
+            delete nextOpenedAtByKey[key];
           }
         }
       } else {
-        for (const [id, it] of Object.entries(nextItems)) {
-          if (it.hostId === hostId && !res.items.some((x) => x.id === id)) {
-            delete nextItems[id];
-            delete nextOpenedAt[id];
+        for (const [key, it] of Object.entries(nextItemsByKey)) {
+          if (it.hostId === hostId && !liveKeySet.has(key)) {
+            delete nextItemsByKey[key];
+            delete nextOpenedAtByKey[key];
           }
         }
       }
-      for (const item of res.items) {
+      for (const rawItem of res.items) {
+        const item = rawItem.hostId ? rawItem : { ...rawItem, hostId };
         if ((closedPortalTombstones.get(closedKey(hostId, item.id)) ?? 0) >= startedAt) {
           continue;
         }
         clearPortalClosedTombstone(hostId, item.id);
-        const prevItem = prev.itemsById[item.id];
-        nextItems[item.id] = mergePortalItemUpdatedAt(prevItem, item);
-        if (nextOpenedAt[item.id] === undefined) {
-          nextOpenedAt[item.id] = prevItem?.updatedAt ?? item.updatedAt ?? item.createdAt;
+        const key = makePortalKey(item.hostId, item.id);
+        const prevItem = prev.itemsByKey[key];
+        nextItemsByKey[key] = mergePortalItemUpdatedAt(prevItem, item);
+        if (nextOpenedAtByKey[key] === undefined) {
+          nextOpenedAtByKey[key] = prevItem?.updatedAt ?? item.updatedAt ?? item.createdAt;
         }
       }
       return {
         ...prev,
-        itemsById: nextItems,
-        openedAtById: nextOpenedAt,
+        itemsByKey: nextItemsByKey,
+        openedAtByKey: nextOpenedAtByKey,
         capsByHost: { ...prev.capsByHost, [hostId]: res.capabilities },
         ...(res.windows ? { windowsByHost: { ...prev.windowsByHost, [hostId]: res.windows } } : {}),
       };
@@ -1276,40 +1503,44 @@ export async function openPortalSurface(
     throw err;
   });
   clearPortalClosedTombstone(hostId, res.item.id);
+  const openedItem = res.item.hostId ? res.item : { ...res.item, hostId };
+  const openedKey = makePortalKey(openedItem.hostId, openedItem.id);
   setState((prev) => {
-    const dismissedIds = { ...prev.dismissedIds };
-    delete dismissedIds[res.item.id];
+    const dismissedByKey = { ...prev.dismissedByKey };
+    delete dismissedByKey[openedKey];
+    delete dismissedByKey[openedItem.id];
     return {
       ...prev,
-      itemsById: { ...prev.itemsById, [res.item.id]: res.item },
-      ...(res.ticket ? { ticketsById: { ...prev.ticketsById, [res.item.id]: res.ticket } } : {}),
-      dismissedIds,
-      manualIds: { ...prev.manualIds, [res.item.id]: true },
-      openSeqById: { ...prev.openSeqById, [res.item.id]: (prev.openSeqById[res.item.id] ?? 0) + 1 },
-      openedAtById: { ...prev.openedAtById, [res.item.id]: res.item.updatedAt ?? Date.now() },
+      itemsByKey: { ...prev.itemsByKey, [openedKey]: openedItem },
+      ...(res.ticket ? { ticketsByKey: { ...prev.ticketsByKey, [openedKey]: res.ticket } } : {}),
+      dismissedByKey,
+      manualByKey: { ...prev.manualByKey, [openedKey]: true },
+      openSeqByKey: { ...prev.openSeqByKey, [openedKey]: (prev.openSeqByKey[openedKey] ?? 0) + 1 },
+      openedAtByKey: { ...prev.openedAtByKey, [openedKey]: openedItem.updatedAt ?? Date.now() },
     };
   });
   return res;
 }
 
 export async function closePortalSurface(hostId: string, portalId: string): Promise<void> {
-  logger.info("portal", "portal.close", { portalId });
-  const prevItem = state.itemsById[portalId];
-  clearPortalCursorCache(portalId);
+  logger.info("portal", "portal.close", { hostId, portalId });
+  const key = makePortalKey(hostId, portalId);
+  const prevItem = selectPortalItem(state, hostId, portalId);
+  clearPortalCursorCache(portalId, hostId);
   recordPortalClosedTombstone(hostId, portalId);
   await rpcCall(hostId, "portal.close", { portalId }).catch(() => {});
   setState((prev) => {
-    const itemsById = { ...prev.itemsById };
-    delete itemsById[portalId];
-    const framesById = { ...prev.framesById };
-    delete framesById[portalId];
-    const heartbeatsById = { ...prev.heartbeatsById };
-    delete heartbeatsById[portalId];
-    const ticketsById = { ...prev.ticketsById };
-    delete ticketsById[portalId];
-    const openedAtById = { ...prev.openedAtById };
-    delete openedAtById[portalId];
-    return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
+    const itemsByKey = { ...prev.itemsByKey };
+    delete itemsByKey[key];
+    const framesByKey = { ...prev.framesByKey };
+    delete framesByKey[key];
+    const heartbeatsByKey = { ...prev.heartbeatsByKey };
+    delete heartbeatsByKey[key];
+    const ticketsByKey = { ...prev.ticketsByKey };
+    delete ticketsByKey[key];
+    const openedAtByKey = { ...prev.openedAtByKey };
+    delete openedAtByKey[key];
+    return { ...prev, itemsByKey, framesByKey, heartbeatsByKey, ticketsByKey, openedAtByKey };
   });
   if (prevItem) {
     notifyPortalClosed(prevItem);
@@ -1362,11 +1593,13 @@ export function capturePortalFrameOnce(
         return null;
       }
       if (res.item) {
+        const resItem = res.item.hostId ? res.item : { ...res.item, hostId: resHostId };
+        const resKey = makePortalKey(resItem.hostId, resItem.id);
         setState((prev) => ({
           ...prev,
-          itemsById: {
-            ...prev.itemsById,
-            [res.item!.id]: mergePortalItemUpdatedAt(prev.itemsById[res.item!.id], res.item!),
+          itemsByKey: {
+            ...prev.itemsByKey,
+            [resKey]: mergePortalItemUpdatedAt(prev.itemsByKey[resKey], resItem),
           },
         }));
       }
@@ -1491,22 +1724,23 @@ export function isPortalMarkedClosed(hostId: string, portalId: string): boolean 
 export function markPortalClosed(hostId: string, portalId: string): void {
   const key = closedKey(hostId, portalId);
   if (closedPortals.has(key)) return;
-  const prevItem = state.itemsById[portalId];
-  clearPortalCursorCache(portalId);
+  const pKey = makePortalKey(hostId, portalId);
+  const prevItem = selectPortalItem(state, hostId, portalId);
+  clearPortalCursorCache(portalId, hostId);
   recordPortalClosedTombstone(hostId, portalId);
   setState((prev) => {
-    if (!prev.itemsById[portalId] && !prev.framesById[portalId] && !prev.heartbeatsById[portalId]) return prev;
-    const itemsById = { ...prev.itemsById };
-    delete itemsById[portalId];
-    const framesById = { ...prev.framesById };
-    delete framesById[portalId];
-    const heartbeatsById = { ...prev.heartbeatsById };
-    delete heartbeatsById[portalId];
-    const ticketsById = { ...prev.ticketsById };
-    delete ticketsById[portalId];
-    const openedAtById = { ...prev.openedAtById };
-    delete openedAtById[portalId];
-    return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
+    if (!prev.itemsByKey[pKey] && !prev.framesByKey[pKey] && !prev.heartbeatsByKey[pKey]) return prev;
+    const itemsByKey = { ...prev.itemsByKey };
+    delete itemsByKey[pKey];
+    const framesByKey = { ...prev.framesByKey };
+    delete framesByKey[pKey];
+    const heartbeatsByKey = { ...prev.heartbeatsByKey };
+    delete heartbeatsByKey[pKey];
+    const ticketsByKey = { ...prev.ticketsByKey };
+    delete ticketsByKey[pKey];
+    const openedAtByKey = { ...prev.openedAtByKey };
+    delete openedAtByKey[pKey];
+    return { ...prev, itemsByKey, framesByKey, heartbeatsByKey, ticketsByKey, openedAtByKey };
   });
   if (prevItem) {
     notifyPortalClosed(prevItem);
@@ -1531,14 +1765,15 @@ export async function sendPortalInput(
     throw err;
   }
   if (res.url || res.title) {
+    const pKey = makePortalKey(hostId, portalId);
     setState((prev) => {
-      const existing = prev.itemsById[portalId];
+      const existing = prev.itemsByKey[pKey];
       if (!existing) return prev;
       return {
         ...prev,
-        itemsById: {
-          ...prev.itemsById,
-          [portalId]: {
+        itemsByKey: {
+          ...prev.itemsByKey,
+          [pKey]: {
             ...existing,
             ...(res.url ? { url: res.url } : {}),
             ...(res.title ? { title: res.title } : {}),
@@ -1627,33 +1862,34 @@ function attachHostPortalWatcherStream(hostId: string, entry: HostPortalWatcherE
           const liveItems = st.result.items as PortalItem[];
           const droppedItems: PortalItem[] = [];
           setState((prev) => {
-            const nextItems = reconcilePortalItemsForHost(prev.itemsById, hostId, liveItems);
-            const nextOpenedAt = { ...prev.openedAtById };
-            const nextFrames = { ...prev.framesById };
-            const nextHeartbeats = { ...prev.heartbeatsById };
-            const nextTickets = { ...prev.ticketsById };
-            for (const [id, prevItem] of Object.entries(prev.itemsById)) {
-              if (!nextItems[id]) {
+            const nextItemsByKey = reconcilePortalItemsByKeyForHost(prev.itemsByKey, hostId, liveItems);
+            const nextOpenedAtByKey = { ...prev.openedAtByKey };
+            const nextFramesByKey = { ...prev.framesByKey };
+            const nextHeartbeatsByKey = { ...prev.heartbeatsByKey };
+            const nextTicketsByKey = { ...prev.ticketsByKey };
+            for (const [key, prevItem] of Object.entries(prev.itemsByKey)) {
+              if (!nextItemsByKey[key]) {
                 droppedItems.push(prevItem);
-                delete nextOpenedAt[id];
-                delete nextFrames[id];
-                delete nextHeartbeats[id];
-                delete nextTickets[id];
+                delete nextOpenedAtByKey[key];
+                delete nextFramesByKey[key];
+                delete nextHeartbeatsByKey[key];
+                delete nextTicketsByKey[key];
               }
             }
             for (const item of liveItems) {
               clearPortalClosedTombstone(hostId, item.id);
-              if (nextOpenedAt[item.id] === undefined) {
-                nextOpenedAt[item.id] = prev.itemsById[item.id]?.updatedAt ?? item.updatedAt ?? item.createdAt;
+              const key = makePortalKey(item.hostId || hostId, item.id);
+              if (nextOpenedAtByKey[key] === undefined) {
+                nextOpenedAtByKey[key] = prev.itemsByKey[key]?.updatedAt ?? item.updatedAt ?? item.createdAt;
               }
             }
             return {
               ...prev,
-              itemsById: nextItems,
-              openedAtById: nextOpenedAt,
-              framesById: nextFrames,
-              heartbeatsById: nextHeartbeats,
-              ticketsById: nextTickets,
+              itemsByKey: nextItemsByKey,
+              openedAtByKey: nextOpenedAtByKey,
+              framesByKey: nextFramesByKey,
+              heartbeatsByKey: nextHeartbeatsByKey,
+              ticketsByKey: nextTicketsByKey,
             };
           });
           for (const dropped of droppedItems) {
@@ -1934,7 +2170,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
     if (!group.running || group.subs.size === 0 || localPortalCaptureGroups.get(groupKey) !== group) return;
     const merged = mergeLocalPortalCaptureOptions([...group.subs.values()]);
     const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, merged.fps)));
-    const latestWindowId = state.itemsById[group.portalId]?.windowId || group.windowId;
+    const latestWindowId = selectPortalItem(state, group.hostId, group.portalId)?.windowId || group.windowId;
     group.windowId = latestWindowId;
     const startedAt = Date.now();
     void native
@@ -1968,7 +2204,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
         const metaLen = view.getUint32(1, false);
         const metaEnd = Math.min(bytes.byteLength, 5 + metaLen);
         const meta = utf8Decode(bytes.subarray(5, metaEnd));
-        const curItem = state.itemsById[group.portalId];
+        const curItem = selectPortalItem(state, group.hostId, group.portalId);
         const parsed = parseLocalPortalCaptureMeta(meta, curItem);
 
         if (status === LOCAL_CAPTURE_STATUS_PERM_DENIED) {
@@ -1978,7 +2214,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
             .catch(() => null)
             .then((perms) => {
               if (!group.running || localPortalCaptureGroups.get(groupKey) !== group) return;
-              const latestItem = state.itemsById[group.portalId];
+              const latestItem = selectPortalItem(state, group.hostId, group.portalId);
               const nextMsg =
                 perms?.screenRecording === "granted"
                   ? LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG
@@ -2281,7 +2517,7 @@ export function subscribePortalFrames(
       // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
       initialFallbackTimer = setTimeout(() => {
         initialFallbackTimer = null;
-        if (!alive || streamSuspended || lastStreamActivityAt > 0 || state.framesById[portalId] || isPortalMarkedClosed(hostId, portalId)) {
+        if (!alive || streamSuspended || lastStreamActivityAt > 0 || selectPortalFrame(state, hostId, portalId) || isPortalMarkedClosed(hostId, portalId)) {
           return;
         }
         void capture().catch((err) => {
@@ -2292,8 +2528,8 @@ export function subscribePortalFrames(
             return;
           }
           consecutivePollErrors += 1;
-          const curItem = state.itemsById[portalId];
-          if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
+          const curItem = selectPortalItem(state, hostId, portalId);
+          if (curItem && !curItem.streamError && !selectPortalFrame(state, hostId, portalId) && consecutivePollErrors >= 2) {
             ingestPortalStreamEvent(
               {
                 kind: "portal_event",
@@ -2335,7 +2571,7 @@ export function subscribePortalFrames(
               void capture().catch(err => { if (isPortalClosedError(err)) stopSubscription(); });
             }
           }
-          const hasFrameYet = Boolean(state.framesById[portalId]);
+          const hasFrameYet = Boolean(selectPortalFrame(state, hostId, portalId));
           if (
             ev?.portalId === portalId &&
             (ev?.kind === "portal_frame" || (ev?.kind === "portal_heartbeat" && hasFrameYet))
@@ -2371,7 +2607,7 @@ export function subscribePortalFrames(
         (st) => {
           if (alive && !streamSuspended && st?.kind === "live") {
             streamLive = true;
-            if (lastStreamActivityAt === 0 && state.framesById[portalId]) {
+            if (lastStreamActivityAt === 0 && selectPortalFrame(state, hostId, portalId)) {
               lastStreamActivityAt = Date.now();
             }
           }
@@ -2381,9 +2617,9 @@ export function subscribePortalFrames(
 
       pollTimer = setInterval(() => {
         if (!alive || streamSuspended || busy || isPortalMarkedClosed(hostId, portalId)) return;
-        const hasFrame = Boolean(state.framesById[portalId]);
+        const hasFrame = Boolean(selectPortalFrame(state, hostId, portalId));
         if (hasFrame && streamLive && lastStreamActivityAt > 0 && Date.now() - lastStreamActivityAt < 2600) return;
-        if (state.itemsById[portalId]?.streamError) {
+        if (selectPortalItem(state, hostId, portalId)?.streamError) {
           const now = Date.now();
           if (now - lastErrorPollAt < 4000) return;
           lastErrorPollAt = now;
@@ -2400,8 +2636,8 @@ export function subscribePortalFrames(
               return;
             }
             consecutivePollErrors += 1;
-            const curItem = state.itemsById[portalId];
-            if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 3) {
+            const curItem = selectPortalItem(state, hostId, portalId);
+            if (curItem && !curItem.streamError && !selectPortalFrame(state, hostId, portalId) && consecutivePollErrors >= 3) {
               ingestPortalStreamEvent(
                 {
                   kind: "portal_event",
@@ -2425,7 +2661,7 @@ export function subscribePortalFrames(
     stopImpl = stopSubscription;
   };
 
-  const item = state.itemsById[portalId];
+  const item = selectPortalItem(state, hostId, portalId);
   const isLocalMacWindow = shouldUseLocalMacWindowCapture({
     localBinaryCaptureSupported,
     isTauriApp: isTauri(),
