@@ -8,15 +8,20 @@
  *
  *   bottomSpacerHeight = activeAnchorActive
  *     ? Math.max(0, viewportHeight - activeTurnHeight - topBreathingPx - baseBottomInsetPx)
- *     : 0
+ *     : userScrolledAway && frozenSpacerHeight !== null
+ *       ? frozenSpacerHeight
+ *       : 0
  *
  * Core invariants:
  * - While `activeTurnHeight <= viewportHeight - topBreathingPx - baseBottomInsetPx`,
  *   every `+ΔH` streaming growth contracts `bottomSpacerHeight` by the exact `-ΔH`,
  *   keeping the active user prompt top Y coordinate locked at `topBreathingPx` (0px drift).
  * - Works identically for 1-message short threads and 200-message long threads.
- * - Immediately yields ownership (`userScrolledAway = true`, `bottomSpacerHeight = 0`)
- *   the moment the user initiates a manual drag, never stealing scroll back while AI streams.
+ * - On manual user drag (`markUserScrolledAway`), immediately releases auto-pin control
+ *   (`shouldPinToAnchor = false`, never stealing scroll back while AI streams) while
+ *   freezing `bottomSpacerHeight` at its current height so the inverted list experiences
+ *   0px jump underneath the user's finger. The frozen spacer resets cleanly on the next
+ *   send (`activateViewportAnchorForTurn`) or thread clear/switch (`clearViewportAnchor`).
  * - Recomputes seamlessly when soft keyboard dismissal enlarges `viewportHeight`.
  */
 
@@ -58,6 +63,12 @@ export interface ChatViewportAnchorState {
   readonly activeTurnHeight: number;
   /** Set immediately on manual user drag so the viewport never fights user scrolling. */
   readonly userScrolledAway: boolean;
+  /**
+   * Frozen spacer height captured at the exact instant the user begins dragging so an
+   * inverted list never collapses underneath the user's finger (`0px` touch-start jump).
+   * Cleared on the next `activateViewportAnchorForTurn` or `clearViewportAnchor`.
+   */
+  readonly frozenSpacerHeight: number | null;
   /** Top breathing margin (px) between viewport top and anchored user bubble top. */
   readonly topBreathingPx: number;
   /** Fixed visual bottom padding/inset (px) already present underneath the dynamic spacer. */
@@ -89,6 +100,32 @@ export interface ComputeMeasuredTurnHeightInput {
   readonly heightsByKey: ReadonlyMap<string, number>;
   readonly rowGapPx: number;
   readonly trailingIndicatorHeight?: number;
+  /**
+   * Previous standalone thinking/status indicator height preserved as a transition floor
+   * while a newly mounted active-turn item (e.g. first assistant bubble) awaits its initial
+   * `onLayout`, eliminating any 1-frame upward spacer bounce during Thinking -> Bubble handoff.
+   */
+  readonly pendingTransitionFloorHeight?: number;
+}
+
+export interface InvertedAnchorRowLike {
+  readonly id: string;
+  readonly type: string;
+  readonly eventId?: string;
+}
+
+export interface ResolveInvertedTurnAnchorInput {
+  readonly rows: readonly InvertedAnchorRowLike[];
+  readonly startIndex?: number;
+  readonly activeTurnId: string | null;
+  readonly resolvedCanonicalId: string | null;
+  readonly echoedCanonicalId: string | null;
+  readonly baselineUserIds: ReadonlySet<string> | null;
+}
+
+export interface ResolveInvertedTurnAnchorResult {
+  readonly index: number;
+  readonly canonicalId: string | null;
 }
 
 function sanitizeNonNegativePx(value: number | undefined, fallback = 0): number {
@@ -105,6 +142,7 @@ export function createChatViewportAnchorState(
     viewportHeight: sanitizeNonNegativePx(options?.viewportHeight, 0),
     activeTurnHeight: 0,
     userScrolledAway: false,
+    frozenSpacerHeight: null,
     topBreathingPx: sanitizeNonNegativePx(options?.topBreathingPx, GOLDEN_TOP_BREATHING_PX),
     baseBottomInsetPx: sanitizeNonNegativePx(options?.baseBottomInsetPx, 0),
   };
@@ -112,8 +150,8 @@ export function createChatViewportAnchorState(
 
 /**
  * Engages (or retargets) the golden reading anchor for a newly sent user turn.
- * Immediately clears `userScrolledAway` and bumps `sendEpoch` so rapid consecutive sends
- * cleanly transition focus to the latest prompt.
+ * Immediately clears `userScrolledAway` and `frozenSpacerHeight` and bumps `sendEpoch` so
+ * rapid consecutive sends cleanly transition focus to the latest prompt.
  */
 export function activateViewportAnchorForTurn(
   state: ChatViewportAnchorState,
@@ -128,6 +166,7 @@ export function activateViewportAnchorForTurn(
     sendEpoch: state.sendEpoch + 1,
     activeTurnHeight: sanitizeNonNegativePx(initialTurnHeight, 0),
     userScrolledAway: false,
+    frozenSpacerHeight: null,
   };
 }
 
@@ -177,8 +216,10 @@ export function updateActiveTurnHeight(
 }
 
 /**
- * Immediately relinquishes golden viewport anchor ownership when the user manually drags
- * the message list. Subsequent streaming growth or viewport resizes will never pull scroll back.
+ * Immediately relinquishes golden viewport anchor auto-pin ownership when the user manually
+ * drags the message list while freezing `bottomSpacerHeight` at its current height so the
+ * inverted list experiences 0px jump underneath the user's finger.
+ * Subsequent streaming growth or viewport resizes will never pull scroll back.
  */
 export function markUserScrolledAway(
   state: ChatViewportAnchorState,
@@ -186,9 +227,11 @@ export function markUserScrolledAway(
   if (state.userScrolledAway || state.activeTurnId === null) {
     return state;
   }
+  const frozenSpacerHeight = computeViewportAnchorMetrics(state).bottomSpacerHeight;
   return {
     ...state,
     userScrolledAway: true,
+    frozenSpacerHeight,
   };
 }
 
@@ -199,7 +242,12 @@ export function markUserScrolledAway(
 export function clearViewportAnchor(
   state: ChatViewportAnchorState,
 ): ChatViewportAnchorState {
-  if (state.activeTurnId === null && state.activeTurnHeight === 0 && !state.userScrolledAway) {
+  if (
+    state.activeTurnId === null &&
+    state.activeTurnHeight === 0 &&
+    !state.userScrolledAway &&
+    state.frozenSpacerHeight === null
+  ) {
     return state;
   }
   return {
@@ -207,6 +255,7 @@ export function clearViewportAnchor(
     activeTurnId: null,
     activeTurnHeight: 0,
     userScrolledAway: false,
+    frozenSpacerHeight: null,
   };
 }
 
@@ -225,7 +274,11 @@ export function computeViewportAnchorMetrics(
     state.viewportHeight - state.topBreathingPx - state.baseBottomInsetPx,
   );
   const rawSpacer = availableReadingHeight - state.activeTurnHeight;
-  const bottomSpacerHeight = activeAnchorActive ? Math.max(0, rawSpacer) : 0;
+  const bottomSpacerHeight = activeAnchorActive
+    ? Math.max(0, rawSpacer)
+    : state.userScrolledAway && state.frozenSpacerHeight !== null
+      ? state.frozenSpacerHeight
+      : 0;
   const turnOverflowsViewport = activeAnchorActive && state.activeTurnHeight > availableReadingHeight;
   const projectedUserBubbleTopY =
     activeAnchorActive &&
@@ -306,11 +359,97 @@ export function resolveInvertedActiveTurnKeys(
 }
 
 /**
+ * Finds the canonical server event ID mapped to an optimistic pending send ID in `sends.echoes`.
+ */
+export function findEchoedCanonicalIdForPendingSend(
+  echoes: ReadonlyMap<string, { readonly id: string }> | undefined,
+  pendingId: string | null,
+): string | null {
+  if (!echoes || !pendingId) return null;
+  for (const [canonicalId, pending] of echoes) {
+    if (pending.id === pendingId) return canonicalId;
+  }
+  return null;
+}
+
+/**
+ * Deterministically resolves the anchored user row index in an inverted Agent chat list across
+ * optimistic `pending` -> echoed `user` -> post-drop canonical `user` transitions without magic
+ * time windows:
+ *   1. Exact `row.id === activeTurnId` (covers `pending` and echo-aliased `user` rows).
+ *   2. Exact canonical ID match (`echoedCanonicalId` or previously captured `resolvedCanonicalId`).
+ *   3. First post-baseline canonical `user` row whose identity (`eventId ?? id`) was NOT present
+ *      in `baselineUserIds` when the send was initiated.
+ */
+export function resolveInvertedTurnAnchorRow(
+  input: ResolveInvertedTurnAnchorInput,
+): ResolveInvertedTurnAnchorResult {
+  const {
+    rows,
+    startIndex = 0,
+    activeTurnId,
+    resolvedCanonicalId,
+    echoedCanonicalId,
+    baselineUserIds,
+  } = input;
+  const knownCanonical = echoedCanonicalId ?? resolvedCanonicalId ?? null;
+  if (!activeTurnId || rows.length === 0) {
+    return { index: -1, canonicalId: knownCanonical };
+  }
+
+  const from = Math.max(0, startIndex);
+
+  // 1. Direct match by activeTurnId (`pending` row or echo-aliased `user` row).
+  for (let i = from; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (row.id === activeTurnId) {
+      const canonical =
+        row.type === "user" ? (row.eventId ?? row.id) : knownCanonical;
+      return { index: i, canonicalId: canonical };
+    }
+  }
+
+  // 2. Match by resolved or echoed canonical event ID after PendingSend is dropped/replaced.
+  if (knownCanonical) {
+    for (let i = from; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (row.type === "user" && (row.id === knownCanonical || row.eventId === knownCanonical)) {
+        return { index: i, canonicalId: row.eventId ?? row.id };
+      }
+    }
+  }
+
+  // 3. Deterministic baseline watermark handoff: first canonical `user` row strictly newer than baseline.
+  if (baselineUserIds) {
+    for (let i = from; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (row.type !== "user") continue;
+      const canonical = row.eventId ?? row.id;
+      if (!baselineUserIds.has(canonical)) {
+        return { index: i, canonicalId: canonical };
+      }
+    }
+  }
+
+  return { index: -1, canonicalId: knownCanonical };
+}
+
+/**
  * Computes the total measured visual height of an active turn from per-item `onLayout` heights,
  * inter-item separators, and an optional standalone trailing thinking/status indicator.
+ *
+ * When a standalone thinking indicator hands off to a newly mounted active-turn bubble whose
+ * `onLayout` has not yet arrived, `pendingTransitionFloorHeight` preserves the prior indicator
+ * height as a transition floor so `bottomSpacerHeight` never rebounds upward on that frame.
  */
 export function computeMeasuredTurnHeight(input: ComputeMeasuredTurnHeightInput): number {
-  const { activeTurnKeys, heightsByKey, rowGapPx, trailingIndicatorHeight = 0 } = input;
+  const {
+    activeTurnKeys,
+    heightsByKey,
+    rowGapPx,
+    trailingIndicatorHeight = 0,
+    pendingTransitionFloorHeight = 0,
+  } = input;
   if (!activeTurnKeys || activeTurnKeys.length === 0) return 0;
 
   let measuredSum = 0;
@@ -326,8 +465,13 @@ export function computeMeasuredTurnHeight(input: ComputeMeasuredTurnHeightInput)
 
   const safeGap = sanitizeNonNegativePx(rowGapPx, 0);
   const safeIndicator = sanitizeNonNegativePx(trailingIndicatorHeight, 0);
+  const hasUnmeasuredTurnItem = measuredCount < activeTurnKeys.length;
+  const transitionFloor =
+    safeIndicator === 0 && hasUnmeasuredTurnItem
+      ? sanitizeNonNegativePx(pendingTransitionFloorHeight, 0)
+      : 0;
   const separatorTotal = Math.max(0, measuredCount - 1) * safeGap;
-  return measuredSum + separatorTotal + safeIndicator;
+  return measuredSum + separatorTotal + Math.max(safeIndicator, transitionFloor);
 }
 
 /**

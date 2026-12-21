@@ -941,6 +941,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
       heightsByKey: itemHeightsRef.current,
       rowGapPx: space.md,
       trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
+      pendingTransitionFloorHeight: thinkingHeightRef.current,
     });
     setAnchorState((prev) => updateActiveTurnHeight(prev, measured));
   }, []);
@@ -959,12 +960,16 @@ const AssistantChatBody = memo(function AssistantChatBody({
       }
     }
     if (!targetKey) return;
+    if (!showStandaloneThinkingRef.current) {
+      thinkingHeightRef.current = 0;
+    }
     const existingKeys = resolveChronologicalActiveTurnKeys(orderedRenderKeys, targetKey);
     const initialMeasured = computeMeasuredTurnHeight({
       activeTurnKeys: existingKeys,
       heightsByKey: itemHeightsRef.current,
       rowGapPx: space.md,
       trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
+      pendingTransitionFloorHeight: thinkingHeightRef.current,
     });
     setAnchorState((prev) => activateViewportAnchorForTurn(prev, targetKey, initialMeasured));
   }, [anchorRequest.seq, anchorRequest.turnKey, items, orderedRenderKeys]);

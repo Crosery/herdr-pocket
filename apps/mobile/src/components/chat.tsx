@@ -135,7 +135,9 @@ import {
   clearViewportAnchor,
   computeViewportAnchorMetrics,
   createChatViewportAnchorState,
+  findEchoedCanonicalIdForPendingSend,
   markUserScrolledAway,
+  resolveInvertedTurnAnchorRow,
   updateActiveTurnHeight,
   updateViewportHeight,
   type ChatViewportAnchorState,
@@ -3266,6 +3268,13 @@ function SessionChatView({
   const viewportAnchorRef = useRef(viewportAnchor);
   viewportAnchorRef.current = viewportAnchor;
   const activeTurnEventIdRef = useRef<string | null>(null);
+  const activeTurnBaselineUserIdsRef = useRef<ReadonlySet<string> | null>(null);
+  const sendsEchoesRef = useRef(sends.echoes);
+  sendsEchoesRef.current = sends.echoes;
+  const foldedRef = useRef(folded);
+  foldedRef.current = folded;
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
   const endIndicatorHeightRef = useRef(0);
   const hasEndIndicator = working || Boolean(!working && sends.awaiting);
   const hasEndIndicatorRef = useRef(hasEndIndicator);
@@ -3279,20 +3288,22 @@ function SessionChatView({
     if (!list || !listData || listData.length < 2) return;
     const endLayout = list.getLayout(0);
     if (!endLayout) return;
-    const targetId = cur.activeTurnId;
-    const aliasEventId = activeTurnEventIdRef.current;
-    let activeIdx = -1;
-    for (let i = 1; i < listData.length; i += 1) {
-      const row = listData[i]!;
-      if (
-        row.id === targetId ||
-        (aliasEventId && row.type === "user" && row.eventId === aliasEventId)
-      ) {
-        activeIdx = i;
-        if (row.type === "user" && row.eventId) activeTurnEventIdRef.current = row.eventId;
-        break;
-      }
+    const echoedCanonicalId = findEchoedCanonicalIdForPendingSend(
+      sendsEchoesRef.current,
+      cur.activeTurnId,
+    );
+    const resolved = resolveInvertedTurnAnchorRow({
+      rows: listData,
+      startIndex: 1,
+      activeTurnId: cur.activeTurnId,
+      resolvedCanonicalId: activeTurnEventIdRef.current,
+      echoedCanonicalId,
+      baselineUserIds: activeTurnBaselineUserIdsRef.current,
+    });
+    if (resolved.canonicalId) {
+      activeTurnEventIdRef.current = resolved.canonicalId;
     }
+    const activeIdx = resolved.index;
     if (activeIdx < 0) return;
     const activeLayout = list.getLayout(activeIdx);
     if (!activeLayout) return;
@@ -3329,6 +3340,7 @@ function SessionChatView({
 
   useEffect(() => {
     activeTurnEventIdRef.current = null;
+    activeTurnBaselineUserIdsRef.current = null;
     endIndicatorHeightRef.current = 0;
     setViewportAnchor((prev) => clearViewportAnchor(prev));
   }, [conv, sessionCleared]);
@@ -3395,6 +3407,16 @@ function SessionChatView({
     stick.current = true;
     dragging.current = false;
     toTopUntil.current = 0;
+    const baseline = new Set<string>();
+    for (let i = 0; i < foldedRef.current.length; i += 1) {
+      const r = foldedRef.current[i]!;
+      if (r.type === "user") baseline.add(r.eventId ?? r.id);
+    }
+    for (let i = 0; i < rowsRef.current.length; i += 1) {
+      const r = rowsRef.current[i]!;
+      if (r.type === "user") baseline.add(r.eventId ?? r.id);
+    }
+    activeTurnBaselineUserIdsRef.current = baseline;
     activeTurnEventIdRef.current = null;
     setViewportAnchor((prev) => activateViewportAnchorForTurn(prev, latestSend));
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
