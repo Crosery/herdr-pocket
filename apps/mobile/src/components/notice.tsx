@@ -20,10 +20,12 @@ import {
 import { ackIncident } from "../lib/assistant";
 import {
   formatMobileDeliveredChannels,
+  formatMobileFriendlyTarget,
   isMobileInlineProseNotice,
   parseMobileInlineMarkdownRuns,
   resolveMobileDotColorKey,
   resolveMobileNoticeAnchorStatus,
+  sanitizeMobileInlineText,
   splitMobileProseWithAnchors,
 } from "../lib/assistantInlineProse";
 import { findAgent, useSettings } from "../lib/store";
@@ -84,6 +86,8 @@ function clock(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+const CAPSULE_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
+
 export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   anchors,
   onSelectAnchor,
@@ -94,29 +98,33 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   const p = usePalette();
   if (!anchors.length) return null;
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
       {anchors.map((a) => {
         const dotColor = p[resolveMobileDotColorKey(a.status)];
+        const displayLabel = sanitizeMobileInlineText(a.label);
         const chPrefix =
           a.channel &&
           a.channel !== "app" &&
           a.channel !== "system" &&
-          !a.label.includes(channelDisplayLabel(a.channel))
+          !displayLabel.includes(channelDisplayLabel(a.channel))
             ? channelDisplayLabel(a.channel)
             : null;
         return (
           <Pressable
             key={a.id}
+            testID={`mobile-inline-anchor-${a.id}`}
             accessibilityRole="button"
-            accessibilityLabel={`${chPrefix ? `${chPrefix} ` : ""}${a.label}`}
+            accessibilityLabel={`${chPrefix ? `${chPrefix} ` : ""}${displayLabel}`}
+            hitSlop={CAPSULE_HIT_SLOP}
             onPress={() => onSelectAnchor(a)}
             style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
               gap: 5,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 8,
+              minHeight: 32,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: radius.pill,
               backgroundColor: pressed ? p.surface3 : p.surface2,
               borderWidth: StyleSheet.hairlineWidth,
               borderColor: a.status === "urgent" ? p.errorBorder : p.divider,
@@ -128,7 +136,7 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
               <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{chPrefix}</Text>
             ) : null}
             <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {a.label}
+              {displayLabel}
             </Text>
             <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.faint} />
           </Pressable>
@@ -178,22 +186,23 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
   return (
     <View
       testID="mobile-inline-controls-bar"
-      style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, paddingTop: 2 }}
+      style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 2 }}
     >
       {detailCount > 0 ? (
         <Pressable
           testID="mobile-inline-fold-toggle"
           accessibilityRole="button"
           accessibilityState={{ expanded: detailsOpen }}
+          hitSlop={CAPSULE_HIT_SLOP}
           onPress={onToggleDetails}
           style={({ pressed }) => ({
             flexDirection: "row",
             alignItems: "center",
             gap: 4,
-            minHeight: 26,
-            paddingLeft: 8,
-            paddingRight: 10,
-            paddingVertical: 4,
+            minHeight: 32,
+            paddingLeft: 10,
+            paddingRight: 12,
+            paddingVertical: 6,
             borderRadius: radius.pill,
             backgroundColor: detailsOpen ? p.accentContainer : pressed ? p.surface3 : p.surface2,
             borderWidth: StyleSheet.hairlineWidth,
@@ -202,13 +211,13 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
         >
           <MaterialCommunityIcons
             name={detailsOpen ? "chevron-down" : "chevron-right"}
-            size={13}
+            size={14}
             color={detailsOpen ? p.accentText : p.muted}
           />
           <Text
             style={{
               color: detailsOpen ? p.accentText : p.muted,
-              fontSize: 12,
+              fontSize: 12.5,
               fontFamily: fonts.bodySemi,
             }}
           >
@@ -220,7 +229,7 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
       {actions.length > 0 ? (
         <View
           testID="mobile-inline-actions"
-          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}
         >
           {actions.map((act) => {
             const isNav = act.kind === "open_agent" || act.kind === "open_task";
@@ -232,15 +241,16 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
                 key={act.id}
                 testID={`mobile-inline-action-${act.kind}`}
                 accessibilityRole="button"
+                hitSlop={CAPSULE_HIT_SLOP}
                 disabled={act.kind === "ack" && acking}
                 onPress={() => onAction(act)}
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
-                  minHeight: 28,
-                  paddingHorizontal: 11,
-                  paddingVertical: 4,
+                  minHeight: 32,
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
                   borderRadius: radius.pill,
                   backgroundColor: act.primary
                     ? pressed
@@ -257,7 +267,7 @@ const MobileInlineControlsBar = memo(function MobileInlineControlsBar({
                 {isConfirm ? <MaterialCommunityIcons name="check" size={13} color={fgColor} /> : null}
                 {isReply ? <MaterialCommunityIcons name="reply" size={13} color={fgColor} /> : null}
                 <Text style={{ color: fgColor, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-                  {act.label}
+                  {sanitizeMobileInlineText(act.label)}
                 </Text>
                 {isNav ? <MaterialCommunityIcons name="arrow-top-right" size={13} color={fgColor} /> : null}
               </Pressable>
@@ -305,41 +315,48 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
             testID="mobile-inline-detail-row"
             style={{
               flexDirection: "row",
-              alignItems: "center",
+              alignItems: "flex-start",
               gap: 8,
-              paddingVertical: 7,
+              paddingVertical: 8,
               borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
               borderTopColor: p.divider,
             }}
           >
             <View
+              testID="mobile-inline-detail-dot"
               style={{
                 width: 6,
                 height: 6,
                 borderRadius: 3,
+                marginTop: 6,
                 backgroundColor: p[resolveMobileDotColorKey(row.status ?? fallbackStatus)],
               }}
             />
             <Text style={{ flex: 1, minWidth: 0, color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
-              <Text style={{ color: p.ink, fontFamily: fonts.bodySemi }}>{row.label} </Text>
-              {row.summary}
+              <Text style={{ color: p.ink, fontFamily: fonts.bodySemi }}>
+                {sanitizeMobileInlineText(row.label)}{" "}
+              </Text>
+              {sanitizeMobileInlineText(row.summary)}
             </Text>
             {canJump ? (
               <View
+                testID={`mobile-inline-detail-jump-pill-${row.id}`}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
+                  alignSelf: "center",
+                  justifyContent: "center",
                   gap: 2,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
+                  minHeight: 32,
+                  paddingHorizontal: 10,
                   borderRadius: radius.pill,
                   backgroundColor: p.surface,
                   borderWidth: StyleSheet.hairlineWidth,
                   borderColor: p.divider,
                 }}
               >
-                <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>直达</Text>
-                <MaterialCommunityIcons name="arrow-top-right" size={11} color={p.muted} />
+                <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>直达</Text>
+                <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.muted} />
               </View>
             ) : null}
           </View>
@@ -349,11 +366,12 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
             key={row.id}
             testID={`mobile-inline-detail-jump-${row.id}`}
             accessibilityRole="button"
+            hitSlop={CAPSULE_HIT_SLOP}
             onPress={() => {
               if (row.targetKind === "agent" && row.targetId) onJumpAgent(row.targetId);
               else if (row.targetKind === "task" && onOpenTask) onOpenTask(row.targetId);
             }}
-            style={({ pressed }) => ({ opacity: pressed ? 0.68 : 1 })}
+            style={({ pressed }) => ({ minHeight: 32, opacity: pressed ? 0.68 : 1 })}
           >
             {rowBody}
           </Pressable>
@@ -379,6 +397,7 @@ const MobileAckedPill = memo(function MobileAckedPill({ palette: p }: { palette:
         backgroundColor: p.mintContainer,
         borderWidth: StyleSheet.hairlineWidth,
         borderColor: p.divider,
+        opacity: 1,
       }}
     >
       <MaterialCommunityIcons name="check" size={11} color={p.mint} />
@@ -498,6 +517,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
 
       {peekAnchor ? (
         <View
+          testID="mobile-inline-anchor-peek"
           style={{
             alignSelf: "stretch",
             flexDirection: "row",
@@ -514,13 +534,21 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {peekAnchor.label}
+              {sanitizeMobileInlineText(peekAnchor.label)}
             </Text>
             <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
-              {peekAnchor.detail || (peekAnchor.targetId ? `原会话：${peekAnchor.targetId}` : "已定位原渠道上下文")}
+              {peekAnchor.detail
+                ? sanitizeMobileInlineText(peekAnchor.detail)
+                : formatMobileFriendlyTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
             </Text>
           </View>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭来源预览" onPress={() => setPeekAnchor(null)} hitSlop={8}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭来源预览"
+            onPress={() => setPeekAnchor(null)}
+            hitSlop={CAPSULE_HIT_SLOP}
+            style={{ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center" }}
+          >
             <MaterialCommunityIcons name="close" size={14} color={p.faint} />
           </Pressable>
         </View>
@@ -590,22 +618,27 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     if (notice.anchors?.length) return notice.anchors;
     const out: AssistantInlineAnchor[] = [];
     if (notice.origin && notice.origin.channel !== "app" && notice.origin.channel !== "system") {
+      const chName = channelDisplayLabel(notice.origin.channel);
+      const cleanSender = notice.origin.sender ? sanitizeMobileInlineText(notice.origin.sender).trim() : "";
+      const originLabel =
+        cleanSender && !cleanSender.includes(chName)
+          ? `${chName} · ${cleanSender}`
+          : cleanSender || chName;
       out.push({
         id: "origin",
         channel: notice.origin.channel,
-        label: notice.origin.sender
-          ? `${channelDisplayLabel(notice.origin.channel)} · ${notice.origin.sender}`
-          : channelDisplayLabel(notice.origin.channel),
+        label: originLabel,
         status: leadStatus,
         targetKind: notice.origin.threadId ? "channel_thread" : "none",
         targetId: notice.origin.threadId,
       });
     }
     if (notice.agent) {
+      const rawTitleHead = notice.title.split("·")[0]?.trim() || "";
       out.push({
         id: "agent",
         channel: "terminal",
-        label: notice.title.split("·")[0]?.trim() || notice.agent,
+        label: sanitizeMobileInlineText(rawTitleHead || notice.agent) || "Agent 会话",
         status: leadStatus,
         targetKind: "agent",
         targetId: notice.agent,
@@ -613,7 +646,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     } else if (notice.taskId) {
       out.push({
         id: "task",
-        label: notice.title.split("·")[0]?.trim() || notice.title,
+        label: sanitizeMobileInlineText(notice.title.split("·")[0]?.trim() || notice.title) || "关联任务",
         status: leadStatus,
         targetKind: "task",
         targetId: notice.taskId,
@@ -626,7 +659,11 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     const raw = notice.body || notice.title;
     const { segments } = splitMobileProseWithAnchors(raw, anchors);
     const merged = segments
-      .map((s) => (s.kind === "anchor" && s.anchor ? `「${s.anchor.label}」` : s.text ?? ""))
+      .map((s) =>
+        s.kind === "anchor" && s.anchor
+          ? `「${sanitizeMobileInlineText(s.anchor.label)}」`
+          : sanitizeMobileInlineText(s.text ?? ""),
+      )
       .join("")
       .trim();
     return parseMobileInlineMarkdownRuns(merged);
@@ -717,8 +754,8 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
   );
 
   return (
-    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingHorizontal: 2, paddingVertical: 2, opacity: notice.acknowledged ? 0.86 : 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingHorizontal: 2, paddingVertical: 2 }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, opacity: notice.acknowledged ? 0.86 : 1 }}>
         <View
           style={{
             width: 7,
@@ -761,6 +798,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
 
       {peekAnchor ? (
         <View
+          testID="mobile-inline-anchor-peek"
           style={{
             alignSelf: "stretch",
             flexDirection: "row",
@@ -777,13 +815,21 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {peekAnchor.label}
+              {sanitizeMobileInlineText(peekAnchor.label)}
             </Text>
             <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
-              {peekAnchor.detail || (peekAnchor.targetId ? `原会话：${peekAnchor.targetId}` : "已定位原渠道上下文")}
+              {peekAnchor.detail
+                ? sanitizeMobileInlineText(peekAnchor.detail)
+                : formatMobileFriendlyTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
             </Text>
           </View>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭来源预览" onPress={() => setPeekAnchor(null)} hitSlop={8}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭来源预览"
+            onPress={() => setPeekAnchor(null)}
+            hitSlop={CAPSULE_HIT_SLOP}
+            style={{ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center" }}
+          >
             <MaterialCommunityIcons name="close" size={14} color={p.faint} />
           </Pressable>
         </View>
@@ -821,15 +867,20 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
 
       <View
         testID="mobile-inline-meta"
-        style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, opacity: 0.78 }}
+        style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, opacity: 1 }}
       >
-        <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
-        {deliveredLabel ? (
-          <>
-            <Text style={{ color: p.faint, fontSize: 10.5 }}>·</Text>
-            <Text style={{ color: p.faint, fontSize: 10.5 }}>{deliveredLabel}</Text>
-          </>
-        ) : null}
+        <View
+          testID="mobile-inline-meta-telemetry"
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, opacity: 0.72 }}
+        >
+          <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
+          {deliveredLabel ? (
+            <>
+              <Text style={{ color: p.faint, fontSize: 10.5 }}>·</Text>
+              <Text style={{ color: p.faint, fontSize: 10.5 }}>{deliveredLabel}</Text>
+            </>
+          ) : null}
+        </View>
         {notice.acknowledged ? <MobileAckedPill palette={p} /> : null}
       </View>
     </View>

@@ -12,9 +12,11 @@ import {
 import {
   anchorStatusLabel,
   formatDeliveredChannelsLabel,
+  formatFriendlyInlineTarget,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
+  sanitizeInlineDisplayText,
   splitProseWithAnchors,
   type ProseSegment,
 } from "../lib/assistantInlineProse";
@@ -24,9 +26,11 @@ import { RichMarkdown } from "../lib/markdown";
 export {
   anchorStatusLabel,
   formatDeliveredChannelsLabel,
+  formatFriendlyInlineTarget,
   formatOriginSourceBadge,
   isInlineProseNotice,
   parseInlineMarkdownRuns,
+  sanitizeInlineDisplayText,
   splitProseWithAnchors,
   type ProseSegment,
 };
@@ -113,14 +117,17 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
   anchor: AssistantInlineAnchor;
   onActivate: (anchor: AssistantInlineAnchor) => void;
 }) {
+  const displayLabel = sanitizeInlineDisplayText(anchor.label);
   const channelPrefix =
     anchor.channel &&
     anchor.channel !== "app" &&
     anchor.channel !== "system" &&
-    !anchor.label.includes(channelDisplayLabel(anchor.channel))
+    !displayLabel.includes(channelDisplayLabel(anchor.channel))
       ? channelDisplayLabel(anchor.channel)
       : null;
-  const fullTitle = anchor.detail || `${anchorStatusLabel(anchor.status)} · ${anchor.label}`;
+  const fullTitle = anchor.detail
+    ? sanitizeInlineDisplayText(anchor.detail)
+    : `${anchorStatusLabel(anchor.status)} · ${displayLabel}`;
   return (
     <button
       type="button"
@@ -134,7 +141,7 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
     >
       <span className={`asst-inline-dot is-${anchor.status}`} aria-hidden="true" />
       {channelPrefix ? <span className="asst-inline-anchor-ch">{channelPrefix}</span> : null}
-      <span className="asst-inline-anchor-label">{anchor.label}</span>
+      <span className="asst-inline-anchor-label">{displayLabel}</span>
       <ArrowUpRight size={11} className="asst-inline-anchor-arrow" aria-hidden="true" />
     </button>
   );
@@ -167,7 +174,7 @@ const InlineActionButtons = memo(function InlineActionButtons({
           >
             {isConfirm ? <Check size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
             {isReply ? <CornerDownLeft size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
-            <span>{act.label}</span>
+            <span>{sanitizeInlineDisplayText(act.label)}</span>
             {isNav ? <ArrowUpRight size={12} className="asst-inline-action-icon" aria-hidden="true" /> : null}
           </button>
         );
@@ -196,8 +203,8 @@ const InlineDetailCard = memo(function InlineDetailCard({
           <div key={row.id} className="asst-inline-peek-row">
             <span className={`asst-inline-dot is-${row.status ?? fallbackStatus}`} aria-hidden="true" />
             <div className="asst-inline-peek-row-text">
-              <span className="asst-inline-peek-row-label">{row.label}</span>
-              <span className="asst-inline-peek-row-summary">{row.summary}</span>
+              <span className="asst-inline-peek-row-label">{sanitizeInlineDisplayText(row.label)}</span>
+              <span className="asst-inline-peek-row-summary">{sanitizeInlineDisplayText(row.summary)}</span>
             </div>
             {clickable ? (
               <button
@@ -333,8 +340,12 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
       {peekAnchor ? (
         <div className="asst-inline-peek-box" data-testid="inline-prose-anchor-peek">
           <div className="asst-inline-peek-copy">
-            <strong>{peekAnchor.label}</strong>
-            <span>{peekAnchor.detail || (peekAnchor.targetId ? `会话标识：${peekAnchor.targetId}` : "已定位原渠道上下文")}</span>
+            <strong>{sanitizeInlineDisplayText(peekAnchor.label)}</strong>
+            <span>
+              {peekAnchor.detail
+                ? sanitizeInlineDisplayText(peekAnchor.detail)
+                : formatFriendlyInlineTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
+            </span>
           </div>
           <button
             type="button"
@@ -440,22 +451,27 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     if (notice.anchors && notice.anchors.length > 0) return notice.anchors;
     const out: AssistantInlineAnchor[] = [];
     if (notice.origin && notice.origin.channel !== "app" && notice.origin.channel !== "system") {
+      const chName = channelDisplayLabel(notice.origin.channel);
+      const cleanSender = notice.origin.sender ? sanitizeInlineDisplayText(notice.origin.sender).trim() : "";
+      const originLabel =
+        cleanSender && !cleanSender.includes(chName)
+          ? `${chName} · ${cleanSender}`
+          : cleanSender || chName;
       out.push({
         id: "origin",
         channel: notice.origin.channel,
-        label: notice.origin.sender
-          ? `${channelDisplayLabel(notice.origin.channel)} · ${notice.origin.sender}`
-          : channelDisplayLabel(notice.origin.channel),
+        label: originLabel,
         status: leadStatus,
         targetKind: notice.origin.threadId ? "channel_thread" : "none",
         targetId: notice.origin.threadId,
       });
     }
     if (notice.agent) {
+      const rawTitleHead = notice.title.split("·")[0]?.trim() || "";
       out.push({
         id: "agent",
         channel: "terminal",
-        label: notice.title.split("·")[0]?.trim() || notice.agent,
+        label: sanitizeInlineDisplayText(rawTitleHead || notice.agent) || "Agent 会话",
         status: leadStatus,
         targetKind: "agent",
         targetId: notice.agent,
@@ -463,7 +479,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     } else if (notice.taskId) {
       out.push({
         id: "task",
-        label: notice.title.split("·")[0]?.trim() || notice.title,
+        label: sanitizeInlineDisplayText(notice.title.split("·")[0]?.trim() || notice.title) || "关联任务",
         status: leadStatus,
         targetKind: "task",
         targetId: notice.taskId,
@@ -613,13 +629,13 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 <InlineAnchorButton key={`${seg.anchor.id}-${idx}`} anchor={seg.anchor} onActivate={activateAnchor} />
               ) : (
                 <span key={`txt-${idx}`} className="asst-inline-prose-text">
-                  <InlineMarkdownText text={seg.text ?? ""} />
+                  <InlineMarkdownText text={sanitizeInlineDisplayText(seg.text ?? "")} />
                 </span>
               ),
             )
           ) : (
             <span className="asst-inline-prose-text">
-              <RichMarkdown text={strippedPlainText || notice.title} onOpenFile={onOpenFile} />
+              <RichMarkdown text={sanitizeInlineDisplayText(strippedPlainText || notice.title)} onOpenFile={onOpenFile} />
             </span>
           )}
           {hasEmbeddedAnchors && unreferencedAnchors.length > 0 ? (
@@ -635,8 +651,12 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         {peekAnchor ? (
           <div className="asst-inline-peek-box" data-testid="inline-prose-anchor-peek">
             <div className="asst-inline-peek-copy">
-              <strong>{peekAnchor.label}</strong>
-              <span>{peekAnchor.detail || (peekAnchor.targetId ? `原会话：${peekAnchor.targetId}` : "已定位原渠道上下文")}</span>
+              <strong>{sanitizeInlineDisplayText(peekAnchor.label)}</strong>
+              <span>
+                {peekAnchor.detail
+                  ? sanitizeInlineDisplayText(peekAnchor.detail)
+                  : formatFriendlyInlineTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
+              </span>
             </div>
             <button
               type="button"
@@ -689,13 +709,15 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         ) : null}
 
         <div className="asst-inline-meta">
-          <span className="num">{fmtInlineClock(notice.ts)}</span>
-          {deliveredSummary ? (
-            <>
-              <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
-              <span className="truncate">{deliveredSummary}</span>
-            </>
-          ) : null}
+          <span className="asst-inline-meta-telemetry">
+            <span className="num">{fmtInlineClock(notice.ts)}</span>
+            {deliveredSummary ? (
+              <>
+                <span className="asst-inline-meta-sep" aria-hidden="true">·</span>
+                <span className="truncate">{deliveredSummary}</span>
+              </>
+            ) : null}
+          </span>
           {notice.acknowledged ? (
             <span className="asst-inline-acked-tag" data-testid="inline-prose-acked-tag">
               <Check size={10} aria-hidden="true" />
