@@ -55,6 +55,7 @@ import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoid
 import { PocketButton } from "../../components/pocket";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import {
+  clearAssistant,
   decideAction,
   getAssistantItemRenderKey,
   hydrateWarmAssistantSnapshot,
@@ -65,6 +66,12 @@ import {
   useAssistant,
   useAssistantDraft,
 } from "../../lib/assistant";
+
+/** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
+export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
+  await clearAssistant();
+  useAssistantDraft.getState().clearDraft();
+}
 import {
   ASSISTANT_SEGMENTS,
   computeAlmaWelcomeLayout,

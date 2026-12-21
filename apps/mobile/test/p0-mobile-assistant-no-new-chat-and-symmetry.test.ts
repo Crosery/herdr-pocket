@@ -227,8 +227,8 @@ installMobileTsxHooks({
 });
 
 const { useSettings } = await import("../src/lib/store.ts");
-const { clearAssistant, useAssistant, useAssistantDraft } = await import("../src/lib/assistant.ts");
-const { default: AssistantScreen } = await import("../src/app/(tabs)/index.tsx");
+const { useAssistant, useAssistantDraft } = await import("../src/lib/assistant.ts");
+const { default: AssistantScreen, resetMobileAssistantThreadAndDraft } = await import("../src/app/(tabs)/index.tsx");
 
 function findHeaderRow(tree: RenderedNode[]): RenderedNode | undefined {
   return findNodes(tree, (n) => {
@@ -348,8 +348,7 @@ describe("P0 Track 6 Mobile: Real <AssistantScreen /> header symmetry, zero '开
         });
       }) as typeof fetch;
 
-      await clearAssistant();
-      useAssistantDraft.getState().clearDraft();
+      await resetMobileAssistantThreadAndDraft();
 
       assert.equal(calls.length, 1);
       assert.equal(calls[0]!.method, "DELETE");
