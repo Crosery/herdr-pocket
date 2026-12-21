@@ -1360,6 +1360,15 @@ describe("v0.3.46-beta.2 Track 3: Live Agent Tab/Split Close Confirmation Guard"
         await cdp.evalJson(`window.__tabGuardHarness.setTheme('${theme}')`);
         for (const [w, h] of [[1280, 800], [420, 720]] as const) {
           await cdp.setViewport(w, h);
+          await cdp.evalJson(`(async () => {
+            const dlg = document.querySelector('.pk-dialog.tab-close-confirm-modal');
+            const anims = dlg && typeof dlg.getAnimations === 'function' ? dlg.getAnimations({ subtree: true }) : [];
+            if (anims.length > 0) {
+              await Promise.allSettled(anims.map((a) => a.finished));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return true;
+          })()`);
           const geo = await cdp.evalJson<{
             modalClipped: boolean;
             clipped: string[];
