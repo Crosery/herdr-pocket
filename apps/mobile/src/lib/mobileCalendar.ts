@@ -463,6 +463,18 @@ export function applyWorkspaceTaskPatch(
   if (patch.recurrence !== undefined) {
     if (patch.recurrence === null) delete updated.recurrence;
     else updated.recurrence = patch.recurrence;
+  } else if (
+    patch.scheduledTime !== undefined &&
+    nextScheduledTime &&
+    nextScheduledTime !== prevScheduledTime &&
+    updated.recurrence &&
+    updated.recurrence.kind !== "cron" &&
+    (!updated.recurrence.times || updated.recurrence.times.length <= 1)
+  ) {
+    const startSlot = nextScheduledTime.split("-")[0]?.trim() || "";
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(startSlot)) {
+      updated.recurrence = { ...updated.recurrence, times: [startSlot] };
+    }
   }
   return updated;
 }

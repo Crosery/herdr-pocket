@@ -26,11 +26,20 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 const ONE_SECOND_MS = 1_000;
 const REMINDER_TIMER_IDLE_MS = 600_000;
 const EXPECTED_PRESET_COUNT = ASSISTANT_ONBOARDING_PRESETS.length;
+const SHANGHAI_TZ_OFFSET_MINUTES = 480;
 const CLEANUP_MAX_RETRIES = 15;
 const CLEANUP_RETRY_DELAY_MS = 100;
 
 function cnTime(isoLocal: string): number {
   return Date.parse(`${isoLocal}:00+08:00`);
+}
+
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 function makeStubHost(nowFn: () => number) {
@@ -374,11 +383,28 @@ describe("P0 Track 2: Daily Onboarding Preset Recurrence & Idempotent Self-Heali
         scheduledTime: "08:15",
         triggerAt: cnTime("2026-12-22T08:15"),
         triggerAssistant: true,
-        recurrence: { kind: "daily", times: ["08:15"], tzOffsetMinutes: 480, paused: true },
+        recurrence: { kind: "daily", times: ["08:15"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES, paused: true },
         status: "todo",
         priority: "p2",
         source: "assistant",
         sourceRef: "preset:morning_briefing",
+        createdAt: nowMs - DAY_MS,
+        updatedAt: nowMs - DAY_MS,
+      });
+
+      // P1-2: A paused preset with status === "done" must ALSO not be duplicated on applyOnboardingPresets or unpaused on restart
+      workspace.upsertTask({
+        id: "custom-paused-done-rss",
+        title: "订阅源与连接器动态巡检",
+        dateKey: "2026-12-16",
+        scheduledTime: "14:00",
+        triggerAt: cnTime("2026-12-16T14:00"),
+        triggerAssistant: false,
+        recurrence: { kind: "daily", times: ["14:00"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES, paused: true },
+        status: "done",
+        priority: "p2",
+        source: "assistant",
+        sourceRef: "preset:rss_source_digest",
         createdAt: nowMs - DAY_MS,
         updatedAt: nowMs - DAY_MS,
       });
@@ -393,12 +419,264 @@ describe("P0 Track 2: Daily Onboarding Preset Recurrence & Idempotent Self-Heali
       });
 
       try {
-        assert.equal(workspace.changeToken(), tokenBefore, "paused preset with custom time must not be modified");
+        assert.equal(workspace.changeToken(), tokenBefore, "paused presets must not be modified on boot");
         const task = workspace.getTask("custom-paused-mb")?.task;
         assert.ok(task);
         assert.equal(task.recurrence?.paused, true);
         assert.deepEqual(task.recurrence?.times, ["08:15"]);
         assert.equal(task.scheduledTime, "08:15");
+
+        const reApply = assistant.applyOnboardingPresets(["morning_briefing", "rss_source_digest"]);
+        assert.equal(reApply.created.length, 0, "paused+done preset must NOT spawn a 2nd duplicate row");
+        assert.deepEqual(reApply.existing.sort(), ["morning_briefing", "rss_source_digest"]);
+        assert.equal(workspace.listTasks().length, 2);
+
+        const pausedDone = workspace.getTask("custom-paused-done-rss")?.task;
+        assert.ok(pausedDone);
+        assert.equal(pausedDone.recurrence?.paused, true);
+        assert.equal(pausedDone.triggerAssistant, false);
+      } finally {
+        assistant.close();
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: CLEANUP_MAX_RETRIES, retryDelay: CLEANUP_RETRY_DELAY_MS });
+    }
+  });
+
+  it("[P0-1] advanceStructuredRecurrence NEVER resurrects concurrently deleted tasks or overwrites concurrent user reschedules, and advances send_to_agent errors safely", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-p0-recur-fence-race-"));
+    try {
+      const nowMs = cnTime("2026-12-21T09:30") + ONE_SECOND_MS;
+      const store = new Store(join(dir, "relay.db"));
+      const sealer = new Sealer(join(dir, "relay.key"));
+      const workspace = store.workspace(sealer);
+
+      const llmGate = createDeferred();
+      let onLlmEntered: (() => void) | null = null;
+      const askGate = createDeferred();
+      let askShouldFail = false;
+
+      const assistant = new Assistant({
+        store,
+        workspace,
+        now: () => nowMs,
+        reminderTickMs: REMINDER_TIMER_IDLE_MS,
+        llm: async () => {
+          onLlmEntered?.();
+          await llmGate.promise;
+          return {
+            model: "mock-race",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: "巡检完毕，全部正常。" }],
+          };
+        },
+        host: {
+          devices: () => [{ id: "dev-1", name: "Test Mac", kind: "host", online: true, createdAt: nowMs, lastSeenAt: nowMs }],
+          agents: () => [
+            {
+              key: "dev-1/hc:a1",
+              deviceId: "dev-1",
+              localId: "a1",
+              source: "hc",
+              harness: "omp",
+              title: "Worker",
+              status: "idle",
+              isShell: false,
+              updatedAt: nowMs,
+            },
+          ],
+          call: async () => {
+            await askGate.promise;
+            if (askShouldFail) throw new Error("transient_rpc_timeout");
+            return { ok: true } as never;
+          },
+          toViewers: () => {},
+          log: () => {},
+        },
+      });
+
+      try {
+        // Case A: User DELETES recurring task while LLM trigger is in flight -> MUST NOT be resurrected!
+        workspace.upsertTask({
+          id: "race-delete-task",
+          title: "每日早间待办与项目速览",
+          dateKey: "2026-12-21",
+          scheduledTime: "09:30",
+          triggerAt: cnTime("2026-12-21T09:30"),
+          triggerAssistant: true,
+          recurrence: { kind: "daily", times: ["09:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+          status: "todo",
+          priority: "p2",
+          source: "assistant",
+          sourceRef: "preset:morning_briefing",
+          createdAt: nowMs - MINUTE_MS,
+          updatedAt: nowMs - MINUTE_MS,
+        });
+
+        // Case B: User RESCHEDULES to 12-25 11:00 and turns OFF triggerAssistant while LLM trigger is in flight -> MUST NOT be overwritten!
+        workspace.upsertTask({
+          id: "race-edit-task",
+          title: "每日全盘复盘与记忆整理",
+          dateKey: "2026-12-21",
+          scheduledTime: "09:30",
+          triggerAt: cnTime("2026-12-21T09:30"),
+          triggerAssistant: true,
+          recurrence: { kind: "daily", times: ["09:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+          status: "todo",
+          priority: "p2",
+          source: "assistant",
+          sourceRef: "preset:daily_memory_digest",
+          createdAt: nowMs - MINUTE_MS,
+          updatedAt: nowMs - MINUTE_MS,
+        });
+
+        let enteredCount = 0;
+        const bothEntered = createDeferred();
+        onLlmEntered = () => {
+          enteredCount += 1;
+          if (enteredCount >= 2) bothEntered.resolve();
+        };
+
+        const jobs = assistant.tickCalendarTasks();
+        assert.equal(jobs.length, 2);
+        await bothEntered.promise;
+
+        // Perform concurrent user mutations while both triggers are in flight
+        workspace.deleteTask("race-delete-task");
+        const curEdit = workspace.getTask("race-edit-task")!.task;
+        workspace.upsertTask({
+          ...curEdit,
+          dateKey: "2026-12-25",
+          scheduledTime: "11:00",
+          triggerAt: cnTime("2026-12-25T11:00"),
+          triggerAssistant: false,
+          recurrence: { kind: "daily", times: ["11:00"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+          updatedAt: nowMs + 5_000,
+        });
+
+        llmGate.resolve();
+        await Promise.all(jobs);
+
+        assert.equal(workspace.getTask("race-delete-task"), null, "deleted task MUST NEVER be resurrected");
+        const preserved = workspace.getTask("race-edit-task")?.task;
+        assert.ok(preserved);
+        assert.equal(preserved.dateKey, "2026-12-25", "concurrent user reschedule MUST NOT be overwritten");
+        assert.equal(preserved.scheduledTime, "11:00");
+        assert.equal(preserved.triggerAssistant, false, "concurrent disarm MUST NOT be overwritten back to true");
+
+        // Case C: send_to_agent transient error catch still advances recurrence when fence is current
+        askShouldFail = true;
+        workspace.upsertTask({
+          id: "race-send-err",
+          title: "定时看盘",
+          dateKey: "2026-12-21",
+          scheduledTime: "09:30",
+          triggerAt: cnTime("2026-12-21T09:30"),
+          triggerAssistant: true,
+          recurrence: { kind: "daily", times: ["09:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+          scheduledAction: {
+            kind: "send_to_agent",
+            agentKey: "dev-1/hc:a1",
+            text: "检查状态",
+            enter: true,
+            approvedByUser: true,
+          },
+          status: "todo",
+          priority: "p1",
+          source: "assistant",
+          createdAt: nowMs - MINUTE_MS,
+          updatedAt: nowMs - MINUTE_MS,
+        });
+        askGate.resolve();
+        const errJobs = assistant.tickCalendarTasks();
+        assert.equal(errJobs.length, 1);
+        await Promise.all(errJobs);
+        const advancedAfterErr = workspace.getTask("race-send-err")?.task;
+        assert.ok(advancedAfterErr);
+        assert.equal(advancedAfterErr.dateKey, "2026-12-22", "send_to_agent transient error must advance daily recurrence");
+        assert.equal(advancedAfterErr.triggerAt, cnTime("2026-12-22T09:30"));
+      } finally {
+        assistant.close();
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: CLEANUP_MAX_RETRIES, retryDelay: CLEANUP_RETRY_DELAY_MS });
+    }
+  });
+
+  it("[P0-2] Relay update_calendar_task syncs recurrence.times when editing single-slot scheduled_time (09:30 -> 08:00) without same-day double trigger", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-p0-recur-edit-time-"));
+    try {
+      let nowMs = cnTime("2026-12-21T07:30");
+      const store = new Store(join(dir, "relay.db"));
+      const sealer = new Sealer(join(dir, "relay.key"));
+      const workspace = store.workspace(sealer);
+
+      let turn = 0;
+      const assistant = new Assistant({
+        store,
+        workspace,
+        now: () => nowMs,
+        reminderTickMs: REMINDER_TIMER_IDLE_MS,
+        llm: async (req) => {
+          turn += 1;
+          const isToolTurn = turn === 1;
+          if (isToolTurn) {
+            const presetTask = workspace.listTasks().find((r) => r.task.sourceRef === "preset:morning_briefing")!.task;
+            return {
+              model: "mock-tool",
+              stopReason: "tool_use",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tu-edit-time",
+                  name: "update_calendar_task",
+                  input: { id: presetTask.id, scheduled_time: "08:00" },
+                },
+              ],
+            };
+          }
+          const lastText = JSON.stringify(req.messages[req.messages.length - 1]);
+          return {
+            model: "mock-tool",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: lastText.includes("08:00") ? "已把早间速览调整为每天 08:00。" : "08:00 早间巡检已完成。" }],
+          };
+        },
+        host: makeStubHost(() => nowMs),
+      });
+
+      try {
+        const seeded = assistant.applyOnboardingPresets(["morning_briefing"]);
+        const taskId = seeded.created[0]!.id;
+
+        // Owner asks assistant to change time from 09:30 to 08:00 via update_calendar_task
+        assistant.say("把早间速览改到每天 08:00", { id: "v1", name: "Mac" });
+        await (assistant as unknown as { chain: Promise<unknown> }).chain;
+
+        const edited = workspace.getTask(taskId)?.task;
+        assert.ok(edited);
+        assert.equal(edited.scheduledTime, "08:00");
+        assert.deepEqual(edited.recurrence?.times, ["08:00"], "recurrence.times must sync to ['08:00']");
+        assert.equal(edited.triggerAt, cnTime("2026-12-21T08:00"));
+
+        // Fire at 08:00 -> MUST advance directly to TOMORROW 08:00 (NEVER 09:30 same day!)
+        nowMs = cnTime("2026-12-21T08:00") + ONE_SECOND_MS;
+        const jobs = assistant.tickCalendarTasks();
+        assert.equal(jobs.length, 1);
+        await Promise.all(jobs);
+
+        const afterFire = workspace.getTask(taskId)?.task;
+        assert.ok(afterFire);
+        assert.equal(afterFire.dateKey, "2026-12-22", "must advance to tomorrow 08:00, not same-day 09:30");
+        assert.equal(afterFire.scheduledTime, "08:00");
+        assert.deepEqual(afterFire.recurrence?.times, ["08:00"]);
+        assert.equal(afterFire.triggerAt, cnTime("2026-12-22T08:00"));
+
+        // Advancing to 09:30 same day MUST fire 0 jobs (zero double-trigger!)
+        nowMs = cnTime("2026-12-21T09:30") + ONE_SECOND_MS;
+        assert.equal(assistant.tickCalendarTasks().length, 0);
       } finally {
         assistant.close();
         store.close();

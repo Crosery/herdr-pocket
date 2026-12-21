@@ -606,7 +606,14 @@ export const TaskBoardView = memo(function TaskBoardView() {
   }, [detailTask, dispatchAgentKey, onlineAgents, agentByKey, toast]);
 
   const selectedDayMeta = formatDayColumnLabel(selectedDateKey, todayKey);
-  const selectedDayDensity = useMemo(() => summarizeDayDensity(selectedDayTasks), [selectedDayTasks]);
+  const selectedDayAllTasks = useMemo(
+    () => tasks.filter((t) => t.dateKey === selectedDateKey),
+    [tasks, selectedDateKey],
+  );
+  const selectedDayDensity = useMemo(
+    () => summarizeDayDensity(selectedDayAllTasks),
+    [selectedDayAllTasks],
+  );
   const weekRangeLabel = `${(dayKeys[0] ?? "").slice(5).replace("-", "/")} – ${(dayKeys[dayKeys.length - 1] ?? "").slice(5).replace("-", "/")}`;
 
   const detailTraceUi = useMemo(

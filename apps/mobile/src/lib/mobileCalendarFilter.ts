@@ -11,7 +11,7 @@ import {
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
-import { addDaysToDateKey, formatDateKey } from "./mobileCalendar";
+import { addDaysToDateKey } from "./mobileCalendar";
 
 export type MobileCalendarCategory = "all" | "mine" | "routine" | "group";
 export type MobilePriorityFilter = "all" | "focus";
@@ -82,6 +82,10 @@ const PRESET_DEFAULT_TIME_BY_ID: Readonly<Record<string, string>> = {
 const WEEKDAY_SHORT_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const HHMM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const MAX_BADGE_TIMES = 2;
+const MINUTE_MS = 60_000;
+const HOURS_PER_DAY = 24;
+const MIN_TZ_OFFSET_MINUTES = -720;
+const MAX_TZ_OFFSET_MINUTES = 840;
 
 const GROUP_SOURCE_REF_RE =
   /^(?:从助理|group:|chat:|feishu:|lark:|wechat:|qq:|slack:|telegram:|im:|channel:)|群聊|群消息|飞书|微信|钉钉|企微|提炼/i;
@@ -107,16 +111,81 @@ function normalizeHHMM(raw: string | undefined): string {
   return `${String(Number(m[1])).padStart(2, "0")}:${m[2]}`;
 }
 
+function resolveEffectiveTimeZone(timeZone?: string): string {
+  const candidate = timeZone?.trim();
+  if (candidate) {
+    try {
+      return new Intl.DateTimeFormat("en-US", { timeZone: candidate }).resolvedOptions().timeZone;
+    } catch {
+      // Fall back to runtime default timezone if invalid IANA name
+    }
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
+/** Formats an epoch timestamp into `YYYY-MM-DD` strictly in `timeZone` (independent of host OS `TZ`). */
+export function formatDateKeyInTimeZone(epochMs: number, timeZone?: string): string {
+  const tz = resolveEffectiveTimeZone(timeZone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(epochMs);
+  let y = "";
+  let mo = "";
+  let d = "";
+  for (const p of parts) {
+    if (p.type === "year") y = p.value;
+    else if (p.type === "month") mo = p.value;
+    else if (p.type === "day") d = p.value;
+  }
+  return `${y}-${mo}-${d}`;
+}
+
+/** Computes exact signed UTC offset in minutes for `epochMs` in `timeZone` (independent of host OS `TZ`). */
+export function resolveTimeZoneOffsetMinutes(epochMs: number, timeZone?: string): number {
+  const tz = resolveEffectiveTimeZone(timeZone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(epochMs);
+  let y = 0;
+  let mo = 1;
+  let d = 1;
+  let h = 0;
+  let m = 0;
+  for (const p of parts) {
+    if (p.type === "year") y = Number(p.value);
+    else if (p.type === "month") mo = Number(p.value);
+    else if (p.type === "day") d = Number(p.value);
+    else if (p.type === "hour") h = Number(p.value) % HOURS_PER_DAY;
+    else if (p.type === "minute") m = Number(p.value);
+  }
+  const asUtcMs = Date.UTC(y, mo - 1, d, h, m, 0, 0);
+  const flooredUtcMs = Math.floor(epochMs / MINUTE_MS) * MINUTE_MS;
+  const offsetMinutes = Math.round((asUtcMs - flooredUtcMs) / MINUTE_MS);
+  if (!Number.isInteger(offsetMinutes) || offsetMinutes < MIN_TZ_OFFSET_MINUTES || offsetMinutes > MAX_TZ_OFFSET_MINUTES) {
+    return 0;
+  }
+  return offsetMinutes === 0 ? 0 : offsetMinutes;
+}
+
 export function buildMobileDailyPresetRecurrence(
   scheduledTime: string,
   now: number = Date.now(),
+  timeZone?: string,
 ): WorkspaceTaskRecurrence {
   const norm = normalizeHHMM(scheduledTime) || "09:30";
-  const offset = -new Date(now).getTimezoneOffset();
   return {
     kind: "daily",
     times: [norm],
-    tzOffsetMinutes: offset === 0 ? 0 : offset,
+    tzOffsetMinutes: resolveTimeZoneOffsetMinutes(now, timeZone),
   };
 }
 
@@ -359,20 +428,25 @@ export function planMobilePresetSeedAndHeal(
   const deleteIds: string[] = [];
   const createdIds: string[] = [];
   const existingIds: string[] = [];
-  const todayKey = formatDateKey(now);
+  const effectiveTz = resolveEffectiveTimeZone(timeZone);
+  const todayKey = formatDateKeyInTimeZone(now, effectiveTz);
   const uniqueIds = [...new Set(presetIds)];
+
+  const resolveUpcomingSlot = (hhmm: string): { dateKey: string; triggerAt?: number } => {
+    const todaySlotMs = resolveCalendarWallClockToEpochMs(todayKey, hhmm, effectiveTz);
+    const nextDateKey = todaySlotMs !== null && todaySlotMs > now ? todayKey : addDaysToDateKey(todayKey, 1);
+    const nextTriggerAt =
+      (nextDateKey === todayKey
+        ? todaySlotMs
+        : resolveCalendarWallClockToEpochMs(nextDateKey, hhmm, effectiveTz)) ?? undefined;
+    return { dateKey: nextDateKey, triggerAt: nextTriggerAt };
+  };
 
   for (let i = 0; i < uniqueIds.length; i += 1) {
     const rawId = uniqueIds[i]!;
     const spec = MOBILE_ONBOARDING_PRESETS.find((p) => p.id === rawId);
     if (!spec) continue;
     const marker = `${PRESET_REF_PREFIX}${spec.id}`;
-    const recurrence = buildMobileDailyPresetRecurrence(spec.scheduledTime, now);
-    const todaySlotMs = resolveCalendarWallClockToEpochMs(todayKey, spec.scheduledTime, timeZone);
-    const nextDateKey = todaySlotMs !== null && todaySlotMs > now ? todayKey : addDaysToDateKey(todayKey, 1);
-    const nextTriggerAt =
-      (nextDateKey === todayKey ? todaySlotMs : resolveCalendarWallClockToEpochMs(nextDateKey, spec.scheduledTime, timeZone)) ??
-      undefined;
 
     const matches = existingTasks.filter((t) => t.sourceRef === marker);
     if (matches.length > 0) {
@@ -388,31 +462,65 @@ export function planMobilePresetSeedAndHeal(
         deleteIds.push(dup.id);
       }
 
+      // Strictly respect user-paused daily preset: never unpause or flip triggerAssistant.
+      if (winner.recurrence?.paused === true) {
+        existingIds.push(spec.id);
+        continue;
+      }
+
+      const effectiveTime =
+        normalizeHHMM(winner.recurrence?.times?.[0]) ||
+        normalizeHHMM(winner.scheduledTime) ||
+        spec.scheduledTime;
+      const targetRecurrence: WorkspaceTaskRecurrence = winner.recurrence
+        ? winner.recurrence.kind === "daily" && (!winner.recurrence.times || winner.recurrence.times.length === 0)
+          ? {
+              ...winner.recurrence,
+              times: [effectiveTime],
+              ...(winner.recurrence.tzOffsetMinutes === undefined
+                ? { tzOffsetMinutes: resolveTimeZoneOffsetMinutes(now, effectiveTz) }
+                : {}),
+            }
+          : winner.recurrence
+        : buildMobileDailyPresetRecurrence(effectiveTime, now, effectiveTz);
+
       const isHealthyActive =
         winner.status !== "done" &&
         Boolean(winner.recurrence) &&
         winner.triggerAssistant === true &&
+        winner.dateKey !== "backlog" &&
         winner.dateKey >= todayKey &&
-        (typeof winner.triggerAt !== "number" || (winner.lastTriggeredAt ?? 0) < winner.triggerAt);
+        (typeof winner.triggerAt !== "number" || (winner.lastTriggeredAt ?? 0) < winner.triggerAt) &&
+        JSON.stringify(targetRecurrence) === JSON.stringify(winner.recurrence);
 
       if (isHealthyActive) {
         existingIds.push(spec.id);
         continue;
       }
 
+      const needsAdvance =
+        winner.status === "done" ||
+        winner.dateKey === "backlog" ||
+        winner.dateKey < todayKey ||
+        !winner.recurrence ||
+        (typeof winner.triggerAt === "number" && (winner.lastTriggeredAt ?? 0) >= winner.triggerAt);
+      const upcoming = resolveUpcomingSlot(effectiveTime);
+
       const healed: WorkspaceTask = {
         ...winner,
         status: "todo",
-        dateKey: winner.status === "done" || winner.dateKey < todayKey || !winner.recurrence ? nextDateKey : winner.dateKey,
-        scheduledTime: winner.scheduledTime || spec.scheduledTime,
-        ...(nextTriggerAt !== undefined && (winner.status === "done" || winner.dateKey < todayKey || !winner.recurrence)
-          ? { triggerAt: nextTriggerAt }
-          : {}),
+        dateKey: needsAdvance ? upcoming.dateKey : winner.dateKey,
+        scheduledTime: winner.scheduledTime || effectiveTime,
+        ...(needsAdvance && upcoming.triggerAt !== undefined ? { triggerAt: upcoming.triggerAt } : {}),
         triggerAssistant: true,
-        recurrence: winner.recurrence ?? recurrence,
+        recurrence: targetRecurrence,
         updatedAt: now + i,
       };
-      if (typeof healed.lastTriggeredAt === "number" && typeof healed.triggerAt === "number" && healed.lastTriggeredAt >= healed.triggerAt) {
+      if (
+        typeof healed.lastTriggeredAt === "number" &&
+        typeof healed.triggerAt === "number" &&
+        healed.lastTriggeredAt >= healed.triggerAt
+      ) {
         delete healed.lastTriggeredAt;
       }
       upserts.push(healed);
@@ -420,13 +528,15 @@ export function planMobilePresetSeedAndHeal(
       continue;
     }
 
+    const recurrence = buildMobileDailyPresetRecurrence(spec.scheduledTime, now, effectiveTz);
+    const upcoming = resolveUpcomingSlot(spec.scheduledTime);
     const created: WorkspaceTask = {
       id: `task-preset-${spec.id}-${(now + i).toString(36)}`,
       title: spec.title,
       goal: spec.desc,
-      dateKey: nextDateKey,
+      dateKey: upcoming.dateKey,
       scheduledTime: spec.scheduledTime,
-      ...(nextTriggerAt !== undefined ? { triggerAt: nextTriggerAt } : {}),
+      ...(upcoming.triggerAt !== undefined ? { triggerAt: upcoming.triggerAt } : {}),
       triggerAssistant: true,
       recurrence,
       status: "todo",

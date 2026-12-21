@@ -79,10 +79,12 @@ const {
   countMobileCalendarCategories,
   countMobileHiddenDoneTasks,
   filterMobileCalendarTasks,
+  formatDateKeyInTimeZone,
   formatMobileRecurrenceBadge,
   formatMobileSourceLabel,
   partitionMobileDayTasks,
   planMobilePresetSeedAndHeal,
+  resolveTimeZoneOffsetMinutes,
 } = await import("../src/lib/mobileCalendarFilter.ts");
 const { addDaysToDateKey, buildNewWorkspaceTask, applyWorkspaceTaskPatch } = await import(
   "../src/lib/mobileCalendar.ts"
@@ -94,6 +96,9 @@ const USER_ACTIVE_COUNT = 22;
 const GROUP_ACTIVE_COUNT = 8;
 const DONE_COUNT = 10;
 const ROUTINE_COUNT = 3;
+const SHANGHAI_TZ_OFFSET_MINUTES = 480;
+const LOS_ANGELES_WINTER_TZ_OFFSET_MINUTES = -480;
+const UTC_TZ_OFFSET_MINUTES = 0;
 
 function cnTime(isoLocal: string): number {
   return Date.parse(`${isoLocal}:00+08:00`);
@@ -110,7 +115,7 @@ function buildMobileDataset(todayKey: string, nowTs: number): WorkspaceTask[] {
       scheduledTime: preset.scheduledTime,
       triggerAt: nowTs + (idx + 1) * 3_600_000,
       triggerAssistant: true,
-      recurrence: { kind: "daily", times: [preset.scheduledTime], tzOffsetMinutes: 480 },
+      recurrence: { kind: "daily", times: [preset.scheduledTime], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
       status: "todo",
       priority: preset.priority,
       source: "assistant",
@@ -168,7 +173,15 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
     const allIds = MOBILE_ONBOARDING_PRESETS.map((p) => p.id);
     const morningNow = cnTime("2026-12-21T08:00");
 
-    // 1. Fresh seed creates 3 daily recurring tasks for today's upcoming slots
+    // 0. Cross-timezone helpers strictly follow explicit `timeZone` independent of host OS TZ
+    assert.equal(formatDateKeyInTimeZone(morningNow, "Asia/Shanghai"), "2026-12-21");
+    assert.equal(formatDateKeyInTimeZone(morningNow, "UTC"), "2026-12-21");
+    assert.equal(formatDateKeyInTimeZone(morningNow, "America/Los_Angeles"), "2026-12-20");
+    assert.equal(resolveTimeZoneOffsetMinutes(morningNow, "Asia/Shanghai"), SHANGHAI_TZ_OFFSET_MINUTES);
+    assert.equal(resolveTimeZoneOffsetMinutes(morningNow, "UTC"), UTC_TZ_OFFSET_MINUTES);
+    assert.equal(resolveTimeZoneOffsetMinutes(morningNow, "America/Los_Angeles"), LOS_ANGELES_WINTER_TZ_OFFSET_MINUTES);
+
+    // 1. Fresh seed creates 3 daily recurring tasks for today's upcoming slots in Asia/Shanghai regardless of host TZ
     const freshPlan = planMobilePresetSeedAndHeal([], [...allIds, ...allIds], morningNow, "Asia/Shanghai");
     assert.equal(freshPlan.createdIds.length, ROUTINE_COUNT);
     assert.equal(freshPlan.deleteIds.length, 0);
@@ -182,6 +195,7 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
       assert.equal(created.scheduledTime, spec.scheduledTime);
       assert.equal(created.recurrence?.kind, "daily");
       assert.deepEqual(created.recurrence?.times, [spec.scheduledTime]);
+      assert.equal(created.recurrence?.tzOffsetMinutes, SHANGHAI_TZ_OFFSET_MINUTES);
     }
 
     // 2. Repeat call on healthy tasks produces 0 upserts, 0 deletes, 0 creations
@@ -191,7 +205,7 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
     assert.equal(repeatPlan.deleteIds.length, 0);
     assert.equal(repeatPlan.existingIds.length, ROUTINE_COUNT);
 
-    // 3. Dirty 2026-12-16 duplicates (done + open, no recurrence) after 09:30 -> dedupe & revive to tomorrow 09:30
+    // 3. Dirty 2026-12-16 duplicates (done + open with custom 08:15, no recurrence) after 09:30 -> dedupe & revive to tomorrow 08:15 preserving custom time
     const afterMorningNow = cnTime("2026-12-21T10:30");
     const dirtyLegacy: WorkspaceTask[] = [
       {
@@ -210,7 +224,7 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
         id: "dup-2",
         title: "每日早间待办与项目速览",
         dateKey: "2026-12-16",
-        scheduledTime: "09:30",
+        scheduledTime: "08:15",
         status: "todo",
         priority: "p2",
         source: "assistant",
@@ -238,24 +252,66 @@ describe("P0 Track 2 Mobile: Daily Preset Recurrence, Idempotent Heal & Calendar
     assert.equal(healed.status, "todo");
     assert.equal(healed.triggerAssistant, true);
     assert.equal(healed.recurrence?.kind, "daily");
-    assert.deepEqual(healed.recurrence?.times, ["09:30"]);
-    assert.equal(healed.dateKey, "2026-12-22", "past 09:30 today -> advance to tomorrow 09:30");
+    assert.equal(healed.scheduledTime, "08:15", "healing must preserve custom 08:15 instead of overwriting with 09:30");
+    assert.deepEqual(healed.recurrence?.times, ["08:15"]);
+    assert.equal(healed.recurrence?.tzOffsetMinutes, SHANGHAI_TZ_OFFSET_MINUTES);
+    assert.equal(healed.dateKey, "2026-12-22", "past 08:15 today -> advance to tomorrow 08:15");
+    assert.equal(healed.triggerAt, cnTime("2026-12-22T08:15"));
 
-    // buildNewWorkspaceTask + applyWorkspaceTaskPatch preserve recurrence cleanly
+    // 4. Paused preset is strictly respected (0 upserts, never forced to triggerAssistant: true or unpaused)
+    const pausedLegacy: WorkspaceTask[] = [
+      {
+        id: "paused-mb",
+        title: "每日早间待办与项目速览",
+        dateKey: "2026-12-16",
+        scheduledTime: "08:15",
+        triggerAssistant: false,
+        recurrence: { kind: "daily", times: ["08:15"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES, paused: true },
+        status: "done",
+        priority: "p2",
+        source: "assistant",
+        sourceRef: "preset:morning_briefing",
+        createdAt: cnTime("2026-12-16T08:00"),
+        updatedAt: cnTime("2026-12-16T08:20"),
+      },
+    ];
+    const pausedPlan = planMobilePresetSeedAndHeal(pausedLegacy, ["morning_briefing"], afterMorningNow, "Asia/Shanghai");
+    assert.equal(pausedPlan.upserts.length, 0, "paused preset must never be unpaused or rewritten");
+    assert.equal(pausedPlan.createdIds.length, 0);
+    assert.deepEqual(pausedPlan.existingIds, ["morning_briefing"]);
+
+    // 5. P0-2: buildNewWorkspaceTask + applyWorkspaceTaskPatch sync recurrence.times on single-slot edit (09:30 -> 08:00)
     const built = buildNewWorkspaceTask({
       title: "自定义每日检查",
       dateKey: "2026-12-21",
       scheduledTime: "09:30",
       triggerAssistant: true,
-      recurrence: { kind: "daily", times: ["09:30"], tzOffsetMinutes: 480 },
+      recurrence: { kind: "daily", times: ["09:30"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
       source: "assistant",
       sourceRef: "preset:morning_briefing",
       now: morningNow,
       timeZone: "Asia/Shanghai",
     });
     assert.equal(built.recurrence?.kind, "daily");
-    const patched = applyWorkspaceTaskPatch(built, { priority: "p1" }, morningNow + 1_000, "Asia/Shanghai");
-    assert.deepEqual(patched.recurrence, built.recurrence);
+    const patchedPriority = applyWorkspaceTaskPatch(built, { priority: "p1" }, morningNow + 1_000, "Asia/Shanghai");
+    assert.deepEqual(patchedPriority.recurrence, built.recurrence);
+
+    const patchedTime = applyWorkspaceTaskPatch(built, { scheduledTime: "08:00" }, morningNow + 2_000, "Asia/Shanghai");
+    assert.equal(patchedTime.scheduledTime, "08:00");
+    assert.deepEqual(patchedTime.recurrence?.times, ["08:00"], "editing scheduledTime must sync recurrence.times");
+    assert.equal(formatMobileRecurrenceBadge(patchedTime), "每天 08:00 · 自动执行");
+
+    const multiSlotBuilt = buildNewWorkspaceTask({
+      title: "多时段看盘",
+      dateKey: "2026-12-21",
+      scheduledTime: "09:15",
+      triggerAssistant: true,
+      recurrence: { kind: "weekdays", times: ["09:15", "13:05", "14:35"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+      now: morningNow,
+      timeZone: "Asia/Shanghai",
+    });
+    const patchedMulti = applyWorkspaceTaskPatch(multiSlotBuilt, { scheduledTime: "09:20" }, morningNow + 3_000, "Asia/Shanghai");
+    assert.deepEqual(patchedMulti.recurrence?.times, ["09:15", "13:05", "14:35"]);
   });
 
   test("mobile calendar filter, category partition, hideDone, P0-P1 focus, and dynamic semantic badges never expose preset:", () => {

@@ -43,6 +43,7 @@ import {
   createTaskCard,
   formatDateKey,
   taskBoardStore,
+  updateTaskCard,
   type TaskCard,
 } from "../src/lib/taskBoardStore.ts";
 import { applyAssistantOnboarding, PRESET_AUTOMATIONS } from "../src/lib/assistant.ts";
@@ -65,6 +66,7 @@ const MIXED_GROUP_COUNT = 8;
 const COMPLETED_COUNT = 10;
 const DAILY_ROUTINE_COUNT = 3;
 const MONTH_CELL_PRIMARY_SLOTS = 3;
+const SHANGHAI_TZ_OFFSET_MINUTES = 480;
 
 function buildRealisticCalendarDataset(todayKey: string, nowTs: number): TaskCard[] {
   const tasks: TaskCard[] = [];
@@ -85,7 +87,7 @@ function buildRealisticCalendarDataset(todayKey: string, nowTs: number): TaskCar
       scheduledTime: p.time,
       triggerAt: nowTs + seq * 3_600_000,
       triggerAssistant: true,
-      recurrence: { kind: "daily", times: [p.time], tzOffsetMinutes: 480 },
+      recurrence: { kind: "daily", times: [p.time], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
       status: "todo",
       priority: "p2",
       source: "assistant",
@@ -542,13 +544,13 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
     globalThis.fetch = async () => new Response("Not Found", { status: 404 });
 
     try {
-      // Seed 2 legacy done duplicates without recurrence
+      // Seed 2 legacy done duplicates with custom time 08:15 (no recurrence) + 1 stale active 2026-12-16 todo with custom 14:30 (no recurrence)
       createTaskCard({
         title: "早间速览",
         source: "assistant",
         sourceRef: "preset:morning_briefing",
         dateKey: "2026-12-16",
-        scheduledTime: "09:30",
+        scheduledTime: "08:15",
         status: "done",
         priority: "p2",
       });
@@ -557,29 +559,63 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
         source: "assistant",
         sourceRef: "preset:morning_briefing",
         dateKey: "2026-12-16",
-        scheduledTime: "09:30",
+        scheduledTime: "08:15",
         status: "done",
+        priority: "p2",
+      });
+      // P1-1: stale active legacy task on 2026-12-16 without recurrence must NOT be bypassed by short-circuit!
+      createTaskCard({
+        title: "订阅巡检",
+        source: "assistant",
+        sourceRef: "preset:rss_source_digest",
+        dateKey: "2026-12-16",
+        scheduledTime: "14:30",
+        status: "todo",
         priority: "p2",
       });
 
+      const today = formatDateKey();
       const res = await applyAssistantOnboarding({ presets: PRESET_AUTOMATIONS.map((p) => p.id) });
-      assert.equal(res.seededTasks, 3);
+      assert.equal(res.seededTasks, 2, "revived done morning_briefing + new daily_memory_digest count as seeded; healed active rss stays existing");
       const tasks = taskBoardStore.get().tasks;
       assert.equal(tasks.length, 3, "duplicates must be pruned so strictly 3 preset tasks exist");
-      for (const spec of PRESET_AUTOMATIONS) {
-        const found = tasks.find((t) => t.sourceRef === `preset:${spec.id}`);
-        assert.ok(found);
-        assert.equal(found.status, "todo");
-        assert.equal(found.triggerAssistant, true);
-        assert.equal(found.recurrence?.kind, "daily");
-        assert.deepEqual(found.recurrence?.times, [spec.schedule]);
-      }
 
-      // Repeat call is strictly idempotent
+      const mb = tasks.find((t) => t.sourceRef === "preset:morning_briefing")!;
+      assert.equal(mb.status, "todo");
+      assert.equal(mb.scheduledTime, "08:15", "reviving done preset must preserve custom 08:15 schedule");
+      assert.deepEqual(mb.recurrence?.times, ["08:15"]);
+      assert.ok(mb.dateKey >= today);
+
+      const rss = tasks.find((t) => t.sourceRef === "preset:rss_source_digest")!;
+      assert.equal(rss.status, "todo");
+      assert.equal(rss.triggerAssistant, true);
+      assert.equal(rss.scheduledTime, "14:30", "healing stale active preset must preserve custom 14:30");
+      assert.equal(rss.recurrence?.kind, "daily");
+      assert.deepEqual(rss.recurrence?.times, ["14:30"]);
+      assert.ok(rss.dateKey >= today, "healing stale 2026-12-16 active preset must advance dateKey to today or tomorrow");
+
+      // P0-2: Editing scheduledTime on single-slot recurring task syncs recurrence.times & semantic badge immediately
+      const editedMb = updateTaskCard(mb.id, { scheduledTime: "08:00" })!;
+      assert.equal(editedMb.scheduledTime, "08:00");
+      assert.deepEqual(editedMb.recurrence?.times, ["08:00"]);
+      assert.equal(formatTaskRecurrenceBadge(editedMb), "每天 08:00 · 自动执行");
+
+      // Multi-slot recurring task preserves all slots when editing scheduledTime
+      const multiSlot = createTaskCard({
+        title: "多时段巡检",
+        dateKey: today,
+        scheduledTime: "09:15",
+        triggerAssistant: true,
+        recurrence: { kind: "weekdays", times: ["09:15", "13:05", "14:35"], tzOffsetMinutes: SHANGHAI_TZ_OFFSET_MINUTES },
+      });
+      const editedMulti = updateTaskCard(multiSlot.id, { scheduledTime: "09:20" })!;
+      assert.deepEqual(editedMulti.recurrence?.times, ["09:15", "13:05", "14:35"]);
+
+      // Repeat call on healthy presets short-circuits idempotently
       const res2 = await applyAssistantOnboarding({ presets: PRESET_AUTOMATIONS.map((p) => p.id) });
       assert.equal(res2.seededTasks, 0);
       assert.equal(res2.existingPresets.length, 3);
-      assert.equal(taskBoardStore.get().tasks.length, 3);
+      assert.equal(taskBoardStore.get().tasks.filter((t) => t.sourceRef?.startsWith("preset:")).length, 3);
     } finally {
       globalThis.fetch = origFetch;
       taskBoardStore.resetForTest({ tasks: [], feeds: [] });
@@ -736,7 +772,13 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
       assert.equal(todayCellAudit.routineBadges.includes("每天 14:00 · 自动执行"), true);
       assert.equal(todayCellAudit.routineBadges.includes("每天 22:30 · 自动执行"), true);
 
-      // 3. Zero clipping & zero elementFromPoint occlusion on all visible filter controls, topbar controls, and routine chip
+      // P2-1: Right side-panel subtitle reflects full-day completed ratio (4/14) even when hideDone is ON
+      const subText = await browser!.eval<string>(
+        `(document.querySelector(".tb-side-sub-copy")?.textContent || "").trim()`,
+      );
+      assert.match(subText, /已完成 4\/14/, `side subtitle must report full-day completed count 4/14 even with hideDone ON, got "${subText}"`);
+
+      // 3. Zero clipping & zero elementFromPoint occlusion on all visible filter controls, search box, topbar controls, and routine chip
       const geomAudit = await browser!.eval<{ failures: string[] }>(`(() => {
         const selectors = [
           '[data-testid="task-board-view-month"]',
@@ -749,6 +791,7 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
           '[data-testid="task-filter-group"]',
           '[data-testid="task-filter-hide-done"]',
           '[data-testid="task-filter-priority-focus"]',
+          '[data-testid="task-board-search"]',
           '[data-testid="task-month-cell-routine-${todayKey}"]',
         ];
         const failures = [];
@@ -846,18 +889,48 @@ describe("P0 Track 2: Calendar Noise Layering, Filtering & Semantic Preset Label
     );
     assert.equal(hiddenAgainIds.some((id) => id.startsWith("done-task-")), false, "toggling hideDone ON must re-hide completed tasks");
 
-    // Toggle P0-P1 focus -> verify zero P2 tasks visible
+    // Toggle P0-P1 focus -> verify zero P2 tasks visible, then toggle back OFF
     await browser.eval(`document.querySelector('[data-testid="task-filter-priority-focus"]').click()`);
     await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
     const focusedPris = await browser.eval<string[]>(
       `[...document.querySelectorAll('[data-testid="task-board-card"]')].map((e) => e.getAttribute("data-priority") || "")`,
     );
     assert.ok(focusedPris.length > 0 && focusedPris.every((p) => p === "p0" || p === "p1"));
+    await browser.eval(`document.querySelector('[data-testid="task-filter-priority-focus"]').click()`);
+    await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+
+    // Click collapse toggle on routine group, then click month-cell routine chip (`例行 3`) -> re-expands cleanly
+    await browser.eval(`document.querySelector('[data-testid="task-side-routine-toggle"]').click()`);
+    await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    assert.equal(
+      await browser.eval<string>(`document.querySelector('[data-testid="task-side-routine-toggle"]').getAttribute("aria-expanded")`),
+      "false",
+    );
+    await browser.eval(`document.querySelector('[data-testid="task-month-cell-routine-${todayKey}"]').click()`);
+    await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    assert.equal(
+      await browser.eval<string>(`document.querySelector('[data-testid="task-side-routine-toggle"]').getAttribute("aria-expanded")`),
+      "true",
+      "clicking month-cell routine chip must expand 助理每日例行 group",
+    );
+
+    // Verify Week view and Agenda view render cleanly with 0 raw `preset:` strings
+    for (const [tabTestId, layoutTestId] of [
+      ["task-board-view-week", "task-week-layout"],
+      ["task-board-view-agenda", "task-agenda-view"],
+    ] as const) {
+      await browser.eval(`document.querySelector('[data-testid="${tabTestId}"]').click()`);
+      await browser.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="${layoutTestId}"]'))`, `${layoutTestId} mounted`);
+      const hasRaw = await browser.eval<boolean>(`(document.querySelector('[data-testid="task-board-view"]')?.textContent || "").includes("preset:")`);
+      assert.equal(hasRaw, false, `${layoutTestId} must contain ZERO raw preset:`);
+    }
+    await browser.eval(`document.querySelector('[data-testid="task-board-view-month"]').click()`);
 
     // Pass 2: Dark Wide (1440x900)
     await openCalendarAndVerify("dark", WIDE_VIEWPORT);
 
-    // Pass 3: Dark Narrow (1024x768)
+    // Pass 3: Light Narrow (1024x768) & Dark Narrow (1024x768)
+    await openCalendarAndVerify("light", NARROW_VIEWPORT);
     await openCalendarAndVerify("dark", NARROW_VIEWPORT);
 
     assert.deepEqual(browser.pageErrors, [], `unexpected page errors: ${JSON.stringify(browser.pageErrors)}`);

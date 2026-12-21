@@ -769,6 +769,20 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
     if (next.triggerAssistant !== undefined && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
       delete next.triggerAssistant;
     }
+    if (
+      Object.hasOwn(patch, "scheduledTime") &&
+      !Object.hasOwn(patch, "recurrence") &&
+      next.scheduledTime &&
+      next.scheduledTime !== t.scheduledTime &&
+      next.recurrence &&
+      next.recurrence.kind !== "cron" &&
+      (!next.recurrence.times || next.recurrence.times.length <= 1)
+    ) {
+      const startSlot = next.scheduledTime.split("-")[0]?.trim() || "";
+      if (/^([01]\d|2[0-3]):[0-5]\d$/.test(startSlot)) {
+        next.recurrence = { ...next.recurrence, times: [startSlot] };
+      }
+    }
     if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
       delete next.lastTriggeredAt;
     }

@@ -1828,7 +1828,9 @@ export class Assistant {
       const spec = ASSISTANT_ONBOARDING_PRESETS.find((p) => p.id === rawId);
       if (!spec) continue;
       const markerRef = `preset:${spec.id}`;
-      const already = currentTasks.find((t) => t.sourceRef === markerRef && t.status !== "done");
+      const already = currentTasks.find(
+        (t) => t.sourceRef === markerRef && (t.status !== "done" || t.recurrence?.paused === true),
+      );
       if (already) {
         existing.push(spec.id);
         continue;
@@ -6218,8 +6220,21 @@ export class Assistant {
           if (s && !TASK_SCHEDULED_TIME_RE.test(s)) {
             throw new Error("scheduled_time 需要是 HH:MM 或 HH:MM-HH:MM");
           }
-          if (s) next.scheduledTime = s;
-          else delete next.scheduledTime;
+          if (s) {
+            next.scheduledTime = s;
+            if (
+              next.recurrence &&
+              next.recurrence.kind !== "cron" &&
+              (!next.recurrence.times || next.recurrence.times.length <= 1)
+            ) {
+              const normStart = normalizeHHMM(s.split("-")[0]?.trim() || s);
+              if (normStart) {
+                next.recurrence = { ...next.recurrence, times: [normStart] };
+              }
+            }
+          } else {
+            delete next.scheduledTime;
+          }
           scheduleMoved = true;
         }
         if (input.trigger_at === null) {
@@ -8791,14 +8806,23 @@ export class Assistant {
     return { latest: cur, resultChanged };
   }
 
-  private advanceStructuredRecurrence(task: WorkspaceTask, firedAtMs: number): void {
+  private advanceStructuredRecurrence(fence: {
+    taskId: string;
+    createdAt: number;
+    dueAt: number;
+    triggerWatermark: number;
+    baselineResult?: string;
+  }): void {
     if (!this.workspace) return;
-    // Re-read the latest persisted row so execution trace/result written just prior is never overwritten by a stale snapshot.
-    const latest = this.workspace.getTask(task.id)?.task ?? task;
+    // Re-verify occurrence fence & live existence so deleted, disarmed, completed, or concurrently
+    // rescheduled tasks are NEVER resurrected or overwritten by an in-flight trigger completion.
+    const current = this.isCalendarOccurrenceCurrent(fence);
+    if (!current) return;
+    const latest = current.latest;
     if (!latest.recurrence || latest.recurrence.paused) return;
     const nextOcc = computeNextScheduledOccurrence(
       latest.recurrence,
-      Math.max(firedAtMs, this.now()),
+      Math.max(fence.dueAt, this.now()),
       latest.scheduledTime?.split("-")[0]?.trim() || "09:00",
     );
     if (!nextOcc) return;
@@ -8885,7 +8909,7 @@ export class Assistant {
           this.appendCalendarTaskResult(fence, offlineMsg, { persistExecutionResult: false });
           dispatchSpan.end("error", new Error("target agent offline"));
           calSpan.end("error", new Error("target agent offline"));
-          this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+          this.advanceStructuredRecurrence(fence);
           return;
         }
         await this.ask(deviceId, "terminal.send", {
@@ -8893,13 +8917,18 @@ export class Assistant {
           text: task.scheduledAction.text,
           enter: task.scheduledAction.enter !== false,
         });
+        if (!this.isCalendarOccurrenceCurrent(fence)) {
+          dispatchSpan.end("skipped");
+          calSpan.end("skipped");
+          return;
+        }
         const okMsg = `已按时向「${titleOf(targetAgent)}」投递指令：${clip(task.scheduledAction.text, 80)}（${schedLabel}）。`;
         await this.emit(
           { kind: "reminder", taskId: task.id, title: `定时指令已送达 · ${titleShort}`, body: okMsg },
           { scopeKey: `task:${task.id}`, stateFingerprint: `sent:${fence.dueAt}:${targetAgent.key}` },
         );
         this.appendCalendarTaskResult(fence, okMsg, { persistExecutionResult: true });
-        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        this.advanceStructuredRecurrence(fence);
         try {
           this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
         } catch { /* non-fatal */ }
@@ -8907,6 +8936,11 @@ export class Assistant {
         calSpan.end("ok");
         return;
       } catch (err) {
+        if (!this.isCalendarOccurrenceCurrent(fence)) {
+          dispatchSpan.end("skipped");
+          calSpan.end("skipped");
+          return;
+        }
         const errMsg = `定时任务「${task.title}」投递失败：${(err as Error).message}`;
         const snapHash = this.computeCalendarObservedSnapshotHash(task);
         await this.emit(
@@ -8914,6 +8948,7 @@ export class Assistant {
           { scopeKey: `task:${task.id}`, stateFingerprint: `err:${snapHash}` },
         ).catch(() => {});
         this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false });
+        this.advanceStructuredRecurrence(fence);
         dispatchSpan.end("error", err);
         calSpan.end("error", err);
         return;
@@ -8933,7 +8968,7 @@ export class Assistant {
           kind: "wake",
           msg: `suppressed unchanged no-llm recurring calendar notice (${task.id})`,
         });
-        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        this.advanceStructuredRecurrence(fence);
         return;
       }
       const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
@@ -8958,7 +8993,7 @@ export class Assistant {
         interactionToken: token,
       });
       this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
-      this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+      this.advanceStructuredRecurrence(fence);
       return;
     }
     const promptLines = [
@@ -9027,7 +9062,7 @@ export class Assistant {
         );
         // Never persist a fabricated all-clear into executionResult on an empty model reply.
         this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
-        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        this.advanceStructuredRecurrence(fence);
         this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
         return;
       }
@@ -9041,7 +9076,7 @@ export class Assistant {
           msg: `suppressed unchanged periodic calendar patrol notice: ${currentCheck.latest.id} (${latestTitleShort})`,
           data: { taskId: currentCheck.latest.id, snapshotHash, outputHash },
         });
-        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        this.advanceStructuredRecurrence(fence);
         try {
           this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
         } catch {
@@ -9085,7 +9120,7 @@ export class Assistant {
           data: { taskId: currentCheck.latest.id, reason: oneOffEval.reason },
         });
       }
-      this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+      this.advanceStructuredRecurrence(fence);
       try {
         this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
       } catch {
@@ -9149,10 +9184,7 @@ export class Assistant {
         body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
       });
       this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
-      const postErrCheck = this.isCalendarOccurrenceCurrent(fence);
-      if (postErrCheck) {
-        this.advanceStructuredRecurrence(postErrCheck.latest, fence.dueAt);
-      }
+      this.advanceStructuredRecurrence(fence);
     } finally {
       for (const [devId, info] of calBrowserSpaces.entries()) {
         if (info.createdByBackground && info.lastOwnership !== "agentHandoff") {
