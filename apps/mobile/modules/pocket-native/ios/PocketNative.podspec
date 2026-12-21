@@ -15,7 +15,7 @@ Pod::Spec.new do |s|
   s.dependency 'JitsiWebRTC', '155.0.1'
   s.dependency 'onnxruntime-c', '~> 1.30.0'
 
-  s.frameworks = 'AVFoundation', 'PhotosUI', 'QuickLook', 'UserNotifications', 'Network', 'WebKit', 'ImageIO', 'QuartzCore'
+  s.frameworks = 'AVFoundation', 'PhotosUI', 'QuickLook', 'UserNotifications', 'Network', 'WebKit', 'ImageIO', 'QuartzCore', 'Security'
   s.libraries = 'c++'
   s.source_files = '**/*.{h,m,mm,swift}'
   s.public_header_files = 'OrtBridge.h'

@@ -1,3 +1,4 @@
+import "./cryptoPolyfill";
 /**
  * Mobile Tea House E2EE Zustand store wrapping `TeaHouseEngine` from `@herdr-pocket/protocol`.
  *
@@ -41,6 +42,7 @@ import {
   registerTeaReconnectListener,
   useAssistant,
 } from "./assistant";
+import { installMobileCryptoPolyfill } from "./cryptoPolyfill";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
 import { safeAsyncStorage, useLive, useSettings } from "./store";
@@ -66,6 +68,12 @@ export interface TeaPendingInvitePreview {
   preview: TeaInvitePreview;
   pairwiseFingerprint: string;
   handshakeKey?: string;
+}
+
+export interface TeaInviteSheetScope {
+  kind: TeaInviteKind;
+  roomId?: string;
+  roomTitle?: string;
 }
 
 export interface MobileTeaIncomingAlert {
@@ -96,7 +104,12 @@ export interface TeaHouseStoreState {
   queuedInviteLink: string | null;
   vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
+  accountEditorExpanded: boolean;
+  inviteSheetScope: TeaInviteSheetScope | null;
   latestIncomingAlert: MobileTeaIncomingAlert | null;
+  setAccountEditorExpanded: (expanded: boolean) => void;
+  toggleAccountEditor: () => void;
+  setInviteSheetScope: (scope: TeaInviteSheetScope | null) => void;
   dismissIncomingAlert: () => void;
   ensureInitialized: () => Promise<boolean>;
   syncAll: () => Promise<void>;
@@ -143,6 +156,8 @@ function emptyStoreData() {
     queuedInviteLink: null as string | null,
     vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
+    accountEditorExpanded: false,
+    inviteSheetScope: null as TeaInviteSheetScope | null,
     latestIncomingAlert: null as MobileTeaIncomingAlert | null,
   };
 }
@@ -372,6 +387,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
         }
+        installMobileCryptoPolyfill();
         const pairSecret = await getOrCreateLocalVaultSyncKey(server, isDemo);
         if (useAssistant.getState().teaHouseEnabled !== true || gen !== engineGeneration) {
           return false;
@@ -600,6 +616,18 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     set({ pendingInvitePreview: null });
   },
 
+  setAccountEditorExpanded(expanded: boolean): void {
+    set({ accountEditorExpanded: expanded });
+  },
+
+  toggleAccountEditor(): void {
+    set((state) => ({ accountEditorExpanded: !state.accountEditorExpanded }));
+  },
+
+  setInviteSheetScope(scope: TeaInviteSheetScope | null): void {
+    set({ inviteSheetScope: scope });
+  },
+
   dismissIncomingAlert(): void {
     set({ latestIncomingAlert: null });
   },
@@ -664,6 +692,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   async regenerateVaultSyncKey(): Promise<string> {
+    installMobileCryptoPolyfill();
     const fresh = generateTeaVaultSyncKey();
     await get().setCustomPairSecret(fresh);
     return fresh;
@@ -672,6 +701,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   async clearCustomPairSecret(): Promise<boolean> {
     const server = useSettings.getState().server;
     if (!server) return false;
+    installMobileCryptoPolyfill();
     const fresh = generateTeaVaultSyncKey();
     await get().setCustomPairSecret(fresh);
     return get().ready;
@@ -683,6 +713,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     }
     const { server, deviceId } = useSettings.getState();
     if (!server) return false;
+    installMobileCryptoPolyfill();
     const isDemo = isMockServer(server);
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
     const scopeKey = `${server}::${effectiveDeviceId}`;

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 /**
  * Verified RFC 8439 ChaCha20-Poly1305 AEAD and native Base64 bridge for direct LAN/VPN links on iOS.
@@ -12,10 +13,13 @@ enum DirectCrypto {
   static let keyBytes = 32
   static let nonceBytes = 12
   static let tagBytes = 16
+  static let maxRandomBytes = 65_536
 
   enum CryptoError: Error, LocalizedError {
     case invalidKeyLength
     case invalidNonceLength
+    case invalidRandomByteLength
+    case randomBytesFailed(OSStatus)
 
     var errorDescription: String? {
       switch self {
@@ -23,8 +27,30 @@ enum DirectCrypto {
         return "ChaCha20-Poly1305 key must be \(DirectCrypto.keyBytes) bytes"
       case .invalidNonceLength:
         return "ChaCha20-Poly1305 nonce must be \(DirectCrypto.nonceBytes) bytes"
+      case .invalidRandomByteLength:
+        return "randomBytes length must be between 0 and \(DirectCrypto.maxRandomBytes)"
+      case .randomBytesFailed(let status):
+        return "SecRandomCopyBytes failed with OSStatus \(status)"
       }
     }
+  }
+
+  /// Generates `length` cryptographically secure random bytes using Apple's OS CSPRNG (`SecRandomCopyBytes`).
+  /// Fails closed by throwing on invalid length or any non-success `OSStatus`.
+  static func randomBytes(_ length: Int) throws -> Data {
+    guard length >= 0 && length <= maxRandomBytes else {
+      throw CryptoError.invalidRandomByteLength
+    }
+    if length == 0 { return Data() }
+    var bytes = Data(count: length)
+    let status: OSStatus = bytes.withUnsafeMutableBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return errSecParam }
+      return SecRandomCopyBytes(kSecRandomDefault, length, base)
+    }
+    guard status == errSecSuccess else {
+      throw CryptoError.randomBytesFailed(status)
+    }
+    return bytes
   }
 
   /// Seals `plain` using RFC 8439 ChaCha20-Poly1305 (empty AAD) and returns `ciphertext || 16-byte tag`.

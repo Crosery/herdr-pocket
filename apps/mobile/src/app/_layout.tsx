@@ -1,3 +1,4 @@
+import "../lib/cryptoPolyfill";
 import { memo, useEffect } from "react";
 import { Platform, View } from "react-native";
 import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
