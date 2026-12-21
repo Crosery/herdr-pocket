@@ -189,10 +189,17 @@ export const WEBRTC_INTERACTIVE_INPUT_METHODS = new Set<RpcMethod>([
 
 /**
  * Latency-sensitive RPC methods routed on `hp-fast` to avoid head-of-line blocking behind
- * `hp-bulk` media transfers (includes interactive terminal input plus fast folder/UI metadata reads).
+ * `hp-bulk` media transfers (includes interactive terminal input, control/status RPCs, and fast folder/UI metadata reads).
+ * Keep aligned with `WEBRTC_CONTROL_RPC_METHODS` in `apps/hostd/src/webrtc.ts` and `RpcMethods` in `@herdr-pocket/protocol`.
  */
 export const WEBRTC_FAST_LANE_METHODS = new Set<RpcMethod>([
   ...WEBRTC_INTERACTIVE_INPUT_METHODS,
+  "host.info",
+  "host.metrics",
+  "host.quotas",
+  "host.usage",
+  "session.events",
+  "portal.input",
   "files.list",
   "folders.list",
   "palette.search",

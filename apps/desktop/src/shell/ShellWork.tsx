@@ -13,7 +13,13 @@ import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
-import { expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY } from "../lib/floatingDock";
+import {
+  expandAll,
+  floatingDockStore,
+  FLOATING_DOCK_WORKSPACE_KEY,
+  isSpaceFloatingTucked,
+  makeFloatingDockSpaceKey,
+} from "../lib/floatingDock";
 import { logBadgeReconcile } from "../lib/browserDiagTelemetry";
 import {
   browserHubCacheStore,
@@ -95,7 +101,7 @@ import {
   isOptimisticAgentKey,
   subscribeOptimisticAgents,
 } from "../lib/optimisticAgents";
-import { portalStore } from "../lib/portalClient";
+import { portalStore, selectPortalItem } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
@@ -826,11 +832,12 @@ const TabChip = memo(function TabChip({
     primaryContent.kind === "ai-browser"
       ? (primaryContent.portalId || `ptl-aib-${primaryContent.spaceId}`)
       : null;
+  const aiHostId = primaryContent.kind === "ai-browser" ? primaryContent.hostId : "";
   const aiHandoff = portalStore.use((s) =>
-    aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentHandoff" : false,
+    aiPortalId ? selectPortalItem(s, aiHostId, aiPortalId)?.aiBrowserOwnership === "agentHandoff" : false,
   );
   const aiWorking = portalStore.use((s) =>
-    aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentWorking" : false,
+    aiPortalId ? selectPortalItem(s, aiHostId, aiPortalId)?.aiBrowserOwnership === "agentWorking" : false,
   );
   const isGlobalAiBrowser =
     (primaryContent.kind === "ai-browser" || primaryContent.kind === "web") && Boolean(primaryContent.globalPinned);
@@ -1076,7 +1083,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     }
     return sig;
   });
-  const portalItems = portalStore.use((s) => s.itemsById);
+  const portalItems = portalStore.use((s) => s.itemsByKey);
   const hubSpacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
   const hubPolledHosts = browserHubCacheStore.use((s) => s.polledHosts);
   const hubDeletedVersion = browserHubCacheStore.use((s) => s.deletedVersion ?? 0);
@@ -1163,10 +1170,15 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       if (!it.aiBrowserSpaceId && !it.computerUse) continue;
       const isAsst = isAssistantPortalAgentKey(it.agentKey);
       const key = isAsst ? ASSISTANT_CU_AGENT_KEY : it.agentKey || FLOATING_DOCK_WORKSPACE_KEY;
+      const spaceKey = makeFloatingDockSpaceKey(
+        it.hostId,
+        it.aiBrowserSpaceId ?? it.computerUse?.sessionId ?? it.id,
+      );
       if (
         dock.tuckedByAgent[key] ||
         (it.agentKey ? dock.tuckedByAgent[it.agentKey] : false) ||
-        dock.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY]
+        dock.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY] ||
+        isSpaceFloatingTucked(dock, spaceKey)
       ) {
         tuckedCount += 1;
         if ((it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff") urgent = true;

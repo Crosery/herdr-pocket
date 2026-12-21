@@ -60,6 +60,9 @@ import {
   resolveDesktopPortalInputBanner,
   resolvePortalLocalControlPolicy,
   resolvePortalTransport,
+  selectPortalFrame,
+  selectPortalHeartbeat,
+  selectPortalItem,
   sendPortalInput,
   subscribePortalFrames,
   syncPortalClipboard,
@@ -272,18 +275,16 @@ export function PortalViewerModal({
   onSelectPortalId: (id: string | null) => void;
 }) {
   const toast = useToast();
-  const itemsById = portalStore.use((s) => s.itemsById);
-  const framesById = portalStore.use((s) => s.framesById);
-  const heartbeatsById = portalStore.use((s) => s.heartbeatsById);
+  const itemsByKey = portalStore.use((s) => s.itemsByKey);
   const caps = portalStore.use((s) => s.capsByHost[hostId]);
   const windows = portalStore.use((s) => s.windowsByHost[hostId] ?? []);
   liveStore.use((s) => s.direct[hostId]);
   const relayRttMs = liveStore.use((s) => s.rttMs);
   const [, setTransportTick] = useState(0);
 
-  const item = activePortalId ? itemsById[activePortalId] : undefined;
-  const frame = item ? framesById[item.id] : undefined;
-  const heartbeat = item ? heartbeatsById[item.id] : undefined;
+  const item = portalStore.use((s) => (activePortalId ? selectPortalItem(s, hostId, activePortalId) : undefined));
+  const frame = portalStore.use((s) => (item ? selectPortalFrame(s, item.hostId, item.id) : undefined));
+  const heartbeat = portalStore.use((s) => (item ? selectPortalHeartbeat(s, item.hostId, item.id) : undefined));
   const localHostId = useLocalHostDeviceId();
 
   useEffect(() => {
@@ -541,8 +542,8 @@ export function PortalViewerModal({
   }, [hostId, itemHostId, itemId, needsMacAccessPerm, needsMacScreenPerm, open]);
 
   const hostSessionItems = useMemo(
-    () => filterHostPortalModalItems(itemsById, hostId, agent?.key, activePortalId),
-    [activePortalId, agent?.key, hostId, itemsById],
+    () => filterHostPortalModalItems(itemsByKey, hostId, agent?.key, activePortalId),
+    [activePortalId, agent?.key, hostId, itemsByKey],
   );
 
   const handleLaunchBrowser = async (urlToOpen = browserUrlInput.trim()) => {

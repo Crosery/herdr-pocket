@@ -42,8 +42,13 @@ import {
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
   isLoopbackPortalUrl,
+  makePortalKey,
   portalStore,
   resolvePortalTransport,
+  selectPortalFrame,
+  selectPortalHeartbeat,
+  selectPortalOpenSeq,
+  selectPortalOpenedAt,
   sendPortalInput,
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
@@ -54,6 +59,7 @@ import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shell
 import { createLatestFrameQueue } from "../lib/previewFrames";
 import { computePortalFrameRect, resolvePortalFrameLayoutDims, type ContainedFrameRect } from "../lib/portalStageCoords";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
+import { PORTAL_STAGE_RECHECK_EVENT } from "./PortalRemoteStage";
 import {
   animatePipFlip,
   cancelActivePipMotion,
@@ -238,8 +244,8 @@ function PortalMiniCard({
   onExpandPortal,
   onClosePortal,
 }: PortalMiniCardProps) {
-  const frame = portalStore.use((s) => s.framesById[item.id]);
-  const heartbeat = portalStore.use((s) => s.heartbeatsById[item.id]);
+  const frame = portalStore.use((s) => selectPortalFrame(s, item.hostId, item.id));
+  const heartbeat = portalStore.use((s) => selectPortalHeartbeat(s, item.hostId, item.id));
   const agentsMap = liveStore.use((s) => s.agents);
   liveStore.use((s) => s.direct);
   const localHostId = useLocalHostDeviceId();
@@ -272,16 +278,17 @@ function PortalMiniCard({
     return allAgents(agentsMap).find((a) => a.deviceId === item.hostId);
   }, [agentsMap, contextAgent, item.hostId, resolvedAgentKey]);
 
+  const itemCompositeKey = makePortalKey(item.hostId, item.id);
   useEffect(() => {
     if (!visible || collapsed || !canPreview) return;
     if (fps <= 0) {
-      if (!bitmapCacheRef.current.has(item.id) && !portalStore.get().framesById[item.id]) {
+      if (!bitmapCacheRef.current.has(itemCompositeKey) && !selectPortalFrame(portalStore.get(), item.hostId, item.id)) {
         void capturePortalFrameOnce(item.hostId, item.id, { maxWidth, quality }).catch(() => {});
       }
       return;
     }
     return subscribePortalFrames(item.hostId, item.id, { fps, maxWidth, quality });
-  }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.windowId, maxWidth, quality, visible]);
+  }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.windowId, itemCompositeKey, maxWidth, quality, visible]);
 
   useEffect(() => {
     if (!visible || collapsed) return;
@@ -486,7 +493,7 @@ function PortalMiniCard({
     let lastSeq = -1;
     let latestFrameMeta: PortalFramePayload | undefined = frame;
     const samples: number[] = [];
-    latestSourceRef.current = bitmapCacheRef.current.get(item.id) ?? null;
+    latestSourceRef.current = bitmapCacheRef.current.get(itemCompositeKey) ?? null;
     const draw = () => {
       const src = latestSourceRef.current;
       if (!src || !width || !height) return;
@@ -522,7 +529,7 @@ function PortalMiniCard({
     const queue = createLatestFrameQueue(decodePreview, (decodedFrame, bitmap) => {
       latestFrameMeta = decodedFrame;
       latestSourceRef.current = bitmap;
-      putBitmapCache(bitmapCacheRef.current, item.id, bitmap);
+      putBitmapCache(bitmapCacheRef.current, itemCompositeKey, bitmap);
       draw();
       if (width && height) samples.push(performance.now());
     });
@@ -1050,11 +1057,11 @@ export function SessionPortalPiP({
   excludeAiBrowser?: boolean;
   onExpandPortal: (portalId: string, hostId: string) => void;
 }) {
-  const itemsById = portalStore.use((s) => s.itemsById);
-  const dismissedIds = portalStore.use((s) => s.dismissedIds);
-  const manualIds = portalStore.use((s) => s.manualIds);
-  const openSeqById = portalStore.use((s) => s.openSeqById);
-  const openedAtById = portalStore.use((s) => s.openedAtById);
+  const itemsByKey = portalStore.use((s) => s.itemsByKey);
+  const dismissedByKey = portalStore.use((s) => s.dismissedByKey);
+  const manualByKey = portalStore.use((s) => s.manualByKey);
+  const openSeqByKey = portalStore.use((s) => s.openSeqByKey);
+  const openedAtByKey = portalStore.use((s) => s.openedAtByKey);
   const localHostId = useLocalHostDeviceId();
   const isTauriApp = isTauri();
 
@@ -1086,7 +1093,8 @@ export function SessionPortalPiP({
     const sortStable = (arr: PortalItem[]) =>
       arr.sort(
         (a, b) =>
-          (openedAtById[b.id] ?? b.updatedAt) - (openedAtById[a.id] ?? a.updatedAt) ||
+          (openedAtByKey[makePortalKey(b.hostId, b.id)] ?? b.updatedAt) -
+            (openedAtByKey[makePortalKey(a.hostId, a.id)] ?? a.updatedAt) ||
           a.id.localeCompare(b.id),
       );
 
@@ -1096,10 +1104,13 @@ export function SessionPortalPiP({
     if (effectiveHostIds.length === 1 && effectiveAgentKeys.length <= 1 && agent) {
       return maybeExcludeAi(
         filterVisiblePortalItems({
-          itemsById,
-          dismissedIds,
-          manualIds,
-          openedAtById,
+          itemsById: itemsByKey,
+          dismissedIds: dismissedByKey,
+          dismissedByKey,
+          manualIds: manualByKey,
+          manualByKey,
+          openedAtById: openedAtByKey,
+          openedAtByKey,
           agent,
           isTauriApp,
           localHostId,
@@ -1112,20 +1123,23 @@ export function SessionPortalPiP({
     for (const hid of effectiveHostIds) {
       for (const aKey of effectiveAgentKeys) {
         for (const it of filterVisiblePortalItems({
-          itemsById,
-          dismissedIds,
-          manualIds,
-          openedAtById,
+          itemsById: itemsByKey,
+          dismissedIds: dismissedByKey,
+          dismissedByKey,
+          manualIds: manualByKey,
+          manualByKey,
+          openedAtById: openedAtByKey,
+          openedAtByKey,
           agent: { deviceId: hid, key: aKey },
           isTauriApp,
           localHostId,
         })) {
-          matched.set(it.id, it);
+          matched.set(makePortalKey(it.hostId, it.id), it);
         }
       }
     }
     return sortStable(maybeExcludeAi([...matched.values()]));
-  }, [agent, dismissedIds, effectiveAgentKeys, effectiveHostIds, excludeAiBrowser, isTauriApp, itemsById, localHostId, manualIds, openedAtById]);
+  }, [agent, dismissedByKey, effectiveAgentKeys, effectiveHostIds, excludeAiBrowser, isTauriApp, itemsByKey, localHostId, manualByKey, openedAtByKey]);
 
   const preferredMode = settingsStore.use((s) => s.portalDisplayMode);
   const initialLayout: "fan" | "tile" | "cascade" = preferredMode === "collapsed" ? "fan" : preferredMode;
@@ -1216,45 +1230,48 @@ export function SessionPortalPiP({
   }, [hostListKey, primaryAgentKey, visible]);
 
   useEffect(() => {
-    const liveIds = new Set(items.map((it) => it.id));
-    for (const prevId of [...bitmapCacheRef.current.keys()]) {
-      if (!liveIds.has(prevId)) {
-        const cached = bitmapCacheRef.current.get(prevId);
-        bitmapCacheRef.current.delete(prevId);
+    const liveKeys = new Set(items.map((it) => makePortalKey(it.hostId, it.id)));
+    for (const prevKey of [...bitmapCacheRef.current.keys()]) {
+      if (!liveKeys.has(prevKey)) {
+        const cached = bitmapCacheRef.current.get(prevKey);
+        bitmapCacheRef.current.delete(prevKey);
         if (cached && "close" in cached && typeof cached.close === "function") cached.close();
       }
     }
     for (const seenKey of [...seenOpenSeqRef.current.keys()]) {
-      if (!liveIds.has(seenKey)) seenOpenSeqRef.current.delete(seenKey);
+      if (!liveKeys.has(seenKey)) seenOpenSeqRef.current.delete(seenKey);
     }
 
-    let promotedId: string | null = null;
+    let promotedKey: string | null = null;
     let promotedTs = -1;
+    const snap = portalStore.get();
     for (const it of items) {
-      const seq = openSeqById[it.id] ?? 0;
-      const seenSeq = seenOpenSeqRef.current.get(it.id) ?? 0;
+      const itemKey = makePortalKey(it.hostId, it.id);
+      const seq = selectPortalOpenSeq(snap, it.hostId, it.id);
+      const seenSeq = seenOpenSeqRef.current.get(itemKey) ?? 0;
       if (seq > seenSeq) {
-        seenOpenSeqRef.current.set(it.id, seq);
-        const ts = openedAtById[it.id] ?? it.updatedAt;
+        seenOpenSeqRef.current.set(itemKey, seq);
+        const ts = selectPortalOpenedAt(snap, it.hostId, it.id) ?? it.updatedAt;
         if (ts >= promotedTs) {
           promotedTs = ts;
-          promotedId = it.id;
+          promotedKey = itemKey;
         }
-      } else if (!seenOpenSeqRef.current.has(it.id)) {
-        seenOpenSeqRef.current.set(it.id, seq);
+      } else if (!seenOpenSeqRef.current.has(itemKey)) {
+        seenOpenSeqRef.current.set(itemKey, seq);
       }
     }
 
-    if (promotedId) {
-      setSelectedId(promotedId);
+    if (promotedKey) {
+      setSelectedId(promotedKey);
       // Respect "默认收起": stay folded in capsule until user explicitly expands it.
       if (preferredMode !== "collapsed" || userExpandedRef.current) {
         setCollapsed(false);
       }
-    } else if (selectedId && !liveIds.has(selectedId)) {
-      setSelectedId(items[0]?.id ?? null);
+    } else if (selectedId && !liveKeys.has(selectedId)) {
+      const first = items[0];
+      setSelectedId(first ? makePortalKey(first.hostId, first.id) : null);
     }
-  }, [items, openSeqById, openedAtById, preferredMode, selectedId]);
+  }, [items, openSeqByKey, openedAtByKey, preferredMode, selectedId]);
 
   useEffect(() => {
     return () => {
@@ -1301,27 +1318,28 @@ export function SessionPortalPiP({
   }, [collapsed, hasRenderedStage]);
 
   const current = useMemo(
-    () => (selectedId ? items.find((i) => i.id === selectedId) : undefined) ?? items[0],
+    () => (selectedId ? items.find((i) => makePortalKey(i.hostId, i.id) === selectedId || i.id === selectedId) : undefined) ?? items[0],
     [items, selectedId],
   );
+  const currentKey = current ? makePortalKey(current.hostId, current.id) : null;
 
   const tileCards = useMemo(() => {
     if (items.length <= 4) return items;
     const top = items.slice(0, 4);
-    if (current && !top.some((i) => i.id === current.id)) {
+    if (current && currentKey && !top.some((i) => makePortalKey(i.hostId, i.id) === currentKey)) {
       return [current, ...top.slice(0, 3)];
     }
     return top;
-  }, [current, items]);
+  }, [current, currentKey, items]);
 
   const cascadeCards = useMemo(() => {
     if (items.length <= 1) return items;
     const top = items.slice(0, 3);
-    if (current && !top.some((i) => i.id === current.id)) {
+    if (current && currentKey && !top.some((i) => makePortalKey(i.hostId, i.id) === currentKey)) {
       return [current, ...top.slice(0, 2)];
     }
     return top;
-  }, [current, items]);
+  }, [current, currentKey, items]);
 
   const tabs = shellStore.use((s) => s.tabs);
   const dockedPortalTab = useMemo(() => {
@@ -1373,6 +1391,11 @@ export function SessionPortalPiP({
       durationMs: pending.durationMs,
       easing: pending.easing,
       origin,
+      onSettled: () => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent(PORTAL_STAGE_RECHECK_EVENT));
+        }
+      },
     });
   }, [box.x, box.y, collapsed]);
 
@@ -1402,8 +1425,14 @@ export function SessionPortalPiP({
   const isMulti = items.length > 1;
   const isTile = !collapsed && stackLayout === "tile";
   const isCascade = isMulti && !collapsed && stackLayout === "cascade";
-  const backItems = !isTile && !isCascade && isMulti && !collapsed ? items.filter((i) => i.id !== current.id).slice(0, 3) : [];
-  const cardIndexOf = (id: string) => items.findIndex((i) => i.id === id) + 1;
+  const backItems =
+    !isTile && !isCascade && isMulti && !collapsed
+      ? items.filter((i) => makePortalKey(i.hostId, i.id) !== currentKey).slice(0, 3)
+      : [];
+  const cardIndexOf = (it: PortalItem) => {
+    const targetKey = makePortalKey(it.hostId, it.id);
+    return items.findIndex((i) => makePortalKey(i.hostId, i.id) === targetKey) + 1;
+  };
 
   const setExpandedLayout = (next: "fan" | "tile" | "cascade") => {
     clearHoverTimer();
@@ -1718,9 +1747,10 @@ export function SessionPortalPiP({
       <div className="session-portal-stack-bar" role="tablist" aria-label="多窗口切换">
         <div className="session-portal-stack-pills">
           {items.map((it, idx) => {
-            const active = it.id === current.id;
+            const itemKey = makePortalKey(it.hostId, it.id);
+            const active = itemKey === currentKey;
             return (
-              <div key={it.id} className={`session-portal-stack-pill${active ? " is-active" : ""}`}>
+              <div key={itemKey} className={`session-portal-stack-pill${active ? " is-active" : ""}`}>
                 <PocketHintButton
                   type="button"
                   role="tab"
@@ -1728,7 +1758,7 @@ export function SessionPortalPiP({
                   className="session-portal-stack-pill-btn"
                   tooltip={formatPortalTooltipTitle(it)}
                   onClick={() => {
-                    setSelectedId(it.id);
+                    setSelectedId(itemKey);
                     setHoveredBackIdx(null);
                     setFolded(false);
                   }}
@@ -1782,20 +1812,21 @@ export function SessionPortalPiP({
         {items.length > 4 ? renderStackBar("tile", false) : null}
         <div className={`session-portal-tile-grid${tileCards.length === 1 ? " is-single" : ""}${isNarrowPane ? " is-narrow" : ""}`}>
           {tileCards.map((it) => {
-            const active = it.id === current.id;
+            const itemKey = makePortalKey(it.hostId, it.id);
+            const active = itemKey === currentKey;
             return (
-              <div key={it.id} className={`session-portal-tile-item${active ? " is-active" : ""}`}>
+              <div key={itemKey} className={`session-portal-tile-item${active ? " is-active" : ""}`}>
                 <PortalMiniCard
                   item={it}
                   contextAgent={agent}
                   visible={visible}
                   isActive={active}
-                  cardNumber={cardIndexOf(it.id)}
+                  cardNumber={cardIndexOf(it)}
                   fps={active ? 30 : 15}
                   maxWidth={720}
                   quality={50}
                   bitmapCacheRef={bitmapCacheRef}
-                  onFocusCard={() => setSelectedId(it.id)}
+                  onFocusCard={() => setSelectedId(itemKey)}
                   onExpandPortal={onExpandPortal}
                   onClosePortal={(pid, hid) => void closePortalSurface(hid, pid)}
                 />
@@ -1831,20 +1862,21 @@ export function SessionPortalPiP({
         {items.length > 3 ? renderStackBar("cascade", false) : null}
         <div className="session-portal-cascade">
           {cascadeCards.map((it) => {
-            const active = it.id === current.id;
+            const itemKey = makePortalKey(it.hostId, it.id);
+            const active = itemKey === currentKey;
             return (
-              <div key={it.id} className={`session-portal-cascade-item${active ? " is-active" : ""}`}>
+              <div key={itemKey} className={`session-portal-cascade-item${active ? " is-active" : ""}`}>
                 <PortalMiniCard
                   item={it}
                   contextAgent={agent}
                   visible={visible}
                   isActive={active}
-                  cardNumber={cardIndexOf(it.id)}
+                  cardNumber={cardIndexOf(it)}
                   fps={active ? 30 : 15}
                   maxWidth={800}
                   quality={54}
                   bitmapCacheRef={bitmapCacheRef}
-                  onFocusCard={() => setSelectedId(it.id)}
+                  onFocusCard={() => setSelectedId(itemKey)}
                   onExpandPortal={onExpandPortal}
                   onClosePortal={(pid, hid) => void closePortalSurface(hid, pid)}
                 />
@@ -1881,15 +1913,16 @@ export function SessionPortalPiP({
         }}
       >
         {backItems.map((backIt, idx) => {
+          const backKey = makePortalKey(backIt.hostId, backIt.id);
           const z = idx + 1;
-          const cardNum = cardIndexOf(backIt.id);
+          const cardNum = cardIndexOf(backIt);
           const isHovered = hoveredBackIdx === idx;
           const isPartedDown = hoveredBackIdx !== null && idx > hoveredBackIdx;
           const depth = backItems.length - idx;
           const shiftY = isPartedDown ? fanPeekExpandY : isHovered ? -2 : 0;
           return (
             <div
-              key={backIt.id}
+              key={backKey}
               className={`session-portal-deck-back${isHovered ? " is-hovered" : ""}${isPartedDown ? " is-parted" : ""}`}
               data-depth={String(depth)}
               style={{
@@ -1915,7 +1948,7 @@ export function SessionPortalPiP({
                 bitmapCacheRef={bitmapCacheRef}
                 onFocusCard={() => {
                   clearHoverTimer();
-                  setSelectedId(backIt.id);
+                  setSelectedId(backKey);
                   setHoveredBackIdx(null);
                   setFolded(false);
                 }}
@@ -1952,13 +1985,13 @@ export function SessionPortalPiP({
               ))
             : null}
           <PortalMiniCard
-            key={current.id}
+            key={currentKey ?? current.id}
             item={current}
             contextAgent={agent}
             visible={visible}
             collapsed={collapsed}
             isActive
-            cardNumber={cardIndexOf(current.id)}
+            cardNumber={cardIndexOf(current)}
             stackCount={items.length}
             fps={60}
             maxWidth={960}

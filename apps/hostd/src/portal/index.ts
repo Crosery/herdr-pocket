@@ -86,6 +86,14 @@ const BROWSER_SEVERE_REPLACEMENT_RATIO = 1 / 3;
 // cadence. Only observed replacement pressure can bypass the RTT-based cooldown.
 const HIGH_RATE_FPS = 60;
 const ABR_MIN_WIDTH = 960;
+/** Lower ABR width floor for high-RTT WAN links (> 220ms EWMA) so remote streams keep frame size compact. */
+const ABR_WAN_MIN_WIDTH = 640;
+/** EWMA RTT threshold (ms) above which WAN adaptive throttling tightens in-flight frames and lowers width floor. */
+const WAN_HIGH_RTT_THRESHOLD_MS = 220;
+/** Severe EWMA RTT threshold (ms) above which in-flight frames drop to strict single-frame-in-flight. */
+const WAN_EXTREME_RTT_THRESHOLD_MS = 400;
+const WAN_HIGH_RTT_MAX_WINDOW = 2;
+const WAN_EXTREME_RTT_MAX_WINDOW = 1;
 const ABR_COOLDOWN_MS = 4_000;
 const ABR_SLOW_WIDTH_FACTOR = 0.82;
 const ABR_BROWSER_MIN_QUALITY = 40; // Page.startScreencast clamps JPEGs at 40.
@@ -248,6 +256,12 @@ interface PortalWatcher {
 function browserFrameWindow(w: PortalWatcher): number {
   if (!w.binaryFrames && !w.adaptiveWindow) {
     return BROWSER_FRAME_WINDOW;
+  }
+  if (w.rttEwmaMs >= WAN_EXTREME_RTT_THRESHOLD_MS) {
+    return WAN_EXTREME_RTT_MAX_WINDOW;
+  }
+  if (w.rttEwmaMs >= WAN_HIGH_RTT_THRESHOLD_MS) {
+    return WAN_HIGH_RTT_MAX_WINDOW;
   }
   if (w.rttEwmaMs <= 0) return BROWSER_ADAPTIVE_WINDOW_DEFAULT;
   return Math.max(
@@ -2264,7 +2278,8 @@ export class PortalManager {
               const nextQ = Math.min(w.effectiveQuality, Math.max(floorQ, w.effectiveQuality - 8));
               const scale = motionScale < 1 ? motionScale : ABR_SLOW_WIDTH_FACTOR;
               const width = Math.min(w.effectiveMaxWidth, w.browser?.session.motionWidth ?? w.effectiveMaxWidth);
-              const nextW = Math.min(w.maxWidth, Math.max(ABR_MIN_WIDTH, Math.round(width * scale)));
+              const minAbrWidth = w.rttEwmaMs >= WAN_HIGH_RTT_THRESHOLD_MS ? ABR_WAN_MIN_WIDTH : ABR_MIN_WIDTH;
+              const nextW = Math.min(w.maxWidth, Math.max(minAbrWidth, Math.round(width * scale)));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;

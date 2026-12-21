@@ -221,6 +221,14 @@ export interface BadgeReconcileSample {
 
 const MAX_DIAG_EVENTS = 80;
 const FILL_RATIO_WARN_THRESHOLD = 0.75;
+/** Maximum allowed aspect-ratio divergence between stage box and rendered frame before flagging geometric distortion. */
+export const STAGE_ASPECT_DISTORTION_MAX_RATIO = 1.6;
+/** Sliver-collapse guard: a wide stage compressed below 60px tall (e.g. 260×23 FLIP strip) is always anomalous. */
+export const STAGE_SLIVER_MIN_HEIGHT_PX = 60;
+export const STAGE_SLIVER_WIDE_WIDTH_PX = 180;
+/** Symmetric narrow-column sliver guard: a tall stage compressed below 60px wide is always anomalous. */
+export const STAGE_SLIVER_MIN_WIDTH_PX = 60;
+export const STAGE_SLIVER_TALL_HEIGHT_PX = 180;
 const events: BrowserDiagEvent[] = [];
 const lastThumbDiagSigBySpace = new Map<string, string>();
 let lastBadgeReconcileSig: string | null = null;
@@ -312,10 +320,10 @@ function fmtDim(n: number): number {
   return Number.isFinite(n) ? Math.round(n) : 0;
 }
 
-/** Tracks browser stage/frame/viewport geometry and flags shrunken or mismatched frames (`fillRatio < 0.75`). */
+/** Tracks browser stage/frame/viewport geometry and flags shrunken, sliver-collapsed, or aspect-distorted frames. */
 export function trackBrowserStageGeometry(
   data: StageGeometrySample,
-): { anomalous: boolean; fillRatio: number; reason?: string } {
+): { anomalous: boolean; fillRatio: number; aspectDistortion?: number; reason?: string } {
   const engineLabel = redactDiagText(String(data.engine ?? "")).slice(0, 64);
   const hasInvalidDim =
     !isPositiveFinite(data.stageWidth) ||
@@ -328,6 +336,10 @@ export function trackBrowserStageGeometry(
   const safeZoom = isPositiveFinite(data.zoom) ? data.zoom : 1;
 
   let fillRatio = 0;
+  let aspectDistortion = 1;
+  let isSliverCollapse = false;
+  let isAspectDistorted = false;
+
   if (!hasInvalidDim) {
     const vpFillW = data.frameWidth / data.viewportWidth;
     const vpFillH = data.frameHeight / data.viewportHeight;
@@ -337,12 +349,31 @@ export function trackBrowserStageGeometry(
     fillRatio = Number.isFinite(effectiveFill)
       ? Number(Math.max(0, Math.min(1, effectiveFill)).toFixed(3))
       : 0;
+
+    isSliverCollapse =
+      (data.stageHeight < STAGE_SLIVER_MIN_HEIGHT_PX && data.stageWidth > STAGE_SLIVER_WIDE_WIDTH_PX) ||
+      (data.stageWidth < STAGE_SLIVER_MIN_WIDTH_PX && data.stageHeight > STAGE_SLIVER_TALL_HEIGHT_PX);
+
+    const stageAspect = data.stageWidth / data.stageHeight;
+    const frameAspect = data.frameWidth / data.frameHeight;
+    if (Number.isFinite(stageAspect) && Number.isFinite(frameAspect) && stageAspect > 0 && frameAspect > 0) {
+      const ratio = Math.max(stageAspect / frameAspect, frameAspect / stageAspect);
+      if (Number.isFinite(ratio)) {
+        aspectDistortion = Number(ratio.toFixed(2));
+        isAspectDistorted = ratio > STAGE_ASPECT_DISTORTION_MAX_RATIO;
+      }
+    }
   }
 
-  const anomalous = hasInvalidDim || !Number.isFinite(fillRatio) || fillRatio < FILL_RATIO_WARN_THRESHOLD;
+  const fillAnomalous = hasInvalidDim || !Number.isFinite(fillRatio) || fillRatio < FILL_RATIO_WARN_THRESHOLD;
+  const anomalous = fillAnomalous || isSliverCollapse || isAspectDistorted;
 
   const reason = anomalous
-    ? `画面填充率异常 (${Math.round(fillRatio * 100)}%，帧 ${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)} / 视口 ${fmtDim(data.viewportWidth)}×${fmtDim(data.viewportHeight)} / 舞台 ${fmtDim(data.stageWidth)}×${fmtDim(data.stageHeight)})`
+    ? isSliverCollapse
+      ? `舞台几何坍缩为极窄细条 (舞台 ${fmtDim(data.stageWidth)}×${fmtDim(data.stageHeight)} / 帧 ${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)}，纵横比偏差 ${aspectDistortion.toFixed(2)}×)`
+      : isAspectDistorted && !fillAnomalous
+        ? `舞台宽高比失真 (偏差 ${aspectDistortion.toFixed(2)}×，舞台 ${fmtDim(data.stageWidth)}×${fmtDim(data.stageHeight)} / 帧 ${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)})`
+        : `画面填充率异常 (${Math.round(fillRatio * 100)}%，帧 ${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)} / 视口 ${fmtDim(data.viewportWidth)}×${fmtDim(data.viewportHeight)} / 舞台 ${fmtDim(data.stageWidth)}×${fmtDim(data.stageHeight)})`
     : undefined;
 
   const summary = anomalous
@@ -353,11 +384,14 @@ export function trackBrowserStageGeometry(
     ...data,
     engine: engineLabel,
     fillRatio,
+    aspectDistortion,
     anomalous,
     ...(reason ? { reason } : {}),
   });
 
-  return anomalous ? { anomalous: true, fillRatio, reason } : { anomalous: false, fillRatio };
+  return anomalous
+    ? { anomalous: true, fillRatio, aspectDistortion, reason }
+    : { anomalous: false, fillRatio, aspectDistortion };
 }
 
 /** Tracks cursor ownership and overlay count, flagging double cursors (`overlayCount > 1`) and stuck idle cursors (`owner === "none" && overlayCount > 0`). */

@@ -64,13 +64,22 @@ import {
   ASSISTANT_CU_AGENT_KEY,
   getFloatingPipAiActionAt,
   isAssistantPortalAgentKey,
+  makeFloatingPipItemKey,
   orderFloatingPipSpacePills,
   resolveAutoFocusFloatingPipItem,
 } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
-import { expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY, setAgentFloatingTucked } from "../lib/floatingDock";
-import { formatPortalTooltipTitle, portalStore } from "../lib/portalClient";
+import {
+  expandAll,
+  floatingDockStore,
+  FLOATING_DOCK_WORKSPACE_KEY,
+  isSpaceFloatingTucked,
+  makeFloatingDockSpaceKey,
+  setAgentFloatingTucked,
+  setSpaceFloatingTucked,
+} from "../lib/floatingDock";
+import { formatPortalTooltipTitle, makePortalKey, portalStore } from "../lib/portalClient";
 import { AiBrowserFloatingPiP, AssistantInlineBrowserContext } from "./AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "./AiBrowserTabPane";
 import { PortalTabPane } from "./PortalTabPane";
@@ -636,16 +645,16 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     inlineBrowser ? false : profileOpen,
     effectivePipVisible,
   );
-  const portalItemsById = portalStore.use((s) => s.itemsById);
+  const portalItemsByKey = portalStore.use((s) => s.itemsByKey);
   const assistantSpacePortals = useMemo(() => {
     const list: PortalItem[] = [];
-    for (const it of Object.values(portalItemsById)) {
+    for (const it of Object.values(portalItemsByKey)) {
       if (it.agentKey && !isAssistantPortalAgentKey(it.agentKey)) continue;
       if (!it.aiBrowserSpaceId && !it.computerUse) continue;
       list.push(it);
     }
     return list;
-  }, [portalItemsById]);
+  }, [portalItemsByKey]);
   const assistantPortal = useMemo(() => {
     let best: PortalItem | null = null;
     for (const it of assistantSpacePortals) {
@@ -668,26 +677,38 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   );
   const currentInlinePortalId = useMemo(() => {
     if (!inlineBrowser || inlineBrowser.kind === "native-browser") return null;
-    if (inlineBrowser.kind === "portal") return inlineBrowser.portalId;
-    if (inlineBrowser.portalId && portalItemsById[inlineBrowser.portalId]) return inlineBrowser.portalId;
+    if (inlineBrowser.kind === "portal") return makePortalKey(inlineBrowser.hostId, inlineBrowser.portalId);
+    if (inlineBrowser.portalId) {
+      const composite = makePortalKey(inlineBrowser.hostId, inlineBrowser.portalId);
+      if (portalItemsByKey[composite]) return composite;
+    }
     const match = assistantSpacePortals.find(
       (it) => it.hostId === inlineBrowser.hostId && it.aiBrowserSpaceId === inlineBrowser.spaceId,
     );
-    return match?.id ?? null;
-  }, [assistantSpacePortals, inlineBrowser, portalItemsById]);
+    return match ? makeFloatingPipItemKey(match) : null;
+  }, [assistantSpacePortals, inlineBrowser, portalItemsByKey]);
   const [inlineManualId, setInlineManualId] = useState<string | null>(null);
   const [inlineManualBaselines, setInlineManualBaselines] = useState<Record<string, number> | null>(null);
   const inlineActiveRef = useRef<boolean>(false);
   const inlinePrevActionAtRef = useRef<Record<string, number>>({});
+  const assistantSpaceKey = assistantPortal
+    ? makeFloatingDockSpaceKey(
+        assistantPortal.hostId,
+        assistantPortal.aiBrowserSpaceId ?? assistantPortal.computerUse?.sessionId ?? assistantPortal.id,
+      )
+    : null;
   const pipTucked = floatingDockStore.use((s) =>
     Boolean(
       s.tuckedByAgent[ASSISTANT_CU_AGENT_KEY] ||
         s.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY] ||
-        (assistantPortal?.agentKey ? s.tuckedByAgent[assistantPortal.agentKey] : false),
+        (assistantPortal?.agentKey ? s.tuckedByAgent[assistantPortal.agentKey] : false) ||
+        (assistantSpaceKey ? isSpaceFloatingTucked(s, assistantSpaceKey) : false),
     ),
   );
   const portalTargetStillExists =
-    inlineBrowser?.kind === "portal" ? Boolean(portalItemsById[inlineBrowser.portalId]) : true;
+    inlineBrowser?.kind === "portal"
+      ? Boolean(portalItemsByKey[makePortalKey(inlineBrowser.hostId, inlineBrowser.portalId)])
+      : true;
   useEffect(() => {
     if (inlineBrowser?.kind === "portal" && !portalTargetStillExists) {
       closeAssistantInlineBrowser();
@@ -701,12 +722,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setNavStack([]);
   }, [inlineBrowser]);
   const captureInlineManualSelection = useCallback(
-    (portalId: string) => {
+    (portalKey: string) => {
       const baselines: Record<string, number> = {};
       for (const sp of assistantSpacePortals) {
-        baselines[sp.id] = getFloatingPipAiActionAt(sp);
+        baselines[makeFloatingPipItemKey(sp)] = getFloatingPipAiActionAt(sp);
       }
-      setInlineManualId(portalId);
+      setInlineManualId(portalKey);
       setInlineManualBaselines(baselines);
     },
     [assistantSpacePortals],
@@ -718,8 +739,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       setActiveSpace("chat");
       setNavStack([]);
       setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+      const itemSpaceKey = makeFloatingDockSpaceKey(
+        item.hostId,
+        item.aiBrowserSpaceId ?? item.computerUse?.sessionId ?? item.id,
+      );
+      if (itemSpaceKey) setSpaceFloatingTucked(itemSpaceKey, false);
       if (opts?.takeover) {
-        captureInlineManualSelection(item.id);
+        captureInlineManualSelection(makeFloatingPipItemKey(item));
       }
       if (item.computerUse) {
         openAssistantInlineBrowser({
@@ -746,7 +772,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   );
   const selectInlineSpace = useCallback(
     (item: PortalItem) => {
-      captureInlineManualSelection(item.id);
+      captureInlineManualSelection(makeFloatingPipItemKey(item));
       openInlineBrowser(item);
     },
     [captureInlineManualSelection, openInlineBrowser],
@@ -761,7 +787,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     const nextActionMap: Record<string, number> = {};
     for (const sp of assistantSpacePortals) {
-      nextActionMap[sp.id] = getFloatingPipAiActionAt(sp);
+      nextActionMap[makeFloatingPipItemKey(sp)] = getFloatingPipAiActionAt(sp);
     }
     if (!inlineActiveRef.current) {
       inlineActiveRef.current = true;
@@ -781,8 +807,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       getActionAt: (it) => getFloatingPipAiActionAt(it),
       getHostId: (it) => it.hostId,
     });
-    if (!nextFocus || nextFocus.id === currentInlinePortalId) return;
-    if (inlineManualId && nextFocus.id !== inlineManualId) {
+    const nextFocusKey = nextFocus ? makeFloatingPipItemKey(nextFocus) : null;
+    if (!nextFocus || nextFocusKey === currentInlinePortalId) return;
+    if (inlineManualId && nextFocusKey !== inlineManualId) {
       setInlineManualId(null);
       setInlineManualBaselines(null);
     }
@@ -796,12 +823,25 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     openInlineBrowser,
   ]);
   const closeInlineBrowserToPip = useCallback(() => {
-    const wasFromPip = Boolean(inlineBrowser?.fromPip);
+    const target = inlineBrowser;
+    const wasFromPip = Boolean(target?.fromPip);
     closeAssistantInlineBrowser();
     if (wasFromPip) {
       setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+      if (target && target.kind !== "native-browser") {
+        const primarySpaceKey =
+          target.kind === "ai-browser"
+            ? makeFloatingDockSpaceKey(target.hostId, target.spaceId)
+            : makeFloatingDockSpaceKey(target.hostId, target.portalId);
+        if (primarySpaceKey) setSpaceFloatingTucked(primarySpaceKey, false);
+        if (target.kind === "ai-browser" && target.portalId) {
+          const portalKey = makeFloatingDockSpaceKey(target.hostId, target.portalId);
+          if (portalKey && portalKey !== primarySpaceKey) setSpaceFloatingTucked(portalKey, false);
+        }
+      }
+      if (assistantSpaceKey) setSpaceFloatingTucked(assistantSpaceKey, false);
     }
-  }, [inlineBrowser]);
+  }, [assistantSpaceKey, inlineBrowser]);
   const popOutInlineBrowserToWork = useCallback(() => {
     if (!inlineBrowser) return;
     const target = inlineBrowser;
@@ -1102,7 +1142,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
-        <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
+        <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly drawerOpen={Boolean(drawer)} />
         <main
           className="v3-asst-center"
           style={showTeaFullStage ? { display: "none" } : undefined}
@@ -1145,19 +1185,22 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
                     aria-label="助理页内活跃浏览器空间"
                     data-testid="assistant-inline-browser-spaces"
                   >
-                    {orderedInlineSpaces.map((sp, idx) => (
-                      <PocketHintButton
-                        key={sp.id}
-                        type="button"
-                        className={`aib-pip-space-pill mono${sp.id === currentInlinePortalId ? " is-active" : ""}`}
-                        tooltip={formatPortalTooltipTitle(sp)}
-                        data-testid={`assistant-inline-space-pill-${idx + 1}`}
-                        data-portal-id={sp.id}
-                        onClick={() => selectInlineSpace(sp)}
-                      >
-                        #{idx + 1}
-                      </PocketHintButton>
-                    ))}
+                    {orderedInlineSpaces.map((sp, idx) => {
+                      const spKey = makeFloatingPipItemKey(sp);
+                      return (
+                        <PocketHintButton
+                          key={spKey}
+                          type="button"
+                          className={`aib-pip-space-pill mono${spKey === currentInlinePortalId ? " is-active" : ""}`}
+                          tooltip={formatPortalTooltipTitle(sp)}
+                          data-testid={`assistant-inline-space-pill-${idx + 1}`}
+                          data-portal-id={sp.id}
+                          onClick={() => selectInlineSpace(sp)}
+                        >
+                          #{idx + 1}
+                        </PocketHintButton>
+                      );
+                    })}
                   </div>
                 ) : null}
                 <span className="truncate">{renderedBrowser.title}</span>

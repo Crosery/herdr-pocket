@@ -416,7 +416,7 @@ export function PocketSelect({
   onCloseAutoFocus?: (event: Event) => void;
 }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!open) return;
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "modal" }));
@@ -571,19 +571,15 @@ export function PocketModal({
   useIsomorphicLayoutEffect(() => {
     if (!open) return;
     registerOpenModal(modalId);
-    return () => {
-      unregisterOpenModal(modalId);
-    };
-  }, [open, modalId]);
-
-  useEffect(() => {
-    if (!open) return;
+    overlayStore.set((p) => ({ open: p.open + 1 }));
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "modal" }));
     }
-    overlayStore.set((p) => ({ open: p.open + 1 }));
-    return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
-  }, [open]);
+    return () => {
+      unregisterOpenModal(modalId);
+      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
+    };
+  }, [open, modalId]);
   useEffect(() => {
     if (!open) return;
     const surface = `modal:${title?.trim() || "dialog"}`;

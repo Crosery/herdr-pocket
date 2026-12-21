@@ -234,8 +234,30 @@ export interface SelectFloatingAiBrowserInput<
 
 export interface SuppressedFloatingAiBrowserItem {
   id: string;
+  hostId?: string;
   spaceId: string;
   itemAgentKey?: string;
+}
+
+/** Builds a collision-free `${hostId}:${id}` key for floating PiP indexing/dedup while supporting bare `id` fallback. */
+export function makeFloatingPipItemKey(item: { id: string; hostId?: unknown }): string {
+  const hostId = typeof item.hostId === "string" ? item.hostId.trim() : "";
+  return hostId ? `${hostId}:${item.id}` : item.id;
+}
+
+function readHostScopedRecordValue<V>(
+  map: Readonly<Record<string, V>> | undefined,
+  compositeKey: string,
+  bareId: string,
+): { found: boolean; value: V | undefined } {
+  if (!map) return { found: false, value: undefined };
+  if (Object.prototype.hasOwnProperty.call(map, compositeKey)) {
+    return { found: true, value: map[compositeKey] };
+  }
+  if (bareId !== compositeKey && Object.prototype.hasOwnProperty.call(map, bareId)) {
+    return { found: true, value: map[bareId] };
+  }
+  return { found: false, value: undefined };
 }
 
 export interface SelectFloatingAiBrowserResult<
@@ -519,7 +541,8 @@ export function selectFloatingAiBrowserItems<
     }
 
     const ownership = cu ? cu.ownership : item.aiBrowserOwnership;
-    const isPinned = Boolean(id && pinnedIds?.has(id));
+    const compositeId = hostId && id ? `${hostId}:${id}` : id;
+    const isPinned = Boolean(id && (pinnedIds?.has(compositeId) || pinnedIds?.has(id)));
     if (cu) {
       if (!isComputerUseVisibleOwnership(ownership) && !isPinned) {
         continue;
@@ -533,21 +556,33 @@ export function selectFloatingAiBrowserItems<
     const needsMatch = input.strictScopeOnly || isAssistantPortalAgentKey(itemAgentKey) ||
       (activeAgentKeys.size > 0 && !isPinned && scopedWork && itemAgentKey !== undefined);
     if (needsMatch && !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)) {
-      suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
+      const suppressedEntry: SuppressedFloatingAiBrowserItem = {
+        id,
+        spaceId: spaceId || cu?.sessionId || "",
+        itemAgentKey,
+      };
+      // Attach `hostId` as a non-enumerable own property so host-aware consumers can deduplicate
+      // cross-host collisions without altering enumerable keys expected by existing scope tests.
+      if (hostId) {
+        Object.defineProperty(suppressedEntry, "hostId", {
+          value: hostId,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      suppressedByScope.push(suppressedEntry);
       continue;
     }
 
     if (id && !isPinned) {
-      const dismissedMark = dismissedById[id];
+      const dismissedEntry = readHostScopedRecordValue(dismissedById, compositeId, id);
+      const dismissedMark = dismissedEntry.value;
       if (typeof dismissedMark === "number" && Number.isFinite(dismissedMark)) {
         if (ownership !== "agentHandoff") {
-          const hasSeq =
-            openSeqById !== undefined &&
-            Object.prototype.hasOwnProperty.call(openSeqById, id) &&
-            typeof openSeqById[id] === "number" &&
-            Number.isFinite(openSeqById[id]);
+          const seqEntry = readHostScopedRecordValue(openSeqById, compositeId, id);
+          const hasSeq = seqEntry.found && typeof seqEntry.value === "number" && Number.isFinite(seqEntry.value);
           if (hasSeq) {
-            if (openSeqById[id]! <= dismissedMark) {
+            if (seqEntry.value! <= dismissedMark) {
               continue;
             }
           } else if (dismissedMark > 0) {
@@ -627,7 +662,11 @@ export function subscribeNativeBrowserSurface(listener: () => void): () => void 
  *    flip-flopping when two concurrent `agentWorking` spaces emit frames interleaved).
  * 4. Fallback to `items[0]`.
  */
-export function resolveStickyFloatingPipItem<T extends { id: string }>(
+function matchesPipTargetId<T extends { id: string; hostId?: string }>(item: T, targetId: string): boolean {
+  return makeFloatingPipItemKey(item) === targetId || item.id === targetId;
+}
+
+export function resolveStickyFloatingPipItem<T extends { id: string; hostId?: string }>(
   items: readonly T[],
   prevActiveId: string | null,
   userSelectedId: string | null,
@@ -635,10 +674,10 @@ export function resolveStickyFloatingPipItem<T extends { id: string }>(
 ): T | null {
   if (items.length === 0) return null;
   if (userSelectedId) {
-    const picked = items.find((it) => it.id === userSelectedId);
+    const picked = items.find((it) => matchesPipTargetId(it, userSelectedId));
     if (picked) return picked;
   }
-  const prev = prevActiveId ? items.find((it) => it.id === prevActiveId) : undefined;
+  const prev = prevActiveId ? items.find((it) => matchesPipTargetId(it, prevActiveId)) : undefined;
   if (prev) {
     const prevOwn = getOwnership(prev);
     if (prevOwn !== "agentHandoff") {
@@ -737,18 +776,18 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?:
   const sticky = resolveStickyFloatingPipItem(items, prevActiveId, userSelectedId, getOwnership);
   if (!sticky || items.length <= 1) return sticky;
 
+  const stickyKey = makeFloatingPipItemKey(sticky);
   const stickyOwn = getOwnership(sticky);
   const stickyActionAt = getActionAt(sticky);
   const stickyHostId = getHostId ? getHostId(sticky) : sticky.hostId;
-  const hasManualPin = Boolean(userSelectedId && sticky.id === userSelectedId);
+  const hasManualPin = Boolean(userSelectedId && matchesPipTargetId(sticky, userSelectedId));
   const effectiveManualAt =
     Number.isFinite(manualSelectAt) && manualSelectAt > 0 ? manualSelectAt : 0;
   const effectiveBaselines = manualActionBaselines ?? manualBaselineById;
   const hasPrevMap = prevActionAtById !== undefined;
+  const stickyPrevEntry = readHostScopedRecordValue(prevActionAtById, stickyKey, sticky.id);
   const stickyHasNewAction =
-    hasPrevMap &&
-    Object.prototype.hasOwnProperty.call(prevActionAtById, sticky.id) &&
-    stickyActionAt > (prevActionAtById[sticky.id] ?? 0);
+    hasPrevMap && stickyPrevEntry.found && stickyActionAt > (stickyPrevEntry.value ?? 0);
 
   let winner: T | null = null;
   let winnerActionAt = stickyActionAt;
@@ -756,7 +795,8 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?:
   let winnerIsHandoff = false;
 
   for (const cand of items) {
-    if (cand.id === sticky.id) continue;
+    const candKey = makeFloatingPipItemKey(cand);
+    if (candKey === stickyKey) continue;
     const candOwn = getOwnership(cand);
     const candIsHandoff = candOwn === "agentHandoff";
     if (candOwn !== "agentWorking" && !candIsHandoff) continue;
@@ -768,8 +808,9 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?:
 
     // Must be genuinely NEW compared to the previous render (or a newly opened space).
     let prevCandActionAt = 0;
-    if (hasPrevMap && Object.prototype.hasOwnProperty.call(prevActionAtById, cand.id)) {
-      prevCandActionAt = prevActionAtById[cand.id] ?? 0;
+    const prevCandEntry = readHostScopedRecordValue(prevActionAtById, candKey, cand.id);
+    if (hasPrevMap && prevCandEntry.found) {
+      prevCandActionAt = prevCandEntry.value ?? 0;
       if (!(candActionAt > prevCandActionAt)) continue;
     }
 
@@ -791,7 +832,8 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?:
       if (effectiveBaselines !== undefined) {
         // Clock-skew-immune same-space watermark comparison: remote clock vs same space's remote clock
         // (`0` for newly opened spaces not present at manual selection time).
-        const baselineAt = effectiveBaselines[cand.id] ?? 0;
+        const baselineEntry = readHostScopedRecordValue(effectiveBaselines, candKey, cand.id);
+        const baselineAt = baselineEntry.value ?? 0;
         if (!(candActionAt > baselineAt)) continue;
         candRefAt = Math.max(candRefAt, baselineAt);
       } else if (effectiveManualAt > 0 && !(candActionAt > effectiveManualAt)) {
@@ -824,21 +866,22 @@ export function resolveAutoFocusFloatingPipItem<T extends { id: string; hostId?:
  * Preserves deterministic arrival-order `#1 / #2 / #3` pill slots across `updatedAt` ticks
  * so multi-session pills never jump left and right while concurrent sessions stream frames.
  */
-export function orderFloatingPipSpacePills<T extends { id: string; createdAt?: number }>(
+export function orderFloatingPipSpacePills<T extends { id: string; hostId?: string; createdAt?: number }>(
   items: readonly T[],
   firstSeenById: Map<string, number>,
   seqRef: { next: number },
 ): T[] {
-  const presentIds = new Set<string>();
+  const presentKeys = new Set<string>();
   for (const it of items) {
-    presentIds.add(it.id);
-    if (!firstSeenById.has(it.id)) {
+    const key = makeFloatingPipItemKey(it);
+    presentKeys.add(key);
+    if (!firstSeenById.has(key)) {
       seqRef.next += 1;
-      firstSeenById.set(it.id, seqRef.next);
+      firstSeenById.set(key, seqRef.next);
     }
   }
   for (const id of [...firstSeenById.keys()]) {
-    if (!presentIds.has(id)) {
+    if (!presentKeys.has(id)) {
       firstSeenById.delete(id);
     }
   }
@@ -848,6 +891,6 @@ export function orderFloatingPipSpacePills<T extends { id: string; createdAt?: n
     if (ca !== null && cb !== null && ca !== cb) {
       return ca - cb;
     }
-    return (firstSeenById.get(a.id) ?? 0) - (firstSeenById.get(b.id) ?? 0);
+    return (firstSeenById.get(makeFloatingPipItemKey(a)) ?? 0) - (firstSeenById.get(makeFloatingPipItemKey(b)) ?? 0);
   });
 }
