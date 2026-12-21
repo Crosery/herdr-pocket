@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -15,6 +15,7 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
@@ -97,6 +98,21 @@ import {
   useSmoothStreamText,
   type LiveArrivalItem,
 } from "../../lib/smoothStream";
+import {
+  VIEWPORT_HEIGHT_EPSILON_PX,
+  activateViewportAnchorForTurn,
+  clearViewportAnchor,
+  computeMeasuredTurnHeight,
+  computeViewportAnchorMetrics,
+  createChatViewportAnchorState,
+  createViewportDragReleaseProps,
+  markUserScrolledAway,
+  recordBoundedItemHeight,
+  resolveChronologicalActiveTurnKeys,
+  updateActiveTurnHeight,
+  updateViewportHeight,
+  type ChatViewportAnchorState,
+} from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
@@ -115,6 +131,25 @@ const assistantMdStyleCache = new WeakMap<Palette, Map<number, ReturnType<typeof
 
 const AssistantRowGap = memo(function AssistantRowGap() {
   return <View style={{ height: space.md }} />;
+});
+
+/** Lightweight per-row `onLayout` reporter feeding real measured heights into the golden viewport anchor. */
+const AssistantMeasuredRow = memo(function AssistantMeasuredRow({
+  itemKey,
+  onMeasure,
+  children,
+}: {
+  itemKey: string;
+  onMeasure: (key: string, height: number) => void;
+  children: ReactNode;
+}) {
+  const handleLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      onMeasure(itemKey, e.nativeEvent.layout.height);
+    },
+    [itemKey, onMeasure],
+  );
+  return <View onLayout={handleLayout}>{children}</View>;
 });
 
 /** Memoized completed-block Markdown leaf so active streaming never re-parses finished paragraphs. */
@@ -247,6 +282,7 @@ export default function AssistantScreen() {
   }, [teaHouseEnabled, routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const [anchorRequest, setAnchorRequest] = useState<{ seq: number; turnKey: string | null }>({ seq: 0, turnKey: null });
   const [toast, setToast] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
@@ -322,11 +358,20 @@ export default function AssistantScreen() {
     try {
       // Clear draft immediately when it still matches the submitted text; on error restore ONLY if user hasn't typed a new draft.
       useAssistantDraft.getState().applySendResult(raw, true);
-      if (!atBottomRef.current) {
-        list.current?.scrollToOffset({ offset: 0, animated: false });
-        atBottomRef.current = true;
+      const sendPromise = sendToAssistant(t);
+      const latestItems = useAssistant.getState().items;
+      let latestUserKey: string | null = null;
+      for (let i = latestItems.length - 1; i >= 0; i -= 1) {
+        const candidate = latestItems[i]!;
+        if (candidate.role === "user") {
+          latestUserKey = getAssistantItemRenderKey(candidate);
+          break;
+        }
       }
-      await sendToAssistant(t);
+      setAnchorRequest((prev) => ({ seq: prev.seq + 1, turnKey: latestUserKey }));
+      list.current?.scrollToOffset({ offset: 0, animated: false });
+      atBottomRef.current = true;
+      await sendPromise;
       return true;
     } catch (e) {
       // Restore draft ONLY if the user has not already started typing a newer draft while the failed send was in flight.
@@ -629,6 +674,7 @@ export default function AssistantScreen() {
           atBottomRef={atBottomRef}
           scopeKey={server ?? "default"}
           chatVisible={segment === "chat" && focused}
+          anchorRequest={anchorRequest}
           items={items}
           loaded={loaded}
           busy={busy}
@@ -779,6 +825,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef,
   scopeKey,
   chatVisible,
+  anchorRequest,
   items,
   loaded,
   busy,
@@ -798,6 +845,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
+  anchorRequest: { seq: number; turnKey: string | null };
   items: readonly AssistantItem[];
   loaded: boolean;
   busy: boolean;
@@ -815,6 +863,17 @@ const AssistantChatBody = memo(function AssistantChatBody({
 }) {
   const p = usePalette();
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
+  const [anchorState, setAnchorState] = useState<ChatViewportAnchorState>(() =>
+    createChatViewportAnchorState({ baseBottomInsetPx: space.md }),
+  );
+  const anchorStateRef = useRef(anchorState);
+  anchorStateRef.current = anchorState;
+  const itemHeightsRef = useRef<Map<string, number>>(new Map());
+  const thinkingHeightRef = useRef(0);
+  const lastScrollOffsetRef = useRef(0);
+  const lastHandledSendSeqRef = useRef(0);
+  const prevSpacerHeightRef = useRef(0);
+
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
       id: it.id,
@@ -837,6 +896,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
+  const orderedRenderKeys = useMemo(() => items.map((it) => getAssistantItemRenderKey(it)), [items]);
   const data = useMemo(() => [...items].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
@@ -847,26 +907,6 @@ const AssistantChatBody = memo(function AssistantChatBody({
     }),
     [padLeft, padRight],
   );
-  const renderItem = useCallback(
-    ({ item }: { item: AssistantItem }) => {
-      const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
-      const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
-      return (
-        <Bubble
-          item={item}
-          streaming={isTurnActive}
-          busyLabel={isTurnActive ? busyLabel : null}
-          freshLive={Boolean(freshLiveIds?.has(item.id))}
-          streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
-          onOpenTask={onOpenTask}
-          onPrefillReply={onPrefillReply}
-          onError={onError}
-        />
-      );
-    },
-    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
-  );
-  const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
   const latestOwnsLiveProgress = useMemo(() => {
     if (!busy || items.length === 0) return false;
     const tail = items[items.length - 1]!;
@@ -880,16 +920,180 @@ const AssistantChatBody = memo(function AssistantChatBody({
       tail.text.length === 0,
     );
   }, [busy, items]);
-  const headerNode = useMemo(
-    () => (busy && !latestOwnsLiveProgress ? <Thinking label={busyLabel} name={companionName} /> : undefined),
-    [busy, busyLabel, companionName, latestOwnsLiveProgress],
+  const showStandaloneThinking = busy && !latestOwnsLiveProgress;
+  const showStandaloneThinkingRef = useRef(showStandaloneThinking);
+  showStandaloneThinkingRef.current = showStandaloneThinking;
+
+  const activeTurnKeys = useMemo(
+    () => resolveChronologicalActiveTurnKeys(orderedRenderKeys, anchorState.activeTurnId),
+    [orderedRenderKeys, anchorState.activeTurnId],
   );
+  const activeTurnKeysRef = useRef(activeTurnKeys);
+  activeTurnKeysRef.current = activeTurnKeys;
+
+  const recomputeActiveTurnHeight = useCallback(() => {
+    const cur = anchorStateRef.current;
+    if (!cur.activeTurnId || cur.userScrolledAway) return;
+    const keys = activeTurnKeysRef.current;
+    if (!keys) return;
+    const measured = computeMeasuredTurnHeight({
+      activeTurnKeys: keys,
+      heightsByKey: itemHeightsRef.current,
+      rowGapPx: space.md,
+      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
+      pendingTransitionFloorHeight: thinkingHeightRef.current,
+    });
+    setAnchorState((prev) => updateActiveTurnHeight(prev, measured));
+  }, []);
+
+  useEffect(() => {
+    if (anchorRequest.seq <= 0 || anchorRequest.seq === lastHandledSendSeqRef.current) return;
+    lastHandledSendSeqRef.current = anchorRequest.seq;
+    let targetKey = anchorRequest.turnKey;
+    if (!targetKey) {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const it = items[i]!;
+        if (it.role === "user") {
+          targetKey = getAssistantItemRenderKey(it);
+          break;
+        }
+      }
+    }
+    if (!targetKey) return;
+    if (!showStandaloneThinkingRef.current) {
+      thinkingHeightRef.current = 0;
+    }
+    const existingKeys = resolveChronologicalActiveTurnKeys(orderedRenderKeys, targetKey);
+    const initialMeasured = computeMeasuredTurnHeight({
+      activeTurnKeys: existingKeys,
+      heightsByKey: itemHeightsRef.current,
+      rowGapPx: space.md,
+      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
+      pendingTransitionFloorHeight: thinkingHeightRef.current,
+    });
+    setAnchorState((prev) => activateViewportAnchorForTurn(prev, targetKey, initialMeasured));
+  }, [anchorRequest.seq, anchorRequest.turnKey, items, orderedRenderKeys]);
+
+  useEffect(() => {
+    itemHeightsRef.current.clear();
+    thinkingHeightRef.current = 0;
+    setAnchorState((prev) => clearViewportAnchor(prev));
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (anchorState.activeTurnId && activeTurnKeys === null) {
+      setAnchorState((prev) => clearViewportAnchor(prev));
+      return;
+    }
+    recomputeActiveTurnHeight();
+  }, [activeTurnKeys, anchorState.activeTurnId, recomputeActiveTurnHeight, showStandaloneThinking]);
+
+  const anchorMetrics = useMemo(() => computeViewportAnchorMetrics(anchorState), [anchorState]);
+  const anchorMetricsRef = useRef(anchorMetrics);
+  anchorMetricsRef.current = anchorMetrics;
+
+  useEffect(() => {
+    const prevSpacer = prevSpacerHeightRef.current;
+    prevSpacerHeightRef.current = anchorMetrics.bottomSpacerHeight;
+    if (!anchorMetrics.shouldPinToAnchor) return;
+    if (
+      anchorMetrics.bottomSpacerHeight > prevSpacer + VIEWPORT_HEIGHT_EPSILON_PX ||
+      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
+    ) {
+      const raf = requestAnimationFrame(() => {
+        if (!anchorMetricsRef.current.shouldPinToAnchor) return;
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        atBottomRef.current = true;
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [anchorMetrics.bottomSpacerHeight, anchorMetrics.shouldPinToAnchor, anchorState.sendEpoch, atBottomRef, listRef]);
+
+  const handleListLayout = useCallback((e: LayoutChangeEvent) => {
+    setAnchorState((prev) => updateViewportHeight(prev, e.nativeEvent.layout.height, space.md));
+  }, []);
+
+  const handleItemMeasure = useCallback(
+    (itemKey: string, height: number) => {
+      if (!recordBoundedItemHeight(itemHeightsRef.current, itemKey, height)) return;
+      recomputeActiveTurnHeight();
+    },
+    [recomputeActiveTurnHeight],
+  );
+
+  const handleThinkingLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (Math.abs(thinkingHeightRef.current - h) < VIEWPORT_HEIGHT_EPSILON_PX) return;
+      thinkingHeightRef.current = h;
+      recomputeActiveTurnHeight();
+    },
+    [recomputeActiveTurnHeight],
+  );
+
+  const handleReleaseViewportAnchor = useCallback(() => {
+    setAnchorState((prev) => markUserScrolledAway(prev));
+  }, []);
+
+  const viewportDragProps = useMemo(
+    () => createViewportDragReleaseProps(handleReleaseViewportAnchor),
+    [handleReleaseViewportAnchor],
+  );
+
+  const renderItem = useCallback(
+    ({ item }: { item: AssistantItem }) => {
+      const renderKey = getAssistantItemRenderKey(item);
+      const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
+      const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
+      return (
+        <AssistantMeasuredRow itemKey={renderKey} onMeasure={handleItemMeasure}>
+          <Bubble
+            item={item}
+            streaming={isTurnActive}
+            busyLabel={isTurnActive ? busyLabel : null}
+            freshLive={Boolean(freshLiveIds?.has(item.id))}
+            streamKey={`${scopeKey}:${renderKey}`}
+            onOpenTask={onOpenTask}
+            onPrefillReply={onPrefillReply}
+            onError={onError}
+          />
+        </AssistantMeasuredRow>
+      );
+    },
+    [busy, busyLabel, freshLiveIds, handleItemMeasure, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
+  );
+  const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
+  const headerNode = useMemo(() => {
+    const spacerHeight = anchorMetrics.bottomSpacerHeight;
+    if (!showStandaloneThinking && spacerHeight <= 0) return undefined;
+    return (
+      <View>
+        {showStandaloneThinking ? (
+          <View onLayout={handleThinkingLayout}>
+            <Thinking label={busyLabel} name={companionName} />
+          </View>
+        ) : null}
+        {spacerHeight > 0 ? <View pointerEvents="none" style={{ height: spacerHeight }} /> : null}
+      </View>
+    );
+  }, [anchorMetrics.bottomSpacerHeight, busyLabel, companionName, handleThinkingLayout, showStandaloneThinking]);
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      atBottomRef.current = e.nativeEvent.contentOffset.y < ASSISTANT_AT_BOTTOM_OFFSET_PX;
+      const offsetY = e.nativeEvent.contentOffset.y;
+      lastScrollOffsetRef.current = offsetY;
+      atBottomRef.current = offsetY < ASSISTANT_AT_BOTTOM_OFFSET_PX;
     },
     [atBottomRef],
   );
+  const handleContentSizeChange = useCallback(() => {
+    if (
+      anchorMetricsRef.current.shouldPinToAnchor &&
+      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
+    ) {
+      listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      atBottomRef.current = true;
+    }
+  }, [atBottomRef, listRef]);
 
   if (!loaded && !data.length && !busy) {
     return (
@@ -920,9 +1124,12 @@ const AssistantChatBody = memo(function AssistantChatBody({
       contentContainerStyle={contentStyle}
       renderItem={renderItem}
       ListHeaderComponent={headerNode}
+      onLayout={handleListLayout}
+      onContentSizeChange={handleContentSizeChange}
       onScroll={handleScroll}
       scrollEventThrottle={16}
       removeClippedSubviews={false}
+      {...viewportDragProps}
     />
   );
 });
@@ -2661,13 +2868,9 @@ function Composer({
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
-    const keepFocus = inputRef.current?.isFocused?.() || inputFocusedRef.current;
+    inputFocusedRef.current = false;
+    inputRef.current?.blur?.();
     void onSend(value);
-    if (keepFocus) {
-      requestAnimationFrame(() => {
-        inputRef.current?.focus?.();
-      });
-    }
   };
   return (
     <View
