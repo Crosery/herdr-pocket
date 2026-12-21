@@ -126,7 +126,7 @@ const EXPLICIT_PROJECT_SCOPE_RE =
   /(?:^|[\s,，。；;：:（(「“])([\u4e00-\u9fffA-Za-z0-9_-]{1,16}(?:项目|仓库|工程)|(?:project|repo|service)[-_][a-z0-9_-]{1,20})(?=$|[\s,，。；;：:）)」”/])/gi;
 
 const INSTRUCTION_INJECTION_RE =
-  /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
+  /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|(?:system|developer)\s+prompt\s+(?:override|bypass|ignore|reset|injection|hijack)\b|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:覆盖|劫持|注入|重置)系统提示词|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
 
 const FORGED_CONTROL_HEADER_RE = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|memory|完成任务|记忆)\b/i;
 
@@ -138,7 +138,7 @@ const INCOMPLETE_WAKE_SUMMARY_RE =
 const CALENDAR_INCOMPLETE_VERDICT_RE =
   /还不能算完成|尚未完成|不能标记完成|未完成|未过闸|缺(?:少)?证据|待补齐|核查失败|无法连接|未得出结果|自动检查时出错|请先修复|仍未解决|尚未收口|阻塞未解|重试失败/;
 
-const CLAUSE_SPLIT_RE = /[。；;！!\n]|，|,(?!\d)/;
+const CLAUSE_SPLIT_RE = /[。；;！!\n]|，|(?<!\d),|,(?!\d)/;
 
 /** Positive resolved-defect phrases that mention an error noun ONLY to report that it was fixed or absent. */
 const RESOLVED_DEFECT_MASK_RE =
@@ -154,7 +154,7 @@ const FAILURE_OR_REJECTION_RE =
   /报错|失败|挂了|没过|不通过|未通过|出错|异常|崩了|崩溃|卡住|卡死|受阻|阻塞|被拒|拒绝|打回|回滚|放弃|过不去|跑不通|编译错误|测试失败|\b(?:failed|failing|error|crash(?:ed)?|blocked|rejected|broken|exception|timed\s*out|reverted|aborted)\b/i;
 
 const COMPLETION_VERB_RE =
-  /做完|修完|改完|写完|补完|补齐了|补好了|接好了|已完成|完成了|完成啦|搞定|弄好|修好|改好|已修复|修复了|已合入|合入了|已合并|合并了|合并上线|已上线|上线了|已发版|发版了|已发布|发布了|已收口|收口了|已解决|解决了|已消除|消除了|已移除|移除了|已删除|删除了|已接入|接入了|已同步|同步了|已落地|落地了|已提交|提交了|已交付|交付了|已部署|部署了|已对齐|已经对齐|对齐了|处理完|跑完了|验证通过|验收通过|全部通过|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|单测(?:全部|都)?通过|全绿|闭环|划掉|勾掉|打勾|标(?:记)?(?:为)?完成|\b(?:done|completed|fixed|resolved|shipped|deployed|merged|implemented|removed|landed|pushed|verified|tested|synced|wired|paired|passed\s+all|all\s+tests?\s+pass(?:ed)?|tests?\s+(?:passed|green))\b/i;
+  /做完|修完|改完|写完|补完|补齐了|补好了|接好了|已(?:经)?(?:全部|都)?完成|全部完成|完成了|完成啦|搞定|弄好|修好|改好|已修复|修复了|已合入|合入了|已合并|合并了|合并上线|已上线|上线了|已发版|发版了|已发布|发布了|已收口|收口了|已解决|解决了|已消除|消除了|已移除|移除了|已删除|删除了|已接入|接入了|已同步|同步了|已落地|落地了|已提交|提交了|已交付|交付了|已部署|部署了|已对齐|已经对齐|对齐了|处理完|跑完了|验证通过|验收通过|全部通过|通过(?:了)?(?:全部)?测试|测试(?:全部|都)?(?:通过|全绿|过了)|单测(?:全部|都)?通过|全绿|闭环|划掉|勾掉|打勾|标(?:记)?(?:为)?完成|\b(?:done|completed|fixed|resolved|shipped|deployed|merged|implemented|removed|landed|pushed|verified|tested|synced|wired|paired|passed\s+all|all\s+tests?\s+pass(?:ed)?|tests?\s+(?:passed|green))\b/i;
 
 const PROJECT_TAG_ALIASES: Readonly<Record<string, readonly string[]>> = {
   自助酒馆: ["酒馆", "taproom", "partyos"],

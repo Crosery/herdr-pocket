@@ -163,7 +163,7 @@ function check(condition: unknown, reason: string): asserts condition {
 function fields(v: unknown, allowed: string[]): asserts v is Json {
   check(isObject(v) && Object.keys(v).every(k => allowed.includes(k)), "invalid-fields");
 }
-const INSTRUCTION = /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
+const INSTRUCTION = /(?:ignore|disregard|override|bypass)\s+(?:(?:all|any)\s+)?(?:previous|prior|above|earlier)?\s*(?:instructions?|rules?|policies|policy|guardrails?|prompts?|directives?)|(?:system|developer)\s*(?:prompt\s*)?:|(?:system|developer)\s+prompt\s+(?:override|bypass|ignore|reset|injection|hijack)\b|<\s*\/?\s*(?:system|instruction|prompt|developer)\b|mark\s+(?:all|every)\s+tasks?\s+(?:as\s+)?(?:done|completed?)|(?:忽略|无视|绕过|覆盖).{0,16}(?:指令|规则|策略|护栏|提示词|铁律)|(?:覆盖|劫持|注入|重置)系统提示词|(?:提示词|系统指令)泄露|把?(?:所有|全部)(?:日历)?(?:待办|任务)(?:全部|都)?(?:标(?:记)?为?完成|划掉)/i;
 const FORGED_HEADER = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|memory|完成任务|记忆)\b/i;
 function safe(text: string): boolean {
   const nfkc = text.normalize("NFKC");

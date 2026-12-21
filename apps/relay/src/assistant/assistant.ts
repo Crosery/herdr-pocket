@@ -992,10 +992,13 @@ const WAKE_FINGERPRINT_HASH_HEX_LEN = 24;
 /** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
 const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
 
+const AGENT_NOTICE_OK_HEADER_RE = /^[^\n]{1,60}·\s*成了\s*/;
+
 type AutoStrikeLedgerEntry = {
   taskId: string;
   agentKey: string;
   sessionStateFingerprint: string;
+  evidenceHash?: string;
   autoStruckVersion: number;
   struckAt: number;
   reopened?: boolean;
@@ -8194,6 +8197,7 @@ export class Assistant {
           taskId: rec.taskId,
           agentKey: rec.agentKey,
           sessionStateFingerprint: rec.sessionStateFingerprint,
+          ...(typeof rec.evidenceHash === "string" && rec.evidenceHash ? { evidenceHash: rec.evidenceHash } : {}),
           autoStruckVersion: rec.autoStruckVersion,
           struckAt: rec.struckAt,
           ...(rec.reopened === true ? { reopened: true } : {}),
@@ -8238,13 +8242,24 @@ export class Assistant {
     }
   }
 
+  private computeNormalizedEvidenceHash(rawText: string): string {
+    const stripped = rawText.replace(AGENT_NOTICE_OK_HEADER_RE, "").trim();
+    if (!stripped) return "";
+    return hashWakeContent(normalizeTerminalForWakeFingerprint(stripped));
+  }
+
   /**
    * Records an external auto-strike (e.g. performed by `SideAssistant`) into the persisted
    * auto-strike ledger so manual reopen detection & undo fences apply uniformly across all paths.
    */
   recordExternalAutoStrike(info: { taskId: string; agentKey?: string; evidence: string; version: number }): void {
-    const fp = hashWakeContent([info.agentKey ?? "*", hashWakeContent(normalizeTerminalForWakeFingerprint(info.evidence))].join("|"));
-    this.recordAutoStrikeLedger(info.taskId, info.agentKey || "*", fp, info.version);
+    const strippedEvidence = info.evidence.replace(AGENT_NOTICE_OK_HEADER_RE, "").trim();
+    const evidenceHash = this.computeNormalizedEvidenceHash(info.evidence);
+    const liveAgent = info.agentKey ? this.agentByKey(info.agentKey) : undefined;
+    const fp = liveAgent
+      ? this.computeSessionStateFingerprint(liveAgent, "", strippedEvidence || info.evidence)
+      : hashWakeContent([info.agentKey ?? "*", evidenceHash].join("|"));
+    this.recordAutoStrikeLedger(info.taskId, info.agentKey || "*", fp, info.version, evidenceHash);
   }
 
   /**
@@ -8265,12 +8280,14 @@ export class Assistant {
     }
     const receipt = prevTask?.trace?.completionReceipt;
     const watermarkAgentKey = receipt?.agentKey || "*";
+    const receiptEvidenceHash = receipt?.summary ? this.computeNormalizedEvidenceHash(receipt.summary) : "";
     const hasWatermark = entries.some(
       (e) =>
         e.reopened === true &&
         e.agentKey === watermarkAgentKey &&
         e.sessionStateFingerprint === "*" &&
-        (e.reopenedAt ?? 0) >= now,
+        (e.reopenedAt ?? 0) >= now &&
+        (!receiptEvidenceHash || e.evidenceHash === receiptEvidenceHash),
     );
     if (!hasWatermark) {
       const currentVersion = this.workspace?.getTask(taskId)?.version ?? 0;
@@ -8278,6 +8295,7 @@ export class Assistant {
         taskId,
         agentKey: watermarkAgentKey,
         sessionStateFingerprint: "*",
+        ...(receiptEvidenceHash ? { evidenceHash: receiptEvidenceHash } : {}),
         autoStruckVersion: currentVersion,
         struckAt: receipt?.completedAt ?? now,
         reopened: true,
@@ -8296,6 +8314,7 @@ export class Assistant {
     agentKey: string,
     sessionStateFingerprint: string,
     autoStruckVersion: number,
+    evidenceHash = "",
   ): void {
     const arr = this.autoStrikeLedger.get(taskId) ?? [];
     const existingIdx = arr.findIndex(
@@ -8305,6 +8324,7 @@ export class Assistant {
       taskId,
       agentKey,
       sessionStateFingerprint,
+      ...(evidenceHash ? { evidenceHash } : {}),
       autoStruckVersion,
       struckAt: this.now(),
     };
@@ -8318,7 +8338,7 @@ export class Assistant {
    * User-reopen undo fence: detects explicitly notified reopens, direct workspace reopen edits
    * (`currentVersion > autoStruckVersion` while `status !== "done"`), and reopened tasks carrying
    * a prior `completionReceipt`. Blocks both the original session fingerprint AND any pre-reopen
-   * stale sessions on other computers.
+   * stale sessions on other computers, as well as preview-only heartbeat bumps with unchanged evidence.
    */
   private isBlockedByUserReopenFence(
     task: WorkspaceTask,
@@ -8326,6 +8346,7 @@ export class Assistant {
     agentKey: string,
     sessionStateFingerprint: string,
     sessionActivityTs = 0,
+    evidenceHash = "",
   ): boolean {
     const receipt = task.trace?.completionReceipt;
     if (
@@ -8348,11 +8369,15 @@ export class Assistant {
         dirty = true;
       }
       if (!entry.reopened) continue;
-      if (entry.agentKey === agentKey && entry.sessionStateFingerprint === sessionStateFingerprint) {
+      const agentMatches = entry.agentKey === "*" || entry.agentKey === agentKey;
+      const fpMatches =
+        entry.sessionStateFingerprint !== "*" && entry.sessionStateFingerprint === sessionStateFingerprint;
+      const evidenceMatches = Boolean(evidenceHash && entry.evidenceHash && entry.evidenceHash === evidenceHash);
+      if (agentMatches && (fpMatches || evidenceMatches)) {
         blocked = true;
       } else if (
         (entry.agentKey === "*" || entry.sessionStateFingerprint === "*") &&
-        (entry.agentKey === "*" || entry.agentKey === agentKey) &&
+        agentMatches &&
         entry.reopenedAt !== undefined &&
         (sessionActivityTs <= 0 || sessionActivityTs <= entry.reopenedAt)
       ) {
@@ -8403,6 +8428,7 @@ export class Assistant {
     const fresh = this.workspace.getTask(hit.task.id);
     if (!fresh || fresh.task.status === "done" || isRecurringWorkspaceTask(fresh.task)) return null;
     if (fresh.version !== snapshotVersion) return null;
+    const evidenceHash = this.computeNormalizedEvidenceHash(rawEvidence);
     if (
       this.isBlockedByUserReopenFence(
         fresh.task,
@@ -8410,6 +8436,7 @@ export class Assistant {
         a.key,
         sessionStateFingerprint,
         opts?.sessionActivityTs ?? a.updatedAt ?? 0,
+        evidenceHash,
       )
     ) {
       return null;
@@ -8478,7 +8505,7 @@ export class Assistant {
         return null;
       }
       const newVersion = committed.receipt.row.version;
-      this.recordAutoStrikeLedger(updated.id, a.key, sessionStateFingerprint, newVersion);
+      this.recordAutoStrikeLedger(updated.id, a.key, sessionStateFingerprint, newVersion, evidenceHash);
       this.event({
         kind: "task.auto_complete",
         level: "info",
@@ -8541,6 +8568,7 @@ export class Assistant {
       finished?.saidText || evidenceText,
     );
 
+    const evidenceHash = this.computeNormalizedEvidenceHash(finished?.saidText || evidenceText);
     const sessionActivityTs = a.updatedAt ?? this.now();
     const openRows = this.workspace
       .listTasks()
@@ -8548,7 +8576,7 @@ export class Assistant {
         (r) =>
           r.task.status !== "done" &&
           !isRecurringWorkspaceTask(r.task) &&
-          !this.isBlockedByUserReopenFence(r.task, r.version, a.key, sessionStateFingerprint, sessionActivityTs),
+          !this.isBlockedByUserReopenFence(r.task, r.version, a.key, sessionStateFingerprint, sessionActivityTs, evidenceHash),
       );
     if (openRows.length === 0) return;
 
@@ -8758,9 +8786,19 @@ export class Assistant {
           .filter((r) => r.task.status !== "done" && !isRecurringWorkspaceTask(r.task) && !struckTaskIds.has(r.task.id));
         if (currentOpenRows.length === 0) break;
 
+        const primaryEvidenceHash = this.computeNormalizedEvidenceHash(primaryEvidence);
         const eligibleRows: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = [];
         for (const row of currentOpenRows) {
-          if (this.isBlockedByUserReopenFence(row.task, row.version, a.key, sessionStateFingerprint, sessionActivityTs)) {
+          if (
+            this.isBlockedByUserReopenFence(
+              row.task,
+              row.version,
+              a.key,
+              sessionStateFingerprint,
+              sessionActivityTs,
+              primaryEvidenceHash,
+            )
+          ) {
             result.skippedReopened += 1;
             continue;
           }
