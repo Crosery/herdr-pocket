@@ -2636,16 +2636,18 @@ const PaneHead = memo(function PaneHead({
         ) : null}
         {content.kind === "file" && fileHead?.editing ? (
           <>
-            <button
-              type="button"
-              className="file-head-btn"
-              disabled={Boolean(fileHead.saving)}
-              title={fileHead.dirty ? "放弃未保存的修改" : "退出编辑模式"}
-              onClick={() => fileHead.cancelEdit?.()}
-            >
-              <X size={12} />
-              <span>{fileHead.dirty ? "放弃修改" : "退出编辑"}</span>
-            </button>
+            {fileHead.dirty ? (
+              <button
+                type="button"
+                className="file-head-btn"
+                disabled={Boolean(fileHead.saving)}
+                title="放弃未保存的修改"
+                onClick={() => fileHead.cancelEdit?.()}
+              >
+                <X size={12} />
+                <span>放弃修改</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="file-head-btn primary"

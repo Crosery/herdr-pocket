@@ -1855,6 +1855,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-graphics",
  "cpal",
+ "encoding_rs",
  "flate2",
  "gdk",
  "grep-matcher",

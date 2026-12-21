@@ -1,5 +1,7 @@
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
+import type { FileEncoding } from "./fileEncoding.ts";
+export * from "./fileEncoding.ts";
 import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
 export * from "./acpCatalog.ts";
 import type {
@@ -1732,6 +1734,8 @@ export interface RpcMethods {
       path: string;
       maxBytes?: number;
       offset?: number;
+      /** Explicit text encoding override for re-opening a file with a chosen charset. */
+      encoding?: FileEncoding | string;
       /** Request a downscaled raster thumbnail for fast inline previews; older hosts ignore this. */
       thumbnail?: boolean;
       /** Desired max longest edge in pixels when `thumbnail` is true (clamped by hostd). */
@@ -1753,6 +1757,10 @@ export interface RpcMethods {
       /** Bytes of the file this answer covers. */
       bytes: number;
       text?: string;
+      /** Detected or requested canonical text encoding (e.g. `utf-8`, `utf-8-bom`, `gb18030`, `utf-16le`). */
+      encoding?: FileEncoding;
+      /** True when the file starts with a Byte Order Mark matching its text encoding. */
+      bom?: boolean;
       base64?: string;
       mime?: string;
       /** True when `base64`/`mime` carry a downscaled thumbnail instead of original full-res bytes. */
@@ -1764,14 +1772,15 @@ export interface RpcMethods {
     };
   };
   /**
-   * Atomically writes UTF-8 text content to a file inside the agent's working folder.
+   * Atomically writes text content to a file inside the agent's working folder.
    * Refuses paths outside the folder, symlinks escaping the folder, private/credential files,
    * directories, and payloads over `FILES_LIMITS.writeMax`. When `expectedMtime` is supplied
    * and `force` is not true, rejects with `conflict` if the file's mtime changed on disk.
+   * Preserves existing file encoding by default or transcodes when `encoding` is specified.
    */
   "files.write": {
-    params: { agent: string; path: string; content: string; expectedMtime?: number; force?: boolean };
-    result: { path: string; size: number; mtime: number };
+    params: { agent: string; path: string; content: string; encoding?: FileEncoding | string; expectedMtime?: number; force?: boolean };
+    result: { path: string; size: number; mtime: number; encoding?: FileEncoding; bom?: boolean };
   };
   /**
    * Deletes a file, symlink, or directory inside the agent's working folder.

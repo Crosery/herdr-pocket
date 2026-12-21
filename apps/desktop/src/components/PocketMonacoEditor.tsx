@@ -7,8 +7,22 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type * as MonacoNs from "monaco-editor";
-import { AlertTriangle, Columns2, Command, Search, WrapText } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Columns2,
+  Command,
+  RefreshCw,
+  Search,
+  WrapText,
+} from "lucide-react";
+import {
+  FILE_ENCODING_CATALOG,
+  getFileEncodingMeta,
+  type FileEncoding,
+} from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
 import { useActiveColorScheme } from "../lib/colorScheme";
 import { LARGE_EDITOR_FAST_COPY_CHARS } from "../lib/editorLogicalEdit";
@@ -24,6 +38,24 @@ import type { CodeLanguage } from "../lib/syntaxHighlight";
 import { PocketSelect, overlayStore, useToast, type SelectOption } from "./PocketUI";
 
 type MonacoModule = typeof MonacoNs;
+type StatusPopoverKind = "indent" | "eol" | "encoding";
+
+interface PopoverPlacement {
+  left: number;
+  bottom: number;
+  width: number;
+  maxHeight: number;
+}
+
+const POPOVER_EDGE_MARGIN_PX = 8;
+const POPOVER_VERTICAL_GAP_PX = 6;
+const POPOVER_MIN_MAX_HEIGHT_PX = 160;
+const POPOVER_MAX_HEIGHT_PX = 380;
+const POPOVER_WIDTH_BY_KIND: Record<StatusPopoverKind, number> = {
+  indent: 248,
+  eol: 228,
+  encoding: 312,
+};
 
 export interface MonacoInitialCursor {
   lineNumber: number;
@@ -55,6 +87,22 @@ export interface PocketMonacoEditorProps {
   initialCursor?: MonacoInitialCursor | null;
   /** Controls mount focus behavior: `true` always focuses, `"gentle"` focuses only when no other input/modal owns focus, `false` skips auto-focus. */
   autoFocus?: boolean | "gentle";
+  /** Active text encoding of the current document. */
+  encoding?: FileEncoding;
+  /** Auto-detected text encoding reported when the file was opened. */
+  detectedEncoding?: FileEncoding;
+  /** Whether the file currently carries a BOM marker. */
+  bom?: boolean;
+  /** Re-opens the file from disk/host using the user-selected encoding. */
+  onReopenWithEncoding?: (encoding: FileEncoding) => void;
+  /** Transcodes and saves the file using the user-selected encoding. */
+  onSaveWithEncoding?: (encoding: FileEncoding) => void;
+  /**
+   * Controls clicking Indent / EOL status controls:
+   * - `"popover"` (used by FileViewer): opens interactive Pocket Popover menus.
+   * - `"cycle"` (default for legacy standalone callers): 1-click quick cycles Indent/EOL.
+   */
+  statusBarMenuMode?: "popover" | "cycle";
   dirty: boolean;
   saving: boolean;
   active: boolean;
@@ -72,13 +120,23 @@ interface IndentPreset {
   insertSpaces: boolean;
   tabSize: number;
   label: string;
+  testId: string;
 }
 
-const INDENT_PRESETS: readonly IndentPreset[] = [
-  { insertSpaces: true, tabSize: 2, label: "空格: 2" },
-  { insertSpaces: true, tabSize: 4, label: "空格: 4" },
-  { insertSpaces: false, tabSize: 2, label: "Tab: 2" },
-  { insertSpaces: false, tabSize: 4, label: "Tab: 4" },
+const LEGACY_CYCLE_INDENT_PRESETS: readonly IndentPreset[] = [
+  { insertSpaces: true, tabSize: 2, label: "空格: 2", testId: "monaco-indent-opt-spaces-2" },
+  { insertSpaces: true, tabSize: 4, label: "空格: 4", testId: "monaco-indent-opt-spaces-4" },
+  { insertSpaces: false, tabSize: 2, label: "Tab: 2", testId: "monaco-indent-opt-tabs-2" },
+  { insertSpaces: false, tabSize: 4, label: "Tab: 4", testId: "monaco-indent-opt-tabs-4" },
+];
+
+const INDENT_MENU_PRESETS: readonly IndentPreset[] = [
+  { insertSpaces: true, tabSize: 2, label: "空格: 2", testId: "monaco-indent-opt-spaces-2" },
+  { insertSpaces: true, tabSize: 4, label: "空格: 4", testId: "monaco-indent-opt-spaces-4" },
+  { insertSpaces: true, tabSize: 8, label: "空格: 8", testId: "monaco-indent-opt-spaces-8" },
+  { insertSpaces: false, tabSize: 2, label: "Tab: 2", testId: "monaco-indent-opt-tabs-2" },
+  { insertSpaces: false, tabSize: 4, label: "Tab: 4", testId: "monaco-indent-opt-tabs-4" },
+  { insertSpaces: false, tabSize: 8, label: "Tab: 8", testId: "monaco-indent-opt-tabs-8" },
 ];
 
 const LANGUAGE_SELECT_OPTIONS: SelectOption[] = MONACO_LANGUAGE_CHOICES.map((item) => ({
@@ -86,6 +144,46 @@ const LANGUAGE_SELECT_OPTIONS: SelectOption[] = MONACO_LANGUAGE_CHOICES.map((ite
   label: item.label,
   group: item.group,
 }));
+
+/** Converts leading indentation on every line to spaces using the configured tab stop width. */
+export function convertLeadingIndentationToSpaces(text: string, tabSize: number): string {
+  const width = Math.max(1, Math.floor(tabSize || MONACO_DEFAULT_TAB_SIZE));
+  return text.replace(/^[ \t]+/gm, (leading) => {
+    if (!leading.includes("\t")) return leading;
+    let col = 0;
+    let out = "";
+    for (let i = 0; i < leading.length; i += 1) {
+      if (leading[i] === "\t") {
+        const pad = width - (col % width);
+        out += " ".repeat(pad);
+        col += pad;
+      } else {
+        out += " ";
+        col += 1;
+      }
+    }
+    return out;
+  });
+}
+
+/** Converts leading runs of spaces on every line into tab characters based on `tabSize`. */
+export function convertLeadingIndentationToTabs(text: string, tabSize: number): string {
+  const width = Math.max(1, Math.floor(tabSize || MONACO_DEFAULT_TAB_SIZE));
+  return text.replace(/^[ \t]+/gm, (leading) => {
+    if (!leading.includes(" ")) return leading;
+    let col = 0;
+    for (let i = 0; i < leading.length; i += 1) {
+      if (leading[i] === "\t") {
+        col += width - (col % width);
+      } else {
+        col += 1;
+      }
+    }
+    const tabs = Math.floor(col / width);
+    const rem = col % width;
+    return "\t".repeat(tabs) + " ".repeat(rem);
+  });
+}
 
 function hasVisibleMonacoOverlay(root: HTMLElement | null): boolean {
   if (!root || typeof window === "undefined") return false;
@@ -124,6 +222,24 @@ function canGentleAutoFocusMonaco(stageEl: HTMLElement | null): boolean {
   return canAutoFocusDomTarget(stageEl, openOverlays);
 }
 
+function computePopoverPlacement(trigger: HTMLElement, kind: StatusPopoverKind): PopoverPlacement {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const rect = trigger.getBoundingClientRect();
+  const statusBarRect = trigger.closest(".pocket-monaco-status")?.getBoundingClientRect();
+  const anchorTop = statusBarRect ? Math.min(rect.top, statusBarRect.top) : rect.top;
+  const width = Math.min(POPOVER_WIDTH_BY_KIND[kind], Math.max(180, vw - POPOVER_EDGE_MARGIN_PX * 2));
+  const rawLeft = rect.right - width;
+  const left = Math.max(POPOVER_EDGE_MARGIN_PX, Math.min(rawLeft, vw - width - POPOVER_EDGE_MARGIN_PX));
+  const bottom = Math.max(POPOVER_EDGE_MARGIN_PX, vh - anchorTop + POPOVER_VERTICAL_GAP_PX);
+  const availableTop = Math.max(
+    POPOVER_MIN_MAX_HEIGHT_PX,
+    anchorTop - POPOVER_EDGE_MARGIN_PX - POPOVER_VERTICAL_GAP_PX,
+  );
+  const maxHeight = Math.min(POPOVER_MAX_HEIGHT_PX, availableTop);
+  return { left: Math.round(left), bottom: Math.round(bottom), width: Math.round(width), maxHeight: Math.round(maxHeight) };
+}
+
 export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMonacoEditorProps>(
   function PocketMonacoEditor(
     {
@@ -138,6 +254,11 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       onDocStatsChange,
       initialCursor,
       autoFocus = true,
+      encoding = "utf-8",
+      detectedEncoding,
+      onReopenWithEncoding,
+      onSaveWithEncoding,
+      statusBarMenuMode = "cycle",
       active,
     },
     ref,
@@ -147,6 +268,11 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
 
     const hostRef = useRef<HTMLDivElement | null>(null);
     const stageRef = useRef<HTMLDivElement | null>(null);
+    const popoverRef = useRef<HTMLDivElement | null>(null);
+    const indentTriggerRef = useRef<HTMLButtonElement | null>(null);
+    const eolTriggerRef = useRef<HTMLButtonElement | null>(null);
+    const encodingTriggerRef = useRef<HTMLButtonElement | null>(null);
+
     const monacoRef = useRef<MonacoModule | null>(null);
     const syncThemesRef = useRef<((monaco: MonacoModule, scheme: "light" | "dark") => string) | null>(null);
     const editorRef = useRef<MonacoNs.editor.IStandaloneCodeEditor | null>(null);
@@ -190,6 +316,10 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     const [insertSpaces, setInsertSpaces] = useState<boolean>(true);
     const [tabSize, setTabSize] = useState<number>(MONACO_DEFAULT_TAB_SIZE);
     const [eol, setEol] = useState<"LF" | "CRLF">(() => (value.includes("\r\n") ? "CRLF" : "LF"));
+    const [localFallbackEncoding, setLocalFallbackEncoding] = useState<FileEncoding>(encoding);
+    const [openMenu, setOpenMenu] = useState<StatusPopoverKind | null>(null);
+    const [encodingActionTab, setEncodingActionTab] = useState<"reopen" | "save">("reopen");
+    const [menuPlacement, setMenuPlacement] = useState<PopoverPlacement | null>(null);
     const [cursorStatus, setCursorStatus] = useState<EditorCursorStatus>({
       lineNumber: initialCursor?.lineNumber ?? 1,
       column: initialCursor?.column ?? 1,
@@ -198,16 +328,29 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       selectedLines: 0,
     });
 
+    const openMenuRef = useRef<StatusPopoverKind | null>(null);
+    openMenuRef.current = openMenu;
     const wordWrapRef = useRef(wordWrap);
     wordWrapRef.current = wordWrap;
     const minimapRef = useRef(minimapEnabled);
     minimapRef.current = minimapEnabled;
 
-    // Reset language and initial cursor when switching files.
+    const effectiveEncoding = onReopenWithEncoding || onSaveWithEncoding ? encoding : localFallbackEncoding;
+    const effectiveDetectedEncoding = detectedEncoding ?? effectiveEncoding;
+    const effectiveEncodingMeta = getFileEncodingMeta(effectiveEncoding);
+    const detectedEncodingMeta = getFileEncodingMeta(effectiveDetectedEncoding);
+
+    useEffect(() => {
+      setLocalFallbackEncoding(encoding);
+    }, [encoding]);
+
+    // Reset language, popovers, and initial cursor when switching files.
     useEffect(() => {
       setLanguageId(detectedLangId);
       setMinimapEnabled(!largeProfileRef.current.disableMinimap);
       setWordWrap(false);
+      setOpenMenu(null);
+      setMenuPlacement(null);
       pendingCursorRef.current = initialCursor ?? null;
     }, [detectedLangId, fileKey]);
 
@@ -216,6 +359,81 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         pendingCursorRef.current = initialCursor;
       }
     }, [initialCursor]);
+
+    const closeStatusMenu = useCallback(() => {
+      setOpenMenu(null);
+      setMenuPlacement(null);
+    }, []);
+
+    const toggleStatusMenu = useCallback((kind: StatusPopoverKind, trigger: HTMLElement | null) => {
+      if (openMenuRef.current === kind) {
+        setOpenMenu(null);
+        setMenuPlacement(null);
+        return;
+      }
+      if (!trigger) return;
+      setMenuPlacement(computePopoverPlacement(trigger, kind));
+      setOpenMenu(kind);
+    }, []);
+
+    // Coordinate open status popovers with overlayStore, Escape, resize, and outside clicks.
+    useEffect(() => {
+      if (!openMenu) return;
+      overlayStore.set((prev) => ({ open: prev.open + 1 }));
+
+      const triggerFor = (kind: StatusPopoverKind): HTMLElement | null => {
+        if (kind === "indent") return indentTriggerRef.current;
+        if (kind === "eol") return eolTriggerRef.current;
+        return encodingTriggerRef.current;
+      };
+
+      const onPointerDown = (ev: PointerEvent) => {
+        const target = ev.target as Node | null;
+        if (!target) return;
+        if (popoverRef.current?.contains(target)) return;
+        if (triggerFor(openMenu)?.contains(target)) return;
+        setOpenMenu(null);
+        setMenuPlacement(null);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setOpenMenu(null);
+          setMenuPlacement(null);
+          editorRef.current?.focus();
+        }
+      };
+
+      const onResize = () => {
+        const trigger = triggerFor(openMenu);
+        if (!trigger) {
+          setOpenMenu(null);
+          setMenuPlacement(null);
+          return;
+        }
+        setMenuPlacement(computePopoverPlacement(trigger, openMenu));
+      };
+
+      const onGlobalClose = () => {
+        setOpenMenu(null);
+        setMenuPlacement(null);
+      };
+
+      window.addEventListener("pointerdown", onPointerDown, true);
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("resize", onResize);
+      window.addEventListener("pocket:close-popovers", onGlobalClose);
+
+      return () => {
+        overlayStore.set((prev) => ({ open: Math.max(0, prev.open - 1) }));
+        window.removeEventListener("pointerdown", onPointerDown, true);
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("resize", onResize);
+        window.removeEventListener("pocket:close-popovers", onGlobalClose);
+      };
+    }, [openMenu]);
 
     const scheduleLayout = useCallback(() => {
       const ed = editorRef.current;
@@ -285,16 +503,23 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     const openGoToLineWidget = useCallback(() => {
       const ed = editorRef.current;
       if (!ed) return;
+      closeStatusMenu();
       ed.focus();
+      const action = ed.getAction("editor.action.gotoLine");
+      if (action) {
+        void action.run();
+        return;
+      }
       ed.trigger("pocket", "editor.action.gotoLine", null);
-    }, []);
+    }, [closeStatusMenu]);
 
     const openCommandPaletteWidget = useCallback(() => {
       const ed = editorRef.current;
       if (!ed) return;
+      closeStatusMenu();
       ed.focus();
       ed.trigger("pocket", "editor.action.quickCommand", null);
-    }, []);
+    }, [closeStatusMenu]);
 
     useImperativeHandle(
       ref,
@@ -342,10 +567,68 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       });
     }, []);
 
+    const applyIndentDisplay = useCallback(
+      (nextInsertSpaces: boolean, nextTabSize: number) => {
+        const model = modelRef.current;
+        setInsertSpaces(nextInsertSpaces);
+        setTabSize(nextTabSize);
+        if (model && !model.isDisposed()) {
+          model.updateOptions({ insertSpaces: nextInsertSpaces, tabSize: nextTabSize });
+        }
+        closeStatusMenu();
+        editorRef.current?.focus();
+      },
+      [closeStatusMenu],
+    );
+
+    const convertDocIndentation = useCallback(
+      (target: "spaces" | "tabs") => {
+        const ed = editorRef.current;
+        const model = modelRef.current;
+        if (!ed || !model || model.isDisposed()) return;
+        const width = model.getOptions().tabSize || tabSize;
+        const current = model.getValue();
+        const converted =
+          target === "spaces"
+            ? convertLeadingIndentationToSpaces(current, width)
+            : convertLeadingIndentationToTabs(current, width);
+        const nextInsertSpaces = target === "spaces";
+        model.updateOptions({ insertSpaces: nextInsertSpaces, tabSize: width });
+        setInsertSpaces(nextInsertSpaces);
+        if (converted !== current) {
+          ed.executeEdits("pocket-indent-convert", [
+            {
+              range: model.getFullModelRange(),
+              text: converted,
+              forceMoveMarkers: true,
+            },
+          ]);
+        }
+        closeStatusMenu();
+        ed.focus();
+        toast(target === "spaces" ? "已将文档缩进转换为空格" : "已将文档缩进转换为制表符");
+      },
+      [closeStatusMenu, tabSize, toast],
+    );
+
+    const redetectDocIndentation = useCallback(() => {
+      const model = modelRef.current;
+      if (!model || model.isDisposed()) return;
+      model.detectIndentation(true, MONACO_DEFAULT_TAB_SIZE);
+      const opts = model.getOptions();
+      setInsertSpaces(opts.insertSpaces);
+      setTabSize(opts.tabSize);
+      closeStatusMenu();
+      editorRef.current?.focus();
+      toast(`已按内容重新检测缩进（${formatIndentLabel(opts.insertSpaces, opts.tabSize)}）`);
+    }, [closeStatusMenu, toast]);
+
     const cycleIndentation = useCallback(() => {
       const model = modelRef.current;
-      const curIdx = INDENT_PRESETS.findIndex((p) => p.insertSpaces === insertSpaces && p.tabSize === tabSize);
-      const next = INDENT_PRESETS[(curIdx + 1) % INDENT_PRESETS.length]!;
+      const curIdx = LEGACY_CYCLE_INDENT_PRESETS.findIndex(
+        (p) => p.insertSpaces === insertSpaces && p.tabSize === tabSize,
+      );
+      const next = LEGACY_CYCLE_INDENT_PRESETS[(curIdx + 1) % LEGACY_CYCLE_INDENT_PRESETS.length]!;
       setInsertSpaces(next.insertSpaces);
       setTabSize(next.tabSize);
       if (model && !model.isDisposed()) {
@@ -354,19 +637,75 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       editorRef.current?.focus();
     }, [insertSpaces, tabSize]);
 
-    const toggleEol = useCallback(() => {
-      const monaco = monacoRef.current;
-      const model = modelRef.current;
-      if (!monaco || !model || model.isDisposed()) return;
-      const nextEol = eol === "LF" ? "CRLF" : "LF";
-      model.pushEOL(
-        nextEol === "CRLF"
-          ? monaco.editor.EndOfLineSequence.CRLF
-          : monaco.editor.EndOfLineSequence.LF,
-      );
-      setEol(nextEol);
-      editorRef.current?.focus();
-    }, [eol]);
+    const applyEol = useCallback(
+      (nextEol: "LF" | "CRLF") => {
+        const monaco = monacoRef.current;
+        const model = modelRef.current;
+        if (!monaco || !model || model.isDisposed()) return;
+        const prevEol = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+        if (prevEol !== nextEol) {
+          model.pushEOL(
+            nextEol === "CRLF"
+              ? monaco.editor.EndOfLineSequence.CRLF
+              : monaco.editor.EndOfLineSequence.LF,
+          );
+          const nextVal = model.getValue();
+          if (nextVal !== valueRef.current) {
+            valueRef.current = nextVal;
+            const lineBreaks = Math.max(0, model.getLineCount() - 1);
+            approxBytesRef.current = Math.max(
+              0,
+              approxBytesRef.current + (nextEol === "CRLF" ? lineBreaks : -lineBreaks),
+            );
+            onDocStatsChangeRef.current?.({
+              lineCount: model.getLineCount(),
+              byteSize: approxBytesRef.current,
+            });
+            onChangeRef.current(nextVal);
+          }
+        }
+        setEol(nextEol);
+        closeStatusMenu();
+        editorRef.current?.focus();
+      },
+      [closeStatusMenu],
+    );
+
+    const handleIndentTriggerClick = useCallback(() => {
+      if (statusBarMenuMode === "popover") {
+        toggleStatusMenu("indent", indentTriggerRef.current);
+        return;
+      }
+      cycleIndentation();
+    }, [cycleIndentation, statusBarMenuMode, toggleStatusMenu]);
+
+    const handleEolTriggerClick = useCallback(() => {
+      if (statusBarMenuMode === "popover") {
+        toggleStatusMenu("eol", eolTriggerRef.current);
+        return;
+      }
+      applyEol(eol === "LF" ? "CRLF" : "LF");
+    }, [applyEol, eol, statusBarMenuMode, toggleStatusMenu]);
+
+    const handleEncodingOptionSelect = useCallback(
+      (targetEncoding: FileEncoding) => {
+        closeStatusMenu();
+        if (encodingActionTab === "reopen") {
+          if (onReopenWithEncoding) {
+            onReopenWithEncoding(targetEncoding);
+          } else {
+            setLocalFallbackEncoding(targetEncoding);
+          }
+        } else {
+          if (onSaveWithEncoding) {
+            onSaveWithEncoding(targetEncoding);
+          } else {
+            setLocalFallbackEncoding(targetEncoding);
+          }
+        }
+      },
+      [closeStatusMenu, encodingActionTab, onReopenWithEncoding, onSaveWithEncoding],
+    );
 
     const handleLanguageChange = useCallback((nextLang: string) => {
       setLanguageId(nextLang);
@@ -487,11 +826,13 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
           });
           editorRef.current = editor;
 
-          // Sync detected indentation & EOL back to status bar.
+          // Sync auto-detected indentation & EOL back to status bar.
+          model.detectIndentation(true, MONACO_DEFAULT_TAB_SIZE);
           const resolvedOpts = model.getOptions();
           setInsertSpaces(resolvedOpts.insertSpaces);
           setTabSize(resolvedOpts.tabSize);
-          setEol(model.getEOL() === "\r\n" ? "CRLF" : "LF");
+          let lastKnownEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+          setEol(lastKnownEol);
 
           // Bind core commands directly inside Monaco so platform parity is 100% deterministic.
           editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
@@ -504,7 +845,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
             editor?.trigger("pocket", "editor.action.startFindReplaceAction", null);
           });
 
-          // Escape hierarchy: close Monaco overlay -> collapse multi-cursor / selection -> exit edit mode.
+          // Escape hierarchy: close Pocket popover -> close Monaco overlay -> collapse multi-cursor / selection -> exit edit mode.
           disposables.push(
             editor.onKeyDown((ev) => {
               if (!editor || !model) return;
@@ -533,6 +874,13 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
                 !ev.altKey &&
                 !ev.shiftKey
               ) {
+                if (openMenuRef.current !== null) {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  setOpenMenu(null);
+                  setMenuPlacement(null);
+                  return;
+                }
                 if (hasVisibleMonacoOverlay(hostRef.current)) {
                   return;
                 }
@@ -555,13 +903,21 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
               if (suppressChangeRef.current || !model || model.isDisposed()) return;
               const nextVal = model.getValue();
               valueRef.current = nextVal;
-              // O(1) incremental byte delta + O(1) model.getLineCount() — zero full-document scan on keystrokes.
+              const currentEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
               let byteDelta = 0;
-              for (let i = 0; i < ev.changes.length; i += 1) {
-                const ch = ev.changes[i]!;
-                const addedBytes = utf8Encoder ? utf8Encoder.encode(ch.text).byteLength : ch.text.length;
-                byteDelta += addedBytes - ch.rangeLength;
+              if (ev.changes.length === 0 && currentEol !== lastKnownEol) {
+                const lineBreaks = Math.max(0, model.getLineCount() - 1);
+                byteDelta = currentEol === "CRLF" ? lineBreaks : -lineBreaks;
+              } else {
+                // O(1) incremental byte delta + O(1) model.getLineCount() — zero full-document scan on keystrokes.
+                for (let i = 0; i < ev.changes.length; i += 1) {
+                  const ch = ev.changes[i]!;
+                  const addedBytes = utf8Encoder ? utf8Encoder.encode(ch.text).byteLength : ch.text.length;
+                  byteDelta += addedBytes - ch.rangeLength;
+                }
               }
+              lastKnownEol = currentEol;
+              setEol(currentEol);
               approxBytesRef.current = Math.max(0, approxBytesRef.current + byteDelta);
               onDocStatsChangeRef.current?.({
                 lineCount: model.getLineCount(),
@@ -577,7 +933,9 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
               const opts = model.getOptions();
               setInsertSpaces(opts.insertSpaces);
               setTabSize(opts.tabSize);
-              setEol(model.getEOL() === "\r\n" ? "CRLF" : "LF");
+              const nextEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+              lastKnownEol = nextEol;
+              setEol(nextEol);
             }),
           );
 
@@ -690,7 +1048,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       };
     }, [applyCursorTarget, detectedLangId, fileKey, filePath, toast, toggleWordWrap]);
 
-    // Sync external value changes (e.g., reloading from conflict modal or discarding edits).
+    // Sync external value changes (e.g., reloading from conflict modal, reopening with another encoding, or discarding edits).
     useEffect(() => {
       const model = modelRef.current;
       if (!model || model.isDisposed()) return;
@@ -698,7 +1056,17 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       suppressChangeRef.current = true;
       try {
         model.setValue(value);
+        model.detectIndentation(true, MONACO_DEFAULT_TAB_SIZE);
+        const opts = model.getOptions();
+        setInsertSpaces(opts.insertSpaces);
+        setTabSize(opts.tabSize);
         setEol(model.getEOL() === "\r\n" ? "CRLF" : "LF");
+        const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+        approxBytesRef.current = utf8Encoder ? utf8Encoder.encode(value).byteLength : value.length;
+        onDocStatsChangeRef.current?.({
+          lineCount: model.getLineCount(),
+          byteSize: approxBytesRef.current,
+        });
       } finally {
         suppressChangeRef.current = false;
       }
@@ -746,6 +1114,189 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       applyCursorTarget(initialCursor);
     }, [applyCursorTarget, initialCursor, ready]);
 
+    const statusPopoverNode =
+      openMenu && menuPlacement && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={popoverRef}
+              className="pocket-monaco-popover"
+              role="menu"
+              data-testid={`monaco-popover-${openMenu}`}
+              aria-label={
+                openMenu === "indent"
+                  ? "缩进设置与转换"
+                  : openMenu === "eol"
+                    ? "选择行尾序列"
+                    : "文件编码操作"
+              }
+              style={{
+                left: menuPlacement.left,
+                bottom: menuPlacement.bottom,
+                width: menuPlacement.width,
+                maxHeight: menuPlacement.maxHeight,
+              }}
+            >
+              {openMenu === "indent" ? (
+                <>
+                  <div className="pocket-monaco-popover-head">
+                    <span className="pocket-monaco-popover-title">缩进方式与宽度</span>
+                    <span className="pocket-monaco-popover-meta mono">
+                      {formatIndentLabel(insertSpaces, tabSize)}
+                    </span>
+                  </div>
+                  <div className="pocket-monaco-popover-body">
+                    <div className="pocket-monaco-popover-section">更改缩进显示宽度</div>
+                    {INDENT_MENU_PRESETS.map((preset) => {
+                      const selected =
+                        preset.insertSpaces === insertSpaces && preset.tabSize === tabSize;
+                      return (
+                        <button
+                          key={preset.testId}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          data-testid={preset.testId}
+                          className={`pocket-monaco-popover-item${selected ? " is-selected" : ""}`}
+                          onClick={() => applyIndentDisplay(preset.insertSpaces, preset.tabSize)}
+                        >
+                          <span className="pocket-monaco-popover-item-main mono">{preset.label}</span>
+                          {selected ? <Check size={13} aria-hidden="true" /> : null}
+                        </button>
+                      );
+                    })}
+                    <div className="pocket-monaco-popover-sep" role="separator" />
+                    <div className="pocket-monaco-popover-section">转换文档缩进</div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="monaco-indent-convert-spaces"
+                      className="pocket-monaco-popover-item"
+                      onClick={() => convertDocIndentation("spaces")}
+                    >
+                      <span className="pocket-monaco-popover-item-main">将文档缩进转换为空格</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="monaco-indent-convert-tabs"
+                      className="pocket-monaco-popover-item"
+                      onClick={() => convertDocIndentation("tabs")}
+                    >
+                      <span className="pocket-monaco-popover-item-main">将文档缩进转换为制表符</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="monaco-indent-redetect"
+                      className="pocket-monaco-popover-item"
+                      onClick={redetectDocIndentation}
+                    >
+                      <span className="pocket-monaco-popover-item-main">
+                        <RefreshCw size={12} aria-hidden="true" />
+                        <span>按内容重新检测缩进</span>
+                      </span>
+                    </button>
+                  </div>
+                </>
+              ) : openMenu === "eol" ? (
+                <>
+                  <div className="pocket-monaco-popover-head">
+                    <span className="pocket-monaco-popover-title">选择行尾序列</span>
+                    <span className="pocket-monaco-popover-meta mono">{eol}</span>
+                  </div>
+                  <div className="pocket-monaco-popover-body">
+                    {(
+                      [
+                        { id: "LF" as const, label: "LF", desc: "Unix / macOS (\\n)" },
+                        { id: "CRLF" as const, label: "CRLF", desc: "Windows (\\r\\n)" },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = eol === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          data-testid={`monaco-eol-opt-${opt.id}`}
+                          className={`pocket-monaco-popover-item${selected ? " is-selected" : ""}`}
+                          onClick={() => applyEol(opt.id)}
+                        >
+                          <span className="pocket-monaco-popover-item-copy">
+                            <span className="pocket-monaco-popover-item-main mono">{opt.label}</span>
+                            <span className="pocket-monaco-popover-item-desc">{opt.desc}</span>
+                          </span>
+                          {selected ? <Check size={13} aria-hidden="true" /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="pocket-monaco-popover-head">
+                    <span className="pocket-monaco-popover-title">文件编码</span>
+                    <span className="pocket-monaco-popover-meta mono" data-testid="monaco-encoding-detected-meta">
+                      自动检测：{detectedEncodingMeta.shortLabel}
+                    </span>
+                  </div>
+                  <div className="pocket-monaco-popover-tabs" role="tablist" aria-label="编码操作方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={encodingActionTab === "reopen"}
+                      data-testid="monaco-encoding-tab-reopen"
+                      className={`pocket-monaco-popover-tab${encodingActionTab === "reopen" ? " is-active" : ""}`}
+                      onClick={() => setEncodingActionTab("reopen")}
+                    >
+                      通过编码重新打开
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={encodingActionTab === "save"}
+                      data-testid="monaco-encoding-tab-save"
+                      className={`pocket-monaco-popover-tab${encodingActionTab === "save" ? " is-active" : ""}`}
+                      onClick={() => setEncodingActionTab("save")}
+                    >
+                      通过编码保存
+                    </button>
+                  </div>
+                  <div className="pocket-monaco-popover-body">
+                    {FILE_ENCODING_CATALOG.map((item) => {
+                      const selected = item.id === effectiveEncoding;
+                      const isAutoDetected = item.id === effectiveDetectedEncoding;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          data-testid={`monaco-encoding-opt-${item.id}`}
+                          className={`pocket-monaco-popover-item${selected ? " is-selected" : ""}`}
+                          onClick={() => handleEncodingOptionSelect(item.id)}
+                        >
+                          <span className="pocket-monaco-popover-item-copy">
+                            <span className="pocket-monaco-popover-item-row">
+                              <span className="pocket-monaco-popover-item-main mono">{item.label}</span>
+                              {isAutoDetected ? (
+                                <span className="pocket-monaco-popover-badge">自动检测</span>
+                              ) : null}
+                            </span>
+                            <span className="pocket-monaco-popover-item-desc">{item.description}</span>
+                          </span>
+                          {selected ? <Check size={13} aria-hidden="true" /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>,
+            document.body,
+          )
+        : null;
+
     return (
       <div
         ref={hostRef}
@@ -754,6 +1305,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         data-monaco-ready={ready ? "1" : "0"}
         data-monaco-theme={colorScheme === "dark" ? "pocket-dark" : "pocket-light"}
         data-monaco-lang={languageId}
+        data-monaco-encoding={effectiveEncoding}
         data-monaco-large-file={largeProfile.isLargeFile ? "1" : "0"}
       >
         {largeProfile.isLargeFile ? (
@@ -794,6 +1346,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
               className="pocket-monaco-status-btn mono"
               data-testid="monaco-status-position"
               title="跳转到指定行 (Ctrl+G)"
+              onMouseDown={(ev) => ev.preventDefault()}
               onClick={openGoToLineWidget}
             >
               行 {cursorStatus.lineNumber}, 列 {cursorStatus.column}
@@ -832,28 +1385,43 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
 
           <div className="pocket-monaco-status-group pocket-monaco-status-right">
             <button
+              ref={indentTriggerRef}
               type="button"
-              className="pocket-monaco-status-btn mono"
+              className={`pocket-monaco-status-btn mono${openMenu === "indent" ? " is-active" : ""}`}
               data-testid="monaco-status-indent"
-              title="点击切换缩进方式与宽度"
-              onClick={cycleIndentation}
+              aria-haspopup={statusBarMenuMode === "popover" ? "menu" : undefined}
+              aria-expanded={statusBarMenuMode === "popover" ? openMenu === "indent" : undefined}
+              title="点击切换缩进方式、宽度或转换文档缩进"
+              onClick={handleIndentTriggerClick}
             >
               {formatIndentLabel(insertSpaces, tabSize)}
             </button>
 
             <button
+              ref={eolTriggerRef}
               type="button"
-              className="pocket-monaco-status-btn mono"
+              className={`pocket-monaco-status-btn mono${openMenu === "eol" ? " is-active" : ""}`}
               data-testid="monaco-status-eol"
+              aria-haspopup={statusBarMenuMode === "popover" ? "menu" : undefined}
+              aria-expanded={statusBarMenuMode === "popover" ? openMenu === "eol" : undefined}
               title="点击切换行尾序列 (LF / CRLF)"
-              onClick={toggleEol}
+              onClick={handleEolTriggerClick}
             >
               {eol}
             </button>
 
-            <span className="pocket-monaco-status-tag mono" data-testid="monaco-status-encoding">
-              UTF-8
-            </span>
+            <button
+              ref={encodingTriggerRef}
+              type="button"
+              className={`pocket-monaco-status-btn mono${openMenu === "encoding" ? " is-active" : ""}`}
+              data-testid="monaco-status-encoding"
+              aria-haspopup="menu"
+              aria-expanded={openMenu === "encoding"}
+              title={`当前编码：${effectiveEncodingMeta.label}（点击通过编码重新打开或保存）`}
+              onClick={() => toggleStatusMenu("encoding", encodingTriggerRef.current)}
+            >
+              {effectiveEncodingMeta.shortLabel}
+            </button>
 
             <div className="pocket-monaco-lang-select" data-testid="monaco-status-lang-wrap">
               <PocketSelect
@@ -892,6 +1460,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
             </button>
           </div>
         </div>
+        {statusPopoverNode}
       </div>
     );
   },
