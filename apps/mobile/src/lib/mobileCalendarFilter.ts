@@ -340,15 +340,27 @@ export function formatMobileRecurrenceBadge(
     } else if (rec.kind === "weekdays") {
       prefix = timeText ? `工作日 ${timeText}` : "工作日";
     } else if (rec.kind === "weekly") {
-      const days =
+      const rawDays =
         Array.isArray(rec.daysOfWeek) && rec.daysOfWeek.length > 0
           ? rec.daysOfWeek
+          : Array.isArray(rec.weekdays) && rec.weekdays.length > 0
+            ? rec.weekdays
+            : [];
+      const days =
+        rawDays.length > 0
+          ? rawDays
               .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
               .map((d) => WEEKDAY_SHORT_ZH[d]!)
               .join("/")
           : "每周";
       const dayLabel = days.startsWith("每") ? days : `每${days}`;
       prefix = timeText ? `${dayLabel} ${timeText}` : dayLabel;
+    } else if (rec.kind === "interval") {
+      const stride =
+        typeof rec.intervalDays === "number" && Number.isInteger(rec.intervalDays) && rec.intervalDays > 1
+          ? `每${rec.intervalDays}天`
+          : "每天";
+      prefix = timeText ? `${stride} ${timeText}` : stride;
     } else {
       prefix = timeText ? `周期 ${timeText}` : "周期调度";
     }
@@ -477,20 +489,20 @@ export function countMobileHiddenDoneTasks(
   return doneCount;
 }
 
-export interface MobilePartitionedDayTasks {
-  primary: WorkspaceTask[];
-  routines: WorkspaceTask[];
+export interface MobilePartitionedDayTasks<T extends WorkspaceTask = WorkspaceTask> {
+  primary: T[];
+  routines: T[];
 }
 
-export function partitionMobileDayTasks(
-  dayTasks: readonly WorkspaceTask[],
+export function partitionMobileDayTasks<T extends WorkspaceTask>(
+  dayTasks: readonly T[],
   category: MobileCalendarCategory,
-): MobilePartitionedDayTasks {
+): MobilePartitionedDayTasks<T> {
   if (category === "routine") {
     return { primary: [...dayTasks], routines: [] };
   }
-  const primary: WorkspaceTask[] = [];
-  const routines: WorkspaceTask[] = [];
+  const primary: T[] = [];
+  const routines: T[] = [];
   for (const task of dayTasks) {
     if (isMobileRoutineTask(task)) routines.push(task);
     else primary.push(task);

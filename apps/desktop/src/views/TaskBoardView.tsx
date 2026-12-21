@@ -20,7 +20,14 @@ import {
   User,
   X,
 } from "lucide-react";
-import { TASK_SCHEDULED_TIME_RE, type Agent } from "@herdr-pocket/protocol";
+import {
+  TASK_SCHEDULED_TIME_RE,
+  formatProjectedTaskOccurrenceBadge,
+  projectCalendarTasksForDate,
+  summarizeAssistantScheduleMix,
+  type Agent,
+  type ProjectedCalendarTask,
+} from "@herdr-pocket/protocol";
 import {
   assignAndDispatchTaskViaHrp,
   buildCalendarDayKeys,
@@ -405,17 +412,39 @@ export const TaskBoardView = memo(function TaskBoardView() {
     return map;
   }, [visibleTasks]);
 
+  const projectedMonthTasksByDate = useMemo(() => {
+    const map = new Map<string, ProjectedCalendarTask<TaskCard>[]>();
+    for (const cell of monthCells) {
+      map.set(cell.dateKey, sortTasksForDay(projectCalendarTasksForDate(visibleTasks, cell.dateKey, todayKey)));
+    }
+    return map;
+  }, [monthCells, visibleTasks, todayKey]);
+
   const selectedDayTasks = useMemo(
-    () => tasksByDate.get(selectedDateKey) ?? [],
-    [selectedDateKey, tasksByDate],
+    () => sortTasksForDay(projectCalendarTasksForDate(visibleTasks, selectedDateKey, todayKey)),
+    [visibleTasks, selectedDateKey, todayKey],
   );
   const selectedDaySplit = useMemo(
     () => partitionDayTasksForLayering(selectedDayTasks, filterCategory),
     [selectedDayTasks, filterCategory],
   );
+  const selectedRoutineMix = useMemo(
+    () =>
+      summarizeAssistantScheduleMix(
+        filterCategory === "routine" ? selectedDaySplit.primary : selectedDaySplit.routines,
+      ),
+    [filterCategory, selectedDaySplit],
+  );
   const backlogTasks = useMemo(() => tasksByDate.get("backlog") ?? [], [tasksByDate]);
   const dayKeys = useMemo(() => buildCalendarDayKeys(weekOffset), [weekOffset]);
   const weekColumns = useMemo(() => ["backlog", ...dayKeys], [dayKeys]);
+  const projectedWeekTasksByDate = useMemo(() => {
+    const map = new Map<string, ProjectedCalendarTask<TaskCard>[]>();
+    for (const colKey of weekColumns) {
+      map.set(colKey, sortTasksForDay(projectCalendarTasksForDate(visibleTasks, colKey, todayKey)));
+    }
+    return map;
+  }, [weekColumns, visibleTasks, todayKey]);
 
   const openCreateModalForDate = useCallback((targetDateKey: string) => {
     setNewDateKey(targetDateKey || todayKey);
@@ -700,8 +729,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
   const selectedDayMeta = formatDayColumnLabel(selectedDateKey, todayKey);
   const selectedDayAllTasks = useMemo(
-    () => tasks.filter((t) => t.dateKey === selectedDateKey),
-    [tasks, selectedDateKey],
+    () => projectCalendarTasksForDate(tasks, selectedDateKey, todayKey),
+    [tasks, selectedDateKey, todayKey],
   );
   const selectedDayDensity = useMemo(
     () => summarizeDayDensity(selectedDayAllTasks),
@@ -1242,7 +1271,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
             </div>
             <div className={`tb-month-grid${monthCells.length > 35 ? " is-six-rows" : ""}`}>
               {monthCells.map((cell, idx) => {
-                const cellTasks = tasksByDate.get(cell.dateKey) ?? [];
+                const cellTasks = projectedMonthTasksByDate.get(cell.dateKey) ?? [];
                 const cellSplit = partitionDayTasksForLayering(cellTasks, filterCategory);
                 const cellPrimary = cellSplit.primary;
                 const cellRoutines = cellSplit.routines;
@@ -1250,9 +1279,19 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 const isSelected = cell.dateKey === selectedDateKey;
                 const isDrop = dropDateKey === cell.dateKey;
                 const isWeekend = idx % 7 >= 5;
-                const routineTooltip = cellRoutines
-                  .map((r) => `${formatTaskRecurrenceBadge(r) ?? r.scheduledTime ?? "每日例行"} · ${r.title}`)
-                  .join("\n");
+                const cellRoutineMix = summarizeAssistantScheduleMix(cellRoutines);
+                const routineTooltipLead =
+                  cellRoutineMix.recurringCount > 0
+                    ? `含 ${cellRoutineMix.headerLabel}，点击查看时间表`
+                    : `含 ${cellRoutines.length} 项助理定时，点击查看时间表`;
+                const routineTooltip = [
+                  routineTooltipLead,
+                  ...cellRoutines.map((r) => {
+                    const occ = formatProjectedTaskOccurrenceBadge(r, cell.dateKey, todayKey, r.occurrenceState);
+                    const recLabel = formatTaskRecurrenceBadge(r) ?? r.scheduledTime ?? "助理定时";
+                    return `${recLabel}${occ ? ` · ${occ.label}` : ""} · ${formatTaskDisplayTitle(r)}`;
+                  }),
+                ].join("\n");
                 return (
                   <div
                     key={cell.dateKey}
@@ -1531,6 +1570,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
                   </div>
                 ) : (
                   <>
+                    {filterCategory === "routine" && selectedDaySplit.primary.length > 0 ? (
+                      <div className="tb-side-routine-summary" data-testid="task-side-routine-summary">
+                        <Bot size={11.5} />
+                        <span className="truncate">助理定时 · {selectedRoutineMix.headerLabel}</span>
+                      </div>
+                    ) : null}
+
                     {selectedDaySplit.primary.map((task) => (
                       <TaskRowCard
                         key={task.id}
@@ -1542,6 +1588,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                         isDragging={draggedTaskId === task.id}
                         isSelected={detailTaskId === task.id}
                         variant="side"
+                        occurrenceState={task.occurrenceState}
+                        projectedDateKey={selectedDateKey}
                         onSelect={setDetailTaskId}
                         onStatusChange={handleStatusChange}
                         onReschedule={handleRescheduleTask}
@@ -1561,7 +1609,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                         >
                           <span className="tb-side-routine-title">
                             <Bot size={11.5} />
-                            <span>助理定时 · 自动执行</span>
+                            <span className="truncate">助理定时 · {selectedRoutineMix.headerLabel}</span>
                             <span className="tb-side-routine-cnt mono num">
                               {selectedDaySplit.routines.length}
                             </span>
@@ -1581,6 +1629,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                                 isDragging={draggedTaskId === task.id}
                                 isSelected={detailTaskId === task.id}
                                 variant="side"
+                                occurrenceState={task.occurrenceState}
+                                projectedDateKey={selectedDateKey}
                                 onSelect={setDetailTaskId}
                                 onStatusChange={handleStatusChange}
                                 onReschedule={handleRescheduleTask}
@@ -1630,8 +1680,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
         <div className="tb-columns" data-testid="task-week-layout" role="region" aria-label="周排期视图">
           {weekColumns.map((colKey) => {
             const colInfo = formatDayColumnLabel(colKey, todayKey);
-            const colTasks = tasksByDate.get(colKey) ?? [];
+            const colTasks = projectedWeekTasksByDate.get(colKey) ?? [];
             const colSplit = partitionDayTasksForLayering(colTasks, filterCategory);
+            const colRoutineMix = summarizeAssistantScheduleMix(colSplit.routines);
             const isDrop = dropDateKey === colKey;
             return (
               <section
@@ -1679,6 +1730,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                           isDragging={draggedTaskId === task.id}
                           isSelected={detailTaskId === task.id}
                           variant="week"
+                          occurrenceState={task.occurrenceState}
+                          projectedDateKey={colKey}
                           onSelect={setDetailTaskId}
                           onStatusChange={handleStatusChange}
                           onReschedule={handleRescheduleTask}
@@ -1690,7 +1743,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                         <>
                           <div className="tb-col-assistant-divider">
                             <Bot size={10.5} />
-                            <span>助理定时 · {colSplit.routines.length}</span>
+                            <span className="truncate">助理定时 · {colRoutineMix.shortLabel}</span>
                           </div>
                           {colSplit.routines.map((task) => (
                             <TaskRowCard
@@ -1707,6 +1760,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                               isDragging={draggedTaskId === task.id}
                               isSelected={detailTaskId === task.id}
                               variant="week"
+                              occurrenceState={task.occurrenceState}
+                              projectedDateKey={colKey}
                               onSelect={setDetailTaskId}
                               onStatusChange={handleStatusChange}
                               onReschedule={handleRescheduleTask}

@@ -10,7 +10,11 @@ import {
   Plus,
   UserCheck,
 } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import {
+  projectCalendarTasksForDate,
+  summarizeAssistantScheduleMix,
+  type Agent,
+} from "@herdr-pocket/protocol";
 import { addDaysToDateKey, type BoardSync, type TaskCard, type TaskStatus } from "../../lib/taskBoardStore";
 import { PocketButton } from "../PocketUI";
 import { TaskRowCard } from "./TaskRowCard";
@@ -88,13 +92,10 @@ export const TaskFocusView = memo(function TaskFocusView({
     };
 
     const overdue: TaskCard[] = [];
-    const todayAll: TaskCard[] = [];
     const tomorrowHuman: TaskCard[] = [];
 
     for (const task of tasks) {
-      if (task.dateKey === todayKey) {
-        todayAll.push(task);
-      } else if (task.dateKey === tomorrowKey) {
+      if (task.dateKey === tomorrowKey) {
         if (task.status !== "done" && matchesHumanLayer(task)) {
           tomorrowHuman.push(task);
         }
@@ -105,7 +106,8 @@ export const TaskFocusView = memo(function TaskFocusView({
       }
     }
 
-    const { human: todayHumanRaw, assistant: todayAssistantRaw } = partitionTasksByExecutor(todayAll);
+    const todayProjected = projectCalendarTasksForDate(tasks, todayKey, todayKey);
+    const { human: todayHumanRaw, assistant: todayAssistantRaw } = partitionTasksByExecutor(todayProjected);
     const todayHumanScoped = todayHumanRaw.filter(matchesHumanLayer);
     const pendingHuman = sortFocusHumanTasks(todayHumanScoped.filter((t) => t.status !== "done"));
     const doneHuman = sortTasksForDay(todayHumanScoped.filter((t) => t.status === "done"));
@@ -126,6 +128,11 @@ export const TaskFocusView = memo(function TaskFocusView({
       progressPct: pct,
     };
   }, [tasks, todayKey, tomorrowKey, filterCategory, hideDone]);
+
+  const assistantScheduleMix = useMemo(
+    () => summarizeAssistantScheduleMix(todayAssistantTasks),
+    [todayAssistantTasks],
+  );
 
   const totalHumanToday = todayHumanPending.length + todayHumanDone.length;
   const humanLaneTitle =
@@ -364,7 +371,9 @@ export const TaskFocusView = memo(function TaskFocusView({
                       <h3>助理今日定时 · 自动运行</h3>
                       <span className="tb-focus-lane-cnt mono num">{todayAssistantTasks.length}</span>
                     </div>
-                    <span className="tb-focus-lane-sub">到点自动执行，不打扰你的主清单</span>
+                    <span className="tb-focus-lane-sub" data-testid="task-focus-assistant-sub">
+                      {assistantScheduleMix.focusLead}
+                    </span>
                   </header>
 
                   {todayAssistantTasks.length === 0 ? (
@@ -383,6 +392,8 @@ export const TaskFocusView = memo(function TaskFocusView({
                           isDemo={isDemo}
                           isSelected={selectedTaskId === task.id}
                           variant="focus"
+                          occurrenceState={task.occurrenceState}
+                          projectedDateKey={todayKey}
                           onSelect={onSelectTask}
                           onStatusChange={onStatusChange}
                           onReschedule={onReschedule}

@@ -1459,6 +1459,7 @@ export class Assistant {
     // Idempotent startup migration: deduplicate legacy preset:* tasks, attach daily recurrence, and revive stale schedules.
     if (this.workspace) {
       this.healOnboardingPresetTasks();
+      this.healStaleRecurringTasks();
     }
     this.loadAutoStrikeLedger();
     // An action left pending across a restart is no longer what the person saw.
@@ -1961,6 +1962,134 @@ export class Assistant {
       });
     }
     return { healed, deduped, revived };
+  }
+
+  /**
+   * Generalized idempotent self-healing for ALL non-paused recurring tasks (`task.recurrence && !task.recurrence.paused`),
+   * regardless of `sourceRef` (covers custom recurring tasks without `preset:*` such as `晚报：刷推特 + linux.do 热帖`).
+   *
+   * Safety invariants:
+   * - Never resurrects or unpauses `paused: true` tasks.
+   * - Never touches explicitly human-owned (`executor === "human"`) or user-disarmed (`triggerAssistant === false`) tasks.
+   * - Never races with in-flight calendar triggers (`activeCalendarTriggers`).
+   * - Never skips an unfired slot on `todayKey` that is currently due to fire (`dateKey === todayKey && dueAt <= now && lastTriggeredAt < dueAt`).
+   * - Strictly zero-write no-op on already-healthy tasks.
+   */
+  healStaleRecurringTasks(): { healed: number; revived: number } {
+    if (!this.workspace) return { healed: 0, revived: 0 };
+    const { healed, revived } = this.healStaleRecurringTasksFromEntries(
+      this.workspace.listTasks(),
+      this.now(),
+      timeZone(),
+    );
+    return { healed, revived };
+  }
+
+  /**
+   * Single-pass recurring self-heal operating on already-decrypted workspace task entries so
+   * `tickCalendarTasks()` incurs ZERO redundant SQLite decryptions on idle ticks.
+   */
+  private healStaleRecurringTasksFromEntries(
+    entries: ReadonlyArray<{ task: WorkspaceTask }>,
+    now: number,
+    zone: string,
+  ): { healed: number; revived: number; updatedTasks: Map<string, WorkspaceTask> } {
+    const updatedTasks = new Map<string, WorkspaceTask>();
+    if (!this.workspace) return { healed: 0, revived: 0, updatedTasks };
+    const todayKey = zonedDateKey(now, zone);
+    let healed = 0;
+    let revived = 0;
+    let lastVersion: number | null = null;
+
+    for (const { task } of entries) {
+      if (this.activeCalendarTriggers.has(task.id)) continue;
+      const rec = task.recurrence;
+      if (!rec || rec.paused === true) continue;
+      if (task.executor === "human") continue;
+      if (task.triggerAssistant === false) continue;
+
+      const dueAt = resolveScheduledTaskDueAt(task, zone);
+      const alreadyFiredThisSlot = dueAt !== null && (task.lastTriggeredAt ?? 0) >= dueAt;
+      const pastCalendarDate = task.dateKey === "backlog" || task.dateKey < todayKey;
+      const needsAdvance =
+        pastCalendarDate ||
+        dueAt === null ||
+        alreadyFiredThisSlot ||
+        task.status === "done";
+
+      if (!needsAdvance) continue;
+
+      const rawTime =
+        rec.times?.find((t) => Boolean(normalizeHHMM(t))) ??
+        task.scheduledTime?.split("-")[0]?.trim() ??
+        "";
+      const effectiveTime = normalizeHHMM(rawTime) ?? "09:00";
+
+      let targetRecurrence: WorkspaceTaskRecurrence = rec;
+      if (rec.tzOffsetMinutes === undefined) {
+        targetRecurrence = { ...targetRecurrence, tzOffsetMinutes: utcOffsetMinutes(now) };
+      }
+      if (
+        targetRecurrence.kind !== "cron" &&
+        (!targetRecurrence.times || targetRecurrence.times.length === 0)
+      ) {
+        targetRecurrence = { ...targetRecurrence, times: [effectiveTime] };
+      }
+      if (targetRecurrence.skipNextDateKey && targetRecurrence.skipNextDateKey < todayKey) {
+        const { skipNextDateKey: _expiredSkip, ...restRec } = targetRecurrence;
+        targetRecurrence = restRec;
+      }
+
+      const nextOcc = computeNextScheduledOccurrence(
+        targetRecurrence,
+        now,
+        effectiveTime,
+        isValidCalendarDateKey(task.dateKey) ? task.dateKey : undefined,
+      );
+      if (!nextOcc) continue;
+
+      const nextExecutor: TaskExecutor | undefined =
+        task.executor ??
+        (task.source === "assistant" || resolveTaskExecutor(task) === "assistant"
+          ? "assistant"
+          : undefined);
+
+      const nextTask: WorkspaceTask = {
+        ...task,
+        dateKey: nextOcc.dateKey,
+        scheduledTime: nextOcc.scheduledTime,
+        triggerAt: nextOcc.triggerAt,
+        triggerAssistant: true,
+        ...(nextExecutor ? { executor: nextExecutor } : {}),
+        recurrence: targetRecurrence,
+        status: "todo",
+      };
+      if (typeof nextTask.lastTriggeredAt === "number" && nextTask.lastTriggeredAt >= nextOcc.triggerAt) {
+        delete nextTask.lastTriggeredAt;
+      }
+
+      if (JSON.stringify(nextTask) !== JSON.stringify(task)) {
+        const savedTask: WorkspaceTask = { ...nextTask, updatedAt: now };
+        const row = this.workspace.upsertTask(savedTask);
+        lastVersion = row.version;
+        updatedTasks.set(task.id, savedTask);
+        healed += 1;
+        if (pastCalendarDate || alreadyFiredThisSlot || task.status === "done") {
+          revived += 1;
+        }
+      }
+    }
+
+    if (lastVersion !== null) {
+      this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+      this.event({
+        kind: "reminder",
+        level: "info",
+        msg: `healed stale recurring tasks: healed=${healed} revived=${revived}`,
+        data: { healed, revived },
+      });
+    }
+    return { healed, revived, updatedTasks };
   }
 
   /** Seeds preset dynamic scheduled tasks idempotently into the calendar workspace with daily recurrence. */
@@ -9933,9 +10062,13 @@ export class Assistant {
     const zone = timeZone();
     const last = this.calendarScan;
     if (last?.token === token && last.zone === zone && now < last.nextDueAt) return [];
+    const entries = this.workspace.listTasks();
+    const healRes = this.healStaleRecurringTasksFromEntries(entries, now, zone);
+    const postHealToken = healRes.healed > 0 ? this.workspace.changeToken() : token;
     let nextDueAt = Infinity;
     const launched: Promise<void>[] = [];
-    for (const { task } of this.workspace.listTasks()) {
+    for (const entry of entries) {
+      const task = healRes.updatedTasks.get(entry.task.id) ?? entry.task;
       if (!task.triggerAssistant) continue;
       if (resolveTaskExecutor(task) === "human") continue;
       const dueAt = resolveScheduledTaskDueAt(task, zone);
@@ -9975,7 +10108,7 @@ export class Assistant {
       });
       launched.push(job);
     }
-    this.calendarScan = { token, zone, nextDueAt };
+    this.calendarScan = { token: postHealToken, zone, nextDueAt };
     return launched;
   }
 
@@ -10020,6 +10153,7 @@ export class Assistant {
       latest.recurrence,
       Math.max(fence.dueAt, this.now()),
       latest.scheduledTime?.split("-")[0]?.trim() || "09:00",
+      isValidCalendarDateKey(latest.dateKey) ? latest.dateKey : undefined,
     );
     if (!nextOcc) return;
     const cleanedRecurrence =

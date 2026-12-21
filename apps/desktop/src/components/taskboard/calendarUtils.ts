@@ -156,7 +156,7 @@ function startMinutesOf(task: TaskCard): number {
  * 3. Higher priority first (P0 -> P1 -> P2)
  * 4. Newer creation timestamp first, then id tie-breaker
  */
-export function sortTasksForDay(tasks: readonly TaskCard[]): TaskCard[] {
+export function sortTasksForDay<T extends TaskCard>(tasks: readonly T[]): T[] {
   return [...tasks].sort((a, b) => {
     const doneDiff = (a.status === "done" ? 1 : 0) - (b.status === "done" ? 1 : 0);
     if (doneDiff !== 0) return doneDiff;
