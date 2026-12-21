@@ -1603,7 +1603,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 />
                 <View
                   testID={TEA_UX_TEST_IDS.identityOnlineDot}
-                  accessibilityLabel={ready ? "端到端加密已在线" : "正在连接茶话会"}
+                  accessibilityLabel={ready ? "茶话会已在线" : "正在连接茶话会"}
                   style={{
                     position: "absolute",
                     right: -1,

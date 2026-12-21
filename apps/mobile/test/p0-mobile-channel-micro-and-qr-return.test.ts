@@ -178,12 +178,16 @@ const STUBS: Record<string, string> = {
     export async function connectSocialManual() { return { connector: { id: "c_m", kind: "qq", label: "QQ", enabled: true } }; }
     export async function testSocialConnector() { return { ok: true, message: "ok" }; }
     export async function loadAssistant() {}
+    export async function loadMobilePluginConfigs() { return { configs: {}, health: {} }; }
+    export async function saveMobilePluginConfig() { return { config: { values: {}, secrets: {} }, health: { ok: true, state: "ready", message: "ok" } }; }
+    export async function testMobilePluginConfig() { return { ok: true, state: "ready", message: "ok" }; }
     export async function updateAssistantPlugins() {}
     export async function updateActionChainSettings() {}
     export async function probeActionChainBackend() { return { ok: true }; }
     export function useAssistant(sel) {
       const s = {
         plugins: { herdr: true, uniflo: true, browser: false, workspace: false, webfetch: false, webhooks: false },
+        pluginConfigs: {},
         webhooks: [],
         loaded: true,
         actionChainEnabled: false,
