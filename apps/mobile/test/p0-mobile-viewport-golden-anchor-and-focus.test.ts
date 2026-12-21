@@ -1,39 +1,43 @@
 /**
- * Permanent P0 regression & real-browser geometry suite for the Mobile Golden Reading Viewport:
- * 1. Pure state machine unit & boundary tests (`apps/mobile/src/lib/chatViewportAnchor.ts`).
- * 2. Extreme stress tests: 500-frame streaming growth (0px prompt drift), 1-msg short vs
- *    200-msg long history parity, 50 rapid consecutive sends, soft-keyboard dismissal resize,
- *    frozen-spacer manual-drag yield (0px finger-touch jump & 0 scroll hijack), Thinking -> Bubble
- *    0px transition rebound, pending -> canonical echo handoff to 0px spacer contraction, and
- *    200-trial seeded property-based fuzzing.
- * 3. Source wiring verification across `(tabs)/index.tsx`, `components/chat.tsx`, and
- *    protected `components/detail.tsx` compatibility.
- * 4. Real Headless Chrome `390x844` mobile viewport DOM geometry acceptance test loading the
- *    live `chatViewportAnchor.ts` module over localhost HTTP + CDP (with `--mute-audio`, full
- *    process exit wait, connection/pipe drain, and retried temp-profile cleanup).
+ * Permanent P0 regression & real-browser geometry suite for Track 8 (`IMG_0377.jpg` fix):
+ * Mobile Natural Bottom-Anchored ChatUI Flow + Compact Tool Row JSON Hygiene + Unified Live Footer.
+ *
+ * 1. Pure state machine unit, adversarial & 200-trial seeded PBT (`chatViewportAnchor.ts`).
+ * 2. Compact tool trace formatting & zero raw JSON leakage (`mobileCompanion.ts`).
+ * 3. Line-by-line real RN `FlatList`/`FlashList` prop, drag-yield, 「到最新」 capsule,
+ *    send-blur keyboard dismissal, unified live footer & protected-contract verification
+ *    across `(tabs)/index.tsx`, `components/chat.tsx`, and `components/detail.tsx`.
+ * 4. Real Headless Chrome `390x844` Light & Dark DOM geometry acceptance test loading the
+ *    live production `chatViewportAnchor.ts` and `mobileCompanion.ts` modules over localhost
+ *    HTTP + CDP (`--mute-audio`, full exit drain, retried temp-profile cleanup, 0 `ENOTEMPTY`).
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
 import {
-  GOLDEN_TOP_BREATHING_PX,
-  MAX_TRACKED_TURN_HEIGHT_ENTRIES,
-  VIEWPORT_HEIGHT_EPSILON_PX,
-  activateViewportAnchorForTurn,
-  clearViewportAnchor,
-  computeMeasuredTurnHeight,
-  computeViewportAnchorMetrics,
-  createChatViewportAnchorState,
-  createViewportDragReleaseProps,
-  findEchoedCanonicalIdForPendingSend,
-  markUserScrolledAway,
-  recordBoundedItemHeight,
-  resolveChronologicalActiveTurnKeys,
-  resolveInvertedActiveTurnKeys,
-  resolveInvertedTurnAnchorRow,
-  updateActiveTurnHeight,
-  updateViewportHeight,
+  MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX,
+  MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX,
+  MOBILE_CHAT_MAX_BOTTOM_PAD_PX,
+  MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX,
+  createChatScrollDragProps,
+  createChatScrollFlowState,
+  reduceChatMomentumBegin,
+  reduceChatScrollBeginDrag,
+  reduceChatScrollEndDrag,
+  reduceChatScrollMetrics,
+  reduceChatVisibilityHidden,
+  resolveJumpToLatestAction,
+  resolveSendScrollAction,
+  shouldAutoFollowOnContentGrowth,
 } from "../src/lib/chatViewportAnchor.ts";
+import {
+  MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS,
+  buildMobileInterleavedTraceTimeline,
+  formatMobileToolCompactPreview,
+  resolveMobileExecLivePresentation,
+  sanitizeMobileToolCompactTitle,
+  type MobileTraceStepInput,
+} from "../src/lib/mobileCompanion.ts";
 
 interface NodeFsApi {
   existsSync: (p: string) => boolean;
@@ -121,6 +125,10 @@ function readMobileFile(relPath: string): string {
   return fs.readFileSync(path.join(MOBILE_ROOT, relPath), "utf8");
 }
 
+function stripComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
+
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -154,529 +162,581 @@ function findSystemChrome(): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Pure State Machine Unit, Edge-Case & QA Regression Invariants
+// 1. Natural Bottom-Anchored Chat Flow State Machine (Unit + Adversarial + PBT)
 // ---------------------------------------------------------------------------
 
-describe("P0 Mobile Golden Reading Viewport: chatViewportAnchor pure state machine", () => {
-  test("named constants are well-defined and idle/unmeasured states never create negative or frame-0 overshoot spacers", () => {
-    assert.ok(GOLDEN_TOP_BREATHING_PX > 0 && Number.isFinite(GOLDEN_TOP_BREATHING_PX));
-    assert.ok(VIEWPORT_HEIGHT_EPSILON_PX > 0 && VIEWPORT_HEIGHT_EPSILON_PX <= 1);
-    assert.ok(MAX_TRACKED_TURN_HEIGHT_ENTRIES >= 32);
+describe("P0 Mobile Natural ChatUI Flow: chatViewportAnchor scroll state machine", () => {
+  test("named thresholds are bounded, initial state sticks to bottom with zero giant spacer, and adversarial metrics sanitize safely", () => {
+    assert.ok(MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX > 0 && MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX <= 64);
+    assert.ok(MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX > MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX);
+    assert.ok(MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX > 0 && MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX <= 48);
+    assert.ok(MOBILE_CHAT_MAX_BOTTOM_PAD_PX > 0 && MOBILE_CHAT_MAX_BOTTOM_PAD_PX <= 16);
 
-    // Idle state (cold open before user sends anything)
-    const idle = createChatViewportAnchorState({ viewportHeight: 680, baseBottomInsetPx: 12 });
-    const idleMetrics = computeViewportAnchorMetrics(idle);
-    assert.equal(idleMetrics.activeAnchorActive, false);
-    assert.equal(idleMetrics.shouldPinToAnchor, false);
-    assert.equal(idleMetrics.bottomSpacerHeight, 0);
-    assert.equal(idleMetrics.turnOverflowsViewport, false);
-    assert.equal(idle.frozenSpacerHeight, null);
+    const init = createChatScrollFlowState();
+    assert.equal(init.stickToBottom, true);
+    assert.equal(init.dragging, false);
+    assert.equal(init.scrollOffsetY, 0);
+    assert.equal(init.showJumpToLatest, false);
+    assert.equal(shouldAutoFollowOnContentGrowth(init), false, "at offset 0 inverted list needs 0 programmatic scroll");
 
-    // Adversarial inputs must sanitize cleanly without NaN / negative leaks
-    const bad = createChatViewportAnchorState({
-      viewportHeight: Number.NaN,
-      topBreathingPx: -40,
-      baseBottomInsetPx: Number.POSITIVE_INFINITY,
+    // Adversarial NaN / Infinity / negative values must never poison state
+    const bad = reduceChatScrollMetrics(init, {
+      offsetY: Number.NaN,
+      contentHeight: -999,
+      viewportHeight: Number.POSITIVE_INFINITY,
     });
+    assert.equal(bad.scrollOffsetY, 0);
+    assert.equal(bad.contentHeight, 0);
     assert.equal(bad.viewportHeight, 0);
-    assert.equal(bad.topBreathingPx, 0);
-    assert.equal(bad.baseBottomInsetPx, 0);
-    assert.equal(activateViewportAnchorForTurn(bad, "   "), bad, "blank turnId is a no-op");
-
-    // Newly activated turn BEFORE first onLayout (`activeTurnHeight === 0`):
-    // pins scroll to newest edge (`shouldPinToAnchor=true`) while waiting for real onLayout (`bottomSpacerHeight=0`)
-    const activated = activateViewportAnchorForTurn(idle, "turn-1");
-    assert.equal(activated.activeTurnId, "turn-1");
-    assert.equal(activated.sendEpoch, 1);
-    const frame0 = computeViewportAnchorMetrics(activated);
-    assert.equal(frame0.shouldPinToAnchor, true);
-    assert.equal(frame0.activeAnchorActive, false);
-    assert.equal(frame0.bottomSpacerHeight, 0);
-
-    // First real onLayout arrives (user bubble = 56px) -> exact golden formula
-    const measured = updateActiveTurnHeight(activated, 56);
-    const m1 = computeViewportAnchorMetrics(measured);
-    assert.equal(m1.activeAnchorActive, true);
-    assert.equal(m1.bottomSpacerHeight, 680 - 56 - GOLDEN_TOP_BREATHING_PX - 12);
-    assert.equal(m1.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-    assert.equal(m1.turnOverflowsViewport, false);
-
-    // Reference identity preserved across sub-epsilon DPR jitter
-    assert.equal(
-      updateActiveTurnHeight(measured, 56 + VIEWPORT_HEIGHT_EPSILON_PX * 0.4),
-      measured,
-      "sub-epsilon turn height jitter must not allocate a new state object",
-    );
-    assert.equal(
-      updateViewportHeight(measured, 680 + VIEWPORT_HEIGHT_EPSILON_PX * 0.4, 12),
-      measured,
-      "sub-epsilon viewport jitter must not allocate a new state object",
-    );
-
-    // Clearing anchor collapses spacer & frozenSpacerHeight cleanly while preserving viewport dimensions
-    const cleared = clearViewportAnchor(measured);
-    assert.equal(cleared.activeTurnId, null);
-    assert.equal(cleared.frozenSpacerHeight, null);
-    assert.equal(cleared.viewportHeight, 680);
-    assert.equal(computeViewportAnchorMetrics(cleared).bottomSpacerHeight, 0);
-    assert.equal(clearViewportAnchor(cleared), cleared, "idempotent clear preserves reference");
+    assert.equal(bad.showJumpToLatest, false);
   });
 
-  test("500-frame progressive streaming growth maintains strictly 0px user-prompt top drift and smoothly clamps at 0 on overflow", () => {
-    const viewportHeight = 680;
-    const baseBottomInsetPx = 12;
-    const availableHeight = viewportHeight - GOLDEN_TOP_BREATHING_PX - baseBottomInsetPx;
-    const initialUserBubbleHeight = 56;
+  test("send while already at bottom executes 0 scroll jump; send while reading older history glides smoothly back to offset 0", () => {
+    // A. Already at bottom -> 0 jump
+    let state = createChatScrollFlowState();
+    state = reduceChatScrollMetrics(state, { offsetY: 0, contentHeight: 2400, viewportHeight: 680 });
+    const atBottomSend = resolveSendScrollAction(state);
+    assert.equal(atBottomSend.shouldScrollToBottom, false, "already at bottom must NOT call scrollToOffset (0 jump)");
+    assert.equal(atBottomSend.animated, false);
+    assert.equal(atBottomSend.nextState.stickToBottom, true);
+    assert.equal(atBottomSend.nextState.showJumpToLatest, false);
 
-    let state = createChatViewportAnchorState({ viewportHeight, baseBottomInsetPx });
-    state = activateViewportAnchorForTurn(state, "turn-stream-500", initialUserBubbleHeight);
-    let prevMetrics = computeViewportAnchorMetrics(state);
-    assert.equal(prevMetrics.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
+    // B. Scrolled up reading older history -> show 「到最新」, then send smoothly returns animated:true
+    state = reduceChatScrollBeginDrag(state);
+    assert.equal(state.stickToBottom, false, "touch-down must immediately yield auto-follow");
+    assert.equal(state.dragging, true);
 
-    let fittingFrames = 0;
-    let overflowFrames = 0;
-    let currentHeight = initialUserBubbleHeight;
-    const stepDelta = 2.4;
+    state = reduceChatScrollMetrics(state, { offsetY: 420, contentHeight: 2400, viewportHeight: 680 });
+    state = reduceChatScrollEndDrag(state, { offsetY: 420, contentHeight: 2400, viewportHeight: 680 });
+    assert.equal(state.dragging, false);
+    assert.equal(state.stickToBottom, false);
+    assert.equal(state.showJumpToLatest, true, "scrolling up past threshold on overflowing list must show 到最新 capsule");
 
-    for (let frame = 1; frame <= 500; frame += 1) {
-      currentHeight += stepDelta;
-      state = updateActiveTurnHeight(state, currentHeight);
-      const metrics = computeViewportAnchorMetrics(state);
-
-      assert.ok(metrics.bottomSpacerHeight >= 0, `frame ${frame}: bottomSpacerHeight must never be negative`);
-      assert.ok(Number.isFinite(metrics.bottomSpacerHeight), `frame ${frame}: bottomSpacerHeight must be finite`);
-
-      if (currentHeight <= availableHeight) {
-        fittingFrames += 1;
-        assert.equal(metrics.turnOverflowsViewport, false);
-        assert.equal(
-          Math.abs(metrics.projectedUserBubbleTopY - GOLDEN_TOP_BREATHING_PX),
-          0,
-          `frame ${frame}: user bubble top drifted from ${GOLDEN_TOP_BREATHING_PX} to ${metrics.projectedUserBubbleTopY}`,
-        );
-        const spacerShrink = prevMetrics.bottomSpacerHeight - metrics.bottomSpacerHeight;
-        assert.ok(
-          Math.abs(spacerShrink - stepDelta) < 1e-9,
-          `frame ${frame}: expected spacer shrink ${stepDelta}, got ${spacerShrink}`,
-        );
-      } else {
-        overflowFrames += 1;
-        assert.equal(metrics.bottomSpacerHeight, 0, `frame ${frame}: overflow must clamp bottomSpacerHeight to 0`);
-        assert.equal(metrics.turnOverflowsViewport, true);
-        assert.ok(metrics.projectedUserBubbleTopY < GOLDEN_TOP_BREATHING_PX);
-      }
-      prevMetrics = metrics;
-    }
-
-    assert.ok(fittingFrames > 200, `expected >200 fitting streaming frames, got ${fittingFrames}`);
-    assert.ok(overflowFrames > 200, `expected >200 overflow streaming frames, got ${overflowFrames}`);
+    const awaySend = resolveSendScrollAction(state);
+    assert.equal(awaySend.shouldScrollToBottom, true, "sending while away from bottom must return to newest");
+    assert.equal(awaySend.animated, true, "returning to bottom on send must be gently animated");
+    assert.equal(awaySend.nextState.stickToBottom, true);
+    assert.equal(awaySend.nextState.showJumpToLatest, false);
   });
 
-  test("1-message short history and 200-message long history both anchor at exact golden top reading position", () => {
-    const viewportHeight = 660;
-    const rowGapPx = 12;
-
-    // Case A: Brand-new 1-message conversation (only the user bubble + thinking indicator)
-    const shortKeys = ["u-1"];
-    const shortHeights = new Map<string, number>();
-    assert.equal(recordBoundedItemHeight(shortHeights, "u-1", 58), true);
-    const shortTurnKeys = resolveChronologicalActiveTurnKeys(shortKeys, "u-1");
-    assert.deepEqual(shortTurnKeys, ["u-1"]);
-    const shortTurnHeight = computeMeasuredTurnHeight({
-      activeTurnKeys: shortTurnKeys,
-      heightsByKey: shortHeights,
-      rowGapPx,
-      trailingIndicatorHeight: 44,
+  test("drag yield never hijacks scroll across 100 streaming content growths, short threads never flicker 到最新, and JumpToLatest restores bottom", () => {
+    // Short thread (content fits viewport): rubber-band overscroll must NOT flicker 到最新
+    let shortState = createChatScrollFlowState();
+    shortState = reduceChatScrollBeginDrag(shortState);
+    shortState = reduceChatScrollMetrics(shortState, {
+      offsetY: MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX + 20,
+      contentHeight: 320,
+      viewportHeight: 680,
     });
-    assert.equal(shortTurnHeight, 102);
+    assert.equal(shortState.showJumpToLatest, false, "non-overflowing short conversation must not show 到最新 capsule");
 
-    const shortState = activateViewportAnchorForTurn(
-      createChatViewportAnchorState({ viewportHeight, baseBottomInsetPx: 12 }),
-      "u-1",
-      shortTurnHeight,
-    );
-    const shortMetrics = computeViewportAnchorMetrics(shortState);
-    assert.equal(shortMetrics.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-    assert.ok(shortMetrics.bottomSpacerHeight > 400);
+    // Overflowing thread: manual drag immediately yields and 100 streaming growths never hijack scroll
+    let longState = createChatScrollFlowState();
+    longState = reduceChatScrollMetrics(longState, { offsetY: 0, contentHeight: 3200, viewportHeight: 680 });
 
-    // Case B: 200-message long history (chronological AND inverted list resolution)
-    const longChronoKeys: string[] = [];
-    const longHeights = new Map<string, number>();
-    for (let i = 1; i <= 200; i += 1) {
-      const k = `hist-${i}`;
-      longChronoKeys.push(k);
-      recordBoundedItemHeight(longHeights, k, 64 + (i % 5) * 14);
-    }
-    assert.ok(
-      longHeights.size <= MAX_TRACKED_TURN_HEIGHT_ENTRIES,
-      `rolling height map must stay bounded at <= ${MAX_TRACKED_TURN_HEIGHT_ENTRIES}`,
-    );
-
-    longChronoKeys.push("u-201", "a-201");
-    recordBoundedItemHeight(longHeights, "u-201", 58);
-    recordBoundedItemHeight(longHeights, "a-201", 92);
-
-    const chronoTurn = resolveChronologicalActiveTurnKeys(longChronoKeys, "u-201");
-    assert.deepEqual(chronoTurn, ["u-201", "a-201"]);
-    const invertedKeys = [...longChronoKeys].reverse();
-    const invertedTurn = resolveInvertedActiveTurnKeys(invertedKeys, "u-201");
-    assert.deepEqual(invertedTurn, ["a-201", "u-201"]);
-
-    const longTurnHeight = computeMeasuredTurnHeight({
-      activeTurnKeys: chronoTurn,
-      heightsByKey: longHeights,
-      rowGapPx,
+    let dragStarted = false;
+    let momentumStarted = false;
+    let dragEnded = false;
+    const dragProps = createChatScrollDragProps<{ y: number }>({
+      onBeginDrag: () => {
+        dragStarted = true;
+        longState = reduceChatScrollBeginDrag(longState);
+      },
+      onMomentumBegin: () => {
+        momentumStarted = true;
+        longState = reduceChatMomentumBegin(longState);
+      },
+      onEndDrag: (ev) => {
+        dragEnded = true;
+        longState = reduceChatScrollEndDrag(longState, { offsetY: ev.y });
+      },
+      onMomentumEnd: (ev) => {
+        longState = reduceChatScrollEndDrag(longState, { offsetY: ev.y });
+      },
     });
-    assert.equal(longTurnHeight, 58 + 92 + rowGapPx);
 
-    const longState = activateViewportAnchorForTurn(
-      createChatViewportAnchorState({ viewportHeight, baseBottomInsetPx: 12 }),
-      "u-201",
-      longTurnHeight,
-    );
-    const longMetrics = computeViewportAnchorMetrics(longState);
-    assert.equal(longMetrics.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-    assert.equal(longMetrics.projectedUserBubbleTopY, shortMetrics.projectedUserBubbleTopY);
-  });
-
-  test("[P1-1] manual drag freezes bottomSpacerHeight (0px touch-start jump) while yielding auto-pin, and resets on next send or clear", () => {
-    // 1. Soft keyboard starts open (viewport=340px), then dismisses smoothly to 680px
-    let state = createChatViewportAnchorState({ viewportHeight: 340, baseBottomInsetPx: 12 });
-    state = activateViewportAnchorForTurn(state, "u-kb", 60);
-    assert.equal(computeViewportAnchorMetrics(state).projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-    assert.equal(computeViewportAnchorMetrics(state).bottomSpacerHeight, 340 - 60 - GOLDEN_TOP_BREATHING_PX - 12);
-
-    for (const nextVp of [410, 500, 610, 680]) {
-      state = updateViewportHeight(state, nextVp, 12);
-      const m = computeViewportAnchorMetrics(state);
-      assert.equal(m.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-      assert.equal(m.bottomSpacerHeight, nextVp - 60 - GOLDEN_TOP_BREATHING_PX - 12);
-    }
-
-    const preDragSpacer = computeViewportAnchorMetrics(state).bottomSpacerHeight;
-    assert.equal(preDragSpacer, 680 - 60 - GOLDEN_TOP_BREATHING_PX - 12);
-    assert.ok(preDragSpacer > 500, "expected substantial spacer before drag to verify 0px collapse");
-
-    // 2. Manual user drag via `createViewportDragReleaseProps` yields auto-pin AND freezes spacer (0px jump under finger!)
-    let released = false;
-    const dragProps = createViewportDragReleaseProps(() => {
-      released = true;
-      state = markUserScrolledAway(state);
-    });
-    assert.equal(typeof dragProps.onScrollBeginDrag, "function");
     dragProps.onScrollBeginDrag();
-    assert.equal(released, true);
-    assert.equal(state.userScrolledAway, true);
-    assert.equal(state.frozenSpacerHeight, preDragSpacer);
+    assert.equal(dragStarted, true);
+    assert.equal(longState.stickToBottom, false);
+    dragProps.onMomentumScrollBegin?.();
+    assert.equal(momentumStarted, true);
+    dragProps.onScrollEndDrag?.({ y: 540 });
+    assert.equal(dragEnded, true);
+    assert.equal(longState.dragging, false);
+    assert.equal(longState.stickToBottom, false);
+    assert.equal(longState.showJumpToLatest, true);
 
-    const afterDragMetrics = computeViewportAnchorMetrics(state);
-    assert.equal(afterDragMetrics.activeAnchorActive, false);
-    assert.equal(afterDragMetrics.shouldPinToAnchor, false);
-    assert.equal(
-      afterDragMetrics.bottomSpacerHeight,
-      preDragSpacer,
-      "markUserScrolledAway must freeze bottomSpacerHeight so the inverted list has 0px jump under the finger",
-    );
-
-    // 100 more streaming growth updates & viewport resizes MUST keep frozen spacer & NEVER hijack scroll back!
-    for (let i = 1; i <= 100; i += 1) {
-      state = updateActiveTurnHeight(state, 60 + i * 5);
-      state = updateViewportHeight(state, 680 + (i % 3) * 10);
-      const m = computeViewportAnchorMetrics(state);
-      assert.equal(state.userScrolledAway, true);
-      assert.equal(m.activeAnchorActive, false);
-      assert.equal(m.shouldPinToAnchor, false);
-      assert.equal(m.bottomSpacerHeight, preDragSpacer, "frozen spacer must remain completely stable while user reads history");
-    }
-
-    // Clearing thread collapses frozen spacer back to 0 cleanly
-    const clearedAfterDrag = clearViewportAnchor(state);
-    assert.equal(clearedAfterDrag.frozenSpacerHeight, null);
-    assert.equal(computeViewportAnchorMetrics(clearedAfterDrag).bottomSpacerHeight, 0);
-
-    // 3. 50 rapid consecutive sends unfreeze & immediately switch anchor to the latest turn
-    for (let k = 1; k <= 50; k += 1) {
-      const prevEpoch = state.sendEpoch;
-      state = activateViewportAnchorForTurn(state, `rapid-${k}`, 52 + (k % 4) * 8);
-      assert.equal(state.activeTurnId, `rapid-${k}`);
-      assert.equal(state.sendEpoch, prevEpoch + 1);
-      assert.equal(state.userScrolledAway, false);
-      assert.equal(state.frozenSpacerHeight, null);
-      const m = computeViewportAnchorMetrics(state);
-      assert.equal(m.activeAnchorActive, true);
-      assert.equal(m.projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
-    }
-  });
-
-  test("[P1-2] chat.tsx pending -> echoed -> post-drop canonical user row handoff keeps shrinking spacer to 0 across streaming", () => {
-    const viewportHeight = 720;
-    const baseBottomInsetPx = 82;
-    const baselineUserIds = new Set<string>(["ev-old-1", "ev-old-2"]);
-
-    let anchorState = createChatViewportAnchorState({ viewportHeight, baseBottomInsetPx });
-    anchorState = activateViewportAnchorForTurn(anchorState, "pending-send-1");
-    let capturedCanonicalId: string | null = null;
-
-    // Step 1: Optimistic pending row sits at inverted index 1 (index 0 is EndRow)
-    const rowsPending = [
-      { id: "\u0000end", type: "end" },
-      { id: "pending-send-1", type: "pending" },
-      { id: "ev-old-2", type: "user" },
-      { id: "ev-old-1", type: "user" },
-    ];
-    const r1 = resolveInvertedTurnAnchorRow({
-      rows: rowsPending,
-      startIndex: 1,
-      activeTurnId: anchorState.activeTurnId,
-      resolvedCanonicalId: capturedCanonicalId,
-      echoedCanonicalId: null,
-      baselineUserIds,
-    });
-    assert.equal(r1.index, 1);
-    anchorState = updateActiveTurnHeight(anchorState, 56);
-    const initialSpacer = computeViewportAnchorMetrics(anchorState).bottomSpacerHeight;
-    assert.equal(initialSpacer, viewportHeight - baseBottomInsetPx - GOLDEN_TOP_BREATHING_PX - 56);
-
-    // Step 2: Host echoes canonical user event via `sends.echoes` (row carries `id: pending-send-1, eventId: ev-new-3`)
-    const echoes = new Map<string, { id: string }>([["ev-new-3", { id: "pending-send-1" }]]);
-    const echoedCanonical = findEchoedCanonicalIdForPendingSend(echoes, anchorState.activeTurnId);
-    assert.equal(echoedCanonical, "ev-new-3");
-    const rowsEchoed = [
-      { id: "\u0000end", type: "end" },
-      { id: "a-new-3", type: "assistant" },
-      { id: "pending-send-1", type: "user", eventId: "ev-new-3" },
-      { id: "ev-old-2", type: "user" },
-    ];
-    const r2 = resolveInvertedTurnAnchorRow({
-      rows: rowsEchoed,
-      startIndex: 1,
-      activeTurnId: anchorState.activeTurnId,
-      resolvedCanonicalId: capturedCanonicalId,
-      echoedCanonicalId: echoedCanonical,
-      baselineUserIds,
-    });
-    assert.equal(r2.index, 2);
-    assert.equal(r2.canonicalId, "ev-new-3");
-    capturedCanonicalId = r2.canonicalId;
-
-    // Step 3: `sends.drop` deletes `pending-send-1` from `usePending` and `sends.echoes` becomes empty!
-    // Row reverts to `{ id: "ev-new-3", type: "user" }` with NO `eventId` and NO `pending-send-1`!
-    const rowsPostDrop = [
-      { id: "\u0000end", type: "end" },
-      { id: "a-new-3", type: "assistant" },
-      { id: "ev-new-3", type: "user" },
-      { id: "ev-old-2", type: "user" },
-    ];
-    for (let step = 1; step <= 20; step += 1) {
-      const rStep = resolveInvertedTurnAnchorRow({
-        rows: rowsPostDrop,
-        startIndex: 1,
-        activeTurnId: anchorState.activeTurnId,
-        resolvedCanonicalId: capturedCanonicalId,
-        echoedCanonicalId: null,
-        baselineUserIds,
+    for (let chunk = 1; chunk <= 100; chunk += 1) {
+      longState = reduceChatScrollMetrics(longState, {
+        offsetY: longState.scrollOffsetY,
+        contentHeight: 3200 + chunk * 28,
       });
-      assert.equal(rStep.index, 2, `step ${step}: must remain locked onto canonical user row ev-new-3 after pending drop`);
-      // Assistant reply grows 40px per step until full viewport exceeded
-      anchorState = updateActiveTurnHeight(anchorState, 56 + 12 + step * 40);
+      assert.equal(longState.stickToBottom, false, `chunk ${chunk}: streaming must NEVER hijack stickToBottom`);
+      assert.equal(shouldAutoFollowOnContentGrowth(longState), false, `chunk ${chunk}: must NEVER auto-scroll away from user`);
+      assert.equal(longState.showJumpToLatest, true, `chunk ${chunk}: 到最新 capsule must remain available`);
     }
-    const finalMetrics = computeViewportAnchorMetrics(anchorState);
-    assert.equal(finalMetrics.bottomSpacerHeight, 0, "spacer must smoothly contract all the way to 0 after echo handoff");
-    assert.equal(finalMetrics.turnOverflowsViewport, true);
 
-    // Step 4: Fast-replace scenario where `pending` disappears & `echoes` is empty BEFORE any tick saw `eventId`:
-    // Deterministic `baselineUserIds` watermark resolves the new canonical user row cleanly!
-    const fastBaseline = new Set<string>(["ev-old-1", "ev-old-2", "ev-new-3"]);
-    const rowsFastReplaced = [
-      { id: "\u0000end", type: "end" },
-      { id: "a-fast-4", type: "assistant" },
-      { id: "ev-fast-4", type: "user" },
-      { id: "ev-new-3", type: "user" },
-      { id: "ev-old-2", type: "user" },
-    ];
-    const rFast = resolveInvertedTurnAnchorRow({
-      rows: rowsFastReplaced,
-      startIndex: 1,
-      activeTurnId: "pending-send-2",
-      resolvedCanonicalId: null,
-      echoedCanonicalId: null,
-      baselineUserIds: fastBaseline,
-    });
-    assert.equal(rFast.index, 2);
-    assert.equal(rFast.canonicalId, "ev-fast-4");
+    // One-tap 「到最新」 capsule cleanly restores bottom auto-follow
+    const jump = resolveJumpToLatestAction(longState);
+    assert.equal(jump.offset, 0);
+    assert.equal(jump.animated, true);
+    assert.equal(jump.nextState.stickToBottom, true);
+    assert.equal(jump.nextState.dragging, false);
+    assert.equal(jump.nextState.showJumpToLatest, false);
 
-    // Step 5: Failed send dropped with NO new canonical user row must return -1 (never false-match baseline rows!)
-    const rFailed = resolveInvertedTurnAnchorRow({
-      rows: [
-        { id: "\u0000end", type: "end" },
-        { id: "ev-new-3", type: "user" },
-        { id: "ev-old-2", type: "user" },
-      ],
-      startIndex: 1,
-      activeTurnId: "pending-failed-99",
-      resolvedCanonicalId: null,
-      echoedCanonicalId: null,
-      baselineUserIds: fastBaseline,
-    });
-    assert.equal(rFailed.index, -1);
+    // Slight sub-threshold displacement while stuck to bottom settles cleanly on growth
+    const displaced = reduceChatScrollMetrics(jump.nextState, { offsetY: 18, contentHeight: 6100, viewportHeight: 680 });
+    assert.equal(displaced.stickToBottom, true);
+    assert.equal(displaced.scrollingToBottom, false);
+    assert.equal(shouldAutoFollowOnContentGrowth(displaced), true);
   });
 
-  test("[P2-1] Thinking -> Bubble first-frame handoff preserves thinkingHeight floor (0px upward spacer bounce)", () => {
-    const viewportHeight = 660;
-    const baseBottomInsetPx = 12;
-    const rowGapPx = 12;
-    const heights = new Map<string, number>([["u-1", 56]]);
-    const thinkingHeight = 44;
+  test("[P1-1 & P2-2] animated glide back to bottom (710 -> 400 -> 120 -> 0) never flickers 到最新 or teleports on content growth, and hidden layout (height=0) never poisons state", () => {
+    // 1. Scrolled up at 800px on overflowing conversation
+    let state = createChatScrollFlowState();
+    state = reduceChatScrollBeginDrag(state);
+    state = reduceChatScrollMetrics(state, { offsetY: 800, contentHeight: 3600, viewportHeight: 680 });
+    state = reduceChatScrollEndDrag(state, { offsetY: 800, contentHeight: 3600, viewportHeight: 680 });
+    assert.equal(state.showJumpToLatest, true);
+    assert.equal(state.scrollingToBottom, false);
 
-    // Frame N: standalone Thinking indicator visible (`activeTurnKeys = ["u-1"]`)
-    const turnHeightFrameN = computeMeasuredTurnHeight({
-      activeTurnKeys: ["u-1"],
-      heightsByKey: heights,
-      rowGapPx,
-      trailingIndicatorHeight: thinkingHeight,
-      pendingTransitionFloorHeight: thinkingHeight,
-    });
-    assert.equal(turnHeightFrameN, 100);
-    let state = activateViewportAnchorForTurn(
-      createChatViewportAnchorState({ viewportHeight, baseBottomInsetPx }),
-      "u-1",
-      turnHeightFrameN,
-    );
-    const spacerFrameN = computeViewportAnchorMetrics(state).bottomSpacerHeight;
-    assert.equal(spacerFrameN, 660 - 100 - GOLDEN_TOP_BREATHING_PX - 12);
+    // 2. Tap 「到最新」 -> launches smooth animated glide
+    const jump = resolveJumpToLatestAction(state);
+    state = jump.nextState;
+    assert.equal(jump.offset, 0);
+    assert.equal(jump.animated, true);
+    assert.equal(state.scrollingToBottom, true);
+    assert.equal(state.showJumpToLatest, false);
 
-    // Frame N+1: assistant bubble "a-1" mounts (`showStandaloneThinking -> false`),
-    // `a-1` has NOT fired `onLayout` yet -> transition floor preserves exact 100px -> 0px upward bounce!
-    const turnHeightFrameN1 = computeMeasuredTurnHeight({
-      activeTurnKeys: ["u-1", "a-1"],
-      heightsByKey: heights,
-      rowGapPx,
-      trailingIndicatorHeight: 0,
-      pendingTransitionFloorHeight: thinkingHeight,
-    });
-    assert.equal(turnHeightFrameN1, 100, "first-frame Thinking -> Bubble handoff must not drop below thinkingHeight");
-    state = updateActiveTurnHeight(state, turnHeightFrameN1);
-    const spacerFrameN1 = computeViewportAnchorMetrics(state).bottomSpacerHeight;
-    assert.equal(spacerFrameN1, spacerFrameN, "bottomSpacerHeight must have 0px upward rebound on Thinking -> Bubble frame");
+    // 3. Intermediate scroll frames (710 -> 400 -> 120) interleaved with streaming content growth
+    for (const [idx, midOffset] of [710, 400, 120].entries()) {
+      state = reduceChatScrollMetrics(state, { offsetY: midOffset, contentHeight: 3600 + (idx + 1) * 44, viewportHeight: 680 });
+      assert.equal(state.scrollingToBottom, true, `offset ${midOffset}: glide must remain active`);
+      assert.equal(state.showJumpToLatest, false, `offset ${midOffset}: 到最新 capsule must NOT flicker mid-glide`);
+      assert.equal(
+        shouldAutoFollowOnContentGrowth(state),
+        false,
+        `offset ${midOffset}: onContentSizeChange must NOT abort animated glide with animated:false teleport`,
+      );
+    }
 
-    // Frame N+2: "a-1" reports real onLayout height (52px) -> spacer contracts smoothly downward (never rebounds up)
-    recordBoundedItemHeight(heights, "a-1", 52);
-    const turnHeightFrameN2 = computeMeasuredTurnHeight({
-      activeTurnKeys: ["u-1", "a-1"],
-      heightsByKey: heights,
-      rowGapPx,
-      trailingIndicatorHeight: 0,
-      pendingTransitionFloorHeight: thinkingHeight,
-    });
-    assert.equal(turnHeightFrameN2, 56 + 12 + 52);
-    state = updateActiveTurnHeight(state, turnHeightFrameN2);
-    const spacerFrameN2 = computeViewportAnchorMetrics(state).bottomSpacerHeight;
-    assert.ok(spacerFrameN2 < spacerFrameN1, "spacer must contract monotonically once bubble measures");
-    assert.equal(computeViewportAnchorMetrics(state).projectedUserBubbleTopY, GOLDEN_TOP_BREATHING_PX);
+    // 4. Arrival within bottom threshold clears scrollingToBottom cleanly
+    state = reduceChatScrollMetrics(state, { offsetY: 0, contentHeight: 3780, viewportHeight: 680 });
+    assert.equal(state.scrollingToBottom, false);
+    assert.equal(state.stickToBottom, true);
+    assert.equal(state.showJumpToLatest, false);
+
+    // 5. Same invariant when sending while scrolled away at 760px, plus user touch-cancel mid-glide
+    state = reduceChatScrollBeginDrag(state);
+    state = reduceChatScrollMetrics(state, { offsetY: 760, contentHeight: 3780, viewportHeight: 680 });
+    state = reduceChatScrollEndDrag(state, { offsetY: 760, contentHeight: 3780, viewportHeight: 680 });
+    const awaySend = resolveSendScrollAction(state);
+    assert.equal(awaySend.shouldScrollToBottom, true);
+    assert.equal(awaySend.animated, true);
+    state = awaySend.nextState;
+    assert.equal(state.scrollingToBottom, true);
+    state = reduceChatScrollMetrics(state, { offsetY: 520, contentHeight: 3820, viewportHeight: 680 });
+    assert.equal(state.showJumpToLatest, false);
+    assert.equal(shouldAutoFollowOnContentGrowth(state), false);
+
+    // Mid-glide user drag immediately cancels glide and restores drag ownership
+    state = reduceChatScrollBeginDrag(state);
+    assert.equal(state.scrollingToBottom, false);
+    assert.equal(state.dragging, true);
+    assert.equal(state.stickToBottom, false);
+
+    // 6. [P2-2] Tab hide (`chatVisible=false`) clears stranded dragging flag; `display:none` layout (`height=0`) preserves viewportHeight
+    let hiddenShort = createChatScrollFlowState();
+    hiddenShort = reduceChatScrollMetrics(hiddenShort, { offsetY: 0, contentHeight: 320, viewportHeight: 680 });
+    hiddenShort = reduceChatScrollBeginDrag(hiddenShort);
+    assert.equal(hiddenShort.dragging, true);
+    hiddenShort = reduceChatScrollMetrics(hiddenShort, { offsetY: 88, contentHeight: 320, viewportHeight: 0 });
+    assert.equal(hiddenShort.viewportHeight, 680, "non-positive hidden layout height must NOT overwrite positive viewportHeight");
+    assert.equal(hiddenShort.showJumpToLatest, false, "short thread must still hide 到最新 after ignored height=0 layout");
+    hiddenShort = reduceChatVisibilityHidden(hiddenShort);
+    assert.equal(hiddenShort.dragging, false, "tab blur must clear stranded dragging flag");
+    assert.equal(hiddenShort.scrollingToBottom, false);
+
+    // 7. shouldAutoFollowOnContentGrowth NEVER fires beyond MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX
+    const farStuck = {
+      ...createChatScrollFlowState(),
+      stickToBottom: true,
+      dragging: false,
+      scrollingToBottom: false,
+      scrollOffsetY: MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX + 1,
+    };
+    assert.equal(shouldAutoFollowOnContentGrowth(farStuck), false, "must never hard-teleport across large offset");
   });
 
-  test("seeded 200-trial property-based fuzzing validates universal viewport anchor & frozen-spacer invariants", () => {
-    const rand = makeSeededPrng(0x20260346);
+  test("seeded 200-trial PBT enforces universal drag-yield, jump-capsule, and send-scroll invariants", () => {
+    const rand = makeSeededPrng(0x20260846);
     for (let trial = 0; trial < 200; trial += 1) {
-      const vp = Math.round(240 + rand() * 960);
-      const top = Math.round(rand() * 48);
-      const inset = Math.round(rand() * 120);
-      const turnH = Math.round(1 + rand() * 1600);
-      const scrolledAway = rand() < 0.25;
+      let state = createChatScrollFlowState();
+      const vpH = Math.round(420 + rand() * 520);
+      const overflow = rand() > 0.25;
+      const contentH = overflow
+        ? vpH + MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX + Math.round(40 + rand() * 4000)
+        : Math.max(80, vpH - Math.round(rand() * 200));
+      const offsetY = Math.round(rand() * 1400);
 
-      let s = createChatViewportAnchorState({
-        viewportHeight: vp,
-        topBreathingPx: top,
-        baseBottomInsetPx: inset,
-      });
-      s = activateViewportAnchorForTurn(s, `pbt-${trial}`, turnH);
-      const preDragSpacer = computeViewportAnchorMetrics(s).bottomSpacerHeight;
-      if (scrolledAway) s = markUserScrolledAway(s);
+      state = reduceChatScrollBeginDrag(state);
+      assert.equal(state.stickToBottom, false);
+      state = reduceChatScrollMetrics(state, { offsetY, contentHeight: contentH, viewportHeight: vpH });
+      state = reduceChatScrollEndDrag(state, { offsetY, contentHeight: contentH, viewportHeight: vpH });
 
-      const m = computeViewportAnchorMetrics(s);
-      assert.ok(m.bottomSpacerHeight >= 0 && Number.isFinite(m.bottomSpacerHeight));
+      const expectedAtBottom = offsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+      assert.equal(state.stickToBottom, expectedAtBottom);
+      assert.equal(state.dragging, false);
+      const expectedShowJump =
+        !expectedAtBottom &&
+        overflow &&
+        offsetY >= MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX;
+      assert.equal(state.showJumpToLatest, expectedShowJump);
 
-      if (scrolledAway) {
-        assert.equal(m.activeAnchorActive, false);
-        assert.equal(m.shouldPinToAnchor, false);
-        assert.equal(m.bottomSpacerHeight, preDragSpacer, "frozen spacer must match exact pre-drag height");
-        assert.equal(computeViewportAnchorMetrics(clearViewportAnchor(s)).bottomSpacerHeight, 0);
+      if (!expectedAtBottom) {
+        assert.equal(shouldAutoFollowOnContentGrowth(state), false);
+      }
+
+      const sendAction = resolveSendScrollAction(state);
+      assert.equal(sendAction.shouldScrollToBottom, !expectedAtBottom);
+      assert.equal(sendAction.animated, !expectedAtBottom);
+      assert.equal(sendAction.nextState.stickToBottom, true);
+      assert.equal(sendAction.nextState.showJumpToLatest, false);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Compact Tool Row Hygiene: Zero Raw `· 参数: {"...` JSON Noise (`IMG_0377`)
+// ---------------------------------------------------------------------------
+
+describe("P0 Mobile Tool Trace Hygiene: zero raw JSON parameters on compact rows, full details preserved on expand", () => {
+  test("strips raw Relay `参数: {...}` JSON and noisy URL dumps on compact rows while preserving fullText for tap-to-expand", () => {
+    assert.ok(MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS >= 32 && MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS <= 64);
+
+    // Exact IMG_0377.jpg Relay tool trace steps
+    const img0377Steps: MobileTraceStepInput[] = [
+      {
+        id: "t1",
+        title: "搜索了「site:linux.do/c/news/34 」",
+        kind: "search",
+        status: "done",
+        detail:
+          '参数: {"query":"site:linux.do/c/news/34","limit":10}\n结果: 搜索源：tavily | 关键词：site:linux.do/c/news/34 1. Linux.do 前沿快讯 URL: https://linux.do/t/topic/1',
+      },
+      {
+        id: "t2",
+        title: '搜索了「site:linux.do "前沿快讯" ("D」',
+        kind: "search",
+        status: "done",
+        detail: '参数: {"query":"site:linux.do \\"前沿快讯\\" (\\"D\\")"}',
+      },
+      {
+        id: "t3",
+        title: "查阅了公开网页",
+        kind: "browser",
+        status: "done",
+        detail: '参数: {"url":"https://linux.do/t/topic/99"}\n结果: URL: https://linux.do/t/topic/99 HTTP 200 --- 页面正文',
+      },
+      {
+        id: "t4",
+        title: "添加日历提醒",
+        kind: "schedule",
+        status: "done",
+        detail: '参数: {"title":"明早10点发版","time":"10:00"}\n结果: 已添加日历提醒',
+      },
+      {
+        id: "t5",
+        title: "联网搜索 · 最新发布",
+        kind: "search",
+        status: "done",
+        detail: "找到 3 条结果",
+      },
+      {
+        id: "t6",
+        title: '搜索了「linux.do 前沿快讯」 · 参数: {"query":"linux.do 前沿快讯"}',
+        kind: "search",
+        status: "done",
+        detail: '结果: {"ok":true,"hits":[{"title":"a"}]}',
+      },
+    ];
+
+    const timeline = buildMobileInterleavedTraceTimeline({
+      steps: [],
+      traceSteps: img0377Steps,
+      isTurnActive: true,
+    });
+
+    assert.equal(timeline.entries.length, 6);
+
+    // Check EVERY compact row for ZERO raw parameter/JSON leakage while preserving full expandable detail
+    for (const entry of timeline.entries) {
+      const compactLine = entry.preview ? `${entry.title} · ${entry.preview}` : entry.title;
+      assert.equal(compactLine.includes("参数:"), false, `compact line must NOT leak 参数:: ${compactLine}`);
+      assert.equal(compactLine.includes('{"'), false, `compact line must NOT leak raw JSON: ${compactLine}`);
+      assert.equal(compactLine.includes('"query"'), false, `compact line must NOT leak JSON keys: ${compactLine}`);
+      assert.equal(entry.expandable, true, `entry ${entry.id} must remain expandable for full parameter/result inspection`);
+      assert.ok(entry.fullText.length > 0, `entry ${entry.id} must preserve fullText`);
+    }
+
+    // Specific expected outputs
+    assert.equal(timeline.entries[0]?.title, "搜索了「site:linux.do/c/news/34」", "must trim stray space before 」");
+    assert.equal(timeline.entries[0]?.preview, "", "noisy tavily/URL search dump must stay inside expandable fullText");
+    assert.ok(timeline.entries[0]?.fullText.includes('参数: {"query":"site:linux.do/c/news/34"'), "fullText keeps raw args");
+
+    assert.equal(timeline.entries[1]?.preview, "");
+    assert.equal(timeline.entries[2]?.preview, "");
+    assert.equal(timeline.entries[3]?.preview, "已添加日历提醒", "clean concise result prose still surfaces cleanly");
+    assert.equal(timeline.entries[4]?.preview, "找到 3 条结果", "clean direct summary detail preserved");
+    assert.equal(timeline.entries[5]?.title, "搜索了「linux.do 前沿快讯」", "inline · 参数: suffix stripped from title");
+    assert.equal(timeline.entries[5]?.preview, "", "JSON object inside 结果: suppressed from compact row");
+
+    // Direct helper edge cases
+    assert.equal(formatMobileToolCompactPreview('{"a":1,"b":2}'), "");
+    assert.equal(formatMobileToolCompactPreview('[{"id":1}]'), "");
+    assert.equal(formatMobileToolCompactPreview("出错：请求超时"), "出错：请求超时");
+    assert.equal(sanitizeMobileToolCompactTitle("搜索了「推特新闻」"), "搜索了「推特新闻」");
+
+    // [P1-3] Multiline pretty-printed JSON with Chinese keys, array items, closing braces, and truncated blocks
+    const multilinePrettyParamsOnly = [
+      "参数: {",
+      '  "cmd": "pnpm test",',
+      '  "查询": "测试",',
+      '  "tags": [',
+      '    "v1",',
+      '    "v2"',
+      "  ]",
+      "}",
+    ].join("\n");
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyParamsOnly, "运行命令"), "");
+
+    const multilinePrettyParamsWithHumanResult = `${multilinePrettyParamsOnly}\n结果: 已更新 3 条记录`;
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyParamsWithHumanResult, "运行命令"), "已更新 3 条记录");
+
+    const multilinePrettyJsonResult = [
+      "结果: {",
+      '  "状态": "成功",',
+      '  "版本": [',
+      '    "v1"',
+      "  ]",
+      "}",
+    ].join("\n");
+    assert.equal(formatMobileToolCompactPreview(multilinePrettyJsonResult, "查询接口"), "");
+
+    // Orphan JSON lines (e.g. clipped middle/tail fragments) must also be rejected
+    assert.equal(formatMobileToolCompactPreview("}"), "");
+    assert.equal(formatMobileToolCompactPreview("],"), "");
+    assert.equal(formatMobileToolCompactPreview('"查询": "测试",'), "");
+    assert.equal(formatMobileToolCompactPreview('"v1"'), "");
+    assert.equal(formatMobileToolCompactPreview("42,"), "");
+
+    // Truncated multiline params followed by explicit `结果:` still surfaces clean human result
+    const truncatedParamsThenResult = '参数: {\n  "查询": "超长截断内容…\n结果: 校验全部通过';
+    assert.equal(formatMobileToolCompactPreview(truncatedParamsThenResult, "运行检查"), "校验全部通过");
+
+    // [P2-1] Space-separated `参数:` and array payloads in tool titles leave zero trailing `参数:` or `[`
+    assert.equal(sanitizeMobileToolCompactTitle('搜索了「新闻」 参数: {"query":"x"}'), "搜索了「新闻」");
+    assert.equal(sanitizeMobileToolCompactTitle('调用接口 [{"id":1}]'), "调用接口");
+    assert.equal(sanitizeMobileToolCompactTitle('执行查询 {"查询":"测试"}'), "执行查询");
+  });
+
+  test("[P1-2] resolveMobileExecLivePresentation guarantees <= 1 live thinking row and <= 1 spinner across all 6 live/settled states", () => {
+    // 1. 4 done tools + 1 running thinking (open): elapsed goes inline on running thinking row, footer hidden (1 spinner total!)
+    const runningThinkingOpen = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: true,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(runningThinkingOpen, {
+      inlineElapsedOnRunningThinking: true,
+      showFooter: false,
+      footerUsesSpinner: false,
+    });
+
+    // 2. 4 done tools + 1 running thinking (user collapsed): footer shows single spinner + elapsed
+    const runningThinkingCollapsed = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: false,
+      settledCollapsed: false,
+      hasRunningThinking: true,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(runningThinkingCollapsed, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: true,
+    });
+
+    // 3. Running tool (open): tool row owns the single spinner, footer uses static wrench-outline (0 dual spinners!)
+    const runningToolOpen = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: false,
+      hasRunningTool: true,
+    });
+    assert.deepEqual(runningToolOpen, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: false,
+    });
+
+    // 4. Inter-step planning gap (no running tool, no running thinking): footer shows single spinner + unified status/elapsed
+    const interStepGap = resolveMobileExecLivePresentation({
+      isLive: true,
+      open: true,
+      settledCollapsed: false,
+      hasRunningThinking: false,
+      hasRunningTool: false,
+    });
+    assert.deepEqual(interStepGap, {
+      inlineElapsedOnRunningThinking: false,
+      showFooter: true,
+      footerUsesSpinner: true,
+    });
+
+    // 5. Settled expanded & collapsed: 0 spinners
+    assert.deepEqual(
+      resolveMobileExecLivePresentation({
+        isLive: false,
+        open: true,
+        settledCollapsed: false,
+        hasRunningThinking: false,
+        hasRunningTool: false,
+      }),
+      { inlineElapsedOnRunningThinking: false, showFooter: true, footerUsesSpinner: false },
+    );
+    assert.deepEqual(
+      resolveMobileExecLivePresentation({
+        isLive: false,
+        open: false,
+        settledCollapsed: true,
+        hasRunningThinking: false,
+        hasRunningTool: false,
+      }),
+      { inlineElapsedOnRunningThinking: false, showFooter: false, footerUsesSpinner: false },
+    );
+  });
+
+  test("seeded 100-trial PBT guarantees zero raw JSON/params leak on compact tool rows across adversarial payloads", () => {
+    const rand = makeSeededPrng(0x20260377);
+    const paramPrefixes = ["参数:", "参数：", "入参:", "params:", "args:", "input:"];
+    const noisyPayloads = [
+      '{"query":"site:example.com","limit":10}',
+      '{"url":"https://pocket.example.com/a","selector":".btn"}',
+      '[{"id":"x","ok":true}]',
+      '{"nested":{"deep":[1,2,3]}}',
+    ];
+    for (let i = 0; i < 100; i += 1) {
+      const prefix = paramPrefixes[Math.floor(rand() * paramPrefixes.length)]!;
+      const payload = noisyPayloads[Math.floor(rand() * noisyPayloads.length)]!;
+      const cleanResult = rand() > 0.5 ? "结果: 已完成检查" : `结果: ${payload}`;
+      const detail = `${prefix} ${payload}\n${cleanResult}`;
+      const preview = formatMobileToolCompactPreview(detail, "执行检查");
+      assert.equal(preview.includes("参数:"), false);
+      assert.equal(preview.includes('{"'), false);
+      assert.equal(preview.includes('[{"'), false);
+      if (cleanResult.includes("已完成检查")) {
+        assert.equal(preview, "已完成检查");
       } else {
-        assert.equal(m.activeAnchorActive, true);
-        assert.equal(m.shouldPinToAnchor, true);
-        const avail = Math.max(0, vp - top - inset);
-        if (turnH <= avail) {
-          assert.equal(m.turnOverflowsViewport, false);
-          assert.equal(m.bottomSpacerHeight, avail - turnH);
-          assert.equal(m.projectedUserBubbleTopY, vp - inset - m.bottomSpacerHeight - turnH);
-          if (vp >= top + inset) {
-            assert.equal(m.projectedUserBubbleTopY, top);
-          }
-        } else {
-          assert.equal(m.turnOverflowsViewport, true);
-          assert.equal(m.bottomSpacerHeight, 0);
-        }
+        assert.equal(preview, "");
       }
     }
   });
 });
 
 // ---------------------------------------------------------------------------
-// 2. Source Wiring & Protected-Constraint Contract Verification
+// 3. Real RN FlatList/FlashList Props, Unified Footer & Protected-Contract Audit
 // ---------------------------------------------------------------------------
 
-describe("P0 Mobile Golden Reading Viewport: source wiring across index.tsx, chat.tsx, and detail.tsx", () => {
-  test("(tabs)/index.tsx blurs input on send (dismissing soft keyboard), wires chatViewportAnchor + transition floor, and preserves protected contracts", () => {
-    const indexSrc = readMobileFile("src/app/(tabs)/index.tsx");
+describe("P0 Mobile Natural ChatUI Flow: real RN FlatList/FlashList wiring across index.tsx, chat.tsx, and detail.tsx", () => {
+  test("(tabs)/index.tsx removes 500px bottom spacer, disables MVCP conflict, wires drag-yield + 到最新 + blur() + clean tool rows + single-line live footer", () => {
+    const indexRaw = readMobileFile("src/app/(tabs)/index.tsx");
+    const indexSrc = stripComments(indexRaw);
 
-    // Wires chatViewportAnchor state machine & real onLayout measurements
-    assert.match(indexSrc, /from "\.\.\/\.\.\/lib\/chatViewportAnchor"/);
-    assert.match(indexSrc, /createChatViewportAnchorState\(/);
-    assert.match(indexSrc, /activateViewportAnchorForTurn\(/);
-    assert.match(indexSrc, /computeViewportAnchorMetrics\(/);
-    assert.match(indexSrc, /computeMeasuredTurnHeight\(/);
-    assert.match(indexSrc, /pendingTransitionFloorHeight:\s*thinkingHeightRef\.current/);
-    assert.match(indexSrc, /updateViewportHeight\(/);
-    assert.match(indexSrc, /updateActiveTurnHeight\(/);
-    assert.match(indexSrc, /markUserScrolledAway\(/);
-    assert.match(indexSrc, /createViewportDragReleaseProps\(/);
-    assert.match(indexSrc, /\{\.\.\.viewportDragProps\}/);
-    assert.match(indexSrc, /onLayout=\{handleListLayout\}/);
-    assert.match(indexSrc, /<AssistantMeasuredRow\b/);
+    // 1. ZERO 500px dynamic bottom spacer / golden top-anchor code left anywhere
+    assert.equal(indexSrc.includes("bottomSpacerHeight"), false, "index.tsx must completely remove dynamic bottomSpacerHeight");
+    assert.equal(indexSrc.includes("anchorSpacerHeight"), false, "index.tsx must have ZERO anchorSpacerHeight");
+    assert.equal(indexSrc.includes("AssistantMeasuredRow"), false, "index.tsx must remove per-row spacer height wrapper");
+    assert.equal(indexSrc.includes("createChatViewportAnchorState"), false, "index.tsx must remove old top-anchor state machine");
+    assert.equal(indexSrc.includes("computeViewportAnchorMetrics"), false, "index.tsx must remove old top-anchor spacer calculator");
 
-    // Composer.handlePressSend removes forced re-focus and blurs input to smoothly dismiss keyboard
+    // 2. Native MVCP disabled (`undefined`) so inverted FlatList NEVER fights scrollToOffset(0), while preserving 0330 prop syntax
+    assert.match(
+      indexSrc,
+      /const ASSISTANT_MAINTAIN_VISIBLE_POS[^=]*=\s*undefined;/,
+      "ASSISTANT_MAINTAIN_VISIBLE_POS must be explicitly undefined to disable conflicting native MVCP",
+    );
+    const chatBodyStart = indexSrc.indexOf("const AssistantChatBody = memo(");
+    const chatBodyEnd = indexSrc.indexOf("const AssistantComposerSlot = memo(");
+    assert.ok(chatBodyStart > 0 && chatBodyEnd > chatBodyStart);
+    const chatBody = indexSrc.slice(chatBodyStart, chatBodyEnd);
+
+    assert.match(chatBody, /maintainVisibleContentPosition=\{ASSISTANT_MAINTAIN_VISIBLE_POS\}/);
+    assert.match(chatBody, /inverted/);
+    assert.match(chatBody, /paddingVertical:\s*space\.md/);
+    assert.match(chatBody, /createChatScrollFlowState\(/);
+    assert.match(chatBody, /reduceChatScrollBeginDrag\(/);
+    assert.match(chatBody, /reduceChatScrollMetrics\(/);
+    assert.match(chatBody, /reduceChatScrollEndDrag\(/);
+    assert.match(chatBody, /reduceChatVisibilityHidden\(/);
+    assert.match(chatBody, /if \(!\(nextHeight > 0\)\) return;/);
+    assert.match(chatBody, /resolveSendScrollAction\(/);
+    assert.match(chatBody, /resolveJumpToLatestAction\(/);
+    assert.match(chatBody, /shouldAutoFollowOnContentGrowth\(/);
+    assert.match(chatBody, /createChatScrollDragProps</);
+    assert.match(chatBody, /\{\.\.\.scrollDragProps\}/);
+    assert.match(chatBody, /accessibilityLabel="到最新"/);
+    assert.match(chatBody, /showStandaloneThinking \? <Thinking label=\{busyLabel\} name=\{companionName\} \/> : undefined/);
+    assert.equal(chatBody.includes("spacerHeight"), false, "ListHeaderComponent must contain ZERO empty spacer View");
+
+    // Protected 0330 constraint: zero literal onScrollBeginDrag/onScrollEndDrag in index.tsx
+    assert.equal(indexSrc.includes("onScrollBeginDrag"), false);
+    assert.equal(indexSrc.includes("onScrollEndDrag"), false);
+
+    // 3. Composer keeps send-blur keyboard dismissal & protected focus test compatibility
     const compStart = indexSrc.indexOf("function Composer(");
     assert.ok(compStart > 0);
     const compBody = indexSrc.slice(compStart);
     assert.match(compBody, /inputRef\.current\?\.blur\?\.\(\)/);
-    assert.equal(
-      compBody.includes("inputRef.current?.focus?.()"),
-      false,
-      "Assistant Composer must NOT force-refocus TextInput after send (keeps keyboard blocking reading viewport)",
-    );
-    assert.equal(compBody.includes("Keyboard.dismiss"), false, "Must keep protected test compatibility (use blur(), not Keyboard.dismiss)");
+    assert.equal(compBody.includes("inputRef.current?.focus?.()"), false);
+    assert.equal(compBody.includes("Keyboard.dismiss"), false);
     assert.match(compBody, /blurOnSubmit=\{false\}/);
+
+    // 4. [Red Line 3a & 3b] AssistantExecChain strips raw JSON on compact rows AND merges stacked double thinking rows into one single live footer
+    const execStart = indexSrc.indexOf("const AssistantExecChain = memo(");
+    const execEnd = indexSrc.indexOf("const AssistantLiveElapsed = memo(");
+    assert.ok(execStart > 0 && execEnd > execStart);
+    const execBody = indexSrc.slice(execStart, execEnd);
+    assert.match(execBody, /formatMobileToolCompactPreview\(entry\.preview,\s*entry\.title\)/);
+    assert.match(execBody, /resolveMobileExecLivePresentation\(/);
+    assert.match(execBody, /isRunningThinking && livePresentation\.inlineElapsedOnRunningThinking/);
+    assert.match(execBody, /livePresentation\.showFooter/);
+    assert.match(execBody, /livePresentation\.footerUsesSpinner/);
+    assert.match(execBody, /isExpanded && entry\.fullText/);
+    assert.equal(
+      execBody.includes("思考中… · {planningLabel}"),
+      false,
+      "AssistantExecChain must NOT render a stacked duplicate `思考中… · {planningLabel}` row above AssistantLiveElapsed",
+    );
+    assert.match(execBody, /<AssistantLiveElapsed\b/);
+    assert.match(execBody, /深度推演中，用时 /);
+    assert.match(execBody, /调用工具中，用时 /);
   });
 
-  test("components/chat.tsx aligns SessionChatView with chatViewportAnchor, echo/baseline handoff, and drag release, while detail.tsx remains intact", () => {
-    const chatSrc = readMobileFile("src/components/chat.tsx");
-    assert.match(chatSrc, /from "\.\.\/lib\/chatViewportAnchor"/);
-    assert.match(chatSrc, /createChatViewportAnchorState\(/);
-    assert.match(chatSrc, /activateViewportAnchorForTurn\(/);
-    assert.match(chatSrc, /computeViewportAnchorMetrics\(/);
-    assert.match(chatSrc, /findEchoedCanonicalIdForPendingSend\(/);
-    assert.match(chatSrc, /resolveInvertedTurnAnchorRow\(/);
-    assert.match(chatSrc, /activeTurnBaselineUserIdsRef/);
-    assert.match(chatSrc, /updateViewportHeight\(/);
-    assert.match(chatSrc, /updateActiveTurnHeight\(/);
-    assert.match(chatSrc, /markUserScrolledAway\(/);
-    assert.match(chatSrc, /clearViewportAnchor\(/);
-    assert.match(chatSrc, /anchorSpacerHeight:\s*viewportAnchorMetrics\.bottomSpacerHeight/);
-
-    const dragIdx = chatSrc.indexOf("const onListScrollBeginDrag = useCallback(");
-    assert.ok(dragIdx > 0);
-    const dragBlock = chatSrc.slice(dragIdx, dragIdx + 260);
-    assert.match(dragBlock, /markUserScrolledAway\(/, "SessionChatView onListScrollBeginDrag must release golden anchor immediately");
+  test("components/chat.tsx removes anchorSpacerHeight void, restores keepReading, sends smoothly when away from bottom, and keeps detail.tsx intact", () => {
+    const chatSrc = stripComments(readMobileFile("src/components/chat.tsx"));
+    assert.equal(chatSrc.includes("anchorSpacerHeight"), false, "chat.tsx must completely remove anchorSpacerHeight");
+    assert.equal(chatSrc.includes("bottomSpacerHeight"), false, "chat.tsx must completely remove bottomSpacerHeight");
+    assert.equal(chatSrc.includes("createChatViewportAnchorState"), false, "chat.tsx must remove old viewportAnchor state");
+    assert.match(chatSrc, /const NO_MVCP = \{ disabled: true \};/);
+    assert.match(chatSrc, /maintainVisibleContentPosition=\{NO_MVCP\}/);
+    assert.match(chatSrc, /onCommitLayoutEffect=\{keepReading\}/);
+    assert.match(chatSrc, /MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX/);
+    assert.match(chatSrc, /if \(!wasAtBottom\) \{\s*listRef\.current\?\.scrollToOffset\(\{ offset: 0, animated: true \}\);/);
+    assert.match(chatSrc, /label=\{unread \? `到最新，\$\{unread\} 条新消息` : "到最新"\}/);
 
     // Protected detail.tsx V3 composer contract remains intact
     const detailSrc = readMobileFile("src/components/detail.tsx");
@@ -685,11 +745,11 @@ describe("P0 Mobile Golden Reading Viewport: source wiring across index.tsx, cha
 });
 
 // ---------------------------------------------------------------------------
-// 3. Real Headless Chrome 390x844 Mobile Viewport Geometry Acceptance Test
+// 4. Real Headless Chrome 390x844 Light & Dark Inverted ChatUI Acceptance Test
 // ---------------------------------------------------------------------------
 
-describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM geometry verification", () => {
-  test("verifies legacy bottom-jam vs golden top-anchor, <=1px drift across 20 streamed chunks, 0px drag-start jump, short+long history, and 0 errors", async (t) => {
+describe("P0 Mobile Natural ChatUI Flow: Real Headless Chrome 390x844 Light & Dark acceptance", () => {
+  test("verifies IMG_0377 fix (<=16px bottom gap, 0 top clipping, 0 raw JSON, 1 unified live footer, drag yield, 到最新, blur keyboard, Light+Dark)", async (t) => {
     const chromeBin = findSystemChrome();
     if (!chromeBin) {
       t.skip("No system Chrome/Chromium binary found on this runner");
@@ -699,23 +759,23 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     const shotDir = process.env.HERDR_VERIFY_SCREENSHOT_DIR?.trim() || "";
     if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
 
-    const profileDir = fs.mkdtempSync(path.join(tmpdir(), "hp-mobile-viewport-anchor-"));
+    const profileDir = fs.mkdtempSync(path.join(tmpdir(), "hp-mobile-natural-flow-"));
     t.after(() => {
       if (fs.existsSync(profileDir)) {
         fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
       }
     });
 
-    // Serve the ACTUAL production chatViewportAnchor.ts stripped to browser-native ESM JS
-    const anchorTsSource = readMobileFile("src/lib/chatViewportAnchor.ts");
-    const anchorJsModule = stripTypeScriptTypes(anchorTsSource, { mode: "strip" });
+    // Serve ACTUAL production TypeScript modules stripped directly to browser-native ESM JS
+    const flowJsModule = stripTypeScriptTypes(readMobileFile("src/lib/chatViewportAnchor.ts"), { mode: "strip" });
+    const companionJsModule = stripTypeScriptTypes(readMobileFile("src/lib/mobileCompanion.ts"), { mode: "strip" });
 
     const harnessHtml = `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<title>Herdr Pocket Mobile Golden Reading Viewport Acceptance</title>
+<title>Herdr Pocket Mobile Natural ChatUI Flow Acceptance</title>
 <style>
   :root {
     --page: #ffffff;
@@ -723,6 +783,7 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     --surface2: #f4f4f6;
     --ink: #111214;
     --muted: #686d78;
+    --faint: #8e94a0;
     --divider: #e4e5ea;
     --primary: #18181b;
     --on-primary: #ffffff;
@@ -733,6 +794,7 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     --surface2: #1f2027;
     --ink: #f4f5f8;
     --muted: #9a9fab;
+    --faint: #757b88;
     --divider: #2a2b34;
     --primary: #f4f5f8;
     --on-primary: #0e0f12;
@@ -746,7 +808,7 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     color: var(--ink);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
     font-size: 15px;
-    line-height: 1.5;
+    line-height: 1.45;
   }
   #app {
     display: flex;
@@ -767,16 +829,23 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
   }
   #header-title { font-weight: 700; font-size: 16px; }
   #header-mode { font-size: 12px; color: var(--muted); }
+  #chat-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Mirrors RN FlatList inverted + paddingVertical: space.md (12px), ZERO bottom spacer */
   #chat-viewport {
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     padding: 12px 16px;
     display: flex;
-    flex-direction: column;
+    flex-direction: column-reverse;
   }
   #messages {
-    margin-top: auto;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -793,22 +862,87 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
   }
   .row-assistant {
     align-self: stretch;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
     color: var(--ink);
-    padding: 2px;
     word-break: break-word;
   }
-  .row-assistant p { margin-bottom: 8px; }
-  .row-assistant p:last-child { margin-bottom: 0; }
-  .row-thinking {
-    align-self: flex-start;
-    color: var(--muted);
-    font-size: 13.5px;
-    padding: 6px 2px;
+  .trace-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
   }
-  #bottom-spacer {
-    flex: 0 0 auto;
-    height: 0px;
-    pointer-events: none;
+  .trace-header {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .trace-list {
+    margin-left: 4px;
+    padding-left: 10px;
+    border-left: 1.5px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .trace-row-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 17px;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    cursor: pointer;
+    width: 100%;
+    padding: 0;
+  }
+  .trace-row-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .trace-full {
+    margin-left: 14px;
+    padding-left: 8px;
+    border-left: 1.5px solid var(--divider);
+    color: var(--faint);
+    font-size: 11.5px;
+    line-height: 16px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .trace-footer {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    padding-left: 2px;
+  }
+  .reply-body p { margin-bottom: 6px; }
+  .reply-body p:last-child { margin-bottom: 0; }
+  #jump-latest-btn {
+    position: absolute;
+    right: 16px;
+    bottom: 8px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--divider);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 600;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.08);
   }
   #composer {
     flex: 0 0 auto;
@@ -853,7 +987,6 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     justify-content: center;
     color: var(--muted);
     font-size: 12px;
-    overflow: hidden;
   }
 </style>
 </head>
@@ -861,133 +994,220 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
 <div id="app">
   <header id="header">
     <span id="header-title">助理</span>
-    <span id="header-mode">golden-viewport</span>
+    <span id="header-mode">natural-bottom-flow</span>
   </header>
-  <main id="chat-viewport">
-    <div id="messages"></div>
-    <div id="thinking-slot"></div>
-    <div id="bottom-spacer"></div>
-  </main>
+  <div id="chat-wrap">
+    <main id="chat-viewport">
+      <div id="messages"></div>
+    </main>
+    <button id="jump-latest-btn" type="button" aria-label="到最新">↓ 到最新</button>
+  </div>
   <div id="composer">
-    <input id="composer-input" type="text" placeholder="和助理说点什么…" />
+    <input id="composer-input" type="text" placeholder="和小羊说点什么…" />
     <button id="send-btn" type="button">发送</button>
   </div>
   <div id="soft-keyboard"></div>
 </div>
 <script type="module">
   import {
-    GOLDEN_TOP_BREATHING_PX,
-    activateViewportAnchorForTurn,
-    clearViewportAnchor,
-    computeMeasuredTurnHeight,
-    computeViewportAnchorMetrics,
-    createChatViewportAnchorState,
-    createViewportDragReleaseProps,
-    markUserScrolledAway,
-    recordBoundedItemHeight,
-    resolveChronologicalActiveTurnKeys,
-    updateActiveTurnHeight,
-    updateViewportHeight,
+    createChatScrollFlowState,
+    reduceChatScrollBeginDrag,
+    reduceChatScrollEndDrag,
+    reduceChatScrollMetrics,
+    resolveJumpToLatestAction,
+    resolveSendScrollAction,
+    shouldAutoFollowOnContentGrowth,
   } from "/chatViewportAnchor.js";
+  import {
+    DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
+    buildMobileInterleavedTraceTimeline,
+    formatMobileExecStepsSummary,
+    formatMobileLiveElapsed,
+    formatMobileToolCompactPreview,
+    normalizeMobileLivePhaseLabel,
+    resolveMobileExecLivePresentation,
+  } from "/mobileCompanion.js";
 
-  const BASE_BOTTOM_PADDING_PX = 12;
-  const ROW_GAP_PX = 12;
   const KEYBOARD_OPEN_HEIGHT_PX = 290;
-
   const viewportEl = document.getElementById("chat-viewport");
   const messagesEl = document.getElementById("messages");
-  const thinkingSlotEl = document.getElementById("thinking-slot");
-  const spacerEl = document.getElementById("bottom-spacer");
+  const jumpBtn = document.getElementById("jump-latest-btn");
   const inputEl = document.getElementById("composer-input");
   const sendBtn = document.getElementById("send-btn");
   const keyboardEl = document.getElementById("soft-keyboard");
-  const modeLabelEl = document.getElementById("header-mode");
 
-  let mode = "golden";
   let items = [];
-  let showThinking = false;
-  let thinkingEl = null;
-  let lastThinkingHeight = 0;
-  const heightsByKey = new Map();
-  let anchorState = createChatViewportAnchorState({
-    topBreathingPx: GOLDEN_TOP_BREATHING_PX,
-    baseBottomInsetPx: BASE_BOTTOM_PADDING_PX,
-  });
+  let expandedIds = new Set();
+  let scrollFlow = createChatScrollFlowState();
+  let lastSendAction = null;
 
-  const dragProps = createViewportDragReleaseProps(() => {
-    anchorState = markUserScrolledAway(anchorState);
-    applyLayout(false);
-  });
+  function getInvertedOffsetY() {
+    // In flex-direction: column-reverse, scrollTop is 0 at visual bottom and becomes negative when scrolling up.
+    return Math.max(0, Math.round(Math.abs(viewportEl.scrollTop)));
+  }
+
+  function setInvertedOffsetY(offsetY) {
+    viewportEl.scrollTop = offsetY <= 0 ? 0 : -offsetY;
+  }
+
+  function syncFlowUI(next) {
+    scrollFlow = next;
+    jumpBtn.style.display = scrollFlow.showJumpToLatest ? "inline-flex" : "none";
+  }
+
+  function syncMetricsFromDom() {
+    syncFlowUI(
+      reduceChatScrollMetrics(scrollFlow, {
+        offsetY: getInvertedOffsetY(),
+        contentHeight: viewportEl.scrollHeight,
+        viewportHeight: viewportEl.clientHeight,
+      }),
+    );
+  }
 
   function setKeyboardOpen(open) {
     keyboardEl.style.display = open ? "flex" : "none";
     keyboardEl.style.borderTopWidth = open ? "1px" : "0px";
     keyboardEl.style.height = open ? KEYBOARD_OPEN_HEIGHT_PX + "px" : "0px";
     keyboardEl.textContent = open ? "软键盘展开中" : "";
-    anchorState = updateViewportHeight(anchorState, viewportEl.getBoundingClientRect().height, BASE_BOTTOM_PADDING_PX);
-  }
-
-  function measureDOM() {
-    const vpHeight = viewportEl.getBoundingClientRect().height;
-    anchorState = updateViewportHeight(anchorState, vpHeight, BASE_BOTTOM_PADDING_PX);
-    for (const child of messagesEl.children) {
-      const key = child.getAttribute("data-key");
-      if (key) {
-        recordBoundedItemHeight(heightsByKey, key, child.getBoundingClientRect().height);
-      }
-    }
-    const orderedKeys = items.map((x) => x.id);
-    const activeTurnKeys = resolveChronologicalActiveTurnKeys(orderedKeys, anchorState.activeTurnId);
-    const thinkingH = showThinking && thinkingEl ? thinkingEl.getBoundingClientRect().height : 0;
-    if (thinkingH > 0) lastThinkingHeight = thinkingH;
-    const measuredTurnH = computeMeasuredTurnHeight({
-      activeTurnKeys,
-      heightsByKey,
-      rowGapPx: ROW_GAP_PX,
-      trailingIndicatorHeight: thinkingH,
-      pendingTransitionFloorHeight: lastThinkingHeight,
-    });
-    anchorState = updateActiveTurnHeight(anchorState, measuredTurnH);
-  }
-
-  function applyLayout(pinBottom) {
-    measureDOM();
-    if (mode === "legacy") {
-      spacerEl.style.height = "0px";
-      if (pinBottom) viewportEl.scrollTop = viewportEl.scrollHeight;
-      return;
-    }
-    const metrics = computeViewportAnchorMetrics(anchorState);
-    spacerEl.style.height = metrics.bottomSpacerHeight + "px";
-    if (pinBottom && metrics.shouldPinToAnchor) {
-      viewportEl.scrollTop = viewportEl.scrollHeight;
-    }
+    syncMetricsFromDom();
   }
 
   function renderMessages() {
     messagesEl.innerHTML = "";
-    thinkingSlotEl.innerHTML = "";
-    thinkingEl = null;
     for (const it of items) {
-      const div = document.createElement("div");
-      div.setAttribute("data-key", it.id);
-      div.className = it.role === "user" ? "row-user" : "row-assistant";
+      const row = document.createElement("div");
+      row.setAttribute("data-id", it.id);
       if (it.role === "user") {
-        div.textContent = it.text;
-      } else {
+        row.className = "row-user";
+        row.textContent = it.text;
+        messagesEl.appendChild(row);
+        continue;
+      }
+      row.className = "row-assistant";
+      if (it.traceSteps && it.traceSteps.length > 0) {
+        const timeline = buildMobileInterleavedTraceTimeline({
+          steps: [],
+          traceSteps: it.traceSteps,
+          isTurnActive: Boolean(it.streaming),
+        });
+        const isLive = Boolean(timeline.runningToolTitle || timeline.hasRunningThinking || it.streaming);
+        const planningLabel = normalizeMobileLivePhaseLabel(it.busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL);
+        const summary = formatMobileExecStepsSummary(timeline.toolLabels, {
+          isTurnActive: Boolean(it.streaming),
+          runningTitle: timeline.runningToolTitle,
+          busyLabel: it.busyLabel,
+          totalCount: timeline.toolCount,
+        });
+        const traceBox = document.createElement("div");
+        traceBox.className = "trace-box";
+        const hdr = document.createElement("div");
+        hdr.className = "trace-header";
+        hdr.textContent = summary;
+        traceBox.appendChild(hdr);
+
+        const list = document.createElement("div");
+        list.className = "trace-list";
+        const livePres = resolveMobileExecLivePresentation({
+          isLive,
+          open: true,
+          settledCollapsed: false,
+          hasRunningThinking: timeline.hasRunningThinking,
+          hasRunningTool: Boolean(timeline.runningToolTitle),
+        });
+        for (const entry of timeline.entries) {
+          const itemWrap = document.createElement("div");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "trace-row-btn";
+          btn.setAttribute("data-trace-id", entry.id);
+          if (entry.status === "running") {
+            const sp = document.createElement("span");
+            sp.className = "live-spinner";
+            sp.textContent = "◌";
+            btn.appendChild(sp);
+          }
+          const span = document.createElement("span");
+          span.className = "trace-row-text";
+          if (entry.kind === "thinking") {
+            span.textContent = entry.preview ? entry.title + " · " + entry.preview : entry.title;
+          } else {
+            const cleanPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
+            span.textContent = cleanPreview ? entry.title + " · " + cleanPreview : entry.title;
+          }
+          btn.appendChild(span);
+          if (entry.kind === "thinking" && entry.status === "running" && livePres.inlineElapsedOnRunningThinking) {
+            const elp = document.createElement("span");
+            elp.className = "trace-inline-elapsed";
+            elp.textContent = formatMobileLiveElapsed(it.elapsedMs ?? 40000);
+            btn.appendChild(elp);
+          }
+          if (entry.expandable) {
+            const chev = document.createElement("span");
+            chev.textContent = expandedIds.has(entry.id) ? "▾" : "›";
+            btn.appendChild(chev);
+            btn.addEventListener("click", () => {
+              if (expandedIds.has(entry.id)) expandedIds.delete(entry.id);
+              else expandedIds.add(entry.id);
+              renderMessages();
+            });
+          }
+          itemWrap.appendChild(btn);
+          if (expandedIds.has(entry.id) && entry.fullText) {
+            const full = document.createElement("div");
+            full.className = "trace-full";
+            full.setAttribute("data-trace-full", entry.id);
+            full.textContent = entry.fullText;
+            itemWrap.appendChild(full);
+          }
+          list.appendChild(itemWrap);
+        }
+        traceBox.appendChild(list);
+
+        // Single unified live footer governed by resolveMobileExecLivePresentation (<= 1 spinner & <= 1 thinking row)
+        if (livePres.showFooter) {
+          const footer = document.createElement("div");
+          footer.className = "trace-footer";
+          if (livePres.footerUsesSpinner) {
+            const sp = document.createElement("span");
+            sp.className = "live-spinner";
+            sp.textContent = "◌";
+            footer.appendChild(sp);
+          }
+          const ft = document.createElement("span");
+          if (isLive) {
+            const prefix = timeline.runningToolTitle
+              ? "调用工具中，用时 "
+              : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
+                ? planningLabel.replace(/[…\\.]+$/, "") + " · 用时 "
+                : "深度推演中，用时 ";
+            ft.textContent = prefix + formatMobileLiveElapsed(it.elapsedMs ?? 40000) + " …";
+          } else {
+            ft.textContent = "已完成，共 " + timeline.entries.length + " 步";
+          }
+          footer.appendChild(ft);
+          traceBox.appendChild(footer);
+        }
+        row.appendChild(traceBox);
+      }
+
+      if (it.paragraphs && it.paragraphs.length > 0) {
+        const body = document.createElement("div");
+        body.className = "reply-body";
         for (const para of it.paragraphs) {
           const p = document.createElement("p");
           p.textContent = para;
-          div.appendChild(p);
+          body.appendChild(p);
         }
+        row.appendChild(body);
       }
-      messagesEl.appendChild(div);
+      messagesEl.appendChild(row);
     }
-    if (showThinking) {
-      thinkingEl = document.createElement("div");
-      thinkingEl.className = "row-thinking";
-      thinkingEl.textContent = "正在思考…";
-      thinkingSlotEl.appendChild(thinkingEl);
+
+    syncMetricsFromDom();
+    if (shouldAutoFollowOnContentGrowth(scrollFlow)) {
+      setInvertedOffsetY(0);
+      syncMetricsFromDom();
     }
   }
 
@@ -995,101 +1215,237 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
     const text = inputEl.value.trim();
     if (!text) return;
     inputEl.value = "";
-    if (mode === "golden") {
-      inputEl.blur();
-      setKeyboardOpen(false);
-    } else {
-      inputEl.focus();
-      setKeyboardOpen(true);
+    inputEl.blur();
+    setKeyboardOpen(false);
+    items.push({ id: "u-" + (items.length + 1), role: "user", text });
+    const action = resolveSendScrollAction(scrollFlow);
+    lastSendAction = { shouldScrollToBottom: action.shouldScrollToBottom, animated: action.animated };
+    syncFlowUI(action.nextState);
+    if (action.shouldScrollToBottom) {
+      setInvertedOffsetY(0);
     }
-    const id = "u-" + (items.length + 1);
-    items.push({ id, role: "user", text });
-    showThinking = true;
-    lastThinkingHeight = 0;
     renderMessages();
-    if (mode === "golden") {
-      anchorState = activateViewportAnchorForTurn(anchorState, id);
-    }
-    applyLayout(true);
   }
 
   sendBtn.addEventListener("click", handleSend);
+  jumpBtn.addEventListener("click", () => {
+    const action = resolveJumpToLatestAction(scrollFlow);
+    syncFlowUI(action.nextState);
+    setInvertedOffsetY(action.offset);
+    syncMetricsFromDom();
+  });
 
   window.__harness = {
     setTheme(theme) {
       document.documentElement.dataset.theme = theme;
     },
-    resetThread(nextMode, historyCount, keyboardInitiallyOpen) {
-      mode = nextMode;
-      modeLabelEl.textContent = nextMode;
+    resetThread(historyCount, keyboardInitiallyOpen) {
       items = [];
-      heightsByKey.clear();
-      showThinking = false;
-      lastThinkingHeight = 0;
-      anchorState = clearViewportAnchor(anchorState);
+      expandedIds = new Set();
+      lastSendAction = null;
+      syncFlowUI(createChatScrollFlowState());
       setKeyboardOpen(Boolean(keyboardInitiallyOpen));
       for (let i = 1; i <= historyCount; i += 1) {
-        items.push({ id: "h-u-" + i, role: "user", text: "历史提问 #" + i + "：帮我看下构建状态。" });
-        items.push({ id: "h-a-" + i, role: "assistant", paragraphs: ["历史回复 #" + i + "：全部检查已通过，可以继续下一步。"] });
+        items.push({ id: "h-u-" + i, role: "user", text: "历史提问 #" + i + "：帮我看下今天的热门动态。" });
+        items.push({ id: "h-a-" + i, role: "assistant", paragraphs: ["历史回复 #" + i + "：已经整理好最新进展，随时继续。"] });
       }
+      setInvertedOffsetY(0);
       renderMessages();
-      applyLayout(true);
-      viewportEl.scrollTop = viewportEl.scrollHeight;
     },
     sendPrompt(text) {
       inputEl.focus();
       inputEl.value = text;
       sendBtn.click();
     },
+    attachLiveImg0377Trace(busyLabel, elapsedMs) {
+      items.push({
+        id: "a-live-" + (items.length + 1),
+        role: "assistant",
+        streaming: true,
+        busyLabel,
+        elapsedMs,
+        traceSteps: [
+          {
+            id: "s1",
+            title: "搜索了「site:linux.do/c/news/34 」",
+            kind: "search",
+            status: "done",
+            detail: '参数: {"query":"site:linux.do/c/news/34","limit":10}\\n结果: 搜索源：tavily | 关键词：site:linux.do/c/news/34',
+          },
+          {
+            id: "s2",
+            title: '搜索了「site:linux.do "前沿快讯" ("D」',
+            kind: "search",
+            status: "done",
+            detail: '参数: {"query":"site:linux.do \\"前沿快讯\\" (\\"D\\")"}',
+          },
+          {
+            id: "s3",
+            title: '搜索了「site:linux.do "前沿快讯" "De」',
+            kind: "search",
+            status: "done",
+            detail: '参数: {"query":"site:linux.do \\"前沿快讯\\" \\"De\\""}',
+          },
+          {
+            id: "s4",
+            title: '搜索了「site:linux.do/t/topic "C」',
+            kind: "search",
+            status: "done",
+            detail: '参数: {"query":"site:linux.do/t/topic \\"C\\""}\\n结果: 已汇总 4 条候选帖子',
+          },
+        ],
+        paragraphs: [],
+      });
+      renderMessages();
+    },
     appendAssistantParagraph(chunkText) {
-      showThinking = false;
       let tail = items[items.length - 1];
       if (!tail || tail.role !== "assistant") {
-        tail = { id: "a-" + (items.length + 1), role: "assistant", paragraphs: [] };
+        tail = { id: "a-" + (items.length + 1), role: "assistant", streaming: true, paragraphs: [] };
         items.push(tail);
+        renderMessages();
       }
-      tail.paragraphs.push(chunkText);
+      tail.paragraphs = [...(tail.paragraphs || []), chunkText];
+      const tailRow = messagesEl.lastElementChild;
+      if (tailRow && tailRow.getAttribute("data-id") === tail.id) {
+        let body = tailRow.querySelector(".reply-body");
+        if (!body) {
+          body = document.createElement("div");
+          body.className = "reply-body";
+          tailRow.appendChild(body);
+        }
+        const p = document.createElement("p");
+        p.textContent = chunkText;
+        body.appendChild(p);
+        syncMetricsFromDom();
+        if (shouldAutoFollowOnContentGrowth(scrollFlow)) {
+          setInvertedOffsetY(0);
+          syncMetricsFromDom();
+        }
+      } else {
+        renderMessages();
+      }
+    },
+    captureVisibleHistoryRow() {
+      const vpRect = viewportEl.getBoundingClientRect();
+      for (const el of Array.from(messagesEl.children)) {
+        const id = el.getAttribute("data-id") || "";
+        if (!id.startsWith("h-")) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top >= vpRect.top + 8 && r.bottom <= vpRect.bottom - 8) {
+          return { id, top: r.top };
+        }
+      }
+      return null;
+    },
+    getRowTopById(id) {
+      const el = messagesEl.querySelector('[data-id="' + id + '"]');
+      return el ? el.getBoundingClientRect().top : null;
+    },
+    dragUpBy(offsetPx) {
+      syncFlowUI(reduceChatScrollBeginDrag(scrollFlow));
+      setInvertedOffsetY(offsetPx);
+      const next = reduceChatScrollMetrics(scrollFlow, {
+        offsetY: getInvertedOffsetY(),
+        contentHeight: viewportEl.scrollHeight,
+        viewportHeight: viewportEl.clientHeight,
+      });
+      syncFlowUI(
+        reduceChatScrollEndDrag(next, {
+          offsetY: getInvertedOffsetY(),
+          contentHeight: viewportEl.scrollHeight,
+          viewportHeight: viewportEl.clientHeight,
+        }),
+      );
+      return getInvertedOffsetY();
+    },
+    attachRunningThinkingAfterToolsTrace(elapsedMs) {
+      items.push({
+        id: "a-think-" + (items.length + 1),
+        role: "assistant",
+        streaming: true,
+        busyLabel: "正在思考…",
+        elapsedMs,
+        traceSteps: [
+          { id: "d1", title: "搜索了「linux.do 前沿快讯」", kind: "search", status: "done", detail: '参数: {\\n  "查询": "前沿快讯"\\n}' },
+          { id: "d2", title: "读取帖子正文", kind: "browser", status: "done", detail: '参数: {\\n  "tags": [\\n    "v1"\\n  ]\\n}' },
+          { id: "d3", title: "对比发布时间", kind: "read", status: "done" },
+          { id: "d4", title: "校验链接可达", kind: "browser", status: "done" },
+          { id: "th_live", title: "思考过程", kind: "thinking", status: "running", detail: "正在综合 4 条帖子提炼要点", content: "正在综合 4 条帖子提炼要点" },
+        ],
+        paragraphs: [],
+      });
       renderMessages();
-      applyLayout(true);
     },
-    beginUserDragOnly() {
-      dragProps.onScrollBeginDrag();
+    startGlideOnly() {
+      const action = resolveJumpToLatestAction(scrollFlow);
+      syncFlowUI(action.nextState);
+      return scrollFlow.scrollingToBottom;
     },
-    scrollUserBy(deltaUpPx) {
-      viewportEl.scrollTop = Math.max(0, viewportEl.scrollTop - deltaUpPx);
-      return viewportEl.scrollTop;
+    simulateGlideStep(midOffset) {
+      setInvertedOffsetY(midOffset);
+      syncMetricsFromDom();
+      return {
+        jumpVisible: getComputedStyle(jumpBtn).display !== "none",
+        scrollingToBottom: scrollFlow.scrollingToBottom,
+        wouldTeleport: shouldAutoFollowOnContentGrowth(scrollFlow),
+      };
+    },
+    clickJumpLatest() {
+      jumpBtn.click();
+    },
+    clickTraceRow(traceId) {
+      const btn = document.querySelector('[data-trace-id="' + traceId + '"]');
+      if (btn) btn.click();
+    },
+    hitTestCenter(selector) {
+      const el = document.querySelector(selector);
+      if (!el) return { found: false, hitSelf: false, rect: null };
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return {
+        found: true,
+        hitSelf: Boolean(hit && (hit === el || el.contains(hit))),
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+      };
     },
     inspect() {
       const vpRect = viewportEl.getBoundingClientRect();
-      let lastUserEl = null;
-      for (let i = messagesEl.children.length - 1; i >= 0; i -= 1) {
-        const el = messagesEl.children[i];
-        if (el.classList.contains("row-user")) {
-          lastUserEl = el;
-          break;
-        }
-      }
-      const userRect = lastUserEl ? lastUserEl.getBoundingClientRect() : null;
-      const sendRect = sendBtn.getBoundingClientRect();
-      const metrics = computeViewportAnchorMetrics(anchorState);
+      const children = Array.from(messagesEl.children);
+      const lastChild = children[children.length - 1] || null;
+      const lastUser = [...children].reverse().find((el) => el.classList.contains("row-user")) || null;
+      const lastChildRect = lastChild ? lastChild.getBoundingClientRect() : null;
+      const lastUserRect = lastUser ? lastUser.getBoundingClientRect() : null;
+      const traceRowTexts = Array.from(document.querySelectorAll(".trace-row-text")).map((el) => el.textContent || "");
+      const traceFooters = Array.from(document.querySelectorAll(".trace-footer")).map((el) => el.textContent || "");
+      const liveSpinnerCount = document.querySelectorAll(".live-spinner").length;
+      const inlineElapsedTexts = Array.from(document.querySelectorAll(".trace-inline-elapsed")).map((el) => el.textContent || "");
+      const expandedFull = Array.from(document.querySelectorAll(".trace-full")).map((el) => ({
+        id: el.getAttribute("data-trace-full"),
+        text: el.textContent || "",
+      }));
       return {
-        mode,
-        goldenTopBreathingPx: GOLDEN_TOP_BREATHING_PX,
-        viewportTop: vpRect.top,
-        viewportHeight: vpRect.height,
-        scrollTop: viewportEl.scrollTop,
-        scrollHeight: viewportEl.scrollHeight,
+        viewportRect: { left: vpRect.left, right: vpRect.right, top: vpRect.top, bottom: vpRect.bottom, height: vpRect.height },
+        invertedOffsetY: getInvertedOffsetY(),
+        bottomGapPx: lastChildRect ? Math.max(0, vpRect.bottom - lastChildRect.bottom) : 0,
+        lastUserRect: lastUserRect
+          ? { left: lastUserRect.left, right: lastUserRect.right, top: lastUserRect.top, bottom: lastUserRect.bottom }
+          : null,
+        lastChildRect: lastChildRect
+          ? { left: lastChildRect.left, right: lastChildRect.right, top: lastChildRect.top, bottom: lastChildRect.bottom }
+          : null,
         keyboardHeight: keyboardEl.getBoundingClientRect().height,
         activeElementId: document.activeElement?.id || "",
-        userBubbleTopRel: userRect ? userRect.top - vpRect.top : null,
-        userBubbleBottomRel: userRect ? userRect.bottom - vpRect.top : null,
-        userBubbleRect: userRect ? { left: userRect.left, right: userRect.right, top: userRect.top, bottom: userRect.bottom } : null,
-        sendBtnRect: { left: sendRect.left, right: sendRect.right, top: sendRect.top, bottom: sendRect.bottom },
-        spacerHeightDom: spacerEl.getBoundingClientRect().height,
-        metrics,
-        userScrolledAway: anchorState.userScrolledAway,
-        frozenSpacerHeight: anchorState.frozenSpacerHeight,
-        activeTurnId: anchorState.activeTurnId,
+        scrollFlow,
+        lastSendAction,
+        jumpVisible: getComputedStyle(jumpBtn).display !== "none",
+        traceRowTexts,
+        traceFooters,
+        liveSpinnerCount,
+        inlineElapsedTexts,
+        expandedFull,
       };
     },
   };
@@ -1101,7 +1457,12 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
       const pathname = (req.url || "/").split("?")[0] || "/";
       if (pathname === "/chatViewportAnchor.js") {
         res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(anchorJsModule);
+        res.end(flowJsModule);
+        return;
+      }
+      if (pathname === "/mobileCompanion.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(companionJsModule);
         return;
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
@@ -1275,158 +1636,157 @@ describe("P0 Mobile Golden Reading Viewport: Real Headless Chrome 390x844 DOM ge
       }
       assert.equal(await evalVal<boolean>("Boolean(window.__harness)"), true, "Chrome harness must initialize");
 
+      interface HitResult {
+        found: boolean;
+        hitSelf: boolean;
+        rect: { left: number; right: number; top: number; bottom: number; width: number; height: number } | null;
+      }
       interface InspectSnapshot {
-        mode: string;
-        goldenTopBreathingPx: number;
-        viewportTop: number;
-        viewportHeight: number;
-        scrollTop: number;
-        scrollHeight: number;
+        viewportRect: { left: number; right: number; top: number; bottom: number; height: number };
+        invertedOffsetY: number;
+        bottomGapPx: number;
+        lastUserRect: { left: number; right: number; top: number; bottom: number } | null;
+        lastChildRect: { left: number; right: number; top: number; bottom: number } | null;
         keyboardHeight: number;
         activeElementId: string;
-        userBubbleTopRel: number | null;
-        userBubbleBottomRel: number | null;
-        userBubbleRect: { left: number; right: number; top: number; bottom: number } | null;
-        sendBtnRect: { left: number; right: number; top: number; bottom: number };
-        spacerHeightDom: number;
-        metrics: {
-          activeAnchorActive: boolean;
-          bottomSpacerHeight: number;
-          shouldPinToAnchor: boolean;
-          projectedUserBubbleTopY: number;
-          turnOverflowsViewport: boolean;
+        scrollFlow: {
+          stickToBottom: boolean;
+          dragging: boolean;
+          scrollOffsetY: number;
+          showJumpToLatest: boolean;
         };
-        userScrolledAway: boolean;
-        frozenSpacerHeight: number | null;
-        activeTurnId: string | null;
+        lastSendAction: { shouldScrollToBottom: boolean; animated: boolean } | null;
+        jumpVisible: boolean;
+        traceRowTexts: string[];
+        traceFooters: string[];
+        liveSpinnerCount: number;
+        inlineElapsedTexts: string[];
+        expandedFull: Array<{ id: string | null; text: string }>;
       }
 
-      // A. Legacy baseline pain point (bottom-aligned + keyboard stays up occupying lower screen)
-      await evalVal(`window.__harness.resetThread("legacy", 30, true); window.__harness.sendPrompt("帮我总结今天的任务进展");`);
-      const legacySnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.ok(legacySnap.userBubbleTopRel !== null);
-      assert.equal(legacySnap.keyboardHeight, 290, "legacy kept soft keyboard blocking bottom viewport");
+      // A. Short 1-message thread (Light 390x844): natural bottom-anchored, <=16px bottom gap, blur dismisses keyboard
+      await evalVal(`window.__harness.setTheme("light"); window.__harness.resetThread(1, true); window.__harness.sendPrompt("帮我查一下 linux.do 今天的前沿快讯"); window.__harness.attachLiveImg0377Trace("正在汇总结果…", 40000);`);
+      const shortSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(shortSnap.keyboardHeight, 0, "sending must blur input and collapse soft keyboard");
+      assert.notEqual(shortSnap.activeElementId, "composer-input");
+      assert.equal(shortSnap.lastSendAction?.shouldScrollToBottom, false, "already at bottom must do 0 scroll jump");
       assert.ok(
-        legacySnap.userBubbleTopRel! / legacySnap.viewportHeight > 0.65,
-        `legacy prompt should be crammed near bottom of chat viewport, got ratio=${(legacySnap.userBubbleTopRel! / legacySnap.viewportHeight).toFixed(2)}`,
+        shortSnap.bottomGapPx <= MOBILE_CHAT_MAX_BOTTOM_PAD_PX,
+        `short thread bottom gap must be <= ${MOBILE_CHAT_MAX_BOTTOM_PAD_PX}px (zero 500px white hole), got ${shortSnap.bottomGapPx}px`,
       );
-      await snap("mobile-viewport-before-legacy-light.png");
-
-      // B. Golden Reading Viewport on 50-message LONG history:
-      // Send collapses soft keyboard via blur() and anchors user bubble cleanly at top golden zone!
-      await evalVal(`window.__harness.resetThread("golden", 50, true); window.__harness.sendPrompt("帮我总结今天的任务进展");`);
-      const goldenLongInit = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.equal(goldenLongInit.keyboardHeight, 0, "sending in golden mode must dismiss soft keyboard");
-      assert.notEqual(goldenLongInit.activeElementId, "composer-input", "input must blur on send");
-      assert.ok(goldenLongInit.userBubbleTopRel !== null);
+      assert.ok(shortSnap.lastUserRect !== null && shortSnap.lastChildRect !== null);
       assert.ok(
-        Math.abs(goldenLongInit.userBubbleTopRel! - GOLDEN_TOP_BREATHING_PX) <= 1,
-        `expected user bubble top near ${GOLDEN_TOP_BREATHING_PX}px, got ${goldenLongInit.userBubbleTopRel}px`,
+        shortSnap.lastUserRect!.top >= shortSnap.viewportRect.top,
+        `user bubble must NOT be pushed above top viewport edge (${shortSnap.lastUserRect!.top} < ${shortSnap.viewportRect.top})`,
       );
-      assert.ok(
-        goldenLongInit.userBubbleTopRel! < goldenLongInit.viewportHeight * 0.12,
-        "user bubble must sit in upper golden reading zone (NOT bottom 15%)",
-      );
-      assert.ok(goldenLongInit.userBubbleRect!.left >= 0 && goldenLongInit.userBubbleRect!.right <= 390);
-      assert.ok(goldenLongInit.sendBtnRect.left >= 0 && goldenLongInit.sendBtnRect.right <= 390 && goldenLongInit.sendBtnRect.bottom <= 844);
-      await snap("mobile-viewport-after-golden-light.png");
-
-      // C. Stream 20 progressive assistant paragraphs and verify <=1px top drift while fitting,
-      // then clean 0px spacer clamp once reply exceeds one full viewport!
-      const initialTop = goldenLongInit.userBubbleTopRel!;
-      let checkedFittingChunks = 0;
-      let checkedOverflowChunks = 0;
-
-      for (let i = 1; i <= 20; i += 1) {
-        const chunk = `第 ${i} 段实测进展：黄金阅读视口正在将本轮用户提问稳定锚定在屏幕上部，并随回复逐段增长等量平滑收缩底部留白。`;
-        await evalVal(`window.__harness.appendAssistantParagraph(${JSON.stringify(chunk)});`);
-        const snapNow = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-        assert.ok(snapNow.spacerHeightDom >= 0, `chunk ${i}: spacer height must never be negative`);
-
-        if (!snapNow.metrics.turnOverflowsViewport) {
-          checkedFittingChunks += 1;
-          assert.ok(snapNow.userBubbleTopRel !== null);
-          const drift = Math.abs(snapNow.userBubbleTopRel! - initialTop);
-          assert.ok(
-            drift <= 1,
-            `chunk ${i}: user bubble top drifted by ${drift.toFixed(2)}px (from ${initialTop} to ${snapNow.userBubbleTopRel})`,
-          );
-        } else {
-          checkedOverflowChunks += 1;
-          assert.equal(snapNow.metrics.bottomSpacerHeight, 0, `chunk ${i}: overflow spacer must clamp to 0`);
-          assert.equal(snapNow.spacerHeightDom, 0, `chunk ${i}: DOM spacer must clamp to 0`);
-        }
+      assert.ok(shortSnap.lastChildRect!.bottom <= shortSnap.viewportRect.bottom);
+      assert.equal(shortSnap.jumpVisible, false, "at bottom must hide 到最新 capsule");
+      assert.equal(shortSnap.traceRowTexts.length, 4);
+      for (const rowText of shortSnap.traceRowTexts) {
+        assert.equal(rowText.includes("参数:"), false, `compact tool row leaked raw params: ${rowText}`);
+        assert.equal(rowText.includes('{"'), false, `compact tool row leaked raw JSON: ${rowText}`);
       }
-      assert.ok(checkedFittingChunks >= 5, `expected >=5 fitting streamed chunks, got ${checkedFittingChunks}`);
-      assert.ok(checkedOverflowChunks >= 5, `expected >=5 overflow streamed chunks, got ${checkedOverflowChunks}`);
+      assert.equal(shortSnap.traceFooters.length, 1, "must render exactly ONE unified live footer (no stacked double thinking lines)");
+      assert.equal(shortSnap.traceFooters[0], "◌正在汇总结果 · 用时 40s …");
+      assert.equal(shortSnap.liveSpinnerCount, 1, "must render strictly 1 live spinner");
+      await snap("mobile-natural-flow-short-light.png");
 
-      // D. Short history (1 brand-new message) parity + Dark theme check
-      await evalVal(`window.__harness.setTheme("dark"); window.__harness.resetThread("golden", 0, true); window.__harness.sendPrompt("你好，开始第一轮对话");`);
-      const goldenShort = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.ok(goldenShort.userBubbleTopRel !== null);
-      assert.ok(
-        Math.abs(goldenShort.userBubbleTopRel! - GOLDEN_TOP_BREATHING_PX) <= 1,
-        `short 1-msg history must also anchor at ${GOLDEN_TOP_BREATHING_PX}px, got ${goldenShort.userBubbleTopRel}px`,
-      );
-      await evalVal(`window.__harness.appendAssistantParagraph("你好！我在，今天想先处理哪件事？");`);
-      const goldenShortAfterReply = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.ok(
-        Math.abs(goldenShortAfterReply.userBubbleTopRel! - goldenShort.userBubbleTopRel!) <= 1,
-        "1-msg short history prompt must not jump when first reply arrives",
-      );
-      await snap("mobile-viewport-after-golden-dark.png");
+      // [P1-2 & P1-3] Reasoning model: 4 done tools (with multiline pretty JSON) + 1 running thinking -> strictly 1 spinner & 0 duplicate footer!
+      await evalVal(`window.__harness.resetThread(1, false); window.__harness.sendPrompt("汇总最新进展"); window.__harness.attachRunningThinkingAfterToolsTrace(40000);`);
+      const runningThinkSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(runningThinkSnap.liveSpinnerCount, 1, "4 done tools + 1 running thinking must render strictly 1 spinner (zero dual spinners)");
+      assert.equal(runningThinkSnap.traceFooters.length, 0, "must hide redundant bottom 深度推演中 footer when active thinking row is live");
+      assert.deepEqual(runningThinkSnap.inlineElapsedTexts, ["40s"], "elapsed time must render inline on active thinking row");
+      for (const rowText of runningThinkSnap.traceRowTexts) {
+        assert.equal(rowText.includes('"查询"'), false);
+        assert.equal(rowText.includes('"v1"'), false);
+        assert.equal(rowText.includes("}"), false);
+      }
 
-      // E. [P1-1] Touch-start drag MUST freeze bottomSpacerHeight (0px jump under the finger!)
-      //    and subsequent manual scroll up MUST yield with 0 scroll hijacking across 5 more chunks!
-      await evalVal(`window.__harness.setTheme("light"); window.__harness.resetThread("golden", 50, true); window.__harness.sendPrompt("查看触屏零跳变与上滑让权");`);
-      await evalVal(`window.__harness.appendAssistantParagraph("先输出第一段回复内容。");`);
-      const beforeTouchDrag = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.ok(beforeTouchDrag.spacerHeightDom > 450, `expected >450px spacer before drag, got ${beforeTouchDrag.spacerHeightDom}`);
+      // Re-stage short IMG_0377 trace and tap first tool row -> verifies expandable fullText still reveals full params/result on demand
+      await evalVal(`window.__harness.resetThread(1, true); window.__harness.sendPrompt("帮我查一下 linux.do 今天的前沿快讯"); window.__harness.attachLiveImg0377Trace("正在汇总结果…", 40000);`);
+      await evalVal(`window.__harness.clickTraceRow("s1")`);
+      const expandedSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(expandedSnap.expandedFull.length, 1);
+      assert.ok(expandedSnap.expandedFull[0]!.text.includes('参数: {"query":"site:linux.do/c/news/34"'));
 
-      // Trigger finger touch-down (`onScrollBeginDrag`) BEFORE moving scrollTop:
-      // Spacer MUST stay frozen and user bubble MUST NOT jump by 500px under the finger!
-      await evalVal("window.__harness.beginUserDragOnly()");
-      const atTouchStart = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.equal(atTouchStart.userScrolledAway, true);
-      assert.equal(atTouchStart.metrics.shouldPinToAnchor, false);
-      assert.equal(atTouchStart.frozenSpacerHeight, beforeTouchDrag.metrics.bottomSpacerHeight);
+      // B. 100-message LONG history (exact IMG_0377 stress reproduction, Light 390x844)
+      await evalVal(`window.__harness.resetThread(100, true); window.__harness.sendPrompt("帮我总结 linux.do 最新前沿快讯"); window.__harness.attachLiveImg0377Trace("正在汇总结果…", 40000);`);
+      const longSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
       assert.ok(
-        Math.abs(atTouchStart.spacerHeightDom - beforeTouchDrag.spacerHeightDom) <= 0.5,
-        `touch-start must freeze spacer (before=${beforeTouchDrag.spacerHeightDom}, after=${atTouchStart.spacerHeightDom})`,
+        longSnap.bottomGapPx <= MOBILE_CHAT_MAX_BOTTOM_PAD_PX,
+        `100-msg thread bottom gap must be <= ${MOBILE_CHAT_MAX_BOTTOM_PAD_PX}px, got ${longSnap.bottomGapPx}px`,
       );
       assert.ok(
-        Math.abs(atTouchStart.userBubbleTopRel! - beforeTouchDrag.userBubbleTopRel!) <= 0.5,
-        `touch-start must produce 0px jump under finger (before=${beforeTouchDrag.userBubbleTopRel}, after=${atTouchStart.userBubbleTopRel})`,
+        longSnap.lastUserRect!.top >= longSnap.viewportRect.top && longSnap.lastUserRect!.bottom <= longSnap.viewportRect.bottom,
+        "100-msg active user bubble must sit completely inside viewport right above live trace (zero top clipping)",
       );
+      assert.ok(longSnap.lastChildRect!.bottom <= longSnap.viewportRect.bottom);
+      await snap("mobile-natural-flow-long-light.png");
 
-      // Now user drags 520px upward to read older history; streaming 5 more chunks must NEVER hijack scroll!
-      const userReadScrollTop = await evalVal<number>("window.__harness.scrollUserBy(520)");
-      for (let k = 1; k <= 5; k += 1) {
-        await evalVal(`window.__harness.appendAssistantParagraph("用户上滑期间继续流式输出第 " + ${k} + " 段。");`);
+      // C. Manual upward drag -> immediate yield -> floating 到最新 capsule -> 0 scroll hijack across 10 streaming chunks -> 1-click return
+      const draggedOffset = await evalVal<number>("window.__harness.dragUpBy(560)");
+      assert.ok(draggedOffset >= 500);
+      const awaySnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(awaySnap.scrollFlow.stickToBottom, false);
+      assert.equal(awaySnap.jumpVisible, true, "scrolled up on 100-msg history must show 到最新 capsule");
+      const jumpHit = await evalVal<HitResult>(`window.__harness.hitTestCenter("#jump-latest-btn")`);
+      assert.equal(jumpHit.found, true);
+      assert.equal(jumpHit.hitSelf, true, "floating 到最新 capsule must pass elementFromPoint hit-test with 0 occlusion");
+      assert.ok(jumpHit.rect && jumpHit.rect.left >= 0 && jumpHit.rect.right <= 390 && jumpHit.rect.top >= 0 && jumpHit.rect.bottom <= 844);
+
+      const readingAnchor = await evalVal<{ id: string; top: number } | null>("window.__harness.captureVisibleHistoryRow()");
+      assert.ok(readingAnchor, "must find a visible historical message row while scrolled up");
+
+      for (let i = 1; i <= 10; i += 1) {
+        await evalVal(`window.__harness.appendAssistantParagraph("流式输出第 ${i} 段内容，验证上滑读历史期间绝不抢滚。");`);
         const whileReading = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-        assert.equal(whileReading.userScrolledAway, true);
-        assert.equal(whileReading.metrics.shouldPinToAnchor, false);
+        const rowTopNow = await evalVal<number | null>(`window.__harness.getRowTopById(${JSON.stringify(readingAnchor.id)})`);
+        assert.equal(whileReading.scrollFlow.stickToBottom, false);
+        assert.equal(whileReading.jumpVisible, true);
         assert.ok(
-          Math.abs(whileReading.spacerHeightDom - beforeTouchDrag.spacerHeightDom) <= 0.5,
-          `chunk ${k}: frozen spacer must not mutate while user reads history`,
+          whileReading.invertedOffsetY >= draggedOffset - 1,
+          `chunk ${i}: scroll was hijacked back toward bottom (${draggedOffset} -> ${whileReading.invertedOffsetY})`,
         );
         assert.ok(
-          Math.abs(whileReading.scrollTop - userReadScrollTop) <= 1,
-          `chunk ${k}: scrollTop was hijacked from ${userReadScrollTop} to ${whileReading.scrollTop}`,
+          rowTopNow !== null && Math.abs(rowTopNow - readingAnchor.top) <= 1,
+          `chunk ${i}: visible historical row ${readingAnchor.id} drifted from ${readingAnchor.top} to ${rowTopNow}`,
         );
       }
 
-      // F. Rapid follow-up send immediately unfreezes & re-anchors focus to the brand-new turn
-      await evalVal(`window.__harness.sendPrompt("快速连发第二轮提问");`);
-      const rapidSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
-      assert.equal(rapidSnap.userScrolledAway, false);
-      assert.equal(rapidSnap.frozenSpacerHeight, null);
-      assert.ok(
-        Math.abs(rapidSnap.userBubbleTopRel! - GOLDEN_TOP_BREATHING_PX) <= 1,
-        `rapid follow-up prompt must anchor at ${GOLDEN_TOP_BREATHING_PX}px, got ${rapidSnap.userBubbleTopRel}px`,
-      );
+      // [P1-1] Simulate animated glide back from 560 -> 400 -> 120 -> 0 with mid-glide content growth: 0 flicker, 0 teleport!
+      assert.equal(await evalVal<boolean>("window.__harness.startGlideOnly()"), true);
+      for (const midOffset of [400, 120]) {
+        const glideStep = await evalVal<{ jumpVisible: boolean; scrollingToBottom: boolean; wouldTeleport: boolean }>(
+          `window.__harness.simulateGlideStep(${midOffset})`,
+        );
+        assert.equal(glideStep.scrollingToBottom, true);
+        assert.equal(glideStep.jumpVisible, false, `mid-glide ${midOffset}: 到最新 capsule must NOT flicker`);
+        assert.equal(glideStep.wouldTeleport, false, `mid-glide ${midOffset}: content growth must NOT abort smooth glide`);
+      }
 
-      // G. Zero console errors & zero uncaught page errors
+      // Click floating 「到最新」 capsule -> glides back to bottom and hides capsule
+      await evalVal("window.__harness.clickJumpLatest()");
+      const returnedSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(returnedSnap.invertedOffsetY, 0);
+      assert.equal(returnedSnap.scrollFlow.stickToBottom, true);
+      assert.equal(returnedSnap.jumpVisible, false);
+
+      // D. Dark theme + send while scrolled away from bottom -> smoothly returns to bottom (`animated: true`) + 0 clipping/occlusion
+      await evalVal(`window.__harness.setTheme("dark"); window.__harness.dragUpBy(620);`);
+      await evalVal(`window.__harness.sendPrompt("深色主题下从历史位置直接发送新问题"); window.__harness.attachLiveImg0377Trace("正在汇总结果…", 18000);`);
+      const darkSnap = await evalVal<InspectSnapshot>("window.__harness.inspect()");
+      assert.equal(darkSnap.lastSendAction?.shouldScrollToBottom, true, "sending while away from bottom must return to bottom");
+      assert.equal(darkSnap.lastSendAction?.animated, true);
+      assert.equal(darkSnap.invertedOffsetY, 0);
+      assert.ok(darkSnap.bottomGapPx <= MOBILE_CHAT_MAX_BOTTOM_PAD_PX);
+      assert.ok(darkSnap.lastUserRect!.top >= darkSnap.viewportRect.top);
+      const sendHit = await evalVal<HitResult>(`window.__harness.hitTestCenter("#send-btn")`);
+      assert.equal(sendHit.hitSelf, true, "send button must pass elementFromPoint hit-test with 0 occlusion");
+      assert.ok(sendHit.rect && sendHit.rect.left >= 0 && sendHit.rect.right <= 390 && sendHit.rect.bottom <= 844);
+      await snap("mobile-natural-flow-long-dark.png");
+
+      // E. Zero console errors & zero uncaught page errors
       assert.deepEqual(pageErrors, [], `unexpected page errors: ${JSON.stringify(pageErrors)}`);
       assert.deepEqual(consoleErrors, [], `unexpected console errors: ${JSON.stringify(consoleErrors)}`);
     } finally {

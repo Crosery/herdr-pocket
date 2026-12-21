@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -15,6 +15,7 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type FlatListProps,
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -80,10 +81,12 @@ import {
   formatMobileExecFooterPhase,
   formatMobileExecStepsSummary,
   formatMobileLiveElapsed,
+  formatMobileToolCompactPreview,
   normalizeMobileLivePhaseLabel,
   normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
   resolveMobileAssistantTurnActive,
+  resolveMobileExecLivePresentation,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -100,19 +103,17 @@ import {
   type LiveArrivalItem,
 } from "../../lib/smoothStream";
 import {
-  VIEWPORT_HEIGHT_EPSILON_PX,
-  activateViewportAnchorForTurn,
-  clearViewportAnchor,
-  computeMeasuredTurnHeight,
-  computeViewportAnchorMetrics,
-  createChatViewportAnchorState,
-  createViewportDragReleaseProps,
-  markUserScrolledAway,
-  recordBoundedItemHeight,
-  resolveChronologicalActiveTurnKeys,
-  updateActiveTurnHeight,
-  updateViewportHeight,
-  type ChatViewportAnchorState,
+  createChatScrollDragProps,
+  createChatScrollFlowState,
+  reduceChatMomentumBegin,
+  reduceChatScrollBeginDrag,
+  reduceChatScrollEndDrag,
+  reduceChatScrollMetrics,
+  reduceChatVisibilityHidden,
+  resolveJumpToLatestAction,
+  resolveSendScrollAction,
+  shouldAutoFollowOnContentGrowth,
+  type MobileChatScrollFlowState,
 } from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
@@ -120,37 +121,26 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Pale
 
 const TITLE = "助理";
 const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "帮我把明天上午 10 点的发版加到日历"];
-const ASSISTANT_AT_BOTTOM_OFFSET_PX = 32;
 const ASSISTANT_THINKING_FADE_MS = 140;
 const ASSISTANT_FLATLIST_INITIAL_RENDER = 12;
 const ASSISTANT_FLATLIST_BATCH_SIZE = 8;
 const ASSISTANT_FLATLIST_WINDOW_SIZE = 7;
-const ASSISTANT_MAINTAIN_VISIBLE_POS = { minIndexForVisible: 0 };
+/**
+ * Disabled (`undefined`) on the inverted assistant FlatList so native iOS/Android
+ * `maintainVisibleContentPosition` never fights `scrollToOffset(0)` or pushes new turns
+ * past the top edge. Natural bottom-anchored follow, drag-yield, and 「到最新」 jump
+ * live in `chatViewportAnchor.ts` (aligned with `chat.tsx`).
+ */
+const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<AssistantItem>["maintainVisibleContentPosition"] = undefined;
+const ASSISTANT_JUMP_LATEST_PILL_HEIGHT = 32;
+const ASSISTANT_JUMP_LATEST_PILL_PAD_X = 12;
+const ASSISTANT_JUMP_LATEST_ICON_SIZE = 14;
 
 /** Shared WeakMap cache so every assistant `Bubble` hits `md.tsx`'s compiled style/renderer cache 100%. */
 const assistantMdStyleCache = new WeakMap<Palette, Map<number, ReturnType<typeof mdStyles>>>();
 
 const AssistantRowGap = memo(function AssistantRowGap() {
   return <View style={{ height: space.md }} />;
-});
-
-/** Lightweight per-row `onLayout` reporter feeding real measured heights into the golden viewport anchor. */
-const AssistantMeasuredRow = memo(function AssistantMeasuredRow({
-  itemKey,
-  onMeasure,
-  children,
-}: {
-  itemKey: string;
-  onMeasure: (key: string, height: number) => void;
-  children: ReactNode;
-}) {
-  const handleLayout = useCallback(
-    (e: LayoutChangeEvent) => {
-      onMeasure(itemKey, e.nativeEvent.layout.height);
-    },
-    [itemKey, onMeasure],
-  );
-  return <View onLayout={handleLayout}>{children}</View>;
 });
 
 /** Memoized completed-block Markdown leaf so active streaming never re-parses finished paragraphs. */
@@ -283,7 +273,7 @@ export default function AssistantScreen() {
   }, [teaHouseEnabled, routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const [anchorRequest, setAnchorRequest] = useState<{ seq: number; turnKey: string | null }>({ seq: 0, turnKey: null });
+  const [sendScrollSeq, setSendScrollSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
@@ -299,9 +289,11 @@ export default function AssistantScreen() {
   useEffect(() => {
     const opened = screenKeyboardOpen && !prevScreenKbOpen.current;
     prevScreenKbOpen.current = screenKeyboardOpen;
-    if (!opened) return;
+    if (!opened || !atBottomRef.current) return;
     const raf = requestAnimationFrame(() => {
-      list.current?.scrollToOffset({ offset: 0, animated: false });
+      if (atBottomRef.current) {
+        list.current?.scrollToOffset({ offset: 0, animated: false });
+      }
     });
     return () => cancelAnimationFrame(raf);
   }, [screenKeyboardOpen]);
@@ -360,18 +352,7 @@ export default function AssistantScreen() {
       // Clear draft immediately when it still matches the submitted text; on error restore ONLY if user hasn't typed a new draft.
       useAssistantDraft.getState().applySendResult(raw, true);
       const sendPromise = sendToAssistant(t);
-      const latestItems = useAssistant.getState().items;
-      let latestUserKey: string | null = null;
-      for (let i = latestItems.length - 1; i >= 0; i -= 1) {
-        const candidate = latestItems[i]!;
-        if (candidate.role === "user") {
-          latestUserKey = getAssistantItemRenderKey(candidate);
-          break;
-        }
-      }
-      setAnchorRequest((prev) => ({ seq: prev.seq + 1, turnKey: latestUserKey }));
-      list.current?.scrollToOffset({ offset: 0, animated: false });
-      atBottomRef.current = true;
+      setSendScrollSeq((prev) => prev + 1);
       await sendPromise;
       return true;
     } catch (e) {
@@ -675,7 +656,7 @@ export default function AssistantScreen() {
           atBottomRef={atBottomRef}
           scopeKey={server ?? "default"}
           chatVisible={segment === "chat" && focused}
-          anchorRequest={anchorRequest}
+          sendScrollSeq={sendScrollSeq}
           items={items}
           loaded={loaded}
           busy={busy}
@@ -826,7 +807,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef,
   scopeKey,
   chatVisible,
-  anchorRequest,
+  sendScrollSeq,
   items,
   loaded,
   busy,
@@ -846,7 +827,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
-  anchorRequest: { seq: number; turnKey: string | null };
+  sendScrollSeq: number;
   items: readonly AssistantItem[];
   loaded: boolean;
   busy: boolean;
@@ -864,16 +845,18 @@ const AssistantChatBody = memo(function AssistantChatBody({
 }) {
   const p = usePalette();
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
-  const [anchorState, setAnchorState] = useState<ChatViewportAnchorState>(() =>
-    createChatViewportAnchorState({ baseBottomInsetPx: space.md }),
-  );
-  const anchorStateRef = useRef(anchorState);
-  anchorStateRef.current = anchorState;
-  const itemHeightsRef = useRef<Map<string, number>>(new Map());
-  const thinkingHeightRef = useRef(0);
-  const lastScrollOffsetRef = useRef(0);
+  const scrollFlowRef = useRef<MobileChatScrollFlowState>(createChatScrollFlowState());
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const lastHandledSendSeqRef = useRef(0);
-  const prevSpacerHeightRef = useRef(0);
+
+  const syncScrollFlow = useCallback(
+    (next: MobileChatScrollFlowState) => {
+      scrollFlowRef.current = next;
+      atBottomRef.current = next.stickToBottom;
+      setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
+    },
+    [atBottomRef],
+  );
 
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
@@ -897,7 +880,6 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
-  const orderedRenderKeys = useMemo(() => items.map((it) => getAssistantItemRenderKey(it)), [items]);
   const data = useMemo(() => [...items].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
@@ -922,124 +904,113 @@ const AssistantChatBody = memo(function AssistantChatBody({
     );
   }, [busy, items]);
   const showStandaloneThinking = busy && !latestOwnsLiveProgress;
-  const showStandaloneThinkingRef = useRef(showStandaloneThinking);
-  showStandaloneThinkingRef.current = showStandaloneThinking;
-
-  const activeTurnKeys = useMemo(
-    () => resolveChronologicalActiveTurnKeys(orderedRenderKeys, anchorState.activeTurnId),
-    [orderedRenderKeys, anchorState.activeTurnId],
-  );
-  const activeTurnKeysRef = useRef(activeTurnKeys);
-  activeTurnKeysRef.current = activeTurnKeys;
-
-  const recomputeActiveTurnHeight = useCallback(() => {
-    const cur = anchorStateRef.current;
-    if (!cur.activeTurnId || cur.userScrolledAway) return;
-    const keys = activeTurnKeysRef.current;
-    if (!keys) return;
-    const measured = computeMeasuredTurnHeight({
-      activeTurnKeys: keys,
-      heightsByKey: itemHeightsRef.current,
-      rowGapPx: space.md,
-      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
-      pendingTransitionFloorHeight: thinkingHeightRef.current,
-    });
-    setAnchorState((prev) => updateActiveTurnHeight(prev, measured));
-  }, []);
 
   useEffect(() => {
-    if (anchorRequest.seq <= 0 || anchorRequest.seq === lastHandledSendSeqRef.current) return;
-    lastHandledSendSeqRef.current = anchorRequest.seq;
-    let targetKey = anchorRequest.turnKey;
-    if (!targetKey) {
-      for (let i = items.length - 1; i >= 0; i -= 1) {
-        const it = items[i]!;
-        if (it.role === "user") {
-          targetKey = getAssistantItemRenderKey(it);
-          break;
-        }
-      }
+    if (sendScrollSeq <= 0 || sendScrollSeq === lastHandledSendSeqRef.current) return;
+    lastHandledSendSeqRef.current = sendScrollSeq;
+    const action = resolveSendScrollAction(scrollFlowRef.current);
+    syncScrollFlow(action.nextState);
+    if (action.shouldScrollToBottom) {
+      listRef.current?.scrollToOffset({ offset: 0, animated: action.animated });
     }
-    if (!targetKey) return;
-    if (!showStandaloneThinkingRef.current) {
-      thinkingHeightRef.current = 0;
-    }
-    const existingKeys = resolveChronologicalActiveTurnKeys(orderedRenderKeys, targetKey);
-    const initialMeasured = computeMeasuredTurnHeight({
-      activeTurnKeys: existingKeys,
-      heightsByKey: itemHeightsRef.current,
-      rowGapPx: space.md,
-      trailingIndicatorHeight: showStandaloneThinkingRef.current ? thinkingHeightRef.current : 0,
-      pendingTransitionFloorHeight: thinkingHeightRef.current,
-    });
-    setAnchorState((prev) => activateViewportAnchorForTurn(prev, targetKey, initialMeasured));
-  }, [anchorRequest.seq, anchorRequest.turnKey, items, orderedRenderKeys]);
+  }, [listRef, sendScrollSeq, syncScrollFlow]);
 
   useEffect(() => {
-    itemHeightsRef.current.clear();
-    thinkingHeightRef.current = 0;
-    setAnchorState((prev) => clearViewportAnchor(prev));
-  }, [scopeKey]);
+    syncScrollFlow(createChatScrollFlowState());
+  }, [scopeKey, syncScrollFlow]);
 
   useEffect(() => {
-    if (anchorState.activeTurnId && activeTurnKeys === null) {
-      setAnchorState((prev) => clearViewportAnchor(prev));
-      return;
+    if (items.length === 0) {
+      syncScrollFlow(createChatScrollFlowState());
     }
-    recomputeActiveTurnHeight();
-  }, [activeTurnKeys, anchorState.activeTurnId, recomputeActiveTurnHeight, showStandaloneThinking]);
-
-  const anchorMetrics = useMemo(() => computeViewportAnchorMetrics(anchorState), [anchorState]);
-  const anchorMetricsRef = useRef(anchorMetrics);
-  anchorMetricsRef.current = anchorMetrics;
+  }, [items.length, syncScrollFlow]);
 
   useEffect(() => {
-    const prevSpacer = prevSpacerHeightRef.current;
-    prevSpacerHeightRef.current = anchorMetrics.bottomSpacerHeight;
-    if (!anchorMetrics.shouldPinToAnchor) return;
-    if (
-      anchorMetrics.bottomSpacerHeight > prevSpacer + VIEWPORT_HEIGHT_EPSILON_PX ||
-      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
-    ) {
-      const raf = requestAnimationFrame(() => {
-        if (!anchorMetricsRef.current.shouldPinToAnchor) return;
-        listRef.current?.scrollToOffset({ offset: 0, animated: false });
-        atBottomRef.current = true;
-      });
-      return () => cancelAnimationFrame(raf);
+    if (!chatVisible) {
+      syncScrollFlow(reduceChatVisibilityHidden(scrollFlowRef.current));
     }
-  }, [anchorMetrics.bottomSpacerHeight, anchorMetrics.shouldPinToAnchor, anchorState.sendEpoch, atBottomRef, listRef]);
+  }, [chatVisible, syncScrollFlow]);
 
-  const handleListLayout = useCallback((e: LayoutChangeEvent) => {
-    setAnchorState((prev) => updateViewportHeight(prev, e.nativeEvent.layout.height, space.md));
-  }, []);
-
-  const handleItemMeasure = useCallback(
-    (itemKey: string, height: number) => {
-      if (!recordBoundedItemHeight(itemHeightsRef.current, itemKey, height)) return;
-      recomputeActiveTurnHeight();
-    },
-    [recomputeActiveTurnHeight],
-  );
-
-  const handleThinkingLayout = useCallback(
+  const handleListLayout = useCallback(
     (e: LayoutChangeEvent) => {
-      const h = e.nativeEvent.layout.height;
-      if (Math.abs(thinkingHeightRef.current - h) < VIEWPORT_HEIGHT_EPSILON_PX) return;
-      thinkingHeightRef.current = h;
-      recomputeActiveTurnHeight();
+      const nextHeight = e.nativeEvent.layout.height;
+      if (!(nextHeight > 0)) return;
+      syncScrollFlow(
+        reduceChatScrollMetrics(scrollFlowRef.current, {
+          offsetY: scrollFlowRef.current.scrollOffsetY,
+          viewportHeight: nextHeight,
+        }),
+      );
     },
-    [recomputeActiveTurnHeight],
+    [syncScrollFlow],
   );
 
-  const handleReleaseViewportAnchor = useCallback(() => {
-    setAnchorState((prev) => markUserScrolledAway(prev));
-  }, []);
-
-  const viewportDragProps = useMemo(
-    () => createViewportDragReleaseProps(handleReleaseViewportAnchor),
-    [handleReleaseViewportAnchor],
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      syncScrollFlow(
+        reduceChatScrollMetrics(scrollFlowRef.current, {
+          offsetY: contentOffset.y,
+          contentHeight: contentSize.height,
+          viewportHeight: layoutMeasurement.height,
+        }),
+      );
+    },
+    [syncScrollFlow],
   );
+
+  const handleContentSizeChange = useCallback(
+    (_width: number, height: number) => {
+      const next = reduceChatScrollMetrics(scrollFlowRef.current, {
+        offsetY: scrollFlowRef.current.scrollOffsetY,
+        contentHeight: height,
+      });
+      syncScrollFlow(next);
+      if (shouldAutoFollowOnContentGrowth(next)) {
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      }
+    },
+    [listRef, syncScrollFlow],
+  );
+
+  const handleBeginDrag = useCallback(() => {
+    syncScrollFlow(reduceChatScrollBeginDrag(scrollFlowRef.current));
+  }, [syncScrollFlow]);
+
+  const handleEndDragOrMomentum = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      syncScrollFlow(
+        reduceChatScrollEndDrag(scrollFlowRef.current, {
+          offsetY: contentOffset.y,
+          contentHeight: contentSize.height,
+          viewportHeight: layoutMeasurement.height,
+        }),
+      );
+    },
+    [syncScrollFlow],
+  );
+
+  const handleMomentumBegin = useCallback(() => {
+    syncScrollFlow(reduceChatMomentumBegin(scrollFlowRef.current));
+  }, [syncScrollFlow]);
+
+  const scrollDragProps = useMemo(
+    () =>
+      createChatScrollDragProps<NativeSyntheticEvent<NativeScrollEvent>>({
+        onBeginDrag: handleBeginDrag,
+        onEndDrag: handleEndDragOrMomentum,
+        onMomentumBegin: handleMomentumBegin,
+        onMomentumEnd: handleEndDragOrMomentum,
+      }),
+    [handleBeginDrag, handleEndDragOrMomentum, handleMomentumBegin],
+  );
+
+  const handleJumpToLatest = useCallback(() => {
+    const action = resolveJumpToLatestAction(scrollFlowRef.current);
+    syncScrollFlow(action.nextState);
+    listRef.current?.scrollToOffset({ offset: action.offset, animated: action.animated });
+  }, [listRef, syncScrollFlow]);
 
   const renderItem = useCallback(
     ({ item }: { item: AssistantItem }) => {
@@ -1047,54 +1018,25 @@ const AssistantChatBody = memo(function AssistantChatBody({
       const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
       const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
       return (
-        <AssistantMeasuredRow itemKey={renderKey} onMeasure={handleItemMeasure}>
-          <Bubble
-            item={item}
-            streaming={isTurnActive}
-            busyLabel={isTurnActive ? busyLabel : null}
-            freshLive={Boolean(freshLiveIds?.has(item.id))}
-            streamKey={`${scopeKey}:${renderKey}`}
-            onOpenTask={onOpenTask}
-            onPrefillReply={onPrefillReply}
-            onError={onError}
-          />
-        </AssistantMeasuredRow>
+        <Bubble
+          item={item}
+          streaming={isTurnActive}
+          busyLabel={isTurnActive ? busyLabel : null}
+          freshLive={Boolean(freshLiveIds?.has(item.id))}
+          streamKey={`${scopeKey}:${renderKey}`}
+          onOpenTask={onOpenTask}
+          onPrefillReply={onPrefillReply}
+          onError={onError}
+        />
       );
     },
-    [busy, busyLabel, freshLiveIds, handleItemMeasure, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
-  const headerNode = useMemo(() => {
-    const spacerHeight = anchorMetrics.bottomSpacerHeight;
-    if (!showStandaloneThinking && spacerHeight <= 0) return undefined;
-    return (
-      <View>
-        {showStandaloneThinking ? (
-          <View onLayout={handleThinkingLayout}>
-            <Thinking label={busyLabel} name={companionName} />
-          </View>
-        ) : null}
-        {spacerHeight > 0 ? <View pointerEvents="none" style={{ height: spacerHeight }} /> : null}
-      </View>
-    );
-  }, [anchorMetrics.bottomSpacerHeight, busyLabel, companionName, handleThinkingLayout, showStandaloneThinking]);
-  const handleScroll = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const offsetY = e.nativeEvent.contentOffset.y;
-      lastScrollOffsetRef.current = offsetY;
-      atBottomRef.current = offsetY < ASSISTANT_AT_BOTTOM_OFFSET_PX;
-    },
-    [atBottomRef],
+  const headerNode = useMemo(
+    () => (showStandaloneThinking ? <Thinking label={busyLabel} name={companionName} /> : undefined),
+    [busyLabel, companionName, showStandaloneThinking],
   );
-  const handleContentSizeChange = useCallback(() => {
-    if (
-      anchorMetricsRef.current.shouldPinToAnchor &&
-      lastScrollOffsetRef.current > VIEWPORT_HEIGHT_EPSILON_PX
-    ) {
-      listRef.current?.scrollToOffset({ offset: 0, animated: false });
-      atBottomRef.current = true;
-    }
-  }, [atBottomRef, listRef]);
 
   if (!loaded && !data.length && !busy) {
     return (
@@ -1110,28 +1052,60 @@ const AssistantChatBody = memo(function AssistantChatBody({
   }
 
   return (
-    <FlatList
-      ref={listRef}
-      data={data}
-      inverted
-      keyExtractor={keyExtractor}
-      ItemSeparatorComponent={AssistantRowGap}
-      maintainVisibleContentPosition={ASSISTANT_MAINTAIN_VISIBLE_POS}
-      initialNumToRender={ASSISTANT_FLATLIST_INITIAL_RENDER}
-      maxToRenderPerBatch={ASSISTANT_FLATLIST_BATCH_SIZE}
-      windowSize={ASSISTANT_FLATLIST_WINDOW_SIZE}
-      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
-      keyboardShouldPersistTaps="handled"
-      contentContainerStyle={contentStyle}
-      renderItem={renderItem}
-      ListHeaderComponent={headerNode}
-      onLayout={handleListLayout}
-      onContentSizeChange={handleContentSizeChange}
-      onScroll={handleScroll}
-      scrollEventThrottle={16}
-      removeClippedSubviews={false}
-      {...viewportDragProps}
-    />
+    <View style={{ flex: 1 }}>
+      <FlatList
+        ref={listRef}
+        data={data}
+        inverted
+        keyExtractor={keyExtractor}
+        ItemSeparatorComponent={AssistantRowGap}
+        maintainVisibleContentPosition={ASSISTANT_MAINTAIN_VISIBLE_POS}
+        initialNumToRender={ASSISTANT_FLATLIST_INITIAL_RENDER}
+        maxToRenderPerBatch={ASSISTANT_FLATLIST_BATCH_SIZE}
+        windowSize={ASSISTANT_FLATLIST_WINDOW_SIZE}
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={contentStyle}
+        renderItem={renderItem}
+        ListHeaderComponent={headerNode}
+        onLayout={handleListLayout}
+        onContentSizeChange={handleContentSizeChange}
+        onScroll={handleScroll}
+        scrollEventThrottle={16}
+        removeClippedSubviews={false}
+        {...scrollDragProps}
+      />
+      {showJumpToLatest ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="到最新"
+          onPress={handleJumpToLatest}
+          hitSlop={6}
+          style={({ pressed }) => ({
+            position: "absolute",
+            right: padRight,
+            bottom: space.sm,
+            height: ASSISTANT_JUMP_LATEST_PILL_HEIGHT,
+            paddingHorizontal: ASSISTANT_JUMP_LATEST_PILL_PAD_X,
+            borderRadius: radius.pill,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            backgroundColor: pressed ? p.surface3 : p.surface,
+            borderWidth: 1,
+            borderColor: p.divider,
+            shadowColor: p.shadow,
+            shadowOpacity: p.dark ? 0.22 : 0.08,
+            shadowRadius: 8,
+            shadowOffset: { width: 0, height: 2 },
+            elevation: p.dark ? 0 : 2,
+          })}
+        >
+          <MaterialCommunityIcons name="arrow-down" size={ASSISTANT_JUMP_LATEST_ICON_SIZE} color={p.ink} />
+          <Text style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>到最新</Text>
+        </Pressable>
+      ) : null}
+    </View>
   );
 });
 
@@ -2192,6 +2166,13 @@ const AssistantExecChain = memo(function AssistantExecChain({
     hasRunningStep: false,
     totalCount: totalDisplayedSteps,
   });
+  const livePresentation = resolveMobileExecLivePresentation({
+    isLive,
+    open,
+    settledCollapsed,
+    hasRunningThinking: timeline.hasRunningThinking,
+    hasRunningTool: Boolean(timeline.runningToolTitle),
+  });
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
@@ -2293,6 +2274,9 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     >
                       {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
+                    {isRunningThinking && livePresentation.inlineElapsedOnRunningThinking ? (
+                      <AssistantLiveElapsed active={isLive} startedAt={startedAt} color={p.faint} />
+                    ) : null}
                     {entry.expandable ? (
                       <MaterialCommunityIcons
                         name={isExpanded ? "chevron-down" : "chevron-right"}
@@ -2320,7 +2304,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
               );
             }
             const toolIcon = entry.iconName ?? classifyMobileToolIconName(entry.title);
-            const toolPreview = entry.preview?.trim() ?? "";
+            const toolPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
             return (
               <View key={entry.id} style={{ gap: 3 }}>
                 <Pressable
@@ -2385,40 +2369,39 @@ const AssistantExecChain = memo(function AssistantExecChain({
               </View>
             );
           })}
-          {timeline.showTailPlanning ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 1 }}>
-              <ActivityIndicator size={11} color={p.accentText} />
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12, lineHeight: 17, fontFamily: fonts.bodySemi }}
-              >
-                思考中… · {planningLabel}
-              </Text>
-            </View>
-          ) : null}
         </ScrollView>
       ) : null}
-      {!settledCollapsed ? (
+      {livePresentation.showFooter ? (
         <View
           accessibilityLiveRegion={isLive ? "polite" : "none"}
           style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
         >
-          <MaterialCommunityIcons
-            name={
-              isLive
-                ? timeline.runningToolTitle
-                  ? "wrench-outline"
-                  : "head-lightbulb-outline"
-                : "check-circle-outline"
-            }
-            size={13}
-            color={isLive ? p.muted : p.faint}
-          />
+          {livePresentation.footerUsesSpinner ? (
+            <ActivityIndicator size={11} color={p.accentText} />
+          ) : (
+            <MaterialCommunityIcons
+              name={
+                isLive
+                  ? timeline.runningToolTitle
+                    ? "wrench-outline"
+                    : "head-lightbulb-outline"
+                  : "check-circle-outline"
+              }
+              size={13}
+              color={isLive ? p.muted : p.faint}
+            />
+          )}
           {isLive ? (
             <AssistantLiveElapsed
               active={isLive}
               startedAt={startedAt}
-              prefix={timeline.runningToolTitle ? "调用工具中，用时 " : "深度推演中，用时 "}
+              prefix={
+                timeline.runningToolTitle
+                  ? "调用工具中，用时 "
+                  : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
+                    ? `${planningLabel.replace(/[…\.]+$/, "")} · 用时 `
+                    : "深度推演中，用时 "
+              }
               suffix=" …"
               color={p.muted}
             />
@@ -2483,7 +2466,15 @@ const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
 
   if (!active) return null;
   return (
-    <Text style={{ color: color ?? p.faint, fontSize: prefix ? 12 : 11, fontFamily: prefix ? fonts.bodySemi : fonts.mono }}>
+    <Text
+      numberOfLines={1}
+      style={{
+        flexShrink: 1,
+        color: color ?? p.faint,
+        fontSize: prefix ? 12 : 11,
+        fontFamily: prefix ? fonts.bodySemi : fonts.mono,
+      }}
+    >
       {prefix}
       {formatMobileLiveElapsed(elapsedMs)}
       {suffix}
