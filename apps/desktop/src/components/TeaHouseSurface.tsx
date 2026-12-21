@@ -31,12 +31,15 @@ import {
   TEA_PROFILE_AVATAR_IDS,
   TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
+  formatTeaVaultSummary,
   normalizeTeaSpecialties,
   type TeaDecryptedMessage,
   type TeaPeerView,
   type TeaPublicIdentity,
   type TeaRoomSummary,
 } from "@herdr-pocket/protocol";
+import { assistantAvatarStore } from "../lib/assistantAvatarStore";
+import { settingsStore } from "../lib/store";
 import {
   acceptPendingTeaInvite,
   applyTeaVaultSyncKey,
@@ -57,6 +60,7 @@ import {
   previewTeaInviteLink,
   regenerateTeaVaultSyncKey,
   removeTeaPeer,
+  resetAndInitTeaHouse,
   resolveTeaAnimatedAvatarSrc,
   resolveTeaAvatarSrc,
   resolveTeaSelfName,
@@ -66,6 +70,7 @@ import {
   sendTeaMessage,
   setTeaCreateGroupOpen,
   setTeaE2eeModalOpen,
+  setTeaResetConfirmOpen,
   setTeaRosterFilter,
   setTeaSideSubView,
   teaHouseStore,
@@ -549,7 +554,15 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 }) {
   const toast = useToast();
   const state = teaHouseStore.use((s) => s);
-  const selfName = resolveTeaSelfName(state.identity);
+  const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
+  const deviceName = settingsStore.use((s) => s.deviceName);
+  const vaultSummary = useMemo(() => formatTeaVaultSummary(state.vaultMeta), [state.vaultMeta]);
+  const selfName = resolveTeaSelfName(state.identity, {
+    vaultLocked: state.vaultLocked,
+    hasSocialData: !vaultSummary.isEmptyShell,
+    assistantCustomName,
+    deviceName,
+  });
   const selfAvatarSrc = resolveTeaAvatarSrc(state.identity?.avatarId);
   const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
 
@@ -558,6 +571,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
   const [revealVaultKey, setRevealVaultKey] = useState(false);
   const [vaultKeyInput, setVaultKeyInput] = useState("");
   const [vaultBusy, setVaultBusy] = useState(false);
+  const [oneClickBusy, setOneClickBusy] = useState(false);
 
   const [inviteBusy, setInviteBusy] = useState(false);
   const [pasteLink, setPasteLink] = useState("");
@@ -631,6 +645,18 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
       toast("同步密钥校验失败，请核对后重试", true);
     } finally {
       setVaultBusy(false);
+    }
+  };
+
+  const handleSideOneClickInit = async () => {
+    setOneClickBusy(true);
+    try {
+      await resetAndInitTeaHouse();
+      toast("茶话会已初始化，现在可以邀请好友了");
+    } catch {
+      toast("初始化失败，请稍后重试", true);
+    } finally {
+      setOneClickBusy(false);
     }
   };
 
@@ -903,27 +929,41 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           ))}
         </div>
         <div className="tea-comp-actions">
-          <PocketButton
-            size="sm"
-            variant="soft"
-            className="tea-mini-action"
-            data-testid="tea-side-toggle-wide-btn"
-            onClick={toggleTeaSideExpanded}
-          >
-            <Columns2 size={12} />
-            <span>{state.sideExpanded ? "收为单栏" : "展开双栏"}</span>
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            className="tea-mini-action"
-            data-testid="tea-side-quick-invite-btn"
-            disabled={state.vaultLocked}
-            onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
-          >
-            <Link2 size={12} />
-            <span>发邀请</span>
-          </PocketButton>
+          {!state.vaultLocked ? (
+            <>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                className="tea-mini-action"
+                data-testid="tea-side-toggle-wide-btn"
+                onClick={toggleTeaSideExpanded}
+              >
+                <Columns2 size={12} />
+                <span>{state.sideExpanded ? "收为单栏" : "展开双栏"}</span>
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                className="tea-mini-action"
+                data-testid="tea-side-quick-invite-btn"
+                onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
+              >
+                <Link2 size={12} />
+                <span>发邀请</span>
+              </PocketButton>
+            </>
+          ) : (
+            <PocketButton
+              size="sm"
+              variant="soft"
+              className="tea-mini-action"
+              data-testid="tea-side-open-full-btn"
+              onClick={onExpandFull}
+            >
+              <Maximize2 size={12} />
+              <span>展开全屏</span>
+            </PocketButton>
+          )}
         </div>
       </div>
 
@@ -940,29 +980,39 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                 src={selfAnimatedSrc}
                 alt={selfName}
                 size={38}
-                live={subView === "card"}
+                live={subView === "card" && !state.vaultLocked}
                 testId="tea-self-avatar-pulse-btn"
               />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="tea-account-name-row">
                   <strong className="truncate" data-testid="tea-account-display-name">{selfName}</strong>
-                  <span className="tea-online-dot" aria-hidden="true" />
+                  <span
+                    className={`tea-online-dot${state.vaultLocked ? " is-pending" : ""}`}
+                    aria-hidden="true"
+                  />
                 </div>
                 <div className="tea-account-status truncate" data-testid="tea-account-status-text">
-                  {state.identity?.statusText || "暂未设置个人状态"}
+                  {state.vaultLocked
+                    ? vaultSummary.isEmptyShell
+                      ? "点下方按钮即可在本机启用"
+                      : vaultSummary.deviceLabel
+                        ? `已在 ${vaultSummary.deviceLabel} 初始化`
+                        : "需同步密钥解锁或重新初始化"
+                    : state.identity?.statusText || "暂未设置个人状态"}
                 </div>
               </div>
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                className="tea-mini-action"
-                data-testid="tea-account-edit-btn"
-                disabled={state.vaultLocked}
-                onClick={() => setEditingProfile((v) => !v)}
-              >
-                <Pencil size={11} />
-                <span>{editingProfile ? "收起" : "编辑"}</span>
-              </PocketButton>
+              {!state.vaultLocked ? (
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  className="tea-mini-action"
+                  data-testid="tea-account-edit-btn"
+                  onClick={() => setEditingProfile((v) => !v)}
+                >
+                  <Pencil size={11} />
+                  <span>{editingProfile ? "收起" : "编辑"}</span>
+                </PocketButton>
+              ) : null}
             </div>
 
             {editingProfile && !state.vaultLocked ? (
@@ -972,29 +1022,29 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               />
             ) : null}
 
-            <div className="tea-fp-strip" data-testid="tea-account-fingerprint">
-              <span className="truncate">
-                {state.identity
-                  ? formatProfileSpecialtyLine(state.identity, "编辑名片，展示你和助理的擅长方向")
-                  : state.vaultLocked
-                    ? "等待从另一台设备导入同步密钥"
+            {!state.vaultLocked ? (
+              <div className="tea-fp-strip" data-testid="tea-account-fingerprint">
+                <span className="truncate">
+                  {state.identity
+                    ? formatProfileSpecialtyLine(state.identity, "编辑名片，展示你和助理的擅长方向")
                     : "正在准备茶话会名片…"}
-              </span>
-            </div>
+                </span>
+              </div>
+            ) : null}
 
-            {(subView === "card" || vaultExpanded || state.vaultLocked) ? (
+            {!state.vaultLocked && (subView === "card" || vaultExpanded) ? (
               <div className="tea-vault-box" data-testid="tea-side-vault-section">
                 <div className="tea-vault-hd">
                   <button
                     type="button"
                     className="tea-vault-toggle"
                     data-testid="tea-side-vault-toggle-btn"
-                    aria-expanded={vaultExpanded || state.vaultLocked}
+                    aria-expanded={vaultExpanded}
                     onClick={() => setVaultExpanded((v) => !v)}
                   >
                     <KeyRound size={11.5} />
-                    <span>{state.vaultLocked ? "多端同步待解锁" : "多端同步"}</span>
-                    {vaultExpanded || state.vaultLocked ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    <span>多端同步</span>
+                    {vaultExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                   </button>
                   <button
                     type="button"
@@ -1006,9 +1056,9 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                   </button>
                 </div>
 
-                {vaultExpanded || state.vaultLocked ? (
+                {vaultExpanded ? (
                   <div className="tea-vault-body">
-                    {!state.vaultLocked && state.vaultSyncKey ? (
+                    {state.vaultSyncKey ? (
                       <>
                         <div className="tea-vault-key-line mono" data-testid="tea-side-vault-key-display">
                           {revealVaultKey ? state.vaultSyncKey : maskTeaVaultSyncKey(state.vaultSyncKey)}
@@ -1044,7 +1094,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                         data-testid="tea-side-vault-key-input"
                         value={vaultKeyInput}
                         onChange={(e) => setVaultKeyInput(e.target.value)}
-                        placeholder={state.vaultLocked ? "输入主设备同步密钥解锁" : "跨设备导入密钥 / 口令"}
+                        placeholder="跨设备导入密钥 / 口令"
                       />
                       <PocketButton
                         size="sm"
@@ -1053,13 +1103,13 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                         disabled={vaultBusy || vaultKeyInput.trim().length < 8}
                         onClick={() => void handleApplyVaultKey()}
                       >
-                        {state.vaultLocked ? "解锁" : "导入"}
+                        导入
                       </PocketButton>
                     </div>
                   </div>
                 ) : null}
               </div>
-            ) : (
+            ) : !state.vaultLocked ? (
               <div className="tea-vault-box" data-testid="tea-side-vault-section">
                 <div className="tea-vault-hd">
                   <button
@@ -1083,11 +1133,78 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                   </button>
                 </div>
               </div>
-            )}
+            ) : null}
           </section>
 
+          {state.vaultLocked ? (
+            <section
+              className="tea-side-init-card"
+              data-testid="tea-side-init-card"
+              data-init-mode={vaultSummary.isEmptyShell ? "empty-shell" : "has-data"}
+            >
+              <div className="tea-init-card-title">
+                {vaultSummary.isEmptyShell ? "开启本机茶话会" : "多端同步待解锁"}
+              </div>
+              <div className="tea-init-summary" data-testid="tea-side-vault-meta-summary">
+                {vaultSummary.summaryLine}
+              </div>
+              {vaultSummary.isEmptyShell ? (
+                <>
+                  <div className="tea-init-card-desc">
+                    点一下即可在本机初始化茶话会，完成后就能直接邀请好友。
+                  </div>
+                  <PocketButton
+                    size="sm"
+                    variant="primary"
+                    style={{ width: "100%" }}
+                    data-testid="tea-side-one-click-init-btn"
+                    disabled={oneClickBusy}
+                    onClick={() => void handleSideOneClickInit()}
+                  >
+                    <Sparkles size={12} />
+                    <span>{oneClickBusy ? "正在初始化…" : "一键初始化茶话会"}</span>
+                  </PocketButton>
+                  <button
+                    type="button"
+                    className="tea-text-link"
+                    data-testid="tea-side-open-sync-key-btn"
+                    onClick={() => setTeaE2eeModalOpen(true)}
+                  >
+                    或从已有设备输入同步密钥
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="tea-init-card-desc">
+                    在原设备的茶话会设置里复制同步密钥即可解锁；不再需要旧数据时也可以重新初始化。
+                  </div>
+                  <PocketButton
+                    size="sm"
+                    variant="primary"
+                    style={{ width: "100%" }}
+                    data-testid="tea-side-unlock-sync-key-btn"
+                    onClick={() => setTeaE2eeModalOpen(true)}
+                  >
+                    <KeyRound size={12} />
+                    <span>输入多端同步密钥</span>
+                  </PocketButton>
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    style={{ width: "100%" }}
+                    data-testid="tea-side-reinit-local-btn"
+                    onClick={() => setTeaResetConfirmOpen(true)}
+                  >
+                    <RefreshCw size={12} />
+                    <span>在本机重新初始化</span>
+                  </PocketButton>
+                </>
+              )}
+            </section>
+          ) : null}
+
           {/* Sub-view: Contacts Directory (`好友`) */}
-          {subView === "contacts" ? (
+          {!state.vaultLocked && subView === "contacts" ? (
             <section className="tea-list-section" data-testid="tea-side-contacts-view" aria-label="好友列表">
               <div className="tea-section-hd">
                 <div className="tea-section-title">
@@ -1186,7 +1303,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           ) : null}
 
           {/* Sub-view: Chats (`消息` — unified hairline friends + groups list) */}
-          {subView === "chats" ? (
+          {!state.vaultLocked && subView === "chats" ? (
             <>
               <section
                 className="tea-list-section"
@@ -1344,6 +1461,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           ) : null}
 
           {/* Inline Universal Invite Strip (compact in `chats`, primary focus in `card`) */}
+          {!state.vaultLocked ? (
           <section
             className="tea-invite-strip"
             data-testid="tea-type-card-invite"
@@ -1436,10 +1554,11 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               </PocketButton>
             ) : null}
           </section>
+          ) : null}
         </div>
 
         {/* Right Thread Column rendered side-by-side when 2-Column Split (`展开双栏`) is ON */}
-        {wideSplit ? renderThreadColumn(threadRoom, false) : null}
+        {!state.vaultLocked && wideSplit ? renderThreadColumn(threadRoom, false) : null}
       </div>
     </div>
   );
@@ -1548,12 +1667,14 @@ function RosterList({
 
   if (filtered.length === 0) {
     return (
-      <div className="tea-empty-box">
-        <Users size={18} />
-        <div style={{ fontSize: 12.5 }}>
+      <div className="tea-rail-empty-hint" data-testid="tea-rail-empty-hint">
+        <Users size={16} />
+        <div>
           {filter === "group"
-            ? "还没有群聊，点上方「新建群聊」即可发起"
-            : "点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊"}
+            ? "暂无群聊"
+            : filter === "dm"
+              ? "暂无好友会话"
+              : "暂无好友会话"}
         </div>
       </div>
     );
@@ -1607,7 +1728,15 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
 }) {
   const toast = useToast();
   const state = teaHouseStore.use((s) => s);
-  const selfName = resolveTeaSelfName(state.identity);
+  const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
+  const deviceName = settingsStore.use((s) => s.deviceName);
+  const vaultSummary = useMemo(() => formatTeaVaultSummary(state.vaultMeta), [state.vaultMeta]);
+  const selfName = resolveTeaSelfName(state.identity, {
+    vaultLocked: state.vaultLocked,
+    hasSocialData: !vaultSummary.isEmptyShell,
+    assistantCustomName,
+    deviceName,
+  });
   const selfAvatarSrc = resolveTeaAvatarSrc(state.identity?.avatarId);
   const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
 
@@ -1617,6 +1746,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
   const [membersOpen, setMembersOpen] = useState(false);
   const [confirmUnlinkPeerId, setConfirmUnlinkPeerId] = useState<string | null>(null);
   const [unlinking, setUnlinking] = useState(false);
+  const [oneClickBusy, setOneClickBusy] = useState(false);
 
   useEffect(() => {
     void ensureTeaHouseStarted().catch(() => {});
@@ -1676,6 +1806,26 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
     }
   };
 
+  const handleOneClickInit = async () => {
+    setOneClickBusy(true);
+    try {
+      await resetAndInitTeaHouse();
+      toast("茶话会已初始化，现在可以邀请好友了");
+    } catch {
+      toast("初始化茶话会失败，请稍后重试", true);
+    } finally {
+      setOneClickBusy(false);
+    }
+  };
+
+  const selfSubtitle = state.vaultLocked
+    ? vaultSummary.isEmptyShell
+      ? "点击右侧按钮即可在本机启用"
+      : vaultSummary.deviceLabel
+        ? `原设备：${vaultSummary.deviceLabel}`
+        : "需同步密钥解锁或重新初始化"
+    : formatProfileSpecialtyLine(state.identity, "日常研发 · 协作交流");
+
   return (
     <section className="tea-full" data-testid="tea-full-stage" aria-label="茶话会全屏空间">
       <div className="tea-rail">
@@ -1686,33 +1836,38 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
 
         <div className="tea-self-card-wrap">
           <div className="tea-self-card" data-testid="tea-self-card">
-            <PulsingAvatar src={selfAnimatedSrc} alt={selfName} size={42} live />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
-                <span className="truncate">{selfName}</span>
-                <span style={{ fontSize: 10.5, color: "var(--tea-online-text)", fontWeight: 650, flexShrink: 0 }}>在线</span>
+            <PulsingAvatar src={selfAnimatedSrc} alt={selfName} size={42} live={!state.vaultLocked} />
+            <div className="tea-self-card-meta">
+              <div className="tea-self-card-name-row">
+                <span className="truncate" data-testid="tea-self-name">{selfName}</span>
+                <span
+                  className={`tea-self-card-badge${state.vaultLocked ? " is-pending" : ""}`}
+                  data-testid="tea-self-status-badge"
+                >
+                  {state.vaultLocked ? (vaultSummary.isEmptyShell ? "未启用" : "待解锁") : "在线"}
+                </span>
               </div>
               <div
-                className="truncate"
-                style={{ fontSize: 11, color: "var(--tea-muted)", marginTop: 2 }}
+                className="tea-self-card-sub truncate"
                 data-testid="tea-self-specialty-line"
               >
-                {formatProfileSpecialtyLine(state.identity, "日常研发 · 协作交流")}
+                {selfSubtitle}
               </div>
             </div>
-            <PocketIconButton
-              size="sm"
-              tooltip="编辑名片与擅长方向"
-              active={editingSelf}
-              data-testid="tea-full-edit-profile-btn"
-              disabled={state.vaultLocked}
-              onClick={() => setEditingSelf((v) => !v)}
-            >
-              <Pencil size={13} />
-            </PocketIconButton>
+            {!state.vaultLocked ? (
+              <PocketIconButton
+                size="sm"
+                tooltip="编辑名片与擅长方向"
+                active={editingSelf}
+                data-testid="tea-full-edit-profile-btn"
+                onClick={() => setEditingSelf((v) => !v)}
+              >
+                <Pencil size={13} />
+              </PocketIconButton>
+            ) : null}
           </div>
 
-          {state.identity?.specialties && state.identity.specialties.length > 0 && !editingSelf ? (
+          {!state.vaultLocked && state.identity?.specialties && state.identity.specialties.length > 0 && !editingSelf ? (
             <div className="tea-spec-chips" data-testid="tea-self-specialties">
               {state.identity.specialties.map((spec) => (
                 <span key={spec} className="tea-spec-chip">{spec}</span>
@@ -1727,72 +1882,164 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
           ) : null}
         </div>
 
-        <div className="tea-self-actions">
-          <PocketButton
-            size="sm"
-            variant="primary"
-            data-testid="tea-full-invite-btn"
-            disabled={state.vaultLocked}
-            onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
-          >
-            <UserPlus size={12} />
-            <span>邀请好友</span>
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            data-testid="tea-full-create-group-btn"
-            disabled={state.vaultLocked}
-            onClick={() => setTeaCreateGroupOpen(true)}
-          >
-            <Users size={12} />
-            <span>新建群聊</span>
-          </PocketButton>
-        </div>
-
         {state.vaultLocked ? (
-          <div
-            className="tea-fp-box"
-            data-testid="tea-full-vault-locked"
-            style={{ margin: "0 12px 10px", textAlign: "left" }}
-          >
-            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--tea-ink)" }}>多端同步待解锁</div>
-            <div style={{ fontSize: 11.5, color: "var(--tea-muted)", lineHeight: 1.5 }}>
-              请从已登录设备复制同步密钥并输入，以同步你的茶话会好友与记录。
+          <div className="tea-rail-pending" data-testid="tea-rail-init-pending">
+            <KeyRound size={18} />
+            <div className="tea-rail-pending-title">
+              {vaultSummary.isEmptyShell ? "等待在本机初始化" : "等待多端同步解锁"}
             </div>
-            <PocketButton
-              size="sm"
-              variant="primary"
-              data-testid="tea-full-unlock-vault-btn"
-              onClick={() => setTeaE2eeModalOpen(true)}
-            >
-              <KeyRound size={12} />
-              <span>输入多端同步密钥</span>
-            </PocketButton>
+            <div className="tea-rail-pending-sub">
+              {vaultSummary.isEmptyShell
+                ? "完成右侧一键初始化后，好友与群聊列表会显示在这里。"
+                : "输入同步密钥或重新初始化后，好友与群聊列表会显示在这里。"}
+            </div>
           </div>
-        ) : null}
+        ) : (
+          <>
+            <div className="tea-self-actions">
+              <PocketButton
+                size="sm"
+                variant="primary"
+                data-testid="tea-full-invite-btn"
+                onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
+              >
+                <UserPlus size={12} />
+                <span>邀请好友</span>
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                data-testid="tea-full-create-group-btn"
+                onClick={() => setTeaCreateGroupOpen(true)}
+              >
+                <Users size={12} />
+                <span>新建群聊</span>
+              </PocketButton>
+            </div>
 
-        <PinnedFriendsStrip
-          peers={state.peers}
-          rooms={state.rooms}
-          selfIdentityId={state.identity?.identityId}
-          onPickRoom={selectTeaFullRoom}
-        />
-        <FilterPills value={state.filter} onChange={setTeaRosterFilter} />
-        <RosterList
-          rooms={state.rooms}
-          peers={state.peers}
-          filter={state.filter}
-          selectedRoomId={activeRoom?.id ?? null}
-          selfIdentityId={state.identity?.identityId}
-          messagesByRoom={state.messagesByRoom}
-          unreadByRoom={state.unreadByRoom}
-          onSelect={selectTeaFullRoom}
-        />
+            <PinnedFriendsStrip
+              peers={state.peers}
+              rooms={state.rooms}
+              selfIdentityId={state.identity?.identityId}
+              onPickRoom={selectTeaFullRoom}
+            />
+            <FilterPills value={state.filter} onChange={setTeaRosterFilter} />
+            <RosterList
+              rooms={state.rooms}
+              peers={state.peers}
+              filter={state.filter}
+              selectedRoomId={activeRoom?.id ?? null}
+              selfIdentityId={state.identity?.identityId}
+              messagesByRoom={state.messagesByRoom}
+              unreadByRoom={state.unreadByRoom}
+              onSelect={selectTeaFullRoom}
+            />
+          </>
+        )}
       </div>
 
       <div className="tea-chat-pane">
-        {activeRoom ? (
+        {state.vaultLocked ? (
+          <div className="tea-init-stage">
+            <div
+              className="tea-init-card"
+              data-testid="tea-init-guide-card"
+              data-init-mode={vaultSummary.isEmptyShell ? "empty-shell" : "has-data"}
+            >
+              <PulsingAvatar src={selfAnimatedSrc} alt={selfName} size={60} />
+              <div className="tea-init-card-title">
+                {vaultSummary.isEmptyShell ? "开启本机茶话会" : "多端同步待解锁"}
+              </div>
+              <div className="tea-init-summary" data-testid="tea-vault-meta-summary">
+                {vaultSummary.summaryLine}
+              </div>
+              {vaultSummary.isEmptyShell ? (
+                <>
+                  <div className="tea-init-card-desc">
+                    点一下即可在本机直接初始化茶话会并开启云端同步，完成后马上可以邀请好友加入。
+                  </div>
+                  <div className="tea-init-actions">
+                    <PocketButton
+                      size="sm"
+                      variant="primary"
+                      style={{ width: "100%" }}
+                      data-testid="tea-one-click-init-btn"
+                      disabled={oneClickBusy}
+                      onClick={() => void handleOneClickInit()}
+                    >
+                      <Sparkles size={13} />
+                      <span>{oneClickBusy ? "正在初始化茶话会…" : "一键初始化茶话会"}</span>
+                    </PocketButton>
+                    <div className="tea-init-actions-row">
+                      <button
+                        type="button"
+                        className="tea-text-link"
+                        data-testid="tea-open-sync-key-btn"
+                        onClick={() => setTeaE2eeModalOpen(true)}
+                      >
+                        或从已有设备输入同步密钥
+                      </button>
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        data-testid="tea-shrink-to-sidecard-btn"
+                        onClick={onShrinkToSideCard}
+                      >
+                        <Minimize2 size={12} />
+                        <span>缩回侧卡</span>
+                      </PocketButton>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="tea-init-card-desc">
+                    在原设备的茶话会设置里复制同步密钥即可同步全部好友与聊天记录；如果不再需要旧数据，也可以在本机重新初始化。
+                  </div>
+                  <div className="tea-init-actions">
+                    <div className="tea-init-actions-row">
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        style={{ flex: 1 }}
+                        data-testid="tea-unlock-sync-key-btn"
+                        onClick={() => setTeaE2eeModalOpen(true)}
+                      >
+                        <KeyRound size={13} />
+                        <span>输入多端同步密钥</span>
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        style={{ flex: 1 }}
+                        data-testid="tea-reinit-local-btn"
+                        onClick={() => setTeaResetConfirmOpen(true)}
+                      >
+                        <RefreshCw size={13} />
+                        <span>在本机重新初始化</span>
+                      </PocketButton>
+                    </div>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid="tea-shrink-to-sidecard-btn"
+                      onClick={onShrinkToSideCard}
+                    >
+                      <Minimize2 size={12} />
+                      <span>缩回侧卡</span>
+                    </PocketButton>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : !state.ready && state.initializing ? (
+          <div className="tea-empty-box" data-testid="tea-init-loading">
+            <RefreshCw size={22} />
+            <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--tea-ink)" }}>正在准备茶话会…</div>
+            <div style={{ fontSize: 12 }}>正在同步本机名片与好友资料，请稍候</div>
+          </div>
+        ) : activeRoom ? (
           <>
             <div className="tea-chat-hd">
               <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
@@ -1942,7 +2189,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             </div>
           </>
         ) : (
-          <div className="tea-empty-box">
+          <div className="tea-empty-box" data-testid="tea-welcome-empty">
             <Users size={24} />
             <div style={{ fontSize: 14, fontWeight: 700, color: "var(--tea-ink)" }}>欢迎来到茶话会</div>
             <div style={{ fontSize: 12.5, maxWidth: 320 }}>
@@ -1952,12 +2199,18 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
               <PocketButton
                 size="sm"
                 variant="primary"
+                data-testid="tea-welcome-invite-btn"
                 onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
               >
                 <UserPlus size={13} />
                 <span>邀请好友</span>
               </PocketButton>
-              <PocketButton size="sm" variant="ghost" onClick={onShrinkToSideCard}>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                data-testid="tea-shrink-to-sidecard-btn"
+                onClick={onShrinkToSideCard}
+              >
                 <Minimize2 size={13} />
                 <span>缩回侧卡</span>
               </PocketButton>
@@ -1979,7 +2232,15 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
 export const TeaHouseModals = memo(function TeaHouseModals() {
   const toast = useToast();
   const state = teaHouseStore.use((s) => s);
-  const selfName = resolveTeaSelfName(state.identity);
+  const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
+  const deviceName = settingsStore.use((s) => s.deviceName);
+  const vaultSummary = useMemo(() => formatTeaVaultSummary(state.vaultMeta), [state.vaultMeta]);
+  const selfName = resolveTeaSelfName(state.identity, {
+    vaultLocked: state.vaultLocked,
+    hasSocialData: !vaultSummary.isEmptyShell,
+    assistantCustomName,
+    deviceName,
+  });
   const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
 
   const [now, setNow] = useState(() => Date.now());
@@ -1994,6 +2255,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
   const [vaultKeyInput, setVaultKeyInput] = useState("");
   const [revealVaultKey, setRevealVaultKey] = useState(false);
   const [vaultKeyBusy, setVaultKeyBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -2126,6 +2388,18 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
       toast("重新生成同步密钥失败", true);
     } finally {
       setVaultKeyBusy(false);
+    }
+  };
+
+  const handleConfirmResetInit = async () => {
+    setResetBusy(true);
+    try {
+      await resetAndInitTeaHouse();
+      toast("已重新初始化本机茶话会，现在可以邀请好友了");
+    } catch {
+      toast("重新初始化失败，请稍后重试", true);
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -2320,7 +2594,9 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
       >
         <div className="stack" data-testid="tea-e2ee-modal">
           <div style={{ fontSize: 12.5, color: "var(--tea-muted)", lineHeight: 1.6 }}>
-            在另一台设备打开茶话会时，粘贴这串同步密钥即可无缝同步好友与消息，私密内容默认仅在你的设备本地可读。
+            {state.vaultLocked
+              ? "在原设备的茶话会设置里点「复制同步密钥」，粘贴到下方即可解锁并同步好友与聊天记录。"
+              : "在另一台设备打开茶话会时，粘贴这串同步密钥即可无缝同步好友与消息，私密内容默认仅在你的设备本地可读。"}
           </div>
 
           <div className="tea-fp-box" data-testid="tea-vault-sync-section">
@@ -2410,9 +2686,69 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 </PocketButton>
               </div>
             ) : null}
+            {state.vaultLocked ? (
+              <div className="row" style={{ justifyContent: "space-between", paddingTop: 4 }}>
+                <span style={{ fontSize: 11.5, color: "var(--tea-muted)" }}>找不到旧设备？</span>
+                <button
+                  type="button"
+                  className="tea-text-link"
+                  data-testid="tea-modal-reset-trigger-btn"
+                  disabled={resetBusy}
+                  onClick={() => {
+                    setTeaE2eeModalOpen(false);
+                    if (vaultSummary.isEmptyShell) {
+                      void handleConfirmResetInit();
+                    } else {
+                      setTeaResetConfirmOpen(true);
+                    }
+                  }}
+                >
+                  {vaultSummary.isEmptyShell ? "一键初始化茶话会" : "在本机重新初始化"}
+                </button>
+              </div>
+            ) : null}
           </div>
           <div className="row" style={{ justifyContent: "flex-end" }}>
             <PocketButton variant="primary" onClick={() => setTeaE2eeModalOpen(false)}>完成</PocketButton>
+          </div>
+        </div>
+      </PocketModal>
+
+      {/* Modal 5: Confirm Destructive Local Re-Initialization (only when cloud vault has real social data) */}
+      <PocketModal
+        open={state.resetConfirmOpen}
+        onOpenChange={(open) => {
+          if (!resetBusy) setTeaResetConfirmOpen(open);
+        }}
+        title="确认在本机重新初始化？"
+        subtitle="将清空云端旧的茶话会记录并在本机重建全新名片"
+        width={420}
+      >
+        <div className="stack" data-testid="tea-reset-confirm-modal">
+          <div className="tea-init-summary" style={{ textAlign: "left" }}>
+            {vaultSummary.summaryLine}
+          </div>
+          <div style={{ fontSize: 12.5, color: "var(--tea-muted)", lineHeight: 1.6 }}>
+            确认后将清空旧的好友列表、群聊和聊天记录，并在本机新建一个全新的茶话会身份。此操作不可撤销；如果希望保留旧记录，请取消并输入原设备的同步密钥。
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <PocketButton
+              variant="ghost"
+              data-testid="tea-reset-confirm-cancel-btn"
+              disabled={resetBusy}
+              onClick={() => setTeaResetConfirmOpen(false)}
+            >
+              取消
+            </PocketButton>
+            <PocketButton
+              variant="primary"
+              data-testid="tea-reset-confirm-submit-btn"
+              disabled={resetBusy}
+              onClick={() => void handleConfirmResetInit()}
+            >
+              <RefreshCw size={12} />
+              <span>{resetBusy ? "正在重建…" : "确认清空并重新初始化"}</span>
+            </PocketButton>
           </div>
         </div>
       </PocketModal>

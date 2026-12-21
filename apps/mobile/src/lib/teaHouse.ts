@@ -34,6 +34,7 @@ import {
   type TeaRoomSummary,
   type TeaTransport,
   type TeaTransportRequestOptions,
+  type TeaVaultMeta,
 } from "@herdr-pocket/protocol";
 import {
   registerTeaFrameListener,
@@ -80,6 +81,7 @@ export interface TeaHouseStoreState {
   ready: boolean;
   initializing: boolean;
   vaultLocked: boolean;
+  vaultMeta: TeaVaultMeta | null;
   error: string | null;
   isDemo: boolean;
   identity: TeaPublicIdentity | null;
@@ -117,6 +119,7 @@ export interface TeaHouseStoreState {
   setCustomPairSecret: (secret: string) => Promise<boolean>;
   clearCustomPairSecret: () => Promise<boolean>;
   regenerateVaultSyncKey: () => Promise<string>;
+  resetAndReinitialize: () => Promise<boolean>;
   reset: () => void;
 }
 
@@ -125,6 +128,7 @@ function emptyStoreData() {
     ready: false,
     initializing: false,
     vaultLocked: false,
+    vaultMeta: null as TeaVaultMeta | null,
     error: null as string | null,
     isDemo: false,
     identity: null as TeaPublicIdentity | null,
@@ -298,6 +302,7 @@ function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
     ready: snap.ready,
     initializing: snap.initializing,
     vaultLocked: snap.vaultLocked,
+    vaultMeta: snap.vaultMeta,
     error: snap.error,
     identity: snap.identity,
     peers: snap.peers,
@@ -670,6 +675,100 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     const fresh = generateTeaVaultSyncKey();
     await get().setCustomPairSecret(fresh);
     return get().ready;
+  },
+
+  async resetAndReinitialize(): Promise<boolean> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      return false;
+    }
+    const { server, deviceId } = useSettings.getState();
+    if (!server) return false;
+    const isDemo = isMockServer(server);
+    const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
+    const scopeKey = `${server}::${effectiveDeviceId}`;
+
+    const freshSecret = generateTeaVaultSyncKey();
+    if (isDemo) {
+      ephemeralDemoVaultSecret = freshSecret;
+    } else {
+      await writeSecretWithFallback(vaultSyncKeyStorageKey(server), freshSecret);
+    }
+
+    let engine = activeEngine;
+    let gen = engineGeneration;
+    if (!engine || activeScopeKey !== scopeKey) {
+      teardownEngine(true);
+      gen = ++engineGeneration;
+      activeScopeKey = scopeKey;
+      let transport: TeaTransport;
+      let demoHandle: DemoTeaTransportHandle | null = null;
+      if (isDemo) {
+        demoHandle = createDemoTeaTransport(effectiveDeviceId);
+        transport = demoHandle.transport;
+      } else {
+        transport = createRelayTeaTransport(server, effectiveDeviceId);
+      }
+      const universalInviteBaseUrl = !isDemo && /^https?:\/\//i.test(server) ? server : undefined;
+      engine = new TeaHouseEngine({
+        transport,
+        deviceId: effectiveDeviceId,
+        pairSecret: freshSecret,
+        ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
+        storage: isDemo ? undefined : createServerScopedKeyStorage(server),
+        onChange: (snap) => applyEngineSnapshot(gen, snap),
+        onIncomingMessage: (msg, room) => {
+          if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
+          if (get().activeRoomId === msg.roomId) return;
+          const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
+          set({
+            latestIncomingAlert: {
+              id: msg.msgId,
+              roomId: msg.roomId,
+              roomTitle,
+              senderName: msg.senderDisplayName || roomTitle,
+              preview: msg.verified ? msg.text.replace(/\s+/g, " ").trim() || "新消息" : "收到一条新消息",
+              createdAt: msg.createdAt,
+            },
+          });
+        },
+      });
+      activeEngine = engine;
+      activeDemoHandle = demoHandle;
+      if (demoHandle) {
+        activeDemoUnsub = demoHandle.onFrame((frame) => {
+          if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
+          void engine!.handleServerFrame(frame).catch(() => {});
+        });
+      }
+    }
+
+    set({
+      initializing: true,
+      error: null,
+      isDemo,
+      vaultSyncKey: freshSecret,
+      hasCustomPairSecret: !isDemo,
+      activeInvite: null,
+      pendingInvitePreview: null,
+    });
+
+    try {
+      await engine.resetAndReinitialize({ newPairSecret: freshSecret });
+      if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) {
+        return false;
+      }
+      applyEngineSnapshot(gen, engine.getSnapshot());
+      return true;
+    } catch (err) {
+      if (gen === engineGeneration) {
+        set({
+          initializing: false,
+          ready: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
   },
 
   reset(): void {

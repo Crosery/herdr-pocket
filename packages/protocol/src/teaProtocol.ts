@@ -97,6 +97,83 @@ export interface TeaDeviceVaultRecord extends TeaSealedVaultEnvelope {
   updatedAt: number;
 }
 
+/**
+ * Non-sensitive metadata about an account's cloud Tea House vault returned by `GET /v1/tea/vault`.
+ * Contains strictly counts and paired device display names — NEVER ciphertexts, tokens, or keys.
+ */
+export interface TeaVaultMeta {
+  hasSocialData: boolean;
+  peerCount: number;
+  roomCount: number;
+  groupCount?: number;
+  messageCount: number;
+  boundDeviceNames: string[];
+}
+
+export interface TeaVaultGetResponse extends TeaVaultMeta {
+  vault: TeaDeviceVaultRecord | null;
+  identity: TeaPublicIdentity | null;
+}
+
+export interface TeaIdentityResetResponse {
+  ok: true;
+  accountId: string;
+  cleared: {
+    identities: number;
+    vaults: number;
+    bindings: number;
+    peers: number;
+    rooms: number;
+    roomMembers: number;
+    messages: number;
+    invites: number;
+    consults: number;
+  };
+}
+
+export interface TeaVaultSummaryText {
+  isEmptyShell: boolean;
+  deviceLabel: string;
+  summaryLine: string;
+}
+
+/**
+ * Formats non-sensitive cloud vault metadata into plain Chinese summary copy shared by Desktop & Mobile.
+ * Fail-safe: when `meta` is null/undefined (e.g. older Relay), treats it as non-empty so confirmation is required.
+ */
+export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): TeaVaultSummaryText {
+  const isEmptyShell = Boolean(meta && !meta.hasSocialData);
+  const deviceLabel = meta?.boundDeviceNames?.length ? meta.boundDeviceNames.join("、") : "";
+  if (isEmptyShell) {
+    return {
+      isEmptyShell: true,
+      deviceLabel,
+      summaryLine: deviceLabel
+        ? `检测到你在「${deviceLabel}」开启过茶话会，目前暂无好友与聊天记录`
+        : "检测到云端有一个空的茶话会记录，目前暂无好友与聊天记录",
+    };
+  }
+  const parts: string[] = [];
+  if (meta) {
+    if (meta.peerCount > 0) parts.push(`${meta.peerCount} 位好友`);
+    const groupCount = meta.groupCount !== undefined ? meta.groupCount : meta.roomCount;
+    if (groupCount > 0) {
+      parts.push(`${groupCount} 个群聊`);
+    } else if (meta.peerCount === 0 && meta.roomCount > 0) {
+      parts.push(`${meta.roomCount} 个会话`);
+    }
+    if (meta.messageCount > 0) parts.push(`${meta.messageCount} 条聊天记录`);
+  }
+  const countsSuffix = parts.length > 0 ? `（含 ${parts.join("、")}）` : "";
+  return {
+    isEmptyShell: false,
+    deviceLabel,
+    summaryLine: deviceLabel
+      ? `已在 ${deviceLabel} 初始化过茶话会${countsSuffix}`
+      : `已在其他设备初始化过茶话会${countsSuffix}`,
+  };
+}
+
 export interface TeaPeerView {
   peerIdentityId: string;
   displayName: string;
@@ -225,6 +302,7 @@ export type TeaRoomUpdateReason =
 
 export type TeaRelayEvent =
   | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
+  | { kind: "identity_reset"; accountId: string; byDeviceId: string; resetAt: number }
   | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
   | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean }
   | { kind: "peer_removed"; peerIdentityId: string; roomId?: string }
