@@ -136,7 +136,7 @@ const SLACK_TOKEN_RE = new RegExp(`\\b${"xox"}[baprs]-[A-Za-z0-9-]{20,}\\b`);
 const GOOGLE_API_KEY_RE = new RegExp(`\\b${"AI"}${"za"}[0-9A-Za-z_-]{35}\\b`);
 const SK_API_KEY_RE = new RegExp(`\\b${"sk"}-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\\b`);
 
-const HOME_PATH_RE = /(?:\/Users\/|\/home\/|C:\\Users\\)([A-Za-z0-9._-]+)/g;
+const HOME_PATH_RE = /(?<![A-Za-z0-9._-])(?:\/Users\/|\/home\/|C:\\Users\\)([A-Za-z0-9._-]+)/g;
 const RFC1918_RE =
   /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b(?!\/\d{1,2}\b)/;
 
