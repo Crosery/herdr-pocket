@@ -66,6 +66,16 @@ export const HANDOFF_CHECKPOINT_SETTING_KEY = "assistant_context_handoff_v1";
 
 /** Prefix tag identifying a synthetic Relay Handoff Packet message. */
 export const HANDOFF_MESSAGE_PREFIX = "[会话上下文交接摘要";
+/** Deterministic assistant acknowledgement paired after every Handoff Packet so Turn N and Turn N+1 share byte-identical prefixes. */
+export const HANDOFF_ACK_ASSISTANT_TEXT =
+  "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。";
+
+/** Formats the exact single-source header line used for both immediate Handoff Turn N and persisted checkpoint Turn N+1+. */
+export function formatHandoffHeaderLine(usagePct: number, emergency?: boolean): string {
+  return emergency
+    ? `${HANDOFF_MESSAGE_PREFIX} · 已触发超限自动交接，以下为新会话延续所需关键上下文]`
+    : `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${usagePct}%，以下为新会话延续所需关键上下文]`;
+}
 
 export interface ContextUsageEstimate {
   estimatedTokens: number;
@@ -85,6 +95,8 @@ export interface PersistedHandoffCheckpoint {
   updatedAt: number;
   /** Monotonic handoff epoch counter used to rotate OpenAI `prompt_cache_key` cleanly after each handoff jump. */
   epoch?: number;
+  /** Preserves whether the handoff was emergency-triggered so Turn N+1 reproduces Turn N's exact header line. */
+  emergency?: boolean;
 }
 
 export interface ContextHandoffResult {
@@ -468,6 +480,12 @@ export function buildStructuredHandoffPacket(
     usagePct?: number;
     existingSummary?: string;
     retainRecentTurns?: number;
+    /**
+     * When true (main-thread Round-0 handoff), retains strictly the final clean user turn
+     * so Turn N (`[HandoffUser, HandoffAck, U_N]`) and Turn N+1 (`[HandoffUser, HandoffAck, U_N, A_N, U_{N+1}]`)
+     * share a 100% byte-identical KV-cache prefix with zero double cold-start penalty.
+     */
+    retainOnlyCurrentUserTurn?: boolean;
     emergency?: boolean;
     emergencyReason?: "context_overflow" | "stale_acp_timeout";
   },
@@ -479,7 +497,17 @@ export function buildStructuredHandoffPacket(
       : beforeUsage.usagePct;
   const retainCount = opts?.retainRecentTurns ?? HANDOFF_RETAIN_RECENT_TURNS;
 
-  const retainStart = findCleanRetainStartIndex(messages, retainCount);
+  let retainStart: number;
+  if (
+    opts?.retainOnlyCurrentUserTurn &&
+    messages.length > 0 &&
+    messages[messages.length - 1]!.role === "user" &&
+    !hasToolResultBlock(messages[messages.length - 1]!)
+  ) {
+    retainStart = messages.length - 1;
+  } else {
+    retainStart = findCleanRetainStartIndex(messages, retainCount);
+  }
   const olderMessages = messages.slice(0, retainStart);
   const rawRecent = messages.slice(retainStart);
 
@@ -553,9 +581,7 @@ export function buildStructuredHandoffPacket(
   ];
   const summary = clip(sections.join("\n"), HANDOFF_MAX_PACKET_CHARS);
 
-  const headerLine = opts?.emergency
-    ? `${HANDOFF_MESSAGE_PREFIX} · 已触发超限自动交接，以下为新会话延续所需关键上下文]`
-    : `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${usagePct}%，以下为新会话延续所需关键上下文]`;
+  const headerLine = formatHandoffHeaderLine(usagePct, opts?.emergency);
   const handoffMessage: Msg = {
     role: "user",
     content: `${headerLine}\n${summary}`,
@@ -583,7 +609,7 @@ export function buildStructuredHandoffPacket(
     if (cleanedRecent[0]!.role === "user") {
       nextMessages.push({
         role: "assistant",
-        content: "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。",
+        content: HANDOFF_ACK_ASSISTANT_TEXT,
       });
     }
     nextMessages.push(...cleanedRecent);
@@ -623,6 +649,7 @@ export function sanitizePersistedHandoffCheckpoint(raw: unknown): PersistedHando
     typeof rec.epoch === "number" && Number.isFinite(rec.epoch) && rec.epoch >= 1
       ? Math.floor(rec.epoch)
       : undefined;
+  const emergency = rec.emergency === true ? true : undefined;
   if (!summary || !Number.isFinite(anchorTs)) return null;
   return {
     ...(anchorItemId ? { anchorItemId } : {}),
@@ -631,5 +658,6 @@ export function sanitizePersistedHandoffCheckpoint(raw: unknown): PersistedHando
     usagePct,
     updatedAt,
     ...(epoch !== undefined ? { epoch } : {}),
+    ...(emergency ? { emergency: true } : {}),
   };
 }

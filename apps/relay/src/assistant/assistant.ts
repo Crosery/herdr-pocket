@@ -205,10 +205,12 @@ import {
   ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET,
   ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
   HANDOFF_CHECKPOINT_SETTING_KEY,
+  HANDOFF_ACK_ASSISTANT_TEXT,
   HANDOFF_MESSAGE_PREFIX,
   buildStructuredHandoffPacket,
   estimateMessagesContextUsage,
   estimateMessagesTokenDelta,
+  formatHandoffHeaderLine,
   isContextOverflowError,
   sanitizePersistedHandoffCheckpoint,
   scrubHandoffText,
@@ -1127,7 +1129,13 @@ export class Assistant {
   /** Monotonic counter bumped on `clear()` so in-flight foreground turns never write ghost bubbles after thread reset. */
   private clearSeq = 0;
   /** Frozen core memory prompt snapshot cached by mesh revision to preserve LLM prompt cache prefixes. */
-  private coreMemoryPromptCache?: { revision: number; lines: string[]; ids: Set<string> };
+  private coreMemoryPromptCache?: {
+    revision: number;
+    lines: string[];
+    ids: Set<string>;
+    fallbackLines: string[];
+    fallbackIds: Set<string>;
+  };
   /** Last timestamp automatic idle Sleep-Time consolidation ran (ms). */
   private lastSleepConsolidationAt = 0;
   /** When the assistant last sent text or keys to an agent on the person's behalf. */
@@ -2303,10 +2311,29 @@ export class Assistant {
         }
       }
 
+      const fallbackLines: string[] = [];
+      const fallbackIds = new Set<string>();
+      if (lines.length === 0) {
+        const durableFallback = listed.nodes
+          .filter(
+            (n) =>
+              n.validity !== "historical" &&
+              (n.authority !== "inferred" ||
+                !n.sources?.some((s) => s.kind === "agent_turn")),
+          )
+          .slice(0, PROMPT_CORE_MEMORY_BUDGET);
+        for (const item of durableFallback) {
+          fallbackLines.push(formatNodeLine(item));
+          fallbackIds.add(item.id);
+        }
+      }
+
       frozenCore = {
         revision: rev,
         lines,
         ids: new Set(coreCandidates.map((n) => n.id)),
+        fallbackLines,
+        fallbackIds,
       };
       this.coreMemoryPromptCache = frozenCore;
     }
@@ -2324,7 +2351,7 @@ export class Assistant {
       : [];
     const recalled = rerankHitsWithRRF(this.filterRelevantPromptHits(query, rawRecalled));
 
-    const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id));
+    const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id) && !frozenCore.fallbackIds.has(h.node.id));
     const coreIds = [...frozenCore.ids];
     if (recordRecall && recalled.length > 0) {
       this.memoryMesh.recordFilteredRecall(
@@ -2355,6 +2382,10 @@ export class Assistant {
       const n = coreNodesById.get(id);
       if (n) injectedNodes.push({ id: n.id, fact: n.fact, category: n.category });
     }
+    for (const id of frozenCore.fallbackIds) {
+      const n = coreNodesById.get(id);
+      if (n) injectedNodes.push({ id: n.id, fact: n.fact, category: n.category });
+    }
     for (const h of extraRecalled) {
       injectedNodes.push({ id: h.node.id, fact: h.node.fact, category: h.node.category });
     }
@@ -2377,6 +2408,8 @@ export class Assistant {
     const blocks: string[] = ["# 关于你我记着的事"];
     if (frozenCore.lines.length) {
       blocks.push(...frozenCore.lines);
+    } else if (frozenCore.fallbackLines.length) {
+      blocks.push(...frozenCore.fallbackLines);
     }
     if (extraRecalled.length) {
       blocks.push("当前话题联想到的记忆：");
@@ -2385,22 +2418,8 @@ export class Assistant {
         blocks.push(formatNodeLine(hit.node, hopTag));
       }
     }
-    if (!frozenCore.lines.length && !extraRecalled.length) {
-      const durableFallback = listed.nodes
-        .filter(
-          (n) =>
-            n.validity !== "historical" &&
-            (n.authority !== "inferred" ||
-              !n.sources?.some((s) => s.kind === "agent_turn")),
-        )
-        .slice(0, PROMPT_CORE_MEMORY_BUDGET);
-      if (durableFallback.length === 0) {
-        return { block: "", memoryContext };
-      }
-      for (const n of durableFallback) {
-        injectedNodes.push({ id: n.id, fact: n.fact, category: n.category });
-      }
-      blocks.push(...durableFallback.map((n) => formatNodeLine(n)));
+    if (!frozenCore.lines.length && !frozenCore.fallbackLines.length && !extraRecalled.length) {
+      return { block: "", memoryContext };
     }
     blocks.push(
       "使用边界：当前你明确说的话优先于旧记忆和旧推断；旧记忆只说明过去，不拿来强行反驳或硬念清单，聊天里也不要报出记忆 ID 或内部字段。",
@@ -3438,7 +3457,7 @@ export class Assistant {
     this.activeForegroundTurn = turnHandle;
     this.setBusy(true, "在想");
     const t0 = Date.now();
-    const turnMetrics: { startedAtMs: number; firstTextAtMs: number | null; configuredEffort?: string; effectiveEffort?: string } = {
+    const turnMetrics: TurnMetrics = {
       startedAtMs: t0,
       firstTextAtMs: null,
     };
@@ -3914,11 +3933,11 @@ export class Assistant {
         if (sliceFrom >= 0) {
           out.push({
             role: "user",
-            content: `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${cp.usagePct}%，以下为新会话延续所需关键上下文]\n${cp.summary}`,
+            content: `${formatHandoffHeaderLine(cp.usagePct, cp.emergency)}\n${cp.summary}`,
           });
           out.push({
             role: "assistant",
-            content: "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。",
+            content: HANDOFF_ACK_ASSISTANT_TEXT,
           });
           sourceItems = freshItems.slice(sliceFrom);
         }
@@ -4170,14 +4189,18 @@ export class Assistant {
       ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作；看截图估算画面位置点击/拖拽时务必附带 coordSpace="norm1000"（0..1000 比例坐标）避免点出视口外；游戏移动/蓄力可用 press(keys/holdMs) 与 drag(button/steps/durationMs)；遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
       : "";
     const boundChannelsForTurn = this.outboundGateway.availableChannels();
+    const sortedBoundSocialChannels = boundChannelsForTurn
+      .filter((c) => c !== "phone_push" && c !== "desktop_notify" && c !== "agents")
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    // Emit the stable triage framework across ALL text turns so interleaving app messages and
+    // channel messages keeps `stableSystem` 100% byte-identical (volatile `[消息来源元数据：...]`
+    // and Tier 2 per-turn signals are stripped to the user message tail at the wire boundary).
     const triagePromptBlock =
-      opts.occasion === "text" && (opts.origin || opts.triage || boundChannelsForTurn.length > 2)
+      opts.occasion === "text"
         ? buildTriagePromptDirective({
             origin: opts.origin,
             assessment: opts.triage,
-            boundSocialChannels: boundChannelsForTurn.filter(
-              (c) => c !== "phone_push" && c !== "desktop_notify" && c !== "agents",
-            ),
+            boundSocialChannels: sortedBoundSocialChannels,
           })
         : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
@@ -4384,6 +4407,8 @@ export class Assistant {
     }
 
     const activeModelForBudget = useAcpEngine ? effectiveAcpConfig?.model : this.opts.model;
+    const isMainTextThread =
+      opts.occasion === "text" && !opts.goalId && opts.sourceContext?.kind !== "calendar_task";
     const promptCacheScope =
       opts.goalId
         ? `goal-${opts.goalId}`
@@ -4395,20 +4420,29 @@ export class Assistant {
               ? "call"
               : "main";
     const resolvePromptCacheKey = (): string =>
-      formatPromptCacheKey(promptCacheScope, opts.occasion === "text" && !opts.goalId && opts.sourceContext?.kind !== "calendar_task" ? this.handoffEpoch : proactiveHandoffSeq);
+      formatPromptCacheKey(promptCacheScope, isMainTextThread ? this.handoffEpoch : proactiveHandoffSeq);
+    let currentRound = 0;
+    let notedHttpFailoverKey = "";
+    let lastProactiveHandoffRound = -1;
+    let turnRoundReportedInputTokens: number | null = null;
+    let turnRoundReportedMessageCount = 0;
     const applyContextHandoff = (
       mode: "proactive" | "emergency",
       usagePct: number,
       emergencyReason?: "context_overflow" | "stale_acp_timeout",
     ) => {
-      const priorOwnerUtterances = messages
-        .slice(0, Math.max(0, messages.length - 1))
-        .filter((m) => m.role === "user" && typeof m.content === "string" && !m.content.startsWith(HANDOFF_MESSAGE_PREFIX))
-        .map((m) => scrubHandoffText(String(m.content)).trim())
-        .filter(Boolean);
+      const priorOwnerUtterances = isMainTextThread
+        ? messages
+            .slice(0, Math.max(0, messages.length - 1))
+            .filter((m) => m.role === "user" && typeof m.content === "string" && !m.content.startsWith(HANDOFF_MESSAGE_PREFIX))
+            .map((m) => scrubHandoffText(String(m.content)).trim())
+            .filter(Boolean)
+        : [];
+      const alignMainRound0Anchor = isMainTextThread && currentRound === 0 && priorEndIdx > 0;
       const packet = buildStructuredHandoffPacket(messages, {
         usagePct,
-        existingSummary: this.handoffCheckpoint?.summary,
+        existingSummary: isMainTextThread ? this.handoffCheckpoint?.summary : undefined,
+        retainOnlyCurrentUserTurn: alignMainRound0Anchor,
         emergency: mode === "emergency",
         emergencyReason,
       });
@@ -4416,37 +4450,44 @@ export class Assistant {
       forceNewSessionNextCall = true;
       this.evictStatefulAcpSession(acpSessionKey);
       proactiveHandoffSeq += 1;
-      const nextEpoch = this.handoffEpoch + 1;
-      this.handoffEpoch = nextEpoch;
-      this.resetReportedUsageTracking();
+      turnRoundReportedInputTokens = null;
+      turnRoundReportedMessageCount = 0;
+      let effectiveEpoch = proactiveHandoffSeq;
       let anchorItemId: string | undefined;
-      if (opts.occasion === "text" && priorEndIdx > 0) {
-        const anchorItem = this.items[priorEndIdx - 1];
-        if (anchorItem) {
-          anchorItemId = anchorItem.id;
-          this.saveHandoffCheckpoint({
-            anchorItemId: anchorItem.id,
-            anchorTs: anchorItem.ts,
-            summary: packet.summary,
-            usagePct: packet.usagePct,
-            updatedAt: this.now(),
-            epoch: nextEpoch,
-          });
+      if (isMainTextThread) {
+        const nextEpoch = this.handoffEpoch + 1;
+        this.handoffEpoch = nextEpoch;
+        effectiveEpoch = nextEpoch;
+        this.resetReportedUsageTracking();
+        if (priorEndIdx > 0) {
+          const anchorItem = this.items[priorEndIdx - 1];
+          if (anchorItem) {
+            anchorItemId = anchorItem.id;
+            this.saveHandoffCheckpoint({
+              anchorItemId: anchorItem.id,
+              anchorTs: anchorItem.ts,
+              summary: packet.summary,
+              usagePct: packet.usagePct,
+              updatedAt: this.now(),
+              epoch: nextEpoch,
+              ...(mode === "emergency" ? { emergency: true } : {}),
+            });
+          }
         }
-      }
-      if (opts.occasion === "text" && this.sideHook) {
-        const distillSource = clip(
-          [...priorOwnerUtterances.slice(-8), packet.summary].filter(Boolean).join("\n"),
-          HANDOFF_SIDE_DISTILL_MAX_CHARS,
-        );
-        if (distillSource) {
-          this.sideHook({
-            sourceKind: "user_chat",
-            speaker: "owner",
-            userText: distillSource,
-            dedupKey: `handoff:e${nextEpoch}:${anchorItemId ?? this.now()}`,
-            alreadySurfaced: true,
-          });
+        if (this.sideHook) {
+          const distillSource = clip(
+            [...priorOwnerUtterances.slice(-8), packet.summary].filter(Boolean).join("\n"),
+            HANDOFF_SIDE_DISTILL_MAX_CHARS,
+          );
+          if (distillSource) {
+            this.sideHook({
+              sourceKind: "user_chat",
+              speaker: "owner",
+              userText: distillSource,
+              dedupKey: `handoff:e${nextEpoch}:${anchorItemId ?? this.now()}`,
+              alreadySurfaced: true,
+            });
+          }
         }
       }
       const detailParts: string[] = [];
@@ -4463,10 +4504,11 @@ export class Assistant {
       this.event({
         kind: "assistant.context_handoff",
         level: mode === "emergency" ? "warn" : "info",
-        msg: `${mode} handoff (${packet.usagePct}%, epoch=${nextEpoch}): compacted=${packet.compactedTurns} strippedImages=${packet.strippedImages} bytes=${packet.approxBytesBefore}->${packet.approxBytesAfter}`,
+        msg: `${mode} handoff (${packet.usagePct}%, scope=${promptCacheScope}, epoch=${effectiveEpoch}): compacted=${packet.compactedTurns} strippedImages=${packet.strippedImages} bytes=${packet.approxBytesBefore}->${packet.approxBytesAfter}`,
         data: {
           mode,
-          epoch: nextEpoch,
+          scope: promptCacheScope,
+          epoch: effectiveEpoch,
           promptCacheKey: resolvePromptCacheKey(),
           usagePct: packet.usagePct,
           compactedTurns: packet.compactedTurns,
@@ -4480,26 +4522,30 @@ export class Assistant {
       return packet;
     };
 
-    let currentRound = 0;
-    let notedHttpFailoverKey = "";
-    let lastProactiveHandoffRound = -1;
     const answer = async (override?: { toolChoice?: "auto" | "none" }): Promise<Awaited<ReturnType<Llm>>> => {
       let live = "";
       currentLiveText = "";
       let lastDraft = -Infinity;
       let notedReasoning = false;
       let roundStreamedReasoning = false;
-      const useReportedInputTokens =
-        opts.occasion === "text" &&
-        !opts.goalId &&
-        opts.sourceContext?.kind !== "calendar_task" &&
+      const useCrossTurnReportedTokens =
+        currentRound === 0 &&
+        isMainTextThread &&
         this.lastReportedInputTokens !== null &&
         this.lastReportedEpoch === this.handoffEpoch &&
         messages.length >= this.lastReportedMessageCount;
-      const projectedReportedTokens = useReportedInputTokens
+      const useInTurnReportedTokens =
+        currentRound > 0 &&
+        turnRoundReportedInputTokens !== null &&
+        messages.length >= turnRoundReportedMessageCount;
+      const useReportedInputTokens = useCrossTurnReportedTokens || useInTurnReportedTokens;
+      const projectedReportedTokens = useCrossTurnReportedTokens
         ? this.lastReportedInputTokens! +
           estimateMessagesTokenDelta(messages.slice(this.lastReportedMessageCount))
-        : undefined;
+        : useInTurnReportedTokens
+          ? turnRoundReportedInputTokens! +
+            estimateMessagesTokenDelta(messages.slice(turnRoundReportedMessageCount))
+          : undefined;
       const effectiveThresholdRatio =
         this.opts.handoffThresholdRatio ?? ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO;
       const effectivePracticalBudget =
@@ -4710,15 +4756,17 @@ export class Assistant {
         }
         if (out.usage) {
           turnMetrics.usage = accumulateTurnUsage(turnMetrics.usage, out.usage);
-          if (
-            opts.occasion === "text" &&
-            !opts.goalId &&
-            opts.sourceContext?.kind !== "calendar_task" &&
-            out.usage.inputTokens > 0
-          ) {
-            this.lastReportedInputTokens = out.usage.inputTokens;
-            this.lastReportedMessageCount = compacted.length;
-            this.lastReportedEpoch = this.handoffEpoch;
+          if (out.usage.inputTokens > 0) {
+            turnRoundReportedInputTokens = out.usage.inputTokens;
+            turnRoundReportedMessageCount = compacted.length;
+            // Persist cross-turn baseline ONLY on Round 0 of the main text thread so transient
+            // multi-round tool outputs (which are not stored verbatim in `this.items`) never
+            // cause length-aliasing false handoffs on the next turn.
+            if (isMainTextThread && currentRound === 0) {
+              this.lastReportedInputTokens = out.usage.inputTokens;
+              this.lastReportedMessageCount = compacted.length;
+              this.lastReportedEpoch = this.handoffEpoch;
+            }
           }
         }
         if (turnMetrics.firstTextAtMs === null && textOf(out.content).trim().length > 0) {

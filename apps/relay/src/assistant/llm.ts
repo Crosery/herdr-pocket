@@ -163,14 +163,18 @@ export const WIRE_VOLATILE_CONTEXT_HEADER = "[本轮实时上下文]";
 
 const WIRE_VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
 const WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
+const WIRE_MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
 const WIRE_MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
-const WIRE_VOLATILE_ORIGIN_TAG_RE = /^\[来源渠道[：:]/;
+const WIRE_VOLATILE_ORIGIN_TAG_RE = /^\[(?:来源渠道|消息来源元数据)[：:]/;
 const WIRE_VOLATILE_SENDER_DEVICE_TAG_RE = /^\[当前消息发送设备[：:]/;
 const WIRE_VOLATILE_TIER2_DIRECTIVE_RE = /^-\s*\*\*本轮已检测到\s*Tier\s*2\s*紧急信号/;
 
 const WIRE_COMPAT_HTTP_STATUS_RE = /\bHTTP\s+(?:400|422)\b/i;
+const WIRE_COMPAT_PARAM_HINT_RE = /\b(?:cache_control|stream_options|include_usage|prompt_cache_key)\b/i;
 const STREAM_OPTIONS_ERROR_HINT_RE = /\bstream_options\b|\binclude_usage\b/i;
 const PROMPT_CACHE_KEY_ERROR_HINT_RE = /\bprompt_cache_key\b/i;
+const EXPLICIT_EFFORT_KEYWORD_RE =
+  /\b(?:reasoning_effort|reasoning\.effort|thinking_?level|thinking_?budget|thinkingConfig|output_config)\b|(?:reasoning|effort|thinking)[^\n]{0,48}(?:invalid|unsupported|not\s+supported|must\s+be|unknown|one\s+of|does\s+not\s+support)/i;
 
 export interface WireSplitSystemResult {
   stableSystem: string;
@@ -208,6 +212,23 @@ export function splitWireStableSystemAndVolatileContext(system: string): WireSpl
       }
       const text = chunk.join("\n").trim();
       if (text) volatileChunks.push(text);
+      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
+      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
+      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
+      let lastNonEmptyIdx = stableLines.length - 1;
+      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
+        lastNonEmptyIdx -= 1;
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
+        i < lines.length &&
+        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
+      ) {
+        stableLines.splice(lastNonEmptyIdx);
+        volatileChunks.push(lines[i]!.trim());
+        i += 1;
+      }
       continue;
     }
 
@@ -231,6 +252,23 @@ export function splitWireStableSystemAndVolatileContext(system: string): WireSpl
       }
       const text = chunk.join("\n").trim();
       if (text) volatileChunks.push(text);
+      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
+      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
+      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
+      let lastNonEmptyIdx = stableLines.length - 1;
+      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
+        lastNonEmptyIdx -= 1;
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
+        i < lines.length &&
+        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
+      ) {
+        stableLines.splice(lastNonEmptyIdx);
+        volatileChunks.push(lines[i]!.trim());
+        i += 1;
+      }
       continue;
     }
 
@@ -1115,30 +1153,45 @@ async function onceWithCompatFallback(
   label: string,
   wireCaps?: WireCapabilityMemory,
 ): Promise<LlmResult> {
-  const baseKey = normalizeTransportBaseUrl(t.baseUrl);
+  const normalizedBase = normalizeTransportBaseUrl(t.baseUrl);
+  const capKey = normalizedBase ? `${t.protocol}\0${normalizedBase}` : "";
   const initialOpts: WireSerializeOptions = {
-    disableCacheControl: Boolean(wireCaps && baseKey && wireCaps.noCacheControl.has(baseKey)),
-    disableStreamOptions: Boolean(wireCaps && baseKey && wireCaps.noStreamOptions.has(baseKey)),
-    disablePromptCacheKey: Boolean(wireCaps && baseKey && wireCaps.noPromptCacheKey.has(baseKey)),
+    disableCacheControl: Boolean(wireCaps && capKey && wireCaps.noCacheControl.has(capKey)),
+    disableStreamOptions: Boolean(wireCaps && capKey && wireCaps.noStreamOptions.has(capKey)),
+    disablePromptCacheKey: Boolean(wireCaps && capKey && wireCaps.noPromptCacheKey.has(capKey)),
+  };
+  const hasEffortOverride = Boolean(req.reasoningEffortOverride || req.adaptiveLightweightEffort);
+  const shouldAttemptWireCompatDowngrade = (err: unknown): boolean => {
+    const msg = (err as Error).message ?? "";
+    if (!WIRE_COMPAT_HTTP_STATUS_RE.test(msg) || isContextOverflowError(err) || VISION_UNSUPPORTED_DETAIL_RE.test(msg)) {
+      return false;
+    }
+    // Explicit cache/stream parameter rejection ALWAYS takes precedence over generic `invalid_value` / `unsupported_value`
+    // tokens inside `EFFORT_UNSUPPORTED_DETAIL_RE`.
+    if (WIRE_COMPAT_PARAM_HINT_RE.test(msg)) {
+      return true;
+    }
+    if (EXPLICIT_EFFORT_KEYWORD_RE.test(msg)) {
+      return false;
+    }
+    if (hasEffortOverride && EFFORT_UNSUPPORTED_DETAIL_RE.test(msg)) {
+      return false;
+    }
+    return true;
   };
   try {
     return await once(t, cfg, req, initialOpts);
   } catch (err) {
     if (req.signal?.aborted) throw err;
     const msg = (err as Error).message ?? "";
-    if (
-      !WIRE_COMPAT_HTTP_STATUS_RE.test(msg) ||
-      isContextOverflowError(err) ||
-      EFFORT_UNSUPPORTED_DETAIL_RE.test(msg) ||
-      VISION_UNSUPPORTED_DETAIL_RE.test(msg)
-    ) {
+    if (!shouldAttemptWireCompatDowngrade(err)) {
       throw err;
     }
 
     if (t.protocol === "anthropic" && !initialOpts.disableCacheControl && hasAnthropicCacheControlPayload(req)) {
       cfg.log?.(`${label} rejected Anthropic cache_control (HTTP 400/422); retrying without cache_control`);
       const res = await once(t, cfg, req, { ...initialOpts, disableCacheControl: true });
-      if (wireCaps && baseKey) wireCaps.noCacheControl.add(baseKey);
+      if (wireCaps && capKey) wireCaps.noCacheControl.add(capKey);
       return res;
     }
 
@@ -1163,33 +1216,25 @@ async function onceWithCompatFallback(
       cfg.log?.(`${label} rejected OpenAI ${droppedList} (HTTP 400/422); retrying with compatible payload`);
       try {
         const res = await once(t, cfg, req, downgradedOpts);
-        if (wireCaps && baseKey) {
-          if (dropStream) wireCaps.noStreamOptions.add(baseKey);
-          if (dropCacheKey) wireCaps.noPromptCacheKey.add(baseKey);
+        if (wireCaps && capKey) {
+          if (dropStream) wireCaps.noStreamOptions.add(capKey);
+          if (dropCacheKey) wireCaps.noPromptCacheKey.add(capKey);
         }
         return res;
       } catch (retryErr) {
-        const retryMsg = (retryErr as Error).message ?? "";
         const stillHasFeature =
           (!downgradedOpts.disableStreamOptions && sentStreamOptions) ||
           (!downgradedOpts.disablePromptCacheKey && sentCacheKey);
-        if (
-          !req.signal?.aborted &&
-          stillHasFeature &&
-          WIRE_COMPAT_HTTP_STATUS_RE.test(retryMsg) &&
-          !isContextOverflowError(retryErr) &&
-          !EFFORT_UNSUPPORTED_DETAIL_RE.test(retryMsg) &&
-          !VISION_UNSUPPORTED_DETAIL_RE.test(retryMsg)
-        ) {
+        if (!req.signal?.aborted && stillHasFeature && shouldAttemptWireCompatDowngrade(retryErr)) {
           const fullDowngrade: WireSerializeOptions = {
             ...downgradedOpts,
             disableStreamOptions: true,
             disablePromptCacheKey: true,
           };
           const res = await once(t, cfg, req, fullDowngrade);
-          if (wireCaps && baseKey) {
-            wireCaps.noStreamOptions.add(baseKey);
-            wireCaps.noPromptCacheKey.add(baseKey);
+          if (wireCaps && capKey) {
+            wireCaps.noStreamOptions.add(capKey);
+            wireCaps.noPromptCacheKey.add(capKey);
           }
           return res;
         }
@@ -1204,7 +1249,7 @@ async function onceWithCompatFallback(
     ) {
       cfg.log?.(`${label} rejected Responses prompt_cache_key (HTTP 400/422); retrying without prompt_cache_key`);
       const res = await once(t, cfg, req, { ...initialOpts, disablePromptCacheKey: true });
-      if (wireCaps && baseKey) wireCaps.noPromptCacheKey.add(baseKey);
+      if (wireCaps && capKey) wireCaps.noPromptCacheKey.add(capKey);
       return res;
     }
 
@@ -1713,19 +1758,19 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     const cacheCreate = readNonNegInt(u.cache_creation_input_tokens);
     const out = readNonNegInt(u.output_tokens);
     if (inp !== undefined) {
-      uncachedInputTokens = inp;
+      uncachedInputTokens = Math.max(uncachedInputTokens, inp);
       sawUsage = true;
     }
     if (cacheRead !== undefined) {
-      cacheReadTokens = cacheRead;
+      cacheReadTokens = Math.max(cacheReadTokens, cacheRead);
       sawUsage = true;
     }
     if (cacheCreate !== undefined) {
-      cacheCreationTokens = cacheCreate;
+      cacheCreationTokens = Math.max(cacheCreationTokens, cacheCreate);
       sawUsage = true;
     }
     if (out !== undefined) {
-      outputTokens = out;
+      outputTokens = Math.max(outputTokens, out);
       sawUsage = true;
     }
   };

@@ -2,7 +2,7 @@
  * Permanent P0 Regression & Real Headless Chrome Acceptance Suite (v0.3.46-beta.2 Track 6):
  * - Verifies desktop private assistant (`PureAssistantStage` + `AssistantView`) renders ZERO
  *   「开始新对话」/「清空对话」 buttons or confirmation modals across BOTH Wide (1440x900)
- *   and Narrow (720x840) viewports in BOTH Light and Dark themes, even when conversation history
+ *   and Narrow (920x840) viewports in BOTH Light and Dark themes, even when conversation history
  *   is populated (`items.length > 0`).
  * - Verifies topbar centered navigation symmetry, zero clipping, and `elementFromPoint` zero occlusion.
  * - Verifies underlying `clearAssistantThread()` & `assistant_reset` race protection stay intact in `lib/assistant.ts`.

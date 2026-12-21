@@ -5,14 +5,25 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { Agent, Device, RpcMethod, RpcParams, RpcResult } from "@herdr-pocket/protocol";
+import {
+  formatAssistantSourceDeviceContext,
+  formatOriginContextLine,
+  type Agent,
+  type Device,
+  type RpcMethod,
+  type RpcParams,
+  type RpcResult,
+} from "@herdr-pocket/protocol";
 import { Assistant, type AssistantHost } from "../src/assistant/assistant.ts";
 import { resolveLazyChannelToolDefs } from "../src/assistant/channelTools.ts";
 import { Sealer } from "../src/assistant/configstore.ts";
 import {
   ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
+  HANDOFF_CHECKPOINT_SETTING_KEY,
   HANDOFF_MESSAGE_PREFIX,
+  formatHandoffHeaderLine,
 } from "../src/assistant/contextHandoff.ts";
+import { buildTriagePromptDirective } from "../src/assistant/triagePolicy.ts";
 import {
   ANTHROPIC_EPHEMERAL_CACHE_CONTROL,
   ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS,
@@ -748,8 +759,43 @@ describe("Track 6: KV-Cache Prefix Invariance, 4-Protocol Usage & Compatibility 
     customHandler = null;
   });
 
-  test("splitWireStableSystemAndVolatileContext strips [来源渠道] & Tier 2 routing lines, ack_incident stays stable, and SideAssistant / woken use lightweight tier + zero-token noise filtering", async (t) => {
-    // 1. Wire system split strips [来源渠道], [当前消息发送设备], Tier 2 directive, # 现况, and recalled memories
+  test("splitWireStableSystemAndVolatileContext strips real formatOriginContextLine / formatAssistantSourceDeviceContext / buildTriagePromptDirective volatile blocks, ack_incident stays stable, and SideAssistant uses lightweight tier", async (t) => {
+    // 1. Call REAL production formatters (zero hand-fabricated fake strings!)
+    const sampleOrigin = {
+      channel: "feishu" as const,
+      chatType: "dm" as const,
+      sender: "产品负责人",
+      space: "主群",
+      threadId: "th-42",
+      urgencySignals: ["门店故障"],
+    };
+    const realOriginLine = formatOriginContextLine(sampleOrigin);
+    assert.ok(realOriginLine.startsWith("[消息来源元数据："), `expected real production origin tag, got: ${realOriginLine}`);
+    const realSenderDeviceBlock = formatAssistantSourceDeviceContext({
+      viewerDeviceId: "dev-mac-1",
+      viewerDeviceName: "Studio Mac",
+      viewerPlatform: "macos",
+      clientKind: "desktop",
+      localHostId: "host-1",
+      localHostName: "Studio Mac",
+      localHostOnline: true,
+    });
+    assert.ok(realSenderDeviceBlock.startsWith("[当前消息发送设备："), `expected real sender device tag, got: ${realSenderDeviceBlock}`);
+    const realTriageBlock = buildTriagePromptDirective({
+      origin: sampleOrigin,
+      assessment: {
+        tier: 2,
+        reason: "urgent",
+        urgencySignals: ["门店故障"],
+        anchorStatus: "urgent",
+        shouldInterruptOwner: true,
+        shouldPreInvestigate: true,
+        suppressQuietly: false,
+        recommendedChannels: ["phone_push", "feishu"],
+      },
+      boundSocialChannels: ["feishu"],
+    });
+
     const sys = [
       "你是小羊。",
       "",
@@ -757,12 +803,8 @@ describe("Track 6: KV-Cache Prefix Invariance, 4-Protocol Usage & Compatibility 
       "现在：2026-12-21 11:03（UTC+8）",
       "电脑：Mac（在线）",
       "",
-      "[当前消息发送设备：桌面端 · Mac]",
-      "",
-      "[来源渠道：飞书私聊 | 发件人：老板]",
-      "## 自主优先三级分流与真人助理沟通规范",
-      "- Tier 0 规则",
-      "- **本轮已检测到 Tier 2 紧急信号（故障）**：立刻调用 notify_owner。",
+      realSenderDeviceBlock,
+      realTriageBlock,
       "",
       "# 关于你我记着的事",
       "【核心偏好与习惯】",
@@ -773,17 +815,22 @@ describe("Track 6: KV-Cache Prefix Invariance, 4-Protocol Usage & Compatibility 
     ].join("\n");
     const split = splitWireStableSystemAndVolatileContext(sys);
     assert.equal(split.stableSystem.includes("# 现况"), false);
-    assert.equal(split.stableSystem.includes("[来源渠道"), false);
-    assert.equal(split.stableSystem.includes("[当前消息发送设备"), false);
-    assert.equal(split.stableSystem.includes("本轮已检测到 Tier 2"), false);
+    assert.equal(split.stableSystem.includes("[消息来源元数据"), false, "real formatOriginContextLine output must be stripped from stableSystem");
+    assert.equal(split.stableSystem.includes("[当前消息发送设备"), false, "real formatAssistantSourceDeviceContext output must be stripped from stableSystem");
+    assert.equal(split.stableSystem.includes("本轮已检测到 Tier 2"), false, "real buildTriagePromptDirective Tier 2 line must be stripped from stableSystem");
     assert.equal(split.stableSystem.includes("当前话题联想到的记忆"), false);
     assert.ok(split.stableSystem.includes("结论先行"));
     assert.ok(split.stableSystem.includes("## 自主优先三级分流与真人助理沟通规范"));
     assert.ok(split.volatileContext.includes("# 现况（11:03 的快照）"));
-    assert.ok(split.volatileContext.includes("[来源渠道：飞书私聊 | 发件人：老板]"));
-    assert.ok(split.volatileContext.includes("[当前消息发送设备：桌面端 · Mac]"));
+    assert.ok(split.volatileContext.includes(realOriginLine));
+    assert.ok(split.volatileContext.includes(realSenderDeviceBlock));
     assert.ok(split.volatileContext.includes("本轮已检测到 Tier 2"));
     assert.ok(split.volatileContext.includes("临时联想"));
+
+    // Legacy [来源渠道：...] prefix also remains stripped for backwards compatibility
+    const legacySplit = splitWireStableSystemAndVolatileContext("你是小羊。\n[来源渠道：飞书私聊 | 发件人：老板]\n固定规则");
+    assert.equal(legacySplit.stableSystem.includes("[来源渠道"), false);
+    assert.ok(legacySplit.volatileContext.includes("[来源渠道：飞书私聊 | 发件人：老板]"));
 
     // 2. ack_incident stays mounted whether active incidents exist or not (0 tool-list cache busting!)
     const noInc = resolveLazyChannelToolDefs({ hasActiveIncidents: false }).map((d) => d.name);
@@ -821,5 +868,672 @@ describe("Track 6: KV-Cache Prefix Invariance, 4-Protocol Usage & Compatibility 
     assert.equal(sideReqs.length, 1);
     assert.equal(sideReqs[0]!.adaptiveLightweightEffort, true, "SideAssistant fallback must request lightweight reasoning tier");
     assert.equal(sideReqs[0]!.promptCacheKey, formatPromptCacheKey("side", 1));
+  });
+
+  test("P0-1: background /goal and scheduled calendar_task handoffs NEVER overwrite main-thread SQLite checkpoint, handoffEpoch, or impersonate speaker='owner' to SideAssistant", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-kv-p01-iso-"));
+    const store = new Store(join(dir, "relay.db"));
+    const sealer = new Sealer(null);
+    const workspace = store.workspace(sealer);
+    const mesh = store.memoryMesh(sealer);
+    t.after(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Seed an established main-thread checkpoint (epoch 1) and main conversation items
+    const baseTs = Date.parse("2026-12-21T10:00:00+08:00");
+    store.putAssistantItem("m-u1", baseTs, { id: "m-u1", ts: baseTs, role: "user", text: "主线程目标：部署网关", via: "text" });
+    store.putAssistantItem("m-a1", baseTs + 1_000, { id: "m-a1", ts: baseTs + 1_000, role: "assistant", text: "收到主线程目标", via: "text" });
+    const mainCheckpoint = {
+      anchorItemId: "m-a1",
+      anchorTs: baseTs + 1_000,
+      summary: "## 当前目标与待办\n- MAIN_THREAD_SECRET_GOAL_MARKER",
+      usagePct: 72,
+      updatedAt: baseTs + 2_000,
+      epoch: 1,
+    };
+    store.putSetting(HANDOFF_CHECKPOINT_SETTING_KEY, mainCheckpoint);
+
+    const sideHooks: Array<{ speaker?: string; userText?: string; dedupKey?: string }> = [];
+    const seenReqs: LlmRequest[] = [];
+    const asst = new Assistant({
+      store,
+      workspace,
+      memoryMesh: mesh,
+      host: {
+        devices: () => [],
+        agents: () => [],
+        call: async <M extends RpcMethod>(): Promise<RpcResult<M>> => ({ ok: true } as unknown as RpcResult<M>),
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm: async (req) => {
+        seenReqs.push(req);
+        return { model: "gpt-6.1-terra", stopReason: "end_turn", content: [{ type: "text", text: "后台处理完成" }] };
+      },
+      model: "gpt-6.1-terra",
+      contextWindowTokens: 4_096,
+      handoffThresholdRatio: 0.7,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+      now: () => baseTs + 10_000,
+    });
+    asst.setSideAssistantHook((inp) => {
+      sideHooks.push({ speaker: inp.speaker, userText: inp.userText, dedupKey: inp.dedupKey });
+    });
+    t.after(() => asst.close());
+
+    const bulky = "后台超长日志数据内容".repeat(450);
+    // 1. Trigger handoff inside a background /goal run
+    await (asst as unknown as {
+      run: (msgs: unknown[], opts: Record<string, unknown>) => Promise<unknown>;
+    }).run(
+      [
+        { role: "user", content: `后台任务步骤1 ${bulky}` },
+        { role: "assistant", content: `后台回复1 ${bulky}` },
+        { role: "user", content: "后台任务继续推进" },
+      ],
+      {
+        occasion: "text",
+        goalId: "goal_bg_99",
+        forceGoal: { active: true, objective: "后台巡检测试", criteria: [] },
+        reportBusy: false,
+      },
+    );
+
+    const afterGoalCount = seenReqs.length;
+    assert.ok(afterGoalCount >= 1, "expected at least 1 LLM call during background /goal run");
+
+    // 2. Trigger handoff inside a scheduled calendar_task run
+    await (asst as unknown as {
+      run: (msgs: unknown[], opts: Record<string, unknown>) => Promise<unknown>;
+    }).run(
+      [
+        { role: "user", content: `定时巡检输入1 ${bulky}` },
+        { role: "assistant", content: `定时巡检回复1 ${bulky}` },
+        { role: "user", content: "定时巡检总结" },
+      ],
+      {
+        occasion: "text",
+        sourceContext: { kind: "calendar_task", taskId: "cal-task-7", at: baseTs + 10_000 },
+        reportBusy: false,
+      },
+    );
+
+    assert.ok(seenReqs.length > afterGoalCount, "expected at least 1 LLM call during calendar_task run");
+    const goalReqs = seenReqs.slice(0, afterGoalCount);
+    const calReqs = seenReqs.slice(afterGoalCount);
+    assert.ok(goalReqs.some((r) => JSON.stringify(r.messages).includes(HANDOFF_MESSAGE_PREFIX)), "background /goal run should compact its own oversized context");
+    assert.ok(calReqs.some((r) => JSON.stringify(r.messages).includes(HANDOFF_MESSAGE_PREFIX)), "calendar_task run should compact its own oversized context");
+    // Neither background /goal nor calendar_task may inherit the main thread's existingSummary!
+    for (const req of seenReqs) {
+      const joined = JSON.stringify(req.messages);
+      assert.equal(joined.includes("MAIN_THREAD_SECRET_GOAL_MARKER"), false, "background run must NEVER inherit main thread existingSummary");
+    }
+    // Main-thread SQLite checkpoint & handoffEpoch must stay 100% untouched!
+    assert.deepEqual(store.getSetting(HANDOFF_CHECKPOINT_SETTING_KEY), mainCheckpoint);
+    assert.equal((asst as unknown as { handoffEpoch: number }).handoffEpoch, 1);
+    // SideAssistant must receive ZERO owner memory distillation calls from background/calendar handoffs!
+    assert.equal(sideHooks.filter((h) => h.dedupKey?.startsWith("handoff:")).length, 0);
+  });
+
+  test("P0-3 & P2-1: HTTP 400 invalid_value/unsupported_value on prompt_cache_key/stream_options/cache_control auto-downgrades cleanly (even with adaptiveLightweightEffort) and scopes wireCaps per protocol", async () => {
+    // Case A: OpenAI Chat with adaptiveLightweightEffort=true + invalid_value on prompt_cache_key
+    captured.length = 0;
+    customHandler = (path, body, res) => {
+      if (!path.startsWith("/p03-oa-key/")) return false;
+      if ("prompt_cache_key" in body) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "invalid_value", message: "Invalid parameter: prompt_cache_key" } }));
+        return true;
+      }
+      writeSse(res, [
+        { choices: [{ index: 0, delta: { content: "OAKey降级成功" } }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ]);
+      return true;
+    };
+    const oaKeyLlm = makeLlm({
+      targets: [
+        {
+          provider: "p03-oa",
+          protocol: "openai",
+          baseUrl: `${baseUrl}/p03-oa-key/v1`,
+          apiKey: makeFakeApiKey(),
+          model: "gpt-6.1-terra",
+        },
+      ],
+    });
+    const resA = await oaKeyLlm({
+      system: "sys",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      promptCacheKey: formatPromptCacheKey("main", 0),
+      adaptiveLightweightEffort: true,
+    });
+    assert.equal((resA.content[0] as { text: string }).text, "OAKey降级成功");
+    assert.equal(captured.length, 2);
+    assert.equal("prompt_cache_key" in captured[1]!.body, false);
+    assert.deepEqual(captured[1]!.body.stream_options, { include_usage: true }, "only prompt_cache_key should be dropped");
+
+    // Case B: OpenAI Chat with unsupported_value on stream_options.include_usage
+    captured.length = 0;
+    customHandler = (path, body, res) => {
+      if (!path.startsWith("/p03-oa-stream/")) return false;
+      if ("stream_options" in body) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "unsupported_value", message: "Unsupported stream_options.include_usage" } }));
+        return true;
+      }
+      writeSse(res, [
+        { choices: [{ index: 0, delta: { content: "OAStream降级成功" } }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ]);
+      return true;
+    };
+    const oaStreamLlm = makeLlm({
+      targets: [
+        {
+          provider: "p03-oa-s",
+          protocol: "openai",
+          baseUrl: `${baseUrl}/p03-oa-stream/v1`,
+          apiKey: makeFakeApiKey(),
+          model: "gpt-6.1-terra",
+        },
+      ],
+    });
+    const resB = await oaStreamLlm({
+      system: "sys",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      promptCacheKey: formatPromptCacheKey("main", 0),
+      adaptiveLightweightEffort: true,
+    });
+    assert.equal((resB.content[0] as { text: string }).text, "OAStream降级成功");
+    assert.equal("stream_options" in captured[1]!.body, false);
+    assert.equal(captured[1]!.body.prompt_cache_key, formatPromptCacheKey("main", 0), "prompt_cache_key must stay intact");
+
+    // Case C: Anthropic with invalid_value on cache_control
+    captured.length = 0;
+    customHandler = (path, body, res) => {
+      if (!path.startsWith("/p03-anth/")) return false;
+      if (JSON.stringify(body).includes("cache_control")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "invalid_value", message: "cache_control is not supported" } }));
+        return true;
+      }
+      writeSse(res, [
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "AnthInvalidValue降级成功" } },
+        { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      ]);
+      return true;
+    };
+    const anthLlm = makeLlm({
+      targets: [
+        {
+          provider: "p03-anth",
+          protocol: "anthropic",
+          baseUrl: `${baseUrl}/p03-anth`,
+          apiKey: makeFakeApiKey(),
+          model: "claude-sonnet-4-6",
+        },
+      ],
+    });
+    const resC = await anthLlm({
+      system: "固定系统指令".repeat(900),
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ name: "ping", description: "ping", input_schema: { type: "object", properties: {} } }],
+      adaptiveLightweightEffort: true,
+    });
+    assert.equal((resC.content[0] as { text: string }).text, "AnthInvalidValue降级成功");
+    assert.equal(JSON.stringify(captured[1]!.body).includes("cache_control"), false);
+
+    // P2-1: Shared baseUrl across two protocols (`openai` vs `openai-responses`) must NOT cross-contaminate wireCaps!
+    captured.length = 0;
+    customHandler = (path, body, res) => {
+      if (!path.startsWith("/p21-shared/")) return false;
+      if (path.includes("/chat/completions") && "prompt_cache_key" in body) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "invalid_value", message: "Invalid parameter prompt_cache_key" } }));
+        return true;
+      }
+      if (path.includes("/responses")) {
+        writeSse(res, [
+          { type: "response.output_text.delta", delta: "Responses保留Key" },
+          { type: "response.completed" },
+        ]);
+        return true;
+      }
+      writeSse(res, [
+        { choices: [{ index: 0, delta: { content: "Chat降级成功" } }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ]);
+      return true;
+    };
+    const sharedLlm = makeLlm({
+      targets: [
+        {
+          provider: "shared-oa",
+          protocol: "openai",
+          baseUrl: `${baseUrl}/p21-shared/v1`,
+          apiKey: makeFakeApiKey(),
+          model: "gpt-6.1-terra",
+        },
+      ],
+    });
+    await sharedLlm({
+      system: "sys",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      promptCacheKey: formatPromptCacheKey("main", 0),
+    });
+    // Now verify a multi-target makeLlm sharing the exact same wireCaps instance keeps responses key intact after openai chat rejects it
+    captured.length = 0;
+    const dualProtocolLlm = makeLlm({
+      targets: [
+        {
+          provider: "dual-oa",
+          protocol: "openai",
+          baseUrl: `${baseUrl}/p21-shared/v1`,
+          apiKey: makeFakeApiKey(),
+          model: "gpt-6.1-terra",
+        },
+        {
+          provider: "dual-resp",
+          protocol: "openai-responses",
+          baseUrl: `${baseUrl}/p21-shared/v1`,
+          apiKey: makeFakeApiKey(),
+          model: "gpt-5.4",
+        },
+      ],
+    });
+    // Force openai target to fail after downgrade with model-level 404 (not transport 502) so fallback hits openai-responses on same baseUrl
+    customHandler = (path, body, res) => {
+      if (!path.startsWith("/p21-shared/")) return false;
+      if (path.includes("/chat/completions")) {
+        if ("prompt_cache_key" in body) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "invalid_value", message: "Invalid parameter prompt_cache_key" } }));
+          return true;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "model_not_found", message: "model retired" } }));
+        return true;
+      }
+      if (path.includes("/responses")) {
+        writeSse(res, [
+          { type: "response.output_text.delta", delta: "Responses保留Key" },
+          { type: "response.completed" },
+        ]);
+        return true;
+      }
+      return false;
+    };
+    const dualRes = await dualProtocolLlm({
+      system: "sys",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      promptCacheKey: formatPromptCacheKey("main", 0),
+    });
+    assert.equal((dualRes.content[0] as { text: string }).text, "Responses保留Key");
+    const respCap = captured.find((c) => c.path.includes("/responses"));
+    assert.ok(respCap, "expected fallback request to /responses");
+    assert.equal(respCap.body.prompt_cache_key, formatPromptCacheKey("main", 0), "openai chat cap downgrade must NOT disable openai-responses prompt_cache_key on same baseUrl");
+    customHandler = null;
+  });
+
+  test("P1-1: transient Round-1 large tool output (75k inputTokens) NEVER causes length-aliasing false handoff on Turn 2's 5k Round-0", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-kv-p11-round1-"));
+    const store = new Store(join(dir, "relay.db"));
+    const sealer = new Sealer(null);
+    t.after(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    let callSeq = 0;
+    const seenMsgs: Array<{ call: number; len: number; hasHandoff: boolean }> = [];
+    const asst = new Assistant({
+      store,
+      workspace: store.workspace(sealer),
+      memoryMesh: store.memoryMesh(sealer),
+      host: {
+        devices: () => [{ id: "h1", name: "Mac", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 }],
+        agents: () => [],
+        call: async <M extends RpcMethod>(): Promise<RpcResult<M>> => ({ ok: true } as unknown as RpcResult<M>),
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm: async (req) => {
+        callSeq += 1;
+        seenMsgs.push({
+          call: callSeq,
+          len: req.messages.length,
+          hasHandoff: JSON.stringify(req.messages).includes(HANDOFF_MESSAGE_PREFIX),
+        });
+        if (callSeq === 1) {
+          // Turn 1 Round 0 (len = 1): trigger a tool call so Round 1 runs with transient tool_use + tool_result (len = 3)
+          return {
+            model: "gpt-6.1-terra",
+            stopReason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-1", name: "list_devices", input: {} }],
+            usage: { inputTokens: 4_000, cachedTokens: 0, cacheCreationTokens: 0, outputTokens: 20, cacheHitPct: 0 },
+          };
+        }
+        if (callSeq === 2) {
+          // Turn 1 Round 1 (len = 3): transient huge tool dump pushes upstream inputTokens to 75,000 (>70% of 100k)!
+          return {
+            model: "gpt-6.1-terra",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: "设备都在线。" }],
+            usage: { inputTokens: 75_000, cachedTokens: 3_500, cacheCreationTokens: 0, outputTokens: 15, cacheHitPct: 4.7 },
+          };
+        }
+        // Turn 2 Round 0 (persisted len = 3: U1, A1, U2 — exact same len as Round 1, but real prompt is only ~5k!)
+        return {
+          model: "gpt-6.1-terra",
+          stopReason: "end_turn",
+          content: [{ type: "text", text: "继续没问题。" }],
+          usage: { inputTokens: 5_000, cachedTokens: 4_200, cacheCreationTokens: 0, outputTokens: 10, cacheHitPct: 84 },
+        };
+      },
+      model: "gpt-6.1-terra",
+      contextWindowTokens: 100_000,
+      handoffThresholdRatio: 0.7,
+      practicalInputTokenBudget: 100_000,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+    });
+    t.after(() => asst.close());
+
+    asst.say("帮我看看设备列表");
+    await (asst as unknown as { chain: Promise<unknown> }).chain;
+    asst.say("好的，继续下一步");
+    await (asst as unknown as { chain: Promise<unknown> }).chain;
+
+    assert.equal(seenMsgs.length, 3);
+    assert.equal(seenMsgs[1]!.len, 3, "Turn 1 Round 1 had len=3 with transient tool_use/tool_result");
+    assert.equal(seenMsgs[2]!.len, 3, "Turn 2 Round 0 has persisted len=3 (U1, A1, U2)");
+    assert.equal(seenMsgs[2]!.hasHandoff, false, "Turn 2 MUST NOT false-trigger handoff from Turn 1 Round 1 transient 75k tool output");
+    assert.equal((asst as unknown as { handoffEpoch: number }).handoffEpoch, 0);
+  });
+
+  test("P1-2: zero-core durableFallback and interleaved App vs Channel turns keep wire stableSystem 100% SHA-256 byte-identical", async (t) => {
+    customHandler = null;
+    captured.length = 0;
+    const dir = mkdtempSync(join(tmpdir(), "hp-kv-p12-stable-"));
+    const store = new Store(join(dir, "relay.db"));
+    const sealer = new Sealer(null);
+    const mesh = store.memoryMesh(sealer, { now: () => 1_797_760_000_000 });
+    t.after(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Seed ZERO core/pinned memories — ONLY non-core episodic memories (one durable chat episodic + one recalled episodic)!
+    mesh.create(
+      {
+        fact: "平时用深色主题写代码，喜欢安静环境",
+        category: "习惯",
+        temporalKind: "episodic",
+        authority: "inferred",
+        sources: [{ kind: "chat", at: 1_797_760_000_000 }],
+      },
+      { nowMs: 1_797_760_000_000, skipAutoLinks: true },
+    );
+    mesh.create(
+      {
+        fact: "关于曲谱渲染管线：静态曲谱资源直链七牛加速",
+        category: "项目",
+        temporalKind: "episodic",
+        authority: "inferred",
+        sources: [{ kind: "agent_turn", agentKey: "mac/a1", at: 1_797_760_000_000 }],
+      },
+      { nowMs: 1_797_760_000_000, skipAutoLinks: true },
+    );
+
+    let clock = Date.parse("2026-12-21T10:00:00+08:00");
+    const asst = new Assistant({
+      store,
+      workspace: store.workspace(sealer),
+      memoryMesh: mesh,
+      host: {
+        devices: () => [],
+        agents: () => [],
+        call: async <M extends RpcMethod>(): Promise<RpcResult<M>> => ({ ok: true } as unknown as RpcResult<M>),
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm: makeLlm({
+        targets: [
+          {
+            provider: "sim-p12",
+            protocol: "openai",
+            baseUrl: `${baseUrl}/openai/v1`,
+            apiKey: makeFakeApiKey(),
+            model: "gpt-6.1-terra",
+          },
+        ],
+      }),
+      model: "gpt-6.1-terra",
+      contextWindowTokens: 400_000,
+      practicalInputTokenBudget: 400_000,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+      now: () => (clock += 65_000),
+    });
+    t.after(() => asst.close());
+
+    // Interleave App (no origin/triage) vs Feishu Channel (with real origin & Tier 2 triage) AND greeting (0 recall) vs topical query (>0 recall)
+    asst.say("你好");
+    await (asst as unknown as { chain: Promise<unknown> }).chain;
+
+    await asst.askFromChannel({
+      channel: "feishu",
+      senderLabel: "同事A",
+      text: "紧急！曲谱渲染管线线上 500 故障，请立刻核查",
+      origin: { channel: "feishu", chatType: "dm", sender: "同事A", urgencySignals: ["线上 500"] },
+    });
+
+    asst.say("曲谱渲染管线现在恢复了吗？");
+    await (asst as unknown as { chain: Promise<unknown> }).chain;
+
+    await asst.askFromChannel({
+      channel: "wechat",
+      senderLabel: "同事B",
+      text: "早安",
+      origin: { channel: "wechat", chatType: "dm", sender: "同事B" },
+    });
+
+    assert.equal(captured.length, 4);
+    const sysHashes = captured.map((c) => sha256(extractWireSystem("openai", c.body)));
+    for (let i = 1; i < sysHashes.length; i += 1) {
+      assert.equal(sysHashes[i], sysHashes[0], `turn ${i + 1}: wire stableSystem flipped between App/Channel or recall/no-recall!`);
+    }
+    const sysText = JSON.stringify(extractWireSystem("openai", captured[0]!.body));
+    assert.equal(sysText.includes("[消息来源元数据"), false);
+    assert.equal(sysText.includes("本轮已检测到 Tier 2"), false);
+    assert.equal(sysText.includes("当前话题联想到的记忆"), false);
+
+    // Also verify all-agent_turn-inferred mesh (0 core, 0 durableFallback): recall vs no-recall produces identical stableSystem
+    const noCoreNoRecall = splitWireStableSystemAndVolatileContext("你是小羊。\n\n固定段");
+    const noCoreWithRecall = splitWireStableSystemAndVolatileContext(
+      "你是小羊。\n\n固定段\n\n# 关于你我记着的事\n当前话题联想到的记忆：\n- [直连] agent_turn 临时日志\n使用边界：当前你明确说的话优先。",
+    );
+    assert.equal(noCoreWithRecall.stableSystem, noCoreNoRecall.stableSystem);
+  });
+
+  test("P1-3 & P1-4: Handoff Turn N -> Turn N+1 share 100% byte-identical prefix (proactive & emergency, 0 double cold start) and readAnthropic ignores zero message_delta.usage clobber", async (t) => {
+    // 1. P1-4: Anthropic trailing message_delta.usage with 0s must NOT clobber message_start.usage
+    captured.length = 0;
+    customHandler = (path, _body, res) => {
+      if (!path.startsWith("/p14-anth-zero/")) return false;
+      writeSse(res, [
+        {
+          type: "message_start",
+          message: {
+            usage: {
+              input_tokens: 180,
+              cache_read_input_tokens: 9_620,
+              cache_creation_input_tokens: 200,
+              output_tokens: 1,
+            },
+          },
+        },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "不归零" } },
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: {
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 25,
+          },
+        },
+      ]);
+      return true;
+    };
+    const zeroDeltaLlm = makeLlm({
+      targets: [
+        {
+          provider: "p14",
+          protocol: "anthropic",
+          baseUrl: `${baseUrl}/p14-anth-zero`,
+          apiKey: makeFakeApiKey(),
+          model: "claude-sonnet-4-6",
+        },
+      ],
+    });
+    const zeroDeltaRes = await zeroDeltaLlm({ system: "sys", messages: [{ role: "user", content: "hi" }], tools: [] });
+    assert.deepEqual(zeroDeltaRes.usage, {
+      inputTokens: 10_000,
+      cachedTokens: 9_620,
+      cacheCreationTokens: 200,
+      outputTokens: 25,
+      cacheHitPct: 96.2,
+    });
+    customHandler = null;
+
+    // 2. P1-3: Proactive Handoff Turn N -> Turn N+1 prefix [0..2] MUST be 100% SHA-256 byte-identical
+    const dir = mkdtempSync(join(tmpdir(), "hp-kv-p13-align-"));
+    const store = new Store(join(dir, "relay.db"));
+    const sealer = new Sealer(null);
+    t.after(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const recordedReqs: LlmRequest[] = [];
+    let turnNum = 0;
+    const asst = new Assistant({
+      store,
+      workspace: store.workspace(sealer),
+      memoryMesh: store.memoryMesh(sealer),
+      host: {
+        devices: () => [],
+        agents: () => [],
+        call: async <M extends RpcMethod>(): Promise<RpcResult<M>> => ({ ok: true } as unknown as RpcResult<M>),
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm: async (req) => {
+        recordedReqs.push({ ...req, messages: structuredClone(req.messages) });
+        turnNum += 1;
+        // Turn 3 reports 72k (>70% of 100k) -> Turn 4 triggers proactive handoff!
+        const inputTokens = turnNum === 3 ? 72_000 : 8_000;
+        return {
+          model: "gpt-6.1-terra",
+          stopReason: "end_turn",
+          content: [{ type: "text", text: `第${turnNum}轮回复完成。` }],
+          usage: { inputTokens, cachedTokens: 6_000, cacheCreationTokens: 0, outputTokens: 12, cacheHitPct: 75 },
+        };
+      },
+      model: "gpt-6.1-terra",
+      contextWindowTokens: 100_000,
+      handoffThresholdRatio: 0.7,
+      practicalInputTokenBudget: 100_000,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+    });
+    t.after(() => asst.close());
+
+    for (let i = 1; i <= 6; i += 1) {
+      asst.say(`用户第${i}轮问题：验证无双冷启动`);
+      await (asst as unknown as { chain: Promise<unknown> }).chain;
+    }
+
+    assert.equal(recordedReqs.length, 6);
+    const handoffTurnMsgs = recordedReqs[3]!.messages; // Turn 4 (proactive handoff fired!)
+    const nextTurnMsgs = recordedReqs[4]!.messages; // Turn 5
+    const thirdTurnMsgs = recordedReqs[5]!.messages; // Turn 6
+    assert.equal(handoffTurnMsgs.length, 3, "Handoff Turn N must be [HandoffUser, HandoffAck, U_N]");
+    assert.equal(nextTurnMsgs.length, 5, "Turn N+1 must be [HandoffUser, HandoffAck, U_N, A_N, U_{N+1}]");
+    assert.equal(
+      sha256(nextTurnMsgs.slice(0, 3)),
+      sha256(handoffTurnMsgs),
+      "Turn N+1 prefix [0..2] MUST be 100% SHA-256 byte-identical to Handoff Turn N (0 double cold start!)",
+    );
+    assert.equal(
+      sha256(thirdTurnMsgs.slice(0, 5)),
+      sha256(nextTurnMsgs),
+      "Turn N+2 prefix [0..4] MUST be 100% SHA-256 byte-identical to Turn N+1",
+    );
+
+    // 3. P1-3 Emergency Handoff: Turn M retry -> Turn M+1 header & prefix [0..2] MUST also be 100% byte-identical!
+    const dirEm = mkdtempSync(join(tmpdir(), "hp-kv-p13-em-"));
+    const storeEm = new Store(join(dirEm, "relay.db"));
+    t.after(() => {
+      storeEm.close();
+      rmSync(dirEm, { recursive: true, force: true });
+    });
+    const emReqs: LlmRequest[] = [];
+    let failOnceOnTurn2 = true;
+    const asstEm = new Assistant({
+      store: storeEm,
+      workspace: storeEm.workspace(sealer),
+      memoryMesh: storeEm.memoryMesh(sealer),
+      host: {
+        devices: () => [],
+        agents: () => [],
+        call: async <M extends RpcMethod>(): Promise<RpcResult<M>> => ({ ok: true } as unknown as RpcResult<M>),
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm: async (req) => {
+        emReqs.push({ ...req, messages: structuredClone(req.messages) });
+        if (emReqs.length === 2 && failOnceOnTurn2) {
+          failOnceOnTurn2 = false;
+          throw new Error("HTTP 400: context_length_exceeded");
+        }
+        return { model: "gpt-6.1-terra", stopReason: "end_turn", content: [{ type: "text", text: "应急交接回复" }] };
+      },
+      model: "gpt-6.1-terra",
+      contextWindowTokens: 400_000,
+      practicalInputTokenBudget: 400_000,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+    });
+    t.after(() => asstEm.close());
+
+    asstEm.say("第一句");
+    await (asstEm as unknown as { chain: Promise<unknown> }).chain;
+    asstEm.say("第二句触发应急超限");
+    await (asstEm as unknown as { chain: Promise<unknown> }).chain;
+    asstEm.say("第三句续聊");
+    await (asstEm as unknown as { chain: Promise<unknown> }).chain;
+
+    assert.equal(emReqs.length, 4); // Turn1, Turn2(overflow), Turn2(emergency retry), Turn3
+    const emRetryMsgs = emReqs[2]!.messages;
+    const emNextMsgs = emReqs[3]!.messages;
+    assert.ok(String(emRetryMsgs[0]!.content).startsWith(formatHandoffHeaderLine(0, true)));
+    assert.equal(
+      sha256(emNextMsgs.slice(0, emRetryMsgs.length)),
+      sha256(emRetryMsgs),
+      "Emergency handoff Turn M+1 prefix MUST be 100% SHA-256 byte-identical to Turn M retry (including emergency header line!)",
+    );
   });
 });
