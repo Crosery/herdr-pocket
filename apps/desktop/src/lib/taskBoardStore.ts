@@ -856,6 +856,7 @@ export async function assignAndDispatchTaskViaHrp(
       { id: makeId("tm"), role: "hrp" as const, text: payload, ts: now },
     ],
     ...(prevTrace?.executionResult ? { executionResult: prevTrace.executionResult } : {}),
+    ...(prevTrace?.completionReceipt ? { completionReceipt: prevTrace.completionReceipt } : {}),
   };
 
   updateTaskCard(taskId, {
@@ -894,6 +895,7 @@ export function recordTaskExecutionResult(
       ...(prev?.sessionSnapshot ? { sessionSnapshot: prev.sessionSnapshot } : {}),
       messages,
       ...(nextExecutionResult !== undefined ? { executionResult: nextExecutionResult } : {}),
+      ...(prev?.completionReceipt ? { completionReceipt: prev.completionReceipt } : {}),
     },
   });
 }

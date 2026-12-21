@@ -702,6 +702,26 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   </div>
                 ) : null}
 
+                {task.trace?.completionReceipt ? (
+                  <div className="tb-trace-result-block" data-testid="task-detail-completion-receipt">
+                    <div className="tb-detail-section-head">
+                      <span className="tb-trace-sub-label">完成回执</span>
+                      <PocketBadge tone="mint">
+                        {formatTimestampFull(task.trace.completionReceipt.completedAt)}
+                      </PocketBadge>
+                    </div>
+                    <div className="tb-trace-result-card">
+                      <small className="mono">
+                        来源：
+                        {[task.trace.completionReceipt.deviceName, task.trace.completionReceipt.sessionTitle]
+                          .filter(Boolean)
+                          .join(" / ") || "在线会话"}
+                      </small>
+                      <p style={{ margin: "4px 0 0" }}>{task.trace.completionReceipt.summary}</p>
+                    </div>
+                  </div>
+                ) : null}
+
                 {/* AI Execution Result sub-card */}
                 <div className="tb-trace-result-block">
                   <div className="tb-detail-section-head">

@@ -350,7 +350,8 @@ export function deriveTaskTraceSyncState(input: {
     task.trace &&
       (Boolean(task.trace.executionResult?.trim()) ||
         (task.trace.messages?.length ?? 0) > 0 ||
-        Boolean(task.trace.sessionSnapshot)),
+        Boolean(task.trace.sessionSnapshot) ||
+        Boolean(task.trace.completionReceipt)),
   );
 
   if (hasConflict) {

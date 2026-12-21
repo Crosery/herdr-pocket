@@ -1284,7 +1284,12 @@ function TaskDetailSheet({
   }, [onDeleted, onError, task.id]);
 
   const trace = task.trace;
-  const hasTrace = Boolean(trace?.executionResult || trace?.sessionSnapshot || (trace?.messages && trace.messages.length > 0));
+  const hasTrace = Boolean(
+    trace?.executionResult ||
+      trace?.sessionSnapshot ||
+      trace?.completionReceipt ||
+      (trace?.messages && trace.messages.length > 0),
+  );
 
   return (
     <>
@@ -1591,6 +1596,29 @@ function TaskDetailSheet({
                   {trace.sessionSnapshot.deviceName ? ` · ${trace.sessionSnapshot.deviceName}` : ""}
                   {trace.sessionSnapshot.spaceName ? ` / ${trace.sessionSnapshot.spaceName}` : ""}
                 </Text>
+              ) : null}
+              {trace?.completionReceipt ? (
+                <View
+                  style={{
+                    padding: space.sm,
+                    borderRadius: radius.sm,
+                    backgroundColor: p.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                    gap: 3,
+                  }}
+                >
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+                    自动核销回执 ·{" "}
+                    {[trace.completionReceipt.deviceName, trace.completionReceipt.sessionTitle]
+                      .filter(Boolean)
+                      .join(" / ") || "在线会话"}{" "}
+                    · {formatFullTimestamp(trace.completionReceipt.completedAt)}
+                  </Text>
+                  <Text selectable style={{ fontSize: 13, lineHeight: 19, color: p.ink }}>
+                    {trace.completionReceipt.summary}
+                  </Text>
+                </View>
               ) : null}
               {trace?.executionResult ? (
                 <View

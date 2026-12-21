@@ -575,9 +575,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
     () => (detailTask ? findTaskConflictKey(detailTask.id, sync?.conflicts) : undefined),
     [detailTask, sync?.conflicts],
   );
-  const detailLiveAgent = detailTask?.assigneeAgentKey
-    ? agentByKey.get(detailTask.assigneeAgentKey)
-    : undefined;
+  const detailAgentKey = detailTask?.assigneeAgentKey || detailTask?.trace?.sessionSnapshot?.agentKey;
+  const detailLiveAgent = detailAgentKey ? agentByKey.get(detailAgentKey) : undefined;
 
   const detailScheduleBlock = detailTask ? (() => {
     const detailSchedState = evaluateDetailScheduleDraft({
@@ -1232,7 +1231,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     key={task.id}
                     task={task}
                     todayKey={todayKey}
-                    liveAgent={task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined}
+                    liveAgent={
+  (task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey)
+    ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
+    : undefined
+}
                     sync={sync}
                     isDemo={isDemo}
                     isDragging={draggedTaskId === task.id}
@@ -1291,7 +1294,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
                         key={task.id}
                         task={task}
                         todayKey={todayKey}
-                        liveAgent={task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined}
+                        liveAgent={
+  (task.assigneeAgentKey || task.trace?.sessionSnapshot?.agentKey)
+    ? agentByKey.get(task.assigneeAgentKey || task.trace!.sessionSnapshot!.agentKey)
+    : undefined
+}
                         sync={sync}
                         isDemo={isDemo}
                         isDragging={draggedTaskId === task.id}

@@ -98,7 +98,9 @@ import {
   type ServerFrame,
   type SessionInfo,
   type StatusIndicatorSkin,
+  type TaskCompletionReceipt,
   type TaskPriority,
+  type TaskSessionSnapshot,
   type TaskStatus,
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
@@ -109,9 +111,16 @@ import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import type { ContentBlock, Llm, Msg, ToolDef } from "./llm.ts";
 import { PROMPT_EPOCH, delegateAsk, herdrCommandList, systemPrompt, wakeBatch, wakeBlocked, wakeFinished, type Occasion } from "./prompts.ts";
 import {
+  buildTaskCompletionReceipt,
   evaluateOneOffCalendarTriggerCompletion,
   findCandidateOpenTasksForAgent,
+  formatTaskCompletionReceiptLine,
+  isRecurringWorkspaceTask,
+  isSessionOutputCompleted,
+  judgeTaskCompletionsWithLlm,
   matchOpenTasksForAgentCompletion,
+  type AgentCompletionContext,
+  type MatchedTaskCompletion,
 } from "./taskCompletion.ts";
 import {
   PLUGIN_READ_ONLY_TOOLS,
@@ -745,6 +754,12 @@ export type SideAssistantEnqueueFn = (event: {
   urgent?: boolean;
   alreadySurfaced?: boolean;
   sourceAgentKey?: string;
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  sourceSessionTitle?: string;
+  sourceSessionKey?: string;
+  sourceHarness?: string;
+  sourceSpaceName?: string;
   sourceTaskId?: string;
   toolNames?: string[];
 }) => void;
@@ -961,10 +976,51 @@ const MAX_NOTICE_DEDUP_ENTRIES = 512;
 /** SQLite settings KV keys for restart-persistent proactive notice delta-gating. */
 const SETTING_WAKE_FINGERPRINTS = "assistant.wake_fingerprints_v1";
 const SETTING_NOTICE_DEDUP_STATE = "assistant.notice_dedup_v1";
+/** SQLite settings KV key for persisted auto-strike ledger & owner-reopen undo watermarks. */
+const SETTING_AUTO_STRIKE_LEDGER = "assistant.calendar_auto_strike_ledger_v1";
+/** Bounded retention caps & operational budgets for cross-host calendar auto-reconciliation. */
+const MAX_AUTO_STRIKE_LEDGER_ENTRIES = 512;
+const MAX_RECONCILED_SESSION_SIGS = 512;
+const MAX_RECONCILE_AGENTS_PER_PASS = 24;
+const RECONCILE_EVENTS_LIMIT = 40;
+const RECONCILE_TERMINAL_LINES = 25;
+const RECONCILE_TERMINAL_TIMEOUT_MS = 5_000;
+const DEFAULT_SILENT_RECONCILE_DELAY_MS = 1_500;
+const MAX_TASK_TRACE_MESSAGES_RETAINED = 200;
 /** Truncated SHA-256 hex digest length (96 bits) used for normalized terminal wake fingerprints. */
 const WAKE_FINGERPRINT_HASH_HEX_LEN = 24;
 /** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
 const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
+
+type AutoStrikeLedgerEntry = {
+  taskId: string;
+  agentKey: string;
+  sessionStateFingerprint: string;
+  autoStruckVersion: number;
+  struckAt: number;
+  reopened?: boolean;
+  reopenedAt?: number;
+};
+
+export interface CalendarReconciliationMatch {
+  taskId: string;
+  title: string;
+  deviceId: string;
+  deviceName: string;
+  agentKey: string;
+  sessionTitle: string;
+  reason: MatchedTaskCompletion["reason"];
+  confidence: number;
+  receipt: TaskCompletionReceipt;
+}
+
+export interface CalendarReconciliationResult {
+  scannedAgents: number;
+  openTasks: number;
+  completed: CalendarReconciliationMatch[];
+  skippedReopened: number;
+  skippedUnchanged: number;
+}
 
 type WakeFingerprint = {
   lastEventId: string;
@@ -1050,6 +1106,12 @@ export class Assistant {
   private reminders: Reminder[];
   private activeCalendarTriggers = new Set<string>();
   private calendarScan?: { token: string; zone: string; nextDueAt: number };
+  private openReconcilableCache?: { token: string; hasOpen: boolean };
+  private autoStrikeLedger = new Map<string, AutoStrikeLedgerEntry[]>();
+  private lastReconciledSessionSig = new Map<string, string>();
+  private silentReconcileTimers = new Map<string, NodeJS.Timeout>();
+  private lastPeriodicReconcileKey = "";
+  private periodicReconcileInFlight = false;
   private chain: Promise<unknown> = Promise.resolve();
   private busy = false;
   private queued = false;
@@ -1273,6 +1335,7 @@ export class Assistant {
     });
     this.loadWakeFingerprints();
     this.loadNoticeDedupState();
+    this.loadAutoStrikeLedger();
     // An action left pending across a restart is no longer what the person saw.
     for (const it of this.items) {
       if (it.action && (it.action.state === "pending" || it.action.state === "running")) {
@@ -1729,6 +1792,8 @@ export class Assistant {
     clearInterval(this.reminderTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
+    for (const t of this.silentReconcileTimers.values()) clearTimeout(t);
+    this.silentReconcileTimers.clear();
   }
 
   /** Registers an outbound delivery adapter on the Single Outbound Gateway (e.g., Feishu, WeChat, QQ). */
@@ -6087,6 +6152,9 @@ export class Assistant {
           if (input.status === "done" && input.trigger_assistant !== true && !next.recurrence) {
             next.triggerAssistant = false;
           }
+          if (cur.status === "done" && input.status !== "done") {
+            this.notifyTaskReopened(cur.id);
+          }
         }
         if (input.priority === "p0" || input.priority === "p1" || input.priority === "p2") {
           next.priority = input.priority;
@@ -6163,6 +6231,9 @@ export class Assistant {
             next.status = rec.status;
             if (rec.status === "done" && rec.trigger_assistant !== true && !next.recurrence) {
               next.triggerAssistant = false;
+            }
+            if (cur.status === "done" && rec.status !== "done") {
+              this.notifyTaskReopened(cur.id);
             }
           }
           if (typeof rec.priority === "string" && (rec.priority === "p0" || rec.priority === "p1" || rec.priority === "p2")) {
@@ -6807,7 +6878,14 @@ export class Assistant {
       if (prev !== a.status || becameErrored) {
         // The sentence about why it stopped is only true while it stays stopped that way.
         if (a.status === "working" || prev === "blocked") this.reasons.delete(a.key);
-        if (a.status === "working") this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
+        if (a.status === "working") {
+          this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
+          const pendingReconcile = this.silentReconcileTimers.get(a.key);
+          if (pendingReconcile) {
+            clearTimeout(pendingReconcile);
+            this.silentReconcileTimers.delete(a.key);
+          }
+        }
       }
       if ((prev === a.status && !becameErrored) || a.restoredQuiet) continue;
       if (first || prev === undefined) {
@@ -6841,13 +6919,66 @@ export class Assistant {
 
   private scheduleStopped(a: Agent, t: number): void {
     const ranMs = Math.max(0, t - (this.workingSince.get(a.key) ?? t));
-    if (!this.worthLooking(a, t, ranMs)) return;
+    if (!this.worthLooking(a, t, ranMs)) {
+      this.scheduleSilentCalendarReconcile(a);
+      return;
+    }
     const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle" };
     // Deduplicate queued stops for the same agent so rapid working<->done flickers never pile up duplicate wakes.
     this.stops = this.stops.filter((s) => s.key !== a.key);
     this.stops.push(stop);
     const isUrgentError = Boolean(a.errored) || isQuotaOrRateLimitErrorText(a.statusNote);
     this.later(isUrgentError ? 0 : (this.opts.doneDelayMs ?? 10_000), () => this.onStopped(stop));
+  }
+
+  /**
+   * Schedules a silent calendar-only reconciliation check for an agent turn that did NOT pass
+   * chat wake thresholds (e.g. desktop-watched `idle` <3min or short `<45s` turn), preventing
+   * notification spam while keeping open calendar tasks synced across all online computers.
+   */
+  private scheduleSilentCalendarReconcile(a: Agent): void {
+    if (this.closed || !this.workspace || a.isShell || a.restoredQuiet) return;
+    if (a.errored || isQuotaOrRateLimitErrorText(a.statusNote)) return;
+    if (!this.hasOpenReconcilableCalendarTasks()) return;
+
+    const existing = this.silentReconcileTimers.get(a.key);
+    if (existing) clearTimeout(existing);
+    const delayMs = Math.min(this.opts.doneDelayMs ?? DEFAULT_SILENT_RECONCILE_DELAY_MS, DEFAULT_SILENT_RECONCILE_DELAY_MS);
+    const key = a.key;
+    const timer = setTimeout(() => {
+      this.silentReconcileTimers.delete(key);
+      if (this.closed) return;
+      const live = this.agentByKey(key);
+      if (!live || live.isShell || live.restoredQuiet) return;
+      if (live.status !== "done" && live.status !== "idle") return;
+      if (live.errored || isQuotaOrRateLimitErrorText(live.statusNote)) return;
+      if ((live.subagentsWorking ?? 0) > 0) return;
+      void this.reconcileOpenCalendarTasksWithSessions({
+        agentKeys: [key],
+        allowLlmJudge: true,
+      }).catch((e) => {
+        this.event({
+          kind: "task.auto_complete",
+          level: "warn",
+          msg: `silent calendar reconcile failed (${key}): ${(e as Error).message.slice(0, 140)}`,
+          data: { agent: key },
+        });
+      });
+    }, delayMs);
+    this.silentReconcileTimers.set(key, timer);
+  }
+
+  private hasOpenReconcilableCalendarTasks(): boolean {
+    if (!this.workspace) return false;
+    const token = this.workspace.changeToken();
+    if (this.openReconcilableCache?.token === token) {
+      return this.openReconcilableCache.hasOpen;
+    }
+    const hasOpen = this.workspace
+      .listTasks()
+      .some((r) => r.task.status !== "done" && !isRecurringWorkspaceTask(r.task));
+    this.openReconcilableCache = { token, hasOpen };
+    return hasOpen;
   }
 
   /** The thresholds of 4.6 that are known the moment a turn ends. */
@@ -7543,8 +7674,10 @@ export class Assistant {
       });
     }
     if (told) {
-      this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
       this.captureAgentTurnMemories(a, emitted, told, finished?.askedExcerpt);
+      await this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
+    } else if (looked === null && !isErroredAgent && finished?.saidText && this.hasOpenReconcilableCalendarTasks()) {
+      await this.reconcileOpenCalendarTasksWithSessions({ agentKeys: [a.key], allowLlmJudge: false });
     }
   }
 
@@ -7702,6 +7835,14 @@ export class Assistant {
         verdict,
         interactionToken: e.interactionToken,
       });
+    }
+    if (verdict === "ok" && this.hasOpenReconcilableCalendarTasks()) {
+      const okKeys = sortedEntries
+        .filter((e) => !e.agent.errored && !isQuotaOrRateLimitErrorText(e.agent.statusNote))
+        .map((e) => e.agent.key);
+      if (okKeys.length > 0) {
+        await this.reconcileOpenCalendarTasksWithSessions({ agentKeys: okKeys, allowLlmJudge: true });
+      }
     }
   }
 
@@ -7940,6 +8081,7 @@ export class Assistant {
     const spoken = asked?.kind === "user_message" ? this.relayedFrom(a.key, asked.text) : undefined;
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
     const space = spaceOf(a);
+    const saidText = said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined;
     const relatedTasks = this.workspace
       ? findCandidateOpenTasksForAgent(
           this.workspace.listTasks().map((r) => r.task),
@@ -7950,6 +8092,8 @@ export class Assistant {
             agentCwd: a.cwd,
             askedText,
             spokenText: spoken,
+            saidText,
+            previewText: a.preview,
           },
           6,
         )
@@ -7971,7 +8115,7 @@ export class Assistant {
       spoken,
       trajectory: trajectoryLines.length ? clip(trajectoryLines.join("\n"), WAKE_TRAJECTORY_MAX_CHARS) : undefined,
       first,
-      said: said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined,
+      said: saidText,
       did: did.join("\n") || undefined,
       terminal: terminal || undefined,
     });
@@ -7984,7 +8128,7 @@ export class Assistant {
       askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
       askedText,
       spokenText: spoken,
-      saidText: said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined,
+      saidText,
     };
   }
 
@@ -8020,92 +8164,616 @@ export class Assistant {
     };
   }
 
-  private strikeCompletedTasksFromAgentTurn(
+  private loadAutoStrikeLedger(): void {
+    try {
+      const raw = this.store.getSetting<unknown>(SETTING_AUTO_STRIKE_LEDGER);
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Partial<AutoStrikeLedgerEntry>;
+        if (
+          typeof rec.taskId !== "string" ||
+          !rec.taskId ||
+          typeof rec.agentKey !== "string" ||
+          typeof rec.sessionStateFingerprint !== "string" ||
+          typeof rec.autoStruckVersion !== "number" ||
+          typeof rec.struckAt !== "number"
+        ) {
+          continue;
+        }
+        const entry: AutoStrikeLedgerEntry = {
+          taskId: rec.taskId,
+          agentKey: rec.agentKey,
+          sessionStateFingerprint: rec.sessionStateFingerprint,
+          autoStruckVersion: rec.autoStruckVersion,
+          struckAt: rec.struckAt,
+          ...(rec.reopened === true ? { reopened: true } : {}),
+          ...(typeof rec.reopenedAt === "number" && Number.isSafeInteger(rec.reopenedAt) ? { reopenedAt: rec.reopenedAt } : {}),
+        };
+        const arr = this.autoStrikeLedger.get(entry.taskId) ?? [];
+        arr.push(entry);
+        this.autoStrikeLedger.set(entry.taskId, arr);
+      }
+      this.pruneAutoStrikeLedger();
+    } catch {
+      // Non-fatal: corrupt KV never blocks boot.
+    }
+  }
+
+  private pruneAutoStrikeLedger(): void {
+    const flat: AutoStrikeLedgerEntry[] = [];
+    for (const entries of this.autoStrikeLedger.values()) {
+      flat.push(...entries);
+    }
+    if (flat.length <= MAX_AUTO_STRIKE_LEDGER_ENTRIES) return;
+    flat.sort((a, b) => a.struckAt - b.struckAt);
+    const keep = flat.slice(-MAX_AUTO_STRIKE_LEDGER_ENTRIES);
+    this.autoStrikeLedger.clear();
+    for (const e of keep) {
+      const arr = this.autoStrikeLedger.get(e.taskId) ?? [];
+      arr.push(e);
+      this.autoStrikeLedger.set(e.taskId, arr);
+    }
+  }
+
+  private persistAutoStrikeLedger(): void {
+    try {
+      this.pruneAutoStrikeLedger();
+      const flat: AutoStrikeLedgerEntry[] = [];
+      for (const entries of this.autoStrikeLedger.values()) {
+        flat.push(...entries);
+      }
+      this.store.putSetting(SETTING_AUTO_STRIKE_LEDGER, flat);
+    } catch {
+      // Non-fatal on closed DB.
+    }
+  }
+
+  /**
+   * Records that an open task was manually reopened by the owner so cross-host reconciliation
+   * will never re-strike it against the same already-seen session state.
+   */
+  notifyTaskReopened(taskId: string): void {
+    const entries = this.autoStrikeLedger.get(taskId);
+    if (!entries || entries.length === 0) return;
+    const now = this.now();
+    let changed = false;
+    for (const entry of entries) {
+      if (!entry.reopened || (entry.reopenedAt ?? 0) < now) {
+        entry.reopened = true;
+        entry.reopenedAt = Math.max(entry.reopenedAt ?? 0, now);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persistAutoStrikeLedger();
+    }
+  }
+
+  private recordAutoStrikeLedger(
+    taskId: string,
+    agentKey: string,
+    sessionStateFingerprint: string,
+    autoStruckVersion: number,
+  ): void {
+    const arr = this.autoStrikeLedger.get(taskId) ?? [];
+    const existingIdx = arr.findIndex(
+      (e) => e.agentKey === agentKey && e.sessionStateFingerprint === sessionStateFingerprint,
+    );
+    const entry: AutoStrikeLedgerEntry = {
+      taskId,
+      agentKey,
+      sessionStateFingerprint,
+      autoStruckVersion,
+      struckAt: this.now(),
+    };
+    if (existingIdx >= 0) arr[existingIdx] = entry;
+    else arr.push(entry);
+    this.autoStrikeLedger.set(taskId, arr);
+    this.persistAutoStrikeLedger();
+  }
+
+  /**
+   * User-reopen undo fence: detects explicitly notified reopens, direct workspace reopen edits
+   * (`currentVersion > autoStruckVersion` while `status !== "done"`), and reopened tasks carrying
+   * a prior `completionReceipt`. Blocks both the original session fingerprint AND any pre-reopen
+   * stale sessions on other computers.
+   */
+  private isBlockedByUserReopenFence(
+    task: WorkspaceTask,
+    currentVersion: number,
+    agentKey: string,
+    sessionStateFingerprint: string,
+    sessionActivityTs = 0,
+  ): boolean {
+    const receipt = task.trace?.completionReceipt;
+    if (
+      receipt &&
+      typeof receipt.completedAt === "number" &&
+      task.updatedAt > receipt.completedAt &&
+      ((receipt.agentKey && receipt.agentKey === agentKey && sessionActivityTs <= task.updatedAt) ||
+        (sessionActivityTs > 0 && sessionActivityTs <= task.updatedAt))
+    ) {
+      return true;
+    }
+    const entries = this.autoStrikeLedger.get(task.id);
+    if (!entries || entries.length === 0) return false;
+    let dirty = false;
+    let blocked = false;
+    for (const entry of entries) {
+      if (currentVersion > entry.autoStruckVersion && !entry.reopened) {
+        entry.reopened = true;
+        entry.reopenedAt = Math.max(entry.reopenedAt ?? 0, task.updatedAt);
+        dirty = true;
+      }
+      if (!entry.reopened) continue;
+      if (entry.agentKey === agentKey && entry.sessionStateFingerprint === sessionStateFingerprint) {
+        blocked = true;
+      } else if (
+        entry.agentKey !== agentKey &&
+        entry.reopenedAt !== undefined &&
+        sessionActivityTs > 0 &&
+        sessionActivityTs <= entry.reopenedAt
+      ) {
+        blocked = true;
+      } else if (
+        entry.agentKey === agentKey &&
+        entry.reopenedAt !== undefined &&
+        sessionActivityTs > 0 &&
+        sessionActivityTs < entry.reopenedAt
+      ) {
+        blocked = true;
+      }
+    }
+    if (dirty) {
+      this.persistAutoStrikeLedger();
+    }
+    return blocked;
+  }
+
+  private computeSessionStateFingerprint(
     a: Agent,
-    handle: string,
+    lastEventId: string,
+    evidenceText: string,
+  ): string {
+    return hashWakeContent(
+      [
+        a.key,
+        a.sessionKey ?? "",
+        a.status,
+        lastEventId,
+        hashWakeContent(normalizeTerminalForWakeFingerprint(evidenceText)),
+      ].join("|"),
+    );
+  }
+
+  private commitAutoCompletedTask(
+    a: Agent,
+    hit: MatchedTaskCompletion,
+    snapshotVersion: number,
+    sessionStateFingerprint: string,
+    rawEvidence: string,
+    opts?: { silent?: boolean; sessionActivityTs?: number },
+  ): { match: CalendarReconciliationMatch; version: number } | null {
+    if (!this.workspace) return null;
+    const fresh = this.workspace.getTask(hit.task.id);
+    if (!fresh || fresh.task.status === "done" || isRecurringWorkspaceTask(fresh.task)) return null;
+    if (fresh.version !== snapshotVersion) return null;
+    if (
+      this.isBlockedByUserReopenFence(
+        fresh.task,
+        fresh.version,
+        a.key,
+        sessionStateFingerprint,
+        opts?.sessionActivityTs ?? a.updatedAt ?? 0,
+      )
+    ) {
+      return null;
+    }
+
+    const now = this.now();
+    const deviceName = this.deviceName(a.deviceId);
+    const sessionTitle = titleOf(a);
+    const space = spaceOf(a);
+    const harnessLabel = HARNESS_NAMES[a.harness] ?? a.harness;
+    const receipt = buildTaskCompletionReceipt({
+      sourceKind: "agent_session",
+      deviceId: a.deviceId,
+      deviceName,
+      agentKey: a.key,
+      sessionTitle,
+      sessionKey: a.sessionKey,
+      spaceName: space,
+      harness: harnessLabel,
+      summary: rawEvidence,
+      matchReason: hit.matchReason ?? hit.reason,
+      completedAt: now,
+    });
+    const receiptLine = formatTaskCompletionReceiptLine(receipt);
+    const sessionSnapshot: TaskSessionSnapshot = {
+      agentKey: a.key,
+      title: sessionTitle,
+      ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}),
+      ...(a.harness ? { harness: a.harness } : {}),
+      deviceId: a.deviceId,
+      deviceName,
+      ...(space ? { spaceName: space } : {}),
+      capturedAt: now,
+    };
+    const prevTrace = fresh.task.trace ?? { messages: [] };
+    const updated: WorkspaceTask = {
+      ...fresh.task,
+      status: "done",
+      triggerAssistant: false,
+      updatedAt: now,
+      trace: {
+        ...prevTrace,
+        sessionSnapshot,
+        completionReceipt: receipt,
+        executionResult: receiptLine,
+        messages: [
+          ...prevTrace.messages,
+          {
+            id: newId("tm"),
+            role: "assistant" as const,
+            text: receiptLine,
+            ts: now,
+          },
+        ].slice(-MAX_TASK_TRACE_MESSAGES_RETAINED),
+      },
+    };
+    try {
+      const committed = this.workspace.write({
+        kind: "task",
+        id: updated.id,
+        base: fresh.version,
+        mutation: `cal-sync-${randomUUID()}`,
+        value: updated,
+      });
+      if (!committed.changed || !committed.receipt.saved) {
+        return null;
+      }
+      const newVersion = committed.receipt.row.version;
+      this.recordAutoStrikeLedger(updated.id, a.key, sessionStateFingerprint, newVersion);
+      this.event({
+        kind: "task.auto_complete",
+        level: "info",
+        msg: `auto-completed task ${updated.id} (${clip(updated.title, 36)}) via ${hit.reason} from ${deviceName}/${sessionTitle}`,
+        data: {
+          taskId: updated.id,
+          reason: hit.reason,
+          confidence: hit.confidence,
+          agent: a.key,
+          deviceId: a.deviceId,
+          deviceName,
+          sessionTitle,
+          ...(opts?.silent ? { silent: true } : {}),
+        },
+      });
+      return {
+        version: newVersion,
+        match: {
+          taskId: updated.id,
+          title: updated.title,
+          deviceId: a.deviceId,
+          deviceName,
+          agentKey: a.key,
+          sessionTitle,
+          reason: hit.reason,
+          confidence: hit.confidence,
+          receipt,
+        },
+      };
+    } catch (err) {
+      this.event({
+        kind: "task.auto_complete",
+        level: "warn",
+        msg: `failed to auto-complete task ${updated.id}: ${(err as Error).message.slice(0, 120)}`,
+        data: { taskId: updated.id, agent: a.key },
+      });
+      return null;
+    }
+  }
+
+  private async strikeCompletedTasksFromAgentTurn(
+    a: Agent,
+    _handle: string,
     looked: { verdict: string; say: string; details: string; taskDoneIds?: string[] },
     finished:
       | {
+          lastEventId?: string;
           askedText?: string;
           spokenText?: string;
           saidText?: string;
         }
       | null
       | undefined,
-  ): void {
+  ): Promise<void> {
     if (!this.workspace || looked.verdict !== "ok") return;
-    const allTasks = this.workspace.listTasks().map((r) => r.task);
-    const hits = matchOpenTasksForAgentCompletion(allTasks, {
+    const evidenceText = [looked.say, looked.details].filter(Boolean).join(" — ") || finished?.saidText || "";
+    const sessionStateFingerprint = this.computeSessionStateFingerprint(
+      a,
+      finished?.lastEventId ?? "",
+      finished?.saidText || evidenceText,
+    );
+
+    const sessionActivityTs = a.updatedAt ?? this.now();
+    const openRows = this.workspace
+      .listTasks()
+      .filter(
+        (r) =>
+          r.task.status !== "done" &&
+          !isRecurringWorkspaceTask(r.task) &&
+          !this.isBlockedByUserReopenFence(r.task, r.version, a.key, sessionStateFingerprint, sessionActivityTs),
+      );
+    if (openRows.length === 0) return;
+
+    const versionById = new Map(openRows.map((r) => [r.task.id, r.version]));
+    const candidateTasks = openRows.map((r) => r.task);
+    const completionCtx: AgentCompletionContext = {
       verdict: "ok",
       agentKey: a.key,
+      deviceId: a.deviceId,
+      deviceName: this.deviceName(a.deviceId),
       spaceName: spaceOf(a),
       agentTitle: titleOf(a),
       agentCwd: a.cwd,
       askedText: finished?.askedText,
       spokenText: finished?.spokenText,
       saidText: finished?.saidText,
+      previewText: a.preview,
       wakeSummary: looked.say,
       wakeDetails: looked.details,
       explicitDoneTaskIds: looked.taskDoneIds,
-    });
+    };
+
+    let hits = matchOpenTasksForAgentCompletion(candidateTasks, completionCtx);
+    if (hits.length === 0 && this.subLlm) {
+      hits = await judgeTaskCompletionsWithLlm(this.subLlm, candidateTasks, completionCtx);
+    }
     if (hits.length === 0) return;
 
-    const now = this.now();
     let lastVersion: number | null = null;
     for (const hit of hits) {
-      const fresh = this.workspace.getTask(hit.task.id);
-      if (!fresh || fresh.task.status === "done") continue;
-      const summaryLine = clip(
-        oneLine(`[${handle} 已完成] ${looked.say}${looked.details ? ` — ${looked.details}` : ""}`),
-        1200,
-      );
-      const prevTrace = fresh.task.trace ?? { messages: [] };
-      const updated: WorkspaceTask = {
-        ...fresh.task,
-        status: "done",
-        triggerAssistant: false,
-        assigneeAgentKey: fresh.task.assigneeAgentKey ?? a.key,
-        updatedAt: now,
-        trace: {
-          ...prevTrace,
-          executionResult: summaryLine,
-          messages: [
-            ...prevTrace.messages,
-            {
-              id: newId("tm"),
-              role: "assistant" as const,
-              text: summaryLine,
-              ts: now,
-            },
-          ].slice(-200),
-        },
-      };
-      try {
-        const row = this.workspace.upsertTask(updated);
-        lastVersion = row.version;
-        this.event({
-          kind: "task.auto_complete",
-          level: "info",
-          msg: `auto-completed task ${updated.id} (${clip(updated.title, 36)}) via ${hit.reason} from ${a.key}`,
-          data: {
-            taskId: updated.id,
-            reason: hit.reason,
-            confidence: hit.confidence,
-            agent: a.key,
-          },
-        });
-      } catch (err) {
-        this.event({
-          kind: "task.auto_complete",
-          level: "warn",
-          msg: `failed to auto-complete task ${updated.id}: ${(err as Error).message.slice(0, 120)}`,
-          data: { taskId: updated.id, agent: a.key },
-        });
-      }
+      const snapshotVersion = versionById.get(hit.task.id);
+      if (snapshotVersion === undefined) continue;
+      const res = this.commitAutoCompletedTask(a, hit, snapshotVersion, sessionStateFingerprint, evidenceText, {
+        sessionActivityTs,
+      });
+      if (res) lastVersion = res.version;
     }
     if (lastVersion !== null) {
       this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
     }
+  }
+
+  /**
+   * Reconciles open non-recurring calendar tasks against ALL online computers' completed/idle
+   * non-shell agent sessions, using deterministic delta fingerprinting, Layer-1 bilingual semantic
+   * matching + optional Layer-2 structured LLM judge, CAS atomic writes, source attribution
+   * receipts, and the owner-reopen undo fence.
+   */
+  async reconcileOpenCalendarTasksWithSessions(opts?: {
+    agentKeys?: readonly string[];
+    allowLlmJudge?: boolean;
+    force?: boolean;
+  }): Promise<CalendarReconciliationResult> {
+    const result: CalendarReconciliationResult = {
+      scannedAgents: 0,
+      openTasks: 0,
+      completed: [],
+      skippedReopened: 0,
+      skippedUnchanged: 0,
+    };
+    if (this.closed || !this.workspace) return result;
+
+    const initialOpenRows = this.workspace
+      .listTasks()
+      .filter((r) => r.task.status !== "done" && !isRecurringWorkspaceTask(r.task));
+    result.openTasks = initialOpenRows.length;
+    if (initialOpenRows.length === 0) return result;
+
+    const openTaskStateHash = hashWakeContent(
+      initialOpenRows
+        .map((r) => `${r.task.id}:${r.version}`)
+        .sort()
+        .join("|"),
+    );
+
+    const deviceMap = new Map(this.host.devices().map((d) => [d.id, d]));
+    const targetKeys = opts?.agentKeys?.length ? new Set(opts.agentKeys) : null;
+    const candidates = this.host
+      .agents()
+      .filter((a) => {
+        if (targetKeys && !targetKeys.has(a.key)) return false;
+        if (a.isShell || a.restoredQuiet) return false;
+        if (a.status !== "done" && a.status !== "idle") return false;
+        if (a.errored || isQuotaOrRateLimitErrorText(a.statusNote)) return false;
+        if ((a.subagentsWorking ?? 0) > 0) return false;
+        const dev = deviceMap.get(a.deviceId);
+        if (dev && !dev.online) return false;
+        return true;
+      })
+      .sort((x, y) => {
+        const statusOrder = (s: AgentStatus) => (s === "done" ? 0 : 1);
+        return statusOrder(x.status) - statusOrder(y.status) || (y.updatedAt ?? 0) - (x.updatedAt ?? 0);
+      })
+      .slice(0, MAX_RECONCILE_AGENTS_PER_PASS);
+
+    const struckTaskIds = new Set<string>();
+    const scannedFingerprints = new Map<string, string>();
+    let lastVersion: number | null = null;
+    const allowLlmJudge = opts?.allowLlmJudge !== false;
+
+    for (const a of candidates) {
+      if (this.closed) break;
+      result.scannedAgents += 1;
+
+      const events = await this.recentEvents(a, RECONCILE_EVENTS_LIMIT);
+      if (this.closed) break;
+
+      const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
+      let latestUserIdx = -1;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!;
+        if (ev.kind === "user_message" && !ev.synthetic) {
+          latestUserIdx = i;
+          break;
+        }
+      }
+      const askedEvent = latestUserIdx >= 0 ? events[latestUserIdx] : undefined;
+      const askedText = askedEvent?.kind === "user_message" ? clip(askedEvent.text.trim(), 600) : undefined;
+      const turnSlice = latestUserIdx >= 0 ? events.slice(latestUserIdx + 1) : events;
+
+      const latestReply = [...turnSlice]
+        .reverse()
+        .find((e) => e.kind === "assistant_message" && e.text.trim());
+      const sessionActivityTs =
+        (typeof latestReply?.ts === "number" && latestReply.ts > 0 ? latestReply.ts : 0) ||
+        (events.length > 0 && typeof events[events.length - 1]!.ts === "number" ? events[events.length - 1]!.ts! : 0) ||
+        (a.updatedAt ?? 0);
+      let saidText = latestReply?.kind === "assistant_message" ? headTail(stripMd(latestReply.text.trim()), 900, 500) : "";
+
+      // Detect trailing unresolved tool error in the latest turn (after any earlier recovery).
+      let hasUnresolvedToolError = false;
+      for (let i = turnSlice.length - 1; i >= 0; i -= 1) {
+        const ev = turnSlice[i]!;
+        if (ev.kind === "assistant_message" && ev.text.trim()) break;
+        if (ev.kind === "tool_result") {
+          hasUnresolvedToolError = Boolean(ev.is_error);
+          break;
+        }
+      }
+
+      let previewText = a.preview?.trim() ?? "";
+      if (!saidText && !previewText && a.status === "done") {
+        try {
+          const term = await this.host.call(
+            a.deviceId,
+            "terminal.read",
+            { agent: a.key, lines: RECONCILE_TERMINAL_LINES },
+            RECONCILE_TERMINAL_TIMEOUT_MS,
+          );
+          const cleanTerm = (term.text ?? "")
+            .split("\n")
+            .map((l) => l.trimEnd())
+            .filter(Boolean)
+            .slice(-8)
+            .join(" ");
+          if (cleanTerm) previewText = clip(cleanTerm, 600);
+        } catch {
+          /* host offline or unsupported */
+        }
+      }
+
+      const primaryEvidence = saidText || previewText;
+      const sessionStateFingerprint = this.computeSessionStateFingerprint(a, lastEventId, primaryEvidence);
+      const scopeSig = `${sessionStateFingerprint}:${openTaskStateHash}`;
+      if (!opts?.force && this.lastReconciledSessionSig.get(a.key) === scopeSig) {
+        result.skippedUnchanged += 1;
+        continue;
+      }
+
+      const recordReconciledSig = () => {
+        scannedFingerprints.set(a.key, sessionStateFingerprint);
+        this.lastReconciledSessionSig.delete(a.key);
+        this.lastReconciledSessionSig.set(a.key, scopeSig);
+        while (this.lastReconciledSessionSig.size > MAX_RECONCILED_SESSION_SIGS) {
+          const oldest = this.lastReconciledSessionSig.keys().next().value;
+          if (oldest === undefined) break;
+          this.lastReconciledSessionSig.delete(oldest);
+        }
+      };
+
+      if (!primaryEvidence || !isSessionOutputCompleted(primaryEvidence, { askedText, hasUnresolvedToolError })) {
+        recordReconciledSig();
+        continue;
+      }
+
+      // Re-read current open rows to respect concurrent edits and prior matches in this pass.
+      const currentOpenRows: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = this.workspace
+        .listTasks()
+        .filter((r) => r.task.status !== "done" && !isRecurringWorkspaceTask(r.task) && !struckTaskIds.has(r.task.id));
+      if (currentOpenRows.length === 0) break;
+
+      const eligibleRows: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = [];
+      for (const row of currentOpenRows) {
+        if (this.isBlockedByUserReopenFence(row.task, row.version, a.key, sessionStateFingerprint, sessionActivityTs)) {
+          result.skippedReopened += 1;
+          continue;
+        }
+        eligibleRows.push(row);
+      }
+      if (eligibleRows.length === 0) {
+        recordReconciledSig();
+        continue;
+      }
+
+      const versionById = new Map(eligibleRows.map((r) => [r.task.id, r.version]));
+      const candidateTasks = eligibleRows.map((r) => r.task);
+      const completionCtx: AgentCompletionContext = {
+        verdict: "ok",
+        agentKey: a.key,
+        deviceId: a.deviceId,
+        deviceName: this.deviceName(a.deviceId),
+        spaceName: spaceOf(a),
+        agentTitle: titleOf(a),
+        agentCwd: a.cwd,
+        askedText,
+        saidText: saidText || undefined,
+        previewText: previewText || undefined,
+        wakeSummary: primaryEvidence,
+      };
+
+      let hits = matchOpenTasksForAgentCompletion(candidateTasks, completionCtx);
+      if (hits.length === 0 && allowLlmJudge) {
+        const judgeLlm = this.getSubAssistantRuntime().llm ?? this.llm;
+        if (judgeLlm) {
+          hits = await judgeTaskCompletionsWithLlm(judgeLlm, candidateTasks, completionCtx);
+        }
+      }
+
+      for (const hit of hits) {
+        if (struckTaskIds.has(hit.task.id)) continue;
+        const snapshotVersion = versionById.get(hit.task.id);
+        if (snapshotVersion === undefined) continue;
+        const committed = this.commitAutoCompletedTask(
+          a,
+          hit,
+          snapshotVersion,
+          sessionStateFingerprint,
+          primaryEvidence,
+          { silent: true, sessionActivityTs },
+        );
+        if (committed) {
+          struckTaskIds.add(committed.match.taskId);
+          lastVersion = committed.version;
+          result.completed.push(committed.match);
+        }
+      }
+
+      recordReconciledSig();
+    }
+
+    if (lastVersion !== null) {
+      // Refresh delta watermarks against the post-commit open task set so an immediate follow-up
+      // reconciliation pass with unchanged sessions and no new tasks skips cleanly without re-matching.
+      const finalOpenRows = this.workspace
+        .listTasks()
+        .filter((r) => r.task.status !== "done" && !isRecurringWorkspaceTask(r.task));
+      const finalOpenHash = hashWakeContent(
+        finalOpenRows
+          .map((r) => `${r.task.id}:${r.version}`)
+          .sort()
+          .join("|"),
+      );
+      for (const [agentKey, fp] of scannedFingerprints) {
+        this.lastReconciledSessionSig.delete(agentKey);
+        this.lastReconciledSessionSig.set(agentKey, `${fp}:${finalOpenHash}`);
+      }
+      this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+    }
+    return result;
   }
 
   private openCalendarTasksForAgent(a: Agent): WorkspaceTask[] {
@@ -8454,6 +9122,8 @@ export class Assistant {
     });
     this.boardChanged();
     if (!deliveredNotice.targetIdentity?.startsWith("side-wake:")) {
+      const srcAgent = deliveredNotice.agent ? this.agentByKey(deliveredNotice.agent) : undefined;
+      const srcSpace = srcAgent ? spaceOf(srcAgent) : undefined;
       this.sideHook?.({
         sourceKind: "agent_notice",
         speaker: "system",
@@ -8462,6 +9132,14 @@ export class Assistant {
         urgent: false,
         alreadySurfaced: true,
         sourceAgentKey: deliveredNotice.agent,
+        ...(srcAgent ? {
+          sourceDeviceId: srcAgent.deviceId,
+          sourceDeviceName: this.deviceName(srcAgent.deviceId),
+          sourceSessionTitle: titleOf(srcAgent),
+          ...(srcAgent.sessionKey ? { sourceSessionKey: srcAgent.sessionKey } : {}),
+          ...(srcAgent.harness ? { sourceHarness: HARNESS_NAMES[srcAgent.harness] ?? srcAgent.harness } : {}),
+          ...(srcSpace ? { sourceSpaceName: srcSpace } : {}),
+        } : {}),
         sourceTaskId: deliveredNotice.taskId,
       });
     }
@@ -8509,6 +9187,7 @@ export class Assistant {
       }
     }
     void this.tickCalendarTasks();
+    this.tickPeriodicCalendarReconcile();
     // Deterministic idle Sleep-Time Consolidation (zero LLM tokens, at most once per 6 hours).
     const SLEEP_CONSOLIDATION_INTERVAL_MS = 6 * 3_600_000;
     if (!this.closed && !this.busy && t - this.lastSleepConsolidationAt >= SLEEP_CONSOLIDATION_INTERVAL_MS) {
@@ -8528,6 +9207,39 @@ export class Assistant {
         // Non-fatal background maintenance.
       }
     }
+  }
+
+  /**
+   * Delta-gated periodic reconciliation across online computers' completed/idle sessions.
+   * Zero workspace decryptions and zero RPCs when neither open tasks nor online agent states changed.
+   */
+  private tickPeriodicCalendarReconcile(): void {
+    if (this.closed || !this.workspace || this.periodicReconcileInFlight) return;
+    const doneAgents = this.host.agents().filter(
+      (a) =>
+        !a.isShell &&
+        !a.restoredQuiet &&
+        (a.status === "done" || a.status === "idle") &&
+        !a.errored &&
+        !isQuotaOrRateLimitErrorText(a.statusNote) &&
+        (a.subagentsWorking ?? 0) === 0,
+    );
+    if (doneAgents.length === 0) return;
+    if (!this.hasOpenReconcilableCalendarTasks()) return;
+    const token = this.workspace.changeToken();
+    const agentSig = doneAgents
+      .map((a) => `${a.key}|${a.status}|${a.updatedAt ?? 0}|${(a.preview ?? "").slice(0, 80)}`)
+      .sort()
+      .join("\n");
+    const periodicKey = `${token}:${hashWakeContent(agentSig)}`;
+    if (periodicKey === this.lastPeriodicReconcileKey) return;
+    this.lastPeriodicReconcileKey = periodicKey;
+    this.periodicReconcileInFlight = true;
+    void this.reconcileOpenCalendarTasksWithSessions({ allowLlmJudge: false })
+      .catch(() => undefined)
+      .finally(() => {
+        this.periodicReconcileInFlight = false;
+      });
   }
 
   /**

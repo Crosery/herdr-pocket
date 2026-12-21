@@ -737,6 +737,12 @@ export class Relay {
         ...(ev.urgent ? { urgent: true, important: true } : {}),
         ...(ev.alreadySurfaced ? { alreadySurfaced: true } : {}),
         ...(ev.sourceAgentKey ? { sourceAgentKey: ev.sourceAgentKey } : {}),
+        ...(ev.sourceDeviceId ? { sourceDeviceId: ev.sourceDeviceId } : {}),
+        ...(ev.sourceDeviceName ? { sourceDeviceName: ev.sourceDeviceName } : {}),
+        ...(ev.sourceSessionTitle ? { sourceSessionTitle: ev.sourceSessionTitle } : {}),
+        ...(ev.sourceSessionKey ? { sourceSessionKey: ev.sourceSessionKey } : {}),
+        ...(ev.sourceHarness ? { sourceHarness: ev.sourceHarness } : {}),
+        ...(ev.sourceSpaceName ? { sourceSpaceName: ev.sourceSpaceName } : {}),
         ...(ev.sourceTaskId ? { sourceTaskId: ev.sourceTaskId } : {}),
       });
     });
@@ -1936,9 +1942,24 @@ export class Relay {
             // Recheck the viewer after waiting for a potentially slow upload.
             const current = this.authenticate(req, url);
             if (!current || (current !== "admin" && current.kind !== "viewer")) throw new ConfigError(401, "unauthorized", "设备权限已失效");
+            const prevTask =
+              body && typeof body === "object" && (body as { kind?: unknown; id?: unknown }).kind === "task" &&
+              typeof (body as { id?: unknown }).id === "string"
+                ? this.workspace.getTask((body as { id: string }).id)?.task ?? null
+                : null;
             const { receipt, changed } = this.workspace.write(body);
             sendJson(res, 200, receipt);
-            if (changed && receipt.saved) this.toViewers({ type: "assistant_workspace", version: receipt.row.version });
+            if (changed && receipt.saved) {
+              if (
+                prevTask?.status === "done" &&
+                receipt.row.kind === "task" &&
+                receipt.row.value &&
+                receipt.row.value.status !== "done"
+              ) {
+                this.assistant.notifyTaskReopened(receipt.row.id);
+              }
+              this.toViewers({ type: "assistant_workspace", version: receipt.row.version });
+            }
           } else sendError(res, 405, "bad_request", "method not allowed");
         } catch (error) {
           if (error instanceof ConfigError) sendError(res, error.status, error.code, error.message);
