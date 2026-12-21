@@ -11,6 +11,7 @@ import {
   Pressable,
   ScrollView,
   View,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type ViewProps,
@@ -128,6 +129,17 @@ import {
   MOBILE_SCROLL_OVERFLOW_EPSILON_PX,
   resolveMobileScrollFabVisibility,
 } from "../lib/mobileUiHelpers";
+import {
+  VIEWPORT_HEIGHT_EPSILON_PX,
+  activateViewportAnchorForTurn,
+  clearViewportAnchor,
+  computeViewportAnchorMetrics,
+  createChatViewportAnchorState,
+  markUserScrolledAway,
+  updateActiveTurnHeight,
+  updateViewportHeight,
+  type ChatViewportAnchorState,
+} from "../lib/chatViewportAnchor";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
@@ -2140,6 +2152,8 @@ type EndRow = {
   since?: number;
   awaiting: boolean;
   inset: number;
+  anchorSpacerHeight?: number;
+  onIndicatorLayout?: (e: LayoutChangeEvent) => void;
   onStop?: () => void;
   stopping?: boolean;
 };
@@ -2255,7 +2269,12 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "end":
       return (
         <View style={{ paddingBottom: item.inset }}>
-          {item.working ? <WorkingBadge since={item.since} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
+          <View onLayout={item.onIndicatorLayout}>
+            {item.working ? <WorkingBadge since={item.since} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
+          </View>
+          {item.anchorSpacerHeight && item.anchorSpacerHeight > 0 ? (
+            <View pointerEvents="none" style={{ height: item.anchorSpacerHeight }} />
+          ) : null}
         </View>
       );
     case "peer":
@@ -3233,6 +3252,91 @@ function SessionChatView({
       .catch(() => undefined)
       .finally(() => setStopping(false));
   }, [agent.deviceId, agent.key, stopping]);
+
+  const listRef = useRef<FlashListRef<ListRow>>(null);
+  // Inverted list: offset 0 is the newest message. The offset lives in a ref and only crossing
+  // an edge or overflow state re-renders, so scrolling stays smooth without per-frame React updates.
+  const view = useRef({ y: 0, h: 0, content: 0 });
+  const baseBottomInsetPx = space.md + bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX;
+  const baseBottomInsetPxRef = useRef(baseBottomInsetPx);
+  baseBottomInsetPxRef.current = baseBottomInsetPx;
+  const [viewportAnchor, setViewportAnchor] = useState<ChatViewportAnchorState>(() =>
+    createChatViewportAnchorState({ baseBottomInsetPx }),
+  );
+  const viewportAnchorRef = useRef(viewportAnchor);
+  viewportAnchorRef.current = viewportAnchor;
+  const activeTurnEventIdRef = useRef<string | null>(null);
+  const endIndicatorHeightRef = useRef(0);
+  const hasEndIndicator = working || Boolean(!working && sends.awaiting);
+  const hasEndIndicatorRef = useRef(hasEndIndicator);
+  hasEndIndicatorRef.current = hasEndIndicator;
+
+  const syncActiveTurnHeight = useCallback(() => {
+    const cur = viewportAnchorRef.current;
+    if (!cur.activeTurnId || cur.userScrolledAway) return;
+    const list = listRef.current;
+    const listData = list?.props.data;
+    if (!list || !listData || listData.length < 2) return;
+    const endLayout = list.getLayout(0);
+    if (!endLayout) return;
+    const targetId = cur.activeTurnId;
+    const aliasEventId = activeTurnEventIdRef.current;
+    let activeIdx = -1;
+    for (let i = 1; i < listData.length; i += 1) {
+      const row = listData[i]!;
+      if (
+        row.id === targetId ||
+        (aliasEventId && row.type === "user" && row.eventId === aliasEventId)
+      ) {
+        activeIdx = i;
+        if (row.type === "user" && row.eventId) activeTurnEventIdRef.current = row.eventId;
+        break;
+      }
+    }
+    if (activeIdx < 0) return;
+    const activeLayout = list.getLayout(activeIdx);
+    if (!activeLayout) return;
+    // With SEPARATOR_ABOVE, non-last cells include a trailing `space.md` gap on their older edge.
+    const trailingOlderGap = activeIdx < listData.length - 1 ? space.md : 0;
+    const rowsHeight = Math.max(
+      0,
+      activeLayout.y + activeLayout.height - trailingOlderGap - (endLayout.y + endLayout.height),
+    );
+    const indicatorHeight = hasEndIndicatorRef.current ? endIndicatorHeightRef.current : 0;
+    setViewportAnchor((prev) => updateActiveTurnHeight(prev, rowsHeight + indicatorHeight));
+  }, []);
+
+  const onEndIndicatorLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (Math.abs(endIndicatorHeightRef.current - h) < VIEWPORT_HEIGHT_EPSILON_PX) return;
+      endIndicatorHeightRef.current = h;
+      syncActiveTurnHeight();
+    },
+    [syncActiveTurnHeight],
+  );
+
+  const viewportAnchorMetrics = useMemo(
+    () => computeViewportAnchorMetrics(viewportAnchor),
+    [viewportAnchor],
+  );
+
+  useEffect(() => {
+    setViewportAnchor((prev) =>
+      updateViewportHeight(prev, view.current.h || prev.viewportHeight, baseBottomInsetPx),
+    );
+  }, [baseBottomInsetPx]);
+
+  useEffect(() => {
+    activeTurnEventIdRef.current = null;
+    endIndicatorHeightRef.current = 0;
+    setViewportAnchor((prev) => clearViewportAnchor(prev));
+  }, [conv, sessionCleared]);
+
+  useEffect(() => {
+    syncActiveTurnHeight();
+  }, [hasEndIndicator, streamRows, syncActiveTurnHeight]);
+
   const end = useMemo(
     (): EndRow => ({
       type: "end",
@@ -3241,22 +3345,20 @@ function SessionChatView({
       since: agent.statusSince,
       awaiting: !working && !!sends.awaiting,
       inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
+      anchorSpacerHeight: viewportAnchorMetrics.bottomSpacerHeight,
+      onIndicatorLayout: onEndIndicatorLayout,
       onStop: !sub ? stopTurn : undefined,
       stopping,
     }),
-    [working, agent.statusSince, sends.awaiting, bottomInset, sub, stopTurn, stopping],
+    [working, agent.statusSince, sends.awaiting, bottomInset, viewportAnchorMetrics.bottomSpacerHeight, onEndIndicatorLayout, sub, stopTurn, stopping],
   );
   const more = olderCursor === undefined ? q.data?.more : olderCursor !== null;
 
-  const listRef = useRef<FlashListRef<ListRow>>(null);
   const busyRef = useRef(false);
   /** Until this time, keep pushing to the top as rows get measured (virtualised list). */
   const toTopUntil = useRef(0);
   const [jumping, setJumping] = useState<{ loaded: number } | null>(null);
   const [capped, setCapped] = useState(false);
-  // Inverted list: offset 0 is the newest message. The offset lives in a ref and only crossing
-  // an edge or overflow state re-renders, so scrolling stays smooth without per-frame React updates.
-  const view = useRef({ y: 0, h: 0, content: 0 });
   const [edges, setEdges] = useState({ bottom: true, top: true, contentHeight: 0, viewportHeight: 0 });
   /**
    * At the newest message: the list stays there when it grows (new rows, the working badge) or
@@ -3293,6 +3395,8 @@ function SessionChatView({
     stick.current = true;
     dragging.current = false;
     toTopUntil.current = 0;
+    activeTurnEventIdRef.current = null;
+    setViewportAnchor((prev) => activateViewportAnchorForTurn(prev, latestSend));
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
     setEdges((e) => e.bottom ? e : { ...e, bottom: true });
   }, [latestSend, sendsAll]);
@@ -3508,6 +3612,7 @@ function SessionChatView({
       toTopUntil.current = Date.now() + 4000;
       stick.current = false;
       hold.current = null;
+      setViewportAnchor((prev) => markUserScrolledAway(prev));
       const t1 = setTimeout(() => {
         if (!mountedRef.current) return;
         listRef.current?.scrollToEnd({ animated: false });
@@ -3543,16 +3648,24 @@ function SessionChatView({
   const showInitialLoadingPill = Boolean(initialLoadingKey && revealedLoadingKey === initialLoadingKey);
   const onListContentSizeChange = useCallback((_: number, height: number) => {
     view.current.content = height;
+    syncActiveTurnHeight();
     settle();
-  }, [settle]);
-  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => {
-    view.current.h = e.nativeEvent.layout.height;
+  }, [settle, syncActiveTurnHeight]);
+  const onListLayout = useCallback((e: LayoutChangeEvent) => {
+    const nextHeight = e.nativeEvent.layout.height;
+    view.current.h = nextHeight;
+    setViewportAnchor((prev) => updateViewportHeight(prev, nextHeight, baseBottomInsetPxRef.current));
     settle();
   }, [settle]);
   const onListScrollBeginDrag = useCallback(() => {
     toTopUntil.current = 0;
     dragging.current = true;
+    setViewportAnchor((prev) => markUserScrolledAway(prev));
   }, []);
+  const onCommitLayout = useCallback(() => {
+    syncActiveTurnHeight();
+    keepReading();
+  }, [keepReading, syncActiveTurnHeight]);
   const onListMomentumBegin = useCallback(() => {
     dragging.current = true;
   }, []);
@@ -3657,7 +3770,7 @@ function SessionChatView({
           ItemSeparatorComponent={RowGap}
           CellRendererComponent={Cell}
           maintainVisibleContentPosition={NO_MVCP}
-          onCommitLayoutEffect={keepReading}
+          onCommitLayoutEffect={onCommitLayout}
           contentContainerStyle={CHAT_LIST_CONTENT_STYLE}
           // Inverted: the list "end" is the top of the conversation. Older pages append there,
           // so what is on screen keeps its place.
