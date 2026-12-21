@@ -7,12 +7,14 @@ import {
   TEA_INVITE_TTL_MS,
   TEA_PROFILE_AVATAR_IDS,
   deterministicTeaDmRoomId,
+  isLiveAvatarId,
   isTeaProfileAvatarId,
   normalizeTeaBio,
   normalizeTeaProfilePatch,
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
+  type LiveAvatarRigConfigV1,
   type TeaDecryptedMessage,
   type TeaPeerView,
   type TeaProfileAvatarId,
@@ -23,6 +25,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   MOBILE_COMPANION_CHARACTERS,
+  normalizeMobileCompanionId,
   type MobileCompanionCharacter,
 } from "./mobileCompanion";
 
@@ -95,6 +98,78 @@ export function resolveTeaProfileAvatarId(raw: string | null | undefined): TeaPr
 export function resolveTeaProfileAvatarOption(raw: string | null | undefined): TeaProfileAvatarOption | null {
   const id = resolveTeaProfileAvatarId(raw);
   return id ? (PROFILE_AVATAR_OPTION_BY_ID.get(id) ?? null) : null;
+}
+
+const SAFE_MOBILE_AVATAR_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+/** Aligned with Desktop `assistantAvatarStore.ts` max base64 image data URL budget (~260 KB decoded). */
+const MAX_MOBILE_AVATAR_DATA_URL_LEN = 350_000;
+
+export interface MobileSyncedTeaSelfAvatar {
+  sourceKind: "custom" | "live-diy" | "official";
+  avatarId: string;
+  builtInId: TeaProfileAvatarId;
+  liveAssetPath?: string;
+  customDataUrl?: string;
+  label: string;
+}
+
+export function isSafeMobileTeaAvatarDataUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_MOBILE_AVATAR_DATA_URL_LEN) return false;
+  return SAFE_MOBILE_AVATAR_DATA_URL_RE.test(trimmed);
+}
+
+/**
+ * Resolves the user's live self avatar for Mobile Tea House presentation from personal assistant
+ * settings (`useSettings`):
+ * 1. Validated safe custom uploaded image data URL (rejecting `javascript:`, HTML, SVG, or untrusted links);
+ * 2. Active 2.5D dynamic avatar rig preview when `liveAvatarDiyEnabled` is ON;
+ * 3. Active built-in companion (`companionId`, or `lastBuiltInCompanionId` when live DIY is OFF).
+ */
+export function resolveMobileSyncedTeaSelfAvatar(state: {
+  companionId?: string | null;
+  lastBuiltInCompanionId?: string | null;
+  liveAvatarDiyEnabled?: boolean;
+  liveAvatarRig?: LiveAvatarRigConfigV1 | null;
+  customAvatarDataUrl?: string | null;
+}): MobileSyncedTeaSelfAvatar {
+  const activeId = (state.companionId ?? "").trim();
+  const builtInId: TeaProfileAvatarId = normalizeMobileCompanionId(
+    isLiveAvatarId(activeId) ? state.lastBuiltInCompanionId : activeId,
+  );
+  const builtInOption = resolveTeaProfileAvatarOption(builtInId);
+
+  if (isSafeMobileTeaAvatarDataUrl(state.customAvatarDataUrl)) {
+    return {
+      sourceKind: "custom",
+      avatarId: activeId || "custom:assistant",
+      builtInId,
+      customDataUrl: state.customAvatarDataUrl.trim(),
+      label: "自定义助理头像",
+    };
+  }
+
+  if (state.liveAvatarDiyEnabled === true && isLiveAvatarId(activeId) && state.liveAvatarRig) {
+    const preset =
+      state.liveAvatarRig.presetId === "custom-upload"
+        ? "cloud-lamb"
+        : state.liveAvatarRig.presetId;
+    return {
+      sourceKind: "live-diy",
+      avatarId: activeId,
+      builtInId,
+      liveAssetPath: `live-rigs/${preset}/preview.webp`,
+      label: "动态助理形象",
+    };
+  }
+
+  return {
+    sourceKind: "official",
+    avatarId: builtInId,
+    builtInId,
+    label: builtInOption?.tagline ?? "私人助理",
+  };
 }
 
 /**

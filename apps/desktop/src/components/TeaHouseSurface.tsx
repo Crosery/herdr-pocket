@@ -28,7 +28,6 @@ import {
   TEA_MAX_SPECIALTIES,
   TEA_MAX_STATUS_LEN,
   TEA_MAX_TITLE_LEN,
-  TEA_PROFILE_AVATAR_IDS,
   TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
   formatTeaVaultSummary,
@@ -63,6 +62,7 @@ import {
   resetAndInitTeaHouse,
   resolveTeaAnimatedAvatarSrc,
   resolveTeaAvatarSrc,
+  resolveTeaSelfAvatar,
   resolveTeaSelfName,
   rotateTeaInvite,
   selectPinnedTeaPeers,
@@ -89,14 +89,24 @@ import {
   useToast,
 } from "./PocketUI";
 
-const AVATAR_LABELS: Readonly<Record<string, string>> = {
-  "xiaoyang-color": "彩色小羊",
-  "xiaoyang-night": "星夜小羊",
-  "kuro-cat": "黑猫",
-  "shiba-dev": "柴犬",
-  "fox-architect": "小狐",
-  "panda-ops": "熊猫",
-};
+function useTeaSelfAvatars(): {
+  staticSrc: string;
+  animatedSrc: string;
+  avatarId: string;
+  sourceKind: "live-diy" | "custom" | "official";
+} {
+  const avatarState = assistantAvatarStore.use((s) => s);
+  return useMemo(() => {
+    const staticRes = resolveTeaSelfAvatar(avatarState, { animated: false });
+    const animatedRes = resolveTeaSelfAvatar(avatarState, { animated: true });
+    return {
+      staticSrc: staticRes.src,
+      animatedSrc: animatedRes.src,
+      avatarId: staticRes.avatarId,
+      sourceKind: staticRes.sourceKind,
+    };
+  }, [avatarState]);
+}
 
 /** Interactive pure-white avatar medallion with breathing halo & click-to-flash pulse. */
 function PulsingAvatar({
@@ -106,6 +116,8 @@ function PulsingAvatar({
   live = false,
   className = "",
   testId,
+  avatarId,
+  avatarKind,
 }: {
   src: string;
   alt: string;
@@ -113,6 +125,8 @@ function PulsingAvatar({
   live?: boolean;
   className?: string;
   testId?: string;
+  avatarId?: string;
+  avatarKind?: "live-diy" | "custom" | "official";
 }) {
   const [flashing, setFlashing] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -143,9 +157,11 @@ function PulsingAvatar({
       title="点击触发头像光晕脉冲"
       aria-label={alt}
       data-testid={testId}
+      data-avatar-id={avatarId}
+      data-avatar-kind={avatarKind}
       onClick={triggerFlash}
     >
-      <img src={src} alt={alt} />
+      <img src={src} alt={alt} data-avatar-id={avatarId} data-avatar-kind={avatarKind} />
     </button>
   );
 }
@@ -153,10 +169,12 @@ function PulsingAvatar({
 function RoomAvatar({
   room,
   selfIdentityId,
+  selfAvatarSrc,
   animated = false,
 }: {
   room: TeaRoomSummary;
   selfIdentityId?: string | null;
+  selfAvatarSrc?: string;
   animated?: boolean;
 }) {
   if (room.kind === "group") {
@@ -164,7 +182,11 @@ function RoomAvatar({
     return (
       <div className="tea-group-cluster" aria-hidden="true">
         {members.map((m) => (
-          <img key={m.identityId} src={resolveTeaAvatarSrc(m.avatarId)} alt={m.displayName} />
+          <img
+            key={m.identityId}
+            src={m.identityId === selfIdentityId && selfAvatarSrc ? selfAvatarSrc : resolveTeaAvatarSrc(m.avatarId)}
+            alt={m.displayName}
+          />
         ))}
       </div>
     );
@@ -277,7 +299,7 @@ function MessageList({
   );
 }
 
-function TeaAccountEditor({
+export function TeaAccountEditor({
   identity,
   onDone,
 }: {
@@ -285,12 +307,12 @@ function TeaAccountEditor({
   onDone: () => void;
 }) {
   const toast = useToast();
+  const selfAvatar = useTeaSelfAvatars();
   const [nameDraft, setNameDraft] = useState(() => resolveTeaSelfName(identity));
   const [statusDraft, setStatusDraft] = useState(() => identity?.statusText ?? "");
   const [specialtiesDraft, setSpecialtiesDraft] = useState<string[]>(() => identity?.specialties ?? []);
   const [specialtyInput, setSpecialtyInput] = useState("");
   const [bioDraft, setBioDraft] = useState(() => identity?.bio ?? "");
-  const [avatarDraft, setAvatarDraft] = useState<string>(() => identity?.avatarId || TEA_PROFILE_AVATAR_IDS[0]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -299,7 +321,6 @@ function TeaAccountEditor({
     setStatusDraft(identity.statusText ?? "");
     setSpecialtiesDraft(identity.specialties ?? []);
     setBioDraft(identity.bio ?? "");
-    if (identity.avatarId) setAvatarDraft(identity.avatarId);
   }, [identity?.identityId]);
 
   const toggleSpecialty = (tag: string) => {
@@ -333,7 +354,6 @@ function TeaAccountEditor({
         statusText: statusDraft.trim(),
         specialties: finalSpecialties,
         bio: bioDraft.trim(),
-        avatarId: avatarDraft,
       });
       setSpecialtyInput("");
       toast("名片资料已保存并同步");
@@ -439,25 +459,20 @@ function TeaAccountEditor({
 
       <div className="tea-field">
         <span className="tea-field-label">头像</span>
-        <div className="tea-avatar-grid" data-testid="tea-profile-avatar-grid" role="radiogroup" aria-label="选择茶话会头像">
-          {TEA_PROFILE_AVATAR_IDS.map((id) => {
-            const active = avatarDraft === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                aria-label={AVATAR_LABELS[id] ?? id}
-                title={AVATAR_LABELS[id] ?? id}
-                className={`tea-avatar-pick${active ? " is-active" : ""}`}
-                data-testid={`tea-profile-avatar-${id}`}
-                onClick={() => setAvatarDraft(id)}
-              >
-                <img src={resolveTeaAvatarSrc(id)} alt={AVATAR_LABELS[id] ?? id} />
-              </button>
-            );
-          })}
+        <div className="tea-avatar-sync-row" data-testid="tea-profile-avatar-synced">
+          <span className="tea-av-plate" style={{ width: 34, height: 34 }}>
+            <img
+              src={selfAvatar.staticSrc}
+              alt="当前同步的私人助理头像"
+              data-testid="tea-profile-avatar-synced-img"
+              data-avatar-id={selfAvatar.avatarId}
+              data-avatar-kind={selfAvatar.sourceKind}
+            />
+          </span>
+          <div className="tea-avatar-sync-copy">
+            <div className="tea-avatar-sync-title">已自动同步你的私人助理头像</div>
+            <div className="tea-avatar-sync-hint">在「助理外观」中修改即可全局生效</div>
+          </div>
         </div>
       </div>
 
@@ -483,11 +498,13 @@ function TeaAccountEditor({
 function GroupMemberDrawer({
   room,
   selfIdentityId,
+  selfAvatarSrc,
   onInviteGroup,
   onLeaveGroup,
 }: {
   room: TeaRoomSummary;
   selfIdentityId?: string | null;
+  selfAvatarSrc?: string;
   onInviteGroup: () => void;
   onLeaveGroup: () => void;
 }) {
@@ -501,7 +518,11 @@ function GroupMemberDrawer({
       <div className="tea-group-members-list">
         {activeMembers.map((m) => (
           <div key={m.identityId} className="tea-group-member-row">
-            <img className="tea-msg-av" src={resolveTeaAvatarSrc(m.avatarId)} alt={m.displayName} />
+            <img
+              className="tea-msg-av"
+              src={m.identityId === selfIdentityId && selfAvatarSrc ? selfAvatarSrc : resolveTeaAvatarSrc(m.avatarId)}
+              alt={m.displayName}
+            />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div className="truncate" style={{ fontSize: 12, fontWeight: 620 }}>
                 {m.displayName}
@@ -563,8 +584,9 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     assistantCustomName,
     deviceName,
   });
-  const selfAvatarSrc = resolveTeaAvatarSrc(state.identity?.avatarId);
-  const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
+  const selfAvatar = useTeaSelfAvatars();
+  const selfAvatarSrc = selfAvatar.staticSrc;
+  const selfAnimatedSrc = selfAvatar.animatedSrc;
 
   const [editingProfile, setEditingProfile] = useState(false);
   const [vaultExpanded, setVaultExpanded] = useState(false);
@@ -785,7 +807,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           {room.kind === "dm" ? (
             <PulsingAvatar src={peerAvatarAnimated} alt={room.title} size={32} live />
           ) : (
-            <RoomAvatar room={room} selfIdentityId={state.identity?.identityId} />
+            <RoomAvatar room={room} selfIdentityId={state.identity?.identityId} selfAvatarSrc={selfAvatarSrc} />
           )}
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="truncate" style={{ fontSize: 13, fontWeight: 700, color: "var(--tea-ink)" }}>
@@ -860,6 +882,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           <GroupMemberDrawer
             room={room}
             selfIdentityId={state.identity?.identityId}
+            selfAvatarSrc={selfAvatarSrc}
             onInviteGroup={() =>
               void openTeaInviteModal("group", room.id).catch(() => toast("生成入群链接失败", true))
             }
@@ -992,6 +1015,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                 size={38}
                 live={subView === "card" && !state.vaultLocked}
                 testId="tea-self-avatar-pulse-btn"
+                avatarId={selfAvatar.avatarId}
+                avatarKind={selfAvatar.sourceKind}
               />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="tea-account-name-row">
@@ -1442,7 +1467,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                           data-room-id={room.id}
                           onClick={() => openTeaSideThread(room.id)}
                         >
-                          <RoomAvatar room={room} selfIdentityId={state.identity?.identityId} />
+                          <RoomAvatar room={room} selfIdentityId={state.identity?.identityId} selfAvatarSrc={selfAvatarSrc} />
                           <div className="tea-type-row-body">
                             <div className="tea-type-row-top">
                               <span className="tea-type-row-name truncate">{room.title}</span>
@@ -1657,6 +1682,7 @@ function RosterList({
   filter,
   selectedRoomId,
   selfIdentityId,
+  selfAvatarSrc,
   messagesByRoom,
   unreadByRoom,
   onSelect,
@@ -1666,6 +1692,7 @@ function RosterList({
   filter: TeaRosterFilter;
   selectedRoomId: string | null;
   selfIdentityId?: string | null;
+  selfAvatarSrc?: string;
   messagesByRoom: Record<string, TeaDecryptedMessage[]>;
   unreadByRoom: Record<string, number>;
   onSelect: (roomId: string) => void;
@@ -1710,7 +1737,7 @@ function RosterList({
             data-room-id={room.id}
             onClick={() => onSelect(room.id)}
           >
-            <RoomAvatar room={room} selfIdentityId={selfIdentityId} />
+            <RoomAvatar room={room} selfIdentityId={selfIdentityId} selfAvatarSrc={selfAvatarSrc} />
             <div className="tea-roster-body">
               <div className="tea-roster-top">
                 <span className="tea-roster-name">{room.title}</span>
@@ -1747,8 +1774,9 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
     assistantCustomName,
     deviceName,
   });
-  const selfAvatarSrc = resolveTeaAvatarSrc(state.identity?.avatarId);
-  const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
+  const selfAvatar = useTeaSelfAvatars();
+  const selfAvatarSrc = selfAvatar.staticSrc;
+  const selfAnimatedSrc = selfAvatar.animatedSrc;
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -1836,17 +1864,27 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
         : "需同步密钥解锁或重新初始化"
     : formatProfileSpecialtyLine(state.identity, "日常研发 · 协作交流");
 
+  const editingSelfActive = editingSelf && !state.vaultLocked;
+
   return (
     <section className="tea-full" data-testid="tea-full-stage" aria-label="茶话会全屏空间">
-      <div className="tea-rail">
+      <div className={`tea-rail${editingSelfActive ? " is-editing-self" : ""}`}>
         <div className="tea-hd">
           <span className="tea-title">茶话会</span>
           <span className="tea-hd-sub">好友与助理协作圈</span>
         </div>
 
-        <div className="tea-self-card-wrap">
+        <div className={`tea-self-card-wrap${editingSelfActive ? " is-editing" : ""}`}>
           <div className="tea-self-card" data-testid="tea-self-card">
-            <PulsingAvatar src={selfAnimatedSrc} alt={selfName} size={42} live={!state.vaultLocked} />
+            <PulsingAvatar
+              src={selfAnimatedSrc}
+              alt={selfName}
+              size={42}
+              live={!state.vaultLocked}
+              testId="tea-full-self-avatar-btn"
+              avatarId={selfAvatar.avatarId}
+              avatarKind={selfAvatar.sourceKind}
+            />
             <div className="tea-self-card-meta">
               <div className="tea-self-card-name-row">
                 <span className="truncate" data-testid="tea-self-name">{selfName}</span>
@@ -1904,7 +1942,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                 : "输入同步密钥或重新初始化后，好友与群聊列表会显示在这里。"}
             </div>
           </div>
-        ) : (
+        ) : editingSelfActive ? null : (
           <>
             <div className="tea-self-actions">
               <PocketButton
@@ -1940,6 +1978,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
               filter={state.filter}
               selectedRoomId={activeRoom?.id ?? null}
               selfIdentityId={state.identity?.identityId}
+              selfAvatarSrc={selfAvatarSrc}
               messagesByRoom={state.messagesByRoom}
               unreadByRoom={state.unreadByRoom}
               onSelect={selectTeaFullRoom}
@@ -2061,7 +2100,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                     live
                   />
                 ) : (
-                  <RoomAvatar room={activeRoom} selfIdentityId={state.identity?.identityId} />
+                  <RoomAvatar room={activeRoom} selfIdentityId={state.identity?.identityId} selfAvatarSrc={selfAvatarSrc} />
                 )}
                 <div style={{ minWidth: 0 }}>
                   <div className="truncate" style={{ fontSize: 14.5, fontWeight: 700 }}>{activeRoom.title}</div>
@@ -2157,6 +2196,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
                 <GroupMemberDrawer
                   room={activeRoom}
                   selfIdentityId={state.identity?.identityId}
+                  selfAvatarSrc={selfAvatarSrc}
                   onInviteGroup={() =>
                     void openTeaInviteModal("group", activeRoom.id).catch(() =>
                       toast("生成入群邀请链接失败", true),
@@ -2251,7 +2291,8 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
     assistantCustomName,
     deviceName,
   });
-  const selfAnimatedSrc = resolveTeaAnimatedAvatarSrc(state.identity?.avatarId);
+  const selfAvatar = useTeaSelfAvatars();
+  const selfAnimatedSrc = selfAvatar.animatedSrc;
 
   const [now, setNow] = useState(() => Date.now());
   const [pasteLink, setPasteLink] = useState("");
@@ -2437,7 +2478,12 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
                 title="点击触发头像光晕脉冲"
                 onClick={triggerOrbitFlash}
               >
-                <img src={selfAnimatedSrc} alt={selfName} />
+                <img
+                  src={selfAnimatedSrc}
+                  alt={selfName}
+                  data-avatar-id={selfAvatar.avatarId}
+                  data-avatar-kind={selfAvatar.sourceKind}
+                />
               </button>
             </div>
             <div className="tea-link-bridge" aria-hidden="true">
@@ -2773,6 +2819,7 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
 export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal() {
   const toast = useToast();
   const confirmInvite = teaHouseStore.use((s) => s.confirmInvite);
+  const selfAvatar = useTeaSelfAvatars();
   const [busy, setBusy] = useState(false);
 
   const handleAccept = async () => {
@@ -2821,8 +2868,10 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
             <div className="tea-friend-av-ring is-self">
               <img
                 className="tea-invite-av"
-                src={resolveTeaAnimatedAvatarSrc(teaHouseStore.get().identity?.avatarId)}
+                src={selfAvatar.animatedSrc}
                 alt="你的助理"
+                data-avatar-id={selfAvatar.avatarId}
+                data-avatar-kind={selfAvatar.sourceKind}
               />
             </div>
           </div>
