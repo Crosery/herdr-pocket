@@ -4,6 +4,7 @@
  */
 import {
   channelDisplayLabel,
+  isOpaqueProtocolSender,
   verdictToAnchorStatus,
   type AssistantAnchorStatus,
   type AssistantInlineAnchor,
@@ -228,20 +229,74 @@ export function splitMobileProseWithAnchors(
   return { segments, unreferencedAnchors: list.filter((a) => !used.has(a.id)) };
 }
 
+function resolveMobileCleanOriginBaseChannel(origin: AssistantOrigin): { chLabel: string; baseChannel: string } {
+  const rawLabel = origin.channelLabel ? sanitizeMobileInlineText(origin.channelLabel).trim() : "";
+  const chLabel = rawLabel && !isOpaqueProtocolSender(rawLabel) ? rawLabel : channelDisplayLabel(origin.channel);
+  const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
+  return { chLabel, baseChannel: `${chLabel}${groupSuffix}` };
+}
+
+function resolveMobileCleanOriginSender(origin: AssistantOrigin, chLabel: string, baseChannel: string): string {
+  const rawSender = origin.sender ? sanitizeMobileInlineText(origin.sender).trim() : "";
+  if (!rawSender || isOpaqueProtocolSender(rawSender)) return "";
+  if (rawSender === baseChannel || rawSender === `${baseChannel}聊` || rawSender === chLabel) return "";
+  return rawSender;
+}
+
 export function formatMobileOriginBadge(origin: AssistantOrigin | undefined | null): string | null {
   if (!origin) return null;
   if (origin.channel === "app" && origin.direction !== "outbound_reachout") return null;
-  const rawLabel = origin.channelLabel ? sanitizeMobileInlineText(origin.channelLabel) : "";
-  const chLabel = rawLabel || channelDisplayLabel(origin.channel);
-  const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
-  const baseChannel = `${chLabel}${groupSuffix}`;
+  const { chLabel, baseChannel } = resolveMobileCleanOriginBaseChannel(origin);
   if (origin.direction === "outbound_reply") {
     return `已通过${baseChannel}回复`;
   }
-  const cleanSender = origin.sender ? sanitizeMobileInlineText(origin.sender).trim() : "";
-  const redundantSender =
-    !cleanSender || cleanSender === baseChannel || cleanSender === `${baseChannel}聊` || cleanSender === chLabel;
-  return redundantSender ? `来自 ${baseChannel}` : `来自 ${baseChannel} · ${cleanSender}`;
+  const cleanSender = resolveMobileCleanOriginSender(origin, chLabel, baseChannel);
+  return cleanSender ? `来自 ${baseChannel} · ${cleanSender}` : `来自 ${baseChannel}`;
+}
+
+/**
+ * Formats a quiet, borderless bottom-meta channel micro-indicator on Mobile (1:1 parity with Desktop):
+ * - User inbound: `微信` / `微信群 · 张三` / `微信 · 酒馆店长` (opaque protocol IDs stripped).
+ * - Assistant outbound reply: `同步回微信` / `同步回飞书`.
+ * - Assistant outbound reachout: `发往 QQ` / `发往 微信`.
+ * - Default Herdr Pocket (`app`) turns: `null`.
+ */
+export function formatMobileOriginMicroIndicator(
+  origin: AssistantOrigin | undefined | null,
+  role?: "user" | "assistant",
+): string | null {
+  if (!origin) return null;
+  if (origin.channel === "app" && origin.direction !== "outbound_reachout") return null;
+  const { chLabel, baseChannel } = resolveMobileCleanOriginBaseChannel(origin);
+  if (role === "assistant" || origin.direction === "outbound_reply" || origin.direction === "outbound_reachout") {
+    if (origin.direction === "outbound_reachout") {
+      return `发往 ${baseChannel}`;
+    }
+    return `同步回${baseChannel}`;
+  }
+  const cleanSender = resolveMobileCleanOriginSender(origin, chLabel, baseChannel);
+  return cleanSender ? `${baseChannel} · ${cleanSender}` : baseChannel;
+}
+
+/** Maps an origin channel to a subtle semantic Mobile Palette dot color key. */
+export function resolveMobileOriginDotColorKey(
+  channel: AssistantOrigin["channel"] | string | undefined,
+): "mint" | "sky" | "accentText" | "lavender" | "error" | "muted" {
+  switch (channel) {
+    case "wechat":
+      return "mint";
+    case "feishu":
+    case "wecom":
+      return "sky";
+    case "qq":
+      return "accentText";
+    case "dingtalk":
+      return "lavender";
+    case "tea":
+      return "error";
+    default:
+      return "muted";
+  }
 }
 
 export function formatMobileDeliveredChannels(

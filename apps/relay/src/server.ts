@@ -668,7 +668,6 @@ export class Relay {
           origin: req.origin ?? {
             channel: "feishu",
             chatType: req.isGroup ? "group" : "dm",
-            sender: req.senderOpenId.slice(-8),
             senderId: req.senderOpenId,
             threadId: req.chatId,
             ...(req.messageId ? { externalMessageId: req.messageId } : {}),

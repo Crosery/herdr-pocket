@@ -1069,7 +1069,6 @@ export class QqBridgeManager {
             origin: {
               channel: "qq",
               chatType: turn.isGroup ? "group" : "dm",
-              sender: turn.senderOpenId.slice(-8),
               senderId: turn.senderOpenId,
               threadId: turn.chatId,
               externalMessageId: turn.messageId,

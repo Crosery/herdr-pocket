@@ -25,6 +25,7 @@ import {
   buildAutoFailoverCandidates,
   channelDisplayLabel,
   formatUserModelDisplayName,
+  isOpaqueProtocolSender,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
@@ -41,6 +42,7 @@ import {
   sanitizeAssistantBusyLabel,
   sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
+  stripRedundantChannelPrefix,
   verdictToAnchorStatus,
   type AcpHarnessInfoView,
   type AssistantCollapsibleDetail,
@@ -3507,7 +3509,9 @@ export class Assistant {
         }
         return this.askFromChannel({
           channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
-          senderLabel: merged.origin.sender || merged.origin.senderId,
+          ...(merged.origin.sender && !(req.senderRole === "owner" && merged.origin.chatType === "dm")
+            ? { senderLabel: merged.origin.sender }
+            : {}),
           text: merged.text,
           connectorId: merged.origin.connectorId,
           origin: merged.origin,
@@ -3568,26 +3572,38 @@ export class Assistant {
     }
     const label = req.channel.trim() || "社交账号";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
-    const extractedSignals = extractUrgencySignals(clean, req.origin ? { channel: resolvedChannel, chatType: req.origin.chatType ?? "dm", ...req.origin } : undefined);
+    const resolvedChatType = req.origin?.chatType ?? "dm";
+    const isOwnerDm = req.senderRole === "owner" && resolvedChatType === "dm";
+    const candidateSender = isOwnerDm ? undefined : (req.origin?.sender ?? req.senderLabel);
+    const cleanSender =
+      candidateSender && !isOpaqueProtocolSender(candidateSender) ? candidateSender.trim() : undefined;
+    const cleanBody = stripRedundantChannelPrefix(clean, {
+      channel: resolvedChannel,
+      channelLabel: req.origin?.channelLabel ?? label,
+    });
+    const extractedSignals = extractUrgencySignals(
+      cleanBody,
+      req.origin ? { channel: resolvedChannel, chatType: resolvedChatType, ...req.origin } : undefined,
+    );
     const turnOrigin: AssistantOrigin = sanitizeAssistantOrigin({
       ...req.origin,
       channel: resolvedChannel,
-      chatType: req.origin?.chatType ?? "dm",
-      sender: req.origin?.sender ?? req.senderLabel,
+      chatType: resolvedChatType,
+      sender: cleanSender,
       connectorId: req.origin?.connectorId ?? req.connectorId,
       channelLabel: req.origin?.channelLabel ?? label,
       direction: "inbound",
       ...(extractedSignals.length > 0 ? { urgencySignals: extractedSignals } : {}),
     }) ?? {
       channel: resolvedChannel,
-      chatType: "dm",
+      chatType: resolvedChatType,
       channelLabel: label,
       direction: "inbound",
     };
     const turnTriage =
       req.triage ??
       classifyTriageEvent({
-        text: clean,
+        text: cleanBody,
         origin: turnOrigin,
         boundChannels: this.outboundGateway.availableChannels(),
       });
@@ -3596,14 +3612,14 @@ export class Assistant {
         channel: turnOrigin.channel,
         actor: turnOrigin.sender,
         threadId: turnOrigin.threadId,
-        text: clean,
+        text: cleanBody,
       });
     }
     this.put({
       id: newId("u"),
       ts: this.now(),
       role: "user",
-      text: `[${label}] ${clean}`,
+      text: cleanBody,
       via: "text",
       origin: turnOrigin,
       triageTier: turnTriage.tier,
@@ -3635,16 +3651,20 @@ export class Assistant {
         startedAtMs: t0,
         firstTextAtMs: null,
       };
-      const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
+      const who = cleanSender ? `${label}:${cleanSender}` : label;
       const replyOrigin: AssistantOrigin = {
         ...turnOrigin,
         direction: "outbound_reply",
-        ...(turnOrigin.channel === "wechat" || turnOrigin.channel === "feishu" || turnOrigin.channel === "qq"
+        ...(turnOrigin.channel === "wechat" ||
+        turnOrigin.channel === "feishu" ||
+        turnOrigin.channel === "qq" ||
+        turnOrigin.channel === "wecom" ||
+        turnOrigin.channel === "dingtalk"
           ? { deliveredChannels: [turnOrigin.channel] }
           : {}),
       };
       try {
-        const bgReply = this.tryHandleBackgroundGoalRouting(clean, who, draftId);
+        const bgReply = this.tryHandleBackgroundGoalRouting(cleanBody, who, draftId);
         if (bgReply !== null) {
           return bgReply;
         }
@@ -3657,7 +3677,7 @@ export class Assistant {
           turnMetrics,
           sourceContext: {
             kind: "chat",
-            excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
+            excerpt: clip(oneLine(cleanBody), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
             at: this.now(),
           },
           onDraft: (draftText, steps, meta) => {
@@ -4420,7 +4440,10 @@ export class Assistant {
       const it = sourceItems[idx]!;
       if (it.error) continue;
       if (it.role === "user") {
-        const baseText = it.via === "voice" ? `[语音] ${it.text}` : it.text;
+        const originTag = this.formatUserOriginTagForLlm(it.origin);
+        const bodyForLlm = originTag ? stripRedundantChannelPrefix(it.text, it.origin) : it.text;
+        const withOrigin = originTag ? `${originTag} ${bodyForLlm}` : bodyForLlm;
+        const baseText = it.via === "voice" ? `[语音] ${withOrigin}` : withOrigin;
         const imageAtts = (it.attachments ?? []).filter((a) => a.kind === "image");
         const isCurrentUserTurn = idx > lastNonUserIdx;
         if (isCurrentUserTurn && imageAtts.length > 0 && this.attachments) {
@@ -4456,6 +4479,28 @@ export class Assistant {
     if (out[0]?.role === "assistant") out.unshift({ role: "user", content: "[以下是此前的聊天记录。]" });
     if (!out.length) out.push({ role: "user", content: "你好" });
     return out;
+  }
+
+  /**
+   * Formats a compact channel/sender attribution prefix strictly for LLM conversation history
+   * serialization so stored `item.text` remains clean while multi-channel context stays intact.
+   */
+  private formatUserOriginTagForLlm(origin: AssistantOrigin | undefined): string {
+    if (!origin || origin.channel === "app") return "";
+    const rawLabel = origin.channelLabel?.trim();
+    const chLabel = rawLabel && !isOpaqueProtocolSender(rawLabel) ? rawLabel : channelDisplayLabel(origin.channel);
+    const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
+    const baseChannel = `${chLabel}${groupSuffix}`;
+    const rawSender = origin.sender?.trim();
+    const cleanSender =
+      rawSender &&
+      !isOpaqueProtocolSender(rawSender) &&
+      rawSender !== baseChannel &&
+      rawSender !== `${baseChannel}聊` &&
+      rawSender !== chLabel
+        ? rawSender
+        : "";
+    return cleanSender ? `[${baseChannel} · ${cleanSender}]` : `[${baseChannel}]`;
   }
 
   /** How a notice reads in the model's history: who it was about, so "它" in the person's reply has a referent. */

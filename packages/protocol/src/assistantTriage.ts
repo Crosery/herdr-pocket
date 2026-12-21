@@ -43,6 +43,14 @@ export const OUTBOUND_LEDGER_MAX_ENTRIES = 1_024;
 /** Maximum rows rendered inside a collapsible multi-task detail disclosure. */
 export const INLINE_PROSE_DETAIL_MAX_ITEMS = 8;
 
+/** Delay (ms) showing the completed checkmark after social QR provisioning before returning to the parent list. */
+export const QR_COMPLETE_AUTO_RETURN_MS = 1_200;
+
+/** Returns true when a social QR provisioning attempt reached its terminal success state. */
+export function isSocialProvisionCompleteStatus(status: string | undefined | null): boolean {
+  return status === "connected" || status === "completed";
+}
+
 /** Maximum sanitized string lengths for origin metadata fields. */
 export const ASSISTANT_ORIGIN_LIMITS = {
   maxSenderChars: 80,
@@ -179,6 +187,86 @@ const ORIGIN_CHAT_TYPE_SET = new Set<string>(ASSISTANT_ORIGIN_CHAT_TYPES);
 const REACHOUT_CHANNEL_SET = new Set<string>(ASSISTANT_REACHOUT_CHANNELS);
 const ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
 
+const OPAQUE_SENDER_PATTERNS: readonly RegExp[] = [
+  /@(?:im\.wechat|chatroom|openim)\b/i,
+  /(?:^|\.)(?:im\.)?wechat$/i,
+  /^[a-z0-9_-]{0,4}\.(?:wechat|weixin|ilink|feishu|lark|wecom|dingtalk|qq)$/i,
+  /^\$:LWCP_/i,
+  /^(?:wxid_|wx_|ou_|oc_|on_|om_|cli_|ilink_|qq_|wecom_|ding_|dt_|(?:gid|group|room|cid|uid|staff|corp|ext)[_:-]|open_?id[_:-]|user_?id[_:-]|bot_?id[_:-]|union_?id[_:-]|feishu(?:-(?:dm|group))?:|wechat(?:-(?:dm|group))?:|qq(?:-(?:dm|group))?:|wecom(?:-(?:dm|group))?:|dingtalk(?:-(?:dm|group))?:|slack:|telegram:|hc:|agent:|session:|thread:|host:|device:)/i,
+  /^(?=.*\d)[0-9a-f]{8,15}$/i,
+  /^[0-9a-f]{16,}$/i,
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  /^\d{6,}$/,
+  /^[._][a-z0-9._-]{3,}$/i,
+  /^(?=.*\d)[A-Za-z0-9_-]{16,}$/,
+  /^(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9_-]{20,}$/,
+  /^[A-Z0-9_-]{20,}$/,
+  /^(?=(?:.*\d){5,})(?=.*[A-Za-z])[A-Za-z0-9_-]{8,}$/,
+  /^(?=(?:.*\d){3,})(?=.*[A-Za-z])(?=.*(?:\d[A-Za-z]|[A-Za-z]\d).*(?:\d[A-Za-z]|[A-Za-z]\d))[A-Za-z0-9_-]{8,}$/,
+];
+
+/**
+ * Returns true when `sender` is a raw protocol identifier, domain suffix, or opaque ID tail
+ * (e.g. `m.wechat`, `@im.wechat`, `wxid_*`, `ou_*`, `oc_*`, 8-char hex slices, numeric IDs)
+ * rather than a human display nickname.
+ */
+export function isOpaqueProtocolSender(sender: string | undefined | null): boolean {
+  if (typeof sender !== "string") return false;
+  const trimmed = sender.replace(ORIGIN_CONTROL_RE, " ").trim();
+  if (!trimmed) return false;
+  return OPAQUE_SENDER_PATTERNS.some((re) => re.test(trimmed));
+}
+
+const CHANNEL_PREFIX_ALIASES: Readonly<Record<AssistantOriginChannel, readonly string[]>> = {
+  app: [],
+  wechat: ["微信", "微信私聊", "微信群", "微信群聊", "WeChat", "wechat"],
+  feishu: ["飞书", "飞书私聊", "飞书群", "飞书群聊", "Lark", "lark", "Feishu", "feishu"],
+  qq: ["QQ", "qq", "QQ私聊", "QQ 私聊", "QQ群", "QQ 群", "QQ群聊", "QQ 群聊"],
+  wecom: ["企业微信", "企微", "企业微信私聊", "企业微信群", "企业微信群聊", "WeCom", "wecom"],
+  dingtalk: ["钉钉", "钉钉私聊", "钉钉群", "钉钉群聊", "DingTalk", "dingtalk"],
+  slack: ["Slack", "slack"],
+  telegram: ["Telegram", "telegram", "TG"],
+  terminal: ["终端", "terminal"],
+  agent: ["Agent", "智能体"],
+  system: ["系统"],
+};
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strips redundant baked channel prefixes such as `[微信] 你好`, `[QQ] ...`, `[飞书] ...`,
+ * or `[<channelLabel>] ...` from cross-channel user prose so both historical and new messages
+ * display cleanly alongside quiet metadata micro-indicators.
+ *
+ * Non-channel (`app`) messages and messages containing only a bracket token are preserved verbatim.
+ */
+export function stripRedundantChannelPrefix(
+  text: string,
+  origin?: Pick<AssistantOrigin, "channel" | "channelLabel"> | null,
+): string {
+  if (!text || !origin || origin.channel === "app") return text;
+  const candidates = new Set<string>();
+  const baseLabel = channelDisplayLabel(origin.channel);
+  if (baseLabel) candidates.add(baseLabel);
+  for (const alias of CHANNEL_PREFIX_ALIASES[origin.channel] ?? []) {
+    if (alias) candidates.add(alias);
+  }
+  const customLabel = origin.channelLabel?.trim();
+  if (customLabel) candidates.add(customLabel);
+  if (candidates.size === 0) return text;
+  const alternation = [...candidates]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExpLiteral)
+    .join("|");
+  const prefixRe = new RegExp(`^\\s*(?:\\[(?:${alternation})\\]|【(?:${alternation})】)(?:[\\t ]*\\r?\\n|[\\t ]*)`, "i");
+  const match = prefixRe.exec(text);
+  if (!match) return text;
+  const stripped = text.slice(match[0].length);
+  return stripped.trim().length > 0 ? stripped : text;
+}
+
 function cleanField(raw: unknown, maxChars: number): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.replace(ORIGIN_CONTROL_RE, " ").replace(/\s+/g, " ").trim();
@@ -235,7 +323,8 @@ export function sanitizeAssistantOrigin(raw: unknown): AssistantOrigin | undefin
     : channel === "system"
       ? "system"
       : "dm";
-  const sender = cleanField(rec.sender, ASSISTANT_ORIGIN_LIMITS.maxSenderChars);
+  const rawSender = cleanField(rec.sender, ASSISTANT_ORIGIN_LIMITS.maxSenderChars);
+  const sender = rawSender && !isOpaqueProtocolSender(rawSender) ? rawSender : undefined;
   const senderId = cleanField(rec.senderId, ASSISTANT_ORIGIN_LIMITS.maxSenderIdChars);
   const space = cleanField(rec.space, ASSISTANT_ORIGIN_LIMITS.maxSpaceChars);
   const threadId = cleanField(rec.threadId, ASSISTANT_ORIGIN_LIMITS.maxThreadIdChars);

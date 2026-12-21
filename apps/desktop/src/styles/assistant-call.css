@@ -858,8 +858,24 @@
 .asst-msg-meta {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 8px;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+}
+
+.asst-msg-meta.is-user {
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.asst-meta-sep {
+  color: var(--faint);
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1;
+  opacity: 0.65;
+  user-select: none;
 }
 
 .asst-prose-body {
@@ -6245,17 +6261,18 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
 .asst-origin-tag {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   max-width: 100%;
-  padding: 1px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
-  color: var(--muted);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--faint);
   font-size: calc(11px * var(--ts, 1));
-  font-weight: 600;
-  line-height: 1.45;
-  margin-bottom: 3px;
+  font-weight: 500;
+  line-height: 1.4;
+  margin: 0;
 }
 
 .asst-origin-tag-dot {
@@ -6264,6 +6281,35 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   border-radius: 999px;
   background: var(--muted);
   flex: none;
+}
+
+.asst-origin-tag[data-channel="wechat"] .asst-origin-tag-dot {
+  background: var(--mint-text);
+}
+
+.asst-origin-tag[data-channel="feishu"] .asst-origin-tag-dot {
+  background: var(--sky-text);
+}
+
+.asst-origin-tag[data-channel="qq"] .asst-origin-tag-dot {
+  background: var(--accent-text);
+}
+
+.asst-origin-tag[data-channel="wecom"] .asst-origin-tag-dot {
+  background: var(--syn-fn, var(--sky-text));
+}
+
+.asst-origin-tag[data-channel="dingtalk"] .asst-origin-tag-dot {
+  background: var(--lav-text);
+}
+
+.asst-origin-tag[data-channel="tea"] .asst-origin-tag-dot {
+  background: var(--blush-text);
+}
+
+.asst-origin-tag[data-channel="slack"] .asst-origin-tag-dot,
+.asst-origin-tag[data-channel="telegram"] .asst-origin-tag-dot {
+  background: var(--syn-prop, var(--sky-text));
 }
 
 @media (prefers-reduced-motion: reduce) {

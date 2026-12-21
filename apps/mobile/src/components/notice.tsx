@@ -11,6 +11,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { router } from "expo-router";
 import {
   channelDisplayLabel,
+  isOpaqueProtocolSender,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -679,7 +680,8 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     const out: AssistantInlineAnchor[] = [];
     if (notice.origin && notice.origin.channel !== "app" && notice.origin.channel !== "system") {
       const chName = channelDisplayLabel(notice.origin.channel);
-      const cleanSender = notice.origin.sender ? sanitizeMobileInlineText(notice.origin.sender).trim() : "";
+      const rawSender = notice.origin.sender ? sanitizeMobileInlineText(notice.origin.sender).trim() : "";
+      const cleanSender = rawSender && !isOpaqueProtocolSender(rawSender) ? rawSender : "";
       const originLabel =
         cleanSender && !cleanSender.includes(chName)
           ? `${chName} · ${cleanSender}`
