@@ -401,8 +401,9 @@ function resolveCliSpawnSpec(bin, cliArgs) {
 }
 
 const TURN_META = "herdr-pocket/turn";
-const MAX_BRIDGE_IMAGES = 4;
-const MAX_BRIDGE_IMAGE_BASE64_CHARS = 1500000;
+// Aligned with protocol ACP_MAX_PROMPT_IMAGES / ACP_MAX_IMAGE_BASE64_CHARS (6 images, 5 MiB raw ~6.99M base64 chars).
+const MAX_BRIDGE_IMAGES = 6;
+const MAX_BRIDGE_IMAGE_BASE64_CHARS = 7000000;
 const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8000;
 const CODEX_MODEL_LIST_PAGE_SIZE = 100;
 const CODEX_MODEL_LIST_MAX_PAGES = 20;

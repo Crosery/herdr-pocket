@@ -3,6 +3,7 @@ import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  ASSISTANT_ATTACHMENT_LIMITS,
   formatUserModelDisplayName,
   normalizeAcpFallbacksOnPrimarySwitch,
   type AcpFallbackCandidate,
@@ -726,9 +727,14 @@ function selectAcpRoundMessages(
   return [latest];
 }
 
+const ACP_ALLOWED_IMAGE_MIME_SET = new Set<string>(ASSISTANT_ATTACHMENT_LIMITS.allowedImageMimes);
+
 /**
- * Extracts validated base64 image blocks from the current ACP round so multimodal harnesses
+ * Extracts validated base64 raster image blocks from the current ACP round so multimodal harnesses
  * receive real visual attachments instead of text-only stubs.
+ *
+ * Prioritizes the latest message in the round (preserving in-message order) so current-turn
+ * multi-image uploads are never crowded out by older messages inside cold-start context windows.
  */
 export function extractAcpPromptImages(
   messages: readonly Msg[],
@@ -736,21 +742,28 @@ export function extractAcpPromptImages(
   opts?: { statefulSession?: boolean },
 ): AcpPromptImageBlock[] {
   const selected = selectAcpRoundMessages(messages, round, opts);
-  const out: AcpPromptImageBlock[] = [];
-  for (const msg of selected) {
+  const perMessage: AcpPromptImageBlock[][] = [];
+  let remaining = ACP_MAX_PROMPT_IMAGES;
+  for (let i = selected.length - 1; i >= 0 && remaining > 0; i -= 1) {
+    const msg = selected[i]!;
     if (!Array.isArray(msg.content)) continue;
+    const msgImages: AcpPromptImageBlock[] = [];
     for (const block of msg.content) {
-      if (out.length >= ACP_MAX_PROMPT_IMAGES) return out;
+      if (msgImages.length >= remaining) break;
       if (block.type !== "image") continue;
       const mimeType = (block.mimeType ?? "").trim().toLowerCase();
       const data = (block.data ?? "").trim();
-      if (!/^image\/[a-z0-9.+-]+$/.test(mimeType) || !data || data.length > ACP_MAX_IMAGE_BASE64_CHARS) {
+      if (!ACP_ALLOWED_IMAGE_MIME_SET.has(mimeType) || !data || data.length > ACP_MAX_IMAGE_BASE64_CHARS) {
         continue;
       }
-      out.push({ mimeType, data });
+      msgImages.push({ mimeType, data });
+    }
+    if (msgImages.length > 0) {
+      perMessage.unshift(msgImages);
+      remaining -= msgImages.length;
     }
   }
-  return out;
+  return perMessage.flat();
 }
 
 function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string): string {

@@ -25,7 +25,9 @@ import {
   type Agent,
   type AgentQuotaBar,
   type AssistantConfirm,
+  type AssistantImageUploadInput,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantSettings,
   type AssistantSourceDevice,
   type AssistantSourceDeviceHint,
@@ -2461,7 +2463,11 @@ export const mockAssistant = {
     assistantSink = sink;
   },
   state: demoState,
-  say(text: string, sourceHint?: AssistantSourceDeviceHint) {
+  say(
+    text: string,
+    sourceHint?: AssistantSourceDeviceHint,
+    images?: readonly AssistantImageUploadInput[],
+  ) {
     if (mockAssistantReplyTimer) {
       clearTimeout(mockAssistantReplyTimer);
       mockAssistantReplyTimer = null;
@@ -2474,12 +2480,25 @@ export const mockAssistant = {
           ...(sourceHint.clientKind ? { clientKind: sourceHint.clientKind } : {}),
         }
       : undefined;
+    const attachments: AssistantItemAttachment[] | undefined = images?.length
+      ? images.map((img, idx) => ({
+          id: aid("att"),
+          kind: "image" as const,
+          name: img.name || `image-${idx + 1}.jpg`,
+          mime: img.mime || "image/jpeg",
+          size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
+          ...(img.width !== undefined ? { width: img.width } : {}),
+          ...(img.height !== undefined ? { height: img.height } : {}),
+          previewUrl: `data:${img.mime || "image/jpeg"};base64,${img.data}`,
+        }))
+      : undefined;
     aput({
       id: aid("u"),
       ts: now(),
       role: "user",
       text,
       via: "text",
+      ...(attachments ? { attachments } : {}),
       ...(sourceDevice ? { sourceDevice } : {}),
     });
     assistantSink?.busy(true, "在想");
@@ -2490,6 +2509,18 @@ export const mockAssistant = {
       const blocked = agents.filter((a) => a.status === "blocked" && !a.isShell);
       const working = agents.filter((a) => a.status === "working" && !a.isShell);
       const done = agents.filter((a) => a.status === "done" && !a.isShell);
+      if (attachments?.length) {
+        aput({
+          id: aid("a"),
+          ts: now(),
+          role: "assistant",
+          text: `收到你发来的 ${attachments.length} 张图片（${attachments.map((a) => a.name).join("、")}），我已经看清画面内容了，需要我帮你做什么？`,
+          steps: [`查看 ${attachments.length} 张图片`],
+          via: "text",
+        });
+        assistantSink?.busy(false);
+        return;
+      }
       if (/提醒|叫我/.test(text)) {
         const r: Reminder = { id: aid("r"), text: text.replace(/^(帮我|请)?/, "").slice(0, 40), createdAt: now(), dueAt: now() + 10 * MIN };
         assistantReminders = [...remindersNow(), r];

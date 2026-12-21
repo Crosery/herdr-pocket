@@ -24,7 +24,9 @@ import {
   normalizeTeaHouseEnabled,
   sanitizeDecisionBackendConfig,
   type AssistantConfirm,
+  type AssistantImageUploadInput,
   type AssistantItem,
+  type AssistantItemAttachment,
   type AssistantOriginChannel,
   type AssistantPluginId,
   type AssistantSettings,
@@ -38,6 +40,8 @@ import {
   type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
+import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
+import type { Attachment } from "./attach";
 import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
@@ -145,15 +149,24 @@ export const useAssistant = create<AssistantStore>()(() => ({
  */
 interface AssistantDraftStore {
   draft: string;
+  pictures: Attachment[];
   setDraft: (text: string) => void;
+  setPictures: (next: Attachment[] | ((prev: Attachment[]) => Attachment[])) => void;
+  clearPictures: () => void;
   clearDraft: () => void;
   applySendResult: (sentText: string, sent: boolean) => void;
 }
 
 export const useAssistantDraft = create<AssistantDraftStore>()((set) => ({
   draft: "",
+  pictures: [],
   setDraft: (text) => set({ draft: text }),
-  clearDraft: () => set({ draft: "" }),
+  setPictures: (next) =>
+    set((s) => ({
+      pictures: typeof next === "function" ? next(s.pictures) : next,
+    })),
+  clearPictures: () => set({ pictures: [] }),
+  clearDraft: () => set({ draft: "", pictures: [] }),
   applySendResult: (sentText, sent) =>
     set((s) => {
       const next = nextAssistantDraftAfterSend(s.draft, sentText, sent);
@@ -165,6 +178,8 @@ const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 const CANONICAL_HISTORY_LIMIT = 200;
 const ASSISTANT_API_TIMEOUT_MS = 15_000;
+/** Extended HTTP upload timeout when sending multimodal image attachments over cellular/Wi-Fi uplinks. */
+const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
 const MAX_RENDER_KEY_ALIASES = 256;
 const WARM_SNAPSHOT_MAX_ITEMS = 30;
 const WARM_SNAPSHOT_STORAGE_PREFIX = "herdr.assistant.warm.v1:";
@@ -175,6 +190,7 @@ interface PendingOptimisticSend {
   server: string;
   epoch: number;
   text: string;
+  attachmentCount: number;
   /** Canonical server user-item IDs already present before this send was dispatched. */
   baselineUserIds: ReadonlySet<string>;
   /** True once a canonical server item (WS or GET) confirms delivery of this send. */
@@ -350,7 +366,8 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     equalOptionalJson(a.traceSteps, b.traceSteps) &&
     equalOptionalJson(a.action, b.action) &&
     equalOptionalJson(a.notice, b.notice) &&
-    equalOptionalJson(a.sourceDevice, b.sourceDevice)
+    equalOptionalJson(a.sourceDevice, b.sourceDevice) &&
+    equalOptionalJson(a.attachments, b.attachments)
   );
 }
 
@@ -395,7 +412,14 @@ function cancelPendingWarmSnapshotSave(): void {
 function scheduleWarmSnapshotSave(server: string | null, items: readonly AssistantItem[]): void {
   if (!server || isMockServer(server)) return;
   cancelPendingWarmSnapshotSave();
-  const canonical = items.filter((it) => !isOptimisticAssistantItem(it)).slice(-WARM_SNAPSHOT_MAX_ITEMS);
+  const canonical = items
+    .filter((it) => !isOptimisticAssistantItem(it))
+    .slice(-WARM_SNAPSHOT_MAX_ITEMS)
+    .map((it) =>
+      it.attachments?.length
+        ? { ...it, attachments: stripWarmAttachmentPreviewUrls(it.attachments) }
+        : it,
+    );
   const key = warmSnapshotStorageKey(server);
   warmSaveTimer = setTimeout(() => {
     warmSaveTimer = null;
@@ -537,13 +561,15 @@ function findMatchingPendingSend(
 ): PendingOptimisticSend | null {
   if (canonical.role !== "user" || isOptimisticAssistantItem(canonical)) return null;
   const targetText = canonical.text.trim();
+  const targetAttCount = canonical.attachments?.length ?? 0;
   for (const entry of pendingOptimisticSends.values()) {
     if (
       !entry.reconciled &&
       entry.server === server &&
       entry.epoch === epoch &&
       !entry.baselineUserIds.has(canonical.id) &&
-      entry.text.trim() === targetText
+      entry.text.trim() === targetText &&
+      entry.attachmentCount === targetAttCount
     ) {
       return entry;
     }
@@ -565,6 +591,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   syncAssistantLinkPriority();
   itemMutationSeqById.clear();
   canonicalToRenderKey.clear();
+  clearMobileAssistantAttachmentCache();
   cancelPendingWarmSnapshotSave();
   if (mode === "reset-clear" || mode === "remote-reset") {
     clearWarmSnapshot(activeServer);
@@ -1113,7 +1140,10 @@ export function onAssistantFrame(f: ServerFrame): boolean {
   }
 }
 
-async function api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
+async function api<T>(
+  path: string,
+  init: { method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<T> {
   const { server, deviceId } = useSettings.getState();
   if (!server) throw new Error("还没连上服务器");
   const token = await loadToken();
@@ -1128,7 +1158,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; sig
   const timer = setTimeout(() => {
     timedOut = true;
     abort.abort();
-  }, ASSISTANT_API_TIMEOUT_MS);
+  }, init.timeoutMs ?? ASSISTANT_API_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(`${server}${path}`, {
@@ -1210,12 +1240,30 @@ export function buildMobileAssistantSourceDeviceHint(): AssistantSourceDeviceHin
   };
 }
 
-export async function sendToAssistant(text: string): Promise<void> {
+export interface SendMobileAssistantOptions {
+  images?: readonly AssistantImageUploadInput[];
+  previewAttachments?: readonly AssistantItemAttachment[];
+}
+
+export async function sendToAssistant(text: string, opts?: SendMobileAssistantOptions): Promise<void> {
   const server = useSettings.getState().server;
   if (!server) throw new Error("还没连上服务器");
+  const images = opts?.images?.length ? [...opts.images] : undefined;
+  const previewAttachments = opts?.previewAttachments?.length
+    ? opts.previewAttachments.map((a) => ({ ...a }))
+    : images?.map((img, idx) => ({
+        id: `opt-att-${Date.now().toString(36)}-${idx}`,
+        kind: "image" as const,
+        name: img.name,
+        mime: img.mime,
+        size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
+        ...(img.width !== undefined ? { width: img.width } : {}),
+        ...(img.height !== undefined ? { height: img.height } : {}),
+        previewUrl: `data:${img.mime};base64,${img.data}`,
+      }));
   const sourceDevice = buildMobileAssistantSourceDeviceHint();
   if (isMockServer(server)) {
-    mockAssistant.say(text, sourceDevice);
+    mockAssistant.say(text, sourceDevice, images);
     return;
   }
   const cleanText = text.slice(0, 4000);
@@ -1237,6 +1285,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     server,
     epoch: sendEpoch,
     text: cleanText,
+    attachmentCount: images?.length ?? 0,
     baselineUserIds,
     reconciled: false,
   };
@@ -1246,6 +1295,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     role: "user",
     text: cleanText,
     via: "text",
+    ...(previewAttachments?.length ? { attachments: previewAttachments } : {}),
   };
   pendingOptimisticSends.set(optId, sendRecord);
   syncAssistantLinkPriority();
@@ -1270,7 +1320,12 @@ export async function sendToAssistant(text: string): Promise<void> {
   });
   try {
     const r = await api<{ item: AssistantItem }>("/v1/assistant/messages", {
-      body: { text, sourceDevice },
+      body: {
+        text: cleanText,
+        ...(images?.length ? { images } : {}),
+        sourceDevice,
+      },
+      timeoutMs: images?.length ? ASSISTANT_UPLOAD_TIMEOUT_MS : ASSISTANT_API_TIMEOUT_MS,
     });
     pendingOptimisticSends.delete(optId);
     syncAssistantLinkPriority();
