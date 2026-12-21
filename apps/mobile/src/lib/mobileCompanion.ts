@@ -198,6 +198,12 @@ export function formatMobileExecFooterPhase(opts: {
 
 export const MOBILE_THINKING_PREVIEW_MAX_CHARS = 96;
 
+/**
+ * Maximum character budget for an optional concise human-readable preview beside a tool
+ * step title on a single 390dp phone row (full args/output stay in the expandable panel).
+ */
+export const MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS = 48;
+
 export interface MobileTraceStepInput {
   id: string;
   title: string;
@@ -223,6 +229,58 @@ export type MobileTraceToolIconName =
   | "wrench-outline";
 
 const MOBILE_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "思考中", "思考"]);
+const TOOL_PARAM_LINE_RE = /^(?:参数|入参|params?|args?|arguments?|input|payload)\s*[:：]/i;
+const TOOL_INLINE_PARAM_SUFFIX_RE = /\s*[·•|]\s*(?:参数|入参|params?|args?|arguments?|input|payload)\s*[:：][\s\S]*$/i;
+const TOOL_RESULT_PREFIX_RE = /^(?:结果|输出|result|output)\s*[:：]\s*/i;
+const TOOL_NOISY_DUMP_RE = /^(?:搜索源\s*[:：]|url\s*[:：]|http\s+\d{3}\b|https?:\/\/)/i;
+const TOOL_RAW_JSON_RE =
+  /^\s*[\[{]|\{\s*"[^"]+"\s*:|\[\s*\{|"[a-zA-Z0-9_.-]+"\s*:\s*(?:["\[{0-9-]|true\b|false\b|null\b)/;
+const TOOL_RAW_URL_RE = /https?:\/\/\S+/i;
+
+/**
+ * Sanitizes a tool step title for compact mobile rows: strips any accidentally appended
+ * raw `· 参数: {...}` JSON suffix and trims awkward inner whitespace inside `「...」`.
+ */
+export function sanitizeMobileToolCompactTitle(rawTitle: string): string {
+  const cleaned = rawTitle
+    .replace(TOOL_INLINE_PARAM_SUFFIX_RE, "")
+    .replace(/\s*\{\s*"[^"]+"\s*:[\s\S]*$/, "")
+    .replace(/「\s+/g, "「")
+    .replace(/\s+」/g, "」")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || rawTitle.trim();
+}
+
+/**
+ * Extracts ONLY a clean, human-readable compact preview from a tool trace `detail` string,
+ * strictly suppressing raw `参数: {"query":...}` JSON blobs, structured JSON outputs, and
+ * raw search/URL dumps on the collapsed row (full `detail` stays accessible when tapped).
+ */
+export function formatMobileToolCompactPreview(rawDetail?: string | null, title?: string): string {
+  const detail = (rawDetail ?? "").trim();
+  if (!detail) return "";
+  const cleanTitle = (title ?? "").trim();
+  const lines = detail
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  for (const rawLine of lines) {
+    if (TOOL_PARAM_LINE_RE.test(rawLine)) continue;
+    const withoutInlineParams = rawLine.replace(TOOL_INLINE_PARAM_SUFFIX_RE, "").trim();
+    if (!withoutInlineParams) continue;
+    const candidate = withoutInlineParams.replace(TOOL_RESULT_PREFIX_RE, "").trim();
+    if (!candidate) continue;
+    if (TOOL_RAW_JSON_RE.test(candidate)) continue;
+    if (TOOL_NOISY_DUMP_RE.test(candidate)) continue;
+    if (TOOL_RAW_URL_RE.test(candidate)) continue;
+    if (cleanTitle && candidate === cleanTitle) continue;
+    return clipMobilePreview(candidate, false, MOBILE_TOOL_COMPACT_PREVIEW_MAX_CHARS);
+  }
+  return "";
+}
 
 export function classifyMobileToolIconName(title: string, stepKind?: string): MobileTraceToolIconName {
   const kind = (stepKind ?? "").toLowerCase();
@@ -349,7 +407,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
           expandable: Boolean(fullText),
         });
       } else {
-        const label = formatStep(st.title);
+        const label = sanitizeMobileToolCompactTitle(formatStep(st.title));
         const detail = (st.detail ?? "").trim();
         toolLabels.push(label);
         if (st.status === "running" && !runningToolTitle) {
@@ -360,7 +418,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
           kind: "tool",
           iconName: classifyMobileToolIconName(label, st.kind),
           title: label,
-          preview: detail && detail !== label ? clipMobilePreview(detail, false) : "",
+          preview: detail && detail !== label ? formatMobileToolCompactPreview(detail, label) : "",
           fullText: detail,
           status: st.status,
           expandable: Boolean(detail),
@@ -370,7 +428,7 @@ export function buildMobileInterleavedTraceTimeline(params: {
   } else {
     const grouped: Array<{ label: string; count: number }> = [];
     for (const raw of params.steps) {
-      const label = formatStep(raw);
+      const label = sanitizeMobileToolCompactTitle(formatStep(raw));
       toolLabels.push(label);
       const prev = grouped[grouped.length - 1];
       if (prev && prev.label === label) prev.count += 1;

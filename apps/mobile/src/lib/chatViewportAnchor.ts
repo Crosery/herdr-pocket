@@ -1,131 +1,94 @@
 /**
- * Pure, zero-runtime-dependency state machine for the mobile golden reading viewport.
+ * Pure, zero-runtime-dependency state machine for Mobile natural bottom-anchored ChatUI flow.
  *
- * After a user sends a message, the active turn's user prompt is anchored near the top
- * of the chat viewport with soft breathing room (`GOLDEN_TOP_BREATHING_PX`), while an
- * adaptive bottom spacer opens space below for thinking and streaming replies to grow
- * smoothly downward without pushing the prompt upward:
+ * Both the Assistant chat (`(tabs)/index.tsx`) and Agent chat (`components/chat.tsx`) use
+ * an inverted message list (`offset 0` = newest visual bottom, right above the composer)
+ * with ZERO giant dynamic bottom spacers:
  *
- *   bottomSpacerHeight = activeAnchorActive
- *     ? Math.max(0, viewportHeight - activeTurnHeight - topBreathingPx - baseBottomInsetPx)
- *     : userScrolledAway && frozenSpacerHeight !== null
- *       ? frozenSpacerHeight
- *       : 0
- *
- * Core invariants:
- * - While `activeTurnHeight <= viewportHeight - topBreathingPx - baseBottomInsetPx`,
- *   every `+ΔH` streaming growth contracts `bottomSpacerHeight` by the exact `-ΔH`,
- *   keeping the active user prompt top Y coordinate locked at `topBreathingPx` (0px drift).
- * - Works identically for 1-message short threads and 200-message long threads.
- * - On manual user drag (`markUserScrolledAway`), immediately releases auto-pin control
- *   (`shouldPinToAnchor = false`, never stealing scroll back while AI streams) while
- *   freezing `bottomSpacerHeight` at its current height so the inverted list experiences
- *   0px jump underneath the user's finger. The frozen spacer resets cleanly on the next
- *   send (`activateViewportAnchorForTurn`) or thread clear/switch (`clearViewportAnchor`).
- * - Recomputes seamlessly when soft keyboard dismissal enlarges `viewportHeight`.
+ * - Latest user message, live thinking/tool progress, and streaming replies sit naturally
+ *   above the composer with only standard breathing padding (`<= space.md`, never a 500px
+ *   white void or pushing the user's own message off the top of the screen).
+ * - Historical messages remain immediately visible above the active turn.
+ * - Any manual user drag (`reduceChatScrollBeginDrag`) immediately yields auto-follow
+ *   (`stickToBottom = false`, `dragging = true`) so incoming stream chunks NEVER hijack
+ *   scroll position while reading older history.
+ * - Scrolling away from the newest bottom edge surfaces a lightweight floating 「到最新」
+ *   capsule button once content overflows and offset crosses
+ *   `MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX`.
+ * - Sending a new message while already at bottom needs zero scroll jump (the inverted list
+ *   naturally reveals the new row at offset 0); sending while scrolled up in history smoothly
+ *   scrolls back to offset 0 (`animated: true`).
  */
 
 /**
- * Editorial breathing room (px) between the chat viewport top edge and the anchored
- * user prompt bubble. Chosen to keep ~1 comfortable line-height margin across 320–430dp screens.
+ * Maximum inverted scroll offset (px) treated as anchored at the newest visual bottom edge.
+ * Aligned with `chat.tsx`'s bottom-edge detection threshold (`48px`).
  */
-export const GOLDEN_TOP_BREATHING_PX = 16;
+export const MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX = 48;
 
 /**
- * Sub-pixel measurement epsilon (px) to filter fractional DPR layout jitter and prevent
- * redundant state updates or layout oscillation loops.
+ * Minimum inverted scroll offset (px) above the bottom edge before showing the floating
+ * 「到最新」 capsule button, preventing minor bounce or single-line nudges from flickering UI.
  */
-export const VIEWPORT_HEIGHT_EPSILON_PX = 0.5;
+export const MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX = 72;
 
 /**
- * Bounded capacity of the rolling per-item height measurement map so long conversations
- * never accumulate unbounded measurement entries in memory.
+ * Minimum content overflow beyond viewport height (px) required before floating scroll
+ * capsules appear, preventing rubber-band overscroll on short threads from showing 「到最新」.
  */
-export const MAX_TRACKED_TURN_HEIGHT_ENTRIES = 128;
+export const MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX = 24;
 
-export interface ChatViewportAnchorOptions {
-  readonly topBreathingPx?: number;
-  readonly baseBottomInsetPx?: number;
+/**
+ * Hard upper bound (px) on natural bottom padding below the newest message in Assistant chat
+ * (`space.md` = 12px <= 16px). Prevents re-introducing large empty bottom voids.
+ */
+export const MOBILE_CHAT_MAX_BOTTOM_PAD_PX = 16;
+
+export interface MobileChatScrollFlowState {
+  /** True when the list should naturally follow newest output at inverted offset 0. */
+  readonly stickToBottom: boolean;
+  /** True while the user's finger or momentum fling owns scroll position. */
+  readonly dragging: boolean;
+  /** Latest measured inverted scroll offset (`0` = newest visual bottom). */
+  readonly scrollOffsetY: number;
+  /** Latest measured scrollable content height (px). */
+  readonly contentHeight: number;
+  /** Latest measured viewport height (px). */
+  readonly viewportHeight: number;
+  /** True when the lightweight floating 「到最新」 capsule button should be shown. */
+  readonly showJumpToLatest: boolean;
+}
+
+export interface ChatScrollMetricsInput {
+  readonly offsetY: number;
+  readonly contentHeight?: number;
   readonly viewportHeight?: number;
 }
 
-export interface ChatViewportAnchorState {
-  /** Stable render key / ID of the user message that started the anchored turn, or null when idle. */
-  readonly activeTurnId: string | null;
-  /** Monotonic send counter incremented on each new anchored user turn. */
-  readonly sendEpoch: number;
-  /** Real measured height (px) of the scrollable viewport from `onLayout`. */
-  readonly viewportHeight: number;
-  /**
-   * Real measured visual height (px) of the active turn:
-   * active user bubble + inter-item separators + active thinking/reply/tool items.
-   */
-  readonly activeTurnHeight: number;
-  /** Set immediately on manual user drag so the viewport never fights user scrolling. */
-  readonly userScrolledAway: boolean;
-  /**
-   * Frozen spacer height captured at the exact instant the user begins dragging so an
-   * inverted list never collapses underneath the user's finger (`0px` touch-start jump).
-   * Cleared on the next `activateViewportAnchorForTurn` or `clearViewportAnchor`.
-   */
-  readonly frozenSpacerHeight: number | null;
-  /** Top breathing margin (px) between viewport top and anchored user bubble top. */
-  readonly topBreathingPx: number;
-  /** Fixed visual bottom padding/inset (px) already present underneath the dynamic spacer. */
-  readonly baseBottomInsetPx: number;
+export interface ChatSendScrollAction {
+  readonly nextState: MobileChatScrollFlowState;
+  readonly shouldScrollToBottom: boolean;
+  readonly animated: boolean;
 }
 
-export interface ChatViewportAnchorMetrics {
-  /** True when an active turn is measured, viewport is laid out, and user has not dragged away. */
-  readonly activeAnchorActive: boolean;
-  /** Adaptive bottom spacer height (px) placed beneath the newest turn item (>= 0). */
-  readonly bottomSpacerHeight: number;
-  /** True when send/layout transitions should keep the list pinned at the anchor edge (offset 0 in inverted lists). */
-  readonly shouldPinToAnchor: boolean;
-  /**
-   * Projected visual top Y coordinate (px from viewport top) of the active user bubble
-   * when pinned at offset 0. Equals `topBreathingPx` whenever the turn fits inside one viewport.
-   */
-  readonly projectedUserBubbleTopY: number;
-  /** True once the active turn exceeds one golden reading viewport and the spacer naturally hits 0. */
-  readonly turnOverflowsViewport: boolean;
+export interface ChatJumpToLatestAction {
+  readonly nextState: MobileChatScrollFlowState;
+  readonly offset: number;
+  readonly animated: boolean;
 }
 
-export interface ViewportDragReleaseProps {
+export interface ChatScrollDragHandlers<TScrollEvent = unknown> {
+  readonly onBeginDrag: () => void;
+  readonly onEndDrag?: (event: TScrollEvent) => void;
+  readonly onMomentumBegin?: () => void;
+  readonly onMomentumEnd?: (event: TScrollEvent) => void;
+}
+
+export interface ChatScrollDragProps<TScrollEvent = unknown> {
   readonly onScrollBeginDrag: () => void;
-}
-
-export interface ComputeMeasuredTurnHeightInput {
-  readonly activeTurnKeys: readonly string[] | null;
-  readonly heightsByKey: ReadonlyMap<string, number>;
-  readonly rowGapPx: number;
-  readonly trailingIndicatorHeight?: number;
-  /**
-   * Previous standalone thinking/status indicator height preserved as a transition floor
-   * while a newly mounted active-turn item (e.g. first assistant bubble) awaits its initial
-   * `onLayout`, eliminating any 1-frame upward spacer bounce during Thinking -> Bubble handoff.
-   */
-  readonly pendingTransitionFloorHeight?: number;
-}
-
-export interface InvertedAnchorRowLike {
-  readonly id: string;
-  readonly type: string;
-  readonly eventId?: string;
-}
-
-export interface ResolveInvertedTurnAnchorInput {
-  readonly rows: readonly InvertedAnchorRowLike[];
-  readonly startIndex?: number;
-  readonly activeTurnId: string | null;
-  readonly resolvedCanonicalId: string | null;
-  readonly echoedCanonicalId: string | null;
-  readonly baselineUserIds: ReadonlySet<string> | null;
-}
-
-export interface ResolveInvertedTurnAnchorResult {
-  readonly index: number;
-  readonly canonicalId: string | null;
+  readonly onScrollEndDrag?: (event: TScrollEvent) => void;
+  readonly onMomentumScrollBegin?: () => void;
+  readonly onMomentumScrollEnd?: (event: TScrollEvent) => void;
 }
 
 function sanitizeNonNegativePx(value: number | undefined, fallback = 0): number {
@@ -133,354 +96,196 @@ function sanitizeNonNegativePx(value: number | undefined, fallback = 0): number 
   return value > 0 ? value : 0;
 }
 
-export function createChatViewportAnchorState(
-  options?: ChatViewportAnchorOptions,
-): ChatViewportAnchorState {
-  return {
-    activeTurnId: null,
-    sendEpoch: 0,
-    viewportHeight: sanitizeNonNegativePx(options?.viewportHeight, 0),
-    activeTurnHeight: 0,
-    userScrolledAway: false,
-    frozenSpacerHeight: null,
-    topBreathingPx: sanitizeNonNegativePx(options?.topBreathingPx, GOLDEN_TOP_BREATHING_PX),
-    baseBottomInsetPx: sanitizeNonNegativePx(options?.baseBottomInsetPx, 0),
-  };
-}
-
-/**
- * Engages (or retargets) the golden reading anchor for a newly sent user turn.
- * Immediately clears `userScrolledAway` and `frozenSpacerHeight` and bumps `sendEpoch` so
- * rapid consecutive sends cleanly transition focus to the latest prompt.
- */
-export function activateViewportAnchorForTurn(
-  state: ChatViewportAnchorState,
-  turnId: string,
-  initialTurnHeight?: number,
-): ChatViewportAnchorState {
-  const cleanId = typeof turnId === "string" ? turnId.trim() : "";
-  if (!cleanId) return state;
-  return {
-    ...state,
-    activeTurnId: cleanId,
-    sendEpoch: state.sendEpoch + 1,
-    activeTurnHeight: sanitizeNonNegativePx(initialTurnHeight, 0),
-    userScrolledAway: false,
-    frozenSpacerHeight: null,
-  };
-}
-
-/**
- * Updates measured viewport height (and optional fixed bottom inset) from real `onLayout` metrics.
- * Preserves reference identity when deltas fall within `VIEWPORT_HEIGHT_EPSILON_PX`.
- */
-export function updateViewportHeight(
-  state: ChatViewportAnchorState,
+function computeShowJumpToLatest(
+  offsetY: number,
+  contentHeight: number,
   viewportHeight: number,
-  baseBottomInsetPx?: number,
-): ChatViewportAnchorState {
-  const nextHeight = sanitizeNonNegativePx(viewportHeight, state.viewportHeight);
-  const nextInset =
-    baseBottomInsetPx === undefined
-      ? state.baseBottomInsetPx
-      : sanitizeNonNegativePx(baseBottomInsetPx, state.baseBottomInsetPx);
-  if (
-    Math.abs(nextHeight - state.viewportHeight) < VIEWPORT_HEIGHT_EPSILON_PX &&
-    Math.abs(nextInset - state.baseBottomInsetPx) < VIEWPORT_HEIGHT_EPSILON_PX
-  ) {
-    return state;
-  }
-  return {
-    ...state,
-    viewportHeight: nextHeight,
-    baseBottomInsetPx: nextInset,
-  };
-}
-
-/**
- * Updates the measured visual height of the active turn (user bubble + thinking/reply/tool items).
- * Preserves reference identity when deltas fall within `VIEWPORT_HEIGHT_EPSILON_PX`.
- */
-export function updateActiveTurnHeight(
-  state: ChatViewportAnchorState,
-  activeTurnHeight: number,
-): ChatViewportAnchorState {
-  const nextHeight = sanitizeNonNegativePx(activeTurnHeight, 0);
-  if (Math.abs(nextHeight - state.activeTurnHeight) < VIEWPORT_HEIGHT_EPSILON_PX) {
-    return state;
-  }
-  return {
-    ...state,
-    activeTurnHeight: nextHeight,
-  };
-}
-
-/**
- * Immediately relinquishes golden viewport anchor auto-pin ownership when the user manually
- * drags the message list while freezing `bottomSpacerHeight` at its current height so the
- * inverted list experiences 0px jump underneath the user's finger.
- * Subsequent streaming growth or viewport resizes will never pull scroll back.
- */
-export function markUserScrolledAway(
-  state: ChatViewportAnchorState,
-): ChatViewportAnchorState {
-  if (state.userScrolledAway || state.activeTurnId === null) {
-    return state;
-  }
-  const frozenSpacerHeight = computeViewportAnchorMetrics(state).bottomSpacerHeight;
-  return {
-    ...state,
-    userScrolledAway: true,
-    frozenSpacerHeight,
-  };
-}
-
-/**
- * Resets any active turn anchor (e.g., on thread clear, server switch, or rolled-back failed send)
- * while retaining the measured viewport dimensions.
- */
-export function clearViewportAnchor(
-  state: ChatViewportAnchorState,
-): ChatViewportAnchorState {
-  if (
-    state.activeTurnId === null &&
-    state.activeTurnHeight === 0 &&
-    !state.userScrolledAway &&
-    state.frozenSpacerHeight === null
-  ) {
-    return state;
-  }
-  return {
-    ...state,
-    activeTurnId: null,
-    activeTurnHeight: 0,
-    userScrolledAway: false,
-    frozenSpacerHeight: null,
-  };
-}
-
-/**
- * Computes deterministic golden reading viewport geometry from current measured state.
- */
-export function computeViewportAnchorMetrics(
-  state: ChatViewportAnchorState,
-): ChatViewportAnchorMetrics {
-  const hasActiveIntent = state.activeTurnId !== null && !state.userScrolledAway;
-  const shouldPinToAnchor = hasActiveIntent && state.viewportHeight > 0;
-  const activeAnchorActive = shouldPinToAnchor && state.activeTurnHeight > 0;
-
-  const availableReadingHeight = Math.max(
-    0,
-    state.viewportHeight - state.topBreathingPx - state.baseBottomInsetPx,
-  );
-  const rawSpacer = availableReadingHeight - state.activeTurnHeight;
-  const bottomSpacerHeight = activeAnchorActive
-    ? Math.max(0, rawSpacer)
-    : state.userScrolledAway && state.frozenSpacerHeight !== null
-      ? state.frozenSpacerHeight
-      : 0;
-  const turnOverflowsViewport = activeAnchorActive && state.activeTurnHeight > availableReadingHeight;
-  const projectedUserBubbleTopY =
-    activeAnchorActive &&
-    !turnOverflowsViewport &&
-    state.viewportHeight >= state.topBreathingPx + state.baseBottomInsetPx
-      ? state.topBreathingPx
-      : state.viewportHeight - state.baseBottomInsetPx - bottomSpacerHeight - state.activeTurnHeight;
-
-  return {
-    activeAnchorActive,
-    bottomSpacerHeight,
-    shouldPinToAnchor,
-    projectedUserBubbleTopY,
-    turnOverflowsViewport,
-  };
-}
-
-/**
- * Stores a measured row height in a bounded rolling map.
- * Returns true if the stored height changed by at least `VIEWPORT_HEIGHT_EPSILON_PX`.
- */
-export function recordBoundedItemHeight(
-  heightsByKey: Map<string, number>,
-  itemKey: string,
-  height: number,
 ): boolean {
-  if (!itemKey || typeof height !== "number" || !Number.isFinite(height) || height <= 0) {
-    return false;
-  }
-  const prev = heightsByKey.get(itemKey);
-  if (prev !== undefined && Math.abs(prev - height) < VIEWPORT_HEIGHT_EPSILON_PX) {
-    return false;
-  }
-  if (prev !== undefined) {
-    heightsByKey.delete(itemKey);
-  }
-  heightsByKey.set(itemKey, height);
-  while (heightsByKey.size > MAX_TRACKED_TURN_HEIGHT_ENTRIES) {
-    const oldest = heightsByKey.keys().next().value;
-    if (oldest === undefined) break;
-    heightsByKey.delete(oldest);
+  if (offsetY < MOBILE_CHAT_JUMP_LATEST_SHOW_OFFSET_PX) return false;
+  if (contentHeight > 0 && viewportHeight > 0) {
+    return contentHeight > viewportHeight + MOBILE_CHAT_SCROLL_OVERFLOW_EPSILON_PX;
   }
   return true;
 }
 
 /**
- * Resolves all keys belonging to the active turn from a chronological (oldest -> newest) list.
- * Returns null if `activeTurnId` is absent (e.g., cleared or rolled back).
+ * Creates the initial natural bottom-anchored scroll flow state (pinned at newest bottom,
+ * zero floating jump button, zero dynamic spacer).
  */
-export function resolveChronologicalActiveTurnKeys(
-  orderedKeys: readonly string[],
-  activeTurnId: string | null,
-): string[] | null {
-  if (!activeTurnId || orderedKeys.length === 0) return null;
-  for (let i = orderedKeys.length - 1; i >= 0; i -= 1) {
-    if (orderedKeys[i] === activeTurnId) {
-      return orderedKeys.slice(i);
-    }
-  }
-  return null;
+export function createChatScrollFlowState(): MobileChatScrollFlowState {
+  return {
+    stickToBottom: true,
+    dragging: false,
+    scrollOffsetY: 0,
+    contentHeight: 0,
+    viewportHeight: 0,
+    showJumpToLatest: false,
+  };
 }
 
 /**
- * Resolves all keys belonging to the active turn from an inverted (newest -> oldest) list.
- * Returns null if `activeTurnId` is absent.
+ * Immediately yields auto-follow ownership the instant the user starts dragging the list
+ * so streaming replies never pull scroll position away from the user's finger.
  */
-export function resolveInvertedActiveTurnKeys(
-  invertedKeys: readonly string[],
-  activeTurnId: string | null,
-): string[] | null {
-  if (!activeTurnId || invertedKeys.length === 0) return null;
-  for (let i = 0; i < invertedKeys.length; i += 1) {
-    if (invertedKeys[i] === activeTurnId) {
-      return invertedKeys.slice(0, i + 1);
-    }
-  }
-  return null;
+export function reduceChatScrollBeginDrag(
+  state: MobileChatScrollFlowState,
+): MobileChatScrollFlowState {
+  if (!state.stickToBottom && state.dragging) return state;
+  return {
+    ...state,
+    stickToBottom: false,
+    dragging: true,
+  };
 }
 
 /**
- * Finds the canonical server event ID mapped to an optimistic pending send ID in `sends.echoes`.
+ * Updates scroll offset and viewport/content dimensions from real scroll or layout events.
+ * Re-engages `stickToBottom` only when the user scrolls back within the bottom threshold.
  */
-export function findEchoedCanonicalIdForPendingSend(
-  echoes: ReadonlyMap<string, { readonly id: string }> | undefined,
-  pendingId: string | null,
-): string | null {
-  if (!echoes || !pendingId) return null;
-  for (const [canonicalId, pending] of echoes) {
-    if (pending.id === pendingId) return canonicalId;
+export function reduceChatScrollMetrics(
+  state: MobileChatScrollFlowState,
+  input: ChatScrollMetricsInput,
+): MobileChatScrollFlowState {
+  const offsetY = sanitizeNonNegativePx(input.offsetY, state.scrollOffsetY);
+  const contentHeight =
+    input.contentHeight === undefined
+      ? state.contentHeight
+      : sanitizeNonNegativePx(input.contentHeight, state.contentHeight);
+  const viewportHeight =
+    input.viewportHeight === undefined
+      ? state.viewportHeight
+      : sanitizeNonNegativePx(input.viewportHeight, state.viewportHeight);
+
+  const atBottom = offsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+  const stickToBottom = state.dragging ? atBottom : atBottom ? true : state.stickToBottom;
+  const showJumpToLatest = !atBottom && computeShowJumpToLatest(offsetY, contentHeight, viewportHeight);
+
+  if (
+    state.scrollOffsetY === offsetY &&
+    state.contentHeight === contentHeight &&
+    state.viewportHeight === viewportHeight &&
+    state.stickToBottom === stickToBottom &&
+    state.showJumpToLatest === showJumpToLatest
+  ) {
+    return state;
   }
-  return null;
+  return {
+    ...state,
+    scrollOffsetY: offsetY,
+    contentHeight,
+    viewportHeight,
+    stickToBottom,
+    showJumpToLatest,
+  };
 }
 
 /**
- * Deterministically resolves the anchored user row index in an inverted Agent chat list across
- * optimistic `pending` -> echoed `user` -> post-drop canonical `user` transitions without magic
- * time windows:
- *   1. Exact `row.id === activeTurnId` (covers `pending` and echo-aliased `user` rows).
- *   2. Exact canonical ID match (`echoedCanonicalId` or previously captured `resolvedCanonicalId`).
- *   3. First post-baseline canonical `user` row whose identity (`eventId ?? id`) was NOT present
- *      in `baselineUserIds` when the send was initiated.
+ * Marks momentum scroll active (fling continues user scroll ownership until momentum stops).
  */
-export function resolveInvertedTurnAnchorRow(
-  input: ResolveInvertedTurnAnchorInput,
-): ResolveInvertedTurnAnchorResult {
-  const {
-    rows,
-    startIndex = 0,
-    activeTurnId,
-    resolvedCanonicalId,
-    echoedCanonicalId,
-    baselineUserIds,
-  } = input;
-  const knownCanonical = echoedCanonicalId ?? resolvedCanonicalId ?? null;
-  if (!activeTurnId || rows.length === 0) {
-    return { index: -1, canonicalId: knownCanonical };
-  }
-
-  const from = Math.max(0, startIndex);
-
-  // 1. Direct match by activeTurnId (`pending` row or echo-aliased `user` row).
-  for (let i = from; i < rows.length; i += 1) {
-    const row = rows[i]!;
-    if (row.id === activeTurnId) {
-      const canonical =
-        row.type === "user" ? (row.eventId ?? row.id) : knownCanonical;
-      return { index: i, canonicalId: canonical };
-    }
-  }
-
-  // 2. Match by resolved or echoed canonical event ID after PendingSend is dropped/replaced.
-  if (knownCanonical) {
-    for (let i = from; i < rows.length; i += 1) {
-      const row = rows[i]!;
-      if (row.type === "user" && (row.id === knownCanonical || row.eventId === knownCanonical)) {
-        return { index: i, canonicalId: row.eventId ?? row.id };
-      }
-    }
-  }
-
-  // 3. Deterministic baseline watermark handoff: first canonical `user` row strictly newer than baseline.
-  if (baselineUserIds) {
-    for (let i = from; i < rows.length; i += 1) {
-      const row = rows[i]!;
-      if (row.type !== "user") continue;
-      const canonical = row.eventId ?? row.id;
-      if (!baselineUserIds.has(canonical)) {
-        return { index: i, canonicalId: canonical };
-      }
-    }
-  }
-
-  return { index: -1, canonicalId: knownCanonical };
+export function reduceChatMomentumBegin(
+  state: MobileChatScrollFlowState,
+): MobileChatScrollFlowState {
+  if (state.dragging) return state;
+  return {
+    ...state,
+    dragging: true,
+  };
 }
 
 /**
- * Computes the total measured visual height of an active turn from per-item `onLayout` heights,
- * inter-item separators, and an optional standalone trailing thinking/status indicator.
- *
- * When a standalone thinking indicator hands off to a newly mounted active-turn bubble whose
- * `onLayout` has not yet arrived, `pendingTransitionFloorHeight` preserves the prior indicator
- * height as a transition floor so `bottomSpacerHeight` never rebounds upward on that frame.
+ * Finalizes a user drag or momentum fling, releasing `dragging` while preserving
+ * `stickToBottom = (scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX)`.
  */
-export function computeMeasuredTurnHeight(input: ComputeMeasuredTurnHeightInput): number {
-  const {
-    activeTurnKeys,
-    heightsByKey,
-    rowGapPx,
-    trailingIndicatorHeight = 0,
-    pendingTransitionFloorHeight = 0,
-  } = input;
-  if (!activeTurnKeys || activeTurnKeys.length === 0) return 0;
-
-  let measuredSum = 0;
-  let measuredCount = 0;
-  for (let i = 0; i < activeTurnKeys.length; i += 1) {
-    const h = heightsByKey.get(activeTurnKeys[i]!);
-    if (typeof h === "number" && Number.isFinite(h) && h > 0) {
-      measuredSum += h;
-      measuredCount += 1;
-    }
+export function reduceChatScrollEndDrag(
+  state: MobileChatScrollFlowState,
+  input?: ChatScrollMetricsInput,
+): MobileChatScrollFlowState {
+  const updated = input ? reduceChatScrollMetrics(state, input) : state;
+  const atBottom = updated.scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+  const showJumpToLatest =
+    !atBottom &&
+    computeShowJumpToLatest(updated.scrollOffsetY, updated.contentHeight, updated.viewportHeight);
+  if (
+    !updated.dragging &&
+    updated.stickToBottom === atBottom &&
+    updated.showJumpToLatest === showJumpToLatest
+  ) {
+    return updated;
   }
-  if (measuredCount === 0) return 0;
-
-  const safeGap = sanitizeNonNegativePx(rowGapPx, 0);
-  const safeIndicator = sanitizeNonNegativePx(trailingIndicatorHeight, 0);
-  const hasUnmeasuredTurnItem = measuredCount < activeTurnKeys.length;
-  const transitionFloor =
-    safeIndicator === 0 && hasUnmeasuredTurnItem
-      ? sanitizeNonNegativePx(pendingTransitionFloorHeight, 0)
-      : 0;
-  const separatorTotal = Math.max(0, measuredCount - 1) * safeGap;
-  return measuredSum + separatorTotal + Math.max(safeIndicator, transitionFloor);
+  return {
+    ...updated,
+    dragging: false,
+    stickToBottom: atBottom,
+    showJumpToLatest,
+  };
 }
 
 /**
- * Builds the minimal scroll drag-release prop object for React Native scrollable lists so
- * any manual user drag immediately releases golden viewport anchoring without touching
- * parent scroll-tracking state.
+ * Determines whether sending a new message should gently scroll to the newest bottom edge:
+ * - Already at bottom (`stickToBottom && scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX`):
+ *   returns `shouldScrollToBottom: false` so the inverted list reveals the new turn with 0 jump.
+ * - Scrolled away reading older history:
+ *   returns `shouldScrollToBottom: true, animated: true` to glide smoothly back to offset 0.
  */
-export function createViewportDragReleaseProps(
-  onReleaseAnchor: () => void,
-): ViewportDragReleaseProps {
-  return { onScrollBeginDrag: onReleaseAnchor };
+export function resolveSendScrollAction(
+  state: MobileChatScrollFlowState,
+): ChatSendScrollAction {
+  const alreadyAtBottom =
+    state.stickToBottom && state.scrollOffsetY <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+  const nextState: MobileChatScrollFlowState = {
+    ...state,
+    stickToBottom: true,
+    dragging: false,
+    scrollOffsetY: alreadyAtBottom ? state.scrollOffsetY : 0,
+    showJumpToLatest: false,
+  };
+  return {
+    nextState,
+    shouldScrollToBottom: !alreadyAtBottom,
+    animated: !alreadyAtBottom,
+  };
+}
+
+/**
+ * Resolves tapping the floating 「到最新」 capsule button: re-engages bottom auto-follow
+ * and smoothly returns to inverted offset 0 (`animated: true`).
+ */
+export function resolveJumpToLatestAction(
+  state: MobileChatScrollFlowState,
+): ChatJumpToLatestAction {
+  return {
+    nextState: {
+      ...state,
+      stickToBottom: true,
+      dragging: false,
+      scrollOffsetY: 0,
+      showJumpToLatest: false,
+    },
+    offset: 0,
+    animated: true,
+  };
+}
+
+/**
+ * Returns true ONLY when content grew while the user is stuck to bottom (`stickToBottom`),
+ * NOT dragging, and slightly displaced from inverted offset 0 (`scrollOffsetY > 0`).
+ * At offset 0, inverted lists naturally grow upward without any programmatic scroll call.
+ */
+export function shouldAutoFollowOnContentGrowth(state: MobileChatScrollFlowState): boolean {
+  return state.stickToBottom && !state.dragging && state.scrollOffsetY > 0;
+}
+
+/**
+ * Builds the React Native scroll-drag listener prop bundle so inverted lists yield scroll
+ * ownership on finger touch without touching parent animation/avatar state.
+ */
+export function createChatScrollDragProps<TScrollEvent = unknown>(
+  handlers: ChatScrollDragHandlers<TScrollEvent>,
+): ChatScrollDragProps<TScrollEvent> {
+  return {
+    onScrollBeginDrag: handlers.onBeginDrag,
+    ...(handlers.onEndDrag ? { onScrollEndDrag: handlers.onEndDrag } : {}),
+    ...(handlers.onMomentumBegin ? { onMomentumScrollBegin: handlers.onMomentumBegin } : {}),
+    ...(handlers.onMomentumEnd ? { onMomentumScrollEnd: handlers.onMomentumEnd } : {}),
+  };
 }
