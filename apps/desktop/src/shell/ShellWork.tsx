@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Lock, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -39,7 +39,7 @@ import {
 import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
 import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
-import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
+import { FileTree, FileViewer, WebPane, dirtyFilePanesStore, matchesDeletedFilePath, setDirtyFilePaneState, type DirtyFilePaneEntry, type FileViewerHeadState } from "../views/WorkbenchView";
 import { assistantActionError, assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,
@@ -304,8 +304,8 @@ export function closeDeletedFileTabsInShell(
 }
 
 type CloseConfirmState =
-  | { kind: "tabs"; tabs: ShellTab[]; busyAgents: Agent[] }
-  | { kind: "pane"; tabId: string; paneId: string; busyAgent: Agent }
+  | { kind: "tabs"; tabs: ShellTab[]; busyAgents: Agent[]; dirtyFiles?: DirtyFilePaneEntry[] }
+  | { kind: "pane"; tabId: string; paneId: string; busyAgent?: Agent; dirtyFile?: DirtyFilePaneEntry }
   | null;
 
 const closeConfirmStore = createStore<CloseConfirmState>(null);
@@ -451,8 +451,15 @@ export function requestCloseShellTabs(tabs: ShellTab[]): void {
   const closingIds = new Set(tabs.map((t) => t.id));
   const busyAgents: Agent[] = [];
   const seenBusy = new Set<string>();
+  const dirtyFiles: DirtyFilePaneEntry[] = [];
+  const dirtyMap = dirtyFilePanesStore.get();
   for (const tab of tabs) {
     for (const leaf of tabLeaves(tab)) {
+      if (leaf.content.kind === "file") {
+        const dirtyEntry = dirtyMap[leaf.id];
+        if (dirtyEntry) dirtyFiles.push(dirtyEntry);
+        continue;
+      }
       if (leaf.content.kind !== "agent") continue;
       if (countAgentPanesOutside({ tabIds: closingIds }, leaf.content.agentKey) > 0) continue;
       const agent = findAgent(leaf.content.agentKey);
@@ -462,8 +469,8 @@ export function requestCloseShellTabs(tabs: ShellTab[]): void {
       }
     }
   }
-  if (busyAgents.length > 0) {
-    closeConfirmStore.set({ kind: "tabs", tabs, busyAgents });
+  if (busyAgents.length > 0 || dirtyFiles.length > 0) {
+    closeConfirmStore.set({ kind: "tabs", tabs, busyAgents, dirtyFiles });
     return;
   }
   executeCloseTabs(tabs, "killLive");
@@ -485,6 +492,13 @@ export function requestClosePane(tabId: string, paneId: string): void {
   }
   const leaf = leaves.find((l) => l.id === paneId);
   if (!leaf) return;
+  if (leaf.content.kind === "file") {
+    const dirtyEntry = dirtyFilePanesStore.get()[leaf.id];
+    if (dirtyEntry) {
+      closeConfirmStore.set({ kind: "pane", tabId, paneId, dirtyFile: dirtyEntry });
+      return;
+    }
+  }
   if (leaf.content.kind === "agent" && countAgentPanesOutside({ tabId, paneId }, leaf.content.agentKey) === 0) {
     const agent = findAgent(leaf.content.agentKey);
     if (isLiveTerminalAgent(agent) && isBusyAgent(agent)) {
@@ -501,17 +515,37 @@ function clipModalTitleName(name: string, max = 48): string {
 
 function TabCloseConfirmModal() {
   const confirm = closeConfirmStore.use((s) => s);
+  const [savingAndClosing, setSavingAndClosing] = useState(false);
   if (!confirm) return null;
+  const dirtyList =
+    confirm.kind === "pane"
+      ? confirm.dirtyFile
+        ? [confirm.dirtyFile]
+        : []
+      : (confirm.dirtyFiles ?? []);
+  const busyCount =
+    confirm.kind === "pane" ? (confirm.busyAgent ? 1 : 0) : confirm.busyAgents.length;
+  const isDirtyOnly = busyCount === 0 && dirtyList.length > 0;
+  const singleDirty = dirtyList.length === 1 ? dirtyList[0]! : null;
+
   const singleBusy =
     confirm.kind === "pane"
-      ? confirm.busyAgent
+      ? (confirm.busyAgent ?? null)
       : confirm.tabs.length === 1 && confirm.busyAgents.length === 1
         ? confirm.busyAgents[0]
         : null;
   const isPane = confirm.kind === "pane";
   let title: string;
   let subtitle: string;
-  if (singleBusy) {
+  if (isDirtyOnly) {
+    if (singleDirty) {
+      title = `文件「${clipModalTitleName(singleDirty.title)}」有未保存的修改`;
+      subtitle = `关闭该${isPane ? "分屏" : "标签"}前，你可以先保存改动，或直接放弃未保存的修改。`;
+    } else {
+      title = `关闭 ${confirm.kind === "tabs" ? confirm.tabs.length : 1} 个标签（含 ${dirtyList.length} 个未保存文件）？`;
+      subtitle = "这些文件包含尚未保存的改动，直接关闭将丢失未保存的内容。";
+    }
+  } else if (singleBusy) {
     title = `关闭正在运行的${isPane ? "分屏" : "标签"}「${clipModalTitleName(agentTitle(singleBusy))}」？`;
     subtitle =
       singleBusy.status === "blocked"
@@ -519,52 +553,108 @@ function TabCloseConfirmModal() {
         : `该 Agent 正在运行中。你可以仅收起${isPane ? "分屏" : "标签"}让它在后台继续，或直接关闭并结束终端进程。`;
   } else if (confirm.kind === "tabs" && confirm.busyAgents.length === 1) {
     title = `关闭正在运行的标签「${clipModalTitleName(agentTitle(confirm.busyAgents[0]!), 32)}」及其他 ${confirm.tabs.length - 1} 个标签？`;
-    subtitle = "其中有 1 个 Agent 正在运行或等待回复：选择「仅收起标签」会保留进程在后台继续，选择「关闭并结束」将终止终端进程。";
+    subtitle =
+      dirtyList.length > 0
+        ? `其中有 1 个 Agent 正在运行或等待回复，且包含 ${dirtyList.length} 个未保存文件。`
+        : "其中有 1 个 Agent 正在运行或等待回复：选择「仅收起标签」会保留进程在后台继续，选择「关闭并结束」将终止终端进程。";
   } else {
     const count = confirm.kind === "tabs" ? confirm.tabs.length : 1;
-    const busyCount = confirm.kind === "tabs" ? confirm.busyAgents.length : 1;
     title = `关闭 ${count} 个标签（含 ${busyCount} 个运行中）？`;
-    subtitle = `其中 ${busyCount} 个 Agent 正在运行或等待回复：选择「仅收起标签」会保留进程在后台继续，选择「关闭并结束」将终止终端进程。`;
+    subtitle =
+      dirtyList.length > 0
+        ? `其中 ${busyCount} 个 Agent 正在运行或等待回复，且包含 ${dirtyList.length} 个未保存文件。`
+        : `其中 ${busyCount} 个 Agent 正在运行或等待回复：选择「仅收起标签」会保留进程在后台继续，选择「关闭并结束」将终止终端进程。`;
   }
 
   return (
     <PocketModal
       open
       onOpenChange={(open) => {
-        if (!open) closeConfirmStore.set(null);
+        if (!open && !savingAndClosing) closeConfirmStore.set(null);
       }}
       title={title}
       subtitle={subtitle}
       width={460}
     >
       <div className="row wrap" style={{ justifyContent: "flex-end", gap: 8 }}>
-        <PocketButton variant="ghost" onClick={() => closeConfirmStore.set(null)}>
+        <PocketButton variant="ghost" disabled={savingAndClosing} onClick={() => closeConfirmStore.set(null)}>
           取消
         </PocketButton>
-        <PocketButton
-          variant="soft"
-          onClick={() => {
-            const pending = closeConfirmStore.get();
-            closeConfirmStore.set(null);
-            if (!pending) return;
-            if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "hideOnly");
-            else executeCloseTabs(pending.tabs, "hideOnly");
-          }}
-        >
-          {isPane ? "仅收起分屏" : "仅收起标签"}
-        </PocketButton>
-        <PocketButton
-          variant="danger"
-          onClick={() => {
-            const pending = closeConfirmStore.get();
-            closeConfirmStore.set(null);
-            if (!pending) return;
-            if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "killLive");
-            else executeCloseTabs(pending.tabs, "killLive");
-          }}
-        >
-          关闭并结束
-        </PocketButton>
+        {isDirtyOnly ? (
+          <>
+            <PocketButton
+              variant="danger"
+              disabled={savingAndClosing}
+              onClick={() => {
+                const pending = closeConfirmStore.get();
+                closeConfirmStore.set(null);
+                if (!pending) return;
+                if (pending.kind === "pane") {
+                  setDirtyFilePaneState(pending.paneId, null);
+                  executeClosePane(pending.tabId, pending.paneId, "killLive");
+                } else {
+                  for (const entry of pending.dirtyFiles ?? []) setDirtyFilePaneState(entry.paneId, null);
+                  executeCloseTabs(pending.tabs, "killLive");
+                }
+              }}
+            >
+              放弃并关闭
+            </PocketButton>
+            {singleDirty?.saveEdit ? (
+              <PocketButton
+                variant="primary"
+                disabled={savingAndClosing}
+                onClick={async () => {
+                  const pending = closeConfirmStore.get();
+                  if (!pending) return;
+                  setSavingAndClosing(true);
+                  try {
+                    const ok = await singleDirty.saveEdit?.();
+                    if (ok !== false) {
+                      closeConfirmStore.set(null);
+                      setDirtyFilePaneState(singleDirty.paneId, null);
+                      if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "killLive");
+                      else executeCloseTabs(pending.tabs, "killLive");
+                    } else {
+                      closeConfirmStore.set(null);
+                    }
+                  } finally {
+                    setSavingAndClosing(false);
+                  }
+                }}
+              >
+                {savingAndClosing ? "保存中…" : "保存并关闭"}
+              </PocketButton>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <PocketButton
+              variant="soft"
+              onClick={() => {
+                const pending = closeConfirmStore.get();
+                closeConfirmStore.set(null);
+                if (!pending) return;
+                if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "hideOnly");
+                else executeCloseTabs(pending.tabs, "hideOnly");
+              }}
+            >
+              {isPane ? "仅收起分屏" : "仅收起标签"}
+            </PocketButton>
+            <PocketButton
+              variant="danger"
+              onClick={() => {
+                const pending = closeConfirmStore.get();
+                closeConfirmStore.set(null);
+                if (!pending) return;
+                if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "killLive");
+                else executeCloseTabs(pending.tabs, "killLive");
+              }}
+            >
+              关闭并结束
+            </PocketButton>
+          </>
+        )}
       </div>
     </PocketModal>
   );
@@ -670,6 +760,7 @@ const TabChip = memo(function TabChip({
   );
   const isGlobalAiBrowser =
     (primaryContent.kind === "ai-browser" || primaryContent.kind === "web") && Boolean(primaryContent.globalPinned);
+  const hasDirtyFile = dirtyFilePanesStore.use((m) => leaves.some((l) => Boolean(m[l.id])));
   const title = contentTitle(primaryContent, agent, waitingInitialSync);
   const primaryProgram = leadContent.kind === "agent"
     ? (agent ? (agent.isShell ? "Terminal" : resolveVendor(agent.harness, false).label) : waitingInitialSync ? "正在连接…" : "已结束的 Agent")
@@ -786,6 +877,9 @@ const TabChip = memo(function TabChip({
       {group === "working" || aiWorking ? <StatusIndicatorGlyph kind="working" size="sm" label="运行中" /> : null}
       {group === "blocked" || aiHandoff ? <StatusIndicatorGlyph kind="blocked" compact size="sm" label="需要你" /> : null}
       {group === "done" ? <StatusIndicatorGlyph kind="done" size="sm" label="已完成" /> : null}
+      {hasDirtyFile ? (
+        <span className="v3-tab-dirty-dot" data-testid="tab-dirty-dot" title="包含未保存的修改" aria-label="未保存" />
+      ) : null}
       {isGlobalAiBrowser ? (
         <span className="bhub-tab-pin" title="全局固定（所有空间可见）">
           <Pin size={10} />
@@ -2493,14 +2587,16 @@ const PaneHead = memo(function PaneHead({
             >
               {fileHead.previewLabel || "预览"}
             </button>
-            <button
-              type="button"
-              className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && !fileHead.preview ? " on" : ""}`}
-              aria-pressed={!fileHead.editing && !fileHead.preview}
-              onClick={() => fileHead.setPreview(false)}
-            >
-              源码
-            </button>
+            {!fileHead.canEdit || !fileHead.startEdit ? (
+              <button
+                type="button"
+                className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && !fileHead.preview ? " on" : ""}`}
+                aria-pressed={!fileHead.editing && !fileHead.preview}
+                onClick={() => fileHead.setPreview(false)}
+              >
+                源码
+              </button>
+            ) : null}
             {fileHead.canEdit && fileHead.startEdit ? (
               <button
                 type="button"
@@ -2523,6 +2619,19 @@ const PaneHead = memo(function PaneHead({
           >
             <Pencil size={12} />
             <span>编辑</span>
+          </button>
+        ) : null}
+        {content.kind === "file" && fileHead?.readOnlyReason ? (
+          <button
+            type="button"
+            className="file-head-readonly-pill"
+            data-testid="file-readonly-badge"
+            title={`只读：${fileHead.readOnlyReason}`}
+            aria-label={`只读：${fileHead.readOnlyReason}`}
+            onClick={() => toast(`只读：${fileHead.readOnlyReason}`)}
+          >
+            <Lock size={11} aria-hidden="true" />
+            <span>只读</span>
           </button>
         ) : null}
         {content.kind === "file" && fileHead?.editing ? (
@@ -3127,6 +3236,23 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     };
   }, [inInlineSubView, subHead?.trail.length]);
   const [fileHead, setFileHead] = useState<FileViewerHeadState | null>(null);
+  const fileTitle = content.kind === "file" ? content.title : "";
+  const filePath = content.kind === "file" ? content.path : "";
+  const isFilePane = content.kind === "file";
+  useEffect(() => {
+    if (!isFilePane || !fileHead?.dirty) {
+      setDirtyFilePaneState(leaf.id, null);
+      return;
+    }
+    setDirtyFilePaneState(leaf.id, {
+      title: fileTitle || filePath,
+      path: filePath,
+      saveEdit: fileHead.saveEdit,
+    });
+  }, [fileHead?.dirty, fileHead?.saveEdit, filePath, fileTitle, isFilePane, leaf.id]);
+  useEffect(() => () => {
+    setDirtyFilePaneState(leaf.id, null);
+  }, [leaf.id]);
   const [dropZone, setDropZone] = useState<SplitDropZone | null>(null);
   const [expandedPortalModal, setExpandedPortalModal] = useState<{ hostId: string; portalId: string | null; agent?: Agent } | null>(null);
   const slotSelectionCleanupRef = useRef<(() => void) | null>(null);
@@ -4270,14 +4396,20 @@ export const ShellMain = memo(function ShellMain({
     () => new Set(tabs.filter((t) => !agentTabIds.has(t.id)).map((t) => t.id)),
     [agentTabIds, tabs],
   );
+  const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const retainableNonAgentTabIds = useMemo(
     () =>
       new Set(
         tabs
-          .filter((t) => !agentTabIds.has(t.id) && isBackgroundRetainableNonAgentTab(t))
+          .filter(
+            (t) =>
+              !agentTabIds.has(t.id) &&
+              (isBackgroundRetainableNonAgentTab(t) ||
+                tabLeaves(t).some((l) => Boolean(dirtyFilePanes[l.id]))),
+          )
           .map((t) => t.id),
       ),
-    [agentTabIds, tabs],
+    [agentTabIds, dirtyFilePanes, tabs],
   );
   const keptAgentIds = useMemo(() => {
     const pruned = keptAgentIdsRef.current.filter((id) => agentTabIds.has(id));

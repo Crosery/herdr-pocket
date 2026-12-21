@@ -10,14 +10,18 @@ import {
   FolderSearch,
   Globe,
   Hand,
+  Lock,
   Maximize2,
   Monitor,
   MousePointer,
   OctagonX,
+  Pencil,
   Play,
   RefreshCw,
+  Save,
   Smartphone,
   Trash2,
+  X,
 } from "lucide-react";
 import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
@@ -38,7 +42,8 @@ import {
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
-import { FileViewer } from "../views/WorkbenchView";
+import { detectPlatform } from "../lib/bridge";
+import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
@@ -89,6 +94,8 @@ export function PortalTabPane({
   const [retrying, setRetrying] = useState(false);
   const [cuBusy, setCuBusy] = useState(false);
   const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
+  const [fileHead, setFileHead] = useState<FileViewerHeadState | null>(null);
+  const platform = detectPlatform();
 
   useEffect(() => subscribeAgentPortalUpdates(hostId, agentKey), [agentKey, hostId]);
 
@@ -140,6 +147,10 @@ export function PortalTabPane({
   useEffect(() => {
     setControlMode(controlPolicy.defaultControlMode);
   }, [active?.id, controlPolicy.defaultControlMode]);
+
+  useEffect(() => {
+    setFileHead(null);
+  }, [active?.hostId, active?.id, active?.targetPath]);
 
   useEffect(() => {
     if (!active || (!active.canInteract && !active.egoSpace?.pagePreview)) return;
@@ -438,11 +449,112 @@ export function PortalTabPane({
         </div>
       ) : active ? (
         <div className="portal-tab-stage-wrap">
+          <div className="portal-file-head" data-testid="portal-file-head">
+            <span className="mono truncate grow" title={active.targetPath || active.title}>
+              {active.targetPath || active.title}
+            </span>
+            <div className="portal-file-head-actions">
+              {fileHead?.editing && fileHead.dirty ? (
+                <span className="file-head-dirty-pill" data-testid="portal-file-dirty-pill">
+                  <span className="file-head-dirty-dot" aria-hidden="true" />
+                  <span>未保存</span>
+                </span>
+              ) : null}
+              {fileHead && fileHead.size != null ? (
+                <span className="faint num">
+                  {fileHead.size >= 1024 ? `${Math.round(fileHead.size / 1024)} KB` : `${fileHead.size} B`}
+                </span>
+              ) : null}
+              {(fileHead?.canPreview || fileHead?.isMd) ? (
+                <div className="v3-mode-switch" role="group" aria-label="视图">
+                  <button
+                    type="button"
+                    className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && fileHead.preview ? " on" : ""}`}
+                    aria-pressed={!fileHead.editing && fileHead.preview}
+                    onClick={() => fileHead.setPreview(true)}
+                  >
+                    {fileHead.previewLabel || "预览"}
+                  </button>
+                  {!fileHead.canEdit || !fileHead.startEdit ? (
+                    <button
+                      type="button"
+                      className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && !fileHead.preview ? " on" : ""}`}
+                      aria-pressed={!fileHead.editing && !fileHead.preview}
+                      onClick={() => fileHead.setPreview(false)}
+                    >
+                      源码
+                    </button>
+                  ) : null}
+                  {fileHead.canEdit && fileHead.startEdit ? (
+                    <button
+                      type="button"
+                      className={`v3-mode-btn v3-pane-mode-text${fileHead.editing ? " on" : ""}`}
+                      aria-pressed={Boolean(fileHead.editing)}
+                      onClick={() => {
+                        if (!fileHead.editing) fileHead.startEdit?.();
+                      }}
+                    >
+                      编辑
+                    </button>
+                  ) : null}
+                </div>
+              ) : fileHead?.canEdit && !fileHead.editing && fileHead.startEdit ? (
+                <button
+                  type="button"
+                  className="file-head-btn soft"
+                  title="在线编辑该文件"
+                  onClick={() => fileHead.startEdit?.()}
+                >
+                  <Pencil size={12} />
+                  <span>编辑</span>
+                </button>
+              ) : null}
+              {fileHead?.readOnlyReason ? (
+                <button
+                  type="button"
+                  className="file-head-readonly-pill"
+                  data-testid="file-readonly-badge"
+                  title={`只读：${fileHead.readOnlyReason}`}
+                  aria-label={`只读：${fileHead.readOnlyReason}`}
+                  onClick={() => toast(`只读：${fileHead.readOnlyReason}`)}
+                >
+                  <Lock size={11} aria-hidden="true" />
+                  <span>只读</span>
+                </button>
+              ) : null}
+              {fileHead?.editing ? (
+                <>
+                  <button
+                    type="button"
+                    className="file-head-btn"
+                    disabled={Boolean(fileHead.saving)}
+                    title={fileHead.dirty ? "放弃未保存的修改" : "退出编辑模式"}
+                    onClick={() => fileHead.cancelEdit?.()}
+                  >
+                    <X size={12} />
+                    <span>{fileHead.dirty ? "放弃修改" : "退出编辑"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="file-head-btn primary"
+                    data-testid="portal-file-save-btn"
+                    disabled={Boolean(fileHead.saving) || !fileHead.dirty}
+                    title={`保存（${platform === "macos" ? "⌘S" : "Ctrl+S"}）`}
+                    onClick={() => void fileHead.saveEdit?.()}
+                  >
+                    <Save size={12} />
+                    <span>{fileHead.saving ? "保存中…" : "保存"}</span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </div>
           <FileViewer
             key={`${active.hostId}:${active.targetPath || active.title}`}
             tab={{ path: active.targetPath || active.title, title: active.title, absPath: active.targetPath, deviceId: active.hostId }}
             agent={agent}
             embedded
+            onHeadState={setFileHead}
           />
         </div>
       ) : null}

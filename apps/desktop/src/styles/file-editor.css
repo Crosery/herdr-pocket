@@ -106,6 +106,119 @@
   background: var(--warn-text);
 }
 
+.file-head-readonly-pill {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.file-head-readonly-pill:hover {
+  background: var(--surface-3);
+  border-color: var(--line-pink);
+  color: var(--ink);
+}
+
+.file-head-readonly-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.v3-tab-dirty-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn-text);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn-soft) 80%, transparent);
+}
+
+.viewer-editor-single {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.viewer-editor-split {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.viewer-editor-split-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.viewer-editor-split-preview {
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--divider);
+  overflow: auto;
+  background: var(--surface);
+}
+
+@container fileviewer (max-width: 680px) {
+  .viewer-editor-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .viewer-editor-split-preview {
+    border-left: 0;
+    border-top: 1px solid var(--divider);
+  }
+}
+
+.portal-file-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  min-width: 0;
+}
+
+.portal-file-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+
 .file-head-btn {
   height: 24px;
   flex: none;

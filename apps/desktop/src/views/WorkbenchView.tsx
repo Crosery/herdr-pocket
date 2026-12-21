@@ -449,32 +449,186 @@ export function matchesDeletedFilePath(
   return false;
 }
 
+function stripFileUriToPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^file:\/\//i.test(trimmed)) return trimmed;
+  let rest = trimmed.replace(/^file:\/\//i, "");
+  if (/^localhost\//i.test(rest)) {
+    rest = rest.slice("localhost".length);
+  }
+  try {
+    rest = decodeURIComponent(rest);
+  } catch {
+    // Keep original bytes if percent-encoding is malformed.
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(rest)) {
+    return rest.slice(1);
+  }
+  if (rest === "/~" || rest.startsWith("/~/")) {
+    return rest.slice(1);
+  }
+  return rest;
+}
+
+function normalizePosixComparablePath(raw: string): { path: string; isAbs: boolean; isHome: boolean; winDrive: boolean } {
+  const unwrapped = stripFileUriToPath(raw).replace(/\\/g, "/");
+  if (!unwrapped) return { path: "", isAbs: false, isHome: false, winDrive: false };
+
+  const winDriveMatch = /^([A-Za-z]):(\/.*|$)/.exec(unwrapped);
+  const isUnc = unwrapped.startsWith("//") && !unwrapped.startsWith("///");
+  const isHome = unwrapped === "~" || unwrapped.startsWith("~/");
+  const isUnixAbs = !winDriveMatch && !isUnc && unwrapped.startsWith("/");
+  const isAbs = Boolean(winDriveMatch || isUnc || isUnixAbs || isHome);
+
+  let prefix = "";
+  let body = unwrapped;
+  if (winDriveMatch) {
+    prefix = `${winDriveMatch[1]!.toUpperCase()}:`;
+    body = winDriveMatch[2] || "/";
+  } else if (isUnc) {
+    prefix = "//";
+    body = unwrapped.slice(2);
+  } else if (isHome) {
+    prefix = "~";
+    body = unwrapped.slice(1);
+  } else if (isUnixAbs) {
+    prefix = "/";
+    body = unwrapped.slice(1);
+  }
+
+  const rawSegments = body.split("/");
+  const resolved: string[] = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i]!;
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
+        resolved.pop();
+      } else if (!isAbs) {
+        resolved.push("..");
+      }
+      continue;
+    }
+    resolved.push(seg);
+  }
+
+  let joined: string;
+  if (winDriveMatch) {
+    joined = `${prefix}/${resolved.join("/")}`;
+  } else if (isUnc) {
+    joined = `${prefix}${resolved.join("/")}`;
+  } else if (isHome) {
+    joined = resolved.length > 0 ? `~/${resolved.join("/")}` : "~";
+  } else if (isUnixAbs) {
+    joined = `/${resolved.join("/")}`;
+  } else {
+    joined = resolved.join("/");
+  }
+
+  // Canonicalize macOS firmlink/symlink root aliases (/private/var <-> /var, /private/tmp <-> /tmp, /private/etc <-> /etc).
+  if (isUnixAbs && /^\/private\/(?:var|tmp|etc)(?:\/|$)/.test(joined)) {
+    joined = joined.slice("/private".length);
+  }
+
+  return { path: joined, isAbs, isHome, winDrive: Boolean(winDriveMatch) };
+}
+
+function hasGitPathSegment(p: string): boolean {
+  return p
+    .replace(/\\/g, "/")
+    .split("/")
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
 export function resolveWorkspaceWritePath(
   tabPath: string,
   resolvedPath: string | undefined,
   agentCwd?: string,
 ): string | null {
-  const isAbsLike = (p: string) => /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(p);
-  const rawTab = tabPath.replace(/\\/g, "/");
-  if (!isAbsLike(rawTab)) {
-    const candidate = normalizeRelWorkspacePath(resolvedPath && !isAbsLike(resolvedPath) ? resolvedPath : rawTab);
+  const normTab = normalizePosixComparablePath(tabPath);
+  if (!normTab.path) return null;
+
+  if (!normTab.isAbs) {
+    const normResolved = resolvedPath ? normalizePosixComparablePath(resolvedPath) : null;
+    const candidate = normalizeRelWorkspacePath(
+      normResolved && !normResolved.isAbs && normResolved.path ? normResolved.path : normTab.path,
+    );
     if (!candidate || candidate.split("/").includes("..")) return null;
     return candidate;
   }
+
   if (agentCwd) {
-    const cwdNorm = agentCwd.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (cwdNorm && rawTab.startsWith(`${cwdNorm}/`)) {
-      const rel = normalizeRelWorkspacePath(rawTab.slice(cwdNorm.length + 1));
-      if (rel && !rel.split("/").includes("..")) return rel;
+    const normCwd = normalizePosixComparablePath(agentCwd);
+    const cwdPath = normCwd.path.replace(/\/+$/, "");
+    if (cwdPath) {
+      const tabComparable = normTab.winDrive ? normTab.path.toLowerCase() : normTab.path;
+      const cwdComparable = normCwd.winDrive ? cwdPath.toLowerCase() : cwdPath;
+      if (tabComparable.startsWith(`${cwdComparable}/`)) {
+        const rel = normalizeRelWorkspacePath(normTab.path.slice(cwdPath.length + 1));
+        if (rel && !rel.split("/").includes("..")) return rel;
+      }
     }
   }
+
   return null;
 }
+
+export type FileWriteTransport = "rpc" | "local";
 
 export interface FileEditEligibility {
   canEdit: boolean;
   reason?: string;
   writePath: string | null;
+  writeTransport?: FileWriteTransport | null;
+}
+
+export interface DirtyFilePaneEntry {
+  paneId: string;
+  title: string;
+  path: string;
+  saveEdit?: () => Promise<boolean> | void;
+}
+
+/** Reactive registry of open file panes containing unsaved edits (powers tab dots & close guards). */
+export const dirtyFilePanesStore = createStore<Record<string, DirtyFilePaneEntry>>({});
+
+export function setDirtyFilePaneState(
+  paneId: string,
+  entry: Omit<DirtyFilePaneEntry, "paneId"> | null,
+): void {
+  dirtyFilePanesStore.set((prev) => {
+    const existing = prev[paneId];
+    if (!entry) {
+      if (!existing) return prev;
+      const next = { ...prev };
+      delete next[paneId];
+      return next;
+    }
+    if (
+      existing &&
+      existing.title === entry.title &&
+      existing.path === entry.path &&
+      existing.saveEdit === entry.saveEdit
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      [paneId]: { paneId, ...entry },
+    };
+  });
+}
+
+export function shouldAutoEnterDirectEdit(opts: {
+  canEdit: boolean;
+  defaultPreview: boolean;
+  preview: boolean;
+  isDir: boolean;
+  userExitedToReadOnly: boolean;
+}): boolean {
+  if (!opts.canEdit || opts.isDir || opts.userExitedToReadOnly) return false;
+  if (opts.defaultPreview || opts.preview) return false;
+  return true;
 }
 
 export const MAX_EDITABLE_SINGLE_LINE_CHARS = 131_072;
@@ -496,6 +650,9 @@ export function findMaxSingleLineLength(text: string): number {
 
 export function evaluateFileEditability(input: {
   hasAgent: boolean;
+  hasLocalDirectWrite?: boolean;
+  localWritePath?: string | null;
+  hostOffline?: boolean;
   data: Pick<RpcResult<"files.read">, "path" | "binary" | "kind" | "truncated" | "text"> | null;
   text: string;
   textComplete: boolean;
@@ -503,15 +660,29 @@ export function evaluateFileEditability(input: {
   tabPath: string;
   agentCwd?: string;
 }): FileEditEligibility {
-  if (!input.hasAgent) {
-    return { canEdit: false, reason: "当前文件没有关联在线 Agent", writePath: null };
+  const hasLocalDirectWrite = Boolean(input.hasLocalDirectWrite);
+  if (input.hostOffline && !hasLocalDirectWrite) {
+    return {
+      canEdit: false,
+      reason: "远程主机当前离线，文件为只读状态",
+      writePath: null,
+      writeTransport: null,
+    };
+  }
+  if (!input.hasAgent && !hasLocalDirectWrite) {
+    return {
+      canEdit: false,
+      reason: "当前文件没有关联在线 Agent，且无本机直写通道",
+      writePath: null,
+      writeTransport: null,
+    };
   }
   if (!input.data) {
-    return { canEdit: false, reason: "文件尚未加载完成", writePath: null };
+    return { canEdit: false, reason: "文件尚未加载完成", writePath: null, writeTransport: null };
   }
   const isNonTextKind = Boolean(input.data.kind && input.data.kind !== "text");
   if (input.data.binary || isNonTextKind || input.data.text === undefined) {
-    return { canEdit: false, reason: "仅支持编辑纯文本或代码文件", writePath: null };
+    return { canEdit: false, reason: "仅支持编辑纯文本或代码文件", writePath: null, writeTransport: null };
   }
   if (
     !input.textComplete ||
@@ -520,13 +691,19 @@ export function evaluateFileEditability(input: {
     input.loadWarning?.stalled ||
     Boolean(input.loadWarning?.partialErrorMessage)
   ) {
-    return { canEdit: false, reason: "文件未完整加载或已截断，禁止在线编辑", writePath: null };
+    return {
+      canEdit: false,
+      reason: "文件未完整加载或已截断，禁止在线编辑",
+      writePath: null,
+      writeTransport: null,
+    };
   }
   if (utf8ByteLength(input.text) > FILES_LIMITS.writeMax) {
     return {
       canEdit: false,
       reason: `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`,
       writePath: null,
+      writeTransport: null,
     };
   }
   if (findMaxSingleLineLength(input.text) > MAX_EDITABLE_SINGLE_LINE_CHARS) {
@@ -534,13 +711,43 @@ export function evaluateFileEditability(input: {
       canEdit: false,
       reason: "文件包含超长单行内嵌数据（> 128 KB），为避免编辑器排版卡顿已禁用在线编辑",
       writePath: null,
+      writeTransport: null,
     };
   }
-  const writePath = resolveWorkspaceWritePath(input.tabPath, input.data.path, input.agentCwd);
-  if (!writePath) {
-    return { canEdit: false, reason: "仅支持编辑 Agent 工作目录内的文件", writePath: null };
+  if (input.hasAgent && !input.hostOffline) {
+    const writePath = resolveWorkspaceWritePath(input.tabPath, input.data.path, input.agentCwd);
+    if (writePath) {
+      if (hasGitPathSegment(writePath)) {
+        return {
+          canEdit: false,
+          reason: "为防止仓库损坏，禁止直接编辑 .git 内部文件",
+          writePath: null,
+          writeTransport: null,
+        };
+      }
+      return { canEdit: true, writePath, writeTransport: "rpc" };
+    }
   }
-  return { canEdit: true, writePath };
+  if (hasLocalDirectWrite) {
+    const candidateLocal = (input.localWritePath?.trim() || input.tabPath.trim());
+    if (candidateLocal) {
+      if (hasGitPathSegment(candidateLocal)) {
+        return {
+          canEdit: false,
+          reason: "为防止仓库损坏，禁止直接编辑 .git 内部文件",
+          writePath: null,
+          writeTransport: null,
+        };
+      }
+      return { canEdit: true, writePath: candidateLocal, writeTransport: "local" };
+    }
+  }
+  return {
+    canEdit: false,
+    reason: "仅支持编辑 Agent 工作目录内的文件",
+    writePath: null,
+    writeTransport: null,
+  };
 }
 
 export function applyEditorTabIndent(
@@ -2278,6 +2485,8 @@ export interface FileViewerHeadState {
   size: number | null;
   binary: boolean;
   isMd: boolean;
+  isDir?: boolean;
+  isLoaded?: boolean;
   canPreview: boolean;
   previewLabel?: string;
   preview: boolean;
@@ -2285,11 +2494,12 @@ export interface FileViewerHeadState {
   openInBrowserUrl?: string | null;
   canEdit?: boolean;
   editDisabledReason?: string;
+  readOnlyReason?: string | null;
   editing?: boolean;
   dirty?: boolean;
   saving?: boolean;
   startEdit?: () => void;
-  saveEdit?: () => void;
+  saveEdit?: () => Promise<boolean> | void;
   cancelEdit?: () => void;
 }
 
@@ -2339,23 +2549,31 @@ export function FileViewer({
   const [conflictOpen, setConflictOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [reloadingConflict, setReloadingConflict] = useState(false);
+  const [mdSplitPreview, setMdSplitPreview] = useState(false);
   const mtimeSourceRef = useRef<"rpc" | "local">("rpc");
   const lastFullTextRef = useRef("");
   const savingRef = useRef(false);
   const editorRef = useRef<PocketMonacoEditorHandle | null>(null);
   const [initialEditCursor, setInitialEditCursor] = useState<MonacoInitialCursor | null>(null);
   const pendingInitialCursorRef = useRef<MonacoInitialCursor | null>(null);
+  const autoEditAppliedKeyRef = useRef<string | null>(null);
+  const userExitedEditKeyRef = useRef<string | null>(null);
+  const editAutoFocusRef = useRef<boolean | "gentle">("gentle");
   const editingStateRef = useRef(false);
   editingStateRef.current = editing;
   const [editorAllSelected, setEditorAllSelected] = useState(false);
   useEffect(() => {
     setEditorAllSelected(false);
     setInitialEditCursor(null);
+    setMdSplitPreview(false);
+    autoEditAppliedKeyRef.current = null;
+    userExitedEditKeyRef.current = null;
   }, [tab.absPath, tab.path]);
   useEffect(() => {
     if (!editing) {
       setEditorAllSelected(false);
       setInitialEditCursor(null);
+      setMdSplitPreview(false);
     }
   }, [editing]);
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
@@ -2400,6 +2618,7 @@ export function FileViewer({
   const agentKey = agent?.key;
   const agentDeviceId = agent?.deviceId;
   const agentCwd = agent?.cwd;
+  const hostOffline = liveStore.use((s) => (agentDeviceId ? s.devices[agentDeviceId]?.online === false : false));
   const dataRef = useRef(data);
   dataRef.current = data;
   const loadedInfoRef = useRef<{ agentKey: string; reqPath: string; resolvedPath?: string; streamUrl: string | null } | null>(null);
@@ -3141,6 +3360,9 @@ export function FileViewer({
     setTextComplete(false);
     setEditing(false);
     setDraft("");
+    setMdSplitPreview(false);
+    autoEditAppliedKeyRef.current = null;
+    userExitedEditKeyRef.current = null;
     setSaving(false);
     savingRef.current = false;
     setConflictOpen(false);
@@ -3199,10 +3421,16 @@ export function FileViewer({
     };
   }, [agentDeviceId, agentKey, deferSource, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
 
+  const localDirectWritePath = data?.resolvedPath || localTargetPath;
+  const canLocalDirectWrite = Boolean(native.available() && isLocalOwner && Boolean(localDirectWritePath?.trim()));
+
   const editability = useMemo(
     () =>
       evaluateFileEditability({
         hasAgent: Boolean(agentKey && agentDeviceId),
+        hasLocalDirectWrite: canLocalDirectWrite,
+        localWritePath: localDirectWritePath,
+        hostOffline,
         data,
         text,
         textComplete,
@@ -3210,13 +3438,67 @@ export function FileViewer({
         tabPath: tab.path,
         agentCwd,
       }),
-    [agentCwd, agentDeviceId, agentKey, data, loadWarning, tab.path, text, textComplete],
+    [
+      agentCwd,
+      agentDeviceId,
+      agentKey,
+      canLocalDirectWrite,
+      data,
+      hostOffline,
+      loadWarning,
+      localDirectWritePath,
+      tab.path,
+      text,
+      textComplete,
+    ],
   );
   const dirty = editing && draft !== text;
 
-  const canRequestEdit = Boolean(deferSource && !data && agentKey && agentDeviceId && activeHtml &&
-    (fileSize == null || fileSize <= FILES_LIMITS.writeMax));
+  const canRequestEdit = Boolean(
+    deferSource &&
+      !data &&
+      activeHtml &&
+      (Boolean(agentKey && agentDeviceId && !hostOffline) || canLocalDirectWrite) &&
+      (fileSize == null || fileSize <= FILES_LIMITS.writeMax),
+  );
   const canEdit = editability.canEdit || canRequestEdit;
+  const isViewerLoaded = Boolean(!error && (data || fetchedBytes || activeHtmlUrl || resolvedHtmlSrcDoc));
+  const isDirView = data?.kind === "dir";
+  const resolvedReadOnlyReason = useMemo(() => {
+    if (canEdit || !isViewerLoaded || isDirView) return null;
+    if (editability.reason) return editability.reason;
+    if (hostOffline && !canLocalDirectWrite) return "远程主机当前离线，文件为只读状态";
+    if (isHtml && fileSize != null && fileSize > FILES_LIMITS.writeMax) {
+      return `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`;
+    }
+    return "当前文件为只读状态";
+  }, [canEdit, canLocalDirectWrite, editability.reason, fileSize, hostOffline, isDirView, isHtml, isViewerLoaded]);
+
+  const fileLoadKey = `${agentKey ?? "local"}\u0000${tab.absPath || tab.path}\u0000${data?.resolvedPath ?? data?.path ?? ""}\u0000${retryRev}`;
+
+  // Zero-click direct edit: auto-enter Monaco editor once an editable non-previewable text/code file finishes loading.
+  useEffect(() => {
+    if (!data || error) return;
+    if (editing) return;
+    if (autoEditAppliedKeyRef.current === fileLoadKey) return;
+    const shouldAuto = shouldAutoEnterDirectEdit({
+      canEdit: editability.canEdit,
+      defaultPreview,
+      preview,
+      isDir: data.kind === "dir",
+      userExitedToReadOnly: userExitedEditKeyRef.current === fileLoadKey,
+    });
+    if (!shouldAuto) return;
+    autoEditAppliedKeyRef.current = fileLoadKey;
+    editAutoFocusRef.current = "gentle";
+    setDraft(text);
+    setInitialEditCursor(tab.line ? { lineNumber: tab.line, column: 1 } : null);
+    setEditing(true);
+    setConflictOpen(false);
+    setDiscardOpen(false);
+    pendingExitPreviewRef.current = null;
+  }, [data, defaultPreview, editability.canEdit, editing, error, fileLoadKey, preview, tab.line, text]);
+
   const startEditWithCursor = useCallback(
     (cursor: MonacoInitialCursor | null) => {
       if (canRequestEdit) {
@@ -3229,6 +3511,9 @@ export function FileViewer({
         if (editability.reason) toast(editability.reason, true);
         return;
       }
+      userExitedEditKeyRef.current = null;
+      autoEditAppliedKeyRef.current = fileLoadKey;
+      editAutoFocusRef.current = true;
       setDraft(text);
       setInitialEditCursor(cursor);
       setEditing(true);
@@ -3243,7 +3528,7 @@ export function FileViewer({
         }
       });
     },
-    [canRequestEdit, editability.canEdit, editability.reason, htmlKey, text, toast],
+    [canRequestEdit, editability.canEdit, editability.reason, fileLoadKey, htmlKey, text, toast],
   );
 
   const startEdit = useCallback(() => {
@@ -3272,13 +3557,18 @@ export function FileViewer({
 
   const commitDiscardExit = useCallback(() => {
     setDiscardOpen(false);
+    userExitedEditKeyRef.current = fileLoadKey;
     setEditing(false);
     setInitialEditCursor(null);
     setDraft(text);
     const pendingPreview = pendingExitPreviewRef.current;
     pendingExitPreviewRef.current = null;
-    if (pendingPreview !== null) setPreview(pendingPreview);
-  }, [text]);
+    if (pendingPreview !== null) {
+      setPreview(pendingPreview);
+    } else if (canPreviewText && defaultPreview) {
+      setPreview(true);
+    }
+  }, [canPreviewText, defaultPreview, fileLoadKey, text]);
 
   const cancelEdit = useCallback(() => {
     if (!editing) return;
@@ -3287,10 +3577,14 @@ export function FileViewer({
       setDiscardOpen(true);
       return;
     }
+    userExitedEditKeyRef.current = fileLoadKey;
     setEditing(false);
     setInitialEditCursor(null);
     setDraft(text);
-  }, [dirty, editing, text]);
+    if (canPreviewText && defaultPreview) {
+      setPreview(true);
+    }
+  }, [canPreviewText, defaultPreview, dirty, editing, fileLoadKey, text]);
 
   const requestPreviewMode = useCallback(
     (nextPreview: boolean) => {
@@ -3302,60 +3596,81 @@ export function FileViewer({
           setDiscardOpen(true);
           return;
         }
+        userExitedEditKeyRef.current = fileLoadKey;
         setEditing(false);
         setInitialEditCursor(null);
         setDraft(text);
       }
       setPreview(nextPreview);
     },
-    [dirty, editing, text],
+    [dirty, editing, fileLoadKey, text],
   );
 
   const saveEdit = useCallback(
-    async (force = false) => {
-      if (savingRef.current) return;
+    async (force = false): Promise<boolean> => {
+      if (savingRef.current) return false;
       const curAgent = agentRef.current;
       const writePath = editability.writePath;
-      if (!curAgent || !writePath) {
+      const transport = editability.writeTransport ?? (curAgent ? "rpc" : null);
+      if (!writePath || !transport || (transport === "rpc" && !curAgent)) {
         toast(editability.reason || "当前文件不支持在线保存", true);
-        return;
+        return false;
       }
       const bytes = utf8ByteLength(draft);
       if (bytes > FILES_LIMITS.writeMax) {
         toast(`文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 保存上限`, true);
-        return;
+        return false;
       }
       savingRef.current = true;
       setSaving(true);
       try {
         const curData = dataRef.current;
         let expectedMtime = !force ? curData?.mtime : undefined;
-        // Reconcile Rust floor(mtimeMs) vs Node Math.round(mtimeMs) for files opened via local fast-path.
-        if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "local") {
-          const probe = await rpcCall(curAgent.deviceId, "files.read", {
-            agent: curAgent.key,
+        let saved: { path: string; size: number; mtime: number; resolvedPath?: string };
+        if (transport === "local") {
+          const localSaved = await native.localWriteFile({
+            cwd: curAgent?.cwd,
             path: writePath,
-            maxBytes: 4,
-            offset: 0,
-          }).catch(() => null);
-          if (
-            probe &&
-            curData &&
-            probe.size === curData.size &&
-            (probe.mtime === expectedMtime || probe.mtime === expectedMtime + 1)
-          ) {
-            expectedMtime = probe.mtime;
-            mtimeSourceRef.current = "rpc";
+            content: draft,
+            ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
+          });
+          if (!localSaved) {
+            toast("当前环境不支持本机直接保存", true);
+            return false;
           }
+          saved = localSaved;
+          if (curAgent) {
+            sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, parentDirOfPath(saved.path));
+          }
+          mtimeSourceRef.current = "local";
+        } else {
+          // Reconcile Rust floor(mtimeMs) vs Node Math.round(mtimeMs) for files opened via local fast-path.
+          if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "local") {
+            const probe = await rpcCall(curAgent!.deviceId, "files.read", {
+              agent: curAgent!.key,
+              path: writePath,
+              maxBytes: 4,
+              offset: 0,
+            }).catch(() => null);
+            if (
+              probe &&
+              curData &&
+              probe.size === curData.size &&
+              (probe.mtime === expectedMtime || probe.mtime === expectedMtime + 1)
+            ) {
+              expectedMtime = probe.mtime;
+              mtimeSourceRef.current = "rpc";
+            }
+          }
+          saved = await rpcCall(curAgent!.deviceId, "files.write", {
+            agent: curAgent!.key,
+            path: writePath,
+            content: draft,
+            ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
+          });
+          sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent!.deviceId, curAgent!.cwd, parentDirOfPath(writePath));
+          mtimeSourceRef.current = "rpc";
         }
-        const saved = await rpcCall(curAgent.deviceId, "files.write", {
-          agent: curAgent.key,
-          path: writePath,
-          content: draft,
-          ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
-        });
-        sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, parentDirOfPath(writePath));
-        mtimeSourceRef.current = "rpc";
         setText(draft);
         setTextComplete(true);
         setLoadWarning(null);
@@ -3364,6 +3679,7 @@ export function FileViewer({
             ? {
                 ...prev,
                 path: saved.path,
+                ...(saved.resolvedPath ? { resolvedPath: saved.resolvedPath } : {}),
                 size: saved.size,
                 mtime: saved.mtime,
                 bytes: saved.size,
@@ -3372,6 +3688,7 @@ export function FileViewer({
               }
             : {
                 path: saved.path,
+                ...(saved.resolvedPath ? { resolvedPath: saved.resolvedPath } : {}),
                 size: saved.size,
                 mtime: saved.mtime,
                 binary: false,
@@ -3385,6 +3702,7 @@ export function FileViewer({
         setSaveRev((v) => v + 1);
         setConflictOpen(false);
         toast("已保存");
+        return true;
       } catch (e) {
         const err = e as RelayError;
         if (err?.code === "conflict") {
@@ -3392,12 +3710,13 @@ export function FileViewer({
         } else {
           toast(fileError(e), true);
         }
+        return false;
       } finally {
         savingRef.current = false;
         setSaving(false);
       }
     },
-    [draft, editability.reason, editability.writePath, isHtml, isLocalOwner, toast],
+    [draft, editability.reason, editability.writePath, editability.writeTransport, toast],
   );
 
   const reloadLatestFromConflict = useCallback(async () => {
@@ -3417,22 +3736,23 @@ export function FileViewer({
     }
   }, [read, reloadingConflict, toast]);
 
-  const saveEditNoForce = useCallback(() => {
-    void saveEdit(false);
-  }, [saveEdit]);
+  const saveEditNoForce = useCallback(() => saveEdit(false), [saveEdit]);
 
   useEffect(() => {
     headStateCbRef.current?.({
       size: fileSize,
       binary: Boolean(data?.binary || (isDirectFetchBinary && fetchedBytes)),
       isMd: isMd && data?.text !== undefined,
+      isDir: isDirView,
+      isLoaded: isViewerLoaded,
       canPreview: canPreviewText,
       previewLabel,
       preview,
       setPreview: requestPreviewMode,
       openInBrowserUrl: isHtml ? activeHtmlUrl : undefined,
       canEdit,
-      editDisabledReason: editability.reason,
+      editDisabledReason: resolvedReadOnlyReason ?? editability.reason,
+      readOnlyReason: resolvedReadOnlyReason,
       editing,
       dirty,
       saving,
@@ -3455,12 +3775,15 @@ export function FileViewer({
     editing,
     fetchedBytes,
     fetchedSize,
+    isDirView,
     isDirectFetchBinary,
     isHtml,
     isMd,
+    isViewerLoaded,
     preview,
     previewLabel,
     requestPreviewMode,
+    resolvedReadOnlyReason,
     saveEditNoForce,
     saving,
     startEdit,
@@ -3906,7 +4229,9 @@ export function FileViewer({
           {canPreviewText ? (
             <div className="segmented">
               <button type="button" className={!editing && preview ? "active" : ""} onClick={() => requestPreviewMode(true)}>{previewLabel}</button>
-              <button type="button" className={!editing && !preview ? "active" : ""} onClick={() => requestPreviewMode(false)}>源码</button>
+              {!canEdit ? (
+                <button type="button" className={!editing && !preview ? "active" : ""} onClick={() => requestPreviewMode(false)}>源码</button>
+              ) : null}
               {canEdit ? (
                 <button type="button" className={editing ? "active" : ""} onClick={() => { if (!editing) startEdit(); }}>编辑</button>
               ) : null}
@@ -3916,6 +4241,19 @@ export function FileViewer({
               <Pencil size={12} />
               <span>编辑</span>
             </PocketButton>
+          ) : null}
+          {resolvedReadOnlyReason ? (
+            <button
+              type="button"
+              className="file-head-readonly-pill"
+              data-testid="file-readonly-badge"
+              title={`只读：${resolvedReadOnlyReason}`}
+              aria-label={`只读：${resolvedReadOnlyReason}`}
+              onClick={() => toast(`只读：${resolvedReadOnlyReason}`)}
+            >
+              <Lock size={11} aria-hidden="true" />
+              <span>只读</span>
+            </button>
           ) : null}
           {editing ? (
             <>
@@ -4312,6 +4650,20 @@ export function FileViewer({
                 <Copy size={11.5} />
                 <span>复制全文</span>
               </button>
+              {isMd ? (
+                <button
+                  type="button"
+                  className={`file-head-btn${mdSplitPreview ? " soft" : ""}`}
+                  data-testid="md-split-preview-toggle"
+                  aria-pressed={mdSplitPreview}
+                  title="切换 Markdown 实时分屏预览"
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onClick={() => setMdSplitPreview((v) => !v)}
+                >
+                  <Columns2 size={11.5} />
+                  <span>分屏预览</span>
+                </button>
+              ) : null}
               {editorAllSelected ? (
                 <span className="viewer-editor-selected-pill" data-testid="viewer-editor-all-selected">
                   已全选
@@ -4321,24 +4673,44 @@ export function FileViewer({
                 {platform === "macos" ? "⌘S 保存 · ⌘F 查找 · ⌘D 多光标 · F1 命令 · Esc 退出" : "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+D 多光标 · F1 命令 · Esc 退出"}
               </span>
             </div>
-            <PocketMonacoEditor
-              ref={editorRef}
-              fileKey={codeViewerKey}
-              filePath={tab.path || tab.title}
-              codeLang={codeLang}
-              value={draft}
-              onChange={setDraft}
-              onSave={() => {
-                if (dirty && !saving) void saveEdit(false);
-              }}
-              onRequestExit={cancelEdit}
-              onAllSelectedChange={setEditorAllSelected}
-              onDocStatsChange={setEditorDocStats}
-              initialCursor={initialEditCursor}
-              dirty={dirty}
-              saving={saving}
-              active={active}
-            />
+            <div
+              className={isMd && mdSplitPreview ? "viewer-editor-split" : "viewer-editor-single"}
+              data-testid={isMd && mdSplitPreview ? "md-split-preview-layout" : undefined}
+            >
+              <div className="viewer-editor-split-pane">
+                <PocketMonacoEditor
+                  ref={editorRef}
+                  fileKey={codeViewerKey}
+                  filePath={tab.path || tab.title}
+                  codeLang={codeLang}
+                  value={draft}
+                  onChange={setDraft}
+                  onSave={() => {
+                    if (dirty && !saving) void saveEdit(false);
+                  }}
+                  onRequestExit={cancelEdit}
+                  onAllSelectedChange={setEditorAllSelected}
+                  onDocStatsChange={setEditorDocStats}
+                  initialCursor={initialEditCursor}
+                  autoFocus={editAutoFocusRef.current}
+                  dirty={dirty}
+                  saving={saving}
+                  active={active}
+                />
+              </div>
+              {isMd && mdSplitPreview ? (
+                <div className="viewer-editor-split-preview viewer-md" data-testid="md-split-preview-pane">
+                  <RichMarkdown
+                    text={draft}
+                    variant="document"
+                    basePath={tab.path}
+                    resolveAssetUrl={resolveMarkdownAssetUrl}
+                    loadRelativeAsset={loadMarkdownRelativeAsset}
+                    onOpenFile={(target) => void openAgentFileTarget(agent, target)}
+                  />
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : effectiveMediaSrc && (isVideo || isVideoExt) ? (
           <PocketVideoPlayer
@@ -4670,6 +5042,7 @@ export function FileViewer({
             highlightStartLine={hlStart}
             highlightEndLine={hlEnd}
             onDoubleClickLine={canEdit ? handleDoubleClickCodeLine : undefined}
+            readOnlyReason={resolvedReadOnlyReason}
           />
         )}
         {showTextTruncationNotice ? (

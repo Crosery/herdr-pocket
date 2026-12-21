@@ -3728,6 +3728,387 @@ fn read_local_directory_slice_sync(
     })
 }
 
+const MAX_LOCAL_WRITE_BYTES: usize = 5 * 1024 * 1024;
+const LOCAL_WRITE_CONFLICT_PREFIX: &str = "CONFLICT:";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWriteResult {
+    pub path: String,
+    pub resolved_path: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+fn local_write_locks() -> &'static Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acquire_local_write_lock(canon: &std::path::Path) -> std::sync::Arc<Mutex<()>> {
+    let raw_key = canon.to_string_lossy().into_owned();
+    let key = if cfg!(windows) {
+        raw_key.to_ascii_lowercase()
+    } else {
+        raw_key
+    };
+    let mut map = local_write_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    std::sync::Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(()))),
+    )
+}
+
+fn is_git_component(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+fn is_sensitive_local_write_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_private_local_component(&lower)
+        || lower == "hostd.json"
+        || lower.ends_with(".db.key")
+}
+
+fn is_protected_system_write_dir(canon: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        const BLOCKED_ROOTS: &[&str] = &[
+            "/System",
+            "/Library",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/private/etc",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/boot",
+        ];
+        for root in BLOCKED_ROOTS {
+            let p = std::path::Path::new(root);
+            if canon == p || canon.starts_with(p) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        let raw = canon.to_string_lossy().replace('/', "\\");
+        let stripped = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .to_ascii_lowercase();
+        if stripped.len() >= 3 && stripped.as_bytes()[1] == b':' {
+            let tail = &stripped[2..];
+            const BLOCKED_WIN: &[&str] = &[
+                r"\windows",
+                r"\program files",
+                r"\program files (x86)",
+                r"\programdata",
+            ];
+            return BLOCKED_WIN.iter().any(|prefix| {
+                tail == *prefix || tail.starts_with(&format!("{prefix}\\"))
+            });
+        }
+        false
+    }
+}
+
+fn check_local_write_path_policy(
+    path: &std::path::Path,
+    real_cfg: Option<&std::path::Path>,
+) -> Result<(), String> {
+    for comp in path.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            if is_git_component(&name) {
+                return Err("为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容".into());
+            }
+            if is_sensitive_local_write_name(&name) {
+                return Err("这个文件可能存有密钥或敏感设置，禁止写入".into());
+            }
+        }
+    }
+    is_path_blocked_by_security(path, real_cfg)?;
+    if is_protected_system_write_dir(path) {
+        return Err("受保护的系统目录禁止直接编辑保存".into());
+    }
+    Ok(())
+}
+
+fn resolve_safe_local_write_target_with_cfg_dir(
+    cwd: Option<&str>,
+    path: &str,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>, fs::Metadata), String> {
+    if path.trim().is_empty() || path.contains('\0') {
+        return Err("路径不对".into());
+    }
+    if let Some(c) = cwd {
+        if c.contains('\0') {
+            return Err("工作目录路径不对".into());
+        }
+    }
+
+    let cwd_expanded = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_home_path_literal)
+        .transpose()?;
+    let real_cwd = match cwd_expanded.as_deref() {
+        Some(base) => {
+            let c = fs::canonicalize(base).map_err(|_| "工作目录不存在或无法访问".to_string())?;
+            if !fs::metadata(&c).is_ok_and(|m| m.is_dir()) {
+                return Err("工作目录不是有效文件夹".into());
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+
+    // Strict literal resolution only (NEVER fuzzy BFS fallback for writes).
+    let raw_target = expand_home_path_literal(path)?;
+    let target_is_relative = !raw_target.is_absolute();
+    if target_is_relative && real_cwd.is_none() {
+        return Err("本地直写需要有效的绝对路径或工作目录".into());
+    }
+    if target_is_relative
+        && raw_target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("不能写入工作目录以外的路径".into());
+    }
+
+    let candidate = join_candidate_path(&raw_target, real_cwd.as_deref());
+    // Reject sensitive/.git names on the uncanonicalized symlink path before resolving.
+    for comp in candidate.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            if is_git_component(&name) {
+                return Err("为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容".into());
+            }
+            if is_sensitive_local_write_name(&name) {
+                return Err("这个文件可能存有密钥或敏感设置，禁止写入".into());
+            }
+        }
+    }
+
+    // Must already exist on disk (prevents arbitrary creation of unknown local paths).
+    let link_meta = fs::symlink_metadata(&candidate).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "目标文件不存在，无法保存".to_string(),
+        std::io::ErrorKind::PermissionDenied => "没有权限访问目标文件".to_string(),
+        _ => format!("无法访问目标文件：{e}"),
+    })?;
+    if !link_meta.file_type().is_symlink() {
+        if link_meta.is_dir() {
+            return Err("这是一个目录，不能按文件写入".into());
+        }
+        if !link_meta.file_type().is_file() {
+            return Err("这不是普通文件，无法写入".into());
+        }
+    }
+
+    // Resolve symlinks (rejects dangling symlinks cleanly).
+    let canon = fs::canonicalize(&candidate).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "不能通过无效符号链接写入文件".to_string(),
+        std::io::ErrorKind::PermissionDenied => "没有权限访问目标文件".to_string(),
+        _ => format!("无法解析目标文件路径：{e}"),
+    })?;
+
+    if target_is_relative {
+        if let Some(ref rcwd) = real_cwd {
+            if !canon.starts_with(rcwd) {
+                return Err("这个链接指向工作目录以外，禁止写入".into());
+            }
+        }
+    }
+
+    check_local_write_path_policy(&canon, real_cfg.as_deref())?;
+
+    let meta = fs::symlink_metadata(&canon).map_err(|e| format!("无法读取文件信息：{e}"))?;
+    if meta.is_dir() {
+        return Err("这是一个目录，不能按文件写入".into());
+    }
+    if !meta.file_type().is_file() {
+        return Err("这不是普通文件，无法写入".into());
+    }
+
+    Ok((canon, real_cwd, meta))
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn write_local_file_sync_with_cfg_dir(
+    cwd: Option<&str>,
+    path: &str,
+    content: &str,
+    expected_mtime: Option<i64>,
+    force: bool,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<LocalWriteResult, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let bytes = content.as_bytes();
+    if bytes.len() > MAX_LOCAL_WRITE_BYTES {
+        return Err(format!(
+            "文件内容超过 {} MB 写入上限",
+            MAX_LOCAL_WRITE_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let (canon, real_cwd, _initial_meta) =
+        resolve_safe_local_write_target_with_cfg_dir(cwd, path, cfg_dir)?;
+
+    let lock = acquire_local_write_lock(&canon);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Re-stat under per-file lock so concurrent saves cannot race expected_mtime.
+    let meta = fs::symlink_metadata(&canon).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{LOCAL_WRITE_CONFLICT_PREFIX}文件已被外部删除或移动，请先重新加载或确认路径")
+        }
+        std::io::ErrorKind::PermissionDenied => "没有权限访问目标文件".to_string(),
+        _ => format!("无法读取文件信息：{e}"),
+    })?;
+    if meta.is_dir() {
+        return Err("这是一个目录，不能按文件写入".into());
+    }
+    if !meta.file_type().is_file() {
+        return Err("这不是普通文件，无法写入".into());
+    }
+
+    let cur_mtime = file_mtime_ms(&meta);
+    if !force {
+        if let Some(expected) = expected_mtime {
+            if cur_mtime != expected {
+                return Err(format!(
+                    "{LOCAL_WRITE_CONFLICT_PREFIX}文件已被外部修改，请先重新加载或选择覆盖保存"
+                ));
+            }
+        }
+    }
+
+    let existing_perms = meta.permissions();
+    let parent_dir = canon
+        .parent()
+        .ok_or_else(|| "无法定位目标文件所在目录".to_string())?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent_dir.join(format!(
+        ".herdr-pocket-tmp-{}-{}-{}.tmp",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+
+    let write_outcome: Result<(), String> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(existing_perms.mode() & 0o777);
+        }
+        let mut fh = opts.open(&tmp_path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => "没有权限写入该文件所在目录".to_string(),
+            _ => format!("创建临时保存文件失败：{e}"),
+        })?;
+        fh.write_all(bytes)
+            .map_err(|e| format!("写入文件内容失败：{e}"))?;
+        let _ = fh.sync_all();
+        drop(fh);
+
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&tmp_path, existing_perms);
+        }
+
+        #[cfg(windows)]
+        {
+            const RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 35, 50];
+            let mut last_err = None;
+            for attempt in 0..=RETRY_DELAYS_MS.len() {
+                match fs::rename(&tmp_path, &canon) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let transient = matches!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                        last_err = Some(e);
+                        if !transient || attempt >= RETRY_DELAYS_MS.len() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => "没有权限写入这个文件".to_string(),
+                    _ => format!("原子替换目标文件失败：{e}"),
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, &canon).map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "没有权限写入这个文件".to_string(),
+                _ => format!("原子替换目标文件失败：{e}"),
+            })?;
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = write_outcome {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let after_meta = fs::metadata(&canon).map_err(|e| format!("保存后读取文件信息失败：{e}"))?;
+    let display_path = format_local_display_path(&canon, real_cwd.as_deref());
+    let resolved_path = canon.to_string_lossy().into_owned();
+    Ok(LocalWriteResult {
+        path: display_path,
+        resolved_path,
+        size: after_meta.len(),
+        mtime: file_mtime_ms(&after_meta),
+    })
+}
+
+pub(crate) fn write_local_file_sync(
+    cwd: Option<&str>,
+    path: &str,
+    content: &str,
+    expected_mtime: Option<i64>,
+    force: bool,
+) -> Result<LocalWriteResult, String> {
+    let cfg_dir = crate::hostd_config_dir();
+    write_local_file_sync_with_cfg_dir(cwd, path, content, expected_mtime, force, cfg_dir.as_deref())
+}
+
 pub(crate) fn read_local_file_slice_sync(
     cwd: Option<&str>,
     path: &str,
@@ -4623,6 +5004,27 @@ pub async fn local_read_file(
 ) -> Result<LocalFileSlice, String> {
     tauri::async_runtime::spawn_blocking(move || {
         read_local_file_slice_sync(cwd.as_deref(), &path, max_bytes, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_write_file(
+    cwd: Option<String>,
+    path: String,
+    content: String,
+    expected_mtime: Option<i64>,
+    force: Option<bool>,
+) -> Result<LocalWriteResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_local_file_sync(
+            cwd.as_deref(),
+            &path,
+            &content,
+            expected_mtime,
+            force.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6250,5 +6652,210 @@ mod tests {
         std::fs::write(&marker, b"1")?;
         let _ = std::fs::remove_file(&marker);
         Ok(())
+    }
+
+    #[test]
+    fn local_write_file_atomic_preserves_perms_detects_mtime_conflicts_and_blocks_adversarial_targets() {
+        use super::{
+            write_local_file_sync_with_cfg_dir, LOCAL_WRITE_CONFLICT_PREFIX, MAX_LOCAL_WRITE_BYTES,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hp-cmd-local-write-{}",
+            std::process::id()
+        ));
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "hp-cmd-local-write-cfg-{}",
+            std::process::id()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "hp-cmd-local-write-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let code_file = root.join("src/hello.ts");
+        let exec_file = root.join("src/run.sh");
+        let env_file = root.join(".env");
+        let git_hook = root.join(".git/hooks/pre-commit");
+        let ssh_key = root.join(".ssh/id_rsa");
+        let hostd_json = root.join("hostd.json");
+        let db_key = root.join("relay.db.key");
+        let cfg_file = cfg_dir.join("settings.json");
+        let outside_file = outside.join("secret.txt");
+
+        std::fs::write(&code_file, "export const v = 1;\n").unwrap();
+        std::fs::write(&exec_file, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::write(&env_file, "SECRET=1\n").unwrap();
+        std::fs::write(&git_hook, "#!/bin/sh\n").unwrap();
+        std::fs::write(&ssh_key, "PRIVATE").unwrap();
+        std::fs::write(&hostd_json, "{}").unwrap();
+        std::fs::write(&db_key, "KEY").unwrap();
+        std::fs::write(&cfg_file, "{}").unwrap();
+        std::fs::write(&outside_file, "outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cwd = root.to_string_lossy().into_owned();
+
+        // 1. Direct write via file:// URI (agent={undefined}, cwd=None) with mtime check
+        let initial_slice = read_local_file_sync(None, &code_file.to_string_lossy(), None).unwrap();
+        let uri_target = format!("file://{}", code_file.to_string_lossy());
+        let saved = write_local_file_sync_with_cfg_dir(
+            None,
+            &uri_target,
+            "export const v = 2; // 中文\n",
+            Some(initial_slice.mtime),
+            false,
+            Some(&cfg_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&code_file).unwrap(),
+            "export const v = 2; // 中文\n"
+        );
+        assert_eq!(saved.size as usize, "export const v = 2; // 中文\n".len());
+        // Verify zero leftover temp files in directory
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("src"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".herdr-pocket-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files found: {leftovers:?}");
+
+        // 2. Stale expected_mtime must return CONFLICT: prefix; force=true overwrites cleanly
+        let stale_err = write_local_file_sync_with_cfg_dir(
+            Some(&cwd),
+            "src/hello.ts",
+            "export const v = 3;\n",
+            Some(saved.mtime.saturating_sub(12345)),
+            false,
+            Some(&cfg_dir),
+        )
+        .unwrap_err();
+        assert!(
+            stale_err.starts_with(LOCAL_WRITE_CONFLICT_PREFIX),
+            "expected CONFLICT prefix, got: {stale_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&code_file).unwrap(),
+            "export const v = 2; // 中文\n"
+        );
+
+        let forced = write_local_file_sync_with_cfg_dir(
+            Some(&cwd),
+            "src/hello.ts",
+            "export const v = 3;\n",
+            Some(saved.mtime.saturating_sub(12345)),
+            true,
+            Some(&cfg_dir),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&code_file).unwrap(), "export const v = 3;\n");
+        assert_eq!(forced.path, "src/hello.ts");
+
+        // 3. Preserves Unix permissions across atomic temp+rename
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = write_local_file_sync_with_cfg_dir(
+                Some(&cwd),
+                "src/run.sh",
+                "#!/bin/sh\necho updated\n",
+                None,
+                true,
+                Some(&cfg_dir),
+            )
+            .unwrap();
+            let mode = std::fs::metadata(&exec_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "expected executable mode 0o755 preserved, got {mode:o}");
+        }
+
+        // 4. Adversarial security rejections
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "src/a\0b.ts", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "src/does-not-exist.ts", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(None, "src/hello.ts", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "../escape.ts", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "src", "x", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), ".env", "LEAK=1", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), ".git/hooks/pre-commit", "bad", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), ".ssh/id_rsa", "bad", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "hostd.json", "bad", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(Some(&cwd), "relay.db.key", "bad", None, true, Some(&cfg_dir)).is_err());
+        assert!(write_local_file_sync_with_cfg_dir(None, &cfg_file.to_string_lossy(), "bad", None, true, Some(&cfg_dir)).is_err());
+
+        // Oversized payload (> 5 MiB) rejected without modifying disk
+        let oversized = "a".repeat(MAX_LOCAL_WRITE_BYTES + 1);
+        let size_err = write_local_file_sync_with_cfg_dir(
+            Some(&cwd),
+            "src/hello.ts",
+            &oversized,
+            None,
+            true,
+            Some(&cfg_dir),
+        )
+        .unwrap_err();
+        assert!(size_err.contains("上限"), "expected size cap error, got: {size_err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Protected OS system path blocked
+            if std::path::Path::new("/etc/hosts").exists() {
+                assert!(write_local_file_sync_with_cfg_dir(None, "/etc/hosts", "bad", None, true, Some(&cfg_dir)).is_err());
+            }
+
+            // Symlink inside cwd escaping to outside dir blocked
+            let esc_link = root.join("src/escape-link.txt");
+            symlink(&outside_file, &esc_link).unwrap();
+            assert!(
+                write_local_file_sync_with_cfg_dir(Some(&cwd), "src/escape-link.txt", "pwn", None, true, Some(&cfg_dir))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside");
+
+            // Dangling symlink blocked
+            let dangling = root.join("src/dangling-link.txt");
+            symlink(root.join("src/nonexistent-target.txt"), &dangling).unwrap();
+            assert!(
+                write_local_file_sync_with_cfg_dir(Some(&cwd), "src/dangling-link.txt", "pwn", None, true, Some(&cfg_dir))
+                    .is_err()
+            );
+
+            // FIFO / named pipe blocked
+            let fifo_path = root.join("src/test.fifo");
+            let mkfifo_ok = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if mkfifo_ok {
+                let fifo_err = write_local_file_sync_with_cfg_dir(
+                    Some(&cwd),
+                    "src/test.fifo",
+                    "pwn",
+                    None,
+                    true,
+                    Some(&cfg_dir),
+                )
+                .unwrap_err();
+                assert!(fifo_err.contains("普通文件"), "expected non-regular file error, got: {fifo_err}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
