@@ -1,5 +1,6 @@
 import {
   ASSISTANT_MEMORY_LIMITS,
+  computeMemoryMeshHitSummary,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeInput,
@@ -49,9 +50,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 14,
+      usefulCount: 11,
       createdAt: baseNow - 45 * DAY_MS,
       updatedAt: baseNow - 2 * DAY_MS,
       lastRecalledAt: baseNow - 3 * HOUR_MS,
+      lastUsedAt: baseNow - 4 * HOUR_MS,
       sourceQuote: "以后下午三点后别提醒我喝咖啡了，改喝温水或者无因焙茶就行。",
       appliesTo: "日常作息与饮品建议",
       evolution: [
@@ -79,9 +82,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 18,
+      usefulCount: 15,
       createdAt: baseNow - 14 * DAY_MS,
       updatedAt: baseNow - 1 * HOUR_MS,
       lastRecalledAt: baseNow - 18 * MIN_MS,
+      lastUsedAt: baseNow - 22 * MIN_MS,
       sourceQuote: "记忆要存在云端统一维护，桌面端和手机端看到的是同一张网。",
       appliesTo: "Herdr Pocket 研发协同",
       topicKey: "space:herdr-pocket:memory-mesh",
@@ -114,9 +119,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 16,
+      usefulCount: 14,
       createdAt: baseNow - 28 * DAY_MS,
       updatedAt: baseNow - 3 * DAY_MS,
       lastRecalledAt: baseNow - 5 * HOUR_MS,
+      lastUsedAt: baseNow - 5 * HOUR_MS,
       sourceQuote: "没明确说发正式版的时候，默认只发测试预发布版。",
       appliesTo: "版本打包与 Release 流程",
       sources: [
@@ -151,9 +158,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 11,
+      usefulCount: 9,
       createdAt: baseNow - 34 * DAY_MS,
       updatedAt: baseNow - 4 * DAY_MS,
       lastRecalledAt: baseNow - 2 * HOUR_MS,
+      lastUsedAt: baseNow - 3 * HOUR_MS,
       appliesTo: "桌面端与移动端 UI 评审",
     },
     {
@@ -172,9 +181,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 13,
+      usefulCount: 10,
       createdAt: baseNow - 30 * DAY_MS,
       updatedAt: baseNow - 1 * DAY_MS,
       lastRecalledAt: baseNow - 4 * HOUR_MS,
+      lastUsedAt: baseNow - 6 * HOUR_MS,
       appliesTo: "所有代码修复与提测门禁",
     },
     {
@@ -193,9 +204,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 8,
+      usefulCount: 5,
       createdAt: baseNow - 21 * DAY_MS,
       updatedAt: baseNow - 5 * DAY_MS,
       lastRecalledAt: baseNow - 22 * HOUR_MS,
+      lastUsedAt: baseNow - 1 * DAY_MS,
       appliesTo: "提醒节奏与日程协调",
     },
     {
@@ -214,6 +227,7 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "inferred",
       validity: "disputed",
       recallCount: 4,
+      usefulCount: 0,
       createdAt: baseNow - 19 * DAY_MS,
       updatedAt: baseNow - 5 * DAY_MS,
       lastRecalledAt: baseNow - 36 * HOUR_MS,
@@ -235,9 +249,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "assistant",
       validity: "needs_review",
       recallCount: 9,
+      usefulCount: 2,
       createdAt: baseNow - 9 * DAY_MS,
       updatedAt: baseNow - 14 * HOUR_MS,
       lastRecalledAt: baseNow - 12 * HOUR_MS,
+      lastUsedAt: baseNow - 2 * DAY_MS,
       appliesTo: "夜间作息关怀（待确认是否开启）",
     },
     {
@@ -256,9 +272,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "owner",
       validity: "current",
       recallCount: 7,
+      usefulCount: 5,
       createdAt: baseNow - 25 * DAY_MS,
       updatedAt: baseNow - 6 * DAY_MS,
       lastRecalledAt: baseNow - 2 * DAY_MS,
+      lastUsedAt: baseNow - 2 * DAY_MS,
       appliesTo: "每周复盘与汇报",
     },
     {
@@ -277,9 +295,11 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "assistant",
       validity: "current",
       recallCount: 3,
+      usefulCount: 1,
       createdAt: baseNow - 32 * DAY_MS,
       updatedAt: baseNow - 10 * DAY_MS,
       lastRecalledAt: baseNow - 9 * DAY_MS,
+      lastUsedAt: baseNow - 9 * DAY_MS,
       appliesTo: "发版前验证流水线",
     },
     {
@@ -297,10 +317,10 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       sourceCount: 1,
       authority: "assistant",
       validity: "current",
-      recallCount: 2,
+      recallCount: 0,
+      usefulCount: 0,
       createdAt: baseNow - 72 * DAY_MS,
       updatedAt: baseNow - 50 * DAY_MS,
-      lastRecalledAt: baseNow - 40 * DAY_MS,
       appliesTo: "日常闲聊与饮品推荐",
     },
     {
@@ -319,6 +339,7 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       authority: "assistant",
       validity: "historical",
       recallCount: 2,
+      usefulCount: 0,
       createdAt: baseNow - 68 * DAY_MS,
       updatedAt: baseNow - 24 * DAY_MS,
       lastRecalledAt: baseNow - 35 * DAY_MS,
@@ -389,13 +410,38 @@ function computeStats(): AssistantMemoryMeshStats {
     historical: 0,
   };
   let pinnedCount = 0;
+  let durableNodes = 0;
+  let transientNodes = 0;
+  let coreNodes = 0;
+  let archivalNodes = 0;
   for (const n of demoMesh.nodes) {
     byTier[n.tier] += 1;
     byValidity[n.validity] += 1;
     if (n.pinned) pinnedCount += 1;
+    const isDurable =
+      n.pinned ||
+      n.authority === "owner" ||
+      n.temporalKind === "stable_preference" ||
+      n.temporalKind === "commitment" ||
+      n.temporalKind === "understanding";
+    if (n.validity !== "historical") {
+      if (isDurable) {
+        durableNodes += 1;
+        coreNodes += 1;
+      } else {
+        archivalNodes += 1;
+      }
+      const isTransient =
+        !n.pinned &&
+        n.authority === "inferred" &&
+        (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
+        Boolean(n.sources?.some((s) => s.kind === "agent_turn"));
+      if (isTransient) transientNodes += 1;
+    }
   }
+  const hitSummary = computeMemoryMeshHitSummary(demoMesh.nodes);
   return {
-    totalNodes: demoMesh.nodes.length,
+    totalNodes: hitSummary.totalNodes,
     totalEdges: demoMesh.edges.length,
     byTier,
     byValidity,
@@ -404,6 +450,23 @@ function computeStats(): AssistantMemoryMeshStats {
     engine: "rust-wasm",
     indexBuildMs: DEMO_DEFAULT_INDEX_BUILD_MS,
     lastQueryMs: demoMeshLastQueryMs,
+    recalledNodes: hitSummary.recalledNodes,
+    neverRecalledNodes: hitSummary.neverRecalledNodes,
+    durableNodes,
+    transientNodes,
+    totalRecallHits: hitSummary.totalRecalls,
+    recalledRatePct: hitSummary.recalledRatePct,
+    coreNodes,
+    archivalNodes,
+    usefulNodes: hitSummary.usefulNodes,
+    totalUsefulHits: hitSummary.totalUseful,
+    effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
+    totalRecalls: hitSummary.totalRecalls,
+    totalUseful: hitSummary.totalUseful,
+    utilizationRatePct: hitSummary.utilizationRatePct,
+    highHitNodes: hitSummary.highHitNodes,
+    needsVerificationNodes: hitSummary.needsVerificationNodes,
+    unhitNodes: hitSummary.unhitNodes,
   };
 }
 
@@ -728,6 +791,7 @@ export const mockAssistantMemoriesApi = {
       authority,
       validity: "current",
       recallCount: 0,
+      usefulCount: 0,
       createdAt: nowMs,
       updatedAt: nowMs,
       ...(input.sourceQuote?.trim() ? { sourceQuote: input.sourceQuote.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) } : {}),

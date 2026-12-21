@@ -2,6 +2,7 @@ import {
   ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   STATUS_INDICATOR_SKINS,
+  computeMemoryMeshHitSummary,
   normalizeLiveAvatarRigConfig,
   normalizeAssistantViewerPlatform,
   normalizeStatusIndicatorSkin,
@@ -2979,6 +2980,7 @@ export async function resetAssistantMemories(
     const removedNodes = cur.nodes.length - kept.length;
     const nextEdges = cur.edges.filter((e) => keptIds.has(e.sourceId) && keptIds.has(e.targetId) && e.relation !== "co_recalled");
     const removedEdges = cur.edges.length - nextEdges.length;
+    const hitSummary = computeMemoryMeshHitSummary(kept);
     const nextStats: AssistantMemoryMeshStats = {
       ...(cur.stats ?? {
         byTier: { hot: 0, warm: 0, cold: 0, dormant: 0 },
@@ -2987,10 +2989,23 @@ export async function resetAssistantMemories(
         indexBuildMs: 0,
         lastQueryMs: 0,
       }),
-      totalNodes: kept.length,
+      totalNodes: hitSummary.totalNodes,
       totalEdges: nextEdges.length,
       pinnedCount: kept.filter((n) => n.pinned).length,
       revision: cur.activeRevision + 1,
+      recalledNodes: hitSummary.recalledNodes,
+      neverRecalledNodes: hitSummary.neverRecalledNodes,
+      totalRecallHits: hitSummary.totalRecalls,
+      recalledRatePct: hitSummary.recalledRatePct,
+      usefulNodes: hitSummary.usefulNodes,
+      totalUsefulHits: hitSummary.totalUseful,
+      effectiveUtilizationPct: hitSummary.effectiveUtilizationPct,
+      totalRecalls: hitSummary.totalRecalls,
+      totalUseful: hitSummary.totalUseful,
+      utilizationRatePct: hitSummary.utilizationRatePct,
+      highHitNodes: hitSummary.highHitNodes,
+      needsVerificationNodes: hitSummary.needsVerificationNodes,
+      unhitNodes: hitSummary.unhitNodes,
     };
     assistantMemoryStore.set((prev) => ({
       ...prev,

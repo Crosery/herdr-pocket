@@ -7,17 +7,38 @@
  */
 import {
   ASSISTANT_MEMORY_LIMITS,
+  classifyMemoryHitBucket,
+  compareMemoryNodesBySort,
+  computeMemoryMeshHitSummary,
+  computeMemoryNodeHitRatePct,
+  computeMemoryUtilizationRatePct,
+  formatMemoryHitRateBadge,
+  formatMemoryUsagePair,
+  normalizeMemoryHitCount,
   type AssistantMemoryAuthority,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeRelation,
+  type AssistantMemoryHitSummary,
   type AssistantMemoryMeshStats,
   type AssistantMemoryNode,
+  type AssistantMemorySortKey,
   type AssistantMemorySource,
   type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
 } from "@herdr-pocket/protocol";
+
+export {
+  classifyMemoryHitBucket,
+  compareMemoryNodesBySort,
+  computeMemoryMeshHitSummary,
+  computeMemoryNodeHitRatePct,
+  computeMemoryUtilizationRatePct,
+  formatMemoryHitRateBadge,
+  formatMemoryUsagePair,
+  normalizeMemoryHitCount,
+};
 
 /** Debounce interval before issuing live `POST /v1/assistant/memories/search` queries. */
 export const MEMORY_SEARCH_DEBOUNCE_MS = 220;
@@ -38,13 +59,35 @@ export const MEMORY_TIER_WARM_THRESHOLD = 0.25;
 /** Attention score threshold for `cold` tier; below this is `dormant`. */
 export const MEMORY_TIER_COLD_THRESHOLD = 0.05;
 
-export type MemoryFilterKey = "all" | "hot" | "pinned" | "review";
+export type MemoryFilterKey =
+  | "all"
+  | "high_hit"
+  | "needs_verification"
+  | "never_recalled"
+  | "unhit"
+  | "hot"
+  | "pinned"
+  | "review";
+
+export type MemorySortKey = AssistantMemorySortKey;
 
 export const MEMORY_FILTER_CHIPS: readonly { key: MemoryFilterKey; label: string }[] = [
   { key: "all", label: "全部" },
+  { key: "high_hit", label: "高命中" },
+  { key: "needs_verification", label: "待验证" },
+  { key: "never_recalled", label: "尚未召回" },
+  { key: "unhit", label: "未命中" },
   { key: "hot", label: "活跃" },
   { key: "pinned", label: "已钉选" },
   { key: "review", label: "待复核" },
+] as const;
+
+export const MEMORY_SORT_CHIPS: readonly { key: MemorySortKey; label: string }[] = [
+  { key: "default", label: "综合" },
+  { key: "hit_rate_desc", label: "命中率高" },
+  { key: "useful_desc", label: "按采用" },
+  { key: "recall_desc", label: "按召回" },
+  { key: "updated_desc", label: "最近更新" },
 ] as const;
 
 export const MEMORY_TEMPORAL_KINDS: readonly AssistantMemoryTemporalKind[] = [
@@ -197,14 +240,62 @@ export function countReviewMemories(stats: AssistantMemoryMeshStats | null, node
   return count;
 }
 
+/** Resolves complete hit-rate summary from server stats with exact client fallback. */
+export function resolveMobileMemoryHitSummary(
+  stats: AssistantMemoryMeshStats | null,
+  nodes: readonly AssistantMemoryNode[],
+): AssistantMemoryHitSummary {
+  const computed = computeMemoryMeshHitSummary(nodes);
+  if (!stats) return computed;
+  const totalNodes = stats.totalNodes ?? computed.totalNodes;
+  const recalledNodes = stats.recalledNodes ?? computed.recalledNodes;
+  const neverRecalledNodes = stats.neverRecalledNodes ?? Math.max(0, totalNodes - recalledNodes);
+  const usefulNodes = stats.usefulNodes ?? computed.usefulNodes;
+  const unhitNodes = stats.unhitNodes ?? computed.unhitNodes;
+  const highHitNodes = stats.highHitNodes ?? computed.highHitNodes;
+  const needsVerificationNodes = stats.needsVerificationNodes ?? computed.needsVerificationNodes;
+  const totalRecalls = stats.totalRecalls ?? stats.totalRecallHits ?? computed.totalRecalls;
+  const totalUseful = stats.totalUseful ?? stats.totalUsefulHits ?? computed.totalUseful;
+  const utilizationRatePct =
+    stats.utilizationRatePct ?? computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
+  const recalledRatePct = stats.recalledRatePct ?? computed.recalledRatePct;
+  const effectiveUtilizationPct = stats.effectiveUtilizationPct ?? computed.effectiveUtilizationPct;
+  return {
+    totalNodes,
+    activeNodes: computed.activeNodes,
+    recalledNodes,
+    neverRecalledNodes,
+    usefulNodes,
+    unhitNodes,
+    highHitNodes,
+    needsVerificationNodes,
+    totalRecalls,
+    totalUseful,
+    utilizationRatePct,
+    recalledRatePct,
+    effectiveUtilizationPct,
+  };
+}
+
 /** Filters and deterministically ranks memory nodes for mobile browsing. */
-export function filterMemoryNodes(nodes: readonly AssistantMemoryNode[], filter: MemoryFilterKey): AssistantMemoryNode[] {
+export function filterMemoryNodes(
+  nodes: readonly AssistantMemoryNode[],
+  filter: MemoryFilterKey,
+  sort: MemorySortKey = "default",
+): AssistantMemoryNode[] {
   const filtered = nodes.filter((node) => {
+    if (filter === "high_hit") return classifyMemoryHitBucket(node) === "high_hit";
+    if (filter === "needs_verification") return classifyMemoryHitBucket(node) === "needs_verification";
+    if (filter === "never_recalled") return classifyMemoryHitBucket(node) === "never_recalled";
+    if (filter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
     if (filter === "hot") return node.tier === "hot";
     if (filter === "pinned") return node.pinned;
     if (filter === "review") return node.validity === "needs_review" || node.validity === "disputed";
     return true;
   });
+  if (sort !== "default") {
+    return filtered.slice().sort((a, b) => compareMemoryNodesBySort(a, b, sort));
+  }
   return filtered.slice().sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     const attnDiff = b.attention - a.attention;

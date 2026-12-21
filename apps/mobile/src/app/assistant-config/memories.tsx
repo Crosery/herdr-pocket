@@ -61,22 +61,29 @@ import {
   MEMORY_FILTER_CHIPS,
   MEMORY_MANUAL_EDGE_RELATIONS,
   MEMORY_SEARCH_DEBOUNCE_MS,
+  MEMORY_SORT_CHIPS,
   MEMORY_TEMPORAL_KINDS,
   MEMORY_TEMPORAL_KIND_LABELS,
   MEMORY_TIER_LABELS,
   MEMORY_VALIDITY_LABELS,
   buildNeighborCountMap,
+  classifyMemoryHitBucket,
   countReviewMemories,
   filterMemoryNodes,
+  formatMemoryHitRateBadge,
   formatMemoryHopLabel,
   formatMemoryNodeSourceBrief,
   formatMemoryScorePercent,
   formatMemorySourceLabel,
   formatMemoryStatsBanner,
+  formatMemoryUsagePair,
+  normalizeMemoryHitCount,
   parseTagInput,
   resolveMemoryNeighbors,
+  resolveMobileMemoryHitSummary,
   type MemoryFilterKey,
   type MemoryNeighborLink,
+  type MemorySortKey,
 } from "../../lib/memoryMeshHelpers";
 import { relTime } from "../../lib/format";
 import { usePalette } from "../../theme/theme";
@@ -95,6 +102,7 @@ export default function AssistantMemoriesScreen() {
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<MemoryFilterKey>("all");
+  const [sortBy, setSortBy] = useState<MemorySortKey>("default");
   const [searching, setSearching] = useState(false);
   const [searchHits, setSearchHits] = useState<AssistantMemorySearchHit[] | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -157,9 +165,13 @@ export default function AssistantMemoriesScreen() {
   }, [memories, searchHits]);
 
   const neighborCounts = useMemo(() => buildNeighborCountMap(memoryEdges), [memoryEdges]);
+  const hitSummary = useMemo(
+    () => resolveMobileMemoryHitSummary(memoryStats, memories ?? []),
+    [memories, memoryStats],
+  );
   const visibleNodes = useMemo(
-    () => (memories ? filterMemoryNodes(memories, filter) : []),
-    [filter, memories],
+    () => (memories ? filterMemoryNodes(memories, filter, sortBy) : []),
+    [filter, memories, sortBy],
   );
   const reviewCount = useMemo(
     () => countReviewMemories(memoryStats, memories ?? []),
@@ -350,6 +362,144 @@ export default function AssistantMemoriesScreen() {
           ) : null}
         </View>
 
+        {/* First-Screen Hit-Rate & Utilization Overview Card */}
+        {totalNodes > 0 ? (
+          <Card
+            style={{
+              paddingHorizontal: space.md,
+              paddingVertical: space.md,
+            }}
+          >
+            <View testID="mobile-memory-hitrate-card" style={{ gap: space.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
+                整体命中率 {hitSummary.utilizationRatePct}%
+              </Text>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                采用 {hitSummary.totalUseful} 次 · 召回 {hitSummary.totalRecalls} 次
+              </Text>
+            </View>
+            <Text style={{ fontSize: 12, color: p.muted }}>
+              实际命中 {hitSummary.effectiveUtilizationPct}%（采用 {hitSummary.usefulNodes}/{hitSummary.totalNodes}） · 曾被召回 {hitSummary.recalledRatePct}%
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                testID="mobile-memory-quick-high-hit"
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => undefined);
+                  handleQueryChange("");
+                  setFilter("high_hit");
+                  setSortBy("useful_desc");
+                }}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: filter === "high_hit" ? p.primary : pressed ? p.surface3 : p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: filter === "high_hit" ? p.primary : p.divider,
+                })}
+              >
+                <Text
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 11.5,
+                    color: filter === "high_hit" ? p.onPrimary : p.ink,
+                  }}
+                >
+                  高命中 {hitSummary.highHitNodes}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                testID="mobile-memory-quick-needs-verification"
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => undefined);
+                  handleQueryChange("");
+                  setFilter("needs_verification");
+                  setSortBy("recall_desc");
+                }}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: filter === "needs_verification" ? p.primary : pressed ? p.surface3 : p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: filter === "needs_verification" ? p.primary : p.divider,
+                })}
+              >
+                <Text
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 11.5,
+                    color: filter === "needs_verification" ? p.onPrimary : p.warn,
+                  }}
+                >
+                  待验证 {hitSummary.needsVerificationNodes}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                testID="mobile-memory-quick-never-recalled"
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => undefined);
+                  handleQueryChange("");
+                  setFilter("never_recalled");
+                  setSortBy("default");
+                }}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: filter === "never_recalled" ? p.primary : pressed ? p.surface3 : p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: filter === "never_recalled" ? p.primary : p.divider,
+                })}
+              >
+                <Text
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 11.5,
+                    color: filter === "never_recalled" ? p.onPrimary : p.muted,
+                  }}
+                >
+                  尚未召回 {hitSummary.neverRecalledNodes}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                testID="mobile-memory-quick-unhit"
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => undefined);
+                  handleQueryChange("");
+                  setFilter("unhit");
+                  setSortBy("recall_desc");
+                }}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: filter === "unhit" ? p.primary : pressed ? p.surface3 : p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: filter === "unhit" ? p.primary : p.divider,
+                })}
+              >
+                <Text
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 11.5,
+                    color: filter === "unhit" ? p.onPrimary : p.muted,
+                  }}
+                >
+                  未命中 {hitSummary.unhitNodes}
+                </Text>
+              </Pressable>
+            </View>
+            </View>
+          </Card>
+        ) : null}
+
         {/* Clean Associative Search Bar */}
         <PocketSearch
           value={query}
@@ -358,7 +508,7 @@ export default function AssistantMemoriesScreen() {
           accessibilityLabel="搜索记忆"
         />
 
-        {/* Filter Pills (browse mode) OR Quiet Search Status */}
+        {/* Filter Pills + Hit-Efficiency Sort (browse mode) OR Quiet Search Status */}
         {isSearchActive ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 2 }}>
             {searching ? <PocketSpinner size={13} color={p.muted} /> : null}
@@ -371,22 +521,52 @@ export default function AssistantMemoriesScreen() {
             </Text>
           </View>
         ) : (
-          <PocketChips>
-            {MEMORY_FILTER_CHIPS.map((chip) => {
-              const suffix = chip.key === "review" && reviewCount > 0 ? ` ${reviewCount}` : "";
-              return (
-                <PocketChip
-                  key={chip.key}
-                  on={filter === chip.key}
-                  label={`${chip.label}${suffix}`}
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => undefined);
-                    setFilter(chip.key);
-                  }}
-                />
-              );
-            })}
-          </PocketChips>
+          <View style={{ gap: space.xs }}>
+            <PocketChips>
+              {MEMORY_FILTER_CHIPS.map((chip) => {
+                const count =
+                  chip.key === "review"
+                    ? reviewCount
+                    : chip.key === "high_hit"
+                      ? hitSummary.highHitNodes
+                      : chip.key === "needs_verification"
+                        ? hitSummary.needsVerificationNodes
+                        : chip.key === "never_recalled"
+                          ? hitSummary.neverRecalledNodes
+                          : chip.key === "unhit"
+                            ? hitSummary.unhitNodes
+                            : 0;
+                const suffix = count > 0 && chip.key !== "all" ? ` ${count}` : "";
+                return (
+                  <PocketChip
+                    key={chip.key}
+                    on={filter === chip.key}
+                    label={`${chip.label}${suffix}`}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => undefined);
+                      setFilter(chip.key);
+                    }}
+                  />
+                );
+              })}
+            </PocketChips>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.faint }}>排序</Text>
+              <PocketChips>
+                {MEMORY_SORT_CHIPS.map((opt) => (
+                  <PocketChip
+                    key={opt.key}
+                    on={sortBy === opt.key}
+                    label={opt.label}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => undefined);
+                      setSortBy(opt.key);
+                    }}
+                  />
+                ))}
+              </PocketChips>
+            </View>
+          </View>
         )}
 
         {/* Calm Minimal Memory List */}
@@ -574,11 +754,14 @@ function MemoryRowCard({
   if (neighborCount > 0) metaParts.push(`${neighborCount} 关联`);
   if (isReview) metaParts.push(MEMORY_VALIDITY_LABELS[node.validity]);
   const metaLine = metaParts.join(" · ");
+  const hitBucket = classifyMemoryHitBucket(node);
+  const usageLine = formatMemoryUsagePair(node);
+  const hitRateBadge = formatMemoryHitRateBadge(node);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${titleText}，${hit ? formatMemoryHopLabel(hit.hop) : metaLine}`}
+      accessibilityLabel={`${titleText}，${usageLine}，${hitRateBadge}，${hit ? formatMemoryHopLabel(hit.hop) : metaLine}`}
       onPress={onPress}
       android_ripple={{ color: p.surface3 }}
       style={({ pressed }) => ({
@@ -606,7 +789,29 @@ function MemoryRowCard({
         </Text>
       ) : null}
 
-      {/* Row 3: 1 minimal meta line */}
+      {/* Row 3: per-item adoption & recall hit-rate readout */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+          {usageLine}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{
+            fontFamily: fonts.mono,
+            fontSize: 11,
+            color:
+              hitBucket === "high_hit"
+                ? p.ink
+                : hitBucket === "needs_verification"
+                  ? p.warn
+                  : p.faint,
+          }}
+        >
+          {hitRateBadge}
+        </Text>
+      </View>
+
+      {/* Row 4: 1 minimal meta line */}
       <Text numberOfLines={1} style={{ fontSize: 12, color: isReview ? p.warn : p.faint }}>
         {metaLine}
       </Text>
@@ -702,6 +907,32 @@ function MemoryDetailSheet({
           <Text style={{ fontSize: 12.5, color: isReview ? p.warn : p.muted, paddingTop: 2 }}>
             {quietMeta}
           </Text>
+          <View
+            style={{
+              marginTop: 4,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              borderRadius: radius.sm,
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+              gap: 3,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.ink }}>
+                {formatMemoryUsagePair(node)}
+              </Text>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                {formatMemoryHitRateBadge(node)}
+              </Text>
+            </View>
+            <Text style={{ fontSize: 11.5, color: p.faint }}>
+              {node.lastUsedAt ? `最近采用 ${relTime(node.lastUsedAt)}` : "尚未采用"}
+              {" · "}
+              {node.lastRecalledAt ? `最近召回 ${relTime(node.lastRecalledAt)}` : "尚未召回"}
+            </Text>
+          </View>
         </View>
 
         {/* Provenance sources & bound calendar tasks with one-click jump */}
@@ -947,7 +1178,7 @@ function MemoryDetailSheet({
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                   <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>显著度 / 活跃度</Text>
                   <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-                    {attentionPct}% · {MEMORY_TIER_LABELS[node.tier]} · 召回 {node.recallCount} 次
+                    {attentionPct}% · {MEMORY_TIER_LABELS[node.tier]} · 采用 {normalizeMemoryHitCount(node.usefulCount)} 次 · 召回 {node.recallCount} 次
                   </Text>
                 </View>
                 <PocketProgress progress={node.attention} color={p.primary} height={5} />
@@ -1004,6 +1235,7 @@ function MemoryDetailSheet({
 
               <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
                 更新于 {relTime(node.updatedAt)}
+                {node.lastUsedAt ? ` · 上次采用 ${relTime(node.lastUsedAt)}` : ""}
                 {node.lastRecalledAt ? ` · 上次召回 ${relTime(node.lastRecalledAt)}` : ""}
               </Text>
             </View>

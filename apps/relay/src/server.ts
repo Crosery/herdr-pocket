@@ -2062,10 +2062,17 @@ export class Relay {
           agentKey: sp.get("agentKey") ?? undefined,
           taskId: sp.get("taskId") ?? undefined,
           spaceName: sp.get("spaceName") ?? undefined,
+          hitBucket: (sp.get("hitBucket") as "high_hit" | "needs_verification" | "never_recalled" | "unhit" | null) ?? undefined,
+          sort: (sp.get("sort") as "default" | "hit_rate_desc" | "useful_desc" | "recall_desc" | "updated_desc" | null) ?? undefined,
           ...(pinned !== undefined ? { pinned } : {}),
           ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0 ? { limit: parsedLimit } : {}),
         });
         sendJson(res, 200, listed);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories/stats" && req.method === "GET") {
+        sendJson(res, 200, { stats: this.memoryMesh.stats() });
         return;
       }
 

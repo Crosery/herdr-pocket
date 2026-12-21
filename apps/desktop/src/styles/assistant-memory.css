@@ -1373,3 +1373,313 @@
 .amm-drawer-maint-body {
   padding-top: 8px;
 }
+
+/* Hit-Rate Overview Cards, Sort Controls & Per-Item Utilization Pills ------- */
+
+.amm-hitrate-hero {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+@container (max-width: 620px) {
+  .amm-hitrate-hero {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.amm-hitrate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.amm-hitrate-label {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.amm-hitrate-value {
+  font-size: calc(19px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--ink);
+}
+
+.amm-hitrate-sub {
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+
+.amm-hitrate-dist-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.amm-hitrate-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.amm-hitrate-chip:hover {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+}
+
+.amm-hitrate-chip.is-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.amm-hitrate-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.amm-subbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.amm-sort-wrap {
+  min-width: 124px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
+.amm-drawer-hit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.amm-drawer-hit-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.amm-drawer-hit-title {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.amm-drawer-hit-rate {
+  font-size: calc(17px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.amm-drawer-hit-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.amm-drawer-hit-metrics strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.amm-drawer-hit-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.amm-drawer-jump-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.amm-drawer-jump-btn:hover {
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+}
+
+.amm-drawer-jump-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.amm-drawer-jump-count {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.amm-drawer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.amm-item-usage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.amm-item-usage-counts {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.amm-hit-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.amm-hit-pill.is-high_hit {
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  color: var(--ink);
+}
+
+.amm-hit-pill.is-needs_verification {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
+  color: var(--warn-text);
+}
+
+.amm-hit-pill.is-never_recalled {
+  background: transparent;
+  border-color: var(--line-soft);
+  color: var(--faint);
+}
+
+.amm-detail-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.amm-detail-usage-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.amm-detail-usage-counts {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.amm-detail-usage-times {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.amm-empty-card {
+  flex-direction: column;
+  gap: 10px;
+}

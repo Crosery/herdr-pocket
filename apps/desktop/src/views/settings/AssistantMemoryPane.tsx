@@ -68,6 +68,7 @@ import {
   EDGE_RELATION_OPTIONS,
   MAX_VISIBLE_DIR_CATEGORIES,
   MEMORY_CATEGORY_PRESETS,
+  MEMORY_SORT_OPTIONS,
   TEMPORAL_KIND_LABELS,
   TEMPORAL_KIND_OPTIONS,
   TIER_LABELS,
@@ -75,21 +76,29 @@ import {
   VALIDITY_OPTIONS,
   buildAssistantPortraitSummary,
   buildMemoryDirectoryCategories,
+  classifyMemoryHitBucket,
   compareMemoryNodesCanonically,
+  computeMemoryMeshHitSummary,
   computeMemoryMeshLayout,
+  computeMemoryUtilizationRatePct,
   computeMeshNeighborhood,
   filterMemoryNodes,
   formatEngineLabel,
   formatHopLabel,
   formatHumanMemorySourceLabel,
+  formatMemoryHitRateBadge,
   formatMemoryNodeSourceBrief,
   formatMemoryPercent,
   formatMemorySourceLabel,
   formatMemoryTimestamp,
+  formatMemoryUsagePair,
+  normalizeMemoryHitCount,
+  sortMemoryNodes,
   stripMemoryMarkdownNoise,
   type MemoryDirectoryCategory,
   type MemoryFilterKey,
   type MemoryPortraitLensId,
+  type MemorySortKey,
 } from "../../lib/assistantMemoryGraph";
 import { closeSettingsFrame, openAgentTab, openTasksTab } from "../../shell/shellStore";
 import "../../styles/assistant-memory.css";
@@ -192,6 +201,7 @@ export function AssistantMemoryPane({
   const state = assistantMemoryStore.use((s) => s);
   const [viewMode, setViewMode] = useState<MemoryViewMode>(initialView);
   const [filter, setFilter] = useState<MemoryFilterKey>("all");
+  const [sortBy, setSortBy] = useState<MemorySortKey>("default");
   const [queryInput, setQueryInput] = useState<string>(() => state.searchQuery);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerDetailOpen, setDrawerDetailOpen] = useState(false);
@@ -222,8 +232,10 @@ export function AssistantMemoryPane({
 
   const utilizationStats = useMemo(() => {
     const s = state.stats;
-    const total = s?.totalNodes ?? state.nodes.length;
-    const recalled = s?.recalledNodes ?? state.nodes.filter((n) => (n.recallCount ?? 0) > 0).length;
+    const computed = computeMemoryMeshHitSummary(state.nodes);
+    const total = s?.totalNodes ?? computed.totalNodes;
+    const recalled = s?.recalledNodes ?? computed.recalledNodes;
+    const neverRecalled = s?.neverRecalledNodes ?? Math.max(0, total - recalled);
     const durable =
       s?.durableNodes ??
       state.nodes.filter(
@@ -247,10 +259,34 @@ export function AssistantMemoryPane({
       ).length;
     const coreNodes = s?.coreNodes ?? durable;
     const archivalNodes = s?.archivalNodes ?? Math.max(0, total - coreNodes);
-    const usefulNodes = s?.usefulNodes ?? state.nodes.filter((n) => n.validity !== "historical" && (n.usefulCount ?? 0) > 0).length;
-    const effectivePct = s?.effectiveUtilizationPct ?? (total > 0 ? Number(((usefulNodes * 100) / total).toFixed(1)) : 0);
-    const ratePct = s?.recalledRatePct ?? (total > 0 ? Number(((recalled * 100) / total).toFixed(1)) : 0);
-    return { total, recalled, durable, transient, coreNodes, archivalNodes, usefulNodes, effectivePct, ratePct };
+    const usefulNodes = s?.usefulNodes ?? computed.usefulNodes;
+    const unhitNodes = s?.unhitNodes ?? computed.unhitNodes;
+    const highHitNodes = s?.highHitNodes ?? computed.highHitNodes;
+    const needsVerificationNodes = s?.needsVerificationNodes ?? computed.needsVerificationNodes;
+    const totalRecalls = s?.totalRecalls ?? s?.totalRecallHits ?? computed.totalRecalls;
+    const totalUseful = s?.totalUseful ?? s?.totalUsefulHits ?? computed.totalUseful;
+    const utilizationRatePct =
+      s?.utilizationRatePct ?? computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
+    const effectivePct = s?.effectiveUtilizationPct ?? computed.effectiveUtilizationPct;
+    const ratePct = s?.recalledRatePct ?? computed.recalledRatePct;
+    return {
+      total,
+      recalled,
+      neverRecalled,
+      durable,
+      transient,
+      coreNodes,
+      archivalNodes,
+      usefulNodes,
+      unhitNodes,
+      highHitNodes,
+      needsVerificationNodes,
+      totalRecalls,
+      totalUseful,
+      utilizationRatePct,
+      effectivePct,
+      ratePct,
+    };
   }, [state.stats, state.nodes]);
 
   const handlePruneStale = async () => {
@@ -419,14 +455,16 @@ export function AssistantMemoryPane({
   const filteredNodes = useMemo(() => {
     if (isSearchingActive) {
       const hitNodes = state.searchHits.map((h) => h.node);
-      return filter === "all" || drawerMode ? hitNodes : filterMemoryNodes(hitNodes, filter);
+      const matched = filter === "all" ? hitNodes : filterMemoryNodes(hitNodes, filter);
+      return sortBy === "default" ? matched : sortMemoryNodes(matched, sortBy);
     }
     if (drawerMode) {
-      if (activeDirectoryCategory) return activeDirectoryCategory.nodes;
-      return [...state.nodes].sort(compareMemoryNodesCanonically);
+      const base = activeDirectoryCategory ? activeDirectoryCategory.nodes : state.nodes;
+      const matched = filter === "all" ? base : filterMemoryNodes(base, filter);
+      return sortMemoryNodes(matched, sortBy);
     }
-    return filterMemoryNodes(state.nodes, filter).sort(compareMemoryNodesCanonically);
-  }, [activeDirectoryCategory, drawerMode, filter, isSearchingActive, state.nodes, state.searchHits]);
+    return sortMemoryNodes(filterMemoryNodes(state.nodes, filter), sortBy);
+  }, [activeDirectoryCategory, drawerMode, filter, isSearchingActive, sortBy, state.nodes, state.searchHits]);
 
   const effectiveSelectedId = useMemo(() => {
     if (selectedId && state.nodes.some((n) => n.id === selectedId)) {
@@ -622,8 +660,26 @@ export function AssistantMemoryPane({
   const editingOriginalFact = editingNodeId ? (nodeById.get(editingNodeId)?.fact ?? "") : "";
   const isFactChangedInEdit = editorMode === "edit" && draft.fact.trim() !== editingOriginalFact.trim();
 
+  const drawerBaseNodes = useMemo(
+    () => (activeDirectoryCategory ? activeDirectoryCategory.nodes : state.nodes),
+    [activeDirectoryCategory, state.nodes],
+  );
+  const drawerBaseSummary = useMemo(() => computeMemoryMeshHitSummary(drawerBaseNodes), [drawerBaseNodes]);
+
+  const drawerHitFilterItems: Array<{ id: MemoryFilterKey; label: string; count: number }> = [
+    { id: "all", label: "全部", count: drawerBaseSummary.totalNodes },
+    { id: "high_hit", label: "高命中", count: drawerBaseSummary.highHitNodes },
+    { id: "needs_verification", label: "待验证", count: drawerBaseSummary.needsVerificationNodes },
+    { id: "never_recalled", label: "尚未召回", count: drawerBaseSummary.neverRecalledNodes },
+    { id: "unhit", label: "未命中", count: drawerBaseSummary.unhitNodes },
+  ];
+
   const filterItems: Array<{ id: MemoryFilterKey; label: string; count: number }> = [
     { id: "all", label: "全部", count: state.nodes.length },
+    { id: "high_hit", label: "高命中", count: utilizationStats.highHitNodes },
+    { id: "needs_verification", label: "待验证", count: utilizationStats.needsVerificationNodes },
+    { id: "never_recalled", label: "尚未召回", count: utilizationStats.neverRecalled },
+    { id: "unhit", label: "未命中", count: utilizationStats.unhitNodes },
     { id: "pinned", label: "已钉选", count: pinnedCount },
     ...(agentSourceCount > 0 ? [{ id: "from_agent" as const, label: "Agent", count: agentSourceCount }] : []),
     ...(taskLinkedCount > 0 ? [{ id: "from_task" as const, label: "任务", count: taskLinkedCount }] : []),
@@ -711,9 +767,79 @@ export function AssistantMemoryPane({
         </PocketButton>
       </div>
 
-      {/* Quiet secondary bar & governance metrics: full-page Settings mode only (drawer uses 2-level portrait directory) */}
+      {/* Quiet secondary bar & hit-rate/governance metrics: full-page Settings mode only (drawer uses 2-level portrait directory) */}
       {!drawerMode ? (
         <>
+          {utilizationStats.total > 0 ? (
+            <section className="amm-hitrate-hero" data-testid="memory-hitrate-hero" aria-label="记忆命中率概览">
+              <div className="amm-hitrate-card" data-testid="memory-stat-hitrate">
+                <span className="amm-hitrate-label">整体命中率</span>
+                <strong className="amm-hitrate-value mono" data-testid="memory-utilization-rate-pct">
+                  {utilizationStats.utilizationRatePct}%
+                </strong>
+                <span className="amm-hitrate-sub mono">
+                  采用 {utilizationStats.totalUseful} 次 · 召回 {utilizationStats.totalRecalls} 次
+                </span>
+              </div>
+              <div className="amm-hitrate-card" data-testid="memory-stat-effective">
+                <span className="amm-hitrate-label">高效采用</span>
+                <strong className="amm-hitrate-value mono">
+                  {utilizationStats.highHitNodes} / {utilizationStats.total}
+                </strong>
+                <span className="amm-hitrate-sub">
+                  实际采用 {utilizationStats.usefulNodes} 条（{utilizationStats.effectivePct}%） · 曾被召回 {utilizationStats.ratePct}%
+                </span>
+              </div>
+              <div className="amm-hitrate-card" data-testid="memory-stat-distribution">
+                <span className="amm-hitrate-label">命中分布</span>
+                <div className="amm-hitrate-dist-row">
+                  <button
+                    type="button"
+                    className={`amm-hitrate-chip${filter === "high_hit" ? " is-active" : ""}`}
+                    data-testid="memory-quick-high-hit"
+                    onClick={() => {
+                      handleClearSearch();
+                      setFilter("high_hit");
+                      setSortBy("useful_desc");
+                    }}
+                  >
+                    <span>高命中</span>
+                    <span className="mono">{utilizationStats.highHitNodes}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`amm-hitrate-chip${filter === "needs_verification" ? " is-active" : ""}`}
+                    data-testid="memory-quick-needs-verification"
+                    onClick={() => {
+                      handleClearSearch();
+                      setFilter("needs_verification");
+                      setSortBy("recall_desc");
+                    }}
+                  >
+                    <span>待验证</span>
+                    <span className="mono">{utilizationStats.needsVerificationNodes}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`amm-hitrate-chip${filter === "never_recalled" ? " is-active" : ""}`}
+                    data-testid="memory-quick-never-recalled"
+                    onClick={() => {
+                      handleClearSearch();
+                      setFilter("never_recalled");
+                      setSortBy("default");
+                    }}
+                  >
+                    <span>尚未召回</span>
+                    <span className="mono">{utilizationStats.neverRecalled}</span>
+                  </button>
+                </div>
+                <span className="amm-hitrate-sub">
+                  点按快速按命中效率筛选
+                </span>
+              </div>
+            </section>
+          ) : null}
+
           <div className="amm-subbar">
             <div className="amm-filters" role="group" aria-label="筛选记忆">
               {filterItems.map((opt) => {
@@ -733,13 +859,24 @@ export function AssistantMemoryPane({
                 );
               })}
             </div>
-            <span
-              className="amm-quiet-summary"
-              data-testid="memory-stats-summary"
-              title={`云端记忆同步 · ${engineTooltip}`}
-            >
-              {`${totalNodes} 条记忆 · ${totalEdges} 关联`}
-            </span>
+            <div className="amm-subbar-right">
+              <div className="amm-sort-wrap" data-testid="memory-sort-select">
+                <PocketSelect
+                  size="sm"
+                  ariaLabel="按命中效率排序"
+                  value={sortBy}
+                  options={[...MEMORY_SORT_OPTIONS]}
+                  onValueChange={(next) => setSortBy(next as MemorySortKey)}
+                />
+              </div>
+              <span
+                className="amm-quiet-summary"
+                data-testid="memory-stats-summary"
+                title={`云端记忆同步 · ${engineTooltip}`}
+              >
+                {`${totalNodes} 条记忆 · ${totalEdges} 关联`}
+              </span>
+            </div>
           </div>
 
           {utilizationStats.total > 0 ? (
@@ -828,6 +965,64 @@ export function AssistantMemoryPane({
                 </section>
               ) : null}
 
+              {utilizationStats.total > 0 ? (
+                <section
+                  className="amm-drawer-hit-card"
+                  data-testid="memory-drawer-hit-summary"
+                  aria-label="记忆命中率统计"
+                >
+                  <div className="amm-drawer-hit-head">
+                    <span className="amm-drawer-hit-title">记忆命中率</span>
+                    <span className="amm-drawer-hit-rate mono" data-testid="memory-drawer-hit-rate-value">
+                      {utilizationStats.utilizationRatePct}%
+                    </span>
+                  </div>
+                  <div className="amm-drawer-hit-metrics">
+                    <span>
+                      实际命中 <strong className="mono">{utilizationStats.effectivePct}%</strong>（{utilizationStats.usefulNodes}/{utilizationStats.total} 条）
+                    </span>
+                    <span className="amm-util-sep" aria-hidden="true">·</span>
+                    <span>
+                      曾被召回 <strong className="mono">{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total} 条）
+                    </span>
+                    <span className="amm-util-sep" aria-hidden="true">·</span>
+                    <span className="mono">
+                      采用 {utilizationStats.totalUseful} 次 / 召回 {utilizationStats.totalRecalls} 次
+                    </span>
+                  </div>
+                  <div className="amm-drawer-hit-actions">
+                    <button
+                      type="button"
+                      className="amm-drawer-jump-btn"
+                      data-testid="memory-drawer-jump-top-useful"
+                      onClick={() => {
+                        setActiveCategoryId("all");
+                        setFilter(utilizationStats.highHitNodes > 0 ? "high_hit" : "all");
+                        setSortBy("useful_desc");
+                        setDrawerDetailOpen(false);
+                      }}
+                    >
+                      <span>高效利用（Top 采用）</span>
+                      <span className="amm-drawer-jump-count mono">{utilizationStats.highHitNodes}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="amm-drawer-jump-btn"
+                      data-testid="memory-drawer-jump-unhit"
+                      onClick={() => {
+                        setActiveCategoryId("all");
+                        setFilter("unhit");
+                        setSortBy("recall_desc");
+                        setDrawerDetailOpen(false);
+                      }}
+                    >
+                      <span>从未命中</span>
+                      <span className="amm-drawer-jump-count mono">{utilizationStats.unhitNodes}</span>
+                    </button>
+                  </div>
+                </section>
+              ) : null}
+
               <section className="amm-dir-section" data-testid="memory-lens-grid" aria-label="记忆分类目录">
                 <div className="amm-dir-section-head">
                   <span className="amm-dir-section-title">分类目录（{directoryCategories.length}）</span>
@@ -837,6 +1032,8 @@ export function AssistantMemoryPane({
                     data-testid="memory-dir-view-all"
                     onClick={() => {
                       setActiveCategoryId("all");
+                      setFilter("all");
+                      setSortBy("default");
                       setDrawerDetailOpen(false);
                     }}
                   >
@@ -856,6 +1053,8 @@ export function AssistantMemoryPane({
                       data-testid={cat.testId}
                       onClick={() => {
                         setActiveCategoryId(cat.id);
+                        setFilter("all");
+                        setSortBy("default");
                         setDrawerDetailOpen(false);
                       }}
                     >
@@ -939,42 +1138,93 @@ export function AssistantMemoryPane({
               </details>
             </div>
           )
-        ) : filteredNodes.length === 0 ? (
-          <div className="amm-empty-card" data-testid="assistant-memory-list">
-            <span>{isSearchingActive ? "没有找到相关记忆" : "还没有记录，点右上角「新建」或聊天时让小羊记下"}</span>
-          </div>
         ) : (
         <div className={`amm-workspace${drawerMode ? " is-drawer-mode" : ""}`}>
           {drawerMode && !drawerDetailOpen && !isSearchingActive && effectiveCategoryId ? (
-            <div className="amm-dir-subhead" data-testid="memory-dir-subhead">
-              <button
-                type="button"
-                className="amm-drawer-back"
-                data-testid="memory-dir-back-btn"
-                onClick={() => setActiveCategoryId(null)}
-              >
-                <ArrowLeft size={13} />
-                <span>全部分类</span>
-              </button>
-              <div className="amm-dir-select-wrap" data-testid="memory-category-select">
-                <PocketSelect
-                  size="sm"
-                  ariaLabel="切换记忆分类"
-                  value={effectiveCategoryId}
-                  options={drawerCategorySelectOptions}
-                  onValueChange={(nextId) => {
-                    setActiveCategoryId(nextId);
-                    setDrawerDetailOpen(false);
+            <>
+              <div className="amm-dir-subhead" data-testid="memory-dir-subhead">
+                <button
+                  type="button"
+                  className="amm-drawer-back"
+                  data-testid="memory-dir-back-btn"
+                  onClick={() => {
+                    setActiveCategoryId(null);
+                    setFilter("all");
+                    setSortBy("default");
                   }}
-                />
+                >
+                  <ArrowLeft size={13} />
+                  <span>全部分类</span>
+                </button>
+                <div className="amm-dir-select-wrap" data-testid="memory-category-select">
+                  <PocketSelect
+                    size="sm"
+                    ariaLabel="切换记忆分类"
+                    value={effectiveCategoryId}
+                    options={drawerCategorySelectOptions}
+                    onValueChange={(nextId) => {
+                      setActiveCategoryId(nextId);
+                      setDrawerDetailOpen(false);
+                    }}
+                  />
+                </div>
               </div>
-            </div>
+              <div className="amm-drawer-controls" data-testid="memory-drawer-controls">
+                <div className="amm-filters" role="group" aria-label="按命中效率筛选">
+                  {drawerHitFilterItems.map((opt) => {
+                    const active = filter === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`amm-filter-tab${active ? " is-active" : ""}`}
+                        aria-pressed={active}
+                        data-testid={`memory-drawer-filter-${opt.id}`}
+                        onClick={() => setFilter(opt.id)}
+                      >
+                        <span>{opt.label}</span>
+                        <span className="amm-filter-count">{opt.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="amm-sort-wrap" data-testid="memory-sort-select">
+                  <PocketSelect
+                    size="sm"
+                    ariaLabel="按命中效率排序"
+                    value={sortBy}
+                    options={[...MEMORY_SORT_OPTIONS]}
+                    onValueChange={(next) => setSortBy(next as MemorySortKey)}
+                  />
+                </div>
+              </div>
+            </>
           ) : null}
+          {filteredNodes.length === 0 ? (
+            <div className="amm-empty-card" data-testid="assistant-memory-list">
+              <span>
+                {isSearchingActive
+                  ? "没有找到相关记忆"
+                  : filter !== "all"
+                    ? "当前命中筛选下暂无记忆"
+                    : "还没有记录，点右上角「新建」或聊天时让小羊记下"}
+              </span>
+              {filter !== "all" ? (
+                <PocketButton size="sm" variant="soft" onClick={() => setFilter("all")}>
+                  查看全部
+                </PocketButton>
+              ) : null}
+            </div>
+          ) : (
+          <>
           {(!drawerMode || !drawerDetailOpen) ? (
           <div className="amm-list-col" data-testid="assistant-memory-list">
             {filteredNodes.map((node) => {
                 const selected = !drawerMode && node.id === effectiveSelectedId;
                 const hit = hitByNodeId.get(node.id);
+                const hitBucket = classifyMemoryHitBucket(node);
+                const usagePairText = formatMemoryUsagePair(node);
+                const hitBadgeText = formatMemoryHitRateBadge(node);
                 const neighborCount = state.edges.reduce(
                   (acc, e) => (e.sourceId === node.id || e.targetId === node.id ? acc + 1 : acc),
                   0,
@@ -996,6 +1246,8 @@ export function AssistantMemoryPane({
                     type="button"
                     className={`amm-item${selected ? " is-selected" : ""}`}
                     data-testid={`memory-list-item-${node.id}`}
+                    data-useful-count={normalizeMemoryHitCount(node.usefulCount)}
+                    data-recall-count={normalizeMemoryHitCount(node.recallCount)}
                     aria-pressed={selected}
                     onClick={() => {
                       setSelectedId(node.id);
@@ -1019,6 +1271,15 @@ export function AssistantMemoryPane({
                     {drawerMode && excerpt ? (
                       <p className="amm-item-excerpt">{excerpt}</p>
                     ) : null}
+                    <div className="amm-item-usage" data-testid={`memory-item-usage-${node.id}`}>
+                      <span className="amm-item-usage-counts mono">{usagePairText}</span>
+                      <span
+                        className={`amm-hit-pill is-${hitBucket}`}
+                        data-testid={`memory-item-hitrate-${node.id}`}
+                      >
+                        {hitBadgeText}
+                      </span>
+                    </div>
                     <div className="amm-item-meta">
                       <span>{node.category || "记忆"}</span>
                       {metaSourceLabel ? (
@@ -1119,6 +1380,26 @@ export function AssistantMemoryPane({
                 </div>
 
                 <p className="amm-detail-fact">{selectedNode.fact}</p>
+
+                <div className="amm-detail-usage" data-testid="memory-detail-usage">
+                  <div className="amm-detail-usage-main">
+                    <span className="amm-detail-usage-counts mono">
+                      {formatMemoryUsagePair(selectedNode)}
+                    </span>
+                    <span className={`amm-hit-pill is-${classifyMemoryHitBucket(selectedNode)}`}>
+                      {formatMemoryHitRateBadge(selectedNode)}
+                    </span>
+                  </div>
+                  <div className="amm-detail-usage-times">
+                    <span>
+                      最近采用：{selectedNode.lastUsedAt ? formatMemoryTimestamp(selectedNode.lastUsedAt) : "尚未采用"}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      最近召回：{selectedNode.lastRecalledAt ? formatMemoryTimestamp(selectedNode.lastRecalledAt) : "尚未召回"}
+                    </span>
+                  </div>
+                </div>
 
                 {selectedNode.tags.length > 0 ? (
                   <div className="amm-tags-row">
@@ -1382,7 +1663,7 @@ export function AssistantMemoryPane({
                 <details className="amm-more" data-testid="memory-details-drawer">
                   <summary className="amm-more-summary">
                     <span>
-                      详细信息 · 可信度 {formatMemoryPercent(selectedNode.confidence)} · 召回 {selectedNode.recallCount} 次
+                      详细信息 · 可信度 {formatMemoryPercent(selectedNode.confidence)} · {formatMemoryUsagePair(selectedNode)}
                     </span>
                     <ChevronDown size={13} className="amm-more-chevron" />
                   </summary>
@@ -1402,7 +1683,7 @@ export function AssistantMemoryPane({
                           />
                         </div>
                         <div className="amm-meter-sub">
-                          {TIER_LABELS[selectedNode.tier]} · 召回 {selectedNode.recallCount} 次
+                          {TIER_LABELS[selectedNode.tier]} · {formatMemoryUsagePair(selectedNode)}
                         </div>
                       </div>
 
@@ -1456,6 +1737,8 @@ export function AssistantMemoryPane({
             )}
           </section>
           ) : null}
+          </>
+          )}
         </div>
         )
       ) : (
