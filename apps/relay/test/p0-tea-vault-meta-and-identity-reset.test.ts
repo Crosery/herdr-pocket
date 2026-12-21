@@ -525,9 +525,10 @@ test("POST /v1/tea/identity/reset enforces strict auth, confirmReset:true, cross
     },
   });
   assert.equal(handledVaultUpdated, true);
-  // Wait for async init() triggered by vault_updated to finish refreshing vaultMeta
-  for (let i = 0; i < 40; i += 1) {
-    if (aliceOld.getSnapshot().vaultMeta?.boundDeviceNames.includes("我的新 Mac")) break;
+  // Wait for async init() triggered by vault_updated to finish PBKDF2 vault open & settle initializing=false
+  for (let i = 0; i < 120; i += 1) {
+    const snap = aliceOld.getSnapshot();
+    if (!snap.initializing && snap.vaultMeta?.boundDeviceNames.includes("我的新 Mac")) break;
     await new Promise((r) => setTimeout(r, 25));
   }
   assert.equal(aliceOld.getSnapshot().vaultLocked, true);
