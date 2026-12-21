@@ -25,6 +25,14 @@ import {
   type TeaTransport,
   type TeaTransportRequestOptions,
 } from "@herdr-pocket/protocol";
+import { assistantStore } from "../src/lib/assistant.ts";
+import { settingsStore } from "../src/lib/store.ts";
+import {
+  getOrCreateLocalTeaVaultSyncKey,
+  resetAndInitTeaHouse,
+  stopTeaHouse,
+  teaHouseStore,
+} from "../src/lib/teaHouse.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
@@ -442,6 +450,78 @@ async function assertButtonUnoccluded(browser: HeadlessCdpSession, selector: str
 }
 
 describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked States & Zero-Clip Box Model (Real Chrome + Real Relay)", () => {
+  test("[P1-1] Desktop resetAndInitTeaHouse preserves localStorage & store vaultSyncKey when POST /v1/tea/identity/reset fails (404/500/network)", async () => {
+    const origFetch = globalThis.fetch;
+    const memStorage = new Map<string, string>();
+    const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (k: string) => memStorage.get(k) ?? null,
+        setItem: (k: string, v: string) => { memStorage.set(k, v); },
+        removeItem: (k: string) => { memStorage.delete(k); },
+        clear: () => { memStorage.clear(); },
+      },
+    });
+
+    const server = "https://legacy-relay-reset-fail.example.com";
+    let failStatus: number | "network" = 404;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/v1/tea/identity/reset") && init?.method === "POST") {
+        if (failStatus === "network") throw new Error("offline");
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "not found" } }), {
+          status: failStatus,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    try {
+      stopTeaHouse();
+      settingsStore.set({ server, deviceId: "desktop-preserve-key", deviceName: "测试 Mac" });
+      assistantStore.set((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, teaHouseEnabled: true },
+      }));
+      const originalKey = getOrCreateLocalTeaVaultSyncKey(server, false);
+      teaHouseStore.set((prev) => ({ ...prev, vaultSyncKey: originalKey, vaultLocked: true }));
+
+      for (const mode of [404, 500, "network"] as const) {
+        failStatus = mode;
+        await assert.rejects(() => resetAndInitTeaHouse());
+        assert.equal(
+          getOrCreateLocalTeaVaultSyncKey(server, false),
+          originalKey,
+          `localStorage vaultSyncKey must remain intact on ${mode}`,
+        );
+        assert.equal(
+          teaHouseStore.get().vaultSyncKey,
+          originalKey,
+          `store vaultSyncKey must remain intact on ${mode}`,
+        );
+      }
+    } finally {
+      stopTeaHouse();
+      assistantStore.set((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, teaHouseEnabled: false },
+      }));
+      globalThis.fetch = origFetch;
+      if (origLocalStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, "localStorage", {
+          configurable: true,
+          writable: true,
+          value: origLocalStorage,
+        });
+      }
+    }
+  });
+
   test("Empty-shell one-click init, populated confirm-reset, initialized single-welcome, and Light+Dark Full/640px/396px zero-clip audit", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     if (!chromeBin) {
@@ -829,6 +909,91 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     const afterConfirmVault = relay.tea.getVault(thirdDesktopDev.device.id, "default");
     assert.equal(afterConfirmVault.hasSocialData, false);
     assert.deepEqual(afterConfirmVault.boundDeviceNames, ["第三台新 Mac"]);
+
+    // =========================================================================
+    // SCENARIO 4 [P1-2]: 640px Wide Split Side Card -> transitions to vaultLocked -> MUST collapse to single-col (0 empty 403px void, 0 dead tabs, visible Back/Close)
+    // =========================================================================
+    await browser.eval(`document.querySelector('[data-testid="tea-shrink-to-sidecard-btn"]').click()`);
+    await browser.waitUntil<boolean>(
+      `Boolean(document.querySelector('[data-testid="tea-side-panel"]'))`,
+      "shrunk to side card before wide-split lock transition",
+    );
+    await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
+    await browser.waitUntil<boolean>(
+      `Boolean(document.querySelector('#assistant-profile.is-tea-wide'))`,
+      "side card expanded to 640px wide split while unlocked",
+    );
+    await new Promise((r) => setTimeout(r, 260));
+    const wideBeforeLock = await browser.eval<number>(
+      `Math.round(document.getElementById("assistant-profile").getBoundingClientRect().width)`,
+    );
+    assert.ok(wideBeforeLock >= 560, `Expected 640px wide split before lock, got ${wideBeforeLock}px`);
+
+    // Another device resets & uploads a fresh vault with a different sync key -> open 640px side card receives identity_reset + vault_updated -> transitions live into vaultLocked!
+    await fetch(`${relayUrl}/v1/tea/identity/reset`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${setupDev.token}` },
+      body: JSON.stringify({ confirmReset: true }),
+    });
+    const fourthEngine = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(relayPort, setupDev.token),
+      deviceId: setupDev.device.id,
+      accountId: "default",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "我的 Mac 2",
+    });
+    await fourthEngine.init();
+
+    await browser.waitUntil<boolean>(
+      `Boolean(document.querySelector('[data-testid="tea-side-init-card"]'))`,
+      "640px side card transitioned live into locked init card",
+    );
+    await new Promise((r) => setTimeout(r, 280));
+
+    const lockedSideAudit = await browser.eval<{
+      cardWidth: number;
+      hasWideCardClass: boolean;
+      hasWidePanelClass: boolean;
+      deadTabCount: number;
+      initCardWidth: number;
+      panelWidth: number;
+      hasBackBtn: boolean;
+      hasCloseBtn: boolean;
+      hasExpandFullBtn: boolean;
+    }>(`(() => {
+      const card = document.getElementById("assistant-profile");
+      const panel = document.querySelector('[data-testid="tea-side-panel"]');
+      const initCard = document.querySelector('[data-testid="tea-side-init-card"]');
+      const closeBtn = card?.querySelector('[data-testid="dot-teahouse-head"] button[aria-label="收起侧栏卡片"], [data-testid="dot-teahouse-head"] .pk-icon-btn');
+      return {
+        cardWidth: Math.round(card.getBoundingClientRect().width),
+        hasWideCardClass: card.classList.contains("is-tea-wide"),
+        hasWidePanelClass: panel.classList.contains("is-wide"),
+        deadTabCount: panel.querySelectorAll('[data-testid^="tea-comp-tab-"]').length,
+        initCardWidth: Math.round(initCard.getBoundingClientRect().width),
+        panelWidth: Math.round(panel.getBoundingClientRect().width),
+        hasBackBtn: Boolean(card.querySelector('[data-testid="dot-teahouse-back-btn"]')),
+        hasCloseBtn: Boolean(closeBtn),
+        hasExpandFullBtn: Boolean(panel.querySelector('[data-testid="tea-side-open-full-btn"]')),
+      };
+    })()`);
+
+    assert.equal(lockedSideAudit.hasWideCardClass, false, "Locked side card MUST exit .is-tea-wide (zero 403px right void)");
+    assert.equal(lockedSideAudit.hasWidePanelClass, false, "Locked side panel MUST exit .is-wide");
+    assert.ok(
+      lockedSideAudit.cardWidth <= 424,
+      `Locked side card must collapse to ~396px single column, got ${lockedSideAudit.cardWidth}px`,
+    );
+    assert.equal(lockedSideAudit.deadTabCount, 0, "Locked side card MUST hide dead 消息/好友/名片 tabs");
+    assert.ok(
+      lockedSideAudit.initCardWidth >= lockedSideAudit.panelWidth * 0.85,
+      `Locked init card (${lockedSideAudit.initCardWidth}px) must fill side panel (${lockedSideAudit.panelWidth}px) cleanly without empty right void`,
+    );
+    assert.equal(lockedSideAudit.hasBackBtn, true, "Back button must stay visible");
+    assert.equal(lockedSideAudit.hasCloseBtn, true, "Close button must stay visible");
+    assert.equal(lockedSideAudit.hasExpandFullBtn, true, "Expand-full button must stay visible");
+    await assertButtonUnoccluded(browser, '[data-testid="dot-teahouse-back-btn"]', "locked side back button");
+    await assertButtonUnoccluded(browser, '[data-testid="tea-side-open-full-btn"]', "locked side expand-full button");
 
     assert.deepEqual(browser.pageErrors, [], `Zero page errors allowed: ${JSON.stringify(browser.pageErrors)}`);
     assert.deepEqual(browser.consoleErrors, [], `Zero console errors allowed: ${JSON.stringify(browser.consoleErrors)}`);

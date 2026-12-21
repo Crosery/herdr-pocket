@@ -619,7 +619,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   const activeInviteValid = Boolean(state.activeInvite && state.activeInvite.invite.expiresAt > now);
   const subView: TeaSideSubView = state.sideSubView;
-  const wideSplit = state.sideExpanded && subView === "chats";
+  const wideSplit = !state.vaultLocked && state.sideExpanded && subView === "chats";
 
   const copyText = async (text: string, okMsg: string) => {
     try {
@@ -899,35 +899,45 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
   };
 
   // Single-column phone-companion drilled into a live thread
-  if (!wideSplit && state.sideThreadRoomId && threadRoom) {
+  if (!state.vaultLocked && !wideSplit && state.sideThreadRoomId && threadRoom) {
     return renderThreadColumn(threadRoom, true);
   }
 
   return (
     <div className={`tea-side-panel${wideSplit ? " is-wide" : ""}`} data-testid="tea-side-panel">
-      {/* Top Companion Toolbar: Segmented Switcher + 2-Column Split Toggle + Invite */}
+      {/* Top Companion Toolbar: Segmented Switcher (unlocked) or Locked Status + Full Expand */}
       <div className="tea-comp-toolbar" data-testid="tea-comp-toolbar">
-        <div className="tea-comp-seg" role="tablist" aria-label="茶话会视图">
-          {(
-            [
-              ["chats", "消息"],
-              ["contacts", "好友"],
-              ["card", "名片"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={subView === id}
-              className={`tea-comp-seg-btn${subView === id ? " is-active" : ""}`}
-              data-testid={`tea-comp-tab-${id}`}
-              onClick={() => setTeaSideSubView(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {!state.vaultLocked ? (
+          <div className="tea-comp-seg" role="tablist" aria-label="茶话会视图">
+            {(
+              [
+                ["chats", "消息"],
+                ["contacts", "好友"],
+                ["card", "名片"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={subView === id}
+                className={`tea-comp-seg-btn${subView === id ? " is-active" : ""}`}
+                data-testid={`tea-comp-tab-${id}`}
+                onClick={() => setTeaSideSubView(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span
+            className="tea-section-title truncate"
+            data-testid="tea-side-locked-toolbar-label"
+          >
+            <KeyRound size={12} />
+            <span>{vaultSummary.isEmptyShell ? "待本机初始化" : "多端同步待解锁"}</span>
+          </span>
+        )}
         <div className="tea-comp-actions">
           {!state.vaultLocked ? (
             <>

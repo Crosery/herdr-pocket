@@ -720,6 +720,7 @@ export class TeaStore {
     accountDevices: string[];
     otherAccountBoundDevices: ReadonlySet<string>;
     peerRemovedNotifications: Array<{ targetDevices: string[]; peerIdentityId: string; roomId?: string }>;
+    groupMemberLeftNotifications: Array<{ targetDevices: string[]; roomId: string }>;
     cleared: TeaIdentityResetResponse["cleared"];
   } {
     if (params.confirmReset !== true) {
@@ -774,6 +775,7 @@ export class TeaStore {
       }
 
       const peerRemovedNotifications: Array<{ targetDevices: string[]; peerIdentityId: string; roomId?: string }> = [];
+      const groupMemberLeftNotifications: Array<{ targetDevices: string[]; roomId: string }> = [];
       const cleared: TeaIdentityResetResponse["cleared"] = {
         identities: 0,
         vaults: 0,
@@ -859,6 +861,9 @@ export class TeaStore {
             .prepare("SELECT COUNT(*) AS cnt FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
             .get(grpId) as { cnt: number };
           if (Number(remaining.cnt) === 0) {
+            cleared.invites += Number(
+              this.db.prepare("DELETE FROM tea_invites WHERE room_id = ?").run(grpId).changes,
+            );
             cleared.messages += Number(
               this.db.prepare("DELETE FROM tea_messages WHERE room_id = ?").run(grpId).changes,
             );
@@ -869,15 +874,14 @@ export class TeaStore {
               this.db.prepare("DELETE FROM tea_rooms WHERE id = ?").run(grpId).changes,
             );
           } else {
-            // Remaining external members should refresh membership metadata.
+            // Remaining external members must ONLY receive tea_room_update(member_left), NEVER peer_removed(grpId).
             const remainingMembers = this.db
               .prepare("SELECT identity_id FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
               .all(grpId) as Array<{ identity_id: string }>;
             const targetDevices = this.devicesForIdentities(remainingMembers.map((m) => m.identity_id));
             if (targetDevices.length > 0) {
-              peerRemovedNotifications.push({
+              groupMemberLeftNotifications.push({
                 targetDevices,
-                peerIdentityId: identityIds[0]!,
                 roomId: grpId,
               });
             }
@@ -932,6 +936,7 @@ export class TeaStore {
         accountDevices: [...accountDeviceSet],
         otherAccountBoundDevices,
         peerRemovedNotifications,
+        groupMemberLeftNotifications,
         cleared,
       };
     });

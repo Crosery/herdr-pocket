@@ -351,6 +351,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const teaSideSubView = teaHouseStore.use(s => s.sideSubView);
   const teaSideExpanded = teaHouseStore.use(s => s.sideExpanded);
   const teaSideThreadRoomId = teaHouseStore.use(s => s.sideThreadRoomId);
+  const teaVaultLocked = teaHouseStore.use(s => s.vaultLocked);
   const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
@@ -375,8 +376,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   }, [checks, devices]);
   if (!mounted) return null;
   const activeSideTab = teaHouseEnabled ? teaSideTab : "assistant";
-  const inTeaThread = activeSideTab === "teahouse" && Boolean(teaSideThreadRoomId);
-  const inTeaWide = activeSideTab === "teahouse" && teaSideExpanded && teaSideSubView === "chats";
+  const inTeaThread = activeSideTab === "teahouse" && !teaVaultLocked && Boolean(teaSideThreadRoomId);
+  const inTeaWide = activeSideTab === "teahouse" && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
   const count = stats ?? summary;

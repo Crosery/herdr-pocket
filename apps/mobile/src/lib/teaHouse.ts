@@ -687,12 +687,8 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
     const scopeKey = `${server}::${effectiveDeviceId}`;
 
+    // Generate candidate secret in memory ONLY; persist & swap ONLY after Relay reset returns 200 OK!
     const freshSecret = generateTeaVaultSyncKey();
-    if (isDemo) {
-      ephemeralDemoVaultSecret = freshSecret;
-    } else {
-      await writeSecretWithFallback(vaultSyncKeyStorageKey(server), freshSecret);
-    }
 
     let engine = activeEngine;
     let gen = engineGeneration;
@@ -700,6 +696,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       teardownEngine(true);
       gen = ++engineGeneration;
       activeScopeKey = scopeKey;
+      const existingSecret = await getOrCreateLocalVaultSyncKey(server, isDemo);
       let transport: TeaTransport;
       let demoHandle: DemoTeaTransportHandle | null = null;
       if (isDemo) {
@@ -712,7 +709,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       engine = new TeaHouseEngine({
         transport,
         deviceId: effectiveDeviceId,
-        pairSecret: freshSecret,
+        pairSecret: existingSecret,
         ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
         storage: isDemo ? undefined : createServerScopedKeyStorage(server),
         onChange: (snap) => applyEngineSnapshot(gen, snap),
@@ -740,20 +737,34 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           void engine!.handleServerFrame(frame).catch(() => {});
         });
       }
+      set({ vaultSyncKey: existingSecret, hasCustomPairSecret: !isDemo });
     }
 
     set({
       initializing: true,
       error: null,
       isDemo,
-      vaultSyncKey: freshSecret,
-      hasCustomPairSecret: !isDemo,
-      activeInvite: null,
-      pendingInvitePreview: null,
     });
 
     try {
-      await engine.resetAndReinitialize({ newPairSecret: freshSecret });
+      await engine.resetAndReinitialize({
+        newPairSecret: freshSecret,
+        onResetConfirmed: async () => {
+          if (isDemo) {
+            ephemeralDemoVaultSecret = freshSecret;
+          } else {
+            await writeSecretWithFallback(vaultSyncKeyStorageKey(server), freshSecret);
+          }
+          if (gen === engineGeneration) {
+            set({
+              vaultSyncKey: freshSecret,
+              hasCustomPairSecret: !isDemo,
+              activeInvite: null,
+              pendingInvitePreview: null,
+            });
+          }
+        },
+      });
       if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) {
         return false;
       }
@@ -763,7 +774,6 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       if (gen === engineGeneration) {
         set({
           initializing: false,
-          ready: false,
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -788,10 +798,42 @@ export async function updateMobileTeaProfile(patch: TeaProfilePatch): Promise<Te
 registerTeaFrameListener((frame) => {
   if (useAssistant.getState().teaHouseEnabled !== true) return;
   if (!isTeaIncomingFrame(frame)) return;
-  if (activeEngine && useTeaHouse.getState().ready) {
+  const isIdentityReset = frame.type === "tea_event" && frame.event?.kind === "identity_reset";
+  const isVaultUpdated = frame.type === "tea_event" && frame.event?.kind === "vault_updated";
+
+  // Delegate directly to any existing engine regardless of `ready` so `identity_reset` /
+  // `vault_updated` NEVER trigger `ensureInitialized()` in the middle of another device's reset.
+  if (activeEngine && (useTeaHouse.getState().ready || isIdentityReset || isVaultUpdated)) {
     void activeEngine.handleServerFrame(frame).catch(() => {});
     return;
   }
+
+  // Cold mobile client (no active engine yet) receiving `identity_reset`: lock locally without
+  // hitting Relay so the resetting device can finish creating & uploading its new vault cleanly.
+  if (isIdentityReset) {
+    const { server, deviceId } = useSettings.getState();
+    const isDemo = server ? isMockServer(server) : false;
+    const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
+    if (frame.event?.kind === "identity_reset" && frame.event.byDeviceId !== effectiveDeviceId) {
+      useTeaHouse.setState({
+        ready: false,
+        initializing: false,
+        vaultLocked: true,
+        vaultMeta: null,
+        identity: null,
+        peers: [],
+        rooms: [],
+        messagesByRoom: {},
+        unreadByRoom: {},
+        totalUnread: 0,
+        activeRoomId: null,
+        activeInvite: null,
+        pendingInvitePreview: null,
+      });
+    }
+    return;
+  }
+
   void useTeaHouse
     .getState()
     .ensureInitialized()

@@ -232,12 +232,13 @@ function applyEngineSnapshot(snap: TeaEngineSnapshot): void {
           ? prev.activeRoomId
           : firstRoomId;
     const validSideThread =
-      prev.sideThreadRoomId && snap.rooms.some((r) => r.id === prev.sideThreadRoomId)
+      !snap.vaultLocked && prev.sideThreadRoomId && snap.rooms.some((r) => r.id === prev.sideThreadRoomId)
         ? prev.sideThreadRoomId
         : null;
     return {
       ...prev,
       ...snap,
+      ...(snap.vaultLocked ? { sideExpanded: false } : {}),
       activeRoomId: validActive,
       sideThreadRoomId: validSideThread,
     };
@@ -494,10 +495,11 @@ export function setTeaSideSubView(view: TeaSideSubView): void {
 
 export function setTeaSideExpanded(expanded: boolean): void {
   const prev = teaHouseStore.get();
-  const nextRoomId = expanded
+  const effectiveExpanded = prev.vaultLocked ? false : expanded;
+  const nextRoomId = effectiveExpanded
     ? prev.sideThreadRoomId ?? prev.activeRoomId ?? prev.rooms[0]?.id ?? null
     : null;
-  if (expanded && nextRoomId) {
+  if (effectiveExpanded && nextRoomId) {
     activeEngine?.setActiveRoom(nextRoomId);
   }
   teaHouseStore.set((cur) => {
@@ -508,7 +510,7 @@ export function setTeaSideExpanded(expanded: boolean): void {
     }
     return {
       ...cur,
-      sideExpanded: expanded,
+      sideExpanded: effectiveExpanded,
       sideThreadRoomId: nextRoomId,
       ...(nextRoomId ? { activeRoomId: nextRoomId, unreadByRoom: nextUnread } : {}),
     };
@@ -809,25 +811,30 @@ export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
   const st = settingsStore.get();
   const server = st.server || "demo://local";
   const demoMode = isMockServer(server);
+  // Generate candidate sync key in memory ONLY; persist & swap strictly AFTER Relay confirms reset (200 OK).
   const freshSecret = generateTeaVaultSyncKey();
-  if (demoMode) {
-    ephemeralDemoVaultSecret = freshSecret;
-  } else {
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(vaultSyncKeyStorageKey(server), freshSecret);
+  const identity = await engine.resetAndReinitialize({
+    newPairSecret: freshSecret,
+    onResetConfirmed: () => {
+      if (demoMode) {
+        ephemeralDemoVaultSecret = freshSecret;
+      } else {
+        try {
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem(vaultSyncKeyStorageKey(server), freshSecret);
+          }
+        } catch {
+          // ignore storage errors
+        }
       }
-    } catch {
-      // ignore storage errors
-    }
-  }
-  teaHouseStore.set((prev) => ({
-    ...prev,
-    vaultSyncKey: freshSecret,
-    activeInvite: null,
-    confirmInvite: null,
-  }));
-  const identity = await engine.resetAndReinitialize({ newPairSecret: freshSecret });
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        vaultSyncKey: freshSecret,
+        activeInvite: null,
+        confirmInvite: null,
+      }));
+    },
+  });
   teaHouseStore.set((prev) => ({
     ...prev,
     e2eeModalOpen: false,

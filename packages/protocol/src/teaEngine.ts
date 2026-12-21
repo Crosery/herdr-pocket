@@ -425,19 +425,16 @@ export class TeaHouseEngine {
     newPairSecret?: string;
     displayName?: string;
     avatarId?: string;
+    /** Invoked strictly AFTER `POST /v1/tea/identity/reset` succeeds (200 OK), right before re-initializing. */
+    onResetConfirmed?: () => Promise<void> | void;
   }): Promise<TeaPublicIdentity> {
+    let validatedNewSecret: string | undefined;
     if (opts?.newPairSecret !== undefined) {
       const clean = opts.newPairSecret.trim();
       if (clean.length < 8) {
         throw new Error("同步密钥或口令至少需要 8 个字符");
       }
-      this.pairSecret = clean;
-    }
-    if (opts?.displayName !== undefined) {
-      this.displayName = normalizeTeaTitle(opts.displayName) || null;
-    }
-    if (opts?.avatarId !== undefined) {
-      this.avatarId = opts.avatarId;
+      validatedNewSecret = clean;
     }
 
     this.initializing = true;
@@ -452,6 +449,18 @@ export class TeaHouseEngine {
           confirmReset: true,
         },
       });
+      // Commit new pairSecret / profile & invoke persistence callback ONLY after server reset succeeded!
+      if (validatedNewSecret !== undefined) {
+        this.pairSecret = validatedNewSecret;
+      }
+      if (opts?.displayName !== undefined) {
+        this.displayName = normalizeTeaTitle(opts.displayName) || null;
+      }
+      if (opts?.avatarId !== undefined) {
+        this.avatarId = opts.avatarId;
+      }
+      await opts?.onResetConfirmed?.();
+
       this.clearLocalIdentityState();
       if (this.storage) {
         await this.storage.removeItem(this.storageKey());
@@ -1184,7 +1193,9 @@ export class TeaHouseEngine {
           frame.event.roomId ||
           (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, removedPeerId) : null);
         this.peers = this.peers.filter((p) => p.peerIdentityId !== removedPeerId);
-        if (dmRoomId) {
+        // Defense-in-depth: `peer_removed` must ONLY prune DM rooms, never wipe a surviving group room.
+        const targetRoom = dmRoomId ? this.rooms.get(dmRoomId) : undefined;
+        if (dmRoomId && (!targetRoom || targetRoom.kind === "dm")) {
           this.rooms.delete(dmRoomId);
           this.messagesByRoom.delete(dmRoomId);
           this.msgIdsByRoom.delete(dmRoomId);

@@ -535,3 +535,169 @@ test("POST /v1/tea/identity/reset enforces strict auth, confirmReset:true, cross
   // Initiator's vault on Relay remains completely intact (zero 409 overwrite)
   assert.equal(relay.tea.getVault(aliceNewDev.device.id, "default").identity?.identityId, newAliceId.identityId);
 });
+
+test("[P2-1 & P1-1] 3-person group survives 1 member reset without peer_removed wipe, destroyed empty group cleans orphan invites, and failed reset preserves pairSecret", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-tea-group-survive-"));
+  const dbPath = path.join(tmpDir, "relay.db");
+  const relay = new Relay({
+    dbPath,
+    adminToken: "admin-p2-group-survive",
+    publicUrl: "https://pocket.example.com",
+    log: () => {},
+    releasePollIntervalMs: 0,
+  });
+  const port = await relay.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const aliceDev = relay.store.createDevice({ kind: "viewer", name: "Alice Mac" });
+  const bobDev = relay.store.createDevice({ kind: "viewer", name: "Bob Mac" });
+  const carolDev = relay.store.createDevice({ kind: "viewer", name: "Carol Mac" });
+
+  const aliceSyncKey = generateTeaVaultSyncKey();
+  const alice = new TeaHouseEngine({
+    transport: makeHttpTransport(port, aliceDev.token),
+    deviceId: aliceDev.device.id,
+    accountId: "alice",
+    pairSecret: aliceSyncKey,
+    displayName: "Alice",
+  });
+  const bob = new TeaHouseEngine({
+    transport: makeHttpTransport(port, bobDev.token),
+    deviceId: bobDev.device.id,
+    accountId: "bob",
+    pairSecret: generateTeaVaultSyncKey(),
+    displayName: "Bob",
+  });
+  const carol = new TeaHouseEngine({
+    transport: makeHttpTransport(port, carolDev.token),
+    deviceId: carolDev.device.id,
+    accountId: "carol",
+    pairSecret: generateTeaVaultSyncKey(),
+    displayName: "Carol",
+  });
+  const [, bobId, carolId] = await Promise.all([alice.init(), bob.init(), carol.init()]);
+
+  // 1. Create a 3-person shared group (Alice + Bob + Carol) and exchange messages
+  const sharedGrp = await alice.createGroup("三人存活研发群", [bobId.identityId, carolId.identityId]);
+  await Promise.all([bob.syncAll(), carol.syncAll()]);
+  await alice.sendMessage(sharedGrp.id, "Alice 的历史消息");
+  const bobMsg = await bob.sendMessage(sharedGrp.id, "Bob 必须保留的群消息");
+  const carolMsg = await carol.sendMessage(sharedGrp.id, "Carol 必须保留的群消息");
+  await Promise.all([bob.syncAll(), carol.syncAll()]);
+
+  // 2. Create a 2-person group (Alice + Bob), Bob creates an unconsumed group invite, then Bob leaves so Alice is the sole remaining member
+  const orphanGrp = await alice.createGroup("即将变空的群", [bobId.identityId]);
+  await bob.syncAll();
+  await bob.createInvite("group", orphanGrp.id);
+  await bob.leaveRoom(orphanGrp.id);
+
+  // 3. Connect real WS listeners for Bob and Carol
+  const bobWs = await openViewerWs(port, bobDev.token);
+  const carolWs = await openViewerWs(port, carolDev.token);
+  t.after(() => {
+    bobWs.close();
+    carolWs.close();
+  });
+
+  // 4. [P1-1] Verify failed resetAndReinitialize on engine preserves original pairSecret & does not call onResetConfirmed
+  let confirmedCalled = false;
+  const failingEngine = new TeaHouseEngine({
+    transport: {
+      async request<T>(reqPath: string, opts?: TeaTransportRequestOptions): Promise<T> {
+        if (reqPath === "/v1/tea/identity/reset") {
+          throw Object.assign(new Error("Simulated 500"), { status: 500 });
+        }
+        return makeHttpTransport(port, aliceDev.token).request<T>(reqPath, opts);
+      },
+    },
+    deviceId: aliceDev.device.id,
+    accountId: "alice",
+    pairSecret: aliceSyncKey,
+    displayName: "Alice",
+  });
+  await failingEngine.init();
+  await assert.rejects(
+    () =>
+      failingEngine.resetAndReinitialize({
+        newPairSecret: generateTeaVaultSyncKey(),
+        onResetConfirmed: () => {
+          confirmedCalled = true;
+        },
+      }),
+    /Simulated 500/,
+  );
+  assert.equal(confirmedCalled, false, "onResetConfirmed MUST NOT fire when reset fails");
+  // Original pairSecret must still open Alice's cloud vault on a subsequent re-init
+  const reopened = await failingEngine.init();
+  assert.equal(reopened.identityId, alice.getSnapshot().identity?.identityId);
+
+  // 5. Alice resets her identity cleanly
+  await alice.resetAndReinitialize({ newPairSecret: generateTeaVaultSyncKey() });
+
+  // Wait for Bob & Carol to receive tea_room_update(member_left) for sharedGrp
+  await waitForFrame(
+    bobWs.frames,
+    (f) => f.type === "tea_room_update" && f.roomId === sharedGrp.id && f.reason === "member_left",
+  );
+  await waitForFrame(
+    carolWs.frames,
+    (f) => f.type === "tea_room_update" && f.roomId === sharedGrp.id && f.reason === "member_left",
+  );
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Assert ZERO `peer_removed` frames ever carry the surviving group roomId!
+  for (const [label, frames] of [["Bob", bobWs.frames], ["Carol", carolWs.frames]] as const) {
+    const badGroupPeerRemoved = frames.find(
+      (f) => f.type === "tea_event" && f.event.kind === "peer_removed" && f.event.roomId === sharedGrp.id,
+    );
+    assert.equal(
+      badGroupPeerRemoved,
+      undefined,
+      `${label} must NEVER receive peer_removed with surviving group roomId ${sharedGrp.id}`,
+    );
+  }
+
+  // Feed EVERY received tea frame into Bob & Carol engines and verify surviving group & messages are 100% intact!
+  for (const f of bobWs.frames) {
+    if (f.type === "tea_message" || f.type === "tea_room_update" || f.type === "tea_event") {
+      await bob.handleServerFrame(f);
+    }
+  }
+  for (const f of carolWs.frames) {
+    if (f.type === "tea_message" || f.type === "tea_room_update" || f.type === "tea_event") {
+      await carol.handleServerFrame(f);
+    }
+  }
+
+  assert.ok(bob.getSnapshot().rooms.some((r) => r.id === sharedGrp.id), "Bob must remain in surviving group");
+  assert.ok(carol.getSnapshot().rooms.some((r) => r.id === sharedGrp.id), "Carol must remain in surviving group");
+  assert.ok(
+    (bob.getSnapshot().messagesByRoom[sharedGrp.id] ?? []).some((m) => m.msgId === bobMsg.msgId && m.verified),
+    "Bob's local group history must stay intact",
+  );
+  assert.ok(
+    (carol.getSnapshot().messagesByRoom[sharedGrp.id] ?? []).some((m) => m.msgId === carolMsg.msgId && m.verified),
+    "Carol's local group history must stay intact",
+  );
+
+  // Bob and Carol can immediately continue chatting in the surviving group with rotated sender keys
+  const postResetGrpMsg = await bob.sendMessage(sharedGrp.id, "Alice 重置后 Bob 与 Carol 继续群聊");
+  await carol.syncAll();
+  const carolGotPost = (carol.getSnapshot().messagesByRoom[sharedGrp.id] ?? []).find(
+    (m) => m.msgId === postResetGrpMsg.msgId,
+  );
+  assert.ok(carolGotPost && carolGotPost.verified && carolGotPost.text === "Alice 重置后 Bob 与 Carol 继续群聊");
+
+  // Direct SQLite audit: destroyed empty group MUST have ZERO orphan tea_invites left behind!
+  const auditDb = new DatabaseSync(dbPath, { readOnly: true });
+  t.after(() => auditDb.close());
+  const orphanInvites = auditDb
+    .prepare("SELECT COUNT(*) AS cnt FROM tea_invites WHERE room_id = ?")
+    .get(orphanGrp.id) as { cnt: number };
+  assert.equal(orphanInvites.cnt, 0, "Destroying empty group must delete ALL tea_invites for that room_id (even created by ex-members)");
+  const orphanRoom = auditDb.prepare("SELECT COUNT(*) AS cnt FROM tea_rooms WHERE id = ?").get(orphanGrp.id) as { cnt: number };
+  assert.equal(orphanRoom.cnt, 0);
+});

@@ -3172,6 +3172,13 @@ export class Relay {
             });
           }
         }
+        for (const grpItem of result.groupMemberLeftNotifications) {
+          this.sendToViewerDevices(grpItem.targetDevices, {
+            type: "tea_room_update",
+            roomId: grpItem.roomId,
+            reason: "member_left",
+          });
+        }
         sendJson(res, 200, { ok: true, accountId: result.accountId, cleared: result.cleared });
         return;
       }

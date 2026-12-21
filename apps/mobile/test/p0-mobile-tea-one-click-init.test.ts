@@ -191,7 +191,7 @@ const {
   sealTeaDeviceVault,
 } = protoMod;
 const { useSettings } = await import("../src/lib/store.ts");
-const { resetAssistantThreadFences, useAssistant } = await import("../src/lib/assistant.ts");
+const { onAssistantFrame, resetAssistantThreadFences, useAssistant } = await import("../src/lib/assistant.ts");
 const { useTeaHouse } = await import("../src/lib/teaHouse.ts");
 
 function readMobileFile(relPath: string): string {
@@ -497,5 +497,256 @@ describe("P0 Track D Mobile: Vault Meta Awareness, Empty-Shell One-Click Init & 
     }
     assert.equal(/\p{Extended_Pictographic}/u.test(viewSrc), false, "MobileTeaHouseView.tsx must have zero emojis");
     assert.equal(/window\.(?:confirm|alert|prompt)|<select\b/.test(viewSrc), false, "No raw native controls");
+  });
+
+  test("4. [P0-1] Locked & Cold Mobile receiving WS identity_reset NEVER races ensureInitialized() or hijacks Desktop one-click init", async () => {
+    const origFetch = globalThis.fetch;
+    const oldKeys = generateTeaIdentityKeys();
+    const oldSyncKey = generateTeaVaultSyncKey();
+    const sealedOld = await sealTeaDeviceVault(oldSyncKey, TEA_DEFAULT_ACCOUNT_ID, oldKeys, 1);
+
+    let phase: "locked-old" | "mid-reset-empty" | "desktop-reinitialized" = "locked-old";
+    const mobileFetchLog: Array<{ method: string; url: string }> = [];
+    const desktopKeys = generateTeaIdentityKeys();
+    const desktopSyncKey = generateTeaVaultSyncKey();
+    const sealedDesktop = await sealTeaDeviceVault(desktopSyncKey, TEA_DEFAULT_ACCOUNT_ID, desktopKeys, 1);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      mobileFetchLog.push({ method, url });
+      if (url.includes("/v1/tea/vault") && method === "GET") {
+        if (phase === "locked-old") {
+          return new Response(
+            JSON.stringify({
+              vault: { accountId: TEA_DEFAULT_ACCOUNT_ID, ...sealedOld, updatedAt: 1000 },
+              identity: {
+                identityId: oldKeys.identityId,
+                accountId: TEA_DEFAULT_ACCOUNT_ID,
+                displayName: "旧 Mac",
+                signPublicKey: oldKeys.signPublicKey,
+                dhPublicKey: oldKeys.dhPublicKey,
+                fingerprint: oldKeys.fingerprint,
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+              hasSocialData: false,
+              peerCount: 0,
+              roomCount: 0,
+              groupCount: 0,
+              messageCount: 0,
+              boundDeviceNames: ["旧 Mac"],
+            }),
+            { status: 200 },
+          );
+        }
+        if (phase === "mid-reset-empty") {
+          return new Response(
+            JSON.stringify({
+              vault: null,
+              identity: null,
+              hasSocialData: false,
+              peerCount: 0,
+              roomCount: 0,
+              groupCount: 0,
+              messageCount: 0,
+              boundDeviceNames: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            vault: { accountId: TEA_DEFAULT_ACCOUNT_ID, ...sealedDesktop, updatedAt: 2000 },
+            identity: {
+              identityId: desktopKeys.identityId,
+              accountId: TEA_DEFAULT_ACCOUNT_ID,
+              displayName: "桌面新 Mac",
+              signPublicKey: desktopKeys.signPublicKey,
+              dhPublicKey: desktopKeys.dhPublicKey,
+              fingerprint: desktopKeys.fingerprint,
+              createdAt: 2000,
+              updatedAt: 2000,
+            },
+            hasSocialData: false,
+            peerCount: 0,
+            roomCount: 0,
+            groupCount: 0,
+            messageCount: 0,
+            boundDeviceNames: ["桌面新 Mac"],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      // --- Case A: Locked mobile (activeEngine exists, vaultLocked=true, ready=false) ---
+      secureStoreMem.clear();
+      useTeaHouse.getState().reset();
+      resetAssistantThreadFences("server-switch");
+      useSettings.getState().set({
+        server: "https://relay-p0-race.example.com",
+        deviceId: "dev_mobile_locked",
+      });
+      useAssistant.setState({ teaHouseEnabled: true });
+
+      assert.equal(await useTeaHouse.getState().ensureInitialized(), false);
+      assert.equal(useTeaHouse.getState().vaultLocked, true);
+
+      // Desktop starts reset -> Relay deletes vault (mid-reset-empty) and broadcasts identity_reset
+      phase = "mid-reset-empty";
+      const fetchCountBeforeReset = mobileFetchLog.length;
+      onAssistantFrame({
+        type: "tea_event",
+        event: {
+          kind: "identity_reset",
+          accountId: TEA_DEFAULT_ACCOUNT_ID,
+          byDeviceId: "dev_desktop_initiator",
+          resetAt: Date.now(),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Mobile MUST NOT make ANY /v1/tea/* HTTP requests on identity_reset (zero race / zero vault hijack!)
+      assert.equal(
+        mobileFetchLog.length,
+        fetchCountBeforeReset,
+        `Locked mobile must make 0 HTTP calls on identity_reset, saw: ${JSON.stringify(mobileFetchLog.slice(fetchCountBeforeReset))}`,
+      );
+      assert.equal(useTeaHouse.getState().vaultLocked, true);
+
+      // Desktop finishes uploading new vault -> Relay broadcasts vault_updated -> Mobile refreshes cleanly
+      phase = "desktop-reinitialized";
+      onAssistantFrame({
+        type: "tea_event",
+        event: {
+          kind: "vault_updated",
+          accountId: TEA_DEFAULT_ACCOUNT_ID,
+          identityId: desktopKeys.identityId,
+          version: 1,
+          byDeviceId: "dev_desktop_initiator",
+        },
+      });
+      for (let i = 0; i < 40; i += 1) {
+        if (useTeaHouse.getState().vaultMeta?.boundDeviceNames.includes("桌面新 Mac")) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(useTeaHouse.getState().vaultMeta?.boundDeviceNames, ["桌面新 Mac"]);
+      assert.equal(
+        mobileFetchLog.some((e) => e.url.includes("/v1/tea/identity") || (e.url.includes("/v1/tea/vault") && e.method === "PUT")),
+        false,
+        "Locked mobile must NEVER upload a competing identity or vault",
+      );
+
+      // --- Case B: Cold mobile (no activeEngine yet) receiving identity_reset ---
+      mobileFetchLog.length = 0;
+      useTeaHouse.getState().reset();
+      useSettings.getState().set({
+        server: "https://relay-p0-race.example.com",
+        deviceId: "dev_mobile_cold",
+      });
+      phase = "mid-reset-empty";
+      onAssistantFrame({
+        type: "tea_event",
+        event: {
+          kind: "identity_reset",
+          accountId: TEA_DEFAULT_ACCOUNT_ID,
+          byDeviceId: "dev_desktop_initiator",
+          resetAt: Date.now(),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        mobileFetchLog.length,
+        0,
+        `Cold mobile must make 0 HTTP calls on identity_reset, saw: ${JSON.stringify(mobileFetchLog)}`,
+      );
+      assert.equal(useTeaHouse.getState().vaultLocked, true);
+      assert.equal(useTeaHouse.getState().ready, false);
+    } finally {
+      useAssistant.setState({ teaHouseEnabled: false });
+      useTeaHouse.getState().reset();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("5. [P1-1] Failed POST /v1/tea/identity/reset (404/500/network) preserves existing local vaultSyncKey in store & SecureStore", async () => {
+    const origFetch = globalThis.fetch;
+    const oldKeys = generateTeaIdentityKeys();
+    const sealed = await sealTeaDeviceVault(generateTeaVaultSyncKey(), TEA_DEFAULT_ACCOUNT_ID, oldKeys, 1);
+
+    let failMode: "404" | "500" | "network" = "404";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/v1/tea/vault") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            vault: { accountId: TEA_DEFAULT_ACCOUNT_ID, ...sealed, updatedAt: 1000 },
+            identity: {
+              identityId: oldKeys.identityId,
+              accountId: TEA_DEFAULT_ACCOUNT_ID,
+              displayName: "原设备",
+              signPublicKey: oldKeys.signPublicKey,
+              dhPublicKey: oldKeys.dhPublicKey,
+              fingerprint: oldKeys.fingerprint,
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+            hasSocialData: false,
+            peerCount: 0,
+            roomCount: 0,
+            groupCount: 0,
+            messageCount: 0,
+            boundDeviceNames: ["原设备"],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/v1/tea/identity/reset") && method === "POST") {
+        if (failMode === "network") throw new Error("network unreachable");
+        const status = failMode === "404" ? 404 : 500;
+        return new Response(JSON.stringify({ error: { code: "reset_failed", message: "reset failed" } }), { status });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      secureStoreMem.clear();
+      useTeaHouse.getState().reset();
+      resetAssistantThreadFences("server-switch");
+      useSettings.getState().set({
+        server: "https://relay-fail-preserve.example.com",
+        deviceId: "dev_mobile_preserve",
+      });
+      useAssistant.setState({ teaHouseEnabled: true });
+
+      assert.equal(await useTeaHouse.getState().ensureInitialized(), false);
+      const originalSyncKey = useTeaHouse.getState().vaultSyncKey;
+      assert.ok(originalSyncKey && originalSyncKey.length >= 40);
+      const secureSnapshotBefore = new Map(secureStoreMem);
+
+      for (const mode of ["404", "500", "network"] as const) {
+        failMode = mode;
+        const ok = await useTeaHouse.getState().resetAndReinitialize();
+        assert.equal(ok, false, `resetAndReinitialize must fail on ${mode}`);
+        assert.equal(
+          useTeaHouse.getState().vaultSyncKey,
+          originalSyncKey,
+          `Store vaultSyncKey must be preserved verbatim on ${mode}`,
+        );
+        assert.deepEqual(
+          [...secureStoreMem.entries()],
+          [...secureSnapshotBefore.entries()],
+          `SecureStore must NOT be overwritten when reset fails (${mode})`,
+        );
+      }
+    } finally {
+      useAssistant.setState({ teaHouseEnabled: false });
+      useTeaHouse.getState().reset();
+      globalThis.fetch = origFetch;
+    }
   });
 });
