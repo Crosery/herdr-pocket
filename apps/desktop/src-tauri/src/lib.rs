@@ -18,6 +18,7 @@ pub mod cookies;
 pub mod diagnostics;
 mod drag_paths;
 pub mod energy;
+pub mod file_encoding;
 mod fonts;
 pub mod linux_env;
 mod local_btw;

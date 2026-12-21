@@ -3069,6 +3069,10 @@ pub struct LocalFileSlice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bom: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
@@ -3527,16 +3531,7 @@ fn local_language(name: &str, ext: &str) -> Option<&'static str> {
 }
 
 fn looks_binary_local(head: &[u8]) -> bool {
-    if head.contains(&0) {
-        return true;
-    }
-    match std::str::from_utf8(head) {
-        Ok(_) => false,
-        Err(e) => {
-            // Trailing partial multi-byte UTF-8 sequence at sniff boundary is still valid UTF-8.
-            e.error_len().is_some()
-        }
-    }
+    crate::file_encoding::detect_file_encoding(head, head.len() >= SNIFF_LOCAL_BYTES).binary
 }
 
 fn utf8_prefix_len(buf: &[u8]) -> usize {
@@ -3544,32 +3539,6 @@ fn utf8_prefix_len(buf: &[u8]) -> usize {
         Ok(_) => buf.len(),
         Err(e) => e.valid_up_to(),
     }
-}
-
-/// Trims a trailing incomplete UTF-8 multi-byte sequence at `end` without truncating
-/// earlier valid text if an arbitrary byte occurs mid-file.
-fn utf8_cut_end(buf: &[u8], end: usize) -> usize {
-    let end = end.min(buf.len());
-    let floor = end.saturating_sub(4);
-    let mut i = end;
-    while i > floor {
-        i -= 1;
-        let b = buf[i];
-        if (b & 0xc0) == 0x80 {
-            continue;
-        }
-        let char_len = if b >= 0xf0 {
-            4
-        } else if b >= 0xe0 {
-            3
-        } else if b >= 0xc0 {
-            2
-        } else {
-            1
-        };
-        return if i + char_len > end { i } else { end };
-    }
-    end
 }
 
 pub fn read_local_file_sync(
@@ -3721,6 +3690,8 @@ fn read_local_directory_slice_sync(
         offset: 0,
         bytes: 0,
         text: None,
+        encoding: None,
+        bom: None,
         base64: None,
         mime: None,
         preview_html: None,
@@ -3738,6 +3709,10 @@ pub struct LocalWriteResult {
     pub resolved_path: String,
     pub size: u64,
     pub mtime: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bom: Option<bool>,
 }
 
 fn local_write_locks() -> &'static Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>> {
@@ -4030,28 +4005,50 @@ fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn write_local_file_sync_with_roots(
+pub(crate) fn write_local_file_sync_with_roots_and_encoding(
     cwd: Option<&str>,
     path: &str,
     content: &str,
+    encoding: Option<&str>,
     expected_mtime: Option<i64>,
     force: bool,
     cfg_dir: Option<&std::path::Path>,
     home_dir: Option<&std::path::Path>,
 ) -> Result<LocalWriteResult, String> {
+    use crate::file_encoding::{
+        detect_file_encoding_with_size, encode_text_with_encoding, normalize_file_encoding,
+        FileEncoding,
+    };
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+    let explicit_encoding: Option<FileEncoding> = match encoding {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("encoding 参数无效".into());
+            }
+            Some(
+                normalize_file_encoding(trimmed)
+                    .ok_or_else(|| format!("不支持的文件编码：{raw}"))?,
+            )
+        }
+        None => None,
+    };
+
     if content.contains('\0') {
         return Err("仅支持写入纯文本内容，禁止包含空字节".into());
     }
-    let bytes = content.as_bytes();
-    if bytes.len() > MAX_LOCAL_WRITE_BYTES {
-        return Err(format!(
-            "文件内容超过 {} MB 写入上限",
-            MAX_LOCAL_WRITE_BYTES / (1024 * 1024)
-        ));
+
+    if let Some(enc) = explicit_encoding {
+        let preview_bytes = encode_text_with_encoding(content, enc);
+        if preview_bytes.len() > MAX_LOCAL_WRITE_BYTES {
+            return Err(format!(
+                "文件内容超过 {} MB 写入上限",
+                MAX_LOCAL_WRITE_BYTES / (1024 * 1024)
+            ));
+        }
     }
 
     let (canon, real_cwd, _initial_meta) =
@@ -4075,7 +4072,9 @@ pub(crate) fn write_local_file_sync_with_roots(
         return Err("这不是普通文件，无法写入".into());
     }
 
-    // Sniff existing file header before overwriting so binary/SQLite/executable files are never clobbered.
+    // Sniff existing file header before overwriting so binary/SQLite/executable files are never clobbered,
+    // and preserve existing file encoding automatically when no explicit encoding override is given.
+    let mut detected_existing_encoding = FileEncoding::Utf8;
     {
         let sniff_len = (meta.len().min(SNIFF_LOCAL_BYTES as u64)) as usize;
         if sniff_len > 0 {
@@ -4087,10 +4086,25 @@ pub(crate) fn write_local_file_sync_with_roots(
             let read_n = head_fh
                 .read(&mut head_buf)
                 .map_err(|e| format!("无法校验目标文件类型：{e}"))?;
-            if looks_binary_local(&head_buf[..read_n]) {
+            let sniffed = detect_file_encoding_with_size(
+                &head_buf[..read_n],
+                (read_n as u64) < meta.len(),
+                Some(meta.len()),
+            );
+            if sniffed.binary {
                 return Err("目标文件为二进制文件，禁止按纯文本覆写".into());
             }
+            detected_existing_encoding = sniffed.encoding;
         }
+    }
+
+    let target_encoding = explicit_encoding.unwrap_or(detected_existing_encoding);
+    let encoded_bytes = encode_text_with_encoding(content, target_encoding);
+    if encoded_bytes.len() > MAX_LOCAL_WRITE_BYTES {
+        return Err(format!(
+            "文件内容超过 {} MB 写入上限",
+            MAX_LOCAL_WRITE_BYTES / (1024 * 1024)
+        ));
     }
 
     let cur_mtime = file_mtime_ms(&meta);
@@ -4132,7 +4146,7 @@ pub(crate) fn write_local_file_sync_with_roots(
             std::io::ErrorKind::PermissionDenied => "没有权限写入该文件所在目录".to_string(),
             _ => format!("创建临时保存文件失败：{e}"),
         })?;
-        fh.write_all(bytes)
+        fh.write_all(&encoded_bytes)
             .map_err(|e| format!("写入文件内容失败：{e}"))?;
         let _ = fh.sync_all();
         drop(fh);
@@ -4193,7 +4207,30 @@ pub(crate) fn write_local_file_sync_with_roots(
         resolved_path,
         size: after_meta.len(),
         mtime: file_mtime_ms(&after_meta),
+        encoding: Some(target_encoding.as_str().to_string()),
+        bom: Some(target_encoding.has_bom()),
     })
+}
+
+pub(crate) fn write_local_file_sync_with_roots(
+    cwd: Option<&str>,
+    path: &str,
+    content: &str,
+    expected_mtime: Option<i64>,
+    force: bool,
+    cfg_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Result<LocalWriteResult, String> {
+    write_local_file_sync_with_roots_and_encoding(
+        cwd,
+        path,
+        content,
+        None,
+        expected_mtime,
+        force,
+        cfg_dir,
+        home_dir,
+    )
 }
 
 pub(crate) fn write_local_file_sync_with_cfg_dir(
@@ -4205,10 +4242,11 @@ pub(crate) fn write_local_file_sync_with_cfg_dir(
     cfg_dir: Option<&std::path::Path>,
 ) -> Result<LocalWriteResult, String> {
     let home = crate::home_dir();
-    write_local_file_sync_with_roots(
+    write_local_file_sync_with_roots_and_encoding(
         cwd,
         path,
         content,
+        None,
         expected_mtime,
         force,
         cfg_dir,
@@ -4220,15 +4258,17 @@ pub(crate) fn write_local_file_sync(
     cwd: Option<&str>,
     path: &str,
     content: &str,
+    encoding: Option<&str>,
     expected_mtime: Option<i64>,
     force: bool,
 ) -> Result<LocalWriteResult, String> {
     let cfg_dir = crate::hostd_config_dir();
     let home = crate::home_dir();
-    write_local_file_sync_with_roots(
+    write_local_file_sync_with_roots_and_encoding(
         cwd,
         path,
         content,
+        encoding,
         expected_mtime,
         force,
         cfg_dir.as_deref(),
@@ -4242,7 +4282,36 @@ pub(crate) fn read_local_file_slice_sync(
     max_bytes: Option<usize>,
     offset: Option<u64>,
 ) -> Result<LocalFileSlice, String> {
+    read_local_file_slice_with_encoding_sync(cwd, path, max_bytes, offset, None)
+}
+
+pub(crate) fn read_local_file_slice_with_encoding_sync(
+    cwd: Option<&str>,
+    path: &str,
+    max_bytes: Option<usize>,
+    offset: Option<u64>,
+    encoding: Option<&str>,
+) -> Result<LocalFileSlice, String> {
+    use crate::file_encoding::{
+        cut_encoded_chunk_boundary, decode_bytes_with_encoding, detect_file_encoding_with_size,
+        normalize_file_encoding, FileEncoding, UTF16BE_BOM_BYTES, UTF16LE_BOM_BYTES,
+        UTF8_BOM_BYTES,
+    };
     use std::io::{Read, Seek, SeekFrom};
+
+    let explicit_encoding: Option<FileEncoding> = match encoding {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("encoding 参数无效".into());
+            }
+            Some(
+                normalize_file_encoding(trimmed)
+                    .ok_or_else(|| format!("不支持的文件编码：{raw}"))?,
+            )
+        }
+        None => None,
+    };
 
     let cfg_dir = crate::hostd_config_dir();
     let (canon, cwd_expanded, meta) =
@@ -4292,6 +4361,8 @@ pub(crate) fn read_local_file_slice_sync(
                 offset: 0,
                 bytes: 0,
                 text: None,
+                encoding: None,
+                bom: None,
                 base64: None,
                 mime: Some(mime.into()),
                 preview_html: None,
@@ -4312,6 +4383,8 @@ pub(crate) fn read_local_file_slice_sync(
             offset: 0,
             bytes: len,
             text: None,
+            encoding: None,
+            bom: None,
             base64: Some(crate::local_term::base64_encode(&bytes)),
             mime: Some(mime.into()),
             preview_html: None,
@@ -4333,6 +4406,8 @@ pub(crate) fn read_local_file_slice_sync(
                 offset: 0,
                 bytes: 0,
                 text: None,
+                encoding: None,
+                bom: None,
                 base64: None,
                 mime: Some(mime.into()),
                 preview_html: None,
@@ -4353,6 +4428,8 @@ pub(crate) fn read_local_file_slice_sync(
             offset: 0,
             bytes: len,
             text: None,
+            encoding: None,
+            bom: None,
             base64: Some(crate::local_term::base64_encode(&bytes)),
             mime: Some(mime.into()),
             preview_html: None,
@@ -4374,6 +4451,8 @@ pub(crate) fn read_local_file_slice_sync(
                 offset: 0,
                 bytes: 0,
                 text: None,
+                encoding: None,
+                bom: None,
                 base64: None,
                 mime: Some(mime.into()),
                 preview_html: None,
@@ -4407,6 +4486,8 @@ pub(crate) fn read_local_file_slice_sync(
             offset: 0,
             bytes: len,
             text,
+            encoding: None,
+            bom: None,
             base64: Some(crate::local_term::base64_encode(&bytes)),
             mime: Some(mime.into()),
             preview_html,
@@ -4429,7 +4510,10 @@ pub(crate) fn read_local_file_slice_sync(
             read_total += n;
         }
         sniff_buf.truncate(read_total);
-        if looks_binary_local(&sniff_buf) {
+    }
+
+    let (active_encoding, has_bom) = if let Some(enc) = explicit_encoding {
+        if !enc.is_utf16() && sniff_buf.contains(&0) {
             return Ok(LocalFileSlice {
                 path: display_path,
                 resolved_path,
@@ -4442,19 +4526,57 @@ pub(crate) fn read_local_file_slice_sync(
                 offset: 0,
                 bytes: 0,
                 text: None,
+                encoding: None,
+                bom: None,
                 base64: None,
                 mime: None,
                 preview_html: None,
                 language,
             });
         }
-    }
+        let bom_present = match enc {
+            FileEncoding::Utf8Bom => sniff_buf.starts_with(&UTF8_BOM_BYTES),
+            FileEncoding::Utf16Le => sniff_buf.starts_with(&UTF16LE_BOM_BYTES),
+            FileEncoding::Utf16Be => sniff_buf.starts_with(&UTF16BE_BOM_BYTES),
+            _ => false,
+        };
+        (enc, bom_present)
+    } else {
+        let detected = detect_file_encoding_with_size(
+            &sniff_buf,
+            (sniff_buf.len() as u64) < size,
+            Some(size),
+        );
+        if detected.binary {
+            return Ok(LocalFileSlice {
+                path: display_path,
+                resolved_path,
+                size,
+                mtime,
+                binary: true,
+                kind: Some("binary".into()),
+                entries: None,
+                truncated: false,
+                offset: 0,
+                bytes: 0,
+                text: None,
+                encoding: None,
+                bom: None,
+                base64: None,
+                mime: None,
+                preview_html: None,
+                language,
+            });
+        }
+        (detected.encoding, detected.bom)
+    };
 
+    let bom_len = if has_bom { active_encoding.bom_len() } else { 0 };
     let limit = max_bytes
         .unwrap_or(DEFAULT_LOCAL_READ_BYTES)
         .clamp(4, MAX_LOCAL_READ_BYTES);
     let mut start_offset = offset.unwrap_or(0).min(size);
-    if start_offset >= size {
+    if size == 0 || start_offset >= size {
         return Ok(LocalFileSlice {
             path: display_path,
             resolved_path,
@@ -4467,6 +4589,8 @@ pub(crate) fn read_local_file_slice_sync(
             offset: start_offset,
             bytes: 0,
             text: Some(String::new()),
+            encoding: Some(active_encoding.as_str().to_string()),
+            bom: Some(has_bom),
             base64: None,
             mime: None,
             preview_html: None,
@@ -4474,7 +4598,8 @@ pub(crate) fn read_local_file_slice_sync(
         });
     }
 
-    let want = ((size - start_offset).min((limit.saturating_add(4)) as u64)) as usize;
+    let extra_head = if start_offset == 0 { bom_len } else { 0 };
+    let want = ((size - start_offset).min((limit.saturating_add(6).saturating_add(extra_head)) as u64)) as usize;
     let mut buf = Vec::with_capacity(want);
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
@@ -4497,23 +4622,81 @@ pub(crate) fn read_local_file_slice_sync(
         }
     }
 
-    // If `offset > 0` landed in the middle of a multi-byte UTF-8 sequence, skip up to 3 continuation bytes.
+    if start_offset == 0 && bom_len > 0 {
+        let consumed_bom = buf.len().min(bom_len);
+        let raw_payload = &buf[consumed_bom..];
+        let cap = raw_payload.len().min(limit);
+        let payload_bytes = if (consumed_bom as u64) + (cap as u64) < size {
+            cut_encoded_chunk_boundary(raw_payload, cap, active_encoding)
+        } else {
+            cap
+        };
+        let bytes = consumed_bom + payload_bytes;
+        let text = decode_bytes_with_encoding(&raw_payload[..payload_bytes], active_encoding, false);
+        let truncated = (bytes as u64) < size;
+        return Ok(LocalFileSlice {
+            path: display_path,
+            resolved_path,
+            size,
+            mtime,
+            binary: false,
+            kind: Some("text".into()),
+            entries: None,
+            truncated,
+            offset: 0,
+            bytes,
+            text: Some(text),
+            encoding: Some(active_encoding.as_str().to_string()),
+            bom: Some(has_bom),
+            base64: None,
+            mime: None,
+            preview_html: None,
+            language,
+        });
+    }
+
+    // Align mid-file offset onto a valid character boundary.
     let mut skip = 0usize;
-    if start_offset > 0 {
-        while skip < 3 && skip < buf.len() && (buf[skip] & 0xc0) == 0x80 {
-            skip += 1;
-        }
+    if start_offset < bom_len as u64 {
+        skip = buf.len().min((bom_len as u64 - start_offset) as usize);
         start_offset += skip as u64;
+    } else if start_offset > 0 {
+        match active_encoding {
+            FileEncoding::Utf8 | FileEncoding::Utf8Bom => {
+                while skip < 3 && skip < buf.len() && (buf[skip] & 0xc0) == 0x80 {
+                    skip += 1;
+                }
+                start_offset += skip as u64;
+            }
+            FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
+                if (start_offset - bom_len as u64) % 2 != 0 && !buf.is_empty() {
+                    skip = 1;
+                    start_offset += 1;
+                }
+                if skip + 2 <= buf.len() {
+                    let unit = if active_encoding == FileEncoding::Utf16Le {
+                        u16::from_le_bytes([buf[skip], buf[skip + 1]])
+                    } else {
+                        u16::from_be_bytes([buf[skip], buf[skip + 1]])
+                    };
+                    if (0xDC00..=0xDFFF).contains(&unit) {
+                        skip += 2;
+                        start_offset += 2;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     let body = &buf[skip..];
     let capped = body.len().min(limit);
     let valid_len = if start_offset + (capped as u64) < size {
-        utf8_cut_end(body, capped)
+        cut_encoded_chunk_boundary(body, capped, active_encoding)
     } else {
         capped
     };
-    let text = String::from_utf8_lossy(&body[..valid_len]).into_owned();
+    let text = decode_bytes_with_encoding(&body[..valid_len], active_encoding, false);
     let truncated = start_offset + (valid_len as u64) < size;
 
     Ok(LocalFileSlice {
@@ -4528,6 +4711,8 @@ pub(crate) fn read_local_file_slice_sync(
         offset: start_offset,
         bytes: valid_len,
         text: Some(text),
+        encoding: Some(active_encoding.as_str().to_string()),
+        bom: Some(has_bom),
         base64: None,
         mime: None,
         preview_html: None,
@@ -5128,9 +5313,16 @@ pub async fn local_read_file(
     path: String,
     max_bytes: Option<usize>,
     offset: Option<u64>,
+    encoding: Option<String>,
 ) -> Result<LocalFileSlice, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        read_local_file_slice_sync(cwd.as_deref(), &path, max_bytes, offset)
+        read_local_file_slice_with_encoding_sync(
+            cwd.as_deref(),
+            &path,
+            max_bytes,
+            offset,
+            encoding.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5141,6 +5333,7 @@ pub async fn local_write_file(
     cwd: Option<String>,
     path: String,
     content: String,
+    encoding: Option<String>,
     expected_mtime: Option<i64>,
     force: Option<bool>,
 ) -> Result<LocalWriteResult, String> {
@@ -5149,6 +5342,7 @@ pub async fn local_write_file(
             cwd.as_deref(),
             &path,
             &content,
+            encoding.as_deref(),
             expected_mtime,
             force.unwrap_or(false),
         )
@@ -7125,6 +7319,328 @@ mod tests {
             )
             .is_err());
             assert_eq!(std::fs::read_to_string(&plain_file).unwrap(), "safe-text\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_read_and_write_file_supports_multibyte_encoding_detect_utf16_bom_roundtrip_and_guards() {
+        use super::{
+            looks_binary_local, read_local_file_slice_with_encoding_sync,
+            write_local_file_sync_with_roots_and_encoding, MAX_LOCAL_WRITE_BYTES,
+        };
+        use crate::file_encoding::{
+            encode_text_with_encoding, FileEncoding, UTF16BE_BOM_BYTES, UTF16LE_BOM_BYTES,
+            UTF8_BOM_BYTES,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "hp-cmd-local-encoding-{}",
+            std::process::id()
+        ));
+        let fake_home = root.join("home");
+        let cfg_dir = root.join("pocket-cfg");
+        let work = root.join("work");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cwd = work.to_string_lossy().into_owned();
+
+        // 1. UTF-16LE & UTF-16BE BOM text MUST NOT be misclassified as binary by looks_binary_local
+        let u16le_text = "UTF-16 LE 中文测试\r\n第二行 🚀\r\n";
+        let u16le_bytes = encode_text_with_encoding(u16le_text, FileEncoding::Utf16Le);
+        assert!(
+            !looks_binary_local(&u16le_bytes),
+            "valid UTF-16LE BOM text must not be flagged as binary"
+        );
+        let u16le_path = work.join("doc-u16le.txt");
+        std::fs::write(&u16le_path, &u16le_bytes).unwrap();
+
+        let u16le_slice = read_local_file_slice_with_encoding_sync(
+            Some(&cwd),
+            "doc-u16le.txt",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!u16le_slice.binary);
+        assert_eq!(u16le_slice.encoding.as_deref(), Some("utf-16le"));
+        assert_eq!(u16le_slice.bom, Some(true));
+        assert_eq!(u16le_slice.text.as_deref(), Some(u16le_text));
+
+        // Saving UTF-16LE without explicit encoding preserves UTF-16LE + BOM
+        let u16le_edited = "UTF-16 LE 修改后内容\r\n保留 BOM\r\n";
+        let u16le_saved = write_local_file_sync_with_roots_and_encoding(
+            Some(&cwd),
+            "doc-u16le.txt",
+            u16le_edited,
+            None,
+            Some(u16le_slice.mtime),
+            false,
+            Some(&cfg_dir),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert_eq!(u16le_saved.encoding.as_deref(), Some("utf-16le"));
+        assert_eq!(u16le_saved.bom, Some(true));
+        let u16le_disk = std::fs::read(&u16le_path).unwrap();
+        assert!(u16le_disk.starts_with(&UTF16LE_BOM_BYTES));
+        assert_eq!(
+            u16le_disk,
+            encode_text_with_encoding(u16le_edited, FileEncoding::Utf16Le)
+        );
+
+        // 2. GB18030 / GBK auto-detect, preserve on write, and cross-encoding transcode to UTF-8 BOM & UTF-16BE
+        let gbk_text = "// 简体中文 GB18030 测试\n你好世界，编辑后无损保存。\n";
+        let gbk_path = work.join("cn-gbk.txt");
+        std::fs::write(&gbk_path, encode_text_with_encoding(gbk_text, FileEncoding::Gb18030)).unwrap();
+
+        let gbk_read = read_local_file_slice_with_encoding_sync(
+            Some(&cwd),
+            "cn-gbk.txt",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!gbk_read.binary);
+        assert_eq!(gbk_read.encoding.as_deref(), Some("gb18030"));
+        assert_eq!(gbk_read.bom, Some(false));
+        assert_eq!(gbk_read.text.as_deref(), Some(gbk_text));
+
+        // Explicit reopen via alias "gbk" & "latin1"
+        let reopen_gbk = read_local_file_slice_with_encoding_sync(
+            Some(&cwd),
+            "cn-gbk.txt",
+            None,
+            None,
+            Some("gbk"),
+        )
+        .unwrap();
+        assert_eq!(reopen_gbk.encoding.as_deref(), Some("gb18030"));
+        assert_eq!(reopen_gbk.text.as_deref(), Some(gbk_text));
+
+        let reopen_latin = read_local_file_slice_with_encoding_sync(
+            Some(&cwd),
+            "cn-gbk.txt",
+            None,
+            None,
+            Some("latin1"),
+        )
+        .unwrap();
+        assert_eq!(reopen_latin.encoding.as_deref(), Some("iso-8859-1"));
+        assert_ne!(reopen_latin.text.as_deref(), Some(gbk_text));
+
+        // Transcode GB18030 -> UTF-8 with BOM
+        let saved_bom = write_local_file_sync_with_roots_and_encoding(
+            Some(&cwd),
+            "cn-gbk.txt",
+            gbk_text,
+            Some("utf-8-bom"),
+            None,
+            true,
+            Some(&cfg_dir),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert_eq!(saved_bom.encoding.as_deref(), Some("utf-8-bom"));
+        assert_eq!(saved_bom.bom, Some(true));
+        let bom_disk = std::fs::read(&gbk_path).unwrap();
+        assert!(bom_disk.starts_with(&UTF8_BOM_BYTES));
+        assert_eq!(&bom_disk[3..], gbk_text.as_bytes());
+
+        // Transcode UTF-8 with BOM -> UTF-16BE
+        let saved_be = write_local_file_sync_with_roots_and_encoding(
+            Some(&cwd),
+            "cn-gbk.txt",
+            gbk_text,
+            Some("utf-16be"),
+            None,
+            true,
+            Some(&cfg_dir),
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert_eq!(saved_be.encoding.as_deref(), Some("utf-16be"));
+        assert_eq!(saved_be.bom, Some(true));
+        let be_disk = std::fs::read(&gbk_path).unwrap();
+        assert!(be_disk.starts_with(&UTF16BE_BOM_BYTES));
+        let be_read = read_local_file_slice_with_encoding_sync(
+            Some(&cwd),
+            "cn-gbk.txt",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(be_read.encoding.as_deref(), Some("utf-16be"));
+        assert_eq!(be_read.text.as_deref(), Some(gbk_text));
+
+        // 3. Invalid encoding names rejected cleanly on both read & write
+        for bad_enc in ["", "utf-32", "unknown-enc", "ebcdic"] {
+            assert!(
+                read_local_file_slice_with_encoding_sync(
+                    Some(&cwd),
+                    "cn-gbk.txt",
+                    None,
+                    None,
+                    Some(bad_enc),
+                )
+                .is_err(),
+                "read must reject invalid encoding {bad_enc:?}"
+            );
+            assert!(
+                write_local_file_sync_with_roots_and_encoding(
+                    Some(&cwd),
+                    "cn-gbk.txt",
+                    "hello",
+                    Some(bad_enc),
+                    None,
+                    true,
+                    Some(&cfg_dir),
+                    Some(&fake_home),
+                )
+                .is_err(),
+                "write must reject invalid encoding {bad_enc:?}"
+            );
+        }
+
+        // 4. Encoded 5 MiB limit enforced even when UTF-8 length is < 5 MiB (3 MiB ASCII -> 6 MiB UTF-16LE)
+        let big_ascii = "A".repeat((MAX_LOCAL_WRITE_BYTES * 3) / 5);
+        let size_err = write_local_file_sync_with_roots_and_encoding(
+            Some(&cwd),
+            "cn-gbk.txt",
+            &big_ascii,
+            Some("utf-16le"),
+            None,
+            true,
+            Some(&cfg_dir),
+            Some(&fake_home),
+        )
+        .unwrap_err();
+        assert!(size_err.contains("上限"), "expected 5 MiB encoded cap error, got: {size_err}");
+
+        // 5. Security redline: existing PNG binary STILL rejected even when explicit encoding is provided
+        let png_path = work.join("img.png");
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let bin_err = write_local_file_sync_with_roots_and_encoding(
+            Some(&cwd),
+            "img.png",
+            "pwn",
+            Some("utf-16le"),
+            None,
+            true,
+            Some(&cfg_dir),
+            Some(&fake_home),
+        )
+        .unwrap_err();
+        assert!(bin_err.contains("二进制"), "expected binary rejection, got: {bin_err}");
+        assert_eq!(std::fs::read(&png_path).unwrap(), png_bytes);
+
+        // 6. P2-3: Saving empty string "" to existing UTF-16LE / UTF-16BE preserves 2-byte BOM without bricking
+        for (fname, enc, bom) in [
+            ("empty-le.txt", FileEncoding::Utf16Le, &UTF16LE_BOM_BYTES[..]),
+            ("empty-be.txt", FileEncoding::Utf16Be, &UTF16BE_BOM_BYTES[..]),
+        ] {
+            let fp = work.join(fname);
+            std::fs::write(&fp, encode_text_with_encoding("初始内容\n", enc)).unwrap();
+            let cleared = write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                fname,
+                "",
+                None,
+                None,
+                true,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert_eq!(cleared.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(cleared.bom, Some(true));
+            assert_eq!(std::fs::read(&fp).unwrap(), bom);
+
+            let read_empty = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                fname,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!read_empty.binary, "2-byte BOM empty {fname} must not brick to binary");
+            assert_eq!(read_empty.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(read_empty.bom, Some(true));
+            assert_eq!(read_empty.text.as_deref(), Some(""));
+
+            let refilled = write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                fname,
+                "恢复写入中文\n",
+                None,
+                Some(read_empty.mtime),
+                false,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .unwrap();
+            assert_eq!(refilled.encoding.as_deref(), Some(enc.as_str()));
+            assert_eq!(
+                std::fs::read(&fp).unwrap(),
+                encode_text_with_encoding("恢复写入中文\n", enc)
+            );
+        }
+
+        // 7. P2-2: > 8 KiB odd-length UTF-16 BOM file and forged FF FE DE AD BE EF rejected as binary
+        let mut odd_u16 = vec![0xFFu8, 0xFEu8];
+        for _ in 0..4095 {
+            odd_u16.extend_from_slice(&[b'A', 0x00]);
+        }
+        odd_u16.push(b'A'); // total 8193 bytes (odd!)
+        std::fs::write(work.join("odd-8193.bin"), &odd_u16).unwrap();
+        std::fs::write(work.join("forged-deadbeef.bin"), [0xFF, 0xFE, 0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        for bin_name in ["odd-8193.bin", "forged-deadbeef.bin"] {
+            let r = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                bin_name,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(r.binary, "{bin_name} must be detected as binary");
+            assert!(write_local_file_sync_with_roots_and_encoding(
+                Some(&cwd),
+                bin_name,
+                "overwrite",
+                None,
+                None,
+                true,
+                Some(&cfg_dir),
+                Some(&fake_home),
+            )
+            .is_err());
+        }
+
+        // 8. P2-4: Random access offset > 0 landing on UTF-16 low surrogate skips cleanly with 0 U+FFFD
+        let surr_file = work.join("utf16-surrogate.txt");
+        std::fs::write(&surr_file, encode_text_with_encoding("🚀A", FileEncoding::Utf16Le)).unwrap();
+        for start_off in [3u64, 4u64] {
+            let slice = read_local_file_slice_with_encoding_sync(
+                Some(&cwd),
+                "utf16-surrogate.txt",
+                Some(16),
+                Some(start_off),
+                None,
+            )
+            .unwrap();
+            assert!(!slice.binary);
+            assert_eq!(slice.offset, 6);
+            assert_eq!(slice.text.as_deref(), Some("A"));
+            assert!(!slice.text.as_deref().unwrap_or("").contains('\u{FFFD}'));
         }
 
         let _ = std::fs::remove_dir_all(&root);

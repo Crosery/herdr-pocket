@@ -1286,6 +1286,7 @@ export const native = {
     path: string;
     maxBytes?: number;
     offset?: number;
+    encoding?: string;
   }): Promise<RpcResult<"files.read"> | null> =>
     inTauri()
       ? invoke<RpcResult<"files.read">>("local_read_file", {
@@ -1293,12 +1294,14 @@ export const native = {
           path: params.path,
           maxBytes: params.maxBytes ?? null,
           offset: params.offset ?? null,
+          encoding: params.encoding?.trim() || null,
         })
       : null,
   localWriteFile: async (params: {
     cwd?: string;
     path: string;
     content: string;
+    encoding?: string;
     expectedMtime?: number;
     force?: boolean;
   }): Promise<(RpcResult<"files.write"> & { resolvedPath?: string }) | null> => {
@@ -1308,6 +1311,7 @@ export const native = {
         cwd: params.cwd?.trim() || null,
         path: params.path,
         content: params.content,
+        encoding: params.encoding?.trim() || null,
         expectedMtime:
           typeof params.expectedMtime === "number" && Number.isFinite(params.expectedMtime)
             ? Math.trunc(params.expectedMtime)
