@@ -391,12 +391,12 @@ function reconcileSyncedProtocolAvatar(engineOverride?: TeaHouseEngine | null): 
   if (avatarSyncInFlightKey !== null || lastFailedAvatarSyncKey === syncKey) return;
   avatarSyncInFlightKey = syncKey;
 
-  let succeeded = false;
   void eng
     .updateProfile({ avatarId: targetProtocolId })
-    .then(() => {
-      succeeded = true;
-      if (lastFailedAvatarSyncKey === syncKey) {
+    .then((updated) => {
+      if (!updated || updated.avatarId !== targetProtocolId) {
+        lastFailedAvatarSyncKey = syncKey;
+      } else if (lastFailedAvatarSyncKey === syncKey) {
         lastFailedAvatarSyncKey = null;
       }
     })
@@ -414,7 +414,7 @@ function reconcileSyncedProtocolAvatar(engineOverride?: TeaHouseEngine | null): 
       const latestKey = `${latestSnap.identity.identityId}:${latestTarget}`;
       if (
         latestSnap.identity.avatarId !== latestTarget &&
-        (succeeded || latestKey !== syncKey) &&
+        latestKey !== syncKey &&
         lastFailedAvatarSyncKey !== latestKey
       ) {
         reconcileSyncedProtocolAvatar(eng);
@@ -1054,13 +1054,13 @@ export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
   const demoMode = isMockServer(server);
   // Generate candidate sync key in memory ONLY; persist & swap strictly AFTER Relay confirms reset (200 OK).
   const freshSecret = generateTeaVaultSyncKey();
-  explicitAvatarOverride = null;
-  avatarSyncInFlightKey = null;
-  lastFailedAvatarSyncKey = null;
   const identity = await engine.resetAndReinitialize({
     newPairSecret: freshSecret,
     avatarId: resolveSyncedTeaProtocolAvatarId(),
     onResetConfirmed: () => {
+      explicitAvatarOverride = null;
+      avatarSyncInFlightKey = null;
+      lastFailedAvatarSyncKey = null;
       if (demoMode) {
         ephemeralDemoVaultSecret = freshSecret;
       } else {

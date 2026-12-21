@@ -745,6 +745,9 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
     let holdIdentityRelease: (() => void) | null = null;
     let identityEnteredResolve: (() => void) | null = null;
     let failPatchWith500 = false;
+    let ignorePatchAvatarMutation = false;
+    let failResetWith500 = false;
+    let resetRequestCount = 0;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -771,6 +774,18 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
       if (url.includes("/v1/tea/vault") && method === "PUT") {
         storedVault = { ...body, updatedAt: Date.now() };
         return jsonResp({ vault: storedVault });
+      }
+      if (url.includes("/v1/tea/identity/reset") && method === "POST") {
+        resetRequestCount += 1;
+        if (failResetWith500) {
+          return new Response(JSON.stringify({ error: { code: "internal", message: "reset failed" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        storedIdentity = null;
+        storedVault = null;
+        return jsonResp({ ok: true });
       }
       if (url.includes("/v1/tea/identity") && method === "POST") {
         if (identityEnteredResolve) {
@@ -816,7 +831,9 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
           storedIdentity = {
             ...storedIdentity,
             ...(typeof body.displayName === "string" ? { displayName: body.displayName } : {}),
-            ...(typeof body.avatarId === "string" ? { avatarId: body.avatarId } : {}),
+            ...(!ignorePatchAvatarMutation && typeof body.avatarId === "string"
+              ? { avatarId: body.avatarId }
+              : {}),
             updatedAt: Date.now(),
           };
         }
@@ -977,6 +994,52 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
       }
       assert.equal(teaHouseStore.get().identity?.avatarId, "panda-ops");
       assert.equal(storedIdentity?.avatarId, "panda-ops");
+
+      // Case E [P0-R2]: Legacy/stale Relay returns HTTP 200 on PATCH without updating avatarId ->
+      // MUST send strictly 1 PATCH (zero infinite recursive PATCH storm, including on subsequent snapshots),
+      // and MUST recover cleanly when user switches to a different built-in avatar.
+      patchBodies.length = 0;
+      ignorePatchAvatarMutation = true;
+      setAssistantAvatarId("kuro-cat");
+      await new Promise((r) => setTimeout(r, 120));
+      const engAfterStale = await ensureTeaHouseStarted();
+      assert.ok(engAfterStale);
+      await engAfterStale.syncAll();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(
+        patchBodies.length,
+        1,
+        `Stale HTTP 200 PATCH returning unchanged avatarId must be bounded to strictly 1 PATCH, saw ${patchBodies.length}`,
+      );
+      assert.equal(teaHouseStore.get().identity?.avatarId, "panda-ops");
+
+      ignorePatchAvatarMutation = false;
+      setAssistantAvatarId("shiba-dev");
+      for (let i = 0; i < 40; i += 1) {
+        if (teaHouseStore.get().identity?.avatarId === "shiba-dev") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(teaHouseStore.get().identity?.avatarId, "shiba-dev");
+      assert.equal(storedIdentity?.avatarId, "shiba-dev");
+
+      // Case F: Failed resetAndInitTeaHouse() MUST NOT prematurely clear explicitAvatarOverride
+      const overridden = await updateTeaProfile({ avatarId: "fox-architect" });
+      assert.equal(overridden.avatarId, "fox-architect");
+      patchBodies.length = 0;
+      resetRequestCount = 0;
+      failResetWith500 = true;
+      await assert.rejects(() => resetAndInitTeaHouse());
+      failResetWith500 = false;
+      assert.equal(resetRequestCount, 1, "POST /v1/tea/identity/reset must have been attempted once");
+      await engAfterStale.syncAll();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(
+        patchBodies.length,
+        0,
+        "Failed resetAndInitTeaHouse() must preserve explicitAvatarOverride without triggering auto-PATCH",
+      );
+      assert.equal(teaHouseStore.get().identity?.avatarId, "fox-architect");
+      assert.equal(storedIdentity?.avatarId, "fox-architect");
     } finally {
       stopTeaHouse();
       assistantStore.set((prev) => ({
@@ -997,26 +1060,16 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
     }
   });
 
-  test("3. Static dedup, zero emojis, zero :has(), and brand-hygiene guardrails", () => {
-    const surfaceSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/components/TeaHouseSurface.tsx"), "utf8");
+  test("3. Non-UI module & stylesheet guardrails: dead 6-grid CSS removed, zero :has(), zero emojis, zero brand leaks", () => {
     const libSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/lib/teaHouse.ts"), "utf8");
     const cssSrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/styles/tea-house.css"), "utf8");
 
-    // Redundant 6-animal radio grid completely removed from Desktop Tea House
-    assert.equal(surfaceSrc.includes("tea-profile-avatar-grid"), false);
-    assert.equal(surfaceSrc.includes("tea-profile-avatar-xiaoyang"), false);
-    assert.equal(/role=["']radiogroup["']/.test(surfaceSrc), false);
-    assert.equal(/role=["']radio["']/.test(surfaceSrc), false);
-    assert.ok(surfaceSrc.includes("tea-profile-avatar-synced"));
-    assert.ok(surfaceSrc.includes("已自动同步你的私人助理头像"));
-
-    // Dead CSS rules removed, zero :has()
+    // Dead 6-animal picker CSS rules removed, zero :has()
     assert.equal(cssSrc.includes(".tea-avatar-grid"), false);
     assert.equal(cssSrc.includes(".tea-avatar-pick"), false);
     assert.equal(cssSrc.includes(":has("), false);
 
     for (const [rel, src] of [
-      ["apps/desktop/src/components/TeaHouseSurface.tsx", surfaceSrc],
       ["apps/desktop/src/lib/teaHouse.ts", libSrc],
       ["apps/desktop/src/styles/tea-house.css", cssSrc],
     ] as const) {
@@ -1286,6 +1339,17 @@ describe("P0 Track 11: Tea Circle Avatar Live Sync & Deduplication (Desktop)", (
         assert.ok(editorDedup.syncedImgSrc.includes("kuro-cat.webp"), `${tag} synced preview must show kuro-cat`);
         assert.equal(editorDedup.syncedImgLoaded, true, `${tag} synced preview img must decode cleanly`);
         assert.equal(editorDedup.syncedAvatarId, "kuro-cat");
+
+        // Brand-hygiene & zero-emoji audit on REAL rendered DOM copy
+        const fullRenderedText = await browser.eval<string>(
+          `document.querySelector('[data-testid="tea-full-stage"]')?.innerText || ""`,
+        );
+        assert.equal(/\p{Extended_Pictographic}/u.test(fullRenderedText), false, `${tag} rendered full stage must contain zero emojis`);
+        assert.deepEqual(
+          watchdog.scanBrandText(`rendered-tea-full-stage-${theme}-${vp.label}`, fullRenderedText),
+          [],
+          `${tag} rendered full stage must contain zero forbidden brand mentions`,
+        );
 
         // Layout + occlusion + monochrome audit while editor is open
         const fullWithEditorAudit = await browser.eval<LayoutAuditResult>(
