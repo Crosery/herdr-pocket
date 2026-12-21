@@ -196,6 +196,51 @@
   opacity: 0.72;
 }
 
+.tb-subbar-divider {
+  width: 1px;
+  height: 15px;
+  background: var(--divider);
+  flex: none;
+}
+
+.tb-filter-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tb-filter-toggle {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.tb-filter-toggle:hover {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: var(--surface-2);
+}
+
+.tb-filter-toggle.is-on {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent-text) 34%, var(--divider));
+  font-weight: 650;
+}
+
 .tb-search-wrap {
   position: relative;
   display: inline-flex;
@@ -376,9 +421,15 @@
   overflow: hidden;
 }
 
+@media (max-width: 1180px) {
+  .tb-month-layout {
+    grid-template-columns: minmax(0, 1fr) 276px;
+  }
+}
+
 @media (max-width: 920px) {
   .tb-month-layout {
-    grid-template-columns: minmax(0, 1fr) 292px;
+    grid-template-columns: minmax(0, 1fr) 260px;
   }
 }
 
@@ -395,7 +446,8 @@
   min-width: 0;
   min-height: 0;
   padding: 12px 16px 16px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   background: var(--page);
 }
 
@@ -424,22 +476,22 @@
   min-height: 0;
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  grid-template-rows: repeat(5, minmax(92px, 1fr));
+  grid-template-rows: repeat(5, minmax(112px, 1fr));
   gap: 6px;
 }
 
 .tb-month-grid.is-six-rows {
-  grid-template-rows: repeat(6, minmax(78px, 1fr));
+  grid-template-rows: repeat(6, minmax(112px, 1fr));
 }
 
 .tb-month-cell {
   border: 1px solid var(--divider);
   border-radius: 11px;
   background: var(--surface);
-  padding: 7px 7px 6px;
+  padding: 5px 6px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -482,6 +534,13 @@
   justify-content: space-between;
   gap: 4px;
   min-height: 21px;
+}
+
+.tb-cell-hd-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .tb-cell-hd-right {
@@ -573,7 +632,7 @@
 .tb-cell-pills {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
   overflow: hidden;
 }
@@ -583,9 +642,9 @@
   border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
   background: var(--surface-2);
   color: var(--ink);
-  height: 21px;
-  padding: 0 6px 0 5px;
-  border-radius: 6px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -645,22 +704,59 @@
   flex: none;
 }
 
+.tb-cell-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  min-width: 0;
+  min-height: 16px;
+}
+
 .tb-cell-more {
   appearance: none;
   border: 0;
   background: transparent;
-  font-size: calc(10px * var(--ts, 1));
+  font-size: calc(9.5px * var(--ts, 1));
   font-weight: 600;
   color: var(--muted);
-  padding: 1px 5px;
+  padding: 0 3px;
   text-align: left;
-  border-radius: 5px;
+  border-radius: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  flex: none;
 }
 
 .tb-cell-more:hover {
   background: var(--surface-2);
   color: var(--ink);
+}
+
+.tb-cell-routine-chip {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  color: var(--muted);
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: calc(9px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  margin-left: auto;
+  flex: none;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.tb-cell-routine-chip:hover {
+  border-color: color-mix(in srgb, var(--accent-text) 35%, var(--divider));
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 /* ── Right Side Panel (Selected Day & Backlog) ───────────────────────────── */
@@ -802,6 +898,86 @@
   font-size: calc(11.8px * var(--ts, 1));
   color: var(--faint);
   line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.tb-side-reset-btn {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tb-side-reset-btn:hover {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+}
+
+.tb-side-routine-group {
+  margin-top: 4px;
+  border: 1px solid var(--divider);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--surface) 74%, var(--surface-2));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.tb-side-routine-head {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  width: 100%;
+  cursor: pointer;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 650;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.tb-side-routine-head:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.tb-side-routine-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tb-side-routine-cnt {
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  padding: 0 6px;
+  height: 17px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tb-side-routine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px;
 }
 
 /* ── Unified Task Row Card (Side / Week / Agenda) ────────────────────────── */

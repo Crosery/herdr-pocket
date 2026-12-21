@@ -51,14 +51,24 @@ import {
   isLocalAssistantOnboardingDismissed,
   markLocalAssistantOnboardingDismissed,
 } from "./mobileAssistantOnboarding";
+import { extractWorkspaceTasks } from "./mobileCalendar";
+import {
+  MOBILE_ONBOARDING_PRESETS,
+  buildMobileDailyPresetRecurrence,
+  planMobilePresetSeedAndHeal,
+} from "./mobileCalendarFilter";
+import { updateWorkspaceItem, useAssistantWorkspace } from "./assistantWorkspace";
 
 bindLocalOnboardingDismissalStorage(safeAsyncStorage);
 
 export {
   LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
+  MOBILE_ONBOARDING_PRESETS,
+  buildMobileDailyPresetRecurrence,
   clearLocalAssistantOnboardingDismissed,
   isLocalAssistantOnboardingDismissed,
   markLocalAssistantOnboardingDismissed,
+  planMobilePresetSeedAndHeal,
 };
 
 export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
@@ -1690,6 +1700,29 @@ export async function probeActionChainBackend(opts: {
     "/v1/assistant/action-chain/probe",
     { body: opts },
   );
+}
+
+/**
+ * Idempotently seeds or heals daily recurring onboarding preset tasks inside Mobile's
+ * synced workspace (used for Demo mode and legacy-relay fallback when `/v1/assistant/onboarding/apply`
+ * is unavailable). Every seeded preset carries `{ kind: "daily", times: [HH:MM] }` and `triggerAssistant: true`.
+ */
+export async function applyMobileOnboardingPresets(
+  presetIds: readonly string[],
+  now: number = Date.now(),
+): Promise<{ seededTasks: number; existingPresets: string[] }> {
+  const existingTasks = extractWorkspaceTasks(useAssistantWorkspace.getState().entries);
+  const plan = planMobilePresetSeedAndHeal(existingTasks, presetIds, now);
+  for (const delId of plan.deleteIds) {
+    await updateWorkspaceItem(delId, { kind: "task", value: null });
+  }
+  for (const task of plan.upserts) {
+    await updateWorkspaceItem(task.id, { kind: "task", value: task });
+  }
+  return {
+    seededTasks: plan.createdIds.length,
+    existingPresets: plan.existingIds,
+  };
 }
 
 export { api as assistantRequest };

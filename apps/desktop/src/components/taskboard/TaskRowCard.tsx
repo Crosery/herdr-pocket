@@ -6,6 +6,7 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Repeat,
   Sparkles,
   Target,
 } from "lucide-react";
@@ -22,6 +23,10 @@ import {
   TOGGLE_DONE_STATUS,
   formatShortDateChip,
 } from "./calendarUtils";
+import {
+  formatTaskRecurrenceBadge,
+  formatTaskSourceBadge,
+} from "./taskCalendarFilter";
 
 export interface TaskRowCardProps {
   task: TaskCard;
@@ -62,6 +67,8 @@ export const TaskRowCard = memo(function TaskRowCard({
   const priMeta = PRIORITY_META[task.priority];
   const srcMeta = SOURCE_META[task.source];
   const nextCycleStatus = CYCLE_NEXT_STATUS[task.status];
+  const recurrenceBadge = formatTaskRecurrenceBadge(task);
+  const displaySourceLabel = formatTaskSourceBadge(task, srcMeta.label);
 
   return (
     <div
@@ -148,7 +155,16 @@ export const TaskRowCard = memo(function TaskRowCard({
             </span>
           ) : null}
 
-          {task.scheduledTime || task.triggerAssistant ? (
+          {recurrenceBadge ? (
+            <span
+              className={`tb-sched-mini is-routine${task.triggerAssistant && !task.recurrence?.paused ? " is-auto" : ""}`}
+              data-testid="task-card-recurrence-badge"
+              title={recurrenceBadge}
+            >
+              <Repeat size={10} />
+              <span>{recurrenceBadge}</span>
+            </span>
+          ) : task.scheduledTime || task.triggerAssistant ? (
             <span
               className={`tb-sched-mini${task.triggerAssistant ? " is-auto" : ""}`}
               data-testid="task-card-schedule-pill"
@@ -170,7 +186,7 @@ export const TaskRowCard = memo(function TaskRowCard({
               <span className="truncate">{task.assigneeLabel}</span>
             </span>
           ) : task.source === "assistant" || task.source === "upstream" ? (
-            <span className="tb-src-mini truncate">{task.sourceRef || srcMeta.label}</span>
+            <span className="tb-src-mini truncate">{displaySourceLabel}</span>
           ) : null}
 
           {traceUi.hasConflict ? (

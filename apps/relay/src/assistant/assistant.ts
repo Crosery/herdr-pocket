@@ -101,6 +101,7 @@ import {
   type TaskPriority,
   type TaskStatus,
   type WorkspaceTask,
+  type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
@@ -162,7 +163,8 @@ import {
   type CoreMemoryBlockId,
 } from "./memoryPolicy.ts";
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
-import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
+import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
+import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
 import { createAcpBackedLlm } from "./acpLlmBridge.ts";
 import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
 import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
@@ -695,6 +697,39 @@ function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Prom
       },
     );
   });
+}
+
+const MINUTES_PER_HOUR = 60;
+const MAX_PRESET_TRACE_MESSAGES = 200;
+
+function utcOffsetMinutes(ts: number): number {
+  const raw = utcOffset(ts);
+  const m = /^([+-])(\d{2}):(\d{2})$/.exec(raw);
+  if (!m) return DEFAULT_SCHEDULE_OFFSET_MINUTES;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2]) * MINUTES_PER_HOUR + Number(m[3]));
+}
+
+function buildDailyPresetRecurrence(scheduledTime: string, now: number): WorkspaceTaskRecurrence {
+  const firstSlot = scheduledTime.split("-")[0]?.trim() || scheduledTime.trim();
+  const normalized = normalizeHHMM(firstSlot) ?? "09:30";
+  return {
+    kind: "daily",
+    times: [normalized],
+    tzOffsetMinutes: utcOffsetMinutes(now),
+  };
+}
+
+function presetWinnerCompare(a: WorkspaceTask, b: WorkspaceTask): number {
+  const aActive = a.status !== "done" ? 0 : 1;
+  const bActive = b.status !== "done" ? 0 : 1;
+  if (aActive !== bActive) return aActive - bActive;
+  const aRec = a.recurrence ? 0 : 1;
+  const bRec = b.recurrence ? 0 : 1;
+  if (aRec !== bRec) return aRec - bRec;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+  if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+  return a.id.localeCompare(b.id);
 }
 
 export interface OnboardingPresetSpec {
@@ -1273,6 +1308,10 @@ export class Assistant {
     });
     this.loadWakeFingerprints();
     this.loadNoticeDedupState();
+    // Idempotent startup migration: deduplicate legacy preset:* tasks, attach daily recurrence, and revive stale schedules.
+    if (this.workspace) {
+      this.healOnboardingPresetTasks();
+    }
     // An action left pending across a restart is no longer what the person saw.
     for (const it of this.items) {
       if (it.action && (it.action.state === "pending" || it.action.state === "running")) {
@@ -1637,17 +1676,155 @@ export class Assistant {
     return { accepted: true };
   }
 
-  /** Seeds preset dynamic scheduled tasks idempotently into the calendar workspace. */
+  /**
+   * Idempotent self-healing migration for onboarding daily preset tasks (`sourceRef === "preset:*"`):
+   * - Deduplicates any legacy duplicate rows sharing the same `preset:<id>` marker (keeps 1 canonical survivor,
+   *   merges unique execution trace messages, and tombstones duplicate rows).
+   * - Backfills structured daily `recurrence` (`{ kind: "daily", times: [HH:MM], tzOffsetMinutes }`) and
+   *   `triggerAssistant: true` on legacy one-off preset tasks.
+   * - Revives stale/expired or auto-completed (`status: "done"`) preset tasks and advances their next trigger
+   *   to today's upcoming wall-clock time (if not yet passed) or tomorrow's matching time.
+   * - Strictly zero-write no-op when tasks are already healthy (safe on repeated restarts & re-toggles).
+   */
+  healOnboardingPresetTasks(): { healed: number; deduped: number; revived: number } {
+    if (!this.workspace) return { healed: 0, deduped: 0, revived: 0 };
+    const now = this.now();
+    const zone = timeZone();
+    const todayKey = zonedDateKey(now, zone);
+    const currentTasks = this.workspace.listTasks().map((entry) => entry.task);
+    let healed = 0;
+    let deduped = 0;
+    let revived = 0;
+    let lastVersion: number | null = null;
+
+    for (const spec of ASSISTANT_ONBOARDING_PRESETS) {
+      const markerRef = `preset:${spec.id}`;
+      const matches = currentTasks.filter((t) => t.sourceRef === markerRef);
+      if (matches.length === 0) continue;
+
+      const sorted = [...matches].sort(presetWinnerCompare);
+      const winner = sorted[0]!;
+      const duplicates = sorted.slice(1);
+
+      let mergedTrace = winner.trace;
+      for (const dup of duplicates) {
+        if (dup.trace) {
+          const baseMsgs = mergedTrace?.messages ?? [];
+          const seenIds = new Set(baseMsgs.map((m) => m.id));
+          const extraMsgs = (dup.trace.messages ?? []).filter((m) => !seenIds.has(m.id));
+          const combinedMsgs =
+            extraMsgs.length > 0
+              ? [...baseMsgs, ...extraMsgs].sort((x, y) => x.ts - y.ts || x.id.localeCompare(y.id)).slice(-MAX_PRESET_TRACE_MESSAGES)
+              : baseMsgs;
+          const nextExecResult = mergedTrace?.executionResult || dup.trace.executionResult;
+          if (extraMsgs.length > 0 || (!mergedTrace?.executionResult && nextExecResult)) {
+            mergedTrace = {
+              ...(mergedTrace ?? {}),
+              ...(nextExecResult ? { executionResult: nextExecResult } : {}),
+              messages: combinedMsgs,
+            };
+          }
+        }
+        const deleted = this.workspace.deleteTask(dup.id);
+        if (deleted) {
+          lastVersion = deleted.version;
+          deduped += 1;
+        }
+      }
+
+      const rawCustomStart = winner.scheduledTime?.split("-")[0]?.trim() || "";
+      const effectiveTime = normalizeHHMM(rawCustomStart) ?? spec.scheduledTime;
+      const hadRecurrence = Boolean(winner.recurrence);
+      let targetRecurrence: WorkspaceTaskRecurrence;
+      if (winner.recurrence) {
+        if (winner.recurrence.kind === "daily" && (!winner.recurrence.times || winner.recurrence.times.length === 0)) {
+          targetRecurrence = {
+            ...winner.recurrence,
+            times: [effectiveTime],
+            ...(winner.recurrence.tzOffsetMinutes === undefined ? { tzOffsetMinutes: utcOffsetMinutes(now) } : {}),
+          };
+        } else {
+          targetRecurrence = winner.recurrence;
+        }
+      } else {
+        targetRecurrence = buildDailyPresetRecurrence(effectiveTime, now);
+      }
+
+      let nextTask: WorkspaceTask = {
+        ...winner,
+        ...(mergedTrace ? { trace: mergedTrace } : {}),
+        recurrence: targetRecurrence,
+      };
+
+      if (!targetRecurrence.paused) {
+        const dueAt = resolveScheduledTaskDueAt(winner, zone);
+        const alreadyFiredThisSlot = dueAt !== null && (winner.lastTriggeredAt ?? 0) >= dueAt;
+        const pastCalendarDate = winner.dateKey === "backlog" || winner.dateKey < todayKey;
+        const legacyExpired = !hadRecurrence && (dueAt === null || dueAt <= now);
+        const needsRevival =
+          winner.status === "done" ||
+          winner.triggerAssistant !== true ||
+          dueAt === null ||
+          alreadyFiredThisSlot ||
+          pastCalendarDate ||
+          legacyExpired;
+
+        if (needsRevival) {
+          const nextOcc = computeNextScheduledOccurrence(targetRecurrence, now, effectiveTime);
+          if (nextOcc) {
+            nextTask = {
+              ...nextTask,
+              dateKey: nextOcc.dateKey,
+              scheduledTime: nextOcc.scheduledTime,
+              triggerAt: nextOcc.triggerAt,
+              triggerAssistant: true,
+              status: "todo",
+              recurrence: targetRecurrence,
+            };
+            if (typeof nextTask.lastTriggeredAt === "number" && nextTask.lastTriggeredAt >= nextOcc.triggerAt) {
+              delete nextTask.lastTriggeredAt;
+            }
+            if (winner.status === "done" || pastCalendarDate || alreadyFiredThisSlot || legacyExpired) {
+              revived += 1;
+            }
+          }
+        }
+      }
+
+      const changed = JSON.stringify(nextTask) !== JSON.stringify(winner);
+      if (changed) {
+        const savedTask: WorkspaceTask = { ...nextTask, updatedAt: now };
+        const row = this.workspace.upsertTask(savedTask);
+        lastVersion = row.version;
+        healed += 1;
+      }
+    }
+
+    if (lastVersion !== null) {
+      this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+      this.event({
+        kind: "reminder",
+        level: "info",
+        msg: `healed onboarding preset tasks: healed=${healed} deduped=${deduped} revived=${revived}`,
+        data: { healed, deduped, revived },
+      });
+    }
+    return { healed, deduped, revived };
+  }
+
+  /** Seeds preset dynamic scheduled tasks idempotently into the calendar workspace with daily recurrence. */
   applyOnboardingPresets(presetIds: readonly string[]): { created: WorkspaceTask[]; existing: string[] } {
     const created: WorkspaceTask[] = [];
     const existing: string[] = [];
     if (!this.workspace) return { created, existing };
+    this.healOnboardingPresetTasks();
     const now = this.now();
     const todayKey = zonedDateKey(now);
     const currentTasks = this.workspace.listTasks().map((entry) => entry.task);
+    const uniquePresetIds = [...new Set(presetIds)];
     let lastVersion: number | null = null;
-    for (let i = 0; i < presetIds.length; i += 1) {
-      const rawId = presetIds[i]!;
+    for (let i = 0; i < uniquePresetIds.length; i += 1) {
+      const rawId = uniquePresetIds[i]!;
       const spec = ASSISTANT_ONBOARDING_PRESETS.find((p) => p.id === rawId);
       if (!spec) continue;
       const markerRef = `preset:${spec.id}`;
@@ -1656,14 +1833,16 @@ export class Assistant {
         existing.push(spec.id);
         continue;
       }
+      const dailyRecurrence = buildDailyPresetRecurrence(spec.scheduledTime, now);
       const { task } = buildCalendarTaskFromInput(
         {
           title: spec.title,
           goal: spec.description,
           priority: spec.priority,
-          date: todayKey,
+          date_key: todayKey,
           scheduled_time: spec.scheduledTime,
           trigger_assistant: true,
+          recurrence: dailyRecurrence,
         },
         now + i,
         todayKey,
@@ -1672,11 +1851,13 @@ export class Assistant {
         ...task,
         sourceRef: markerRef,
         triggerAssistant: true,
+        recurrence: task.recurrence ?? dailyRecurrence,
       };
       const row = this.workspace.upsertTask(taggedTask);
 
       lastVersion = row.version;
-      created.push(task);
+      currentTasks.push(taggedTask);
+      created.push(taggedTask);
     }
     if (lastVersion !== null) {
       this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
@@ -8611,19 +8792,22 @@ export class Assistant {
   }
 
   private advanceStructuredRecurrence(task: WorkspaceTask, firedAtMs: number): void {
-    if (!this.workspace || !task.recurrence || task.recurrence.paused) return;
+    if (!this.workspace) return;
+    // Re-read the latest persisted row so execution trace/result written just prior is never overwritten by a stale snapshot.
+    const latest = this.workspace.getTask(task.id)?.task ?? task;
+    if (!latest.recurrence || latest.recurrence.paused) return;
     const nextOcc = computeNextScheduledOccurrence(
-      task.recurrence,
+      latest.recurrence,
       Math.max(firedAtMs, this.now()),
-      task.scheduledTime?.split("-")[0]?.trim() || "09:00",
+      latest.scheduledTime?.split("-")[0]?.trim() || "09:00",
     );
     if (!nextOcc) return;
     const cleanedRecurrence =
-      task.recurrence.skipNextDateKey === task.dateKey
-        ? { ...task.recurrence, skipNextDateKey: undefined }
-        : task.recurrence;
+      latest.recurrence.skipNextDateKey === latest.dateKey
+        ? { ...latest.recurrence, skipNextDateKey: undefined }
+        : latest.recurrence;
     const row = this.workspace.upsertTask({
-      ...task,
+      ...latest,
       dateKey: nextOcc.dateKey,
       scheduledTime: nextOcc.scheduledTime,
       triggerAt: nextOcc.triggerAt,
@@ -8774,6 +8958,7 @@ export class Assistant {
         interactionToken: token,
       });
       this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
+      this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
       return;
     }
     const promptLines = [
@@ -8842,6 +9027,7 @@ export class Assistant {
         );
         // Never persist a fabricated all-clear into executionResult on an empty model reply.
         this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
+        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
         this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
         return;
       }
@@ -8963,6 +9149,10 @@ export class Assistant {
         body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
       });
       this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
+      const postErrCheck = this.isCalendarOccurrenceCurrent(fence);
+      if (postErrCheck) {
+        this.advanceStructuredRecurrence(postErrCheck.latest, fence.dueAt);
+      }
     } finally {
       for (const [devId, info] of calBrowserSpaces.entries()) {
         if (info.createdByBackground && info.lastOwnership !== "agentHandoff") {
@@ -10452,7 +10642,9 @@ function parseRecurrenceInput(raw: unknown): WorkspaceTask["recurrence"] | undef
   if (kind !== "daily" && kind !== "weekdays" && kind !== "weekly" && kind !== "cron") return undefined;
   const times = Array.isArray(r.times)
     ? r.times.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()).slice(0, 12)
-    : undefined;
+    : typeof r.time === "string" && r.time.trim().length > 0
+      ? [r.time.trim()]
+      : undefined;
   const daysOfWeek = Array.isArray(r.daysOfWeek)
     ? r.daysOfWeek.filter((x): x is number => typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 6)
     : undefined;

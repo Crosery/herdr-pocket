@@ -56,6 +56,7 @@ import {
   formatTimestampFull,
   formatTimestampShort,
 } from "./calendarUtils";
+import { formatTaskDetailSourceRef } from "./taskCalendarFilter";
 
 const COPY_FEEDBACK_MS = 1600;
 const PRIORITY_LIST: readonly TaskPriority[] = ["p0", "p1", "p2"] as const;
@@ -304,9 +305,12 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                 <span className={`tb-detail-source src-${task.source}`} data-testid="task-detail-source-badge">
                   {renderSourceIcon(task.source)}
                   <span>{SOURCE_META[task.source].label}</span>
-                  {task.sourceRef && task.sourceRef !== SOURCE_META[task.source].label ? (
-                    <span className="tb-detail-source-ref">· {task.sourceRef}</span>
-                  ) : null}
+                  {(() => {
+                    const detailSourceRef = formatTaskDetailSourceRef(task, SOURCE_META[task.source].label);
+                    return detailSourceRef ? (
+                      <span className="tb-detail-source-ref" data-testid="task-detail-source-ref">· {detailSourceRef}</span>
+                    ) : null;
+                  })()}
                 </span>
 
                 {safeExternalUrl ? (

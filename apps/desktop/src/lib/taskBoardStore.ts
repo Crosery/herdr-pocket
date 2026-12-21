@@ -6,13 +6,14 @@ import {
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
   type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
+  type WorkspaceTaskRecurrence,
   type UpstreamFeedKind, type TaskTraceMessage, type TaskExecutionTrace as WireTrace,
 } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import { rpcCall, restRequest, getActiveToken } from "./relay";
 import { liveStore, settingsStore } from "./store";
 
-export type { TaskPriority, TaskStatus, TaskSource, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
+export type { TaskPriority, TaskStatus, TaskSource, WorkspaceTaskRecurrence, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
 export interface TaskExecutionTrace extends WireTrace { cloudSyncedAt?: number }
 export interface TaskCard extends WorkspaceTask { trace?: TaskExecutionTrace }
 
@@ -652,6 +653,7 @@ export function createTaskCard(input: {
   scheduledTime?: string;
   triggerAt?: number;
   triggerAssistant?: boolean;
+  recurrence?: WorkspaceTaskRecurrence;
   status?: TaskStatus;
   priority?: TaskPriority;
   assigneeAgentKey?: string;
@@ -703,6 +705,7 @@ export function createTaskCard(input: {
       : explicitTriggerFalse
         ? { triggerAssistant: false }
         : {}),
+    ...(input.recurrence ? { recurrence: input.recurrence } : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     ...(input.assigneeAgentKey ? { assigneeAgentKey: input.assigneeAgentKey } : {}),
@@ -800,7 +803,10 @@ export function buildTaskHrpDispatchMessage(task: TaskCard): string {
   ];
   if (task.goal) lines.push(`完成目标：${task.goal}`);
   if (task.notes) lines.push(`说明：${task.notes}`);
-  if (task.sourceRef) lines.push(`来源：${task.sourceRef}${task.sourceUrl ? ` (${task.sourceUrl})` : ""}`);
+  if (task.sourceRef) {
+    const cleanRef = task.sourceRef.startsWith("preset:") ? "助理每日例行" : task.sourceRef;
+    lines.push(`来源：${cleanRef}${task.sourceUrl ? ` (${task.sourceUrl})` : ""}`);
+  }
   lines.push("请接收并推进该任务，关键进展直接通过 HRP 同步回看板。");
   return lines.join("\n");
 }

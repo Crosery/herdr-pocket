@@ -54,6 +54,7 @@ import {
   type Reminder,
   type ServerFrame,
   type VoiceCatalogResponse,
+  type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import {
@@ -72,7 +73,7 @@ import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import {
-  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, formatDateKey, syncTaskBoard, taskBoardStore,
+  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard, formatDateKey, syncTaskBoard, taskBoardStore, updateTaskCard,
   type TaskCard,
 } from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
@@ -1774,6 +1775,15 @@ export const PRESET_AUTOMATIONS = [
     desc: "只提醒重要的新消息。" },
 ] as const;
 
+export function buildDesktopDailyPresetRecurrence(schedule: string, now: number = Date.now()): WorkspaceTaskRecurrence {
+  const offset = -new Date(now).getTimezoneOffset();
+  return {
+    kind: "daily",
+    times: [schedule],
+    tzOffsetMinutes: offset === 0 ? 0 : offset,
+  };
+}
+
 export function activePresetTask(tasks: readonly TaskCard[], id: string) {
   return tasks.find(t => t.status !== "done" && t.sourceRef === `preset:${id}`);
 }
@@ -2270,18 +2280,58 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   let seededTasks = 0;
   const now = Date.now();
   const today = formatDateKey(now);
-  for (const id of presets) {
+  const uniquePresets = [...new Set(presets)];
+  for (const id of uniquePresets) {
     const spec = PRESET_AUTOMATIONS.find(p => p.id === id);
     if (!spec) continue;
+    const marker = `preset:${id}`;
+    const recurrence = buildDesktopDailyPresetRecurrence(spec.schedule, now);
     // Re-read after every await: the board or another overlapping request may have won.
-    if (activePresetTask(taskBoardStore.get().tasks, id)) {
+    const matching = taskBoardStore.get().tasks.filter(t => t.sourceRef === marker);
+    const activeMatches = matching
+      .filter(t => t.status !== "done")
+      .sort((a, b) => Number(Boolean(b.recurrence)) - Number(Boolean(a.recurrence)) || b.updatedAt - a.updatedAt);
+    if (activeMatches.length > 0) {
+      const winner = activeMatches[0]!;
+      for (const dup of matching) {
+        if (dup.id !== winner.id) deleteTaskCard(dup.id);
+      }
+      if (!winner.recurrence || winner.triggerAssistant !== true) {
+        updateTaskCard(winner.id, {
+          recurrence: winner.recurrence ?? recurrence,
+          triggerAssistant: true,
+        });
+      }
       existing.push(id);
       continue;
     }
     const at = computeTaskTriggerAt(today, spec.schedule);
     const dateKey = at && at > now ? today : addDaysToDateKey(today, 1);
-    createTaskCard({ title: spec.title, goal: spec.desc, source: "assistant", sourceRef: `preset:${id}`,
-      priority: "p2", dateKey, scheduledTime: spec.schedule, triggerAssistant: true });
+    if (matching.length > 0) {
+      // Revive latest legacy done preset task in-place and prune duplicates instead of creating duplicate rows.
+      const sortedDone = [...matching].sort((a, b) => b.updatedAt - a.updatedAt);
+      const survivor = sortedDone[0]!;
+      for (const dup of sortedDone.slice(1)) deleteTaskCard(dup.id);
+      updateTaskCard(survivor.id, {
+        status: "todo",
+        dateKey,
+        scheduledTime: spec.schedule,
+        triggerAssistant: true,
+        recurrence,
+      });
+    } else {
+      createTaskCard({
+        title: spec.title,
+        goal: spec.desc,
+        source: "assistant",
+        sourceRef: marker,
+        priority: "p2",
+        dateKey,
+        scheduledTime: spec.schedule,
+        triggerAssistant: true,
+        recurrence,
+      });
+    }
     seededTasks++;
   }
   return { config: assistantConfigStore.get().config, lifecycle, seededTasks, existingPresets: existing, settingsUnavailable };

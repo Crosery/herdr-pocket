@@ -2,15 +2,19 @@ import { memo, useCallback, useEffect, useMemo, useState, type DragEvent } from 
 import {
   AlertTriangle,
   Calendar,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   Cloud,
   CloudOff,
   Columns3,
+  EyeOff,
+  Flame,
   ListTodo,
   Plus,
   RefreshCw,
+  Repeat,
   Search,
   Sparkles,
   X,
@@ -80,18 +84,25 @@ import {
   toMinutes,
 } from "../lib/taskTimeRange";
 import {
-  FILTER_OPTIONS,
   MAX_MONTH_CELL_PILLS,
   STATUS_LABEL,
   WEEKDAY_HEADERS,
-  countByFilter,
-  filterTasks,
   formatTimestampShort,
   sortTasksForDay,
   summarizeDayDensity,
-  type TaskFilterMode,
   type TasksViewMode,
 } from "../components/taskboard/calendarUtils";
+import {
+  CALENDAR_CATEGORY_OPTIONS,
+  DEFAULT_CALENDAR_FILTER_STATE,
+  countCalendarCategories,
+  countHiddenDoneTasks,
+  filterCalendarTasks,
+  formatTaskRecurrenceBadge,
+  partitionDayTasksForLayering,
+  type TaskCalendarCategory,
+  type TaskPriorityFilter,
+} from "../components/taskboard/taskCalendarFilter";
 import { MiniDatePicker } from "../components/taskboard/MiniDatePicker";
 import { TaskRowCard } from "../components/taskboard/TaskRowCard";
 import { TaskAgendaView } from "../components/taskboard/TaskAgendaView";
@@ -206,8 +217,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const nowDate = useMemo(() => new Date(), []);
 
   const [viewMode, setViewMode] = useState<TasksViewMode>("month");
-  const [filterMode, setFilterMode] = useState<TaskFilterMode>("all");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [filterCategory, setFilterCategory] = useState<TaskCalendarCategory>(DEFAULT_CALENDAR_FILTER_STATE.category);
+  const [hideDone, setHideDone] = useState<boolean>(DEFAULT_CALENDAR_FILTER_STATE.hideDone);
+  const [priorityFilter, setPriorityFilter] = useState<TaskPriorityFilter>(DEFAULT_CALENDAR_FILTER_STATE.priority);
+  const [searchQuery, setSearchQuery] = useState(DEFAULT_CALENDAR_FILTER_STATE.query);
+  const [routineGroupOpen, setRoutineGroupOpen] = useState(true);
   const [cursorYear, setCursorYear] = useState(() => nowDate.getFullYear());
   const [cursorMonth0, setCursorMonth0] = useState(() => nowDate.getMonth());
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
@@ -294,12 +308,36 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
   const agentByKey = useMemo(() => new Map(onlineAgents.map((a) => [a.key, a])), [onlineAgents]);
 
-  const filterCounts = useMemo(() => countByFilter(tasks), [tasks]);
-  const visibleTasks = useMemo(
-    () => filterTasks(tasks, filterMode, searchQuery),
-    [tasks, filterMode, searchQuery],
+  const categoryCounts = useMemo(
+    () => countCalendarCategories(tasks, { hideDone, priority: priorityFilter, query: searchQuery }),
+    [tasks, hideDone, priorityFilter, searchQuery],
   );
-  const hasActiveFilter = filterMode !== "all" || searchQuery.trim().length > 0;
+  const hiddenDoneCount = useMemo(
+    () => countHiddenDoneTasks(tasks, { category: filterCategory, priority: priorityFilter, query: searchQuery }),
+    [tasks, filterCategory, priorityFilter, searchQuery],
+  );
+  const visibleTasks = useMemo(
+    () =>
+      filterCalendarTasks(tasks, {
+        category: filterCategory,
+        hideDone,
+        priority: priorityFilter,
+        query: searchQuery,
+      }),
+    [tasks, filterCategory, hideDone, priorityFilter, searchQuery],
+  );
+  const hasActiveFilter =
+    filterCategory !== "all" ||
+    priorityFilter !== "all" ||
+    searchQuery.trim().length > 0 ||
+    (hideDone && hiddenDoneCount > 0);
+
+  const resetFilters = useCallback(() => {
+    setFilterCategory("all");
+    setPriorityFilter("all");
+    setHideDone(false);
+    setSearchQuery("");
+  }, []);
 
   const monthCells = useMemo(
     () => buildMonthGridDays(cursorYear, cursorMonth0, todayKey),
@@ -322,6 +360,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const selectedDayTasks = useMemo(
     () => tasksByDate.get(selectedDateKey) ?? [],
     [selectedDateKey, tasksByDate],
+  );
+  const selectedDaySplit = useMemo(
+    () => partitionDayTasksForLayering(selectedDayTasks, filterCategory),
+    [selectedDayTasks, filterCategory],
   );
   const backlogTasks = useMemo(() => tasksByDate.get("backlog") ?? [], [tasksByDate]);
   const dayKeys = useMemo(() => buildCalendarDayKeys(weekOffset), [weekOffset]);
@@ -809,7 +851,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 data-testid="task-jump-today"
                 onClick={() => {
                   jumpToday();
-                  setFilterMode("all");
+                  setFilterCategory("all");
+                  setPriorityFilter("all");
                   setSearchQuery("");
                 }}
               >
@@ -893,23 +936,55 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
       {/* Quiet Filter & Search Sub-Bar */}
       <div className="tb-subbar" data-testid="task-filter-bar">
-        <div className="tb-filter-pills" role="group" aria-label="任务筛选">
-          {FILTER_OPTIONS.map((opt) => {
-            const active = filterMode === opt.value;
+        <div className="tb-filter-pills" role="group" aria-label="任务分类筛选">
+          {CALENDAR_CATEGORY_OPTIONS.map((opt) => {
+            const active = filterCategory === opt.value;
             return (
               <button
                 key={opt.value}
                 type="button"
                 aria-pressed={active}
+                title={opt.hint}
                 data-testid={`task-filter-${opt.value}`}
                 className={`tb-filter-pill${active ? " is-on" : ""}`}
-                onClick={() => setFilterMode(opt.value)}
+                onClick={() => setFilterCategory(opt.value)}
               >
                 <span>{opt.label}</span>
-                <span className="tb-filter-cnt mono num">{filterCounts[opt.value]}</span>
+                <span className="tb-filter-cnt mono num">{categoryCounts[opt.value]}</span>
               </button>
             );
           })}
+        </div>
+
+        <span className="tb-subbar-divider" aria-hidden="true" />
+
+        <div className="tb-filter-toggles" role="group" aria-label="噪音与优先级过滤">
+          <button
+            type="button"
+            aria-pressed={hideDone}
+            data-testid="task-filter-hide-done"
+            title={hideDone ? "当前已隐藏已完成任务，点击显示全部已完成项" : "点击隐藏已完成任务，减少日历干扰"}
+            className={`tb-filter-toggle${hideDone ? " is-on" : ""}`}
+            onClick={() => setHideDone((v) => !v)}
+          >
+            <EyeOff size={11.5} />
+            <span>隐藏已完成</span>
+            {hiddenDoneCount > 0 ? (
+              <span className="tb-filter-cnt mono num">{hiddenDoneCount}</span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={priorityFilter === "focus"}
+            data-testid="task-filter-priority-focus"
+            title="仅显示 P0 紧急与 P1 常规核心任务"
+            className={`tb-filter-toggle${priorityFilter === "focus" ? " is-on" : ""}`}
+            onClick={() => setPriorityFilter((p) => (p === "focus" ? "all" : "focus"))}
+          >
+            <Flame size={11.5} />
+            <span>P0-P1 聚焦</span>
+          </button>
         </div>
 
         <div className="tb-search-wrap">
@@ -1018,10 +1093,16 @@ export const TaskBoardView = memo(function TaskBoardView() {
             <div className={`tb-month-grid${monthCells.length > 35 ? " is-six-rows" : ""}`}>
               {monthCells.map((cell, idx) => {
                 const cellTasks = tasksByDate.get(cell.dateKey) ?? [];
-                const density = summarizeDayDensity(cellTasks);
+                const cellSplit = partitionDayTasksForLayering(cellTasks, filterCategory);
+                const cellPrimary = cellSplit.primary;
+                const cellRoutines = cellSplit.routines;
+                const density = summarizeDayDensity(cellPrimary.length > 0 ? cellPrimary : cellTasks);
                 const isSelected = cell.dateKey === selectedDateKey;
                 const isDrop = dropDateKey === cell.dateKey;
                 const isWeekend = idx % 7 >= 5;
+                const routineTooltip = cellRoutines
+                  .map((r) => `${formatTaskRecurrenceBadge(r) ?? r.scheduledTime ?? "每日例行"} · ${r.title}`)
+                  .join("\n");
                 return (
                   <div
                     key={cell.dateKey}
@@ -1058,7 +1139,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                             className="tb-cell-density"
                             aria-label={`${density.pending} 项未完成，共 ${density.total} 项`}
                           >
-                            {cellTasks.slice(0, 4).map((t) => (
+                            {(cellPrimary.length > 0 ? cellPrimary : cellTasks).slice(0, 4).map((t) => (
                               <i
                                 key={t.id}
                                 className={`tb-density-dot status-${t.status} pri-${t.priority}`}
@@ -1088,14 +1169,14 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     </div>
 
                     <div className="tb-cell-pills">
-                      {cellTasks.slice(0, MAX_MONTH_CELL_PILLS).map((t) => (
+                      {cellPrimary.slice(0, MAX_MONTH_CELL_PILLS).map((t) => (
                         <button
                           key={t.id}
                           type="button"
                           draggable
                           data-testid={`task-month-pill-${t.id}`}
                           className={`tb-cell-pill status-${t.status} pri-${t.priority}${detailTaskId === t.id ? " is-active" : ""}`}
-                          title={`${t.scheduledTime ? `${t.scheduledTime} · ` : ""}${t.title}`}
+                          title={`${formatTaskRecurrenceBadge(t) ?? (t.scheduledTime ? t.scheduledTime : "")}${t.scheduledTime || t.recurrence ? " · " : ""}${t.title}`}
                           onDragStart={(e) => handleCardDragStart(e, t.id)}
                           onDragEnd={handleCardDragEnd}
                           onClick={(e) => {
@@ -1112,18 +1193,41 @@ export const TaskBoardView = memo(function TaskBoardView() {
                           ) : null}
                         </button>
                       ))}
-                      {cellTasks.length > MAX_MONTH_CELL_PILLS ? (
-                        <button
-                          type="button"
-                          className="tb-cell-more"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedDateKey(cell.dateKey);
-                            setSideTab("day");
-                          }}
-                        >
-                          +{cellTasks.length - MAX_MONTH_CELL_PILLS} 项
-                        </button>
+                      {cellPrimary.length > MAX_MONTH_CELL_PILLS || cellRoutines.length > 0 ? (
+                        <div className="tb-cell-foot">
+                          {cellPrimary.length > MAX_MONTH_CELL_PILLS ? (
+                            <button
+                              type="button"
+                              className="tb-cell-more"
+                              title={`还有 ${cellPrimary.length - MAX_MONTH_CELL_PILLS} 项任务`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedDateKey(cell.dateKey);
+                                setSideTab("day");
+                              }}
+                            >
+                              +{cellPrimary.length - MAX_MONTH_CELL_PILLS}
+                            </button>
+                          ) : null}
+                          {cellRoutines.length > 0 ? (
+                            <button
+                              type="button"
+                              className="tb-cell-routine-chip"
+                              data-testid={`task-month-cell-routine-${cell.dateKey}`}
+                              aria-label={`${cell.dateKey} 含 ${cellRoutines.length} 项助理每日例行`}
+                              title={routineTooltip}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedDateKey(cell.dateKey);
+                                setSideTab("day");
+                                setRoutineGroupOpen(true);
+                              }}
+                            >
+                              <Repeat size={9} />
+                              <span className="mono num">例行 {cellRoutines.length}</span>
+                            </button>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   </div>
@@ -1218,16 +1322,96 @@ export const TaskBoardView = memo(function TaskBoardView() {
             </form>
 
             <div className="tb-side-list">
-              {(sideTab === "day" ? selectedDayTasks : backlogTasks).length === 0 ? (
+              {sideTab === "day" ? (
+                selectedDayTasks.length === 0 ? (
+                  <div className="tb-side-empty">
+                    <div>
+                      {hasActiveFilter
+                        ? "当前筛选条件下暂无匹配任务"
+                        : "这一天暂无安排，可在上方速记、双击月历格，或从待排期拖入"}
+                    </div>
+                    {hasActiveFilter ? (
+                      <button
+                        type="button"
+                        className="tb-side-reset-btn"
+                        data-testid="task-side-reset-filters"
+                        onClick={resetFilters}
+                      >
+                        重置筛选
+                      </button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <>
+                    {selectedDaySplit.primary.map((task) => (
+                      <TaskRowCard
+                        key={task.id}
+                        task={task}
+                        todayKey={todayKey}
+                        liveAgent={task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined}
+                        sync={sync}
+                        isDemo={isDemo}
+                        isDragging={draggedTaskId === task.id}
+                        isSelected={detailTaskId === task.id}
+                        variant="side"
+                        onSelect={setDetailTaskId}
+                        onStatusChange={handleStatusChange}
+                        onReschedule={handleRescheduleTask}
+                        onDragStart={handleCardDragStart}
+                        onDragEnd={handleCardDragEnd}
+                      />
+                    ))}
+
+                    {selectedDaySplit.routines.length > 0 ? (
+                      <section className="tb-side-routine-group" data-testid="task-side-routine-group">
+                        <button
+                          type="button"
+                          className="tb-side-routine-head"
+                          data-testid="task-side-routine-toggle"
+                          aria-expanded={routineGroupOpen}
+                          onClick={() => setRoutineGroupOpen((open) => !open)}
+                        >
+                          <span className="tb-side-routine-title">
+                            <Repeat size={11.5} />
+                            <span>助理每日例行</span>
+                            <span className="tb-side-routine-cnt mono num">
+                              {selectedDaySplit.routines.length}
+                            </span>
+                          </span>
+                          {routineGroupOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        </button>
+                        {routineGroupOpen ? (
+                          <div className="tb-side-routine-list">
+                            {selectedDaySplit.routines.map((task) => (
+                              <TaskRowCard
+                                key={task.id}
+                                task={task}
+                                todayKey={todayKey}
+                                liveAgent={task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined}
+                                sync={sync}
+                                isDemo={isDemo}
+                                isDragging={draggedTaskId === task.id}
+                                isSelected={detailTaskId === task.id}
+                                variant="side"
+                                onSelect={setDetailTaskId}
+                                onStatusChange={handleStatusChange}
+                                onReschedule={handleRescheduleTask}
+                                onDragStart={handleCardDragStart}
+                                onDragEnd={handleCardDragEnd}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
+                      </section>
+                    ) : null}
+                  </>
+                )
+              ) : backlogTasks.length === 0 ? (
                 <div className="tb-side-empty">
-                  {hasActiveFilter
-                    ? "当前筛选条件下暂无匹配任务"
-                    : sideTab === "day"
-                      ? "这一天暂无安排，可在上方速记、双击月历格，或从待排期拖入"
-                      : "暂无待排期任务"}
+                  {hasActiveFilter ? "当前筛选条件下暂无待排期任务" : "暂无待排期任务"}
                 </div>
               ) : (
-                (sideTab === "day" ? selectedDayTasks : backlogTasks).map((task) => (
+                backlogTasks.map((task) => (
                   <TaskRowCard
                     key={task.id}
                     task={task}
@@ -1342,10 +1526,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
           onStatusChange={handleStatusChange}
           onReschedule={handleRescheduleTask}
           onCreateOnDate={openCreateModalForDate}
-          onClearFilter={() => {
-            setFilterMode("all");
-            setSearchQuery("");
-          }}
+          onClearFilter={resetFilters}
         />
       )}
 
