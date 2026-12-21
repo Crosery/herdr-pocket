@@ -195,11 +195,16 @@ import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
 import {
   ACK_INCIDENT_TOOL_NAME,
   CHANNEL_REPLY_TOOL_MAP,
+  LIST_SOCIAL_CHANNELS_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
   SEARCH_TOOLS_TOOL_NAME,
   resolveLazyChannelToolDefs,
   searchLazyChannelTools,
 } from "./channelTools.ts";
+import {
+  OwnerActivityTracker,
+  inferPocketSurfaceFromDevice,
+} from "./ownerActivity.ts";
 import {
   SingleOutboundGateway,
   dedupeConsecutiveAnchorSegments,
@@ -212,10 +217,22 @@ import {
   type OutboundDispatchResult,
   type OutboundGatewayLedgerSnapshot,
 } from "./outboundGateway.ts";
+import type {
+  SideInboundSourceDecision,
+  SideInboundSourceInput,
+} from "./sideAssistant.ts";
+import {
+  buildUnifiedSourceAtlas,
+  formatSocialChannelsToolOutput,
+  type TeaSourceSummary,
+  type UnifiedSourceAtlasResult,
+} from "./sourceAtlas.ts";
+import { redactTeaConsultSecrets } from "./teaTools.ts";
 import {
   buildTriagePromptDirective,
   classifyTriageEvent,
   extractUrgencySignals,
+  planEscalationWaves,
   type TriageAssessment,
 } from "./triagePolicy.ts";
 import type { AssistantAttachmentStore } from "./attachments.ts";
@@ -400,6 +417,14 @@ export interface AssistantOptions {
   connectors?: AssistantConnectorConfig[];
   /** Live enriched snapshot of all social IM connectors (aggregated from active bridge runtimes). */
   getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
+  /** Shared Relay live owner presence & activity tracker. */
+  ownerActivity?: OwnerActivityTracker;
+  /** Optional provider summarizing Tea House online peers & specialties for the Unified Source Atlas. */
+  getTeaSourceSummary?: () => TeaSourceSummary | null;
+  /** Enables presence-aware multi-wave escalation planning on `notify_owner` (auto-enabled when `ownerActivity` is provided). */
+  stagedEscalation?: boolean;
+  /** Optional wave delay overrides (ms) for presence-aware multi-wave escalation testing/tuning. */
+  escalationWaveDelaysMs?: { activePocketMs?: number; awayWaveMs?: number };
   model?: string;
   /** Primary cloud HTTP model's configured reasoning effort (for adaptive turn convergence & latency telemetry). */
   configuredEffort?: string;
@@ -1021,6 +1046,7 @@ const READ_ONLY_TOOLS = new Set([
   "list_calendar_tasks",
   "computer_devices",
   "goal_status",
+  LIST_SOCIAL_CHANNELS_TOOL_NAME,
   ...PLUGIN_READ_ONLY_TOOLS,
 ]);
 
@@ -1304,7 +1330,9 @@ export class Assistant {
   private connectors: AssistantConnectorConfig[] = [];
   private sideAudit: SideAssistantAuditEntry[] = [];
   private sideHook?: SideAssistantEnqueueFn;
+  private sideSourceJudge?: (input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>;
   private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
+  private readonly ownerActivity: OwnerActivityTracker;
   private readonly telemetryTree: AssistantTelemetryTree;
   private readonly activeGoals = new Map<
     string,
@@ -1318,6 +1346,12 @@ export class Assistant {
 
   constructor(opts: AssistantOptions) {
     this.opts = opts;
+    this.ownerActivity =
+      opts.ownerActivity ??
+      new OwnerActivityTracker({
+        now: () => this.now(),
+        getOnlineViewers: () => this.host.devices().filter((d) => d.kind === "viewer" && d.online),
+      });
     this.telemetryTree = new AssistantTelemetryTree({ now: () => this.now() });
     this.store = opts.store;
     this.host = opts.host;
@@ -1537,6 +1571,74 @@ export class Assistant {
   /** Registers the background sub-assistant ("从助理") hook. */
   setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void {
     this.sideHook = hook;
+  }
+
+  /** Registers Layer 1 SideAssistant autonomous inbound source judge (`ignore | absorb | fast_reply | wake_main`). */
+  setSideSourceJudge(
+    judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>) | undefined,
+  ): void {
+    this.sideSourceJudge = judge;
+  }
+
+  /** Returns the active live owner activity tracker instance. */
+  getOwnerActivityTracker(): OwnerActivityTracker {
+    return this.ownerActivity;
+  }
+
+  /** Returns a point-in-time live owner presence snapshot. */
+  getOwnerActivitySnapshot() {
+    return this.ownerActivity.snapshot(this.now());
+  }
+
+  /** Records a privacy-safe owner activity signal and triggers scoped Ack-Stop on active interactions. */
+  onOwnerActivityObserved(meta: {
+    channel: AssistantOriginChannel;
+    actor?: string;
+    threadId?: string;
+    agentKey?: string;
+    text?: string;
+  }): string[] {
+    return this.outboundGateway.acknowledgeFromOwnerActivity({
+      channel: meta.channel,
+      actor: meta.actor,
+      threadId: meta.threadId,
+      agentKey: meta.agentKey,
+      text: meta.text,
+    });
+  }
+
+  private shouldUseStagedEscalation(): boolean {
+    return Boolean(
+      this.opts.ownerActivity ||
+        this.opts.stagedEscalation ||
+        this.opts.escalationWaveDelaysMs,
+    );
+  }
+
+  private buildCurrentSourceAtlas(
+    nowMs = this.now(),
+    opts?: { dedupeSocialSummary?: boolean },
+  ): UnifiedSourceAtlasResult {
+    const tasks = this.workspace?.listTasks() ?? [];
+    let openTaskCount = 0;
+    let scheduledTaskCount = 0;
+    for (const row of tasks) {
+      if (row.task.status !== "done") {
+        openTaskCount += 1;
+        if (row.task.triggerAssistant) scheduledTaskCount += 1;
+      }
+    }
+    return buildUnifiedSourceAtlas({
+      devices: this.host.devices(),
+      agents: this.host.agents(),
+      socialSnapshots: this.currentSocialSnapshots(),
+      ownerActivity: this.ownerActivity.snapshot(nowMs),
+      teaSummary: this.opts.getTeaSourceSummary?.() ?? null,
+      openTaskCount,
+      scheduledTaskCount,
+      webhookCount: this.storedWebhooks().length,
+      ...(opts?.dedupeSocialSummary ? { dedupeSocialSummary: true } : {}),
+    });
   }
 
   /** Registers the callback invoked after a scheduled recurring calendar task completes to advance its next run. */
@@ -3404,6 +3506,15 @@ export class Assistant {
     this.queuedTurnCancelled = false;
     const cleanText = text.slice(0, 4000);
     const cleanAttachments = attachments?.length ? attachments.map((a) => ({ ...a })) : undefined;
+    this.ownerActivity.record({
+      surface: inferPocketSurfaceFromDevice(
+        sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined,
+      ),
+      kind: "chat_send",
+      label: "助理对话",
+      deviceId: sourceDevice?.viewerDeviceId ?? from?.id,
+      deviceName: sourceDevice?.viewerDeviceName ?? from?.name,
+    });
     this.outboundGateway.acknowledgeFromOwnerActivity({
       channel: "app",
       actor: from?.name,
@@ -3441,6 +3552,7 @@ export class Assistant {
     isMentioned?: boolean;
     coalesceWindowMs?: number;
     flushImmediately?: boolean;
+    bypassSideJudge?: boolean;
   }): Promise<{
     handled: boolean;
     suppressed: boolean;
@@ -3448,6 +3560,7 @@ export class Assistant {
     triage: TriageAssessment;
     reply: string;
     ackedIncidents: string[];
+    sideDecision?: SideInboundSourceDecision;
   }> {
     const cleanOrigin = sanitizeAssistantOrigin(req.origin) ?? {
       channel: normalizeOriginChannel(req.origin.channel),
@@ -3459,6 +3572,29 @@ export class Assistant {
       direction: "inbound",
       ...(urgencySignals.length > 0 ? { urgencySignals } : {}),
     };
+
+    if (req.senderRole === "owner") {
+      if (
+        enrichedOrigin.channel === "wechat" ||
+        enrichedOrigin.channel === "qq" ||
+        enrichedOrigin.channel === "feishu" ||
+        enrichedOrigin.channel === "wecom" ||
+        enrichedOrigin.channel === "dingtalk" ||
+        enrichedOrigin.channel === "tea"
+      ) {
+        this.ownerActivity.record({
+          surface: enrichedOrigin.channel,
+          kind: "im_message",
+          label: channelDisplayLabel(enrichedOrigin.channel),
+        });
+      } else if (enrichedOrigin.channel === "app") {
+        this.ownerActivity.record({
+          surface: "desktop",
+          kind: "chat_send",
+          label: "助理对话",
+        });
+      }
+    }
 
     const ackedIncidents =
       req.senderRole === "owner"
@@ -3489,6 +3625,12 @@ export class Assistant {
       };
     }
 
+    let recordedSideDecision: SideInboundSourceDecision | undefined;
+    const isLayer0OwnerDirectDm =
+      req.senderRole === "owner" &&
+      enrichedOrigin.chatType === "dm" &&
+      enrichedOrigin.channel !== "tea";
+
     const batch = await this.channelCoalescer.enqueue(
       {
         text: req.text,
@@ -3504,9 +3646,56 @@ export class Assistant {
           isMentioned: req.isMentioned,
           boundChannels: this.outboundGateway.availableChannels(),
         });
-        if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
+
+        // Layer 1 (SideAssistant autonomous multi-source judge) for non-owner / group / Tea House / external sources.
+        // Owner direct DMs (Layer 0) skip this step completely with <5ms overhead and go straight to Main Assistant.
+        if (!isLayer0OwnerDirectDm && !req.bypassSideJudge && this.sideSourceJudge) {
+          const isExternalOrTea = req.senderRole !== "owner" || merged.origin.channel === "tea";
+          const atlas = isExternalOrTea ? null : this.buildCurrentSourceAtlas();
+          const judgeDecision = await this.sideSourceJudge({
+            text: merged.text,
+            origin: merged.origin,
+            senderRole: req.senderRole,
+            isMentioned: req.isMentioned,
+            ...(atlas ? { sourceAtlasSummary: atlas.promptBlock, ownerActivity: atlas.ownerActivity } : {}),
+            boundChannels: this.outboundGateway.availableChannels(),
+          });
+          if (judgeDecision) {
+            recordedSideDecision = judgeDecision;
+
+            if (judgeDecision.action === "ignore" || judgeDecision.action === "absorb") {
+              return "";
+            }
+            if (judgeDecision.action === "fast_reply" && judgeDecision.replyText) {
+              const safeFastReply =
+                merged.origin.channel === "tea"
+                  ? redactTeaConsultSecrets(redactOutboundSecrets(judgeDecision.replyText))
+                  : redactOutboundSecrets(judgeDecision.replyText);
+              return safeFastReply;
+            }
+          } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
+            return "";
+          }
+        } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
           return "";
         }
+
+        const effectiveTriage: TriageAssessment =
+          recordedSideDecision?.urgency === "urgent" && mergedTriage.tier < 2
+            ? {
+                ...mergedTriage,
+                tier: 2,
+                anchorStatus: "urgent",
+                shouldInterruptOwner: true,
+                shouldPreInvestigate: true,
+                suppressQuietly: false,
+                recommendedChannels:
+                  recordedSideDecision.recommendedChannels && recordedSideDecision.recommendedChannels.length > 0
+                    ? recordedSideDecision.recommendedChannels
+                    : mergedTriage.recommendedChannels,
+              }
+            : mergedTriage;
+
         return this.askFromChannel({
           channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
           ...(merged.origin.sender && !(req.senderRole === "owner" && merged.origin.chatType === "dm")
@@ -3515,7 +3704,7 @@ export class Assistant {
           text: merged.text,
           connectorId: merged.origin.connectorId,
           origin: merged.origin,
-          triage: mergedTriage,
+          triage: effectiveTriage,
           senderRole: req.senderRole,
         });
       },
@@ -3529,6 +3718,7 @@ export class Assistant {
         triage: initialTriage,
         reply: "",
         ackedIncidents,
+        ...(recordedSideDecision ? { sideDecision: recordedSideDecision } : {}),
       };
     }
 
@@ -3546,6 +3736,45 @@ export class Assistant {
       triage: finalTriage,
       reply: batch.result ?? "",
       ackedIncidents,
+      ...(recordedSideDecision ? { sideDecision: recordedSideDecision } : {}),
+    };
+  }
+
+  /**
+   * Routes an inbound Tea House peer message/consultation as a first-class source through
+   * the Layer 1 SideAssistant judge -> Layer 2 Main Assistant pipeline with strict privacy redaction.
+   */
+  async handleInboundTeaPeerMessage(req: {
+    text: string;
+    peerName: string;
+    peerIdentityId?: string;
+    roomId?: string;
+    chatType?: "dm" | "group";
+    consultId?: string;
+    isMentioned?: boolean;
+    flushImmediately?: boolean;
+  }) {
+    const safeInbound = redactTeaConsultSecrets(req.text);
+    const res = await this.ingestChannelMessage({
+      text: safeInbound,
+      origin: {
+        channel: "tea",
+        chatType: req.chatType ?? "dm",
+        sender: req.peerName,
+        ...(req.peerIdentityId ? { senderId: req.peerIdentityId } : {}),
+        ...(req.roomId ? { threadId: req.roomId } : {}),
+        ...(req.consultId ? { externalMessageId: req.consultId } : {}),
+        channelLabel: "茶话会",
+        direction: "inbound",
+      },
+      senderRole: "external",
+      isMentioned: req.isMentioned ?? true,
+      flushImmediately: req.flushImmediately ?? true,
+    });
+    const safeReply = res.reply ? redactTeaConsultSecrets(redactOutboundSecrets(res.reply)) : "";
+    return {
+      ...res,
+      reply: safeReply,
     };
   }
 
@@ -3608,6 +3837,20 @@ export class Assistant {
         boundChannels: this.outboundGateway.availableChannels(),
       });
     if (req.senderRole === "owner") {
+      if (
+        turnOrigin.channel === "wechat" ||
+        turnOrigin.channel === "qq" ||
+        turnOrigin.channel === "feishu" ||
+        turnOrigin.channel === "wecom" ||
+        turnOrigin.channel === "dingtalk" ||
+        turnOrigin.channel === "tea"
+      ) {
+        this.ownerActivity.record({
+          surface: turnOrigin.channel,
+          kind: "im_message",
+          label: channelDisplayLabel(turnOrigin.channel),
+        });
+      }
       this.outboundGateway.acknowledgeFromOwnerActivity({
         channel: turnOrigin.channel,
         actor: turnOrigin.sender,
@@ -6026,10 +6269,13 @@ export class Assistant {
       [NOTIFY_OWNER_TOOL_NAME]: "触达主人提醒",
       [SEARCH_TOOLS_TOOL_NAME]: "按需检索渠道能力",
       [ACK_INCIDENT_TOOL_NAME]: "确认事件并止推",
+      [LIST_SOCIAL_CHANNELS_TOOL_NAME]: "查看社交渠道与主人活跃状态",
       [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息",
       [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
       [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊",
       [CHANNEL_REPLY_TOOL_MAP.qq]: "回复 QQ 消息",
+      [CHANNEL_REPLY_TOOL_MAP.wecom]: "回复企业微信消息",
+      [CHANNEL_REPLY_TOOL_MAP.dingtalk]: "回复钉钉消息",
     };
     return map[name] ?? `执行 ${name}`;
   }
@@ -7231,9 +7477,24 @@ export class Assistant {
               .filter((d) => Boolean(d.summary))
           : undefined;
 
+        const escalateBackup = input.escalateBackup !== false;
+        const useStaged = this.shouldUseStagedEscalation();
+        const wavePlan = useStaged
+          ? planEscalationWaves({
+              urgency,
+              sourceChannel,
+              boundChannels: this.outboundGateway.availableChannels(),
+              explicitChannels: channels,
+              escalateBackup,
+              ownerActivity: this.ownerActivity.snapshot(this.now()),
+              activePocketDelayMs: this.opts.escalationWaveDelaysMs?.activePocketMs,
+              awayWaveDelayMs: this.opts.escalationWaveDelaysMs?.awayWaveMs,
+            })
+          : null;
+
         const res: OutboundDispatchResult = await this.outboundGateway.notifyOwner({
           urgency,
-          channels,
+          channels: wavePlan ? wavePlan.wave1Channels : channels,
           sourceChannel,
           dedupKey,
           title,
@@ -7244,19 +7505,43 @@ export class Assistant {
           space: turn.origin?.space,
           agent: resolvedAgentKey,
           taskId,
-          escalateBackup: input.escalateBackup !== false,
+          escalateBackup,
+          ...(wavePlan && wavePlan.followupWaves.length > 0 ? { followupWaves: wavePlan.followupWaves } : {}),
           ...(collapsibleDetails?.length ? { collapsibleDetails } : {}),
         });
         if (res.status === "sent") {
           const chLabels = res.deliveredChannels.map((c) => channelDisplayLabel(c)).join("、") || "时间线";
+          const waveNote =
+            wavePlan && wavePlan.followupWaves.length > 0
+              ? `；已按主人活跃态排期 ${wavePlan.followupWaves.length} 轮阶梯追联（任意端回复或确认立即停止）`
+              : "";
           return {
-            out: `已通过唯一出站总闸触达主人（级别=${urgency === "urgent" ? "Tier 2 紧急" : "Tier 1 常规"}，通道=${chLabels}，incidentKey=${res.incidentKey}）。任意端已读或回复后会自动停止后续升级提醒。`,
+            out: `已通过唯一出站总闸触达主人（级别=${urgency === "urgent" ? "Tier 2 紧急" : "Tier 1 常规"}，通道=${chLabels}，incidentKey=${res.incidentKey}${waveNote}）。任意端已读或回复后会自动停止后续升级提醒。`,
             step: urgency === "urgent" ? `紧急触达（${chLabels}）` : `同步提醒（${chLabels}）`,
           };
         }
         return {
           out: `出站总闸已拦截本次通知（status=${res.status}，原因=${res.reason ?? "规则抑制"}，incidentKey=${res.incidentKey}）。`,
           step: "总闸已抑制重复提醒",
+        };
+      }
+      case LIST_SOCIAL_CHANNELS_TOOL_NAME: {
+        const tasks = this.workspace?.listTasks() ?? [];
+        const openTaskCount = tasks.filter((r) => r.task.status !== "done").length;
+        const scheduledTaskCount = tasks.filter((r) => r.task.status !== "done" && r.task.triggerAssistant).length;
+        const report = formatSocialChannelsToolOutput({
+          devices: this.host.devices(),
+          agents: this.host.agents(),
+          socialSnapshots: this.currentSocialSnapshots(),
+          ownerActivity: this.ownerActivity.snapshot(this.now()),
+          teaSummary: this.opts.getTeaSourceSummary?.() ?? null,
+          openTaskCount,
+          scheduledTaskCount,
+          webhookCount: this.storedWebhooks().length,
+        });
+        return {
+          out: report,
+          step: "查看了社交渠道与主人活跃状态",
         };
       }
       case SEARCH_TOOLS_TOOL_NAME: {
@@ -10735,8 +11020,15 @@ export class Assistant {
       ...this.alertBoardLines(t, hosts),
       ...this.calendarBoardLines(t),
       ...this.socialChannelBoardLines(),
+      ...this.sourceAtlasBoardLines(t),
       "空闲的没有列出，要看用 list_agents。",
     ].join("\n");
+  }
+
+  private sourceAtlasBoardLines(nowMs: number): string[] {
+    const hasSocialSummaryLine = this.socialChannelBoardLines().length > 0;
+    const atlas = this.buildCurrentSourceAtlas(nowMs, { dedupeSocialSummary: hasSocialSummaryLine });
+    return atlas.promptBlock ? [atlas.promptBlock] : [];
   }
 
   private socialChannelBoardLines(): string[] {

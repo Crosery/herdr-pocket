@@ -279,13 +279,17 @@ export interface SplitAcpSystemResult {
 
 const VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
 const VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
+const MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
 const MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
+const LEGACY_SOURCE_CHANNEL_TAG_RE = /^\[来源渠道/;
+const VOLATILE_ORIGIN_METADATA_TAG_RE = /^\[消息来源元数据[：:]/;
+const VOLATILE_TIER2_DIRECTIVE_RE = /^-\s*\*\*本轮已检测到\s*Tier\s*2\s*紧急信号/;
 
 /**
  * Separates byte-stable system instructions (persona, rules, frozen core memory, tool protocol)
- * from per-minute / per-turn volatile context (`# 现况（HH:MM 的快照）` and `当前话题联想到的记忆：`).
- * Keeping ACP `params.system` byte-identical across turns preserves warm ACP processes and
- * upstream KV prompt-cache prefix hits while still delivering 100% live state in the turn prompt.
+ * from per-minute / per-turn volatile context (`# 现况（HH:MM 的快照）`, `当前话题联想到的记忆：`,
+ * `[消息来源元数据：...]`, and per-turn Tier 2 urgent routing lines).
+ * Preserves legacy `[来源渠道...]` tags outside `# 现况` for backwards ACP contract compatibility.
  */
 export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcpSystemResult {
   if (!system) return { stableSystem: "", volatileContext: "" };
@@ -296,13 +300,15 @@ export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcp
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
+    const trimmed = line.trim();
     if (VOLATILE_STATUS_HEADING_RE.test(line)) {
       const chunk: string[] = [line];
       i += 1;
       while (
         i < lines.length &&
         !/^#{1,6}\s+/.test(lines[i]!) &&
-        !/^\[来源渠道/.test(lines[i]!.trim())
+        !LEGACY_SOURCE_CHANNEL_TAG_RE.test(lines[i]!.trim()) &&
+        !VOLATILE_ORIGIN_METADATA_TAG_RE.test(lines[i]!.trim())
       ) {
         const sub = lines[i]!;
         if (/^\[当前消息发送设备[：:]/.test(sub.trim())) {
@@ -327,7 +333,8 @@ export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcp
         if (
           MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
           /^#{1,6}\s+/.test(nextLine) ||
-          /^\[来源渠道/.test(nextLine.trim()) ||
+          LEGACY_SOURCE_CHANNEL_TAG_RE.test(nextLine.trim()) ||
+          VOLATILE_ORIGIN_METADATA_TAG_RE.test(nextLine.trim()) ||
           nextLine.trim() === ""
         ) {
           break;
@@ -337,6 +344,26 @@ export function splitAcpStableSystemAndVolatileContext(system: string): SplitAcp
       }
       const trimmedChunk = chunk.join("\n").trim();
       if (trimmedChunk) volatileChunks.push(trimmedChunk);
+      let lastNonEmptyIdx = stableLines.length - 1;
+      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
+        lastNonEmptyIdx -= 1;
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
+        i < lines.length &&
+        MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
+      ) {
+        stableLines.splice(lastNonEmptyIdx);
+        volatileChunks.push(lines[i]!.trim());
+        i += 1;
+      }
+      continue;
+    }
+
+    if (VOLATILE_ORIGIN_METADATA_TAG_RE.test(trimmed) || VOLATILE_TIER2_DIRECTIVE_RE.test(trimmed)) {
+      volatileChunks.push(line);
+      i += 1;
       continue;
     }
 

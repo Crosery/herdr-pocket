@@ -36,6 +36,7 @@ import type {
   AssistantReachoutChannel,
   AssistantTriageTier,
   NoticePresentation,
+  ViewerActivityFrame,
 } from "./assistantTriage.ts";
 export * from "./assistantTriage.ts";
 /**
@@ -6067,6 +6068,8 @@ export type ClientFrame =
   | { type: "stream_event"; id: string; event: unknown }
   /** Host -> relay incremental ACP assistant turn stream (thinking, tool steps, text deltas). */
   | { type: "acp_stream"; streamId: string; event: AcpPromptStreamEvent }
+  /** Viewer -> relay throttled privacy-safe owner presence & activity telemetry. */
+  | ViewerActivityFrame
   | { type: "ping"; t: number }
   /** A batch of the client's own log lines (at most 200); stored per device. Older relays ignore it. */
   | { type: "log"; entries: ClientLogEntry[] };

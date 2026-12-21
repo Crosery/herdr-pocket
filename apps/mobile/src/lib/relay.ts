@@ -26,6 +26,7 @@ import {
   type SyncedUiStateV1,
   type TutorialStatus,
   type UserLifecycleState,
+  type ViewerActivityFrame,
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
 import {
@@ -302,6 +303,7 @@ export interface Link {
   call(to: string, method: RpcMethod, params: unknown, timeoutMs: number, opts?: CallOptions): Promise<unknown>;
   subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription;
   directEndpoint?(to: string): { addr: string; port: number } | null;
+  sendViewerActivity?(frame: Omit<ViewerActivityFrame, "type">): boolean;
   ping(): void;
   close(): void;
 }
@@ -1011,6 +1013,14 @@ class SocketLink implements Link {
     this.hb.ping();
   }
 
+  sendViewerActivity(frame: Omit<ViewerActivityFrame, "type">): boolean {
+    if (this.closed) return false;
+    return this.send({
+      type: "viewer_activity",
+      ...frame,
+    });
+  }
+
   private streamId() {
     return `s${Date.now().toString(36)}${(this.seq++).toString(36)}`;
   }
@@ -1631,6 +1641,11 @@ export function getDirectTransportInfo(to: string): {
 
 export function pingNow() {
   current?.ping();
+}
+
+/** Reports a throttled, privacy-safe viewer presence signal to Relay over the active socket. */
+export function sendViewerActivity(frame: Omit<ViewerActivityFrame, "type">): boolean {
+  return current?.sendViewerActivity?.(frame) ?? false;
 }
 
 export function call<M extends RpcMethod>(
