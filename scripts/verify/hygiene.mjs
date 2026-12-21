@@ -1130,7 +1130,8 @@ export const LEGACY_UI_SOURCE_GREP_ALLOWLIST = new Set(
 
 const FS_MODULE_SPEC_RE = /^(?:node:)?fs(?:\/promises)?$/;
 
-function evalSimpleStringExpr(expr, stringVars = null) {
+function evalSimpleStringExpr(expr, stringVars = null, depth = 0) {
+  if (depth > 4) return null;
   const trimmed = expr.trim();
   const resolveToken = (tok) => {
     const t = tok.trim();
@@ -1139,29 +1140,66 @@ function evalSimpleStringExpr(expr, stringVars = null) {
     if (stringVars && /^[A-Za-z_$][\w$]*$/.test(t) && stringVars.has(t)) {
       return stringVars.get(t);
     }
-    return null;
+    return evalSimpleStringExpr(t, stringVars, depth + 1);
   };
-  const parts = trimmed.split(/\s*\+\s*/);
-  if (parts.length >= 2) {
-    let acc = "";
-    for (const p of parts) {
-      const val = resolveToken(p);
-      if (val === null) return null;
-      acc += val;
+
+  // String.fromCharCode(...) / String.fromCodePoint(...) with numeric (decimal/hex/binary/octal) args
+  const charCodeM = /^String\.(fromCharCode|fromCodePoint)\s*\(\s*([^)]+)\s*\)$/.exec(trimmed);
+  if (charCodeM) {
+    const method = charCodeM[1];
+    const rawArgs = charCodeM[2].split(/\s*,\s*/).filter(Boolean);
+    if (rawArgs.length > 0) {
+      const nums = [];
+      let ok = true;
+      for (const a of rawArgs) {
+        if (!/^(?:0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+)$/i.test(a)) {
+          ok = false;
+          break;
+        }
+        const n = Number(a);
+        if (!Number.isInteger(n) || n < 0 || n > 0x10ffff) {
+          ok = false;
+          break;
+        }
+        nums.push(n);
+      }
+      if (ok) {
+        try {
+          return method === "fromCodePoint"
+            ? String.fromCodePoint(...nums)
+            : String.fromCharCode(...nums);
+        } catch {
+          return null;
+        }
+      }
     }
-    return acc;
   }
-  const joinM = /^\[\s*([^\]]+)\s*\]\.join\s*\(\s*["'`]["'`]\s*\)$/.exec(trimmed);
+
+  // atob("bm9kZTpmcw==") base64 smuggling
+  const atobM = /^atob\s*\(\s*["'`]([A-Za-z0-9+/=]+)["'`]\s*\)$/.exec(trimmed);
+  if (atobM) {
+    try {
+      return Buffer.from(atobM[1], "base64").toString("utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  // Array .join(sep) including empty or short separators like ["node", "fs"].join(":") or ["fs", "promises"].join("/")
+  const joinM = /^\[\s*([^\]]+)\s*\]\.join\s*\(\s*["'`]([^"'`\n\\]{0,4})["'`]\s*\)$/.exec(trimmed);
   if (joinM) {
-    const items = joinM[1].split(/\s*,\s*/);
-    let acc = "";
+    const items = joinM[1].split(/\s*,\s*/).filter(Boolean);
+    const sep = joinM[2];
+    const resolvedItems = [];
     for (const it of items) {
       const val = resolveToken(it);
       if (val === null) return null;
-      acc += val;
+      resolvedItems.push(val);
     }
-    return acc;
+    return resolvedItems.join(sep);
   }
+
+  // Template literal with simple interpolation: `node:${"fs"}` or `node:${fsVar}`
   if (trimmed.startsWith("`") && trimmed.endsWith("`") && trimmed.includes("${")) {
     const inner = trimmed.slice(1, -1);
     let ok = true;
@@ -1175,6 +1213,19 @@ function evalSimpleStringExpr(expr, stringVars = null) {
     });
     if (ok) return resolved;
   }
+
+  // Binary string concatenation: "node:" + "fs", a + b, "node:" + String.fromCharCode(102, 115)
+  const parts = trimmed.split(/\s*\+\s*/);
+  if (parts.length >= 2) {
+    let acc = "";
+    for (const p of parts) {
+      const val = resolveToken(p);
+      if (val === null) return null;
+      acc += val;
+    }
+    return acc;
+  }
+
   return null;
 }
 
@@ -1352,8 +1403,8 @@ function detectTautologiesAndEmptyBlocks(rel, code, inString, stripped) {
   const hits = [];
   const tautPatterns = [
     /\bassert(?:\.ok)?\s*\(\s*(?:true|1|!false)\s*(?:,|\))/g,
-    /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(\s*(?:(true|false|null|undefined)\s*,\s*\1\s*(?:,|\))|(-?\d+(?:\.\d+)?)\s*,\s*\2\s*(?:,|\))|(["'`])([^"'`\n\\]*)\3\s*,\s*\3\4\3\s*(?:,|\)))/g,
-    /\bexpect\s*\(\s*(?:(true|false|null|undefined)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)|(-?\d+(?:\.\d+)?)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\2\s*\)|(["'`])([^"'`\n\\]*)\3\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\3\4\3\s*\)|true\s*\)\s*\.toBeTruthy\s*\(\s*\)|false\s*\)\s*\.toBeFalsy\s*\(\s*\))/g,
+    /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(\s*(?:(true|false|null|undefined)\s*,\s*\1\s*(?:,|\))|(-?\d+(?:\.\d+)?)\s*,\s*\2\s*(?:,|\))|(["'`])([^"'`\n\\]*)\3\s*,\s*\3\4\3\s*(?:,|\))|\{\s*\}\s*,\s*\{\s*\}\s*(?:,|\))|\[\s*\]\s*,\s*\[\s*\]\s*(?:,|\)))/g,
+    /\bexpect\s*\(\s*(?:(true|false|null|undefined)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)|(-?\d+(?:\.\d+)?)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\2\s*\)|(["'`])([^"'`\n\\]*)\3\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*\3\4\3\s*\)|\{\s*\}\s*\)\s*\.(?:toEqual|toStrictEqual)\s*\(\s*\{\s*\}\s*\)|\[\s*\]\s*\)\s*\.(?:toEqual|toStrictEqual)\s*\(\s*\[\s*\]\s*\)|true\s*\)\s*\.toBeTruthy\s*\(\s*\)|false\s*\)\s*\.toBeFalsy\s*\(\s*\))/g,
   ];
   for (const re of tautPatterns) {
     let m;

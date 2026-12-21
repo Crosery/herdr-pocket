@@ -61,6 +61,12 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       'import assert from "node:assert/strict";\ntest("c6", async () => { const mod = "fs"; const m = await import(mod); assert.ok(m); });',
       'import assert from "node:assert/strict";\ntest("c7", () => { const m = require("node:" + "fs/promises"); assert.ok(m); });',
       'import assert from "node:assert/strict";\ntest("c8", async () => { const dyn = new Function("s", "return import(s)"); const m = await dyn("node:fs"); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c9", async () => { const m = await import(["node", "fs"].join(":")); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c10", async () => { const m = await import(["fs", "promises"].join("/")); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c11", async () => { const m = await import(String.fromCharCode(110, 111, 100, 101, 58, 102, 115)); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c12", async () => { const s = String.fromCodePoint(0x6e, 0x6f, 0x64, 0x65, 0x3a, 0x66, 0x73); const m = await import(s); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c13", async () => { const m = await import("node:" + String.fromCharCode(102, 115)); assert.ok(m); });',
+      'import assert from "node:assert/strict";\ntest("c14", async () => { const m = await import(atob("bm9kZTpmcw==")); assert.ok(m); });',
     ];
     for (const [idx, variant] of evasionVariants.entries()) {
       const r = auditTestFileContent(`apps/desktop/test/p0-evasion-${idx}.test.ts`, variant);
@@ -70,16 +76,22 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       );
     }
 
-    // (c) String-concat evasion has ZERO allowlist exemptions even if rel matches a legacy allowlist path
+    // (c) String-concat / join / fromCharCode evasion has ZERO allowlist exemptions even if rel matches a legacy allowlist path
     const legacyRel = [...LEGACY_DYNAMIC_FS_ALLOWLIST][0]!;
-    const concatOnLegacy = auditTestFileContent(
-      legacyRel,
-      'import assert from "node:assert/strict";\ntest("c", async () => { const m = await import("node:" + "fs"); assert.ok(m); });',
-    );
-    assert.ok(
-      concatOnLegacy.violations.some((v) => v.rule === "anti-fake-dynamic-fs-evasion"),
-      "String-concat dynamic fs evasion must NEVER be exempted by legacy allowlist",
-    );
+    for (const bypassExpr of [
+      'import("node:" + "fs")',
+      'import(["node", "fs"].join(":"))',
+      "import(String.fromCharCode(110, 111, 100, 101, 58, 102, 115))",
+    ]) {
+      const bypassOnLegacy = auditTestFileContent(
+        legacyRel,
+        `import assert from "node:assert/strict";\ntest("c", async () => { const m = await ${bypassExpr}; assert.ok(m); });`,
+      );
+      assert.ok(
+        bypassOnLegacy.violations.some((v) => v.rule === "anti-fake-dynamic-fs-evasion"),
+        `Dynamic fs evasion (${bypassExpr}) must NEVER be exempted by legacy allowlist`,
+      );
+    }
   });
 
   test("Poison 2: direct, multiline, indirect-variable, and helper-wrapped readFileSync on .tsx/.jsx triggers anti-fake-ui-source-grep", (t) => {
@@ -137,9 +149,17 @@ describe("Guardrail: Anti-Fake Test Security Gate Negative Poison Self-Tests", (
       "assert.strictEqual(1, 1);",
       'assert.strictEqual("a", "a");',
       "assert.deepEqual(false, false);",
+      "assert.deepStrictEqual({}, {});",
+      "assert.deepEqual({}, {});",
+      "assert.deepStrictEqual([], []);",
+      "assert.deepEqual([], []);",
       "expect(true).toBe(true);",
       "expect(1).toBe(1);",
       'expect("ok").toEqual("ok");',
+      "expect({}).toEqual({});",
+      "expect({}).toStrictEqual({});",
+      "expect([]).toEqual([]);",
+      "expect([]).toStrictEqual([]);",
       "expect(true).toBeTruthy();",
     ];
     for (const stmt of tautCases) {
