@@ -14,6 +14,7 @@ import {
   type ModelProtocol,
 } from "@herdr-pocket/protocol";
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
+import { estimateTextTokens, isContextOverflowError } from "./contextHandoff.ts";
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -43,6 +44,11 @@ export interface LlmRequest {
   reasoningEffortOverride?: string;
   /** True when the turn matched the fail-closed lightweight classifier, letting each target pick its SSOT lowest safe effort. */
   adaptiveLightweightEffort?: boolean;
+  /**
+   * Deterministic prompt-cache routing key (constant within one handoff epoch, refreshed on handoff/reset).
+   * Forwarded as `prompt_cache_key` on OpenAI Chat and Responses wire protocols.
+   */
+  promptCacheKey?: string;
   maxTokens?: number;
   signal?: AbortSignal;
   /** When true (after context handoff), stateful ACP bridges bypass session resume and open a fresh session. */
@@ -61,11 +67,26 @@ export interface LlmFailoverInfo {
   reason: string;
 }
 
+export interface LlmUsage {
+  /** Total input/prompt tokens processed (for Anthropic: uncached + cache_read + cache_creation). */
+  inputTokens: number;
+  /** Input tokens served from provider prompt / KV cache. */
+  cachedTokens: number;
+  /** Input tokens written into a new prompt cache entry (Anthropic `cache_creation_input_tokens`). */
+  cacheCreationTokens: number;
+  /** Output/completion tokens generated. */
+  outputTokens: number;
+  /** Prompt cache hit ratio percentage in `[0, 100]`, rounded to 1 decimal place. */
+  cacheHitPct: number;
+}
+
 export interface LlmResult {
   content: ContentBlock[];
   stopReason: string | null;
   model: string;
   reasoning?: string;
+  /** Parsed real token & KV-cache usage telemetry reported by upstream SSE/NDJSON stream. */
+  usage?: LlmUsage;
   failover?: LlmFailoverInfo;
   /** Target's configured reasoning effort prior to any per-turn adaptive convergence. */
   configuredEffort?: string;
@@ -123,6 +144,286 @@ const NOT_FOUND_COOLDOWN_MS = 10 * 60_000;
  */
 export const TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_ANSWER_TOKENS = 1200;
+
+/**
+ * Anthropic Messages prompt-caching minimum standalone system-block threshold (2,048 tokens,
+ * aligned with Claude 4.5/4.6+ minimum cacheable prefix requirement). Standard assistant prompts
+ * (~5,000+ tokens) always cross this floor and emit structured `cache_control` text blocks, while
+ * minimal/test system prompts remain plain strings for legacy gateway compatibility.
+ */
+export const ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS = 2_048;
+/** Anthropic ephemeral prompt-cache control marker (`5m` TTL). */
+export const ANTHROPIC_EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
+/** Prefix used for deterministic OpenAI Chat & Responses `prompt_cache_key` routing keys. */
+export const OPENAI_PROMPT_CACHE_KEY_PREFIX = "hp-asst";
+/** OpenAI recommended max length for `prompt_cache_key` (<= 64 characters). */
+export const OPENAI_PROMPT_CACHE_KEY_MAX_CHARS = 64;
+/** Section header attached to the tail of the last user message on the wire for stripped volatile context. */
+export const WIRE_VOLATILE_CONTEXT_HEADER = "[本轮实时上下文]";
+
+const WIRE_VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
+const WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
+const WIRE_MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
+const WIRE_MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
+const WIRE_VOLATILE_ORIGIN_TAG_RE = /^\[(?:来源渠道|消息来源元数据)[：:]/;
+const WIRE_VOLATILE_SENDER_DEVICE_TAG_RE = /^\[当前消息发送设备[：:]/;
+const WIRE_VOLATILE_TIER2_DIRECTIVE_RE = /^-\s*\*\*本轮已检测到\s*Tier\s*2\s*紧急信号/;
+
+const WIRE_COMPAT_HTTP_STATUS_RE = /\bHTTP\s+(?:400|422)\b/i;
+const WIRE_COMPAT_PARAM_HINT_RE = /\b(?:cache_control|stream_options|include_usage|prompt_cache_key)\b/i;
+const STREAM_OPTIONS_ERROR_HINT_RE = /\bstream_options\b|\binclude_usage\b/i;
+const PROMPT_CACHE_KEY_ERROR_HINT_RE = /\bprompt_cache_key\b/i;
+const EXPLICIT_EFFORT_KEYWORD_RE =
+  /\b(?:reasoning_effort|reasoning\.effort|thinking_?level|thinking_?budget|thinkingConfig|output_config)\b|(?:reasoning|effort|thinking)[^\n]{0,48}(?:invalid|unsupported|not\s+supported|must\s+be|unknown|one\s+of|does\s+not\s+support)/i;
+
+export interface WireSplitSystemResult {
+  stableSystem: string;
+  volatileContext: string;
+}
+
+/**
+ * Deterministically separates byte-stable system instructions from per-minute / per-turn volatile
+ * blocks (`# 现况（HH:MM 的快照）`, `当前话题联想到的记忆：`, `[来源渠道...]`, `[当前消息发送设备...]`,
+ * and per-turn Tier 2 routing directives) strictly at the HTTP wire serialization boundary.
+ * Internal `Llm` callbacks still receive the original `req.system` intact.
+ */
+export function splitWireStableSystemAndVolatileContext(system: string): WireSplitSystemResult {
+  if (!system) return { stableSystem: "", volatileContext: "" };
+  const lines = system.split("\n");
+  const stableLines: string[] = [];
+  const volatileChunks: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    if (WIRE_VOLATILE_STATUS_HEADING_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (
+        i < lines.length &&
+        !/^#{1,6}\s+/.test(lines[i]!) &&
+        !WIRE_VOLATILE_ORIGIN_TAG_RE.test(lines[i]!.trim()) &&
+        !WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(lines[i]!.trim())
+      ) {
+        chunk.push(lines[i]!);
+        i += 1;
+      }
+      const text = chunk.join("\n").trim();
+      if (text) volatileChunks.push(text);
+      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
+      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
+      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
+      let lastNonEmptyIdx = stableLines.length - 1;
+      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
+        lastNonEmptyIdx -= 1;
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
+        i < lines.length &&
+        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
+      ) {
+        stableLines.splice(lastNonEmptyIdx);
+        volatileChunks.push(lines[i]!.trim());
+        i += 1;
+      }
+      continue;
+    }
+
+    if (WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE.test(line)) {
+      const chunk: string[] = [line];
+      i += 1;
+      while (i < lines.length) {
+        const nextLine = lines[i]!;
+        const nextTrimmed = nextLine.trim();
+        if (
+          WIRE_MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
+          /^#{1,6}\s+/.test(nextLine) ||
+          WIRE_VOLATILE_ORIGIN_TAG_RE.test(nextTrimmed) ||
+          WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(nextTrimmed) ||
+          nextTrimmed === ""
+        ) {
+          break;
+        }
+        chunk.push(nextLine);
+        i += 1;
+      }
+      const text = chunk.join("\n").trim();
+      if (text) volatileChunks.push(text);
+      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
+      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
+      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
+      let lastNonEmptyIdx = stableLines.length - 1;
+      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
+        lastNonEmptyIdx -= 1;
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
+        i < lines.length &&
+        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
+      ) {
+        stableLines.splice(lastNonEmptyIdx);
+        volatileChunks.push(lines[i]!.trim());
+        i += 1;
+      }
+      continue;
+    }
+
+    if (
+      WIRE_VOLATILE_ORIGIN_TAG_RE.test(trimmed) ||
+      WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(trimmed) ||
+      WIRE_VOLATILE_TIER2_DIRECTIVE_RE.test(trimmed)
+    ) {
+      volatileChunks.push(line);
+      i += 1;
+      continue;
+    }
+
+    stableLines.push(line);
+    i += 1;
+  }
+
+  if (volatileChunks.length === 0) {
+    return { stableSystem: system, volatileContext: "" };
+  }
+
+  const stableSystem = stableLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const volatileContext = volatileChunks.join("\n\n").trim();
+  return { stableSystem, volatileContext };
+}
+
+function hasMsgToolResultBlock(msg: Msg): boolean {
+  return Array.isArray(msg.content) && msg.content.some((b) => b.type === "tool_result");
+}
+
+/**
+ * Attaches stripped per-turn volatile context to the tail of the current turn's last user message
+ * (after all cached history `[0..k-1]`), preferring the last non-tool-result user message so
+ * multi-round tool loops within the same turn preserve 100% prefix match across rounds.
+ */
+export function injectVolatileContextIntoWireMessages(messages: readonly Msg[], volatileContext: string): Msg[] {
+  const cleanVolatile = volatileContext.trim();
+  if (!cleanVolatile) return [...messages];
+
+  const out = [...messages];
+  let targetIdx = -1;
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    if (out[i]!.role === "user" && !hasMsgToolResultBlock(out[i]!)) {
+      targetIdx = i;
+      break;
+    }
+  }
+  if (targetIdx < 0) {
+    for (let i = out.length - 1; i >= 0; i -= 1) {
+      if (out[i]!.role === "user") {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+  const blockText = `${WIRE_VOLATILE_CONTEXT_HEADER}\n${cleanVolatile}`;
+  if (targetIdx < 0) {
+    out.push({ role: "user", content: blockText });
+    return out;
+  }
+  const target = out[targetIdx]!;
+  if (typeof target.content === "string") {
+    out[targetIdx] = {
+      ...target,
+      content: target.content ? `${target.content}\n\n${blockText}` : blockText,
+    };
+  } else {
+    out[targetIdx] = {
+      ...target,
+      content: [...target.content, { type: "text", text: blockText }],
+    };
+  }
+  return out;
+}
+
+/** Sorts tool definitions canonically by ASCII name so tool-declaration prefixes remain byte-identical. */
+export function sortToolsDeterministically(tools: readonly ToolDef[]): ToolDef[] {
+  if (tools.length <= 1) return [...tools];
+  return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** Formats a bounded deterministic `prompt_cache_key` for an assistant scope and handoff epoch. */
+export function formatPromptCacheKey(scope: string, epoch: number): string {
+  const cleanScope = scope
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "main";
+  const safeEpoch = Number.isFinite(epoch) && epoch >= 0 ? Math.floor(epoch) : 0;
+  const suffix = `:e${safeEpoch}`;
+  const maxScopeLen = Math.max(4, OPENAI_PROMPT_CACHE_KEY_MAX_CHARS - OPENAI_PROMPT_CACHE_KEY_PREFIX.length - 1 - suffix.length);
+  return `${OPENAI_PROMPT_CACHE_KEY_PREFIX}:${cleanScope.slice(0, maxScopeLen)}${suffix}`;
+}
+
+function sanitizePromptCacheKey(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, OPENAI_PROMPT_CACHE_KEY_MAX_CHARS);
+}
+
+function readNonNegInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined;
+}
+
+/** Builds a normalized `LlmUsage` summary with 1-decimal `cacheHitPct` in `[0, 100]`. */
+export function buildLlmUsage(raw: {
+  inputTokens?: number;
+  cachedTokens?: number;
+  cacheCreationTokens?: number;
+  outputTokens?: number;
+}): LlmUsage | undefined {
+  const cached = Math.max(0, Math.round(raw.cachedTokens ?? 0));
+  const creation = Math.max(0, Math.round(raw.cacheCreationTokens ?? 0));
+  const output = Math.max(0, Math.round(raw.outputTokens ?? 0));
+  const inputRaw = Math.max(0, Math.round(raw.inputTokens ?? 0));
+  const input = Math.max(inputRaw, cached);
+  if (input === 0 && cached === 0 && creation === 0 && output === 0) return undefined;
+  const cacheHitPct =
+    input > 0 ? Math.min(100, Math.max(0, Math.round((cached / input) * 1000) / 10)) : 0;
+  return {
+    inputTokens: input,
+    cachedTokens: cached,
+    cacheCreationTokens: creation,
+    outputTokens: output,
+    cacheHitPct,
+  };
+}
+
+interface WireSerializeOptions {
+  disableCacheControl?: boolean;
+  disableStreamOptions?: boolean;
+  disablePromptCacheKey?: boolean;
+}
+
+interface WireCapabilityMemory {
+  noCacheControl: Set<string>;
+  noStreamOptions: Set<string>;
+  noPromptCacheKey: Set<string>;
+}
+
+function prepareWirePayloadInputs(req: LlmRequest): {
+  stableSystem: string;
+  volatileContext: string;
+  wireMessages: Msg[];
+  sortedTools: ToolDef[];
+} {
+  const { stableSystem, volatileContext } = splitWireStableSystemAndVolatileContext(req.system);
+  const wireMessages = injectVolatileContextIntoWireMessages(req.messages, volatileContext);
+  const sortedTools = sortToolsDeterministically(req.tools);
+  return { stableSystem, volatileContext, wireMessages, sortedTools };
+}
 
 /** Canonical reasoning effort tokens recognized across HTTP LLM wire protocols. */
 const VALID_WIRE_EFFORT_VALUES = new Set([
@@ -403,6 +704,11 @@ function summarizeHttpFailoverReason(errMsg: string): string {
 export function makeLlm(cfg: LlmConfig): Llm {
   const cooldownUntil = new Map<string, number>();
   const transportCooldownUntil = new Map<string, number>();
+  const wireCaps: WireCapabilityMemory = {
+    noCacheControl: new Set<string>(),
+    noStreamOptions: new Set<string>(),
+    noPromptCacheKey: new Set<string>(),
+  };
   const transportCooldownMs =
     typeof cfg.transportCooldownMs === "number" && Number.isFinite(cfg.transportCooldownMs) && cfg.transportCooldownMs >= 0
       ? cfg.transportCooldownMs
@@ -453,7 +759,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
       try {
         let r: LlmResult;
         try {
-          r = await onceWithEffortFallback(t, cfg, req, label);
+          r = await onceWithEffortFallback(t, cfg, req, label, wireCaps);
         } catch (firstErr) {
           const firstMsg = (firstErr as Error).message ?? "";
           if (
@@ -463,7 +769,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
             VISION_UNSUPPORTED_DETAIL_RE.test(firstMsg)
           ) {
             cfg.log?.(`${label} rejected image blocks; retrying text-only`);
-            r = await onceWithEffortFallback(t, cfg, { ...req, messages: stripImageBlocks(req.messages) }, label);
+            r = await onceWithEffortFallback(t, cfg, { ...req, messages: stripImageBlocks(req.messages) }, label, wireCaps);
           } else {
             throw firstErr;
           }
@@ -826,20 +1132,146 @@ interface Stream {
   started(): void;
 }
 
+function hasAnthropicCacheControlPayload(req: LlmRequest): boolean {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  if (stableSystem && estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS) {
+    return true;
+  }
+  if (sortedTools.length > 0) return true;
+  return wireMessages.length >= 2;
+}
+
 /**
- * Calls `once()` and, if an adaptive effort override triggers HTTP 400/422 unsupported-value
- * from a strict upstream/custom gateway, retries cleanly (`minimal -> low`, or drops override
- * back to the user's configured effort) without ever failing the user's turn.
+ * Calls `once()` with automatic HTTP 400/422 compatibility downgrade for third-party gateways
+ * that reject Anthropic `cache_control`, OpenAI `stream_options`, or `prompt_cache_key`,
+ * remembering downgraded capabilities per normalized `baseUrl`.
+ */
+async function onceWithCompatFallback(
+  t: LlmTarget,
+  cfg: LlmConfig,
+  req: LlmRequest,
+  label: string,
+  wireCaps?: WireCapabilityMemory,
+): Promise<LlmResult> {
+  const normalizedBase = normalizeTransportBaseUrl(t.baseUrl);
+  const capKey = normalizedBase ? `${t.protocol}\0${normalizedBase}` : "";
+  const initialOpts: WireSerializeOptions = {
+    disableCacheControl: Boolean(wireCaps && capKey && wireCaps.noCacheControl.has(capKey)),
+    disableStreamOptions: Boolean(wireCaps && capKey && wireCaps.noStreamOptions.has(capKey)),
+    disablePromptCacheKey: Boolean(wireCaps && capKey && wireCaps.noPromptCacheKey.has(capKey)),
+  };
+  const hasEffortOverride = Boolean(req.reasoningEffortOverride || req.adaptiveLightweightEffort);
+  const shouldAttemptWireCompatDowngrade = (err: unknown): boolean => {
+    const msg = (err as Error).message ?? "";
+    if (!WIRE_COMPAT_HTTP_STATUS_RE.test(msg) || isContextOverflowError(err) || VISION_UNSUPPORTED_DETAIL_RE.test(msg)) {
+      return false;
+    }
+    // Explicit cache/stream parameter rejection ALWAYS takes precedence over generic `invalid_value` / `unsupported_value`
+    // tokens inside `EFFORT_UNSUPPORTED_DETAIL_RE`.
+    if (WIRE_COMPAT_PARAM_HINT_RE.test(msg)) {
+      return true;
+    }
+    if (EXPLICIT_EFFORT_KEYWORD_RE.test(msg)) {
+      return false;
+    }
+    if (hasEffortOverride && EFFORT_UNSUPPORTED_DETAIL_RE.test(msg)) {
+      return false;
+    }
+    return true;
+  };
+  try {
+    return await once(t, cfg, req, initialOpts);
+  } catch (err) {
+    if (req.signal?.aborted) throw err;
+    const msg = (err as Error).message ?? "";
+    if (!shouldAttemptWireCompatDowngrade(err)) {
+      throw err;
+    }
+
+    if (t.protocol === "anthropic" && !initialOpts.disableCacheControl && hasAnthropicCacheControlPayload(req)) {
+      cfg.log?.(`${label} rejected Anthropic cache_control (HTTP 400/422); retrying without cache_control`);
+      const res = await once(t, cfg, req, { ...initialOpts, disableCacheControl: true });
+      if (wireCaps && capKey) wireCaps.noCacheControl.add(capKey);
+      return res;
+    }
+
+    if (t.protocol === "openai") {
+      const sentStreamOptions = !initialOpts.disableStreamOptions && t.extraBody?.stream_options === undefined;
+      const sentCacheKey = !initialOpts.disablePromptCacheKey && Boolean(sanitizePromptCacheKey(req.promptCacheKey));
+      if (!sentStreamOptions && !sentCacheKey) throw err;
+
+      const mentionsStream = STREAM_OPTIONS_ERROR_HINT_RE.test(msg);
+      const mentionsCacheKey = PROMPT_CACHE_KEY_ERROR_HINT_RE.test(msg);
+      const dropStream = sentStreamOptions && (mentionsStream || !mentionsCacheKey);
+      const dropCacheKey = sentCacheKey && (mentionsCacheKey || !mentionsStream);
+      const downgradedOpts: WireSerializeOptions = {
+        ...initialOpts,
+        ...(dropStream ? { disableStreamOptions: true } : {}),
+        ...(dropCacheKey ? { disablePromptCacheKey: true } : {}),
+      };
+      const droppedList = [
+        ...(dropStream ? ["stream_options"] : []),
+        ...(dropCacheKey ? ["prompt_cache_key"] : []),
+      ].join("+");
+      cfg.log?.(`${label} rejected OpenAI ${droppedList} (HTTP 400/422); retrying with compatible payload`);
+      try {
+        const res = await once(t, cfg, req, downgradedOpts);
+        if (wireCaps && capKey) {
+          if (dropStream) wireCaps.noStreamOptions.add(capKey);
+          if (dropCacheKey) wireCaps.noPromptCacheKey.add(capKey);
+        }
+        return res;
+      } catch (retryErr) {
+        const stillHasFeature =
+          (!downgradedOpts.disableStreamOptions && sentStreamOptions) ||
+          (!downgradedOpts.disablePromptCacheKey && sentCacheKey);
+        if (!req.signal?.aborted && stillHasFeature && shouldAttemptWireCompatDowngrade(retryErr)) {
+          const fullDowngrade: WireSerializeOptions = {
+            ...downgradedOpts,
+            disableStreamOptions: true,
+            disablePromptCacheKey: true,
+          };
+          const res = await once(t, cfg, req, fullDowngrade);
+          if (wireCaps && capKey) {
+            wireCaps.noStreamOptions.add(capKey);
+            wireCaps.noPromptCacheKey.add(capKey);
+          }
+          return res;
+        }
+        throw retryErr;
+      }
+    }
+
+    if (
+      t.protocol === "openai-responses" &&
+      !initialOpts.disablePromptCacheKey &&
+      Boolean(sanitizePromptCacheKey(req.promptCacheKey))
+    ) {
+      cfg.log?.(`${label} rejected Responses prompt_cache_key (HTTP 400/422); retrying without prompt_cache_key`);
+      const res = await once(t, cfg, req, { ...initialOpts, disablePromptCacheKey: true });
+      if (wireCaps && capKey) wireCaps.noPromptCacheKey.add(capKey);
+      return res;
+    }
+
+    throw err;
+  }
+}
+
+/**
+ * Calls `onceWithCompatFallback()` and, if an adaptive effort override triggers HTTP 400/422
+ * unsupported-value from a strict upstream/custom gateway, retries cleanly (`minimal -> low`,
+ * or drops override back to the user's configured effort) without ever failing the user's turn.
  */
 async function onceWithEffortFallback(
   t: LlmTarget,
   cfg: LlmConfig,
   req: LlmRequest,
   label: string,
+  wireCaps?: WireCapabilityMemory,
 ): Promise<LlmResult> {
   const hasOverride = Boolean(req.reasoningEffortOverride || req.adaptiveLightweightEffort);
   try {
-    return await once(t, cfg, req);
+    return await onceWithCompatFallback(t, cfg, req, label, wireCaps);
   } catch (err) {
     if (req.signal?.aborted || !hasOverride) throw err;
     const msg = (err as Error).message ?? "";
@@ -850,11 +1282,17 @@ async function onceWithEffortFallback(
     if (attempted.effectiveEffort === "minimal") {
       cfg.log?.(`${label} rejected effort=minimal (HTTP 400/422); retrying with effort=low`);
       try {
-        return await once(t, cfg, {
-          ...req,
-          adaptiveLightweightEffort: false,
-          reasoningEffortOverride: "low",
-        });
+        return await onceWithCompatFallback(
+          t,
+          cfg,
+          {
+            ...req,
+            adaptiveLightweightEffort: false,
+            reasoningEffortOverride: "low",
+          },
+          label,
+          wireCaps,
+        );
       } catch (retryErr) {
         const retryMsg = (retryErr as Error).message ?? "";
         if (
@@ -865,26 +1303,43 @@ async function onceWithEffortFallback(
           throw retryErr;
         }
         cfg.log?.(`${label} rejected effort=low (HTTP 400/422); retrying with configured effort`);
-        return once(t, cfg, {
-          ...req,
-          adaptiveLightweightEffort: false,
-          reasoningEffortOverride: undefined,
-        });
+        return onceWithCompatFallback(
+          t,
+          cfg,
+          {
+            ...req,
+            adaptiveLightweightEffort: false,
+            reasoningEffortOverride: undefined,
+          },
+          label,
+          wireCaps,
+        );
       }
     }
     if (attempted.effectiveEffort !== attempted.configuredEffort) {
       cfg.log?.(`${label} rejected converged effort=${attempted.effectiveEffort} (HTTP 400/422); retrying with configured effort`);
-      return once(t, cfg, {
-        ...req,
-        adaptiveLightweightEffort: false,
-        reasoningEffortOverride: undefined,
-      });
+      return onceWithCompatFallback(
+        t,
+        cfg,
+        {
+          ...req,
+          adaptiveLightweightEffort: false,
+          reasoningEffortOverride: undefined,
+        },
+        label,
+        wireCaps,
+      );
     }
     throw err;
   }
 }
 
-async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmResult> {
+async function once(
+  t: LlmTarget,
+  cfg: LlmConfig,
+  req: LlmRequest,
+  wireOpts?: WireSerializeOptions,
+): Promise<LlmResult> {
   const ac = new AbortController();
   const onAbort = () => ac.abort();
   req.signal?.addEventListener("abort", onAbort, { once: true });
@@ -911,7 +1366,7 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify(mergeAnthropicBody(anthropicBody(t, req), t.extraBody)),
+        body: JSON.stringify(mergeAnthropicBody(anthropicBody(t, req, wireOpts), t.extraBody)),
       });
     } else if (t.protocol === "gemini") {
       const baseGemini = geminiBody(t, req);
@@ -951,7 +1406,7 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify({ ...responsesBody(t, req), ...t.extraBody }),
+        body: JSON.stringify({ ...responsesBody(t, req, wireOpts), ...t.extraBody }),
       });
     } else {
       const isMimo = base.includes("xiaomimimo.com") || t.provider === "mimo";
@@ -975,7 +1430,7 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
         method: "POST",
         signal: ac.signal,
         headers,
-        body: JSON.stringify({ ...openaiBody(t, req), ...autoExtra, ...t.extraBody }),
+        body: JSON.stringify({ ...openaiBody(t, req, wireOpts), ...autoExtra, ...t.extraBody }),
       });
     }
     if (!res.ok || !res.body) {
@@ -1110,11 +1565,35 @@ function toAnthropicContent(content: string | ContentBlock[]): string | Array<Re
   return content.map((b) =>
     b.type === "image"
       ? { type: "image", source: { type: "base64", media_type: b.mimeType || "image/png", data: b.data } }
-      : b,
+      : { ...b },
   );
 }
 
-function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+function attachAnthropicMessageCacheBreakpoint(
+  messages: Array<{ role: "user" | "assistant"; content: string | Array<Record<string, unknown>> }>,
+): void {
+  if (messages.length < 2) return;
+  for (let idx = messages.length - 2; idx >= 0; idx -= 1) {
+    const target = messages[idx]!;
+    if (typeof target.content === "string") {
+      if (!target.content.trim()) continue;
+      target.content = [{ type: "text", text: target.content, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL }];
+      return;
+    }
+    if (Array.isArray(target.content) && target.content.length > 0) {
+      for (let bIdx = target.content.length - 1; bIdx >= 0; bIdx -= 1) {
+        const blk = target.content[bIdx]!;
+        if (blk.type === "text" && typeof blk.text === "string" && !blk.text.trim()) continue;
+        target.content[bIdx] = { ...blk, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL };
+        return;
+      }
+    }
+  }
+}
+
+function anthropicBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const useCacheControl = !wireOpts?.disableCacheControl;
   const requestedMaxTokens = req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS;
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
@@ -1164,16 +1643,41 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
     }
   }
 
+  const systemField =
+    useCacheControl &&
+    stableSystem &&
+    estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS
+      ? [{ type: "text", text: stableSystem, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL }]
+      : stableSystem;
+
+  const anthropicMessages = wireMessages.map(({ role, content }) => ({
+    role,
+    content: toAnthropicContent(content),
+  }));
+  if (useCacheControl) {
+    attachAnthropicMessageCacheBreakpoint(anthropicMessages);
+  }
+
+  const wireTools = sortedTools.length
+    ? useCacheControl
+      ? sortedTools.map((tool, idx) =>
+          idx === sortedTools.length - 1
+            ? { ...tool, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL }
+            : tool,
+        )
+      : sortedTools
+    : undefined;
+
   return {
     model: t.model,
     max_tokens: maxTokens,
     stream: true,
-    system: req.system,
-    messages: req.messages.map(({ role, content }) => ({ role, content: toAnthropicContent(content) })),
+    system: systemField,
+    messages: anthropicMessages,
     ...(thinkingFields ?? {}),
-    ...(req.tools.length
+    ...(wireTools
       ? {
-          tools: req.tools,
+          tools: wireTools,
           ...(req.toolChoice === "none" ? { tool_choice: { type: "none" } } : {}),
         }
       : {}),
@@ -1242,8 +1746,39 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
   const textGate = createTextDeltaGate(req.onText);
   let reasoning = "";
   let stopReason: string | null = null;
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  let outputTokens = 0;
+  let sawUsage = false;
+  const absorbAnthropicUsage = (u: any) => {
+    if (!u || typeof u !== "object") return;
+    const inp = readNonNegInt(u.input_tokens);
+    const cacheRead = readNonNegInt(u.cache_read_input_tokens);
+    const cacheCreate = readNonNegInt(u.cache_creation_input_tokens);
+    const out = readNonNegInt(u.output_tokens);
+    if (inp !== undefined) {
+      uncachedInputTokens = Math.max(uncachedInputTokens, inp);
+      sawUsage = true;
+    }
+    if (cacheRead !== undefined) {
+      cacheReadTokens = Math.max(cacheReadTokens, cacheRead);
+      sawUsage = true;
+    }
+    if (cacheCreate !== undefined) {
+      cacheCreationTokens = Math.max(cacheCreationTokens, cacheCreate);
+      sawUsage = true;
+    }
+    if (out !== undefined) {
+      outputTokens = Math.max(outputTokens, out);
+      sawUsage = true;
+    }
+  };
   for await (const d of events) {
     switch (d.type) {
+      case "message_start":
+        absorbAnthropicUsage(d.message?.usage);
+        break;
       case "content_block_start": {
         stream.started();
         const b = d.content_block ?? {};
@@ -1273,6 +1808,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       }
       case "message_delta":
         if (d.delta?.stop_reason) stopReason = d.delta.stop_reason;
+        absorbAnthropicUsage(d.usage);
         break;
       case "error":
         throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error?.message ?? "stream error"), t.apiKey)}`);
@@ -1284,28 +1820,46 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     if (b.type === "text" && b.text && b.text.trim()) content.push({ type: "text", text: b.text });
     else if (b.type === "tool_use" && b.id && b.name) content.push({ type: "tool_use", id: b.id, name: b.name, input: parseArgs(b.json) });
   }
-  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
+  const usage = sawUsage
+    ? buildLlmUsage({
+        inputTokens: uncachedInputTokens + cacheReadTokens + cacheCreationTokens,
+        cachedTokens: cacheReadTokens,
+        cacheCreationTokens,
+        outputTokens,
+      })
+    : undefined;
+  return {
+    content,
+    stopReason,
+    model: t.model,
+    ...(reasoning.trim() ? { reasoning } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // OpenAI Chat Completions
 // ---------------------------------------------------------------------------
 
-function openaiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+function openaiBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
     req.adaptiveLightweightEffort,
   );
+  const cacheKey = !wireOpts?.disablePromptCacheKey ? sanitizePromptCacheKey(req.promptCacheKey) : undefined;
   return {
     model: t.model,
     stream: true,
+    ...(!wireOpts?.disableStreamOptions ? { stream_options: { include_usage: true } } : {}),
+    ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
     [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
-    messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages)],
+    messages: [{ role: "system", content: stableSystem }, ...toOpenaiMessages(wireMessages)],
     ...(effort ? { reasoning_effort: effort } : {}),
-    ...(req.tools.length
+    ...(sortedTools.length
       ? {
-          tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })),
+          tools: sortedTools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })),
           ...(req.toolChoice === "none" ? { tool_choice: "none" } : {}),
         }
       : {}),
@@ -1364,8 +1918,32 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   let reasoning = "";
   const calls: Array<{ id: string; name: string; args: string }> = [];
   let stopReason: string | null = null;
+  let usage: LlmUsage | undefined;
   for await (const d of events) {
     if (d.error) throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error.message ?? d.error.code ?? "stream error"), t.apiKey)}`);
+    if (d.usage && typeof d.usage === "object") {
+      const u = d.usage;
+      const inputTokens = readNonNegInt(u.prompt_tokens) ?? readNonNegInt(u.input_tokens);
+      const cachedTokens =
+        readNonNegInt(u.prompt_tokens_details?.cached_tokens) ??
+        readNonNegInt(u.prompt_cache_hit_tokens) ??
+        readNonNegInt(u.input_tokens_details?.cached_tokens) ??
+        0;
+      const cacheCreationTokens =
+        readNonNegInt(u.cache_creation_input_tokens) ??
+        readNonNegInt(u.prompt_cache_creation_tokens) ??
+        0;
+      const outputTokens = readNonNegInt(u.completion_tokens) ?? readNonNegInt(u.output_tokens);
+      if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens > 0 || cacheCreationTokens > 0) {
+        const parsed = buildLlmUsage({
+          inputTokens: inputTokens ?? 0,
+          cachedTokens,
+          cacheCreationTokens,
+          outputTokens: outputTokens ?? 0,
+        });
+        if (parsed) usage = parsed;
+      }
+    }
     const ch = Array.isArray(d.choices) ? d.choices[0] : undefined;
     if (!ch) continue;
     const delta = ch.delta ?? {};
@@ -1409,7 +1987,13 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (!c?.name) return;
     content.push({ type: "tool_use", id: c.id || `call_${Date.now().toString(36)}_${n}`, name: c.name, input: parseArgs(c.args) });
   });
-  return { content, stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
+  return {
+    content,
+    stopReason,
+    model: t.model,
+    ...(reasoning.trim() ? { reasoning } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,22 +2038,25 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
   return out;
 }
 
-function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+function responsesBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
     req.adaptiveLightweightEffort,
   );
+  const cacheKey = !wireOpts?.disablePromptCacheKey ? sanitizePromptCacheKey(req.promptCacheKey) : undefined;
   return {
     model: t.model,
     stream: true,
-    instructions: req.system,
+    ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
+    instructions: stableSystem,
     max_output_tokens: Math.max(16, req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS),
-    input: toResponsesInput(req.messages),
+    input: toResponsesInput(wireMessages),
     ...(effort ? { reasoning: { effort } } : {}),
-    ...(req.tools.length
+    ...(sortedTools.length
       ? {
-          tools: req.tools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })),
+          tools: sortedTools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })),
           ...(req.toolChoice === "none" ? { tool_choice: "none" } : {}),
         }
       : {}),
@@ -1492,11 +2079,33 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     return c;
   };
   let stopReason: string | null = null;
+  let usage: LlmUsage | undefined;
+  const absorbResponsesUsage = (u: any) => {
+    if (!u || typeof u !== "object") return;
+    const inputTokens = readNonNegInt(u.input_tokens) ?? readNonNegInt(u.prompt_tokens);
+    const cachedTokens =
+      readNonNegInt(u.input_tokens_details?.cached_tokens) ??
+      readNonNegInt(u.prompt_tokens_details?.cached_tokens) ??
+      0;
+    const cacheCreationTokens = readNonNegInt(u.cache_creation_input_tokens) ?? 0;
+    const outputTokens = readNonNegInt(u.output_tokens) ?? readNonNegInt(u.completion_tokens);
+    if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens > 0 || cacheCreationTokens > 0) {
+      const parsed = buildLlmUsage({
+        inputTokens: inputTokens ?? 0,
+        cachedTokens,
+        cacheCreationTokens,
+        outputTokens: outputTokens ?? 0,
+      });
+      if (parsed) usage = parsed;
+    }
+  };
   for await (const d of events) {
     if (d.type === "error" || d.type === "response.failed") {
       const msg = d.error?.message ?? d.response?.error?.message ?? d.message ?? "responses stream error";
       throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(msg), t.apiKey)}`);
     }
+    if (d.response?.usage) absorbResponsesUsage(d.response.usage);
+    else if (d.usage) absorbResponsesUsage(d.usage);
     if (d.type === "response.output_text.delta" && typeof d.delta === "string" && d.delta) {
       stream.started();
       if (textGate.push(d.delta)) {
@@ -1555,6 +2164,7 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     stopReason: stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"),
     model: t.model,
     ...(reasoning.trim() ? { reasoning } : {}),
+    ...(usage ? { usage } : {}),
   };
 }
 
@@ -1595,6 +2205,7 @@ export function toGeminiContents(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
   };
@@ -1619,11 +2230,11 @@ function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
     }
   }
   return {
-    systemInstruction: { parts: [{ text: req.system }] },
-    contents: toGeminiContents(req.messages),
-    ...(req.tools.length
+    systemInstruction: { parts: [{ text: stableSystem }] },
+    contents: toGeminiContents(wireMessages),
+    ...(sortedTools.length
       ? {
-          tools: [{ functionDeclarations: req.tools.map((x) => ({ name: x.name, description: x.description, parameters: x.input_schema })) }],
+          tools: [{ functionDeclarations: sortedTools.map((x) => ({ name: x.name, description: x.description, parameters: x.input_schema })) }],
           ...(req.toolChoice === "none" ? { toolConfig: { functionCallingConfig: { mode: "NONE" } } } : {}),
         }
       : {}),
@@ -1638,8 +2249,26 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
   let stopReason: string | null = null;
   let seq = 0;
+  let usage: LlmUsage | undefined;
   for await (const d of events) {
     if (d.error) throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error.message ?? d.error.status ?? "gemini error"), t.apiKey)}`);
+    if (d.usageMetadata && typeof d.usageMetadata === "object") {
+      const u = d.usageMetadata;
+      const inputTokens = readNonNegInt(u.promptTokenCount);
+      const cachedTokens = readNonNegInt(u.cachedContentTokenCount) ?? 0;
+      const candOut = readNonNegInt(u.candidatesTokenCount) ?? 0;
+      const thoughtOut = readNonNegInt(u.thoughtsTokenCount) ?? 0;
+      const outputTokens = candOut + thoughtOut;
+      if (inputTokens !== undefined || outputTokens > 0 || cachedTokens > 0) {
+        const parsed = buildLlmUsage({
+          inputTokens: inputTokens ?? 0,
+          cachedTokens,
+          cacheCreationTokens: 0,
+          outputTokens,
+        });
+        if (parsed) usage = parsed;
+      }
+    }
     const cand = Array.isArray(d.candidates) ? d.candidates[0] : undefined;
     if (!cand) continue;
     const parts = Array.isArray(cand.content?.parts) ? cand.content.parts : [];
@@ -1676,7 +2305,13 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   const content: ContentBlock[] = [];
   if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : stopReason, model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
+  return {
+    content,
+    stopReason: calls.length ? "tool_use" : stopReason,
+    model: t.model,
+    ...(reasoning.trim() ? { reasoning } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,6 +2348,7 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
+  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -1731,10 +2367,10 @@ function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   return {
     model: t.model,
     stream: true,
-    messages: [{ role: "system", content: req.system }, ...toOllamaMessages(req.messages)],
+    messages: [{ role: "system", content: stableSystem }, ...toOllamaMessages(wireMessages)],
     ...(thinkField ?? {}),
-    ...(req.tools.length
-      ? { tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }
+    ...(sortedTools.length
+      ? { tools: sortedTools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }
       : {}),
     ...(req.maxTokens ? { options: { num_predict: req.maxTokens } } : {}),
   };
@@ -1746,8 +2382,18 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
   let seq = 0;
+  let usage: LlmUsage | undefined;
   for await (const d of events) {
     if (d.error) throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error), t.apiKey)}`);
+    if (d.prompt_eval_count !== undefined || d.eval_count !== undefined) {
+      const parsed = buildLlmUsage({
+        inputTokens: readNonNegInt(d.prompt_eval_count) ?? 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: readNonNegInt(d.eval_count) ?? 0,
+      });
+      if (parsed) usage = parsed;
+    }
     const msg = d.message;
     if (msg) {
       if (typeof msg.thinking === "string" && msg.thinking) {
@@ -1776,7 +2422,13 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   const content: ContentBlock[] = [];
   if (text.trim()) content.push({ type: "text", text });
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
-  return { content, stopReason: calls.length ? "tool_use" : "end_turn", model: t.model, ...(reasoning.trim() ? { reasoning } : {}) };
+  return {
+    content,
+    stopReason: calls.length ? "tool_use" : "end_turn",
+    model: t.model,
+    ...(reasoning.trim() ? { reasoning } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 function parseArgs(json: string | undefined): unknown {

@@ -39,52 +39,52 @@ export const CHANNEL_TOOL_NAMES = new Set<string>([
 const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
   name: NOTIFY_OWNER_TOOL_NAME,
   description:
-    "经由唯一出站总闸主动触达主人。仅在真正需要通知主人时调用：常规进展用 urgency=\"normal\"（温和同步、不轰炸）；遇到门店/酒馆现场故障、微信/飞书客户或同事急找主人、线上 500 崩溃、支付/2FA/必须本人拍板等 Tier 2 急事时，先自主完成排查或草拟，再立刻调用 urgency=\"urgent\"，总闸会自动推送高优手机 Push + 桌面通知 + 跨社交账号兜底提醒，并自动执行确定性指纹去重与任意端已读即止（Ack-Stop）。日常常规进展、可自愈重试、无变化轮询、闲聊群消息绝不要调用 urgent。",
+    "经出站总闸主动触达主人。常规进展用 urgency=\"normal\"；门店/现场故障、客户或同事急找、线上崩溃、支付/2FA/需本人拍板等 Tier 2 急事，先排查或草拟再立刻调用 urgency=\"urgent\"（总闸自动推送高优手机/桌面/跨渠道兜底并做指纹去重与已读即止）。日常可自愈重试或闲聊严禁调用 urgent。",
   input_schema: {
     type: "object",
     properties: {
       urgency: {
         type: "string",
         enum: ["normal", "urgent"],
-        description: "normal = Tier 1 常规进展温和同步；urgent = Tier 2 紧急需人工，立即触发手机高优推送 + 桌面通知 + 跨渠道兜底触达",
+        description: "normal = Tier 1 常规同步；urgent = Tier 2 紧急需人工高优跨端触达",
       },
       channels: {
         type: "array",
         items: { type: "string", enum: [...ASSISTANT_REACHOUT_CHANNELS] },
-        description: "可选指定触达渠道（如 phone_push、desktop_notify、feishu、wechat、qq、agents）；省略时由总闸按紧急度与已绑定备用渠道自动编排",
+        description: "可选指定渠道；省略由总闸按紧急度与已绑定渠道编排",
       },
       sourceChannel: {
         type: "string",
         enum: [...ASSISTANT_ORIGIN_CHANNELS],
-        description: "事件来源渠道（wechat / feishu / qq / terminal / agent / system / app）",
+        description: "来源渠道",
       },
       dedupKey: {
         type: "string",
-        description: "确定性事件或状态去重键（如 incident:taproom-dispenser-offline），同指纹重复触发自动静默不刷屏",
+        description: "确定性去重键（同指纹自动静默）",
       },
       title: {
         type: "string",
-        description: "简短自然标题（24 字内，无模板套话、无 emoji）",
+        description: "简短自然标题（24 字内，无 emoji）",
       },
       summary: {
         type: "string",
-        description: "自然人话摘要：交代清楚谁在哪个渠道找你、出了什么事、我先帮你查了什么，不要堆叠卡片格式",
+        description: "自然人话摘要：谁在哪个渠道找、出了什么事、已帮查了什么",
       },
       actionHint: {
         type: "string",
-        description: "可选，明确当前只需主人拍板或处理的哪一步（无须人工操作时不填）",
+        description: "可选，需主人拍板的下一步",
       },
       sender: {
         type: "string",
-        description: "可选，发起求助或联系的发件人称呼（如「酒馆店长」「客户王总」）",
+        description: "可选，发件人称呼",
       },
       threadId: {
         type: "string",
-        description: "可选，来源会话或群聊 ID，用于生成一键直达锚点",
+        description: "可选，来源会话或群聊 ID",
       },
       agent: {
         type: "string",
-        description: "可选，关联 Agent 的 key 或名称，用于行内可点锚点直达",
+        description: "可选，关联 Agent key 或名称",
       },
       taskId: {
         type: "string",
@@ -92,11 +92,11 @@ const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
       },
       escalateBackup: {
         type: "boolean",
-        description: "urgent 时是否同时通过备用社交渠道兜底找到主人，默认 true",
+        description: "urgent 时是否跨备用社交渠道兜底，默认 true",
       },
       collapsibleDetails: {
         type: "array",
-        description: "可选，多任务或诊断明细（每项含 label、summary、status），前台默认轻折叠为一行",
+        description: "可选明细列表（默认折叠）",
         items: {
           type: "object",
           properties: {
@@ -114,14 +114,26 @@ const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
 
 const SEARCH_TOOLS_TOOL_DEF: ToolDef = {
   name: SEARCH_TOOLS_TOOL_NAME,
-  description:
-    "按关键词按需检索并挂载当前休眠的社交渠道回复与协作工具（如 微信、飞书、QQ、已读止推）。平时保持上下文精简，需要跨渠道发消息时先检索挂载。",
+  description: "按关键词按需检索并挂载休眠的社交渠道回复工具（微信、飞书、QQ）。",
   input_schema: {
     type: "object",
     properties: {
-      query: { type: "string", description: "要查找的渠道或能力关键词，如「飞书」「微信」「QQ」「已读止推」" },
+      query: { type: "string", description: "渠道或能力关键词" },
     },
     required: ["query"],
+  },
+};
+
+const ACK_INCIDENT_TOOL_DEF: ToolDef = {
+  name: ACK_INCIDENT_TOOL_NAME,
+  description: "标记紧急事件已被主人知晓或处理（Ack-Stop），立即终止后续多渠道升级提醒。",
+  input_schema: {
+    type: "object",
+    properties: {
+      incidentKey: { type: "string", description: "事件 key 或 dedupKey" },
+      channel: { type: "string", enum: [...ASSISTANT_ORIGIN_CHANNELS], description: "主人确认所在渠道" },
+    },
+    required: ["incidentKey"],
   },
 };
 
@@ -204,18 +216,7 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
     keywords: ["qq", "私聊", "群聊", "回复"],
   },
   {
-    def: {
-      name: ACK_INCIDENT_TOOL_NAME,
-      description: "标记某条紧急事件已被主人知晓或处理（Ack-Stop），立刻终止后续多渠道升级提醒。",
-      input_schema: {
-        type: "object",
-        properties: {
-          incidentKey: { type: "string", description: "事件 key 或 dedupKey" },
-          channel: { type: "string", enum: [...ASSISTANT_ORIGIN_CHANNELS], description: "主人确认所在渠道" },
-        },
-        required: ["incidentKey"],
-      },
-    },
+    def: ACK_INCIDENT_TOOL_DEF,
     channels: ["app", "wechat", "feishu", "qq"],
     keywords: ["ack", "已读", "止推", "确认", "停止提醒", "incident"],
     requiresActiveIncident: true,
@@ -224,7 +225,8 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
 
 /**
  * Resolves the active channel tools for a turn using two-stage lazy mounting:
- * - Always mounts `notify_owner` and `search_tools` on non-woken turns (so triage reachout is always reachable).
+ * - Always mounts `notify_owner`, `search_tools`, and `ack_incident` on non-woken turns so active
+ *   incident fluctuations never add/remove core tool definitions mid-session (preserving KV prompt cache).
  * - When a turn originates from an external IM channel (`wechat`/`feishu`/`qq`), Stage 1 mounts only
  *   the active channel's matching reply tool (keeping cross-channel and group broadcast tools dormant
  *   until explicitly unlocked via `search_tools` in Stage 2).
@@ -236,6 +238,7 @@ export function resolveLazyChannelToolDefs(opts: {
   origin?: AssistantOrigin;
   boundChannels?: readonly AssistantReachoutChannel[];
   unlockedToolNames?: ReadonlySet<string>;
+  /** Retained for caller compatibility; `ack_incident` stays permanently mounted in Stage 1 to keep tool prefix KV-cache stable. */
   hasActiveIncidents?: boolean;
 }): ToolDef[] {
   const externalImOrigin =
@@ -246,13 +249,12 @@ export function resolveLazyChannelToolDefs(opts: {
     externalImOrigin ? [externalImOrigin] : (opts.boundChannels ?? []),
   );
 
-  const out: ToolDef[] = [NOTIFY_OWNER_TOOL_DEF, SEARCH_TOOLS_TOOL_DEF];
+  const out: ToolDef[] = [NOTIFY_OWNER_TOOL_DEF, SEARCH_TOOLS_TOOL_DEF, ACK_INCIDENT_TOOL_DEF];
   for (const entry of LAZY_CHANNEL_TOOL_CATALOG) {
-    const unlocked = Boolean(opts.unlockedToolNames?.has(entry.def.name));
     if (entry.requiresActiveIncident) {
-      if (opts.hasActiveIncidents || unlocked) out.push(entry.def);
       continue;
     }
+    const unlocked = Boolean(opts.unlockedToolNames?.has(entry.def.name));
     if (unlocked) {
       out.push(entry.def);
       continue;

@@ -14,6 +14,25 @@ import { clip, oneLine } from "./speech.ts";
 
 /** Proactive handoff threshold: compact and rotate once usage reaches 75% of the context window. */
 export const CONTEXT_HANDOFF_THRESHOLD_RATIO = 0.75;
+/**
+ * Default proactive handoff ratio (70% of model context window) for the private assistant's
+ * append-only KV-cache thread loop, rotating cleanly before upstream degradation or overflow.
+ */
+export const ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO = 0.7;
+/**
+ * Practical single-turn input token ceiling for append-only KV-cache threads so huge
+ * 200k–1M context models still perform clean Handoff jumps before per-turn prompt cost spikes.
+ */
+export const ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET = 96_000;
+/**
+ * Safety hard ceiling on append-only items loaded after the current handoff anchor.
+ * Replaces the cache-busting 30-item sliding window: normal 50–100+ turn epochs never hit
+ * this ceiling because proactive handoff triggers earlier, while extreme synthetic threads
+ * remain bounded in memory and serialization size.
+ */
+export const APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS = 240;
+/** Safety hard ceiling on total raw characters loaded from the current handoff anchor. */
+export const APPEND_ONLY_CONTEXT_HARD_CAP_CHARS = 600_000;
 /** Conservative default model context window (tokens) when model metadata omits a window size. */
 export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
 /** Minimum allowed context window override so misconfigured small values never cause degenerate loops. */
@@ -47,6 +66,16 @@ export const HANDOFF_CHECKPOINT_SETTING_KEY = "assistant_context_handoff_v1";
 
 /** Prefix tag identifying a synthetic Relay Handoff Packet message. */
 export const HANDOFF_MESSAGE_PREFIX = "[会话上下文交接摘要";
+/** Deterministic assistant acknowledgement paired after every Handoff Packet so Turn N and Turn N+1 share byte-identical prefixes. */
+export const HANDOFF_ACK_ASSISTANT_TEXT =
+  "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。";
+
+/** Formats the exact single-source header line used for both immediate Handoff Turn N and persisted checkpoint Turn N+1+. */
+export function formatHandoffHeaderLine(usagePct: number, emergency?: boolean): string {
+  return emergency
+    ? `${HANDOFF_MESSAGE_PREFIX} · 已触发超限自动交接，以下为新会话延续所需关键上下文]`
+    : `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${usagePct}%，以下为新会话延续所需关键上下文]`;
+}
 
 export interface ContextUsageEstimate {
   estimatedTokens: number;
@@ -73,6 +102,10 @@ export interface PersistedHandoffCheckpoint {
   summary: string;
   usagePct: number;
   updatedAt: number;
+  /** Monotonic handoff epoch counter used to rotate OpenAI `prompt_cache_key` cleanly after each handoff jump. */
+  epoch?: number;
+  /** Preserves whether the handoff was emergency-triggered so Turn N+1 reproduces Turn N's exact header line. */
+  emergency?: boolean;
 }
 
 export interface ContextHandoffResult {
@@ -161,6 +194,32 @@ export function resolveModelContextWindowTokens(
   return DEFAULT_CONTEXT_WINDOW_TOKENS;
 }
 
+/** Estimates token count of message items alone (used for incremental deltas after an upstream usage report). */
+export function estimateMessagesTokenDelta(messages: readonly Msg[]): number {
+  let estimatedTokens = 0;
+  for (const m of messages) {
+    estimatedTokens += 8;
+    if (typeof m.content === "string") {
+      estimatedTokens += estimateTextTokens(m.content);
+      continue;
+    }
+    for (const block of m.content) {
+      if (block.type === "text") {
+        estimatedTokens += estimateTextTokens(block.text);
+      } else if (block.type === "image") {
+        const imgBytes = Buffer.byteLength(block.data ?? "", "utf8");
+        estimatedTokens +=
+          HANDOFF_IMAGE_TOKEN_WEIGHT + Math.ceil(imgBytes / HANDOFF_IMAGE_BYTES_WEIGHT_DIVISOR);
+      } else if (block.type === "tool_use") {
+        estimatedTokens += estimateTextTokens(`${block.name}:${JSON.stringify(block.input ?? {})}`);
+      } else if (block.type === "tool_result") {
+        estimatedTokens += estimateTextTokens(block.content);
+      }
+    }
+  }
+  return estimatedTokens;
+}
+
 /** Estimates total context usage (tokens, bytes, image count, percentage) for a turn payload. */
 export function estimateMessagesContextUsage(
   messages: readonly Msg[],
@@ -168,8 +227,12 @@ export function estimateMessagesContextUsage(
     system?: string;
     modelId?: string;
     reportedUsageTokens?: number;
+    /** When true and `reportedUsageTokens` is positive, trust the real upstream count (+ delta) instead of maxing with local char estimate. */
+    preferReportedUsageTokens?: boolean;
     contextWindowTokens?: number;
     thresholdRatio?: number;
+    /** Optional practical single-turn input token ceiling (caps per-turn cost on 200k–1M models). */
+    practicalInputTokenBudget?: number;
   },
 ): ContextUsageEstimate {
   const contextWindowTokens = resolveModelContextWindowTokens(opts?.modelId, opts?.contextWindowTokens);
@@ -180,6 +243,12 @@ export function estimateMessagesContextUsage(
     opts.thresholdRatio <= 1
       ? opts.thresholdRatio
       : CONTEXT_HANDOFF_THRESHOLD_RATIO;
+  const practicalBudget =
+    typeof opts?.practicalInputTokenBudget === "number" &&
+    Number.isFinite(opts.practicalInputTokenBudget) &&
+    opts.practicalInputTokenBudget > 0
+      ? Math.round(opts.practicalInputTokenBudget)
+      : undefined;
 
   let estimatedTokens = opts?.system ? estimateTextTokens(opts.system) : 0;
   let approxBytes = opts?.system ? Buffer.byteLength(opts.system, "utf8") : 0;
@@ -217,9 +286,12 @@ export function estimateMessagesContextUsage(
   if (
     typeof opts?.reportedUsageTokens === "number" &&
     Number.isFinite(opts.reportedUsageTokens) &&
-    opts.reportedUsageTokens > estimatedTokens
+    opts.reportedUsageTokens > 0
   ) {
-    estimatedTokens = Math.round(opts.reportedUsageTokens);
+    const reported = Math.round(opts.reportedUsageTokens);
+    if (opts.preferReportedUsageTokens || reported > estimatedTokens) {
+      estimatedTokens = reported;
+    }
   }
 
   const tokenRatio = estimatedTokens / contextWindowTokens;
@@ -227,6 +299,7 @@ export function estimateMessagesContextUsage(
   const imageRatio = imageCount / HANDOFF_MAX_INLINE_IMAGES;
   const usageRatio = Math.max(tokenRatio, byteRatio, imageRatio);
   const usagePct = Math.min(999, Math.max(0, Math.round(usageRatio * 100)));
+  const exceededPracticalBudget = practicalBudget !== undefined && estimatedTokens >= practicalBudget;
   return {
     estimatedTokens,
     contextWindowTokens,
@@ -234,7 +307,7 @@ export function estimateMessagesContextUsage(
     usagePct,
     imageCount,
     approxBytes,
-    shouldHandoff: usageRatio >= thresholdRatio,
+    shouldHandoff: usageRatio >= thresholdRatio || exceededPracticalBudget,
   };
 }
 
@@ -419,9 +492,12 @@ export function evaluateProactiveHandoffUsage(
     system?: string;
     modelId?: string;
     reportedUsageTokens?: number;
+    preferReportedUsageTokens?: boolean;
     contextWindowTokens?: number;
     thresholdRatio?: number;
+    practicalInputTokenBudget?: number;
     retainRecentTurns?: number;
+    retainOnlyCurrentUserTurn?: boolean;
   },
 ): ProactiveHandoffDecision {
   const retainCount = opts?.retainRecentTurns ?? HANDOFF_RETAIN_RECENT_TURNS;
@@ -453,7 +529,9 @@ export function evaluateProactiveHandoffUsage(
   });
 
   const usage = estimateMessagesContextUsage(budgetMessages, opts);
-  const compactableTurns = retainStart;
+  const compactableTurns = opts?.retainOnlyCurrentUserTurn
+    ? Math.max(0, activeUserTurnIdx)
+    : retainStart;
   const shouldTrigger = usage.shouldHandoff && (compactableTurns > 0 || compactableImages > 0);
   return {
     ...usage,
@@ -475,6 +553,12 @@ export function buildStructuredHandoffPacket(
     usagePct?: number;
     existingSummary?: string;
     retainRecentTurns?: number;
+    /**
+     * When true (main-thread Round-0 handoff), retains strictly the final clean user turn
+     * so Turn N (`[HandoffUser, HandoffAck, U_N]`) and Turn N+1 (`[HandoffUser, HandoffAck, U_N, A_N, U_{N+1}]`)
+     * share a 100% byte-identical KV-cache prefix with zero double cold-start penalty.
+     */
+    retainOnlyCurrentUserTurn?: boolean;
     emergency?: boolean;
     emergencyReason?: "context_overflow" | "stale_acp_timeout";
   },
@@ -486,7 +570,17 @@ export function buildStructuredHandoffPacket(
       : beforeUsage.usagePct;
   const retainCount = opts?.retainRecentTurns ?? HANDOFF_RETAIN_RECENT_TURNS;
 
-  const retainStart = findCleanRetainStartIndex(messages, retainCount);
+  let retainStart: number;
+  if (
+    opts?.retainOnlyCurrentUserTurn &&
+    messages.length > 0 &&
+    messages[messages.length - 1]!.role === "user" &&
+    !hasToolResultBlock(messages[messages.length - 1]!)
+  ) {
+    retainStart = messages.length - 1;
+  } else {
+    retainStart = findCleanRetainStartIndex(messages, retainCount);
+  }
   const olderMessages = messages.slice(0, retainStart);
   const rawRecent = messages.slice(retainStart);
 
@@ -560,9 +654,7 @@ export function buildStructuredHandoffPacket(
   ];
   const summary = clip(sections.join("\n"), HANDOFF_MAX_PACKET_CHARS);
 
-  const headerLine = opts?.emergency
-    ? `${HANDOFF_MESSAGE_PREFIX} · 已触发超限自动交接，以下为新会话延续所需关键上下文]`
-    : `${HANDOFF_MESSAGE_PREFIX} · 原上下文已达 ${usagePct}%，以下为新会话延续所需关键上下文]`;
+  const headerLine = formatHandoffHeaderLine(usagePct, opts?.emergency);
   const handoffMessage: Msg = {
     role: "user",
     content: `${headerLine}\n${summary}`,
@@ -590,7 +682,7 @@ export function buildStructuredHandoffPacket(
     if (cleanedRecent[0]!.role === "user") {
       nextMessages.push({
         role: "assistant",
-        content: "好的，我已承接以上上下文交接摘要中的目标、约束与已核实结论，直接继续处理当前请求。",
+        content: HANDOFF_ACK_ASSISTANT_TEXT,
       });
     }
     nextMessages.push(...cleanedRecent);
@@ -626,6 +718,11 @@ export function sanitizePersistedHandoffCheckpoint(raw: unknown): PersistedHando
   const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : Date.now();
   const usagePct = typeof rec.usagePct === "number" && Number.isFinite(rec.usagePct) ? Math.max(0, Math.round(rec.usagePct)) : 75;
   const anchorItemId = typeof rec.anchorItemId === "string" && rec.anchorItemId.trim() ? rec.anchorItemId.trim() : undefined;
+  const epoch =
+    typeof rec.epoch === "number" && Number.isFinite(rec.epoch) && rec.epoch >= 1
+      ? Math.floor(rec.epoch)
+      : undefined;
+  const emergency = rec.emergency === true ? true : undefined;
   if (!summary || !Number.isFinite(anchorTs)) return null;
   return {
     ...(anchorItemId ? { anchorItemId } : {}),
@@ -633,5 +730,7 @@ export function sanitizePersistedHandoffCheckpoint(raw: unknown): PersistedHando
     summary: clip(scrubHandoffText(summary), HANDOFF_MAX_PACKET_CHARS),
     usagePct,
     updatedAt,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(emergency ? { emergency: true } : {}),
   };
 }

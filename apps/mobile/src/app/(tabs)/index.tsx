@@ -52,7 +52,7 @@ import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } f
 import { formatMobileOriginBadge } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
-import { PocketButton, PocketDialog } from "../../components/pocket";
+import { PocketButton } from "../../components/pocket";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import {
   clearAssistant,
@@ -296,7 +296,6 @@ export default function AssistantScreen() {
   const sendingRef = useRef(false);
   const [sendScrollSeq, setSendScrollSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -458,9 +457,20 @@ export default function AssistantScreen() {
     [busy, busyLabel, convoSlice.hasError, convoSlice.lastConversationRole, convoSlice.lastConversationText, convoSlice.lastNoticeText, error, inCall, needsYouCount],
   );
 
+  // Retained non-UI thread reset maintenance handler (no manual "new chat" UI button — continuous Handoff loop owns lifecycle).
+  const handleMaintenanceThreadReset = useCallback(async () => {
+    try {
+      await clearAssistant();
+      useAssistantDraft.getState().clearDraft();
+    } catch (e) {
+      setToast((e as Error).message);
+    }
+  }, []);
+  void handleMaintenanceThreadReset;
+
   return (
     <PageBackground>
-      {/* Editorial monochrome header: simple `助理` title + living companion trigger (zero green dot) + 3-segment switcher (对话 | 今日 | 日历) */}
+      {/* Editorial monochrome header: balanced left spacer + centered living companion trigger + right shortcuts + 3-segment switcher (对话 | 今日 | 日历) */}
       <View
         style={{
           flexShrink: 0,
@@ -473,17 +483,8 @@ export default function AssistantScreen() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
-          {/* Left balanced action */}
-          <View style={{ width: 78, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
-            <IconTile
-              icon="newChat"
-              tone="plain"
-              size={36}
-              iconSize={18}
-              onPress={() => setConfirmClear(true)}
-              a11y="开始新对话"
-            />
-          </View>
+          {/* Left balanced spacer matching right action cluster width so the living companion stays optically centered */}
+          <View style={{ width: 78 }} pointerEvents="none" />
 
           {/* Pure centered living companion avatar (zero right-side title/mood/status text chrome) */}
           <AssistantHeaderCompanion
@@ -729,27 +730,6 @@ export default function AssistantScreen() {
 
       {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
 
-      <PocketDialog
-        visible={confirmClear}
-        onDismiss={() => setConfirmClear(false)}
-        title="开始新对话？"
-        body="聊天记录会清空，提醒与日历任务不受影响。"
-        actions={[
-          { label: "取消", onPress: () => setConfirmClear(false), tone: "ghost" },
-          {
-            label: "清空",
-            onPress: async () => {
-              setConfirmClear(false);
-              try {
-                await clearAssistant();
-                useAssistantDraft.getState().clearDraft();
-              } catch (e) {
-                setToast((e as Error).message);
-              }
-            },
-          },
-        ]}
-      />
       {showReminders ? (
         <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />
       ) : null}
