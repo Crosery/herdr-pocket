@@ -46,6 +46,11 @@ const SUITES = [
     file: "scripts/verify/bench-adaptive-problem-solving.mjs",
     mode: "script",
   },
+  {
+    id: "social-multichannel-autonomy",
+    title: "多渠道社交自主运行 + 实时活动监控 + 阶梯换渠追联 + 从助理四态裁决基准（5 大真机场景）",
+    file: "tests/e2e/social-multichannel-autonomy.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({
