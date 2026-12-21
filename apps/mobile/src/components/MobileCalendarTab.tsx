@@ -20,7 +20,16 @@ import {
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
-import type { Agent, Device, Reminder, TaskExecutor, TaskPriority, WorkspaceTask } from "@herdr-pocket/protocol";
+import {
+  formatProjectedTaskOccurrenceBadge,
+  summarizeAssistantScheduleMix,
+  type Agent,
+  type Device,
+  type Reminder,
+  type TaskExecutor,
+  type TaskPriority,
+  type WorkspaceTask,
+} from "@herdr-pocket/protocol";
 import { cancelReminder } from "../lib/assistant";
 import {
   syncAssistantWorkspace,
@@ -36,14 +45,14 @@ import {
   addDaysToDateKey,
   applyWorkspaceTaskPatch,
   buildNewWorkspaceTask,
-  computeCalendarDayStats,
+  computeProjectedCalendarDayStats,
   extractWorkspaceTasks,
   formatCalendarMonthTitle,
   formatDateKey,
   formatSelectedDayHeading,
   getMonthGridCells,
+  getProjectedTasksForDate,
   getRemindersForDate,
-  getTasksForDate,
   getUnscheduledTasks,
   getWeekStripCells,
   parseDateKey,
@@ -175,11 +184,36 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
       }),
     [allTasks, filterCategory, hideDone, priorityFilter],
   );
-  const dayStats = useMemo(() => computeCalendarDayStats(filteredTasks), [filteredTasks]);
-  const selectedTasks = useMemo(() => getTasksForDate(filteredTasks, selectedDateKey), [filteredTasks, selectedDateKey]);
+  const calendarCells = useMemo(
+    () =>
+      viewMode === "week"
+        ? getWeekStripCells(selectedDateKey, todayKey)
+        : getMonthGridCells(monthCursor.year, monthCursor.monthIndex0, todayKey),
+    [monthCursor.monthIndex0, monthCursor.year, selectedDateKey, todayKey, viewMode],
+  );
+  const dayStats = useMemo(
+    () =>
+      computeProjectedCalendarDayStats(
+        filteredTasks,
+        calendarCells.map((c) => c.dateKey),
+        todayKey,
+      ),
+    [filteredTasks, calendarCells, todayKey],
+  );
+  const selectedTasks = useMemo(
+    () => getProjectedTasksForDate(filteredTasks, selectedDateKey, todayKey),
+    [filteredTasks, selectedDateKey, todayKey],
+  );
   const selectedDaySplit = useMemo(
     () => partitionMobileDayTasks(selectedTasks, filterCategory),
     [selectedTasks, filterCategory],
+  );
+  const selectedRoutineMix = useMemo(
+    () =>
+      summarizeAssistantScheduleMix(
+        filterCategory === "routine" ? selectedDaySplit.primary : selectedDaySplit.routines,
+      ),
+    [filterCategory, selectedDaySplit],
   );
   const unscheduledTasks = useMemo(() => getUnscheduledTasks(filteredTasks), [filteredTasks]);
   const hasActiveFilter =
@@ -196,14 +230,6 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
   const detailTask = useMemo(
     () => (detailTaskId ? allTasks.find((t) => t.id === detailTaskId) ?? null : null),
     [allTasks, detailTaskId],
-  );
-
-  const calendarCells = useMemo(
-    () =>
-      viewMode === "week"
-        ? getWeekStripCells(selectedDateKey, todayKey)
-        : getMonthGridCells(monthCursor.year, monthCursor.monthIndex0, todayKey),
-    [monthCursor.monthIndex0, monthCursor.year, selectedDateKey, todayKey, viewMode],
   );
 
   const monthTitle = useMemo(() => {
@@ -809,9 +835,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
                   <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: filterCategory === "routine" ? p.accentText : p.ink }}>
                     {filterCategory === "routine"
-                      ? selectedDateKey === todayKey
-                        ? "助理今日定时"
-                        : "助理定时"
+                      ? `${selectedDateKey === todayKey ? "助理今日定时" : "助理定时"} · ${selectedRoutineMix.headerLabel}`
                       : selectedDateKey === todayKey
                         ? "今天我要做"
                         : "我来做"}
@@ -835,6 +859,11 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     const isGroup = isMobileGroupTask(task);
                     const displayTitle = formatTaskDisplayTitle(task);
                     const recurrenceBadge = isAssistant ? formatMobileRecurrenceBadge(task) : null;
+                    const occurrenceBadge = isAssistant
+                      ? formatProjectedTaskOccurrenceBadge(task, selectedDateKey, todayKey, task.occurrenceState)
+                      : null;
+                    const isProjectedCopy = task.occurrenceState !== "scheduled";
+                    const isCompletedToday = task.occurrenceState === "completed_today";
                     const sourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
                     return (
                       <Pressable
@@ -857,29 +886,61 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                               : "transparent",
                         })}
                       >
-                        <Pressable
-                          accessibilityRole="checkbox"
-                          accessibilityState={{ checked: done }}
-                          accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            void handleToggleDone(task);
-                          }}
-                          hitSlop={10}
-                          style={{
-                            width: 22,
-                            height: 22,
-                            marginTop: 1,
-                            borderRadius: 11,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            backgroundColor: done ? p.primary : "transparent",
-                            borderWidth: done ? 0 : 1.5,
-                            borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
-                          }}
-                        >
-                          {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
-                        </Pressable>
+                        {isProjectedCopy ? (
+                          <Pressable
+                            testID={`mobile-projected-indicator-${task.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              isCompletedToday ? `今日已执行，查看「${displayTitle}」详情` : `循环投影排期，查看「${displayTitle}」详情`
+                            }
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              setDetailTaskId(task.id);
+                            }}
+                            hitSlop={10}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              marginTop: 1,
+                              borderRadius: 11,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: isCompletedToday ? p.surface2 : p.surface,
+                              borderWidth: 1.25,
+                              borderColor: isCompletedToday ? p.divider : p.accentBorder,
+                            }}
+                          >
+                            <MaterialCommunityIcons
+                              name={isCompletedToday ? "check" : "repeat"}
+                              size={13}
+                              color={isCompletedToday ? p.muted : p.accentText}
+                            />
+                          </Pressable>
+                        ) : (
+                          <Pressable
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: done }}
+                            accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void handleToggleDone(task);
+                            }}
+                            hitSlop={10}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              marginTop: 1,
+                              borderRadius: 11,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: done ? p.primary : "transparent",
+                              borderWidth: done ? 0 : 1.5,
+                              borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
+                            }}
+                          >
+                            {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
+                          </Pressable>
+                        )}
 
                         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                           <Text
@@ -921,26 +982,64 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                                   </Text>
                                 </View>
                                 {recurrenceBadge ? (
-                                  <View
-                                    style={{
-                                      flexDirection: "row",
-                                      alignItems: "center",
-                                      gap: 3,
-                                      paddingHorizontal: 7,
-                                      paddingVertical: 2,
-                                      borderRadius: radius.pill,
-                                      backgroundColor: p.surface,
-                                      borderWidth: StyleSheet.hairlineWidth,
-                                      borderColor: p.divider,
-                                    }}
-                                  >
-                                    <MaterialCommunityIcons name="repeat" size={11.5} color={p.accentText} />
-                                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
-                                      {recurrenceBadge}
-                                    </Text>
-                                  </View>
+                                  <>
+                                    <View
+                                      style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        gap: 3,
+                                        paddingHorizontal: 7,
+                                        paddingVertical: 2,
+                                        borderRadius: radius.pill,
+                                        backgroundColor: p.surface,
+                                        borderWidth: StyleSheet.hairlineWidth,
+                                        borderColor: p.divider,
+                                      }}
+                                    >
+                                      <MaterialCommunityIcons name="repeat" size={11.5} color={p.accentText} />
+                                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
+                                        {recurrenceBadge}
+                                      </Text>
+                                    </View>
+                                    {occurrenceBadge ? (
+                                      <View
+                                        testID={`mobile-task-occurrence-${task.id}`}
+                                        style={{
+                                          flexDirection: "row",
+                                          alignItems: "center",
+                                          gap: 3,
+                                          paddingHorizontal: 7,
+                                          paddingVertical: 2,
+                                          borderRadius: radius.pill,
+                                          backgroundColor:
+                                            occurrenceBadge.state === "completed_today"
+                                              ? p.surface2
+                                              : p.accentContainer,
+                                          borderWidth: StyleSheet.hairlineWidth,
+                                          borderColor:
+                                            occurrenceBadge.state === "completed_today"
+                                              ? p.divider
+                                              : p.accentBorder,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{
+                                            fontFamily: fonts.bodySemi,
+                                            fontSize: 10.5,
+                                            color:
+                                              occurrenceBadge.state === "completed_today"
+                                                ? p.muted
+                                                : p.accentText,
+                                          }}
+                                        >
+                                          {occurrenceBadge.label}
+                                        </Text>
+                                      </View>
+                                    ) : null}
+                                  </>
                                 ) : (
                                   <View
+                                    testID={`mobile-task-occurrence-${task.id}`}
                                     style={{
                                       flexDirection: "row",
                                       alignItems: "center",
@@ -955,7 +1054,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                                   >
                                     <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.accentText} />
                                     <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.accentText }}>
-                                      {task.scheduledTime || "定时"} · 助理自动执行
+                                      {occurrenceBadge?.label ?? `仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
                                     </Text>
                                   </View>
                                 )}
@@ -1050,11 +1149,26 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     backgroundColor: pressed ? p.surface3 : "transparent",
                   })}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
                     <MaterialCommunityIcons name="robot-outline" size={15} color={p.accentText} />
                     <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText }}>
                       {selectedDateKey === todayKey ? "助理今日定时" : "助理定时"} · 自动执行 ({selectedDaySplit.routines.length})
                     </Text>
+                    <View
+                      testID="mobile-calendar-assistant-mix"
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 1.5,
+                        borderRadius: radius.pill,
+                        backgroundColor: p.surface,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: p.accentBorder,
+                      }}
+                    >
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.accentText }}>
+                        {selectedRoutineMix.headerLabel}
+                      </Text>
+                    </View>
                   </View>
                   <MaterialCommunityIcons
                     name={routineGroupOpen ? "chevron-up" : "chevron-down"}
@@ -1065,6 +1179,12 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                 {routineGroupOpen
                   ? selectedDaySplit.routines.map((task) => {
                       const recBadge = formatMobileRecurrenceBadge(task);
+                      const occurrenceBadge = formatProjectedTaskOccurrenceBadge(
+                        task,
+                        selectedDateKey,
+                        todayKey,
+                        task.occurrenceState,
+                      );
                       const displayTitle = formatTaskDisplayTitle(task);
                       return (
                         <Pressable
@@ -1104,9 +1224,47 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                                   助理定时
                                 </Text>
                               </View>
-                              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
-                                {recBadge ?? `${task.scheduledTime || "定时"} · 助理自动执行`}
-                              </Text>
+                              {recBadge ? (
+                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
+                                  {recBadge}
+                                </Text>
+                              ) : null}
+                              {occurrenceBadge ? (
+                                <View
+                                  testID={`mobile-task-occurrence-${task.id}`}
+                                  style={{
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 1.5,
+                                    borderRadius: radius.pill,
+                                    backgroundColor:
+                                      occurrenceBadge.state === "completed_today"
+                                        ? p.surface2
+                                        : p.lavenderContainer,
+                                    borderWidth: StyleSheet.hairlineWidth,
+                                    borderColor:
+                                      occurrenceBadge.state === "completed_today"
+                                        ? p.divider
+                                        : p.accentBorder,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontFamily: fonts.bodySemi,
+                                      fontSize: 10.5,
+                                      color:
+                                        occurrenceBadge.state === "completed_today"
+                                          ? p.muted
+                                          : p.accentText,
+                                    }}
+                                  >
+                                    {occurrenceBadge.label}
+                                  </Text>
+                                </View>
+                              ) : !recBadge ? (
+                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
+                                  {`仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
+                                </Text>
+                              ) : null}
                             </View>
                           </View>
                           <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />

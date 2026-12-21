@@ -8,8 +8,10 @@
 import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
+  projectCalendarTasksForDate,
   resolveCalendarWallClockToEpochMs,
   resolveTaskExecutor,
+  type ProjectedCalendarTask,
   type Reminder,
   type TaskExecutor,
   type TaskPriority,
@@ -235,9 +237,45 @@ export function computeCalendarDayStats(tasks: readonly WorkspaceTask[]): Map<st
   return map;
 }
 
+/** Computes per-day task counts for a set of visible calendar cells, including recurring projections on today/future dates and zero ghosts on past dates. */
+export function computeProjectedCalendarDayStats(
+  tasks: readonly WorkspaceTask[],
+  dateKeys: readonly string[],
+  todayKey: string,
+): Map<string, CalendarDayTaskStats> {
+  const map = new Map<string, CalendarDayTaskStats>();
+  for (const rawKey of dateKeys) {
+    const key = rawKey.trim();
+    if (!key || !isValidCalendarDateKey(key)) continue;
+    const projected = projectCalendarTasksForDate(tasks, key, todayKey);
+    if (projected.length === 0) continue;
+    const stats: CalendarDayTaskStats = { total: 0, pending: 0, done: 0, urgent: 0 };
+    for (const t of projected) {
+      stats.total += 1;
+      if (t.status === "done") {
+        stats.done += 1;
+      } else {
+        stats.pending += 1;
+        if (t.priority === "p0") stats.urgent += 1;
+      }
+    }
+    map.set(key, stats);
+  }
+  return map;
+}
+
 /** Returns sorted tasks scheduled for `dateKey`. */
 export function getTasksForDate(tasks: readonly WorkspaceTask[], dateKey: string): WorkspaceTask[] {
   return tasks.filter((t) => t.dateKey === dateKey).sort(compareWorkspaceTasks);
+}
+
+/** Returns sorted tasks scheduled or recurring-projected onto `dateKey` (`today` includes completed_today carryovers; past dates never fabricate ghosts). */
+export function getProjectedTasksForDate(
+  tasks: readonly WorkspaceTask[],
+  dateKey: string,
+  todayKey: string,
+): ProjectedCalendarTask<WorkspaceTask>[] {
+  return projectCalendarTasksForDate(tasks, dateKey, todayKey).sort(compareWorkspaceTasks);
 }
 
 /** Returns tasks without a valid calendar `dateKey` (unscheduled backlog). */

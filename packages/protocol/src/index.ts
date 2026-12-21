@@ -9675,6 +9675,7 @@ export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";
 
 export * from "./assistantWorkspace.ts";
+export * from "./taskRecurrence.ts";
 export * from "./restoreSettings.ts";
 export * from "./toolUpdateClient.ts";
 export * from "./toolUpdateMock.ts";
