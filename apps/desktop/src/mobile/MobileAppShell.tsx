@@ -207,7 +207,7 @@ export function MobileAppShell({
                 data-testid="harmony-assistant-teahouse-tab"
                 onClick={() => setMobileAssistantSub("teahouse")}
               >
-                茶会{teaUnread > 0 ? ` (${teaUnread})` : ""}
+                伙伴{teaUnread > 0 ? ` (${teaUnread})` : ""}
               </button>
             </div>
           </div>

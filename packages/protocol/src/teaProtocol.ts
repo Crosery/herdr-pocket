@@ -210,8 +210,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
       isEmptyShell: true,
       deviceLabel,
       summaryLine: deviceLabel
-        ? `检测到你在「${deviceLabel}」开启过茶话会，目前暂无好友与聊天记录`
-        : "检测到云端有一个空的茶话会记录，目前暂无好友与聊天记录",
+        ? `检测到你在「${deviceLabel}」开启过伙伴，目前暂无好友与聊天记录`
+        : "检测到云端有一个空的伙伴记录，目前暂无好友与聊天记录",
     };
   }
   const parts: string[] = [];
@@ -230,8 +230,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
     isEmptyShell: false,
     deviceLabel,
     summaryLine: deviceLabel
-      ? `已在 ${deviceLabel} 初始化过茶话会${countsSuffix}`
-      : `已在其他设备初始化过茶话会${countsSuffix}`,
+      ? `已在 ${deviceLabel} 初始化过伙伴${countsSuffix}`
+      : `已在其他设备初始化过伙伴${countsSuffix}`,
   };
 }
 

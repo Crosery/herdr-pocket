@@ -613,7 +613,7 @@ export class SocialProvisioner {
         throw new ProvisionFailure(
           "credentials_save_failed",
           "credentials.save",
-          "扫码已确认，但保存社交账号配置失败",
+          "扫码已确认，但保存连接失败",
           "请稍后刷新二维码重试，或检查服务端配置存储权限。",
         );
       }

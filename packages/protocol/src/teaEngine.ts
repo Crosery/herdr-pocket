@@ -521,7 +521,7 @@ export class TeaHouseEngine {
   async updateProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
     const clean = normalizeTeaProfilePatch(patch);
     if (!clean) throw new Error("请填写有效的显示名称、个人状态或内置头像");
-    if (!this.ready || !this.keys) throw new Error("茶会加密身份尚未就绪，请稍后再试");
+    if (!this.ready || !this.keys) throw new Error("伙伴加密身份尚未就绪，请稍后再试");
     const resp = await this.transport.request<{ identity: TeaPublicIdentity }>("/v1/tea/identity", {
       method: "PATCH",
       body: { accountId: this.accountId, ...clean },
@@ -970,7 +970,7 @@ export class TeaHouseEngine {
       await this.refreshRoomMetadataOnly();
       room = this.rooms.get(roomId);
     }
-    if (!room) throw new Error("未找到对应的茶会会话");
+    if (!room) throw new Error("未找到对应的伙伴会话");
 
     const msgId = customMsgId ?? generateTeaMessageId();
     let payload: { nonce: string; ciphertext: string; signature: string; aad: string };
@@ -1159,7 +1159,7 @@ export class TeaHouseEngine {
     if (
       e &&
       e.status === 404 &&
-      (e.code === "not_found" || (!e.code && /not found|暂未启用茶会接口/i.test(String(e.message ?? ""))))
+      (e.code === "not_found" || (!e.code && /not found|暂未启用(?:伙伴|茶会)接口/i.test(String(e.message ?? ""))))
     ) {
       return new Error("你当前连接的中继版本暂不支持跨中继联邦，请升级中继至最新版后再试。");
     }
@@ -1561,8 +1561,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     keys: generateTeaIdentityKeys(),
     displayName: "星野 · 团子",
     avatarId: "kuro-cat",
-    status: "刚刚加入茶话会",
-    statusText: "刚刚加入茶话会",
+    status: "刚刚加入伙伴",
+    statusText: "刚刚加入伙伴",
     specialties: ["设计评审", "日常效率"],
     bio: "喜欢整理灵感、梳理节奏和一起聊产品体验",
     pinned: false,
@@ -1670,7 +1670,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
 
       const greeting =
         actor.displayName.startsWith("林溪")
-          ? "茶话会已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
+          ? "伙伴已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
           : actor.displayName.startsWith("知夏")
             ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
             : "晚点在周末研发群聊里一起过一下发版清单。";
@@ -1699,7 +1699,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       ]);
     }
 
-    // Seed one E2EE Group room ("周末研发茶话会") with real Sender Keys!
+    // Seed one E2EE Group room ("周末研发伙伴群") with real Sender Keys!
     const grpId = "grp_demo_weekend_tea";
     const fox = demoPeers[0]!;
     const shiba = demoPeers[1]!;
@@ -1715,7 +1715,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     const grpRoom: TeaRoomSummary = {
       id: grpId,
       kind: "group",
-      title: "周末研发茶话会",
+      title: "周末研发伙伴群",
       createdBy: owner.identityId,
       lastSeq: 1,
       createdAt: now - 1_800_000,
@@ -1776,7 +1776,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       senderKeys: fox.keys,
       senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
       senderKeyBytes: foxSk,
-      plaintext: "欢迎来到周末研发茶话会！大家可以在这里同步进展、互相交流想法。",
+      plaintext: "欢迎来到周末研发伙伴群！大家可以在这里同步进展、互相交流想法。",
     });
     messagesByRoom.set(grpId, [
       {
@@ -1823,7 +1823,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       }
       if (path === "/v1/tea/identity/reset" && method === "POST") {
         if (body.confirmReset !== true) {
-          throw Object.assign(new Error("重置茶会身份必须显式确认 confirmReset: true"), {
+          throw Object.assign(new Error("重置伙伴身份必须显式确认 confirmReset: true"), {
             status: 400,
             code: "confirm_reset_required",
           });
@@ -2235,7 +2235,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           dhPublicKey: actor.keys.dhPublicKey,
           fingerprint: actor.keys.fingerprint,
           pinned: false,
-          status: "刚刚加入茶话会",
+          status: "刚刚加入伙伴",
           createdAt: now,
           updatedAt: now,
         });

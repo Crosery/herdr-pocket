@@ -1049,7 +1049,7 @@ function PocketAppShell() {
             />
             <div className="tea-incoming-toast-body">
               <div className="tea-incoming-toast-top">
-                <span className="tea-incoming-toast-tag">茶话会消息</span>
+                <span className="tea-incoming-toast-tag">伙伴消息</span>
                 <span className="tea-incoming-toast-name truncate">{teaIncomingAlert.senderName}</span>
               </div>
               <div className="tea-incoming-toast-msg truncate">{teaIncomingAlert.preview}</div>
@@ -1059,7 +1059,7 @@ function PocketAppShell() {
             type="button"
             className="tea-incoming-toast-close"
             data-testid="tea-incoming-alert-close-btn"
-            aria-label="关闭茶话会新消息提醒"
+            aria-label="关闭伙伴新消息提醒"
             onClick={dismissTeaIncomingAlert}
           >
             <X size={13} />

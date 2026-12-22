@@ -7,7 +7,7 @@
   "nameZh": "长文精读提炼",
   "version": "1.0.0",
   "summary": "Extract structured outlines, key points, and concrete action items from long documents.",
-  "summaryZh": "快速抽取长文大纲、核心要点与待办行动项，理清负责人与截止线索",
+  "summaryZh": "提炼长文大纲与待办要点",
   "icon": "file-text",
   "defaultEnabled": false,
   "configFields": [

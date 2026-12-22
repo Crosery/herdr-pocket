@@ -48,6 +48,13 @@ export const FORBIDDEN_BRAND_PATTERNS = [
     clientOnly: true,
   },
   {
+    id: "retired_partner_connection_copy",
+    label: "Retired partner or connection wording",
+    regex: /\u8336\u8bdd\u4f1a|\u793e\u4ea4\u8d26\u53f7|\u8336\u53cb|\u8336\u684c/gu,
+    productSourceOnly: true,
+    allowTechnicalToken: true,
+  },
+  {
     id: "raw_internal_api_in_ui_copy",
     label: "Raw internal API path in user-facing copy",
     regex: /`\/v1\/assistant\/[^`]+`|(?:[\u3400-\u9fff][^\n`'"<>]{0,32}\s*['"`]?|>\s*)\/v1\/[a-z0-9/_-]+/gi,
@@ -110,6 +117,29 @@ function technicalToken(file, text, match) {
       (/\bid:\s*"prime",\s*label:\s*"$/.test(text.slice(text.lastIndexOf("{", match.index), match.index)) && /^",/.test(right)) ||
       /^\s*(?:aliases|argvPathMarkers):\s*\[/.test(left);
   }
+  // Inbound legacy alias tables & search keywords kept for 100% backward compatibility.
+  if (/^\u8336\u8bdd\u4f1a$/.test(match[0])) {
+    if (file === "packages/protocol/src/assistantTriage.ts") {
+      return (/^\s*tea:\s*\[[^[\]]*["']$/.test(left) && /^["']/.test(right)) ||
+        (/\blower\.includes\(\s*["']$/.test(left) && /^["']\s*\)/.test(right));
+    }
+    if (file === "apps/relay/src/assistant/taskCompletion.ts") {
+      return /\bid:\s*"domain_teahouse"[^[\]]*cn:\s*\[[^[\]]*["']$/.test(left) && /^["']/.test(right);
+    }
+    if (file === "apps/desktop/src/views/settings/SettingsFrame.tsx") {
+      return /\bid:\s*"experimental",.*?\bkeys:\s*"[^"]*$/.test(left) && /^[^"]*"/.test(right);
+    }
+    if (file === "apps/desktop/src/lib/compactTraceMode.ts") {
+      return /^\s*const SOCIAL_STEP_RE\s*=\s*\/[^/\n]*$/.test(left) && /^[^/\n]*\/[a-z]*;/.test(right);
+    }
+    return false;
+  }
+  if (/^\u793e\u4ea4\u8d26\u53f7$/.test(match[0])) {
+    if (file === "apps/relay/src/assistant/scheduledDispatch.ts") {
+      return /^\s*const SOCIAL_SUB_RE\s*=\s*\/[^/\n]*$/.test(left) && /^[^/\n]*\/[a-z]*;/.test(right);
+    }
+    return false;
+  }
   // These aliases are consumed by the provider matcher, never rendered as a product label.
   if (!/^\u0043hatGPT$/i.test(match[0])) return false;
   return (/(?:^|[{,])\s*['"]?[\w-]*$/.test(left) && /^[\w-]*['"]?\s*:/.test(right)) ||
@@ -121,6 +151,10 @@ function scanNormalized(file, text) {
   const findings = [];
   for (const rule of FORBIDDEN_BRAND_PATTERNS) {
     if (rule.clientOnly && !/^apps\/(?:desktop|mobile|site)\/src\//.test(file)) continue;
+    if (
+      rule.productSourceOnly &&
+      !/^(?:apps\/(?:desktop|mobile|site)\/src\/|apps\/relay\/src\/assistant\/|packages\/protocol\/src\/)/.test(file)
+    ) continue;
     if (rule.jsxOnly && !/\.[jt]sx$/.test(file)) continue;
     let line = 1;
     let cursor = 0;
@@ -128,7 +162,7 @@ function scanNormalized(file, text) {
       while (cursor < match.index) {
         if (text[cursor++] === "\n") line++;
       }
-      if (rule.id.startsWith("external_") && technicalToken(file, text, match)) continue;
+      if ((rule.id.startsWith("external_") || rule.allowTechnicalToken) && technicalToken(file, text, match)) continue;
       findings.push({ file, line, ruleId: rule.id, label: rule.label, match: match[0].slice(0, 80) });
     }
   }

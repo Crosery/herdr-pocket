@@ -298,7 +298,7 @@ function createRelayTeaTransport(expectedServer: string, expectedDeviceId: strin
   return {
     async request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T> {
       if (useAssistant.getState().teaHouseEnabled !== true) {
-        throw new Error("茶会功能未开启");
+        throw new Error("伙伴功能未开启");
       }
       const { server, deviceId } = useSettings.getState();
       if (!server || server !== expectedServer) {
@@ -326,7 +326,7 @@ function createRelayTeaTransport(expectedServer: string, expectedDeviceId: strin
           body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
         });
       } catch {
-        throw new Error("无法连接茶会中继服务，请检查网络");
+        throw new Error("无法连接伙伴中继服务，请检查网络");
       } finally {
         clearTimeout(timer);
       }
@@ -339,8 +339,8 @@ function createRelayTeaTransport(expectedServer: string, expectedDeviceId: strin
         const message =
           body.error?.message ??
           (res.status === 404
-            ? "当前中继版本暂未启用茶会接口，请先升级中继服务"
-            : `茶会请求失败（${res.status}）`);
+            ? "当前中继版本暂未启用伙伴接口，请先升级中继服务"
+            : `伙伴请求失败（${res.status}）`);
         const err = new Error(message) as Error & { status?: number; code?: string };
         err.status = res.status;
         err.code = body.error?.code;
@@ -464,7 +464,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           onIncomingMessage: (msg, room) => {
             if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
             if (get().activeRoomId === msg.roomId) return;
-            const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
+            const roomTitle = room?.title || msg.senderDisplayName || "伙伴好友";
             set({
               latestIncomingAlert: {
                 id: msg.msgId,
@@ -535,11 +535,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async updateMobileTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     const updated = await activeEngine.updateProfile(patch);
     applyEngineSnapshot(engineGeneration, activeEngine.getSnapshot());
@@ -557,22 +557,22 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async sendMessage(roomId: string, text: string): Promise<TeaDecryptedMessage> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     return activeEngine.sendMessage(roomId, text);
   },
 
   async createGroup(title: string, memberIdentityIds: string[]): Promise<TeaRoomSummary> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     const room = await activeEngine.createGroup(title, memberIdentityIds);
     activeEngine.setActiveRoom(room.id);
@@ -583,7 +583,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (useAssistant.getState().teaHouseEnabled !== true) return;
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     await activeEngine.leaveRoom(roomId);
   },
@@ -592,7 +592,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (useAssistant.getState().teaHouseEnabled !== true) return;
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶话会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     await activeEngine.setPeerPinned(peerIdentityId, pinned);
   },
@@ -601,7 +601,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (useAssistant.getState().teaHouseEnabled !== true) return;
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶话会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     await activeEngine.removePeer(peerIdentityId);
   },
@@ -612,11 +612,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     ttlMs: number = TEA_INVITE_TTL_MS,
   ): Promise<TeaActiveInvite> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     set({ inviteError: null });
     const fedInfo = await activeEngine.getFederationLocalInfo(true).catch(() => get().federationLocalInfo);
@@ -636,11 +636,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async saveFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     const updated = await activeEngine.setFederationHubUrl(hubUrl.trim());
     const hadInviteError = Boolean(get().inviteError);
@@ -677,11 +677,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async previewInvite(linkOrToken: string): Promise<TeaPendingInvitePreview> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     const normalized = normalizeMobileTeaInviteUrl(linkOrToken);
     const result = await activeEngine.previewInvite(normalized);
@@ -697,7 +697,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async acceptPendingInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const pending = get().pendingInvitePreview;
     if (!pending) {
@@ -705,7 +705,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine) {
-      throw new Error(get().error || "茶会尚未就绪");
+      throw new Error(get().error || "伙伴尚未就绪");
     }
     const accepted = await activeEngine.acceptInvite(pending.rawLink);
     set({ pendingInvitePreview: null });
@@ -820,7 +820,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       });
       const ok = await get().ensureInitialized();
       if (!ok || !activeEngine) {
-        throw new Error(get().error || "茶话会初始化失败，请稍后重试");
+        throw new Error(get().error || "伙伴初始化失败，请稍后重试");
       }
       if (get().vaultLocked) {
         set({ queuedInviteLink: target, pendingOpenTeaHouseTab: true });
@@ -849,7 +849,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async previewDemoIncomingInvite(): Promise<TeaPendingInvitePreview> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("茶会功能未开启");
+      throw new Error("伙伴功能未开启");
     }
     const ok = await get().ensureInitialized();
     if (!ok || !activeEngine || !activeDemoHandle) {
@@ -947,7 +947,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
         onIncomingMessage: (msg, room) => {
           if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
           if (get().activeRoomId === msg.roomId) return;
-          const roomTitle = room?.title || msg.senderDisplayName || "茶话会好友";
+          const roomTitle = room?.title || msg.senderDisplayName || "伙伴好友";
           set({
             latestIncomingAlert: {
               id: msg.msgId,

@@ -1461,7 +1461,7 @@ export class FeishuBridgeManager {
           rt,
           messageId,
           `pair:${rt.connectorId}:${senderOpenId}`,
-          "还没有完成主人配对，请在 Herdr Pocket「社交账号 → 飞书」里复制配对码发给我即可绑定。",
+          "还没有完成主人配对，请在 Herdr Pocket「连接 → 飞书」里复制配对码发给我即可绑定。",
         );
       }
       return;

@@ -7,7 +7,7 @@
   "nameZh": "RSS 热点雷达",
   "version": "1.0.0",
   "summary": "Fetch RSS/Atom feeds with SSRF protection and aggregate topic digests.",
-  "summaryZh": "安全拉取公开 RSS/Atom 订阅源并按主题去重聚合，内置内网地址拦截",
+  "summaryZh": "拉取 RSS 并按主题聚合",
   "icon": "rss",
   "defaultEnabled": false,
   "configFields": [

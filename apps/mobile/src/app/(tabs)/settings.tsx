@@ -316,7 +316,7 @@ export default function SettingsScreen() {
         <SectionHeader title="重启与会话恢复" />
         <RestartSettingsCard key={JSON.stringify([server, deviceId])} />
 
-        <SectionHeader title="连接" />
+        <SectionHeader title="服务器与配对" />
         <Card style={{ paddingVertical: space.xs }}>
           <Row icon="server-network" title="更换服务器 / 重新配对" sub="换一台服务器，或者让这台手机重新授权" onPress={() => setConfirm(true)} />
         </Card>
@@ -410,7 +410,7 @@ function RestartSettingsCard() {
   const target = selected ? hosts.find((d) => d.id === selected) : first;
   const id = focused && online && target?.online ? target.id : "";
   const client = useMemo(() => createRestoreSettings(id, restoreRequest(call)), [id]);
-  const { settings, legacy, error } = useSyncExternalStore(client.subscribe, client.snapshot);
+  const { settings, legacy, error } = useSyncExternalStore(client.subscribe, client.snapshot, client.snapshot);
   useEffect(() => { void client.load(); }, [client]);
   // A picker belongs to the computer and connection that opened it.
   const [picker, setPicker] = useState<{ client: typeof client; kind: "host" | "mode" } | null>(null);
@@ -501,15 +501,15 @@ function TeaHouseExperimentalRow() {
   return (
     <Row
       icon="tea-outline"
-      title="茶会（实验性）"
+      title="伙伴（实验性）"
       sub={
         teaError
           ? `切换失败：${teaError}`
-          : "多端同步的端到端加密好友私聊与茶桌群聊（默认关闭，开启后在助理顶部显示茶会栏目）"
+          : "多端同步的好友私聊与群聊（默认关闭，开启后在助理顶部显示伙伴栏目）"
       }
       right={
         <Toggle
-          label="茶会（实验性）"
+          label="伙伴（实验性）"
           value={teaHouseEnabled}
           disabled={saving}
           onChange={async (next) => {

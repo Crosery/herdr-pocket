@@ -4224,7 +4224,7 @@ export class Relay {
     auth: Device | "admin" | null,
   ): Promise<void> {
     if (!auth || auth === "admin" || auth.kind !== "viewer") {
-      sendError(res, 401, "unauthorized", "茶会接口仅允许已配对的客户端设备访问");
+      sendError(res, 401, "unauthorized", "伙伴接口仅允许已配对的客户端设备访问");
       return;
     }
     try {
@@ -4429,7 +4429,7 @@ export class Relay {
             this.ownerActivity.record({
               surface: "tea",
               kind: "im_message",
-              label: "茶话会请教",
+              label: "伙伴请教",
               deviceId: auth.id,
               deviceName: auth.name,
             });
@@ -4885,7 +4885,7 @@ export class Relay {
               this.ownerActivity.record({
                 surface: "tea",
                 kind: "im_message",
-                label: "茶话会消息",
+                label: "伙伴消息",
                 deviceId: auth.id,
                 deviceName: auth.name,
               });
@@ -5715,7 +5715,7 @@ export class Relay {
       askPeer: async (params): Promise<TeaConsultResult> => {
         const ownerId = resolveOwnerId(params.requesterIdentityId);
         if (!ownerId) {
-          throw new TeaHttpError(400, "tea_identity_required", "请先在茶会初始化身份并添加好友");
+          throw new TeaHttpError(400, "tea_identity_required", "请先在伙伴初始化身份并添加好友");
         }
         return this.executePeerConsult({
           requesterIdentityId: ownerId,
@@ -6867,11 +6867,11 @@ function renderTeaInviteLandingHtml(
   const bioLine =
     preview.creator.bio ||
     preview.creator.statusText ||
-    "确认后，你们和各自的助理都可以在茶话会里即时互通";
+    "确认后，你们和各自的助理都可以在伙伴空间即时互通";
   const isGroup = preview.kind === "group" && Boolean(preview.roomTitle);
   const titleHeading = isGroup
     ? `邀请你加入群聊「${escapeTeaHtml(preview.roomTitle!)}」`
-    : `${safeName} 邀请你加入茶话会`;
+    : `${safeName} 邀请你加入伙伴`;
   const bridgeLeft = isGroup ? escapeTeaHtml(preview.roomTitle!) : safeName;
   const specTagsHtml = specs.length
     ? `<div class="specs">${specs.map((s) => `<span class="spec">${escapeTeaHtml(s)}</span>`).join("")}</div>`
@@ -6882,7 +6882,7 @@ function renderTeaInviteLandingHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${safeName} 邀请你加入 Herdr Pocket 茶话会</title>
+  <title>${safeName} 邀请你加入 Herdr Pocket 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -7220,7 +7220,7 @@ function renderTeaInviteLandingHtml(
 <body>
   <div class="aura" aria-hidden="true"></div>
   <main class="card" data-testid="tea-invite-landing-card">
-    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 茶话会</div>
+    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 伙伴</div>
     <div class="orbit-stage">
       <div class="orbit-ring r2" aria-hidden="true"></div>
       <div class="orbit-ring r1" aria-hidden="true"></div>
@@ -7331,7 +7331,7 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>邀请链接已失效 · Herdr Pocket 茶话会</title>
+  <title>邀请链接已失效 · Herdr Pocket 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;

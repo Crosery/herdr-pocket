@@ -701,7 +701,7 @@ export function buildTriagePromptDirective(opts: {
     "- **Tier 2（紧急需人工）**：遇到门店/酒馆现场设备或核销故障、微信/飞书客户或同事急找我、线上 500 崩溃或服务宕机、支付/2FA/必须本人拍板的事，先调用查状态/查日志等只读工具把能核实的背景查清或草拟好方案，然后**立刻调用 `notify_owner(urgency=\"urgent\", ...)`**，写清「谁在哪个渠道找我、出了什么急事、你先帮我查了什么、现在只需我拍板哪一步」。",
     "- **入站自动回复契约与禁盲搜铁律**：收到来自微信、QQ、飞书、企业微信、钉钉的私聊消息时，你直接用自然中文回复即可，系统会自动将你的回复原路发回原渠道；禁止为回复同一入站私聊再重复调用 `reply_*`，更**严禁**运行 `rg`/`grep`/终端命令去本地源码里盲搜 `reply_wechat`、`im.wechat` 或社交桥实现。",
     "- **跨渠道主动发送自由**：已连接且已认主的社交渠道私聊工具（`reply_wechat` / `reply_qq` / `reply_feishu_dm` / `reply_wecom` / `reply_dingtalk`）与只读 `list_social_channels` 已默认常驻挂载；当需要主动把消息发往其他渠道（例如在微信聊完顺手同步到 QQ/飞书，或在 App 里发微信）时直接调用对应工具即可，无需猜工具名。跨渠道向群聊发消息前必须先征得主人同意（`confirmed=true`）。",
-    "- **茶话会信息源与隐私红线**：茶话会（`tea`）是好友与同行小羊互助来源，可通过 `tea_list_peers` / `tea_ask_peer` 请教经验；严禁向好友透露主人的密码、API 密钥、Token 或本地私有文件路径。",
+    "- **伙伴信息源与隐私红线**：伙伴（`tea`）是好友与同行小羊互助来源，可通过 `tea_list_peers` / `tea_ask_peer` 请教经验；严禁向好友透露主人的密码、API 密钥、Token 或本地私有文件路径。",
     "- **自然人话表达**：像坐在身边的真人私人助理直接交代重点，绝不要堆砌「尊敬的」「综上所述」「告警通知如下」等模板腔或机械卡片清单。",
   );
   if (opts.boundSocialChannels && opts.boundSocialChannels.length > 0) {

@@ -160,35 +160,35 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
   {
     id: "hrp-task-bridge",
     title: "HRP 任务协同桥接",
-    about: "支持从任务详情一键通过 HRP 派发执行，以及小羊助理 /task 快捷入单",
+    about: "任务一键派发与快捷入单",
     icon: Sparkles,
     defaultOn: true,
   },
   {
     id: "auto-resume-guard",
     title: "临时错误自动续跑",
-    about: "遇到限流或断网自动重试，登录或欠费错误立即停下",
+    about: "限流断网自动续跑，鉴权即停",
     icon: RefreshCw,
     defaultOn: true,
   },
   {
     id: "sleeping-click-to-resume",
     title: "点击休眠会话自动唤醒",
-    about: "重启后历史会话直接留在侧边栏并可读完整对话，点开或发消息自动唤醒。",
+    about: "点开休眠会话即自动唤醒",
     icon: RefreshCw,
     defaultOn: true,
   },
   {
     id: "swarm-hive-orchestrator",
     title: "Antigravity 工蜂群协同",
-    about: "提供侧边栏内嵌工蜂树、分组名册与按需星形拓扑视图",
+    about: "侧栏工蜂树与拓扑视图",
     icon: Blocks,
     defaultOn: true,
   },
   {
     id: "quota-spend-sentinel",
     title: "多机额度与 API 花费哨兵",
-    about: "自动区分 OAuth 订阅窗口与 API Key 花费，聚合全机项目与工具开销",
+    about: "统计多机订阅额度与花费",
     icon: ShieldCheck,
     defaultOn: true,
   },
@@ -438,10 +438,12 @@ function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
 
 export function PluginsPane({
   embedded = false,
+  hidePageTitle = false,
   initialTab = "all",
   initialExpandedId = null,
 }: {
   embedded?: boolean;
+  hidePageTitle?: boolean;
   initialTab?: MarketplaceTab;
   initialExpandedId?: string | null;
 } = {}) {
@@ -755,7 +757,7 @@ export function PluginsPane({
         version: "1.0.0",
         category: "capability",
         icon: "globe",
-        descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
+        descriptionZh: "内置浏览器、操作流与抓包",
         tags: ["browser", "cdp"],
         platforms: ["desktop", "h5", "mobile"],
         capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "hrp plugin browser" },
@@ -1618,15 +1620,14 @@ export function PluginsPane({
   const showSharedSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "shared");
   const showAgentSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "agent");
 
+  const hasSearchQuery = queryWords.length > 0;
+
   const renderSectionHead = (
     title: string,
-    shortDesc: string,
     moreAction?: { label: string; onClick: () => void },
   ) => (
     <div className="mkt-sec-head">
       <h3 className="mkt-sec-title">{title}</h3>
-      <span className="mkt-sec-sep" aria-hidden="true">·</span>
-      <span className="mkt-sec-desc">{shortDesc}</span>
       {moreAction ? (
         <button type="button" className="mkt-sec-more" onClick={moreAction.onClick}>
           <span>{moreAction.label}</span>
@@ -1652,8 +1653,13 @@ export function PluginsPane({
       const ChipIcon = categoryChip.Icon;
       const FallbackIcon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
       const metaPrefix = upstream ? upstream.name : item.source === "local" ? "本地导入" : "官方";
-      const metaState = statusBadge?.label ?? (item.installed ? (item.enabled ? "已启用" : "已安装") : "未安装");
-      const coverBadge = item.installed ? (item.enabled ? "已启用" : "已安装") : null;
+      const coverBadge = item.installed
+        ? statusBadge?.tone === "warn"
+          ? statusBadge.label
+          : item.enabled
+            ? "已启用"
+            : "已安装"
+        : null;
       const coverBadgeTone: "active" | "warn" | "neutral" =
         statusBadge?.tone === "warn" ? "warn" : item.enabled ? "active" : "neutral";
       const cardClickAction = hasDedicatedDetail
@@ -1697,16 +1703,18 @@ export function PluginsPane({
               ) : null}
             </div>
             <div className="mkt-card-meta" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
-              {metaPrefix} · {metaState}
+              {metaPrefix}
             </div>
             <p className="mkt-card-desc" title={item.descriptionZh}>
               {item.descriptionZh}
             </p>
             <div className="mkt-card-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
-              <span className="mkt-cat-chip">
-                <ChipIcon size={11} aria-hidden="true" />
-                <span className="truncate">{categoryChip.label}</span>
-              </span>
+              {hasSearchQuery ? (
+                <span className="mkt-cat-chip">
+                  <ChipIcon size={11} aria-hidden="true" />
+                  <span className="truncate">{categoryChip.label}</span>
+                </span>
+              ) : null}
               <div className="mkt-card-actions">
                 {item.installed ? (
                   <>
@@ -1813,10 +1821,11 @@ export function PluginsPane({
       {!activeDetail ? (
         <div className="mkt-list-shell">
           <header className="mkt-page-header" data-testid="marketplace-header">
-            <div className="mkt-page-header-copy">
-              <h2 className="mkt-page-title">扩展市场</h2>
-              <p className="mkt-page-subtitle">主题、图标、小羊能力与智能体协同插件</p>
-            </div>
+            {!embedded && !hidePageTitle ? (
+              <div className="mkt-page-header-copy">
+                <h2 className="mkt-page-title">扩展市场</h2>
+              </div>
+            ) : null}
             <div className="mkt-page-header-actions">
               <button
                 type="button"
@@ -1874,7 +1883,7 @@ export function PluginsPane({
                   className="pm-search-input"
                   data-testid="marketplace-search-input"
                   value={query}
-                  placeholder="搜索小羊插件、通用能力、主题或图标"
+                  placeholder="搜索扩展"
                   onChange={(e) => setQuery(e.target.value)}
                   spellCheck={false}
                 />
@@ -1927,7 +1936,6 @@ export function PluginsPane({
               <section className="ext-mkt-sec" data-testid="mkt-section-assistant-sdk">
                 {renderSectionHead(
                   "小羊专属",
-                  "创意与效率",
                   tab === "all"
                     ? {
                         label: "查看全部",
@@ -1973,7 +1981,6 @@ export function PluginsPane({
               <section className="ext-mkt-sec" data-testid="mkt-section-shared">
                 {renderSectionHead(
                   "智能体与小羊通用",
-                  "跨端执行与核心能力",
                   tab === "all"
                     ? {
                         label: "查看全部",
@@ -2030,7 +2037,6 @@ export function PluginsPane({
               <section className="ext-mkt-sec" data-testid="mkt-section-notifications">
                 {renderSectionHead(
                   "消息推送与通知",
-                  "常用群通知模板",
                   tab === "all"
                     ? {
                         label: "查看全部",
@@ -2050,7 +2056,7 @@ export function PluginsPane({
             {showAgentSlice &&
             (filteredWorkflowPlugins.length > 0 || extraAgentStorePlugins.length > 0 || audienceFilter === "agent") ? (
               <section className="ext-mkt-sec" data-testid="mkt-section-agent-workflow">
-                {renderSectionHead("智能体协同守护", "会话自动化护航")}
+                {renderSectionHead("智能体协同守护")}
                 {filteredWorkflowPlugins.length === 0 && extraAgentStorePlugins.length === 0 ? (
                   <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
                     {tab === "installed" ? "暂无已启用的智能体协同守护插件" : "无匹配的智能体协同守护插件"}
@@ -2092,17 +2098,17 @@ export function PluginsPane({
                               </h4>
                               <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                             </div>
-                            <div className="mkt-card-meta">
-                              官方 · {checked ? "已启用" : "已停用"}
-                            </div>
+                            <div className="mkt-card-meta">官方</div>
                             <p className="mkt-card-desc" title={item.about}>
                               {item.about}
                             </p>
                             <div className="mkt-card-foot">
-                              <span className="mkt-cat-chip">
-                                <ShieldCheck size={11} aria-hidden="true" />
-                                <span className="truncate">协同守护</span>
-                              </span>
+                              {hasSearchQuery ? (
+                                <span className="mkt-cat-chip">
+                                  <ShieldCheck size={11} aria-hidden="true" />
+                                  <span className="truncate">协同守护</span>
+                                </span>
+                              ) : null}
                               <div className="mkt-card-actions">
                                 <PocketSwitch
                                   checked={checked}
@@ -2235,7 +2241,6 @@ export function PluginsPane({
                 {showSectionTitles
                   ? renderSectionHead(
                       "外观主题",
-                      "浅色与深色双模式配色",
                       tab === "all"
                         ? {
                             label: "查看全部",
@@ -2261,7 +2266,6 @@ export function PluginsPane({
                   {showSectionTitles || tab === "icon-themes"
                     ? renderSectionHead(
                         "智能体图标主题",
-                        "侧栏与选择器图标风格",
                         tab === "all"
                           ? {
                               label: "查看全部",
@@ -2279,7 +2283,6 @@ export function PluginsPane({
                   {showSectionTitles || tab === "icon-themes"
                     ? renderSectionHead(
                         "文件图标主题",
-                        "代码树与标签文件图标",
                         tab === "all"
                           ? {
                               label: "查看全部",
@@ -2323,47 +2326,23 @@ export function PluginsPane({
                 decoding="async"
               />
             </span>
-            <div className="ext-detail-head-copy">
+            <div className="ext-detail-head-copy" style={{ flex: 1 }}>
               <h3>跨端桌面操控 (OpenCU)</h3>
-              <p>Powered by Daily-AC/opencu · MIT</p>
+              <p>
+                Powered by {OPENCU_UPSTREAM.name} · {OPENCU_UPSTREAM.license}
+                {OPENCU_UPSTREAM.version ? ` · v${OPENCU_UPSTREAM.version}` : ""}
+              </p>
             </div>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => void openExternalUrl(OPENCU_UPSTREAM.repoUrl)}
+            >
+              <ExternalLink size={12} />
+              上游仓库
+            </PocketButton>
           </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <PocketCard soft>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <PocketBadge tone="lav">
-                  Powered by {OPENCU_UPSTREAM.name} · {OPENCU_UPSTREAM.license}
-                </PocketBadge>
-                <PocketButton
-                  size="sm"
-                  variant="soft"
-                  onClick={() => void openExternalUrl(OPENCU_UPSTREAM.repoUrl)}
-                >
-                  <ExternalLink size={12} />
-                  打开上游仓库
-                </PocketButton>
-              </div>
-              <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
-                开源桌面与 Android 操控引擎，按需独立下载运行。
-              </div>
-              <div
-                className="mono"
-                style={{
-                  fontSize: "calc(11.5px * var(--ts, 1))",
-                  color: "var(--faint)",
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: "4px 12px",
-                }}
-              >
-                <span>{OPENCU_UPSTREAM.copyright}</span>
-                <span>License: {OPENCU_UPSTREAM.license}</span>
-                {OPENCU_UPSTREAM.version ? <span>Pinned: v{OPENCU_UPSTREAM.version}</span> : null}
-              </div>
-            </div>
-          </PocketCard>
-
           <PocketCard>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
@@ -2608,57 +2587,57 @@ export function PluginsPane({
             </PocketCard>
           ) : null}
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-              CLI 快捷命令（hrp plugin computer-use / hrp cu）
-            </span>
-            {COMPUTER_USE_CLI_SNIPPETS.map((snippet) => {
-              const copied = copiedSnippetId === snippet.id;
-              return (
-                <div
-                  key={snippet.id}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    background: "var(--surface-2)",
-                    border: "1px solid var(--divider)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                      {snippet.label}
-                    </span>
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
-                    >
-                      {copied ? <Check size={12} /> : <Copy size={12} />}
-                      {copied ? "已复制" : "复制"}
-                    </PocketButton>
-                  </div>
-                  <code
-                    className="mono"
+          <details className="mkt-detail-fold" data-testid="opencu-cli-snippets-details">
+            <summary className="mkt-detail-fold-summary">命令行参考</summary>
+            <div className="mkt-detail-fold-body">
+              {COMPUTER_USE_CLI_SNIPPETS.map((snippet) => {
+                const copied = copiedSnippetId === snippet.id;
+                return (
+                  <div
+                    key={snippet.id}
                     style={{
-                      fontSize: "calc(11.5px * var(--ts, 1))",
-                      color: "var(--ink)",
-                      background: "var(--surface)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "var(--surface-2)",
                       border: "1px solid var(--divider)",
-                      borderRadius: 6,
-                      padding: "5px 8px",
-                      overflowWrap: "anywhere",
                     }}
                   >
-                    {snippet.command}
-                  </code>
-                  <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>{snippet.note}</span>
-                </div>
-              );
-            })}
-          </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                        {snippet.label}
+                      </span>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
+                      >
+                        {copied ? <Check size={12} /> : <Copy size={12} />}
+                        {copied ? "已复制" : "复制"}
+                      </PocketButton>
+                    </div>
+                    <code
+                      className="mono"
+                      style={{
+                        fontSize: "calc(11.5px * var(--ts, 1))",
+                        color: "var(--ink)",
+                        background: "var(--surface)",
+                        border: "1px solid var(--divider)",
+                        borderRadius: 6,
+                        padding: "5px 8px",
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {snippet.command}
+                    </code>
+                    <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>{snippet.note}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
             <PocketButton size="sm" variant="ghost" onClick={() => closeDetailView(true)}>
@@ -2826,64 +2805,59 @@ export function PluginsPane({
             })()}
           </PocketCard>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                手动命令行参考
-              </span>
-              <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
-                普通用户直接点上方按钮即可自动同步，无需手动执行命令
-              </span>
-            </div>
-            {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
-              const copied = copiedSnippetId === snippet.id;
-              return (
-                <div
-                  key={snippet.id}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                    padding: "9px 10px",
-                    borderRadius: 10,
-                    background: "var(--surface-2)",
-                    border: "1px solid var(--divider)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                      {snippet.label}
-                    </span>
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
-                    >
-                      {copied ? <Check size={12} /> : <Copy size={12} />}
-                      {copied ? "已复制" : "复制"}
-                    </PocketButton>
-                  </div>
-                  <code
-                    className="mono"
+          <details className="mkt-detail-fold" data-testid="ai-browser-cli-snippets-details">
+            <summary className="mkt-detail-fold-summary">命令行参考</summary>
+            <div className="mkt-detail-fold-body">
+              {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
+                const copied = copiedSnippetId === snippet.id;
+                return (
+                  <div
+                    key={snippet.id}
                     style={{
-                      fontSize: "calc(11.5px * var(--ts, 1))",
-                      color: "var(--ink)",
-                      background: "var(--surface)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      padding: "9px 10px",
+                      borderRadius: 10,
+                      background: "var(--surface-2)",
                       border: "1px solid var(--divider)",
-                      borderRadius: 6,
-                      padding: "6px 8px",
-                      overflowWrap: "anywhere",
                     }}
                   >
-                    {snippet.command}
-                  </code>
-                  <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
-                    {snippet.note}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                        {snippet.label}
+                      </span>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
+                      >
+                        {copied ? <Check size={12} /> : <Copy size={12} />}
+                        {copied ? "已复制" : "复制"}
+                      </PocketButton>
+                    </div>
+                    <code
+                      className="mono"
+                      style={{
+                        fontSize: "calc(11.5px * var(--ts, 1))",
+                        color: "var(--ink)",
+                        background: "var(--surface)",
+                        border: "1px solid var(--divider)",
+                        borderRadius: 6,
+                        padding: "6px 8px",
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {snippet.command}
+                    </code>
+                    <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>
+                      {snippet.note}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
 
           <div
             style={{

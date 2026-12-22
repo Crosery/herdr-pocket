@@ -7,7 +7,7 @@
   "nameZh": "矢量图表绘制",
   "version": "1.0.0",
   "summary": "Render crisp flowchart, sequence, bar chart, and comparison SVG graphics.",
-  "summaryZh": "一键绘制流程图、时序图、柱状图与方案对比矢量图，直接内联展示",
+  "summaryZh": "绘制流程图、时序图与图表",
   "icon": "git-fork",
   "defaultEnabled": false,
   "configFields": [
