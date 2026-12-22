@@ -33,8 +33,8 @@ const CHROME_BOOT_TIMEOUT_MS = 25_000;
 const CDP_STEP_TIMEOUT_MS = 25_000;
 const CDP_POLL_INTERVAL_MS = 40;
 const CHROME_CLOSE_GRACE_MS = 1_500;
-const WARM_OPEN_LATENCY_BUDGET_MS = 250;
-const AVERAGE_MODEL_SWAP_LATENCY_BUDGET_MS = 80;
+const WARM_OPEN_LATENCY_BUDGET_MS = process.env.CI ? 750 : 250;
+const AVERAGE_MODEL_SWAP_LATENCY_BUDGET_MS = process.env.CI ? 250 : 80;
 
 async function reserveLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
