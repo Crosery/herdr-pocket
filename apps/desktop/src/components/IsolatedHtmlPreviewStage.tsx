@@ -36,6 +36,25 @@ export {
   normalizeBrowserSurfaceId,
 };
 
+export interface IsolatedHtmlBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Minimum visible stage edge (CSS px) before attaching or syncing a native child WebView surface. */
+export const ISOLATED_HTML_MIN_STAGE_PX = 64;
+
+/** Strict rounded-rect equality check preventing redundant `browserSetBounds` IPC calls. */
+export function areIsolatedHtmlBoundsEqual(
+  a: IsolatedHtmlBounds | null,
+  b: IsolatedHtmlBounds | null,
+): boolean {
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
 /** Pure visibility predicate ensuring native child WebViews NEVER occlude modals, popovers, background tabs, or hidden windows. */
 export function resolveIsolatedHtmlVisibility(opts: {
   active: boolean;
@@ -66,10 +85,10 @@ export interface IsolatedHtmlPreviewStageProps {
 }
 
 /**
- * In-place process-isolated native child WebView stage for heavy HTML files (> 2 MiB).
+ * In-place process-isolated native child WebView stage for HTML previews on Desktop.
  * Mounts directly inside the FileViewer preview pane with zero blocking card, zero extra clicks,
  * zero duplicate browser tabs, zero Chrome cookie sync, strict overlay/tab visibility hiding,
- * and deterministic single-close destruction on unmount.
+ * rounded-bounds IPC deduplication, and deterministic single-close destruction on unmount.
  */
 export function IsolatedHtmlPreviewStage({
   surfaceId,
@@ -86,6 +105,7 @@ export function IsolatedHtmlPreviewStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<"idle" | "opening" | "open" | "closed">("idle");
   const closedOnceRef = useRef(false);
+  const lastSentBoundsRef = useRef<IsolatedHtmlBounds | null>(null);
   const latestUrlRef = useRef(url);
   latestUrlRef.current = url;
   const openedUrlRef = useRef<string | null>(null);
@@ -93,16 +113,18 @@ export function IsolatedHtmlPreviewStage({
   const shouldShow = resolveIsolatedHtmlVisibility({ active, hidden, overlaysOpen });
   const shouldShowRef = useRef(shouldShow);
   shouldShowRef.current = shouldShow;
+  const prevShouldShowRef = useRef(shouldShow);
   const syncBoundsRef = useRef<(() => void) | null>(null);
   const [mountError, setMountError] = useState<string | null>(null);
 
-  // Mount / resize native child WKWebView strictly within the stage container bounds.
+  // Mount / resize native child WebView strictly within the stage container bounds.
   // Decoupled from `url` so URL updates during in-flight `browserOpen` navigate instead of self-closing.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     phaseRef.current = "idle";
     closedOnceRef.current = false;
+    lastSentBoundsRef.current = null;
     openedUrlRef.current = null;
     setMountError(null);
     let rafId = 0;
@@ -110,11 +132,12 @@ export function IsolatedHtmlPreviewStage({
     const closeSurfaceOnce = () => {
       if (closedOnceRef.current) return;
       closedOnceRef.current = true;
+      lastSentBoundsRef.current = null;
       void nativeAdapter.browserSetVisible(effectiveSurfaceId, false);
       void nativeAdapter.browserClose(effectiveSurfaceId);
     };
 
-    const computeBounds = () => {
+    const computeBounds = (): IsolatedHtmlBounds => {
       const r = el.getBoundingClientRect();
       return {
         x: Math.round(r.left),
@@ -124,16 +147,28 @@ export function IsolatedHtmlPreviewStage({
       };
     };
 
+    const sendBoundsIfChanged = (bounds: IsolatedHtmlBounds) => {
+      if (bounds.width < ISOLATED_HTML_MIN_STAGE_PX || bounds.height < ISOLATED_HTML_MIN_STAGE_PX) {
+        return;
+      }
+      if (areIsolatedHtmlBoundsEqual(lastSentBoundsRef.current, bounds)) {
+        return;
+      }
+      lastSentBoundsRef.current = bounds;
+      void nativeAdapter.browserSetBounds(effectiveSurfaceId, bounds);
+    };
+
     const syncBoundsAndOpen = () => {
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
         if (phaseRef.current === "closed") return;
         const bounds = computeBounds();
-        if (bounds.width < 64 || bounds.height < 64) return;
+        if (bounds.width < ISOLATED_HTML_MIN_STAGE_PX || bounds.height < ISOLATED_HTML_MIN_STAGE_PX) return;
         if (phaseRef.current === "idle") {
           // Strictly gate initial mount on `shouldShow` so overlays/modals or inactive tabs are never occluded.
           if (!shouldShowRef.current) return;
           phaseRef.current = "opening";
+          lastSentBoundsRef.current = null;
           const openUrl = latestUrlRef.current;
           void nativeAdapter
             .browserOpen(effectiveSurfaceId, openUrl, bounds)
@@ -145,9 +180,7 @@ export function IsolatedHtmlPreviewStage({
               phaseRef.current = "open";
               openedUrlRef.current = openUrl;
               const liveBounds = computeBounds();
-              if (liveBounds.width >= 64 && liveBounds.height >= 64) {
-                void nativeAdapter.browserSetBounds(effectiveSurfaceId, liveBounds);
-              }
+              sendBoundsIfChanged(liveBounds);
               void nativeAdapter.browserSetVisible(effectiveSurfaceId, shouldShowRef.current);
               // Apply any URL update that arrived while `browserOpen` was in flight.
               if (latestUrlRef.current !== openUrl) {
@@ -158,6 +191,7 @@ export function IsolatedHtmlPreviewStage({
             .catch((err: unknown) => {
               if (phaseRef.current === "closed") return;
               phaseRef.current = "idle";
+              lastSentBoundsRef.current = null;
               const msg = err instanceof Error ? err.message : String(err);
               logger.warn("files", "htmlPreview.isolated.open.failed", {
                 surfaceId: effectiveSurfaceId,
@@ -168,7 +202,7 @@ export function IsolatedHtmlPreviewStage({
           return;
         }
         if (phaseRef.current === "open") {
-          void nativeAdapter.browserSetBounds(effectiveSurfaceId, bounds);
+          sendBoundsIfChanged(bounds);
         }
       });
     };
@@ -181,6 +215,7 @@ export function IsolatedHtmlPreviewStage({
     return () => {
       const prevPhase = phaseRef.current;
       phaseRef.current = "closed";
+      lastSentBoundsRef.current = null;
       syncBoundsRef.current = null;
       ro?.disconnect();
       window.removeEventListener("resize", syncBoundsAndOpen);
@@ -201,11 +236,22 @@ export function IsolatedHtmlPreviewStage({
     }
   }, [effectiveSurfaceId, nativeAdapter, url]);
 
-  // Immediately hide child WKWebView when tab deactivates, window hides, or any modal/menu/drawer opens,
-  // and mount on demand the moment `shouldShow` transitions to `true`.
+  // Immediately hide child WebView when tab deactivates, window hides, or any modal/menu/drawer opens,
+  // reset bounds cache cleanly across hide->show, and mount on demand the moment `shouldShow` transitions to `true`.
   useEffect(() => {
+    const prevShow = prevShouldShowRef.current;
+    prevShouldShowRef.current = shouldShow;
     if (phaseRef.current === "open") {
-      void nativeAdapter.browserSetVisible(effectiveSurfaceId, shouldShow);
+      if (!shouldShow) {
+        lastSentBoundsRef.current = null;
+        void nativeAdapter.browserSetVisible(effectiveSurfaceId, false);
+      } else {
+        void nativeAdapter.browserSetVisible(effectiveSurfaceId, true);
+        if (!prevShow) {
+          lastSentBoundsRef.current = null;
+          syncBoundsRef.current?.();
+        }
+      }
     } else if (phaseRef.current === "idle" && shouldShow) {
       syncBoundsRef.current?.();
     }

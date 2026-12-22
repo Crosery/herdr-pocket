@@ -95,8 +95,22 @@ import {
   type PaneFindEventDetail,
   type PaneFindOptions,
 } from "../lib/paneFind";
-import { DIRECT_PREVIEW_TIMEOUT_MS, isWebHtmlPreview, resolveHtmlPreview,
-  resolveInlineHtmlPreviewDecision, waitForDirectTicket, type HtmlPreview } from "../lib/htmlPreview";
+import {
+  analyzeHtmlPreviewComplexity,
+  DIRECT_PREVIEW_TIMEOUT_MS,
+  isWebHtmlPreview,
+  resolveHtmlPreview,
+  resolveInlineHtmlPreviewDecision,
+  shouldUseIsolatedNativeHtmlPreview,
+  waitForDirectTicket,
+  type HtmlPreview,
+  type HtmlPreviewComplexityAnalysis,
+} from "../lib/htmlPreview";
+
+/** Bound per-viewer in-memory HTML capability URL cache to stay well under Rust's 32-slot LRU registry. */
+const MEM_HTML_PREVIEW_URL_CACHE_MAX = 16;
+/** Delay before revoking a temporary Blob URL opened in a new browser tab so the target tab finishes loading. */
+const WEB_HTML_NEWTAB_BLOB_REVOKE_MS = 60_000;
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
   FILE_FULL_LOAD_MAX_BYTES,
@@ -2820,7 +2834,9 @@ export function FileViewer({
   fetchedBytesRef.current = fetchedBytes;
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
   const [progressiveImageSrc, setProgressiveImageSrc] = useState<string | null>(null);
-  const [htmlResult, setHtmlResult] = useState<(HtmlPreview & { capHtmlResolvedFor: string }) | null>(null);
+  const [htmlResult, setHtmlResult] = useState<
+    (HtmlPreview & { capHtmlResolvedFor: string; complexity?: HtmlPreviewComplexityAnalysis }) | null
+  >(null);
   const [forceInlineHtmlKey, setForceInlineHtmlKey] = useState<string | null>(null);
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
   const [p2pStreamUrl, setP2pStreamUrl] = useState<string | null>(null);
@@ -3078,6 +3094,7 @@ export function FileViewer({
     let alive = true;
     let blob: string | undefined;
     let bundledBytes: number | null = null;
+    let bundledComplexity: HtmlPreviewComplexityAnalysis | undefined;
     void resolveHtmlPreview({
       local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
       direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
@@ -3096,6 +3113,7 @@ export function FileViewer({
         if (!alive) return null;
         bundledBytes = utf8ByteLength(html);
         if (native.available()) return native.registerMemHtmlPreview(title, html);
+        bundledComplexity = analyzeHtmlPreviewComplexity(html, bundledBytes);
         blob = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
         return blob;
       },
@@ -3106,6 +3124,7 @@ export function FileViewer({
         setHtmlResult({
           ...result,
           ...(inferredBytes !== undefined ? { size: inferredBytes } : {}),
+          ...(bundledComplexity ? { complexity: bundledComplexity } : {}),
           capHtmlResolvedFor: htmlKey,
         });
       }
@@ -3168,6 +3187,93 @@ export function FileViewer({
   });
   const [preview, setPreview] = useState(() => defaultPreview);
   const deferSource = isHtml && preview;
+  const memUpgradeSourceHtml =
+    isHtml &&
+    preview &&
+    native.browserSupported() &&
+    (!activeHtmlUrl || /^blob:/i.test(activeHtmlUrl))
+      ? resolvedHtmlSrcDoc ??
+        resolveHtmlSrcDoc({ bundledHtml: activeHtml?.srcDoc ?? null, text, textComplete })
+      : null;
+  const memHtmlUpgradeSig = memUpgradeSourceHtml
+    ? `${htmlKey ?? tab.path}\0${memUpgradeSourceHtml.length}\0${memUpgradeSourceHtml.slice(0, 64)}\0${memUpgradeSourceHtml.slice(-64)}`
+    : null;
+  const memHtmlUrlCacheRef = useRef<Map<string, string | null>>(new Map());
+  const [memIsolatedHtmlState, setMemIsolatedHtmlState] = useState<{
+    sig: string;
+    url: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!memHtmlUpgradeSig || !memUpgradeSourceHtml || !native.browserSupported()) {
+      return;
+    }
+    const cached = memHtmlUrlCacheRef.current.get(memHtmlUpgradeSig);
+    if (cached !== undefined) {
+      setMemIsolatedHtmlState((prev) =>
+        prev?.sig === memHtmlUpgradeSig && prev.url === cached
+          ? prev
+          : { sig: memHtmlUpgradeSig, url: cached },
+      );
+      return;
+    }
+    let alive = true;
+    void native
+      .issueMemHtmlPreviewUrl(memUpgradeSourceHtml, tab.title || tab.path)
+      .then((url) => {
+        if (!alive) return;
+        const normalized = url && !/^blob:/i.test(url) ? url : null;
+        if (memHtmlUrlCacheRef.current.size >= MEM_HTML_PREVIEW_URL_CACHE_MAX) {
+          memHtmlUrlCacheRef.current.clear();
+        }
+        memHtmlUrlCacheRef.current.set(memHtmlUpgradeSig, normalized);
+        setMemIsolatedHtmlState({ sig: memHtmlUpgradeSig, url: normalized });
+      })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        logger.warn("files", "htmlPreview.memUpgrade.failed", {
+          path: tab.path,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        setMemIsolatedHtmlState({ sig: memHtmlUpgradeSig, url: null });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [memHtmlUpgradeSig, memUpgradeSourceHtml, tab.path, tab.title]);
+
+  const effectiveIsolatedHtmlUrl =
+    activeHtmlUrl && !/^blob:/i.test(activeHtmlUrl)
+      ? activeHtmlUrl
+      : memHtmlUpgradeSig && memIsolatedHtmlState?.sig === memHtmlUpgradeSig
+        ? memIsolatedHtmlState.url
+        : null;
+  const pendingMemHtmlUpgrade = Boolean(
+    memHtmlUpgradeSig &&
+      !effectiveIsolatedHtmlUrl &&
+      memIsolatedHtmlState?.sig !== memHtmlUpgradeSig,
+  );
+  const htmlComplexity = useMemo(() => {
+    if (!isHtml || !preview) return null;
+    if (activeHtml?.complexity) return activeHtml.complexity;
+    return analyzeHtmlPreviewComplexity(
+      resolvedHtmlSrcDoc ?? activeHtml?.srcDoc ?? (textComplete ? text : null),
+      effectiveHtmlByteSize,
+    );
+  }, [activeHtml?.complexity, activeHtml?.srcDoc, effectiveHtmlByteSize, isHtml, preview, resolvedHtmlSrcDoc, text, textComplete]);
+  const handleOpenWebHtmlNewTab = useCallback(() => {
+    if (activeHtmlUrl) {
+      window.open(activeHtmlUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (resolvedHtmlSrcDoc) {
+      const blobUrl = URL.createObjectURL(
+        new Blob([resolvedHtmlSrcDoc], { type: "text/html;charset=utf-8" }),
+      );
+      window.open(blobUrl, "_blank", "noopener,noreferrer");
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), WEB_HTML_NEWTAB_BLOB_REVOKE_MS);
+    }
+  }, [activeHtmlUrl, resolvedHtmlSrcDoc]);
   const headStateCbRef = useRef(onHeadState);
   headStateCbRef.current = onHeadState;
 
@@ -4179,17 +4285,19 @@ export function FileViewer({
   );
 
   const shownText = preview && prettyJson !== null ? prettyJson : text;
-  const computeSourceView = shouldComputeSourceView({
-    preview,
-    isHtml,
-    isMd,
-    isSvg,
-    isTextTable,
-    isRichDocPreview,
-  });
+  const computeSourceView =
+    !deferSource &&
+    shouldComputeSourceView({
+      preview,
+      isHtml,
+      isMd,
+      isSvg,
+      isTextTable,
+      isRichDocPreview,
+    });
   const codeLines = useMemo(
-    () => (computeSourceView && shownText ? shownText.split(/\r?\n/) : []),
-    [computeSourceView, shownText],
+    () => (!deferSource && computeSourceView && shownText ? shownText.split(/\r?\n/) : []),
+    [computeSourceView, deferSource, shownText],
   );
   const codeLang = useMemo(
     () => detectCodeLanguage(data?.language, tab.path || tab.title),
@@ -4203,10 +4311,10 @@ export function FileViewer({
   const renderRichCodeLines = useRichCodeLines && (hlStart !== undefined || codeLang !== "plain");
   const tokenizedCodeLines = useMemo(
     () =>
-      computeSourceView && renderRichCodeLines && codeLines.length > 0
+      !deferSource && computeSourceView && renderRichCodeLines && codeLines.length > 0
         ? tokenizeCodeLines(codeLines, codeLang)
         : [],
-    [codeLang, codeLines, computeSourceView, renderRichCodeLines],
+    [codeLang, codeLines, computeSourceView, deferSource, renderRichCodeLines],
   );
 
   const handleDownloadRemote = () => {
@@ -5299,25 +5407,35 @@ export function FileViewer({
             if (!activeHtml) {
               return <div className="faint" style={{ padding: 16 }}>读取中…</div>;
             }
+            const useIsolatedNative = shouldUseIsolatedNativeHtmlPreview({
+              browserSupported: native.browserSupported(),
+              previewUrl: effectiveIsolatedHtmlUrl,
+              htmlDecision,
+              forceInline: Boolean(htmlKey && forceInlineHtmlKey === htmlKey),
+              complexity: htmlComplexity,
+            });
+            if (useIsolatedNative && effectiveIsolatedHtmlUrl) {
+              return (
+                <IsolatedHtmlPreviewStage
+                  surfaceId={formatIsolatedHtmlSurfaceId(
+                    isolatedPreviewInstanceId,
+                    tab.deviceId ?? "local",
+                    tab.absPath ?? tab.path,
+                  )}
+                  url={`${effectiveIsolatedHtmlUrl}${effectiveIsolatedHtmlUrl.includes("#") ? "" : `#r${saveRev}`}`}
+                  title={tab.title || tab.path}
+                  byteSize={htmlDecision.byteSize}
+                  active={active}
+                  hidden={windowHidden}
+                  onViewSource={() => requestPreviewMode(false)}
+                  onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
+                />
+              );
+            }
+            if (pendingMemHtmlUpgrade) {
+              return <div className="faint" style={{ padding: 16 }}>正在准备独立进程预览…</div>;
+            }
             if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
-              if (activeHtmlUrl && !/^blob:/i.test(activeHtmlUrl) && native.browserSupported()) {
-                return (
-                  <IsolatedHtmlPreviewStage
-                    surfaceId={formatIsolatedHtmlSurfaceId(
-                      isolatedPreviewInstanceId,
-                      tab.deviceId ?? "local",
-                      tab.absPath ?? tab.path,
-                    )}
-                    url={`${activeHtmlUrl}${activeHtmlUrl.includes("#") ? "" : `#r${saveRev}`}`}
-                    title={tab.title || tab.path}
-                    byteSize={htmlDecision.byteSize}
-                    active={active}
-                    hidden={windowHidden}
-                    onViewSource={() => requestPreviewMode(false)}
-                    onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
-                  />
-                );
-              }
               const canOpenIsolated = Boolean(canRevealLocal || (activeHtmlUrl && native.browserSupported()));
               return (
                 <div className="viewer-html-safe-guard" data-testid="html-heavy-safe-preview-card">
@@ -5396,8 +5514,25 @@ export function FileViewer({
                 </div>
               );
             }
+            const showWebHeavyHint = Boolean(!native.browserSupported() && htmlComplexity?.isHeavy);
+            const webHeavyHintBar = showWebHeavyHint ? (
+              <div className="viewer-html-web-hint" data-testid="html-web-heavy-hint">
+                <span className="viewer-html-web-hint-text">
+                  复杂页面已启用隔离渲染，如觉卡顿可在新标签页打开
+                </span>
+                <button
+                  type="button"
+                  className="file-head-btn"
+                  data-testid="html-web-open-new-tab-btn"
+                  onClick={handleOpenWebHtmlNewTab}
+                >
+                  <ExternalLink size={12} aria-hidden="true" />
+                  <span>新标签页打开</span>
+                </button>
+              </div>
+            ) : null;
             if (activeHtmlUrl) {
-              return (
+              const frame = (
                 <iframe
                   key={`${activeHtmlUrl}#r${saveRev}`}
                   sandbox={activeHtmlUrl.startsWith("blob:") ? "allow-scripts" : "allow-scripts allow-same-origin"}
@@ -5407,9 +5542,15 @@ export function FileViewer({
                   onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
                 />
               );
+              return webHeavyHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {webHeavyHintBar}
+                  {frame}
+                </div>
+              ) : frame;
             }
             if (resolvedHtmlSrcDoc) {
-              return (
+              const frame = (
                 <iframe
                   sandbox="allow-scripts"
                   srcDoc={resolvedHtmlSrcDoc}
@@ -5417,6 +5558,12 @@ export function FileViewer({
                   title={tab.title}
                 />
               );
+              return webHeavyHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {webHeavyHintBar}
+                  {frame}
+                </div>
+              ) : frame;
             }
             return (
               <div className="faint" style={{ padding: 16 }}>

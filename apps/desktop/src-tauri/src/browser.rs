@@ -271,6 +271,48 @@ fn remove_panel_state(id: &str) {
     guard.remove(id);
 }
 
+fn clamp_rect_logical(rect: Rect) -> Rect {
+    let (pos, size) = clamp(rect);
+    Rect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+/// Clears the cached logical bounds for `id` so the next `apply_panel_bounds_atomic`
+/// (e.g. after hide/show, reopen, or DevTools detach) always applies the live frame.
+pub(crate) fn invalidate_panel_bounds(id: &str) {
+    if let Ok(mut guard) = panel_states().lock() {
+        if let Some(st) = guard.get_mut(id) {
+            st.last_bounds = None;
+        }
+    }
+}
+
+/// Records the most recently applied clamped logical bounds + superview height for `id`.
+pub(crate) fn record_panel_bounds(id: &str, rect: Rect, parent_h: f64) {
+    let clamped = clamp_rect_logical(rect);
+    if let Ok(mut guard) = panel_states().lock() {
+        if let Some(st) = guard.get_mut(id) {
+            st.last_bounds = Some((clamped.x, clamped.y, clamped.width, clamped.height, parent_h));
+        }
+    }
+}
+
+/// Returns `true` when `rect` (after logical clamping) or `parent_h` differs from the cached
+/// bounds for `id`, or when no bounds are cached (fresh panel / post-hide / post-reopen).
+/// Returns `false` for unchanged logical bounds to short-circuit redundant AppKit `setFrame:` / `CATransaction`.
+pub(crate) fn should_apply_panel_bounds_update(id: &str, rect: Rect, parent_h: f64) -> bool {
+    let clamped = clamp_rect_logical(rect);
+    let prev = panel_states()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(id).and_then(|s| s.last_bounds));
+    bounds_or_parent_changed_significantly(prev, clamped, parent_h)
+}
+
 fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -1596,6 +1638,12 @@ fn apply_panel_bounds_atomic(
     rect: Rect,
 ) -> Result<(), String> {
     let (pos, size) = clamp(rect);
+    let clamped_rect = Rect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    };
     #[cfg(target_os = "macos")]
     {
         let x = pos.x;
@@ -1611,21 +1659,13 @@ fn apply_panel_bounds_atomic(
                 use objc2_foundation::{NSPoint, NSRect, NSSize};
                 let p = platform.inner();
                 if p.is_null() {
-                    if let Ok(mut guard) = panel_states().lock() {
-                        if let Some(st) = guard.get_mut(&id_owned) {
-                            st.last_bounds = None;
-                        }
-                    }
+                    invalidate_panel_bounds(&id_owned);
                     return;
                 }
                 let view = unsafe { &*(p as *const NSView) };
                 let Some(superview) = (unsafe { view.superview() }) else {
                     // View is not attached to a superview yet; never cache unapplied bounds.
-                    if let Ok(mut guard) = panel_states().lock() {
-                        if let Some(st) = guard.get_mut(&id_owned) {
-                            st.last_bounds = None;
-                        }
-                    }
+                    invalidate_panel_bounds(&id_owned);
                     return;
                 };
                 let is_flipped = superview.isFlipped();
@@ -1634,11 +1674,7 @@ fn apply_panel_bounds_atomic(
                 } else {
                     superview.bounds().size.height
                 };
-                let prev = panel_states()
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&id_owned).and_then(|s| s.last_bounds));
-                if !bounds_or_parent_changed_significantly(prev, rect, parent_h) {
+                if !should_apply_panel_bounds_update(&id_owned, clamped_rect, parent_h) {
                     return;
                 }
                 let appkit_y = if is_flipped {
@@ -1661,40 +1697,26 @@ fn apply_panel_bounds_atomic(
                         let _: () = msg_send![layer, removeAllAnimations];
                     }
                 }
-                if let Ok(mut guard) = panel_states().lock() {
-                    if let Some(st) = guard.get_mut(&id_owned) {
-                        st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, parent_h));
-                    }
-                }
+                record_panel_bounds(&id_owned, clamped_rect, parent_h);
             })
             .is_ok();
         if !applied_via_appkit {
+            if !should_apply_panel_bounds_update(id, clamped_rect, 0.0) {
+                return Ok(());
+            }
             w.set_position(pos).map_err(|e| e.to_string())?;
             w.set_size(size).map_err(|e| e.to_string())?;
-            if let Ok(mut guard) = panel_states().lock() {
-                if let Some(st) = guard.get_mut(id) {
-                    st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, 0.0));
-                }
-            }
+            record_panel_bounds(id, clamped_rect, 0.0);
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let prev = panel_states()
-            .lock()
-            .ok()
-            .and_then(|g| g.get(id).and_then(|s| s.last_bounds))
-            .map(|(px, py, pw, ph, _)| (px, py, pw, ph));
-        if !bounds_changed_significantly(prev, rect) {
+        if !should_apply_panel_bounds_update(id, clamped_rect, 0.0) {
             return Ok(());
         }
         w.set_position(pos).map_err(|e| e.to_string())?;
         w.set_size(size).map_err(|e| e.to_string())?;
-        if let Ok(mut guard) = panel_states().lock() {
-            if let Some(st) = guard.get_mut(id) {
-                st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, 0.0));
-            }
-        }
+        record_panel_bounds(id, clamped_rect, 0.0);
     }
     Ok(())
 }
@@ -1707,6 +1729,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         if !should_apply_bounds(rect.width, rect.height) {
             return Ok(());
         }
+        invalidate_panel_bounds(id);
         apply_panel_bounds_atomic(app, id, &w, rect)?;
         return w.show().map_err(|e| e.to_string());
     }
@@ -1985,6 +2008,9 @@ pub async fn browser_navigate(app: AppHandle, id: String, op: NavOp) -> Result<(
 #[tauri::command]
 pub async fn browser_set_visible(app: AppHandle, id: String, visible: bool) -> Result<(), String> {
     let w = panel(&app, &id)?;
+    if !visible {
+        invalidate_panel_bounds(&id);
+    }
     if visible { w.show() } else { w.hide() }.map_err(|e| e.to_string())
 }
 
@@ -3780,11 +3806,7 @@ pub async fn browser_set_color_scheme(
 pub async fn browser_open_devtools(app: AppHandle, id: String) -> Result<(), String> {
     let w = panel(&app, &id)?;
     // Invalidate cached bounds so any subsequent layout sync re-applies cleanly.
-    if let Ok(mut guard) = panel_states().lock() {
-        if let Some(st) = guard.get_mut(&id) {
-            st.last_bounds = None;
-        }
-    }
+    invalidate_panel_bounds(&id);
 
     #[cfg(target_os = "macos")]
     {
@@ -4576,5 +4598,74 @@ mod tests {
             label_for(&overlong),
             Err("浏览器页面的编号不对".to_string())
         );
+    }
+
+    #[test]
+    fn panel_bounds_cache_short_circuits_equal_rect_and_resets_after_hide_or_reopen() {
+        let id = "html:9:boundsdedupe01";
+        remove_panel_state(id);
+        let _ = ensure_panel_token(id);
+
+        let base = Rect {
+            x: 240.0,
+            y: 56.0,
+            width: 960.0,
+            height: 680.0,
+        };
+        let parent_h = 840.0;
+
+        // First call on fresh panel must apply.
+        assert!(should_apply_panel_bounds_update(id, base, parent_h));
+        record_panel_bounds(id, base, parent_h);
+
+        // Identical logical rect + identical superview height must short-circuit (skip).
+        assert!(!should_apply_panel_bounds_update(id, base, parent_h));
+
+        // Negative origin clamping equivalence (-4.0 -> 0.0 == 0.0) must also short-circuit.
+        let neg_origin = Rect { x: -4.0, ..base };
+        assert!(should_apply_panel_bounds_update(id, neg_origin, parent_h));
+        record_panel_bounds(id, neg_origin, parent_h);
+        assert!(!should_apply_panel_bounds_update(
+            id,
+            Rect { x: 0.0, ..base },
+            parent_h
+        ));
+
+        // Re-anchor at `base` and verify every single axis mutation triggers an apply.
+        record_panel_bounds(id, base, parent_h);
+        assert!(should_apply_panel_bounds_update(
+            id,
+            Rect { x: 244.0, ..base },
+            parent_h
+        ));
+        assert!(should_apply_panel_bounds_update(
+            id,
+            Rect { y: 60.0, ..base },
+            parent_h
+        ));
+        assert!(should_apply_panel_bounds_update(
+            id,
+            Rect { width: 1024.0, ..base },
+            parent_h
+        ));
+        assert!(should_apply_panel_bounds_update(
+            id,
+            Rect { height: 720.0, ..base },
+            parent_h
+        ));
+        assert!(should_apply_panel_bounds_update(id, base, 900.0));
+
+        // After hide (`invalidate_panel_bounds`), the same rect must apply cleanly again.
+        invalidate_panel_bounds(id);
+        assert!(should_apply_panel_bounds_update(id, base, parent_h));
+        record_panel_bounds(id, base, parent_h);
+        assert!(!should_apply_panel_bounds_update(id, base, parent_h));
+
+        // After close & reopen (`remove_panel_state` + `ensure_panel_token`), same rect must apply.
+        remove_panel_state(id);
+        let _ = ensure_panel_token(id);
+        assert!(should_apply_panel_bounds_update(id, base, parent_h));
+
+        remove_panel_state(id);
     }
 }

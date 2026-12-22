@@ -70,6 +70,264 @@ export function resolveInlineHtmlPreviewDecision(opts: {
   };
 }
 
+/**
+ * Byte-size threshold (`256 KiB`) where HTML documents begin contributing size weight to
+ * complexity scoring. Real-world interactive blueprints and animated reports commonly sit
+ * between `256 KiB` and `2 MiB` while still saturating the main WebView GPU compositor.
+ */
+export const HTML_COMPLEX_AUTO_ISOLATE_BYTES = 256 * 1024;
+
+/**
+ * Weighted complexity score threshold at or above which an HTML document is flagged as
+ * `isHeavy: true` (triggers Web/H5 non-blocking hint and isolates even when `preferIsolatedNative: false`).
+ */
+export const HTML_COMPLEX_SCORE_THRESHOLD = 100;
+
+/**
+ * Per-signal compositor / rasterization weights grounded in WebKit offscreen render-target cost:
+ * - `backdrop-filter` and `filter: blur(...)` allocate per-layer GPU blur passes.
+ * - `@keyframes` and `requestAnimationFrame` drive continuous per-frame compositor ticks.
+ * - `<canvas>`, dense `<svg>`, `box-shadow`, and 3D/chart engines escalate main-thread rasterization.
+ */
+export const HTML_COMPLEX_BACKDROP_FILTER_WEIGHT = 12;
+export const HTML_COMPLEX_BLUR_FILTER_WEIGHT = 8;
+export const HTML_COMPLEX_KEYFRAMES_WEIGHT = 4;
+export const HTML_COMPLEX_BOX_SHADOW_WEIGHT = 1;
+export const HTML_COMPLEX_CANVAS_WEIGHT = 28;
+export const HTML_COMPLEX_SVG_WEIGHT = 2;
+export const HTML_COMPLEX_GRAPHICS_LIB_WEIGHT = 45;
+export const HTML_COMPLEX_RAF_WEIGHT = 30;
+
+/** DOM density thresholds for large HTML trees whose layout/recalc stalls the main UI thread. */
+export const HTML_COMPLEX_TAG_HIGH_THRESHOLD = 1_500;
+export const HTML_COMPLEX_TAG_STEP = 500;
+export const HTML_COMPLEX_TAG_STEP_WEIGHT = 15;
+
+/** Maximum size-weight contribution for files between `HTML_COMPLEX_AUTO_ISOLATE_BYTES` and `INLINE_HTML_IFRAME_MAX_BYTES`. */
+export const HTML_COMPLEX_SIZE_MAX_SUB_2MIB_WEIGHT = 60;
+
+/** Minimum occurrence counts required before listing each human-readable complexity reason. */
+const HTML_REASON_BACKDROP_FILTER_MIN = 4;
+const HTML_REASON_BLUR_FILTER_MIN = 4;
+const HTML_REASON_KEYFRAMES_MIN = 8;
+const HTML_REASON_BOX_SHADOW_MIN = 40;
+const HTML_REASON_SVG_MIN = 12;
+
+// Strictly linear-time O(N) patterns (no nested unbounded quantifiers).
+// `BLUR_FILTER_RE` excludes `backdrop-filter` via `(?:^|[^\w-])` so backdrop blurs are not double-counted.
+const BACKDROP_FILTER_RE = /backdrop-filter\s*:/gi;
+const BLUR_FILTER_RE = /(?:^|[^\w-])(?:-webkit-)?filter\s*:\s*[^;{}]{0,80}\bblur\s*\(/gi;
+const KEYFRAMES_RE = /@(?:-webkit-)?keyframes\b/gi;
+const BOX_SHADOW_RE = /box-shadow\s*:/gi;
+const CANVAS_TAG_RE = /<canvas(?:\s|>|\/)/gi;
+const SVG_TAG_RE = /<svg(?:\s|>|\/)/gi;
+const GRAPHICS_LIB_RE = /\b(?:webgl2?|three\.|echarts\b|chart\.js\b|mermaid\b|d3\.|gsap\b|lottie\b)/gi;
+const RAF_RE = /\brequestAnimationFrame\b/g;
+
+export interface HtmlPreviewComplexityMetrics {
+  byteSize: number;
+  backdropFilterCount: number;
+  blurFilterCount: number;
+  keyframesCount: number;
+  boxShadowCount: number;
+  canvasCount: number;
+  svgCount: number;
+  graphicsLibMatches: number;
+  rafCount: number;
+  tagCount: number;
+}
+
+export interface HtmlPreviewComplexityAnalysis {
+  isHeavy: boolean;
+  score: number;
+  reasons: string[];
+  metrics: HtmlPreviewComplexityMetrics;
+}
+
+function countRegexMatchesLinear(text: string, pattern: RegExp): number {
+  pattern.lastIndex = 0;
+  let count = 0;
+  while (pattern.exec(text) !== null) {
+    count += 1;
+  }
+  pattern.lastIndex = 0;
+  return count;
+}
+
+function countOpeningHtmlTagsLinear(text: string): number {
+  let count = 0;
+  const limit = text.length - 1;
+  for (let i = 0; i < limit; i += 1) {
+    if (text.charCodeAt(i) !== 60 /* '<' */) continue;
+    const next = text.charCodeAt(i + 1);
+    if ((next >= 65 && next <= 90) || (next >= 97 && next <= 122)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Pure O(N) complexity analyzer for HTML previews.
+ * Detects GPU/compositor killers (`backdrop-filter`, `filter: blur`, `@keyframes`, dense `box-shadow`),
+ * heavy graphics (`<canvas>`, dense `<svg>`, WebGL/Three/ECharts/Chart.js/Mermaid/D3/GSAP/Lottie),
+ * continuous animation loops (`requestAnimationFrame`), dense DOM trees, and payload byte size.
+ */
+export function analyzeHtmlPreviewComplexity(
+  htmlText: string | null | undefined,
+  byteSize?: number | null,
+): HtmlPreviewComplexityAnalysis {
+  const source = typeof htmlText === "string" ? htmlText : "";
+  const normalizedBytes =
+    typeof byteSize === "number" && Number.isFinite(byteSize) && byteSize >= 0
+      ? Math.floor(byteSize)
+      : source.length;
+
+  const backdropFilterCount = source ? countRegexMatchesLinear(source, BACKDROP_FILTER_RE) : 0;
+  const blurFilterCount = source ? countRegexMatchesLinear(source, BLUR_FILTER_RE) : 0;
+  const keyframesCount = source ? countRegexMatchesLinear(source, KEYFRAMES_RE) : 0;
+  const boxShadowCount = source ? countRegexMatchesLinear(source, BOX_SHADOW_RE) : 0;
+  const canvasCount = source ? countRegexMatchesLinear(source, CANVAS_TAG_RE) : 0;
+  const svgCount = source ? countRegexMatchesLinear(source, SVG_TAG_RE) : 0;
+  const graphicsLibMatches = source ? countRegexMatchesLinear(source, GRAPHICS_LIB_RE) : 0;
+  const rafCount = source ? countRegexMatchesLinear(source, RAF_RE) : 0;
+  const tagCount = source ? countOpeningHtmlTagsLinear(source) : 0;
+
+  let sizeScore = 0;
+  if (normalizedBytes > INLINE_HTML_IFRAME_MAX_BYTES) {
+    sizeScore = HTML_COMPLEX_SCORE_THRESHOLD;
+  } else if (normalizedBytes >= HTML_COMPLEX_AUTO_ISOLATE_BYTES) {
+    const span = INLINE_HTML_IFRAME_MAX_BYTES - HTML_COMPLEX_AUTO_ISOLATE_BYTES;
+    sizeScore = Math.round(
+      ((normalizedBytes - HTML_COMPLEX_AUTO_ISOLATE_BYTES) / span) *
+        HTML_COMPLEX_SIZE_MAX_SUB_2MIB_WEIGHT,
+    );
+  }
+
+  const tagScore =
+    tagCount > HTML_COMPLEX_TAG_HIGH_THRESHOLD
+      ? Math.ceil((tagCount - HTML_COMPLEX_TAG_HIGH_THRESHOLD) / HTML_COMPLEX_TAG_STEP) *
+        HTML_COMPLEX_TAG_STEP_WEIGHT
+      : 0;
+
+  const score =
+    sizeScore +
+    tagScore +
+    backdropFilterCount * HTML_COMPLEX_BACKDROP_FILTER_WEIGHT +
+    blurFilterCount * HTML_COMPLEX_BLUR_FILTER_WEIGHT +
+    keyframesCount * HTML_COMPLEX_KEYFRAMES_WEIGHT +
+    boxShadowCount * HTML_COMPLEX_BOX_SHADOW_WEIGHT +
+    canvasCount * HTML_COMPLEX_CANVAS_WEIGHT +
+    svgCount * HTML_COMPLEX_SVG_WEIGHT +
+    graphicsLibMatches * HTML_COMPLEX_GRAPHICS_LIB_WEIGHT +
+    rafCount * HTML_COMPLEX_RAF_WEIGHT;
+
+  const reasons: string[] = [];
+  if (normalizedBytes > INLINE_HTML_IFRAME_MAX_BYTES) {
+    reasons.push("文件体积较大");
+  }
+  if (backdropFilterCount >= HTML_REASON_BACKDROP_FILTER_MIN) {
+    reasons.push(`毛玻璃特效较多（${backdropFilterCount} 处）`);
+  }
+  if (blurFilterCount >= HTML_REASON_BLUR_FILTER_MIN) {
+    reasons.push(`高斯模糊滤镜较多（${blurFilterCount} 处）`);
+  }
+  if (keyframesCount >= HTML_REASON_KEYFRAMES_MIN) {
+    reasons.push(`连续关键帧动画较多（${keyframesCount} 组）`);
+  }
+  if (boxShadowCount >= HTML_REASON_BOX_SHADOW_MIN) {
+    reasons.push(`多层阴影绘制密集（${boxShadowCount} 处）`);
+  }
+  if (canvasCount > 0) {
+    reasons.push(`包含画布实时渲染（${canvasCount} 处）`);
+  }
+  if (svgCount >= HTML_REASON_SVG_MIN) {
+    reasons.push(`包含大量矢量图形（${svgCount} 处）`);
+  }
+  if (graphicsLibMatches > 0) {
+    reasons.push("包含图形或动效引擎脚本");
+  }
+  if (rafCount > 0) {
+    reasons.push("包含逐帧动画循环");
+  }
+  if (tagCount > HTML_COMPLEX_TAG_HIGH_THRESHOLD) {
+    reasons.push(`页面节点密集（${tagCount} 个标签）`);
+  }
+
+  return {
+    isHeavy: score >= HTML_COMPLEX_SCORE_THRESHOLD,
+    score,
+    reasons,
+    metrics: {
+      byteSize: normalizedBytes,
+      backdropFilterCount,
+      blurFilterCount,
+      keyframesCount,
+      boxShadowCount,
+      canvasCount,
+      svgCount,
+      graphicsLibMatches,
+      rafCount,
+      tagCount,
+    },
+  };
+}
+
+/**
+ * Returns true when `url` is a valid non-`blob:` preview URL permitted inside a child native WebView:
+ * - `http://` and `https://` (excluding internal Tauri app origins and non-`/cap/` `pocket-local.localhost`)
+ * - `pocket-local://localhost/cap/...` (macOS/Linux scoped HTML capability scheme from `register_local_preview_token` / `register_mem_html_preview`)
+ */
+export function isIsolatedNativeHtmlPreviewUrl(url: string | null | undefined): boolean {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed || /^blob:/i.test(trimmed)) return false;
+  if (/^pocket-local:\/\/localhost\/cap\//i.test(trimmed)) return true;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "tauri.localhost" || host === "ipc.localhost" || host === "asset.localhost") {
+      return false;
+    }
+    if (host === "pocket-local.localhost") {
+      return parsed.protocol === "http:" && parsed.pathname.startsWith("/cap/");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ShouldUseIsolatedNativeHtmlPreviewOptions {
+  browserSupported: boolean;
+  previewUrl?: string | null;
+  htmlDecision: Pick<InlineHtmlPreviewDecision, "mode">;
+  forceInline?: boolean;
+  /**
+   * Defaults to `true` on Desktop so ALL local capability / HTTP(S) HTML previews run in a
+   * process-isolated native child WebView, preventing `< 2 MiB` GPU-heavy pages from stalling the main window.
+   */
+  preferIsolatedNative?: boolean;
+  complexity?: Pick<HtmlPreviewComplexityAnalysis, "isHeavy"> | null;
+}
+
+/**
+ * Decides whether an HTML preview should mount inside `<IsolatedHtmlPreviewStage>` instead of an
+ * in-process `<iframe className="viewer-html-frame">`.
+ */
+export function shouldUseIsolatedNativeHtmlPreview(
+  opts: ShouldUseIsolatedNativeHtmlPreviewOptions,
+): boolean {
+  if (!opts.browserSupported) return false;
+  if (opts.htmlDecision.mode === "hidden") return false;
+  if (opts.forceInline) return false;
+  if (!isIsolatedNativeHtmlPreviewUrl(opts.previewUrl)) return false;
+  if (opts.htmlDecision.mode === "heavy-guard") return true;
+  if (opts.preferIsolatedNative !== false) return true;
+  return Boolean(opts.complexity?.isHeavy);
+}
+
 const LOCAL_FILE_MISSING_RE =
   /\bENOENT\b|no such file|cannot find the file|system cannot find|not\s+found|没有这个文件|找不到|不存在/i;
 
