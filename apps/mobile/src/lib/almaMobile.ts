@@ -25,11 +25,11 @@ export const ASSISTANT_SEGMENTS: readonly { key: "chat" | "today" | "calendar"; 
 
 export const TEA_HOUSE_SEGMENT: AssistantSegmentDescriptor = {
   key: "teahouse",
-  label: "茶会",
-  a11y: "端到端加密茶会",
+  label: "伙伴",
+  a11y: "伙伴协作空间",
 };
 
-/** Returns the default 3 segments when OFF (Zero Footprint), or appends `茶会` as the 4th segment when ON. */
+/** Returns the default 3 segments when OFF (Zero Footprint), or appends `伙伴` as the 4th segment when ON. */
 export function getVisibleAssistantSegments(teaHouseEnabled: boolean): readonly AssistantSegmentDescriptor[] {
   return teaHouseEnabled ? [...ASSISTANT_SEGMENTS, TEA_HOUSE_SEGMENT] : ASSISTANT_SEGMENTS;
 }

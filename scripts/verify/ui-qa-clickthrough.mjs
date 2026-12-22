@@ -828,7 +828,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     await shot("abilities");
     const panels = [
       ["subscriptions", "消息订阅", "assistant-space-tab-subscriptions", subscriptions, "assistant-add-source-btn", "assistant-add-source-inline"],
-      ["social", "社交账号", "assistant-space-tab-connectors", byId("assistant-connector-space"), "social-account-add-btn", "social-account-inline-form"],
+      ["social", "连接", "assistant-space-tab-connectors", byId("assistant-connector-space"), "social-account-add-btn", "social-account-inline-form"],
       ["tools", "办事工具", "assistant-tools-open-btn", byId("assistant-tools-panel")],
     ];
     for (const [label, title, id, panel, add, form] of panels) {

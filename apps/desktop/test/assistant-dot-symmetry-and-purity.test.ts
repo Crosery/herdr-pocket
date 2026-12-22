@@ -267,7 +267,7 @@ test("the three abilities and a separate preferences entry have readable names a
     assert.equal(/\u8fde\u63a5\u5668|\u5b9a\u65f6\u4e0e\u8fde\u63a5|\u5de5\u5177\u7bb1|\u914d\u7f6e|外部来源|消息来源|管理工具|\/v1\//.test(code), false);
     assert.equal(/toast\(\(\w+ as Error\)\.message/.test(code), false);
   }
-  for (const label of ["定时与主动提醒", "消息订阅", "社交账号", "办事工具"]) assert.ok((stage + inline).includes(label));
+  for (const label of ["定时与主动提醒", "消息订阅", "连接", "办事工具"]) assert.ok((stage + inline).includes(label));
   assert.match(stage, /data-testid="assistant-inline-config-btn"/);
   assert.match(stage, /data-testid="assistant-tools-open-btn"/);
   for (const id of ["subscriptions", "social", "tools", "config", "onboarding"]) assert.ok(stage.includes(`selectSpace("${id}")`));

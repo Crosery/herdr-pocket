@@ -1184,7 +1184,7 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
     await cdp.evalJson(`window.__t1QrHarness.completeLatestAttempt()`);
     await cdp.waitFor(`document.querySelector('[data-testid="social-qr-completed-banner"]') !== null`);
     const completedText = await cdp.evalJson<string>(`document.querySelector('[data-testid="social-qr-provision-stage"]').innerText`);
-    assert.match(completedText, /已接入 微信，正在返回社交账号列表/);
+    assert.match(completedText, /已接入 微信，正在返回连接列表/);
     assert.match(completedText, /立即返回/);
 
     // Wait for automatic return after QR_COMPLETE_AUTO_RETURN_MS (1200ms)

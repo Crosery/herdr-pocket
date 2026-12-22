@@ -67,7 +67,7 @@ export default function ScanScreen() {
           }
           if (teaInviteUrl) {
             if (useAssistant.getState().teaHouseEnabled !== true) {
-              setHint("请先在设置中开启茶话会后再扫码加入");
+              setHint("请先在设置中开启伙伴后再扫码加入");
               return;
             }
             handled.current = true;

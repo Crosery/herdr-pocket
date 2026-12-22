@@ -1244,7 +1244,7 @@ export class ConfigStore {
 
   setConnectorSecret(connectorId: string, secret: ConnectorSecretRecord, by: string): void {
     const id = text(connectorId, 48);
-    if (!id) throw new ConfigError(400, "bad_request", "无效的社交账号 ID");
+    if (!id) throw new ConfigError(400, "bad_request", "无效的连接 ID");
     const saved = { ...(this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {}) };
     const now = Date.now();
     saved[id] = {

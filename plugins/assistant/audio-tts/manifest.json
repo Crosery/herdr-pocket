@@ -7,7 +7,7 @@
   "nameZh": "语音合成配音",
   "version": "1.0.0",
   "summary": "Synthesize natural speech audio clips and browse available voice profiles.",
-  "summaryZh": "将文字转为自然语音片段并保存到媒体库，支持查看可用音色清单",
+  "summaryZh": "文字转语音与多音色配音",
   "icon": "volume-2",
   "defaultEnabled": false,
   "configFields": [

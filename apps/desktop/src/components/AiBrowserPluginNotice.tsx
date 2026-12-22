@@ -49,7 +49,7 @@ export function AiBrowserPluginNotice() {
   return (
     <PocketModal open={open} onOpenChange={setOpen} title="AI 浏览器插件需要重新安装" width={440}>
       <p style={{ margin: 0, lineHeight: 1.6 }}>
-        AI 浏览器已更新为新内核，旧插件已停用。请到「扩展市场」重新安装 AI 浏览器，安装时会自动下载新内核。
+        AI 浏览器已升级内核，请前往「扩展市场」重新安装。
       </p>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
         <PocketButton variant="ghost" onClick={() => setOpen(false)}>

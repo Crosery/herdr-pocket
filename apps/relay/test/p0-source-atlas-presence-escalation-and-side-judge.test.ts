@@ -144,7 +144,7 @@ describe("Track 2: Unified Source Atlas, Live Owner Activity, Permanent Social T
         }
         const toolResultsJson = JSON.stringify(req.messages.at(-1));
         assert.ok(toolResultsJson.includes("微信：已连接·已认主"), "list_social_channels must report live WeChat state");
-        assert.ok(toolResultsJson.includes("茶话会"), "list_social_channels must include Tea House source");
+        assert.ok(toolResultsJson.includes("伙伴"), "list_social_channels must include Tea House source");
         return {
           model: "test-t2",
           stopReason: "end_turn",

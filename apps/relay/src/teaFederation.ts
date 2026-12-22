@@ -36,7 +36,7 @@ const defaultLookup: LookupFn = (host) => dns.lookup(host, { all: true });
 const PRIVATE_SUFFIXES = [".localhost", ".local", ".internal", ".lan", ".home", ".arpa"] as const;
 
 const UNREACHABLE_LOCAL_INVITE_MSG =
-  "该邀请链接指向对方本机或内网地址，无法跨网络访问。请对方在茶会中设置公网会合中继后重新生成，或改由公网中继一方发起邀请。";
+  "该邀请链接指向对方本机或内网地址，无法跨网络访问。请对方在伙伴中设置公网会合中继后重新生成，或改由公网中继一方发起邀请。";
 const INVALID_HUB_URL_MSG = "请填写可从公网访问的 HTTPS 中继地址";
 
 function isBase64UrlToken(s: unknown, minLen: number, maxLen: number): s is string {

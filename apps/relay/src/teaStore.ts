@@ -477,7 +477,7 @@ export class TeaStore {
   requireBoundIdentity(deviceId: string): TeaPublicIdentity {
     const id = this.getBoundIdentityForDevice(deviceId);
     if (!id) {
-      throw new TeaHttpError(400, "tea_identity_required", "请先初始化茶会加密身份");
+      throw new TeaHttpError(400, "tea_identity_required", "请先初始化伙伴加密身份");
     }
     return id;
   }
@@ -516,7 +516,7 @@ export class TeaStore {
       !isBase64UrlToken(params.dhPublicKey, 40, 64) ||
       !isBase64UrlToken(params.proofSignature, 80, 128)
     ) {
-      throw new TeaHttpError(400, "invalid_key_material", "茶会身份公钥或签名证明格式无效");
+      throw new TeaHttpError(400, "invalid_key_material", "伙伴身份公钥或签名证明格式无效");
     }
     const identityId = deriveTeaIdentityId(params.signPublicKey, params.dhPublicKey);
     const verified = verifyTeaDeviceBindProof(
@@ -527,7 +527,7 @@ export class TeaStore {
       params.proofSignature,
     );
     if (!verified) {
-      throw new TeaHttpError(403, "invalid_proof", "茶会身份签名校验失败，拒绝绑定设备");
+      throw new TeaHttpError(403, "invalid_proof", "伙伴身份签名校验失败，拒绝绑定设备");
     }
 
     const accountId = normalizeTeaAccountId(params.accountId);
@@ -711,7 +711,7 @@ export class TeaStore {
       };
     }
     if (binding && vaultRow.identity_id !== binding.identity_id) {
-      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他茶会身份，禁止读取该密钥保险箱");
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他伙伴身份，禁止读取该密钥保险箱");
     }
     const idRow = this.db
       .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
@@ -784,7 +784,7 @@ export class TeaStore {
     cleared: TeaIdentityResetResponse["cleared"];
   } {
     if (params.confirmReset !== true) {
-      throw new TeaHttpError(400, "confirm_reset_required", "重置茶会身份必须显式确认 confirmReset: true");
+      throw new TeaHttpError(400, "confirm_reset_required", "重置伙伴身份必须显式确认 confirmReset: true");
     }
 
     const binding = this.db
@@ -795,7 +795,7 @@ export class TeaStore {
         ? normalizeTeaAccountId(params.accountId)
         : (binding?.account_id ?? TEA_DEFAULT_ACCOUNT_ID);
     if (binding && binding.account_id !== accountId) {
-      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止重置该账号茶会身份");
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止重置该账号伙伴身份");
     }
 
     const resetAt = Date.now();
@@ -1051,7 +1051,7 @@ export class TeaStore {
         .prepare("SELECT * FROM tea_device_vault WHERE account_id = ?")
         .get(accountId) as VaultRow | undefined;
       if (existing && existing.identity_id !== caller.identityId) {
-        throw new TeaHttpError(409, "vault_identity_conflict", "该账号已绑定其他茶会身份");
+        throw new TeaHttpError(409, "vault_identity_conflict", "该账号已绑定其他伙伴身份");
       }
       this.db
         .prepare(
@@ -1676,7 +1676,7 @@ export class TeaStore {
         .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
         .get(roomId, caller.identityId) as { left_at: number | null } | undefined;
       if (!member || member.left_at !== null) {
-        throw new TeaHttpError(404, "not_room_member", "当前不在该茶会房间中");
+        throw new TeaHttpError(404, "not_room_member", "当前不在该伙伴房间中");
       }
       this.db
         .prepare("UPDATE tea_room_members SET left_at = ? WHERE room_id = ? AND identity_id = ?")
@@ -1731,7 +1731,7 @@ export class TeaStore {
     return this.runInTx(() => {
       const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
       if (!room) {
-        throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+        throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
       }
       const member = this.db
         .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
@@ -1816,7 +1816,7 @@ export class TeaStore {
     const caller = this.requireBoundIdentity(deviceId);
     const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
     if (!room) {
-      throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+      throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
     }
     const member = this.db
       .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
@@ -2526,7 +2526,7 @@ export class TeaStore {
           throw new TeaHttpError(400, "invalid_room_id", "群聊房间标识无效");
         }
         roomId = params.roomId;
-        roomTitle = normalizeTeaTitle(params.roomTitle, "茶话会群聊") || "茶话会群聊";
+        roomTitle = normalizeTeaTitle(params.roomTitle, "伙伴群聊") || "伙伴群聊";
         const existingRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
         if (existingRoom) {
           if (existingRoom.kind !== "group") {
@@ -2813,7 +2813,7 @@ export class TeaStore {
         .run(
           room.id,
           room.kind,
-          normalizeTeaTitle(room.title, room.kind === "group" ? "茶话会群聊" : "好友") || "茶话会",
+          normalizeTeaTitle(room.title, room.kind === "group" ? "伙伴群聊" : "好友") || "伙伴",
           room.createdBy,
           room.createdAt || now,
           now,
@@ -3145,13 +3145,13 @@ export class TeaStore {
     return this.runInTx(() => {
       const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.roomId) as RoomRow | undefined;
       if (!room) {
-        throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+        throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
       }
       const member = this.db
         .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
         .get(params.roomId, env.senderIdentityId) as { left_at: number | null } | undefined;
       if (!member || member.left_at !== null) {
-        throw new TeaHttpError(403, "not_room_member", "发送方不是该茶会房间活跃成员");
+        throw new TeaHttpError(403, "not_room_member", "发送方不是该伙伴房间活跃成员");
       }
       if (!params.fromOriginPull && !this.isAuthorizedFederationRoomCaller(room, env.senderIdentityId, params.remoteFedPubKey)) {
         throw new TeaHttpError(403, "fed_unauthorized", "来源中继未获得该成员的合法委托授权");
@@ -3333,13 +3333,13 @@ export class TeaStore {
     }
     const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.roomId) as RoomRow | undefined;
     if (!room) {
-      throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+      throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
     }
     const member = this.db
       .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
       .get(params.roomId, params.memberIdentityId) as { left_at: number | null } | undefined;
     if (!member || member.left_at !== null) {
-      throw new TeaHttpError(403, "not_room_member", "该成员不在目标茶会房间中");
+      throw new TeaHttpError(403, "not_room_member", "该成员不在目标伙伴房间中");
     }
 
     const now = params.now ?? Date.now();

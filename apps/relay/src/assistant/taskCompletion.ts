@@ -200,7 +200,7 @@ const SEMANTIC_CONCEPT_RULES: readonly ConceptRule[] = [
   { id: "domain_calendar", tier: "domain", cn: ["日历", "日程", "待办", "任务板", "排期"], en: ["calendar", "schedule", "todo", "taskboard", "tasks"] },
   { id: "domain_memory", tier: "domain", cn: ["记忆网", "记忆", "画像", "召回"], en: ["memory", "memories", "recall", "portrait"] },
   { id: "domain_hitrate", tier: "domain", cn: ["命中率", "采用率", "利用率", "采用次数", "命中"], en: ["hitrate", "utilization", "useful", "hit"] },
-  { id: "domain_teahouse", tier: "domain", cn: ["茶话会", "茶会", "茶室"], en: ["teahouse", "tea"] },
+  { id: "domain_teahouse", tier: "domain", cn: ["伙伴", "茶话会", "茶会", "茶室"], en: ["teahouse", "tea"] },
   { id: "domain_avatar", tier: "domain", cn: ["头像", "形象", "名片头像", "伴侣形象"], en: ["avatar", "companion", "mascot"] },
   { id: "domain_voice", tier: "domain", cn: ["语音", "通话", "声纹", "麦克风", "朗读"], en: ["voice", "audio", "tts", "asr", "mic", "microphone", "speech", "realtime"] },
   { id: "domain_auth", tier: "domain", cn: ["登录", "鉴权", "认证", "授权", "配对", "认主", "凭证", "令牌"], en: ["login", "auth", "oauth", "pairing", "token", "credential", "jwt"] },
@@ -250,7 +250,7 @@ const EXCLUSIVE_CONCEPT_GROUPS: ReadonlyArray<{
 }> = [
   {
     members: ["domain_wechat", "domain_feishu", "domain_qq", "domain_dingtalk", "domain_wecom"],
-    umbrellaRe: /五大|全渠道|多渠道|全部.*渠道|所有.*渠道|社交渠道|\ball\s+(?:im|channels?)\b/i,
+    umbrellaRe: /五大|全渠道|多渠道|全部.*渠道|所有.*渠道|社交渠道|外部连接|\ball\s+(?:im|channels?)\b/i,
   },
   {
     members: ["os_ios", "os_android"],

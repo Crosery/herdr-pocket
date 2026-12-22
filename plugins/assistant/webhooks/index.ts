@@ -5,7 +5,7 @@ export const manifest: PluginManifest = {
   scope: "assistant",
   category: "tools",
   name: "Webhook",
-  summary: "接入自定义 HTTP POST 接口作为小羊工具",
+  summary: "自定义 HTTP 回调通知",
   defaultEnabled: false,
   tools: ["webhook_*"],
   icon: "webhook",

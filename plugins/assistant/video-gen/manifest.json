@@ -7,7 +7,7 @@
   "nameZh": "AI 生视频",
   "version": "1.0.0",
   "summary": "Text-to-video, image-to-video, and keyframe generation with async polling and storyboard planning.",
-  "summaryZh": "支持文生视频、图生视频与首尾帧任务，可自动联动 AI 生图生成首帧并落盘 MP4",
+  "summaryZh": "文生/图生视频与首尾帧",
   "icon": "film",
   "defaultEnabled": false,
   "configFields": [

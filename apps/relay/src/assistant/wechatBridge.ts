@@ -767,7 +767,7 @@ export class WechatBridgeManager {
         fromUserId,
         ctxTok,
         `pair:${rt.connectorId}:${fromUserId}`,
-        "尚未完成主人绑定，请在 Herdr Pocket「社交账号 → 微信」复制 6 位认主口令发送给我即可完成绑定。",
+        "尚未完成主人绑定，请在 Herdr Pocket「连接 → 微信」复制 6 位认主口令发送给我即可完成绑定。",
       );
       return;
     }

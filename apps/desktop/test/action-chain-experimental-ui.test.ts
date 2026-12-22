@@ -70,7 +70,11 @@ describe("Action-Chain Marketplace Relocation UI (Desktop & HarmonyOS)", () => {
       );
       assert.match(defaultHtml, /data-testid="ext-plugin-card-action-chain"/);
       assert.match(defaultHtml, /行动链快决策/);
-      assert.match(defaultHtml, /未安装/);
+      const defaultCard = defaultHtml.slice(defaultHtml.indexOf('data-testid="ext-plugin-card-action-chain"'));
+      const defaultCardEnd = defaultCard.indexOf("</article>");
+      const defaultCardSlice = defaultCardEnd > 0 ? defaultCard.slice(0, defaultCardEnd) : defaultCard;
+      assert.doesNotMatch(defaultCardSlice, /mkt-card-installed-dot/);
+      assert.match(defaultCardSlice, />安装</);
       assert.match(defaultHtml, /data-testid="action-chain-card-install-btn"/);
 
       const handled = onAssistantFrame({
@@ -92,7 +96,10 @@ describe("Action-Chain Marketplace Relocation UI (Desktop & HarmonyOS)", () => {
       const enabledHtml = renderToStaticMarkup(
         createElement(Tooltip.Provider, null, createElement(PluginsPane, { initialTab: "plugins" })),
       );
-      assert.match(enabledHtml, /已安装 · 已启用/);
+      const enabledCard = enabledHtml.slice(enabledHtml.indexOf('data-testid="ext-plugin-card-action-chain"'));
+      const enabledCardEnd = enabledCard.indexOf("</article>");
+      const enabledCardSlice = enabledCardEnd > 0 ? enabledCard.slice(0, enabledCardEnd) : enabledCard;
+      assert.match(enabledCardSlice, /mkt-card-installed-dot[^>]*>(?:<[^>]+>)*已启用</);
       assert.match(enabledHtml, /data-testid="action-chain-card-config-btn"/);
       assert.match(enabledHtml, /data-testid="action-chain-card-uninstall-btn"/);
     } finally {

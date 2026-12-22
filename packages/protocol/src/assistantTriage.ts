@@ -253,7 +253,7 @@ const CHANNEL_PREFIX_ALIASES: Readonly<Record<AssistantOriginChannel, readonly s
   qq: ["QQ", "qq", "QQ私聊", "QQ 私聊", "QQ群", "QQ 群", "QQ群聊", "QQ 群聊"],
   wecom: ["企业微信", "企微", "企业微信私聊", "企业微信群", "企业微信群聊", "WeCom", "wecom"],
   dingtalk: ["钉钉", "钉钉私聊", "钉钉群", "钉钉群聊", "DingTalk", "dingtalk"],
-  tea: ["茶话会", "Tea", "tea"],
+  tea: ["伙伴", "茶话会", "茶会", "Tea", "tea"],
   slack: ["Slack", "slack"],
   telegram: ["Telegram", "telegram", "TG"],
   terminal: ["终端", "terminal"],
@@ -315,7 +315,7 @@ export function normalizeOriginChannel(raw: unknown): AssistantOriginChannel {
   if (lower === "qq" || lower.includes("qq私聊") || lower.includes("qq群") || lower.includes("tencent")) return "qq";
   if (lower.includes("企微") || lower.includes("企业微信") || lower.includes("wecom") || lower.includes("wxwork")) return "wecom";
   if (lower.includes("钉钉") || lower.includes("dingtalk")) return "dingtalk";
-  if (lower === "tea" || lower.includes("茶话会") || lower.includes("茶会") || lower.includes("teahouse") || lower.includes("tea_house")) return "tea";
+  if (lower === "tea" || lower.includes("伙伴") || lower.includes("茶话会") || lower.includes("茶会") || lower.includes("teahouse") || lower.includes("tea_house")) return "tea";
   if (lower.includes("slack")) return "slack";
   if (lower.includes("telegram") || lower === "tg") return "telegram";
   if (lower.includes("终端") || lower.includes("terminal") || lower.includes("shell") || lower.includes("pty")) return "terminal";
@@ -400,7 +400,7 @@ const CHANNEL_LABELS_ZH: Record<AssistantOriginChannel | AssistantReachoutChanne
   qq: "QQ",
   wecom: "企业微信",
   dingtalk: "钉钉",
-  tea: "茶话会",
+  tea: "伙伴",
   slack: "Slack",
   telegram: "Telegram",
   terminal: "终端",
@@ -681,7 +681,7 @@ const OWNER_SURFACE_LABELS_ZH: Record<OwnerActivitySurface, string> = {
   feishu: "飞书",
   wecom: "企业微信",
   dingtalk: "钉钉",
-  tea: "茶话会",
+  tea: "伙伴",
 };
 
 /** Clean Chinese display label for an owner activity surface. */

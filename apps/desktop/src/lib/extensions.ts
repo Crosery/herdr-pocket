@@ -402,8 +402,7 @@ export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplac
     version: "1.0.0",
     category: "workflow",
     icon: "monitor",
-    descriptionZh:
-      "跨平台桌面与 Android 应用操控插件，支持后台不抢焦点控制、虚拟桌面与实时浮窗观战",
+    descriptionZh: "桌面与 Android 自动化操控",
     tags: ["computer-use", "opencu", "desktop", "android", "automation"],
     platforms: ["desktop", "h5", "mobile"],
     optional: true,

@@ -175,7 +175,7 @@ const TABS_STEP_RE = /(?:标签页|切换标签|新建标签|关闭标签|窗口
 const NETWORK_STEP_RE = /(?:网络抓包|抓包|网络请求|接口请求|browser_net|\bnetwork\b|fetch_webpage|web_fetch|\bfetch\b|\bhttp\b|\bcurl\b)/i;
 const MEMORY_STEP_RE = /(?:记忆|回忆|memory_|recall|remember)/i;
 const SCHEDULE_STEP_RE = /(?:日程|日历|提醒|待办|定时任务|calendar|reminder|schedule|task_)/i;
-const SOCIAL_STEP_RE = /(?:茶会|好友请教|请教好友|tea_ask_peer|tea_list_peers|tea_)/i;
+const SOCIAL_STEP_RE = /(?:伙伴|茶会|好友请教|请教好友|tea_ask_peer|tea_list_peers|tea_)/i;
 const WEB_SEARCH_STEP_RE = /(?:联网搜索|联网检索|网络搜索|网页搜索|搜索了|web_search|search_web)/i;
 
 const GENERIC_THINKING_PLACEHOLDERS = new Set(["思考过程", "思考中…", "思考中", "思考"]);
@@ -201,7 +201,7 @@ const VERB_SYNONYM_PREFIXES: Readonly<Record<string, readonly string[]>> = {
   调度子任务: ["调度子任务", "子任务", "后台从助理"],
   查阅记忆: ["查阅记忆", "记忆", "回忆"],
   处理日程: ["处理日程", "日程", "提醒"],
-  茶会协作: ["茶会协作", "茶会"],
+  伙伴协作: ["伙伴协作", "伙伴", "茶会协作", "茶会"],
   取消后台任务: ["取消后台任务", "取消任务"],
 };
 
@@ -356,7 +356,7 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
 
   // Fine-grained semantic icons so browser, desktop, memory, schedule, and social steps
   // each display their own distinct visual cue rather than collapsing into one generic icon.
-  if (SOCIAL_STEP_RE.test(signal)) return { iconKind: "social", verb: "茶会协作" };
+  if (SOCIAL_STEP_RE.test(signal)) return { iconKind: "social", verb: "伙伴协作" };
   if (MEMORY_STEP_RE.test(signal)) return { iconKind: "memory", verb: "查阅记忆" };
   if (SCHEDULE_STEP_RE.test(signal)) return { iconKind: "schedule", verb: "处理日程" };
   if (WEB_SEARCH_STEP_RE.test(signal)) return { iconKind: "search", verb: "联网搜索" };

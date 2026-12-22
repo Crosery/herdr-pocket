@@ -573,7 +573,7 @@ export default function AssistantScreen() {
           </View>
         </View>
 
-        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 茶会 when experimental flag is ON) */}
+        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 伙伴 when experimental flag is ON) */}
         <View
           accessibilityRole="tablist"
           style={{

@@ -144,19 +144,14 @@ type PluginReadiness = ReturnType<typeof resolveAssistantPluginReadiness>;
 
 function galleryMetaLine(
   entry: OfficialAssistantPluginCatalogEntry,
-  enabled: boolean,
-  readiness: PluginReadiness,
-  plugins: Partial<Record<AssistantPluginId, boolean>>,
+  _enabled: boolean,
+  _readiness: PluginReadiness,
+  _plugins: Partial<Record<AssistantPluginId, boolean>>,
 ): string {
   const firstDepId = entry.requires?.[0];
   const depMeta = firstDepId ? getOfficialAssistantPluginMeta(firstDepId) : undefined;
-  if (enabled) {
-    if (readiness.state === "needs_config") return "官方 · 待设置";
-    if (depMeta && plugins[depMeta.id] !== true) return `官方 · 联动 ${depMeta.nameZh}`;
-    return "官方 · 已启用";
-  }
   if (depMeta) return `官方 · 联动 ${depMeta.nameZh}`;
-  return "官方 · 未启用";
+  return "官方";
 }
 
 function galleryActionLabel(
@@ -485,8 +480,8 @@ export function MobileSdkPluginDetailPage({
                 </Text>
                 <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>
                   {depOn
-                    ? "联动插件已开启，可直接协同输出。"
-                    : "当前未开启联动插件，将使用本地兜底能力；开启后效果更完整。"}
+                    ? "已开启联动"
+                    : "未开启，当前使用本地兜底"}
                 </Text>
                 {onNavigatePlugin && depMeta ? (
                   <Pressable
@@ -883,28 +878,30 @@ export function MobileSdkPluginCenter({
                       marginTop: 6,
                       flexDirection: "row",
                       alignItems: "center",
-                      justifyContent: "space-between",
+                      justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
                       gap: 8,
                     }}
                   >
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        height: 22,
-                        paddingHorizontal: 7,
-                        borderRadius: 4,
-                        borderWidth: 1,
-                        borderColor: p.divider,
-                        backgroundColor: p.surface2,
-                      }}
-                    >
-                      <MaterialCommunityIcons name={cat.icon as never} size={11} color={p.muted} />
-                      <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                        {cat.label}
-                      </Text>
-                    </View>
+                    {queryWords.length > 0 ? (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          height: 22,
+                          paddingHorizontal: 7,
+                          borderRadius: 4,
+                          borderWidth: 1,
+                          borderColor: p.divider,
+                          backgroundColor: p.surface2,
+                        }}
+                      >
+                        <MaterialCommunityIcons name={cat.icon as never} size={11} color={p.muted} />
+                        <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
+                          {cat.label}
+                        </Text>
+                      </View>
+                    ) : null}
                     <View
                       style={{
                         flexDirection: "row",
@@ -941,9 +938,6 @@ export function MobileSdkPluginCenter({
             <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
               <Text style={{ fontSize: 13, fontWeight: "700", color: p.ink }}>
                 {`${group.labelZh}（${items.length}）`}
-              </Text>
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint ?? p.muted, flexShrink: 1 }}>
-                {group.summaryZh}
               </Text>
             </View>
             <View

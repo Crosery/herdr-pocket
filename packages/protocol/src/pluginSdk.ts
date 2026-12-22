@@ -454,6 +454,25 @@ export function defineAssistantPlugin(
 }
 
 // ---------------------------------------------------------------------------
+// Marketplace Copy-Density & 4-Column Grid Visual Budget Constants (SSOT)
+// ---------------------------------------------------------------------------
+
+/** Maximum grapheme clusters for a single marketplace card title (keeps 1-line stability). */
+export const MARKETPLACE_CARD_TITLE_MAX_GRAPHEMES = 14 as const;
+/** Maximum grapheme clusters for a single marketplace card summary (prevents 3-line overflow). */
+export const MARKETPLACE_CARD_DESC_MAX_GRAPHEMES = 28 as const;
+/** Maximum visible status/category badges rendered on one marketplace card. */
+export const MARKETPLACE_CARD_MAX_BADGES = 1 as const;
+/** Maximum grapheme clusters for a section intro / subtitle when shown. */
+export const MARKETPLACE_SECTION_INTRO_MAX_GRAPHEMES = 24 as const;
+/** Desktop wide-viewport marketplace gallery grid column count. */
+export const MARKETPLACE_GRID_DESKTOP_COLUMNS = 4 as const;
+/** Maximum tolerated rendered card height drift across columns in the same gallery row (px). */
+export const MARKETPLACE_CARD_HEIGHT_TOLERANCE_PX = 2 as const;
+/** Maximum tolerated rendered card width drift across columns in the same gallery row (px). */
+export const MARKETPLACE_CARD_WIDTH_TOLERANCE_PX = 2 as const;
+
+// ---------------------------------------------------------------------------
 // Unified Official 15-Plugin Catalog Metadata (UI-safe SSOT for Desktop & Mobile)
 // ---------------------------------------------------------------------------
 
@@ -506,19 +525,19 @@ export const PLUGIN_AUDIENCE_META: Readonly<Record<AssistantPluginAudience, Plug
     id: "shared",
     labelZh: "智能体与小羊通用",
     shortLabelZh: "通用",
-    descriptionZh: "电脑里的编码智能体与私人助理小羊都能直接调用的能力",
+    descriptionZh: "智能体与小羊通用能力",
   },
   assistant: {
     id: "assistant",
     labelZh: "小羊专属插件",
     shortLabelZh: "小羊专属",
-    descriptionZh: "专供私人助理小羊调用的创意生图、生视频、表情包、资讯与推送工具",
+    descriptionZh: "小羊专属创意与资讯工具",
   },
   agent: {
     id: "agent",
     labelZh: "智能体协同守护",
     shortLabelZh: "智能体专用",
-    descriptionZh: "守护终端智能体稳定续跑、多机额度监控与工蜂协同",
+    descriptionZh: "终端智能体自动续跑与守护",
   },
 };
 
@@ -553,7 +572,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "AI 生图",
     version: "1.0.0",
     summary: "Generate, restyle, and refine images via OpenAI-compatible, Gemini, or custom HTTP endpoints.",
-    summaryZh: "支持 OpenAI 兼容、Gemini 与自定义 HTTP 接口生成与改图，并自动存入媒体库",
+    summaryZh: "文生图与改图，自动入库",
     icon: "image",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -603,7 +622,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "AI 生视频",
     version: "1.0.0",
     summary: "Text-to-video, image-to-video, and keyframe generation with async polling and storyboard planning.",
-    summaryZh: "支持文生视频、图生视频与首尾帧任务，可自动联动 AI 生图生成首帧并落盘 MP4",
+    summaryZh: "文生/图生视频与首尾帧",
     icon: "film",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -652,7 +671,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "智能表情包工坊",
     version: "1.0.0",
     summary: "Create single stickers, 4-6 expression packs, and search your personal sticker library.",
-    summaryZh: "联动 AI 生图制作单枚或 4–6 枚统一风格套图，支持本地矢量兜底与个人表情库秒查复用",
+    summaryZh: "制作与复用个人表情包",
     icon: "smile",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -691,7 +710,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "语音合成配音",
     version: "1.0.0",
     summary: "Synthesize natural speech audio clips and browse available voice profiles.",
-    summaryZh: "将文字转为自然语音片段并保存到媒体库，支持查看可用音色清单",
+    summaryZh: "文字转语音与多音色配音",
     icon: "volume-2",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -747,7 +766,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "矢量图表绘制",
     version: "1.0.0",
     summary: "Render crisp flowchart, sequence, bar chart, and comparison SVG graphics.",
-    summaryZh: "一键绘制流程图、时序图、柱状图与方案对比矢量图，直接内联展示",
+    summaryZh: "绘制流程图、时序图与图表",
     icon: "git-fork",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -778,7 +797,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "长文精读提炼",
     version: "1.0.0",
     summary: "Extract structured outlines, key points, and concrete action items from long documents.",
-    summaryZh: "快速抽取长文大纲、核心要点与待办行动项，理清负责人与截止线索",
+    summaryZh: "提炼长文大纲与待办要点",
     icon: "file-text",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -803,7 +822,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "多语境精准翻译",
     version: "1.0.0",
     summary: "Prepare domain-aware translation briefs with locked glossaries and verify term consistency.",
-    summaryZh: "构建带术语锁定的多语境翻译说明，自动校验占位符、数字与专有名词一致性",
+    summaryZh: "多语境翻译与术语一致校验",
     icon: "languages",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -833,7 +852,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "RSS 热点雷达",
     version: "1.0.0",
     summary: "Fetch RSS/Atom feeds with SSRF protection and aggregate topic digests.",
-    summaryZh: "安全拉取公开 RSS/Atom 订阅源并按主题去重聚合，内置内网地址拦截",
+    summaryZh: "拉取 RSS 并按主题聚合",
     icon: "rss",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -864,7 +883,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "网络搜索与网页阅读",
     version: "1.0.0",
     summary: "Multi-engine web search and public webpage reading with SSRF protection.",
-    summaryZh: "支持多引擎网络搜索与公开网页正文抓取，供小羊实时调研参考",
+    summaryZh: "联网搜索与网页正文阅读",
     icon: "book-open",
     defaultEnabled: false,
     isSdkPlugin: false,
@@ -881,7 +900,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "Herdr 终端协同",
     version: "1.0.0",
     summary: "Manage spaces, tabs, terminals, and running coding agents.",
-    summaryZh: "管理空间、标签、终端与运行中的 Agent",
+    summaryZh: "管理空间、终端与智能体",
     icon: "terminal",
     defaultEnabled: true,
     isSdkPlugin: false,
@@ -912,7 +931,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "Uniflo 会话记忆",
     version: "1.0.0",
     summary: "Search cross-harness session history, context, and usage statistics.",
-    summaryZh: "检索各 AI 工具的历史会话、上下文与用量",
+    summaryZh: "检索历史会话、上下文与用量",
     icon: "database",
     defaultEnabled: true,
     isSdkPlugin: false,
@@ -927,7 +946,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "AI 浏览器操作",
     version: "1.0.0",
     summary: "Control the built-in browser to open pages, interact, and inspect network requests.",
-    summaryZh: "操控内置浏览器打开网页、执行操作与查看网络请求",
+    summaryZh: "操控内置浏览器与抓包",
     icon: "globe",
     defaultEnabled: false,
     isSdkPlugin: false,
@@ -942,7 +961,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "代码与 Git",
     version: "1.0.0",
     summary: "Read-only inspection of repository Git status, diffs, and file contents.",
-    summaryZh: "只读查看仓库 Git 状态、差异与文件内容",
+    summaryZh: "只读查看代码与 Git 差异",
     icon: "folder-search",
     defaultEnabled: false,
     isSdkPlugin: false,
@@ -959,7 +978,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "晨晚报汇总编排",
     version: "1.0.0",
     summary: "Compose structured morning, evening, or weekly digests combining tasks and RSS feeds.",
-    summaryZh: "按晨报、晚报或周报版式聚合待办任务与热点资讯，可自动联动 RSS 雷达",
+    summaryZh: "自动汇总晨报、晚报与周报",
     icon: "calendar-clock",
     defaultEnabled: false,
     isSdkPlugin: true,
@@ -999,7 +1018,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
     nameZh: "Webhook 通知",
     version: "1.0.0",
     summary: "Connect custom HTTP POST endpoints as assistant tools.",
-    summaryZh: "接入自定义 HTTP POST 接口作为小羊工具",
+    summaryZh: "自定义 HTTP 回调通知",
     icon: "webhook",
     defaultEnabled: false,
     isSdkPlugin: false,

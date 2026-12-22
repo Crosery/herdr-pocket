@@ -7,7 +7,7 @@
   "nameZh": "智能表情包工坊",
   "version": "1.0.0",
   "summary": "Create single stickers, 4-6 expression packs, and search your personal sticker library.",
-  "summaryZh": "联动 AI 生图制作单枚或 4–6 枚统一风格套图，支持本地矢量兜底与个人表情库秒查复用",
+  "summaryZh": "制作与复用个人表情包",
   "icon": "smile",
   "defaultEnabled": false,
   "requires": ["image-gen"],
