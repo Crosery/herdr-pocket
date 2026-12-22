@@ -2721,12 +2721,23 @@ pub fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String,
     if raw_bytes.len() > MEM_HTML_MAX_BYTES {
         return Err("HTML 预览内容超过 32 MB 上限".into());
     }
-    let trimmed = file_name.trim().replace('\\', "/");
-    let base_name = Path::new(&trimmed)
+    // Strip ASCII/Unicode control characters (including \r, \n, \t, \0) from file/title names
+    // so multiline HTML <title> values never inject illegal control bytes into capability URLs.
+    let cleaned_name: String = file_name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned_name.trim().replace('\\', "/");
+    let raw_base = Path::new(&trimmed)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty() && s != "." && s != ".." && !s.contains('\0'))
-        .unwrap_or_else(|| "preview.html".to_string());
+        .unwrap_or_default();
+    let collapsed = raw_base.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base_name = if !collapsed.is_empty() && collapsed != "." && collapsed != ".." {
+        collapsed
+    } else {
+        "preview.html".to_string()
+    };
     let token = {
         let mut guard = mem_html_registry()
             .lock()
@@ -7207,6 +7218,38 @@ mod tests {
         assert!(issue_mem_html_preview_url("large-preview.html", &nine_mb_html).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_mem_html_preview_url_strips_control_chars_from_multiline_titles() {
+        let html = "<!doctype html><html><head><title>Delivery\nReport</title></head><body>ok</body></html>";
+        let url = issue_mem_html_preview_url("  Herdr\r\n\tDelivery\x00Report.html  \n", html)
+            .expect("sanitized multiline title must issue valid capability URL");
+        if cfg!(target_os = "windows") {
+            assert!(url.starts_with("http://pocket-local.localhost/cap/mem-"));
+        } else {
+            assert!(url.starts_with("pocket-local://localhost/cap/mem-"));
+        }
+        assert!(
+            !url.chars().any(|c| c.is_control()),
+            "issued capability URL must not contain raw control chars: {url}"
+        );
+        let lower = url.to_ascii_lowercase();
+        assert!(!lower.contains("%0a"), "must strip LF: {url}");
+        assert!(!lower.contains("%0d"), "must strip CR: {url}");
+        assert!(!lower.contains("%09"), "must strip TAB: {url}");
+        assert!(!lower.contains("%00"), "must strip NUL: {url}");
+        assert!(
+            url.ends_with("/Herdr%20Delivery%20Report.html"),
+            "unexpected sanitized segment in URL: {url}"
+        );
+
+        let only_ctrl = issue_mem_html_preview_url("\r\n\t\x00\x1f", html)
+            .expect("all-control-char filename must fall back cleanly");
+        assert!(
+            only_ctrl.ends_with("/preview.html"),
+            "all-control-char title must fall back to preview.html: {only_ctrl}"
+        );
     }
 
     #[test]

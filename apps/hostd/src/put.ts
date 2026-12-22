@@ -213,6 +213,10 @@ interface ChunkUploadSession {
   dir: string;
   partPath: string;
   receivedBytes: number;
+  /** Per-chunk-index exact written byte counts for out-of-order concurrent RPC uploads & zero-hole verification. */
+  receivedChunkRanges: Map<number, number>;
+  /** True when the upload received data via `terminal.putChunk` RPC (enables zero-hole check on finish). */
+  usedChunkRpc: boolean;
   startedAt: number;
   lastAt: number;
   transport: "loopback-http" | "http-direct" | "webrtc" | "chunk-rpc" | "unknown";
@@ -316,6 +320,8 @@ export class ChunkedPutManager {
       dir,
       partPath,
       receivedBytes: 0,
+      receivedChunkRanges: new Map(),
+      usedChunkRpc: false,
       startedAt: now,
       lastAt: now,
       transport: "unknown",
@@ -342,7 +348,8 @@ export class ChunkedPutManager {
     if (dataB64.length > maxChunkB64) throw new Error("单个分片超过大小上限");
     const buf = Buffer.from(dataB64, "base64");
     const offset = index * session.chunkBytes;
-    if (offset + buf.length > session.totalBytes + 4096) {
+    const expectedChunks = Math.ceil(session.totalBytes / session.chunkBytes);
+    if (index >= expectedChunks || offset + buf.length > session.totalBytes + 4096) {
       throw new Error("上传数据超出声明大小");
     }
     const fh = await open(session.partPath, "r+");
@@ -352,7 +359,13 @@ export class ChunkedPutManager {
       await fh.close();
     }
     session.transport = "chunk-rpc";
-    session.receivedBytes = Math.max(session.receivedBytes, offset + buf.length);
+    session.usedChunkRpc = true;
+    session.receivedChunkRanges.set(index, buf.length);
+    let totalReceived = 0;
+    for (const chunkLen of session.receivedChunkRanges.values()) {
+      totalReceived += chunkLen;
+    }
+    session.receivedBytes = totalReceived;
     session.lastAt = Date.now();
     return { receivedBytes: session.receivedBytes };
   }
@@ -361,6 +374,8 @@ export class ChunkedPutManager {
     const session = token ? this.byToken.get(token) : undefined;
     if (!session) return null;
     session.transport = "webrtc";
+    session.usedChunkRpc = false;
+    session.receivedChunkRanges.clear();
     const ws = createWriteStream(session.partPath, { flags: "w", mode: 0o600 });
     let written = 0;
     let settled = false;
@@ -473,6 +488,8 @@ export class ChunkedPutManager {
 
     const httpTransport = isLoopbackRemote(req.socket?.remoteAddress) ? "loopback-http" : "http-direct";
     session.transport = httpTransport;
+    session.usedChunkRpc = false;
+    session.receivedChunkRanges.clear();
     const httpStartedAt = Date.now();
     const ws = createWriteStream(session.partPath, { flags: "w", mode: 0o600 });
     let written = 0;
@@ -546,6 +563,24 @@ export class ChunkedPutManager {
       const info = await stat(session.partPath).catch(() => null);
       if (!info || info.size === 0 || session.receivedBytes === 0) {
         throw new Error("未收到有效文件内容");
+      }
+      if (session.usedChunkRpc) {
+        const expectedChunks = Math.ceil(session.totalBytes / session.chunkBytes);
+        let verifiedBytes = 0;
+        for (let idx = 0; idx < expectedChunks; idx += 1) {
+          const gotLen = session.receivedChunkRanges.get(idx);
+          const expectedLen =
+            idx < expectedChunks - 1
+              ? session.chunkBytes
+              : session.totalBytes - idx * session.chunkBytes;
+          if (gotLen === undefined || gotLen !== expectedLen) {
+            throw new Error(`上传分片不完整（缺失或异常分片 #${idx}），请重新上传`);
+          }
+          verifiedBytes += gotLen;
+        }
+        if (verifiedBytes !== session.totalBytes || info.size !== session.totalBytes) {
+          throw new Error("上传文件校验不完整，请重新上传");
+        }
       }
       let fallbackReason: string | undefined;
       if (session.source === "hc") {

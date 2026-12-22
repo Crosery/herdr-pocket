@@ -105,7 +105,10 @@ export function writeLocalBootstrapFile(path: string, file: DirectLocalBootstrap
 
 /** Host-side outbound queue depth telemetry returned in direct `pong` frames. */
 export interface DirectQueueStats {
+  /** Interactive control-channel buffered bytes (`hp-fast` / `hp-rpc`), excluding bulk queues. */
   bufferedBytes: number;
+  /** Separate bulk-lane / bulk-channel queue depth so file transfers never trip interactive congestion gates. */
+  bulkQueueBytes?: number;
   sctpOutboundChunks?: number;
   sctpSentChunks?: number;
   sctpFlightBytes?: number;

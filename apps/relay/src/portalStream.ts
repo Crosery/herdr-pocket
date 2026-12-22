@@ -53,8 +53,10 @@ export const PORTAL_STREAM_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 export const PORTAL_STREAM_CACHE_MAX_ENTRIES = 32;
 /** Maximum retention age (ms) for cached file blocks. */
 export const PORTAL_STREAM_CACHE_TTL_MS = 60_000;
-/** Bounded lookahead prefetch count (1 aligned block within the requested Range). */
-export const PORTAL_STREAM_PREFETCH_LOOKAHEAD_BLOCKS = 1;
+/** Bounded parallel lookahead prefetch window (4 aligned blocks within the requested Range). */
+export const PORTAL_STREAM_PREFETCH_LOOKAHEAD_BLOCKS = 4;
+/** Initial first-block slow-start prefetch width (avoids wasted reads on probe-and-seek aborts). */
+const PORTAL_STREAM_INITIAL_PREFETCH_BLOCKS = 2;
 /** RPC timeout (ms) for host `portal.fileTicket` validation during session creation. */
 export const PORTAL_STREAM_TICKET_TIMEOUT_MS = 15_000;
 /** RPC timeout (ms) for each `files.readChunk` block read. */
@@ -867,17 +869,21 @@ export class PortalStreamManager {
     let headersSent = false;
     try {
       let pos = start;
-      let nextBlockIndex = Math.floor(pos / this.blockBytes);
-      let pendingPrefetch: { index: number; promise: Promise<Buffer> } | null = null;
+      let blocksSent = 0;
+      const pendingPrefetches = new Map<number, Promise<Buffer>>();
 
-      const schedulePrefetch = (index: number): { index: number; promise: Promise<Buffer> } | null => {
-        if (PORTAL_STREAM_PREFETCH_LOOKAHEAD_BLOCKS <= 0) return null;
-        const blockStart = index * this.blockBytes;
-        if (blockStart > end || streamCtrl.signal.aborted) return null;
-        const promise = this.readAlignedBlock(session, index, streamCtrl.signal);
-        // Prevent unhandled rejection if stream aborts before prefetch is awaited.
-        promise.catch(() => {});
-        return { index, promise };
+      const fillPrefetchWindow = (fromIndex: number, maxLookahead: number): void => {
+        if (maxLookahead <= 0 || streamCtrl.signal.aborted) return;
+        for (let step = 0; step < maxLookahead; step += 1) {
+          const idx = fromIndex + step;
+          const blockStart = idx * this.blockBytes;
+          if (blockStart > end || streamCtrl.signal.aborted) break;
+          if (pendingPrefetches.has(idx)) continue;
+          const promise = this.readAlignedBlock(session, idx, streamCtrl.signal);
+          // Prevent unhandled rejection if stream aborts before prefetch is awaited.
+          promise.catch(() => {});
+          pendingPrefetches.set(idx, promise);
+        }
       };
 
       while (pos <= end) {
@@ -888,12 +894,11 @@ export class PortalStreamManager {
         const blockOffset = blockIndex * this.blockBytes;
 
         let blockBuf: Buffer;
-        if (pendingPrefetch && pendingPrefetch.index === blockIndex) {
-          const p = pendingPrefetch.promise;
-          pendingPrefetch = null;
-          blockBuf = await p;
+        const prefetched = pendingPrefetches.get(blockIndex);
+        if (prefetched) {
+          pendingPrefetches.delete(blockIndex);
+          blockBuf = await prefetched;
         } else {
-          pendingPrefetch = null;
           blockBuf = await this.readAlignedBlock(session, blockIndex, streamCtrl.signal);
         }
 
@@ -914,11 +919,16 @@ export class PortalStreamManager {
 
         const slice = blockBuf.subarray(sliceStart, sliceEnd);
         pos += slice.byteLength;
-        nextBlockIndex = blockIndex + 1;
+        blocksSent += 1;
 
-        // Kick off bounded 1-block prefetch within the requested range while flushing current bytes.
-        if (pos <= end && !pendingPrefetch) {
-          pendingPrefetch = schedulePrefetch(nextBlockIndex);
+        // Kick off bounded parallel lookahead prefetch within the requested range while flushing current bytes.
+        // Ramps from 2 blocks on the initial probe chunk to full 4-block parallel lookahead from block #2 onward.
+        if (pos <= end) {
+          const lookahead =
+            blocksSent === 1
+              ? Math.min(PORTAL_STREAM_INITIAL_PREFETCH_BLOCKS, PORTAL_STREAM_PREFETCH_LOOKAHEAD_BLOCKS)
+              : PORTAL_STREAM_PREFETCH_LOOKAHEAD_BLOCKS;
+          fillPrefetchWindow(blockIndex + 1, lookahead);
         }
 
         const canContinue = res.write(slice);

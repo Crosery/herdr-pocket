@@ -275,6 +275,33 @@ export function analyzeHtmlPreviewComplexity(
 
 /** ASCII control characters (`0x00–0x1F`, `0x7F`, including CR/LF/NUL/TAB) rejected before URL parsing. */
 const URL_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const URL_CONTROL_CHARS_GLOBAL_RE = /[\u0000-\u001f\u007f]+/g;
+
+/**
+ * Strips ASCII control characters (`\r`, `\n`, `\t`, `\0`, etc.) and path separators from an HTML
+ * `<title>` or file name so registered capability URLs always pass `isSafeCapabilityPathname`.
+ */
+export function sanitizeHtmlPreviewTitle(rawTitle: string | undefined, fallbackName = "preview.html"): string {
+  const clean = (value: string | undefined): string =>
+    typeof value === "string"
+      ? value
+          .replace(URL_CONTROL_CHARS_GLOBAL_RE, " ")
+          .replace(/[/\\]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : "";
+  const primary = clean(rawTitle);
+  if (primary && primary !== "." && primary !== "..") return primary;
+  const fallback = clean(fallbackName);
+  if (fallback && fallback !== "." && fallback !== "..") return fallback;
+  return "preview.html";
+}
+
+/** Extracts and sanitizes the `<title>` element from an HTML string, falling back cleanly when absent. */
+export function extractHtmlTitleFromText(html: string, fallbackName = "preview.html"): string {
+  const match = /<title>([^<]{1,512})<\/title>/i.exec(html);
+  return sanitizeHtmlPreviewTitle(match?.[1], fallbackName);
+}
 
 /** Dual-lane 32-bit FNV-1a parameters for zero-copy full-content HTML preview fingerprinting. */
 const FNV1A_32_OFFSET_A = 0x811c9dc5;

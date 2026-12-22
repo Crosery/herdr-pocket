@@ -36,6 +36,8 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   DIRECT_RPC_TIMER_GAP_MS,
+  WEBRTC_FILE_TRANSFER_METHODS,
+  WEBRTC_LONG_SERVER_METHODS,
   WEBRTC_SIGNAL_TIMEOUT_MS,
   DIRECT_RPC_WAKE_GRACE_MS,
   DirectError,
@@ -783,6 +785,36 @@ export const WEBRTC_STALL_BACKOFF_STEPS_MS = [
   30 * 60_000,
 ] as const;
 const WEBRTC_STALL_RESET_AFTER_CONNECTED_MS = 10 * 60_000;
+/**
+ * Maximum stall backoff (5 min) for a WebRTC link that previously proved healthy zero-loss traffic
+ * and was NOT evicted by `burst-probe-failed`, avoiding 30-minute bans after transient data spikes.
+ */
+export const DIRECT_STALL_BACKOFF_MAX_MS = 5 * 60_000;
+/** Minimum timeout (ms) granted when failing a standard RPC over from direct link to Relay. */
+export const RELAY_FAILOVER_MIN_TIMEOUT_MS = 12_000;
+/** Minimum timeout (ms) granted when failing a heavy server RPC (`WEBRTC_LONG_SERVER_METHODS`) over to Relay. */
+export const RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS = 20_000;
+
+/**
+ * Computes the Relay failover timeout budget after a direct RPC fails, ensuring remote Relay calls
+ * are never starved to a 3-second deadline after a 15-second direct timeout.
+ */
+export function computeRelayFailoverTimeoutMs(opts: {
+  method: RpcMethod;
+  requestedTimeoutMs: number;
+  directElapsedMs: number;
+  timerThrottled: boolean;
+}): number {
+  const isLongRpc = WEBRTC_LONG_SERVER_METHODS.has(opts.method);
+  const minFailoverMs = isLongRpc
+    ? RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS
+    : RELAY_FAILOVER_MIN_TIMEOUT_MS;
+  if (opts.timerThrottled) {
+    return Math.max(minFailoverMs, Math.min(opts.requestedTimeoutMs, DIRECT_RPC_WAKE_GRACE_MS));
+  }
+  const remaining = opts.requestedTimeoutMs - Math.round(opts.directElapsedMs);
+  return Math.max(minFailoverMs, Math.min(opts.requestedTimeoutMs, remaining));
+}
 
 /** Exponential cooldown after WebRTC stall evictions: 60s -> 5m -> 15m -> 30m. */
 export function webrtcStallBackoffMs(evictions: number): number {
@@ -2439,10 +2471,23 @@ class SocketClient {
         lastError: null,
       };
       if (!t) this.directTry.set(link.to, state);
+      const healthyStableReset =
+        Boolean(link.hasProvenHealthyTraffic) &&
+        typeof link.connectedDurationMs === "number" &&
+        link.connectedDurationMs >= REMOTE_STABLE_CLOSE_RESET_MS;
+      if (healthyStableReset) {
+        state.fails = 0;
+      }
       const prevEvictions =
-        link.connectedDurationMs > WEBRTC_STALL_RESET_AFTER_CONNECTED_MS ? 0 : state.stallEvictions;
+        healthyStableReset || link.connectedDurationMs > WEBRTC_STALL_RESET_AFTER_CONNECTED_MS
+          ? 0
+          : state.stallEvictions;
       const nextEvictions = prevEvictions + 1;
-      const backoffMs = webrtcStallBackoffMs(nextEvictions);
+      const rawBackoffMs = webrtcStallBackoffMs(nextEvictions);
+      const backoffMs =
+        Boolean(link.hasProvenHealthyTraffic) && link.lastEvictReason !== "burst-probe-failed"
+          ? Math.min(rawBackoffMs, DIRECT_STALL_BACKOFF_MAX_MS)
+          : rawBackoffMs;
       const evictedAt = Date.now();
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       state.stallEvictions = nextEvictions;
@@ -2573,16 +2618,23 @@ class SocketClient {
     }
     const link = this.direct.get(to);
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    const isFileTransferMethod = WEBRTC_FILE_TRANSFER_METHODS.has(method);
     const avoidWebRtcBulkOnRpc =
       relayReady &&
       link?.transportKind === "webrtc" &&
       (method === "terminal.put" || method === "terminal.putChunk");
-    const bypassCongestedDirect = Boolean(relayReady && link?.open && link.isCongested());
+    const bypassCongestedDirect = Boolean(
+      relayReady &&
+        link?.open &&
+        (isFileTransferMethod ? link.isDegradedForFileTransfer() : link.isCongested()),
+    );
     const webRtcDegraded = Boolean(
       relayReady &&
         link?.open &&
         link.transportKind === "webrtc" &&
-        link.isDegradedForInteractive(liveStore.get().rttMs),
+        (isFileTransferMethod
+          ? link.isDegradedForFileTransfer()
+          : link.isDegradedForInteractive(liveStore.get().rttMs)),
     );
 
     const route = chooseRpcRoute({
@@ -2647,13 +2699,12 @@ class SocketClient {
           safeToRetry: isSafeToRetryOnRelay(method, params),
         })
       ) {
-        const MIN_RELAY_FAILOVER_TIMEOUT_MS = 3_000;
-        const failoverTimeoutMs = timerThrottled
-          ? Math.max(MIN_RELAY_FAILOVER_TIMEOUT_MS, Math.min(timeoutMs, DIRECT_RPC_WAKE_GRACE_MS))
-          : Math.max(
-              MIN_RELAY_FAILOVER_TIMEOUT_MS,
-              Math.min(timeoutMs, timeoutMs - Math.round(directElapsedMs)),
-            );
+        const failoverTimeoutMs = computeRelayFailoverTimeoutMs({
+          method,
+          requestedTimeoutMs: timeoutMs,
+          directElapsedMs,
+          timerThrottled,
+        });
         logger[timerThrottled ? "info" : "warn"](
           "link.direct",
           `${method} ${err.code} on ${link.displayAddr} (${Math.round(directElapsedMs)}ms${timerThrottled ? ", timer throttled" : ""}); failing over to relay`,

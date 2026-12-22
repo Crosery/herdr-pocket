@@ -1523,11 +1523,24 @@ export class Host {
       const hostQueue = peer.queueStats?.();
       const ch = typeof f.ch === "string" ? f.ch : undefined;
       if (hostQueue) {
+        const bulkQueueBytes = hostQueue.bulkQueueBytes ?? 0;
+        // On WebRTC, interactive `queueBytes` reports only interactive channel buffering (`hp-fast`/`hp-rpc`)
+        // so in-flight bulk file/media transfers (`bulkLane`, `hp-bulk`, `hp-get`, `hp-portal`) do not trip
+        // Desktop's interactive congestion threshold; bulk depth is reported separately in `bulkQueueBytes`.
         const queueBytes =
-          (hostQueue.bufferedBytes ?? 0) +
-          (hostQueue.sctpFlightBytes ?? 0) +
-          (hostQueue.sctpOutboundChunks ?? 0) * 1200;
-        peer.send({ type: "pong", t: f.t, queueBytes, hostQueue, ...(ch ? { ch } : {}) });
+          peer.transportKind === "webrtc"
+            ? (hostQueue.bufferedBytes ?? 0)
+            : (hostQueue.bufferedBytes ?? 0) +
+              (hostQueue.sctpFlightBytes ?? 0) +
+              (hostQueue.sctpOutboundChunks ?? 0) * 1200;
+        peer.send({
+          type: "pong",
+          t: f.t,
+          queueBytes,
+          ...(bulkQueueBytes > 0 ? { bulkQueueBytes } : {}),
+          hostQueue,
+          ...(ch ? { ch } : {}),
+        });
       } else {
         peer.send({ type: "pong", t: f.t, ...(ch ? { ch } : {}) });
       }

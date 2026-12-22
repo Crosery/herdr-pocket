@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { Code2, ExternalLink, ShieldCheck } from "lucide-react";
 import { logger } from "../lib/log";
 import { native } from "../lib/native";
-import { overlayStore } from "./PocketUI";
+import { ModalOverlayDepthContext, overlayStore } from "./PocketUI";
 
 export interface IsolatedHtmlNativeAdapter {
   browserOpen: (id: string, url: string, bounds: { x: number; y: number; width: number; height: number }) => Promise<void>;
@@ -26,6 +26,7 @@ import {
   formatIsolatedHtmlSurfaceId,
   isValidBrowserSurfaceId,
   normalizeBrowserSurfaceId,
+  resolveIsolatedHtmlVisibility,
 } from "../lib/isolatedHtmlSurfaceId";
 
 export {
@@ -34,6 +35,7 @@ export {
   formatIsolatedHtmlSurfaceId,
   isValidBrowserSurfaceId,
   normalizeBrowserSurfaceId,
+  resolveIsolatedHtmlVisibility,
 };
 
 export interface IsolatedHtmlBounds {
@@ -71,15 +73,6 @@ export function areIsolatedHtmlBoundsEqual(
     a.viewportHeight === b.viewportHeight &&
     a.dpr === b.dpr
   );
-}
-
-/** Pure visibility predicate ensuring native child WebViews NEVER occlude modals, popovers, background tabs, or hidden windows. */
-export function resolveIsolatedHtmlVisibility(opts: {
-  active: boolean;
-  hidden: boolean;
-  overlaysOpen: number;
-}): boolean {
-  return Boolean(opts.active && !opts.hidden && opts.overlaysOpen === 0);
 }
 
 function formatCompactSize(bytes: number | null): string {
@@ -127,8 +120,14 @@ export function IsolatedHtmlPreviewStage({
   const latestUrlRef = useRef(url);
   latestUrlRef.current = url;
   const openedUrlRef = useRef<string | null>(null);
+  const baseOverlayDepth = useContext(ModalOverlayDepthContext);
   const overlaysOpen = overlayStore.use((s) => s.open);
-  const shouldShow = resolveIsolatedHtmlVisibility({ active, hidden, overlaysOpen });
+  const shouldShow = resolveIsolatedHtmlVisibility({
+    active,
+    hidden,
+    overlaysOpen,
+    baseOverlayDepth,
+  });
   const shouldShowRef = useRef(shouldShow);
   shouldShowRef.current = shouldShow;
   const prevShouldShowRef = useRef(shouldShow);

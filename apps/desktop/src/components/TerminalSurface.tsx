@@ -237,7 +237,10 @@ import {
 } from "../lib/terminalActivation";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
 import { getInteractiveRpcRoute, isDirectConnected, rpcCall, subscribeStream } from "../lib/relay";
-import { uploadRemoteFile } from "../lib/uploadLargeFile";
+import { DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES, uploadRemoteFile } from "../lib/uploadLargeFile";
+
+/** Threshold (512 KiB) for streaming non-image attachments over Relay in Web/H5 mode. */
+const RELAY_NON_RASTER_STREAM_THRESHOLD_BYTES = 512 * 1024;
 import { settingsStore } from "../lib/store";
 import {
   deleteKittyPlacementsScoped,
@@ -1266,9 +1269,11 @@ export function TerminalSurface({
           continue;
         }
         const isRaster = f.type.startsWith("image/") || /\.(?:jpe?g|png|webp|gif)$/i.test(f.name);
+        const directActive = isDirectConnected(agent.deviceId);
         const streamOverP2p =
           f.size > PUT_LIMITS.fileBytes ||
-          (f.size > 512 * 1024 && !isRaster && (!native.available() || isDirectConnected(agent.deviceId)));
+          (directActive && f.size > DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES) ||
+          (f.size > RELAY_NON_RASTER_STREAM_THRESHOLD_BYTES && !isRaster && !native.available());
         if (streamOverP2p) largeFiles.push(f);
         else smallFiles.push(f);
       }

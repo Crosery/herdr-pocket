@@ -95,7 +95,7 @@ export async function fetchPortalFileP2p(
     }
   }
   const link = getDirectLink(hostId);
-  if (link?.open && link.transportKind === "webrtc") {
+  if (link?.open && link.transportKind === "webrtc" && !link.isDegradedForFileTransfer()) {
     const got = await link.getFile(
       {
         token: ticket.token,
@@ -104,6 +104,7 @@ export async function fetchPortalFileP2p(
         ...(opts?.end !== undefined ? { end: opts.end } : {}),
       },
       opts?.onProgress,
+      { signal: opts?.signal },
     );
     if (got) return { ...got, via: "webrtc" };
   }

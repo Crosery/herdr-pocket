@@ -175,11 +175,30 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "agent.commands",
   "spaces.list",
   "portal.frame",
+  "portal.bundleHtml",
+  "portal.fileTicket",
   "files.read",
   "files.readChunk",
+  "files.write",
+  "terminal.put",
+  "terminal.putBegin",
+  "terminal.putChunk",
+  "terminal.putFinish",
   "git.status",
   "git.diff",
   "git.log",
+]);
+
+/**
+ * File & HTML preview/transfer RPCs that stay on open healthy WebRTC P2P even when interactive
+ * latency exceeds LAN-relay budgets or interactive queues are busy, degrading to Relay only on
+ * genuine transport faults (closed, timeout/stall, or UDP loss >= `WEBRTC_LOSS_DEGRADE_THRESHOLD`).
+ */
+export const WEBRTC_FILE_TRANSFER_METHODS = new Set<RpcMethod>([
+  "portal.fileTicket",
+  "portal.bundleHtml",
+  "files.read",
+  "files.readChunk",
 ]);
 
 /** Interactive terminal input/ack RPCs that keep strict 1.8s failover and immediate WebRTC stall eviction. */
@@ -261,6 +280,15 @@ interface PartialRpcChunk {
   received: number;
   bytes: number;
   expiresAt: number;
+  rpcId?: string;
+}
+
+export interface DroppedWebRtcChunkInfo {
+  id: string;
+  rpcId?: string;
+  reason: string;
+  bytes: number;
+  at: number;
 }
 
 interface PartialBinaryFrame {
@@ -639,14 +667,39 @@ const WEBRTC_STATS_INIT_MS = 600;
 const WEBRTC_STATS_POLL_MS = 1_500;
 const PUT_OPEN_TIMEOUT_MS = 8_000;
 const PUT_IDLE_TIMEOUT_MS = 20_000;
-const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
+/** Max wait (ms) for a WebRTC `hp-get` DataChannel to open and receive its initial `meta` header. */
+export const WEBRTC_GET_FILE_OPEN_TIMEOUT_MS = 6_000;
+/** Max silence (ms) between consecutive `hp-get` chunks before aborting the channel cleanly. */
+export const WEBRTC_GET_FILE_IDLE_TIMEOUT_MS = 15_000;
+/** Maximum bounded extra staggered pong re-probe rounds allowed while zero-loss downstream frames actively arrive. */
+export const WEBRTC_ACTIVE_RX_PONG_EXTRA_PROBES = 1;
+/** Single-entry UTF-16 byte cap (32 MiB = 16M chars) for one reassembled WebRTC `__chunk` RPC response. */
+export const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 /** Maximum concurrent incomplete WebRTC `__chunk` assemblies kept in memory. */
 export const MAX_WEBRTC_PARTIALS = 64;
-/** Maximum aggregate bytes held across all incomplete WebRTC `__chunk` assemblies. */
-export const MAX_WEBRTC_PARTIALS_BYTES = 8 * 1024 * 1024;
+/**
+ * Maximum aggregate UTF-16 bytes (48 MiB) held across all concurrent incomplete WebRTC `__chunk`
+ * assemblies so a single 12-16 MiB HTML RPC or 4x2 MiB concurrent file chunks reassemble without mutual eviction.
+ */
+export const MAX_WEBRTC_PARTIALS_BYTES = 48 * 1024 * 1024;
+/** Maximum chunk parts permitted in a single WebRTC `__chunk` RPC assembly. */
+const MAX_WEBRTC_CHUNK_PARTS = 2048;
+/** Maximum recently-dropped chunk IDs tracked so trailing fragments cannot recreate zombie entries. */
+const MAX_DROPPED_PARTIAL_IDS = 64;
 const WEBRTC_PARTIAL_TTL_MS = 30_000;
 const DC_HIGH_WATER = 512 * 1024;
 const DC_LOW_WATER = 256 * 1024;
+
+/** Linear prefix scan extracting the RPC `id` from chunk 0 of a serialized `rpc_result` frame. */
+const RPC_RESULT_CHUNK_ID_RE =
+  /"type"\s*:\s*"rpc_result"[\s\S]{0,64}?"id"\s*:\s*"([^"]{1,64})"|"id"\s*:\s*"([^"]{1,64})"[\s\S]{0,64}?"type"\s*:\s*"rpc_result"/;
+const RPC_RESULT_CHUNK_PREFIX_SCAN_CHARS = 256;
+
+function extractRpcResultIdFromChunkPart(part: string): string | undefined {
+  const head = part.length > RPC_RESULT_CHUNK_PREFIX_SCAN_CHARS ? part.slice(0, RPC_RESULT_CHUNK_PREFIX_SCAN_CHARS) : part;
+  const m = RPC_RESULT_CHUNK_ID_RE.exec(head);
+  return m?.[1] || m?.[2] || undefined;
+}
 
 export { splitWebRtcRpcPayload, mergeWebRtcCandidates };
 
@@ -1182,6 +1235,8 @@ export class DirectLink {
   private portalDc: RTCDataChannel | null = null;
   private partials = new Map<string, PartialRpcChunk>();
   private partialsBytes = 0;
+  private droppedPartialIds = new Map<string, number>();
+  private lastDroppedChunkError: DroppedWebRtcChunkInfo | null = null;
   private binPartials = new Map<number, PartialBinaryFrame>();
   private handlers: DirectHandlers;
   private pending = new Map<string, Pending>();
@@ -1222,10 +1277,13 @@ export class DirectLink {
   private healthyPortalRecoverySamples = 0;
   private portalWebRtcEligibleNotified = false;
   private missedPongs = 0;
+  private activeRxPongReprobes = 0;
   private consecutiveTimeouts = 0;
   private slowRpcCount = 0;
   private lastSlowRpcAt = 0;
+  private provenHealthyTraffic = false;
   private evictedForStall = false;
+  private evictedReason: string | null = null;
   private evictedAfterSleepGap = false;
   private closing = false;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
@@ -1383,6 +1441,21 @@ export class DirectLink {
 
   get wasSleepGap(): boolean {
     return this.evictedAfterSleepGap;
+  }
+
+  /** True once this link has completed real zero-loss bidirectional traffic (`pong` or `rpc_result`). */
+  get hasProvenHealthyTraffic(): boolean {
+    return this.provenHealthyTraffic;
+  }
+
+  /** Reason supplied to `evictForStall(reason)` when evicted, or `null` otherwise. */
+  get lastEvictReason(): string | null {
+    return this.evictedReason;
+  }
+
+  /** Most recent dropped/evicted WebRTC `__chunk` diagnostic record, if any. */
+  getLastDroppedChunkError(): DroppedWebRtcChunkInfo | null {
+    return this.lastDroppedChunkError;
   }
 
   getBufferedAmount(): number {
@@ -1546,6 +1619,23 @@ export class DirectLink {
     if (!this.open) return true;
     if (this.consecutiveTimeouts > 0) return true;
     if (this.transportKind === "webrtc" && this.getBufferedAmount() > WEBRTC_CONGESTED_BYTES) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * True only when this link has a genuine transport fault (closed, consecutive timeouts, burst probe
+   * timeout, or UDP loss >= `WEBRTC_LOSS_DEGRADE_THRESHOLD`). Decouples file/HTML transfer routing
+   * (`hp-get`, `hp-put`, `portal.fileTicket`, `files.read*`, `portal.bundleHtml`) from interactive
+   * RTT budgets and interactive/bulk queue depth.
+   */
+  isDegradedForFileTransfer(): boolean {
+    if (!this.open) return true;
+    if (this.transportKind !== "webrtc") return this.consecutiveTimeouts > 0;
+    if (this.consecutiveTimeouts > 0) return true;
+    if (this.burstProbeTimedOut) return true;
+    if (!Number.isFinite(this.udpLossRate) || this.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) {
       return true;
     }
     return false;
@@ -1843,6 +1933,7 @@ export class DirectLink {
   evictForStall(reason: string): void {
     if (this.closed || this.closing) return;
     this.closing = true;
+    this.evictedReason = reason;
     const rxGapMs = Date.now() - this.lastRxAt;
     this.evictedAfterSleepGap = rxGapMs > WEBRTC_EVICT_SLEEP_GAP_MS;
     this.evictedForStall = !this.evictedAfterSleepGap;
@@ -2186,8 +2277,38 @@ export class DirectLink {
     this.onDecodedFrame(frame);
   }
 
+  private failDroppedPartial(id: string, reason: string, bytes: number, rpcId?: string): void {
+    const now = Date.now();
+    this.lastDroppedChunkError = {
+      id,
+      ...(rpcId ? { rpcId } : {}),
+      reason,
+      bytes,
+      at: now,
+    };
+    while (this.droppedPartialIds.size >= MAX_DROPPED_PARTIAL_IDS) {
+      const oldest = this.droppedPartialIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.droppedPartialIds.delete(oldest);
+    }
+    this.droppedPartialIds.set(id, now + WEBRTC_PARTIAL_TTL_MS);
+    logger.warn(
+      "link.direct",
+      `webrtc __chunk dropped on ${this.displayAddr} (id=${id}, reason=${reason}, bytes=${bytes}${rpcId ? `, rpcId=${rpcId}` : ""})`,
+    );
+    if (rpcId) {
+      const pending = this.pending.get(rpcId);
+      if (pending) {
+        this.pending.delete(rpcId);
+        clearTimeout(pending.timer);
+        pending.reject(new DirectError("offline", `WebRTC 分片响应丢弃（${reason}）`, true));
+      }
+    }
+  }
+
   private handleWebRtcMessage(data: unknown): void {
     if (this.closed) return;
+    this.lastRxAt = Date.now();
     transportTraffic.add(this.linkKind, "rx", data);
     let raw = "";
     if (typeof data === "string") {
@@ -2267,26 +2388,47 @@ export class DirectLink {
     }
     if (frame.type === "__chunk") {
       const now = Date.now();
+      for (const [k, expiresAt] of this.droppedPartialIds) {
+        if (expiresAt < now) this.droppedPartialIds.delete(k);
+      }
       const deletePartial = (key: string) => {
         const existing = this.partials.get(key);
         if (!existing) return;
         this.partialsBytes = Math.max(0, this.partialsBytes - existing.bytes);
         this.partials.delete(key);
       };
-      for (const [k, v] of this.partials) {
-        if (v.expiresAt < now) deletePartial(k);
+      for (const [k, v] of [...this.partials.entries()]) {
+        if (v.expiresAt < now) {
+          deletePartial(k);
+          this.failDroppedPartial(k, "ttl-expired", v.bytes, v.rpcId);
+        }
       }
       const id = typeof frame.id === "string" ? frame.id : "";
       const idx = typeof frame.idx === "number" ? frame.idx : -1;
       const total = typeof frame.total === "number" ? frame.total : -1;
       const part = typeof frame.part === "string" ? frame.part : null;
-      if (!id || !Number.isInteger(idx) || !Number.isInteger(total) || total <= 0 || total > 2048 || idx < 0 || idx >= total || part === null) {
+      if (
+        !id ||
+        !Number.isInteger(idx) ||
+        !Number.isInteger(total) ||
+        total <= 0 ||
+        total > MAX_WEBRTC_CHUNK_PARTS ||
+        idx < 0 ||
+        idx >= total ||
+        part === null
+      ) {
         return;
       }
+      if (this.droppedPartialIds.has(id)) {
+        return;
+      }
+      const partRpcId = idx === 0 ? extractRpcResultIdFromChunkPart(part) : undefined;
       const chunkBytes = part.length * 2;
       const singleEntryByteCap = Math.min(RPC_MAX_PARTIAL_BYTES, MAX_WEBRTC_PARTIALS_BYTES);
       if (chunkBytes > singleEntryByteCap) {
+        const existing = this.partials.get(id);
         deletePartial(id);
+        this.failDroppedPartial(id, "entry-cap-exceeded", chunkBytes, existing?.rpcId ?? partRpcId);
         return;
       }
       let entry = this.partials.get(id);
@@ -2294,29 +2436,52 @@ export class DirectLink {
         while (this.partials.size >= MAX_WEBRTC_PARTIALS) {
           const oldestKey = this.partials.keys().next().value;
           if (oldestKey === undefined) break;
+          const evictedEntry = this.partials.get(oldestKey);
           deletePartial(oldestKey);
+          if (evictedEntry) {
+            this.failDroppedPartial(oldestKey, "max-entries-evicted", evictedEntry.bytes, evictedEntry.rpcId);
+          }
         }
-        entry = { total, parts: new Array(total), received: 0, bytes: 0, expiresAt: now + WEBRTC_PARTIAL_TTL_MS };
+        entry = {
+          total,
+          parts: new Array(total),
+          received: 0,
+          bytes: 0,
+          expiresAt: now + WEBRTC_PARTIAL_TTL_MS,
+          ...(partRpcId ? { rpcId: partRpcId } : {}),
+        };
         this.partials.set(id, entry);
+      } else if (!entry.rpcId && partRpcId) {
+        entry.rpcId = partRpcId;
       }
       if (entry.total !== total) return;
       if (entry.parts[idx] === undefined) {
         if (entry.bytes + chunkBytes > singleEntryByteCap) {
+          const failedBytes = entry.bytes + chunkBytes;
+          const failedRpcId = entry.rpcId ?? partRpcId;
           deletePartial(id);
+          this.failDroppedPartial(id, "entry-cap-exceeded", failedBytes, failedRpcId);
           return;
         }
         while (this.partialsBytes + chunkBytes > MAX_WEBRTC_PARTIALS_BYTES) {
           let evicted = false;
           for (const oldestKey of this.partials.keys()) {
             if (oldestKey === id) continue;
+            const evictedEntry = this.partials.get(oldestKey);
             deletePartial(oldestKey);
+            if (evictedEntry) {
+              this.failDroppedPartial(oldestKey, "total-budget-evicted", evictedEntry.bytes, evictedEntry.rpcId);
+            }
             evicted = true;
             break;
           }
           if (!evicted) break;
         }
         if (this.partialsBytes + chunkBytes > MAX_WEBRTC_PARTIALS_BYTES) {
+          const failedBytes = entry.bytes + chunkBytes;
+          const failedRpcId = entry.rpcId ?? partRpcId;
           deletePartial(id);
+          this.failDroppedPartial(id, "total-budget-exceeded", failedBytes, failedRpcId);
           return;
         }
         entry.bytes += chunkBytes;
@@ -2329,9 +2494,13 @@ export class DirectLink {
       deletePartial(id);
       try {
         const parsed = JSON.parse(entry.parts.join("")) as unknown;
-        if (!parsed || typeof parsed !== "object") return;
+        if (!parsed || typeof parsed !== "object") {
+          this.failDroppedPartial(id, "json-parse-failed", entry.bytes, entry.rpcId);
+          return;
+        }
         frame = parsed as Record<string, unknown>;
       } catch {
+        this.failDroppedPartial(id, "json-parse-failed", entry.bytes, entry.rpcId);
         return;
       }
     }
@@ -2359,7 +2528,9 @@ export class DirectLink {
       this.lastRealBidirectionalRxAt = now;
       this.lastPongAt = now;
       this.missedPongs = 0;
+      this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const rawQueue =
         (frame as { queueBytes?: unknown; txQueueBytes?: unknown }).queueBytes ??
@@ -2392,7 +2563,9 @@ export class DirectLink {
       this.lastBidirectionalRxAt = now;
       this.lastRealBidirectionalRxAt = now;
       this.missedPongs = 0;
+      this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const p = this.pending.get(frame.id);
       if (!p) return;
@@ -2459,9 +2632,39 @@ export class DirectLink {
             this.sendPing(urgent);
             return;
           }
+          // Under active zero-loss downstream data flow (e.g. multi-megabyte WebRTC file transfer),
+          // allow strictly ONE bounded staggered re-probe across hp-rpc & hp-fast instead of falsely
+          // killing a healthy link; true blackholes (silent rx or still missing pong) still evict promptly.
+          const rxIdleMs = Date.now() - this.lastRxAt;
+          if (
+            this.transportKind === "webrtc" &&
+            this.udpLossRate === 0 &&
+            rxIdleMs < WEBRTC_PONG_WAIT_MS &&
+            this.activeRxPongReprobes < WEBRTC_ACTIVE_RX_PONG_EXTRA_PROBES
+          ) {
+            this.activeRxPongReprobes += 1;
+            if (this.fastDcConfirmed) {
+              this.fastDcConfirmed = false;
+            }
+            logger.info(
+              "link.direct",
+              `deferring pong-timeout on active zero-loss WebRTC ${this.displayAddr} (rxIdle=${rxIdleMs}ms, reprobe=${this.activeRxPongReprobes}/${WEBRTC_ACTIVE_RX_PONG_EXTRA_PROBES})`,
+            );
+            this.sendPing(true);
+            if (this.fastDc && this.fastDc.readyState === "open") {
+              try {
+                const staggerPing = JSON.stringify({ type: "ping", t: Date.now(), ch: WEBRTC_FAST_CHANNEL });
+                this.fastDc.send(staggerPing);
+                transportTraffic.add(this.linkKind, "tx", staggerPing);
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
           logger.warn(
             "link.direct",
-            `direct pong timeout on ${this.displayAddr} (${Date.now() - this.lastBidirectionalRxAt}ms bidirectional idle, ${Date.now() - this.lastRxAt}ms rx idle)`,
+            `direct pong timeout on ${this.displayAddr} (${Date.now() - this.lastBidirectionalRxAt}ms bidirectional idle, ${rxIdleMs}ms rx idle)`,
           );
           this.evictForStall("pong-timeout");
         }, PONG_DRAIN_GRACE_MS);
@@ -2619,6 +2822,7 @@ export class DirectLink {
         }
       };
       dc.onmessage = (ev) => {
+        this.lastRxAt = Date.now();
         transportTraffic.add(this.linkKind, "rx", ev.data);
         if (typeof ev.data !== "string") return;
         bumpTimer(PUT_IDLE_TIMEOUT_MS);
@@ -2645,8 +2849,18 @@ export class DirectLink {
   async getFile(
     req: { token: string; path?: string; start?: number; end?: number },
     onProgress?: (loaded: number, total: number) => void,
+    opts?: {
+      signal?: AbortSignal;
+      openTimeoutMs?: number;
+      idleTimeoutMs?: number;
+    },
   ): Promise<{ blob: Blob; mime: string; size: number } | null> {
-    if (this.transportKind !== "webrtc" || !this.pc || !this.open) return null;
+    if (this.transportKind !== "webrtc" || !this.pc || !this.open || this.isDegradedForFileTransfer()) {
+      return null;
+    }
+    if (opts?.signal?.aborted) return null;
+    const openTimeoutMs = opts?.openTimeoutMs ?? WEBRTC_GET_FILE_OPEN_TIMEOUT_MS;
+    const idleTimeoutMs = opts?.idleTimeoutMs ?? WEBRTC_GET_FILE_IDLE_TIMEOUT_MS;
     const dc = this.pc.createDataChannel(WEBRTC_GET_CHANNEL, { ordered: true });
     dc.binaryType = "arraybuffer";
 
@@ -2656,10 +2870,26 @@ export class DirectLink {
       let totalSize = 0;
       let loaded = 0;
       const parts: BlobPart[] = [];
+      let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const bumpTimer = (ms: number) => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          logger.warn("link.direct", `webrtc hp-get timed out after ${ms}ms on ${this.displayAddr}`);
+          finish(null);
+        }, ms);
+      };
+
+      const onAbort = () => finish(null);
 
       const finish = (out: { blob: Blob; mime: string; size: number } | null) => {
         if (settled) return;
         settled = true;
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+        opts?.signal?.removeEventListener("abort", onAbort);
         dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
         try {
           dc.close();
@@ -2669,7 +2899,11 @@ export class DirectLink {
         resolve(out);
       };
 
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      bumpTimer(openTimeoutMs);
+
       dc.onopen = () => {
+        bumpTimer(openTimeoutMs);
         try {
           const command = JSON.stringify({ type: "get", ...req });
           dc.send(command);
@@ -2679,6 +2913,7 @@ export class DirectLink {
         }
       };
       dc.onmessage = (ev) => {
+        this.lastRxAt = Date.now();
         transportTraffic.add(this.linkKind, "rx", ev.data);
         if (typeof ev.data === "string") {
           try {
@@ -2686,6 +2921,7 @@ export class DirectLink {
             if (msg.type === "meta") {
               mime = msg.mime || mime;
               totalSize = Number(msg.size ?? 0);
+              bumpTimer(idleTimeoutMs);
             } else if (msg.type === "eof") {
               finish({ blob: new Blob(parts, { type: mime }), mime, size: totalSize || loaded });
             } else if (msg.type === "error") {
@@ -2698,6 +2934,7 @@ export class DirectLink {
         }
         const bytes = rawToBytesSync(ev.data);
         if (bytes) {
+          bumpTimer(idleTimeoutMs);
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
           parts.push(copy.buffer);
@@ -2913,6 +3150,7 @@ export class DirectLink {
     for (const w of this.pongWaiters.splice(0)) w(null);
     this.partials.clear();
     this.partialsBytes = 0;
+    this.droppedPartialIds.clear();
     this.binPartials.clear();
     if (this.ws) {
       this.ws.onopen = this.ws.onmessage = this.ws.onclose = this.ws.onerror = null;

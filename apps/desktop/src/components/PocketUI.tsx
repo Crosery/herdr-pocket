@@ -30,6 +30,14 @@ import { createStore } from "../lib/store";
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
 export const overlayStore = createStore<{ open: number }>({ open: 0 });
 
+/**
+ * Overlay depth inherited by children inside an active `<PocketModal>` (0 outside any modal,
+ * 1 inside a top-level modal such as `PortalViewerModal`, 2+ for nested modals). Allows native
+ * child WebViews mounted inside a modal to remain visible while that modal is topmost and hide
+ * immediately whenever a higher-layer modal, confirm dialog, or dropdown opens above it.
+ */
+export const ModalOverlayDepthContext = createContext<number>(0);
+
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
@@ -564,9 +572,16 @@ export function PocketModal({
 }) {
   const reactId = useId();
   const modalId = `pk-modal:${reactId}`;
+  const parentOverlayDepth = useContext(ModalOverlayDepthContext);
+  const stackIndex = modalStackStore.use((s) => s.stack.indexOf(modalId));
   const isTopModal = useIsTopModal(modalId);
-  const isInStack = modalStackStore.use((s) => s.stack.includes(modalId));
+  const isInStack = stackIndex >= 0;
   const suspended = open && isInStack && !isTopModal;
+  const ownOverlayDepth = !open
+    ? parentOverlayDepth
+    : suspended
+      ? 0
+      : Math.max(parentOverlayDepth + 1, stackIndex + 1);
 
   useIsomorphicLayoutEffect(() => {
     if (!open) return;
@@ -647,7 +662,9 @@ export function PocketModal({
               </Dialog.Close>
             </div>
           )}
-          {children}
+          <ModalOverlayDepthContext.Provider value={ownOverlayDepth}>
+            {children}
+          </ModalOverlayDepthContext.Provider>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

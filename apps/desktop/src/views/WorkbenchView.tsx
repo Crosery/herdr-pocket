@@ -103,6 +103,7 @@ import {
   isWebHtmlPreview,
   resolveHtmlPreview,
   resolveInlineHtmlPreviewDecision,
+  sanitizeHtmlPreviewTitle,
   shouldUseIsolatedNativeHtmlPreview,
   waitForDirectTicket,
   type HtmlPreview,
@@ -171,7 +172,13 @@ import {
   resolveMediaBlobUrlFromBytes,
 } from "../lib/chunkedMediaFetch";
 import { buildPortalP2pUrl, fetchPortalFileP2p, requestDesktopRelayPortalStreamUrl } from "../lib/portalClient";
-import { getActiveToken, getDirectEndpoint, getDirectLink, readCoalescer, rpcCall, RelayError } from "../lib/relay";
+import {
+  fetchRemoteHtmlBundleWithFallback,
+  loadRemoteTextFileConcurrent,
+  resolveRemoteP2pFilePreview,
+  WEBRTC_FILE_TICKET_TIMEOUT_MS,
+} from "../lib/remoteFileFetch";
+import { getActiveToken, getDirectEndpoint, getDirectLink, nudgeDirectForPortal, readCoalescer, rpcCall, RelayError } from "../lib/relay";
 import {
   getOptimisticAgentsVersion,
   isOptimisticAgentKey,
@@ -2842,13 +2849,11 @@ export function FileViewer({
   const [p2pStreamUrl, setP2pStreamUrl] = useState<string | null>(null);
   const [p2pResolvedFor, setP2pResolvedFor] = useState<string | null>(null);
   const localId = useLocalHostDeviceId();
-  const directAddrForHost = liveStore.use((s) => (agent?.deviceId ? s.direct[agent.deviceId] : undefined));
   const agentRef = useRef(agent);
   agentRef.current = agent;
   const agentKey = agent?.key;
   const agentDeviceId = agent?.deviceId;
   const agentCwd = agent?.cwd;
-  const hostOffline = liveStore.use((s) => (agentDeviceId ? s.devices[agentDeviceId]?.online === false : false));
   const dataRef = useRef(data);
   dataRef.current = data;
   const loadedInfoRef = useRef<{ agentKey: string; reqPath: string; resolvedPath?: string; streamUrl: string | null } | null>(null);
@@ -2892,6 +2897,13 @@ export function FileViewer({
     absPath: tab.absPath,
   });
   const isLocalOwner = canRevealLocal;
+  const effectiveRemoteDeviceId = agentDeviceId ?? (!isLocalOwner ? inferredAgentDeviceId : undefined);
+  const directAddrForHost = liveStore.use((s) =>
+    effectiveRemoteDeviceId ? s.direct[effectiveRemoteDeviceId] : undefined,
+  );
+  const hostOffline = liveStore.use((s) =>
+    effectiveRemoteDeviceId ? s.devices[effectiveRemoteDeviceId]?.online === false : false,
+  );
   const localTarget = resolveLocalActionTarget({
     path: tab.path,
     absPath: tab.absPath,
@@ -2964,14 +2976,26 @@ export function FileViewer({
     return () => { alive = false; };
   }, [checkingOwner]);
 
+  useEffect(() => {
+    if (
+      isLocalOwner ||
+      checkingOwner ||
+      !effectiveRemoteDeviceId ||
+      directAddrForHost ||
+      !(isDirectStreamMedia || isDirectFetchBinary || isHtml)
+    ) {
+      return;
+    }
+    nudgeDirectForPortal(effectiveRemoteDeviceId);
+  }, [checkingOwner, directAddrForHost, effectiveRemoteDeviceId, isDirectFetchBinary, isDirectStreamMedia, isHtml, isLocalOwner]);
+
   const remoteP2pKey =
     !checkingOwner && !isLocalOwner &&
     !streamError &&
-    agentDeviceId &&
-    agentKey &&
+    effectiveRemoteDeviceId &&
     (isDirectStreamMedia || isDirectFetchBinary || isHtml) &&
-    (Boolean(directAddrForHost) || Boolean(getDirectEndpoint(agentDeviceId)))
-      ? `${agentKey}\u0000${tab.absPath || tab.path}`
+    (Boolean(directAddrForHost) || Boolean(getDirectEndpoint(effectiveRemoteDeviceId)))
+      ? `${effectiveRemoteDeviceId}\u0000${agentKey ?? ""}\u0000${tab.absPath || tab.path}`
       : null;
 
   useEffect(() => {
@@ -2981,7 +3005,7 @@ export function FileViewer({
   }, [p2pStreamUrl]);
 
   useEffect(() => {
-    if (!remoteP2pKey || !agentDeviceId || !agentKey) {
+    if (!remoteP2pKey || !effectiveRemoteDeviceId) {
       setP2pStreamUrl(null);
       setP2pResolvedFor(null);
       return;
@@ -2991,79 +3015,105 @@ export function FileViewer({
     const probeCtrl = new AbortController();
     const onParentAbort = () => probeCtrl.abort();
     ctrl.signal.addEventListener("abort", onParentAbort, { once: true });
-    const timeout = window.setTimeout(() => probeCtrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
-    const ticketRequest = rpcCall(agentDeviceId, "portal.fileTicket", {
-      agent: agentKey,
-      path: tab.absPath || tab.path,
-      ...(agentCwd ? { cwd: agentCwd } : {}),
-    }, DIRECT_PREVIEW_TIMEOUT_MS);
+    const link = getDirectLink(effectiveRemoteDeviceId);
+    const hasHealthyWebRtc = Boolean(
+      link?.open && link.transportKind === "webrtc" && !link.isDegradedForFileTransfer(),
+    );
+    const ticketTimeoutMs = hasHealthyWebRtc ? WEBRTC_FILE_TICKET_TIMEOUT_MS : DIRECT_PREVIEW_TIMEOUT_MS;
+    const timeout = window.setTimeout(() => probeCtrl.abort(), ticketTimeoutMs);
+    const targetPath = tab.absPath || tab.path;
+    const ticketRequest = rpcCall(
+      effectiveRemoteDeviceId,
+      "portal.fileTicket",
+      {
+        ...(agentKey ? { agent: agentKey } : {}),
+        path: targetPath,
+        ...(agentCwd ? { cwd: agentCwd } : {}),
+      },
+      ticketTimeoutMs,
+    );
     void waitForDirectTicket(ticketRequest, probeCtrl.signal)
       .then(async (ticket) => {
         if (!alive) return;
         if (!ticket.isDir) setFetchedSize(ticket.size);
-        const candidateUrl = !ticket.isDir ? buildPortalP2pUrl(agentDeviceId, ticket) : null;
-        if (candidateUrl) {
-          // Verify P2P HTTP port is directly reachable before pointing iframes/media at it.
-          const ok = await fetch(candidateUrl, {
-            method: "HEAD",
-            signal: probeCtrl.signal,
-          })
-            .then((r) => r.ok)
-            .catch(() => false);
-          if (!alive) return;
-          if (ok) {
-            setP2pStreamUrl(candidateUrl);
-            setP2pResolvedFor(remoteP2pKey);
-            return;
-          }
-        }
+        // Reset LAN HTTP HEAD probe timeout strictly to DIRECT_PREVIEW_TIMEOUT_MS while keeping ctrl alive for WebRTC hp-get.
         window.clearTimeout(timeout);
-        if (!ticket.isDir && isDirectStreamMedia) {
-          const relayServer = settingsStore.get().server;
-          const relayToken = getActiveToken(relayServer);
-          const relayStreamUrl = await requestDesktopRelayPortalStreamUrl({
-            server: relayServer,
-            token: relayToken,
-            deviceId: agentDeviceId,
-            agent: agentKey,
-            path: tab.absPath || tab.path,
-            ...(agentCwd ? { cwd: agentCwd } : {}),
+        const lanProbeCtrl = new AbortController();
+        const onLanParentAbort = () => lanProbeCtrl.abort();
+        ctrl.signal.addEventListener("abort", onLanParentAbort, { once: true });
+        const lanTimer = window.setTimeout(() => lanProbeCtrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
+        try {
+          const liveLink = getDirectLink(effectiveRemoteDeviceId);
+          const resolved = await resolveRemoteP2pFilePreview({
+            ticket,
+            fallbackTitle: tab.title || tab.path,
+            isDirectStreamMedia,
+            isDirectFetchBinary,
+            isHtml,
+            nativeAvailable: native.available(),
+            currentOrigin: typeof window !== "undefined" ? window.location?.origin : null,
+            hasHealthyWebRtc: Boolean(
+              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
+            ),
+            probeSignal: lanProbeCtrl.signal,
             signal: ctrl.signal,
+            buildLanHttpUrl: () => buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
+            fetchWebRtcFile: (tkt, sig) =>
+              fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, {
+                signal: sig,
+                onProgress: (loadedBytes, totalBytes) => {
+                  if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
+                },
+              }),
+            requestRelayStreamUrl: (sig) => {
+              const relayServer = settingsStore.get().server;
+              const relayToken = getActiveToken(relayServer);
+              return requestDesktopRelayPortalStreamUrl({
+                server: relayServer,
+                token: relayToken,
+                deviceId: effectiveRemoteDeviceId,
+                ...(agentKey ? { agent: agentKey } : {}),
+                path: targetPath,
+                ...(agentCwd ? { cwd: agentCwd } : {}),
+                signal: sig,
+              });
+            },
           });
           if (!alive) return;
-          if (relayStreamUrl) {
-            setP2pStreamUrl(relayStreamUrl);
-            setP2pResolvedFor(remoteP2pKey);
-            return;
-          }
-        }
-        const link = getDirectLink(agentDeviceId);
-        if (!ticket.isDir && link?.open && link.transportKind === "webrtc" && ticket.size <= 128 * 1024 * 1024) {
-          if (isDirectStreamMedia) {
-            const got = await fetchPortalFileP2p(agentDeviceId, ticket);
-            if (!alive) return;
-            setP2pStreamUrl(got ? URL.createObjectURL(got.blob) : null);
-            setP2pResolvedFor(remoteP2pKey);
-            return;
-          }
-          if (isDirectFetchBinary) {
-            const got = await fetchPortalFileP2p(agentDeviceId, ticket);
-            if (!alive) return;
-            if (got) {
-              const buf = new Uint8Array(await got.blob.arrayBuffer());
-              setFetchedSize(got.size || buf.byteLength);
-              setFetchedBytes(buf);
-            }
+          setLoadProgress(null);
+          if (resolved.kind === "stream-url") {
+            setP2pStreamUrl(resolved.url);
+          } else if (resolved.kind === "web-blob-html") {
+            setP2pStreamUrl(URL.createObjectURL(new Blob([resolved.html], { type: "text/html;charset=utf-8" })));
+          } else if (resolved.kind === "media-blob") {
+            setP2pStreamUrl(URL.createObjectURL(resolved.blob));
+          } else if (resolved.kind === "binary-bytes") {
+            setFetchedSize(resolved.size);
+            setFetchedBytes(resolved.bytes);
             setP2pStreamUrl(null);
-            setP2pResolvedFor(remoteP2pKey);
-            return;
+          } else if (resolved.kind === "p2p-html") {
+            const safeTitle = sanitizeHtmlPreviewTitle(resolved.title, tab.title || tab.path);
+            let htmlUrl: string | null = null;
+            if (native.available()) {
+              htmlUrl = await native.registerMemHtmlPreview(safeTitle, resolved.html).catch(() => null);
+            } else {
+              htmlUrl = URL.createObjectURL(new Blob([resolved.html], { type: "text/html;charset=utf-8" }));
+            }
+            if (!alive) return;
+            setFetchedSize(resolved.size);
+            setP2pStreamUrl(htmlUrl);
+          } else {
+            setP2pStreamUrl(null);
           }
+          setP2pResolvedFor(remoteP2pKey);
+        } finally {
+          window.clearTimeout(lanTimer);
+          ctrl.signal.removeEventListener("abort", onLanParentAbort);
         }
-        setP2pStreamUrl(null);
-        setP2pResolvedFor(remoteP2pKey);
       })
       .catch(() => {
         if (!alive) return;
+        setLoadProgress(null);
         setP2pStreamUrl(null);
         setP2pResolvedFor(remoteP2pKey);
       })
@@ -3078,12 +3128,12 @@ export function FileViewer({
       probeCtrl.abort();
       ctrl.abort();
     };
-  }, [agentCwd, agentDeviceId, agentKey, isDirectFetchBinary, isDirectStreamMedia, remoteP2pKey, tab.absPath, tab.path]);
+  }, [agentCwd, agentKey, effectiveRemoteDeviceId, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);
 
   const waitingForDirect = checkingOwner || (remoteP2pKey !== null && p2pResolvedFor !== remoteP2pKey);
   const directHtmlUrl = remoteP2pKey && !waitingForDirect ? p2pStreamUrl : null;
   const htmlKey = isHtml && !waitingForDirect
-    ? JSON.stringify([agentDeviceId, agentKey, isLocalOwner, agentCwd, tab.absPath, tab.path, directHtmlUrl, saveRev])
+    ? JSON.stringify([effectiveRemoteDeviceId, agentKey, isLocalOwner, agentCwd, tab.absPath, tab.path, directHtmlUrl, saveRev])
     : null;
   const directHtmlSize = directHtmlUrl ? fetchedSize ?? undefined : undefined;
   useEffect(() => {
@@ -3092,16 +3142,59 @@ export function FileViewer({
       return;
     }
     let alive = true;
+    const bundleCtrl = new AbortController();
     let blob: string | undefined;
     let bundledBytes: number | null = null;
     let bundledComplexity: HtmlPreviewComplexityAnalysis | undefined;
+    const targetPath = tab.absPath || tab.path;
     void resolveHtmlPreview({
       local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
       direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
-      bundle: agentDeviceId && agentKey ? () => rpcCall(agentDeviceId, "portal.bundleHtml", {
-        agent: agentKey, path: tab.absPath || tab.path, cwd: agentCwd,
-      }) : undefined,
-      fallbackBundleOnLocalMiss: Boolean(agentDeviceId && agentKey),
+      bundle: effectiveRemoteDeviceId
+        ? () => {
+            const liveLink = getDirectLink(effectiveRemoteDeviceId);
+            const hasHealthyWebRtc = Boolean(
+              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
+            );
+            return fetchRemoteHtmlBundleWithFallback({
+              fallbackTitle: tab.title || tab.path,
+              knownSize: fetchedSize,
+              signal: bundleCtrl.signal,
+              hasHealthyWebRtc,
+              onProgress: (loadedBytes, totalBytes) => {
+                if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
+              },
+              callBundleHtml: () =>
+                rpcCall(effectiveRemoteDeviceId, "portal.bundleHtml", {
+                  ...(agentKey ? { agent: agentKey } : {}),
+                  path: targetPath,
+                  ...(agentCwd ? { cwd: agentCwd } : {}),
+                }),
+              callFileTicket: () =>
+                rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", {
+                  ...(agentKey ? { agent: agentKey } : {}),
+                  path: targetPath,
+                  ...(agentCwd ? { cwd: agentCwd } : {}),
+                }),
+              fetchWebRtcFile: (ticket, sig) =>
+                fetchPortalFileP2p(effectiveRemoteDeviceId, ticket, {
+                  signal: sig,
+                  onProgress: (loadedBytes, totalBytes) => {
+                    if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
+                  },
+                }),
+              readChunk: (offset, length) =>
+                rpcCall(effectiveRemoteDeviceId, "files.readChunk", {
+                  ...(agentKey ? { agent: agentKey } : {}),
+                  path: targetPath,
+                  ...(agentCwd ? { cwd: agentCwd } : {}),
+                  offset,
+                  length,
+                }),
+            });
+          }
+        : undefined,
+      fallbackBundleOnLocalMiss: Boolean(effectiveRemoteDeviceId),
       fastFailLocalMissing: isLocalOwner,
       onLocalError: (err) => {
         logger.warn("files", "htmlPreview.local.failed", {
@@ -3111,14 +3204,16 @@ export function FileViewer({
       },
       register: async (title, html) => {
         if (!alive) return null;
+        const safeTitle = sanitizeHtmlPreviewTitle(title, tab.title || tab.path);
         bundledBytes = utf8ByteLength(html);
-        if (native.available()) return native.registerMemHtmlPreview(title, html);
+        if (native.available()) return native.registerMemHtmlPreview(safeTitle, html);
         bundledComplexity = analyzeHtmlPreviewComplexity(html, bundledBytes);
         blob = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
         return blob;
       },
     }).then((result) => {
       if (alive) {
+        setLoadProgress(null);
         const inferredBytes =
           result.size ?? bundledBytes ?? (result.srcDoc ? utf8ByteLength(result.srcDoc) : undefined);
         setHtmlResult({
@@ -3131,9 +3226,10 @@ export function FileViewer({
     });
     return () => {
       alive = false;
+      bundleCtrl.abort();
       if (blob) URL.revokeObjectURL(blob);
     };
-  }, [agentCwd, agentDeviceId, agentKey, directHtmlSize, directHtmlUrl, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path]);
+  }, [agentCwd, agentKey, directHtmlSize, directHtmlUrl, effectiveRemoteDeviceId, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path, tab.title]);
 
   // Only mount the iframe once its own document capability has resolved.
   const activeHtml = htmlResult?.capHtmlResolvedFor === htmlKey ? htmlResult : null;
@@ -3528,102 +3624,203 @@ export function FileViewer({
         }
         return slice;
       };
-      const full = await loadFileFull(
-        async ({ offset, maxBytes }) => {
-          const encOpt = chunkEncoding ? { encoding: chunkEncoding } : {};
-          if (isLocalDevice) {
-            if (!curAgent && tab.absPath) {
-              const localRes = await native.localReadFile({
-                path: tab.absPath,
-                offset,
-                maxBytes,
-                ...encOpt,
-              });
-              if (localRes) {
-                usedLocalRead = true;
-                return rememberChunkEncoding(localRes);
-              }
-            } else if (curAgent) {
-              const localRes = await native
-                .localReadFile({
-                  cwd: curAgent.cwd,
-                  path: localPathTarget,
+      const readDeviceId = curAgent?.deviceId ?? (!isLocalDevice ? effectiveRemoteDeviceId : undefined);
+      const readRemoteSlice = async (offset: number, maxBytes: number): Promise<ReadResult> => {
+        const encOpt = chunkEncoding ? { encoding: chunkEncoding } : {};
+        if (!readDeviceId) throw new Error("这个文件所在的 Agent 已经不在了。");
+        const primaryPath = curAgent ? tab.path : tab.absPath || tab.path;
+        try {
+          return rememberChunkEncoding(
+            await rpcCall(readDeviceId, "files.read", {
+              ...(curAgent ? { agent: curAgent.key } : {}),
+              path: primaryPath,
+              offset,
+              maxBytes,
+              ...encOpt,
+            }),
+          );
+        } catch (rpcErr) {
+          if (offset === 0 && isDirectoryReadError(rpcErr)) {
+            return listDirAsReadResult(primaryPath);
+          }
+          if (
+            offset === 0 &&
+            (rpcErr as RelayError)?.code === "not_found" &&
+            tab.absPath &&
+            tab.absPath !== primaryPath
+          ) {
+            try {
+              return rememberChunkEncoding(
+                await rpcCall(readDeviceId, "files.read", {
+                  ...(curAgent ? { agent: curAgent.key } : {}),
+                  path: tab.absPath,
                   offset,
                   maxBytes,
                   ...encOpt,
-                })
-                .catch((localErr) => {
-                  logger.warn("files", "files.read.local.fallback", {
-                    path: localPathTarget,
-                    error: localErr instanceof Error ? localErr.message : String(localErr),
-                  });
-                  return null;
-                });
-              if (localRes) {
-                usedLocalRead = true;
-                return rememberChunkEncoding(localRes);
+                }),
+              );
+            } catch (absErr) {
+              if (isDirectoryReadError(absErr)) {
+                return listDirAsReadResult(tab.absPath);
               }
+              throw absErr;
             }
           }
-          if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
+          throw rpcErr;
+        }
+      };
+
+      let full: {
+        slice: ReadResult;
+        text: string;
+        complete: boolean;
+        cappedBySafetyCeiling: boolean;
+        stalled: boolean;
+        partialError?: Error;
+      };
+
+      if (!isLocalDevice && readDeviceId) {
+        // Remote files: 1st slice via `files.read` (1 RTT for <= 1 MiB); truncated remote text/code
+        // upgrades to P2P binary or 4-concurrent `files.readChunk` instead of serial `loadFileFull`.
+        const first = await readRemoteSlice(0, FILE_FULL_LOAD_CHUNK_BYTES);
+        if (signal?.aborted) return null;
+        if (!first.binary && first.truncated && (first.size ?? 0) > 0) {
+          const remoteTargetPath = first.resolvedPath || tab.absPath || tab.path;
+          const resolvedFirstEncoding =
+            normalizeFileEncoding(first.encoding) ?? overrideEncoding ?? "utf-8";
           try {
-            return rememberChunkEncoding(
-              await rpcCall(curAgent.deviceId, "files.read", {
-                agent: curAgent.key,
-                path: tab.path,
-                offset,
-                maxBytes,
-                ...encOpt,
-              }),
+            const concurrentText = await loadRemoteTextFileConcurrent({
+              totalSize: first.size,
+              encoding: resolvedFirstEncoding,
+              hasDirectLink: Boolean(getDirectLink(readDeviceId)?.open),
+              signal,
+              onProgress: (loadedBytes, totalBytes) => {
+                if (!signal?.aborted && totalBytes > 0) {
+                  setLoadProgress({ loadedBytes, totalBytes });
+                }
+              },
+              callFileTicket: () =>
+                rpcCall(readDeviceId, "portal.fileTicket", {
+                  ...(curAgent ? { agent: curAgent.key } : {}),
+                  path: remoteTargetPath,
+                  ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}),
+                }),
+              fetchP2pFile: (ticket, sig) =>
+                fetchPortalFileP2p(readDeviceId, ticket, {
+                  signal: sig,
+                  onProgress: (loadedBytes, totalBytes) => {
+                    if (!signal?.aborted && totalBytes > 0) {
+                      setLoadProgress({ loadedBytes, totalBytes });
+                    }
+                  },
+                }),
+              readChunk: (offset, length) =>
+                rpcCall(readDeviceId, "files.readChunk", {
+                  ...(curAgent ? { agent: curAgent.key } : {}),
+                  path: remoteTargetPath,
+                  ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}),
+                  offset,
+                  length,
+                }),
+            });
+            if (signal?.aborted) return null;
+            full = {
+              slice: {
+                ...first,
+                text: concurrentText.text,
+                truncated: !concurrentText.complete,
+                bytes: Math.min(first.size, FILE_FULL_LOAD_MAX_BYTES),
+              },
+              text: concurrentText.text,
+              complete: concurrentText.complete,
+              cappedBySafetyCeiling: concurrentText.cappedBySafetyCeiling,
+              stalled: false,
+            };
+          } catch (concurrentErr) {
+            if (signal?.aborted || isAbortError(concurrentErr)) return null;
+            // Fallback to serial `loadFileFull` only for legacy hostd versions lacking `files.readChunk`.
+            full = await loadFileFull(
+              async ({ offset, maxBytes }) => (offset === 0 ? first : readRemoteSlice(offset, maxBytes)),
+              {
+                chunkBytes: FILE_FULL_LOAD_CHUNK_BYTES,
+                maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
+                signal,
+                onProgress: (p) => {
+                  if (!signal?.aborted && p.chunksLoaded >= 1 && p.loadedBytes < p.totalBytes) {
+                    setLoadProgress({ loadedBytes: p.loadedBytes, totalBytes: p.totalBytes });
+                  }
+                },
+              },
             );
-          } catch (rpcErr) {
-            if (offset === 0 && isDirectoryReadError(rpcErr)) {
-              return listDirAsReadResult(tab.path);
-            }
-            if (
-              offset === 0 &&
-              (rpcErr as RelayError)?.code === "not_found" &&
-              tab.absPath &&
-              tab.absPath !== tab.path
-            ) {
-              try {
-                return rememberChunkEncoding(
-                  await rpcCall(curAgent.deviceId, "files.read", {
-                    agent: curAgent.key,
-                    path: tab.absPath,
+          }
+        } else {
+          full = {
+            slice: first,
+            text: first.text ?? "",
+            complete: !first.truncated,
+            cappedBySafetyCeiling: false,
+            stalled: false,
+          };
+        }
+      } else {
+        full = await loadFileFull(
+          async ({ offset, maxBytes }) => {
+            const encOpt = chunkEncoding ? { encoding: chunkEncoding } : {};
+            if (isLocalDevice) {
+              if (!curAgent && tab.absPath) {
+                const localRes = await native.localReadFile({
+                  path: tab.absPath,
+                  offset,
+                  maxBytes,
+                  ...encOpt,
+                });
+                if (localRes) {
+                  usedLocalRead = true;
+                  return rememberChunkEncoding(localRes);
+                }
+              } else if (curAgent) {
+                const localRes = await native
+                  .localReadFile({
+                    cwd: curAgent.cwd,
+                    path: localPathTarget,
                     offset,
                     maxBytes,
                     ...encOpt,
-                  }),
-                );
-              } catch (absErr) {
-                if (isDirectoryReadError(absErr)) {
-                  return listDirAsReadResult(tab.absPath);
+                  })
+                  .catch((localErr) => {
+                    logger.warn("files", "files.read.local.fallback", {
+                      path: localPathTarget,
+                      error: localErr instanceof Error ? localErr.message : String(localErr),
+                    });
+                    return null;
+                  });
+                if (localRes) {
+                  usedLocalRead = true;
+                  return rememberChunkEncoding(localRes);
                 }
-                throw absErr;
               }
             }
-            throw rpcErr;
-          }
-        },
-        {
-          chunkBytes: FILE_FULL_LOAD_CHUNK_BYTES,
-          maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
-          signal,
-          onProgress: (p) => {
-            if (!signal?.aborted && p.chunksLoaded >= 1 && p.loadedBytes < p.totalBytes) {
-              setLoadProgress({ loadedBytes: p.loadedBytes, totalBytes: p.totalBytes });
-            }
+            return readRemoteSlice(offset, maxBytes);
           },
-        },
-      );
+          {
+            chunkBytes: FILE_FULL_LOAD_CHUNK_BYTES,
+            maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
+            signal,
+            onProgress: (p) => {
+              if (!signal?.aborted && p.chunksLoaded >= 1 && p.loadedBytes < p.totalBytes) {
+                setLoadProgress({ loadedBytes: p.loadedBytes, totalBytes: p.totalBytes });
+              }
+            },
+          },
+        );
+      }
       if (signal?.aborted) return null;
 
       const res = full.slice;
       if (
         res.truncated &&
         res.binary &&
-        curAgent &&
+        readDeviceId &&
         (res.size ?? 0) > 0 &&
         res.size <= FILE_FULL_LOAD_MAX_BYTES
       ) {
@@ -3637,9 +3834,9 @@ export function FileViewer({
             if (!signal?.aborted) setLoadProgress({ loadedBytes, totalBytes });
           },
           readChunk: (offset, length) =>
-            rpcCall(curAgent.deviceId, "files.readChunk", {
-              agent: curAgent.key,
-              path: tab.path,
+            rpcCall(readDeviceId, "files.readChunk", {
+              ...(curAgent ? { agent: curAgent.key } : {}),
+              path: curAgent ? tab.path : tab.absPath || tab.path,
               offset,
               length,
             }),
@@ -3687,7 +3884,7 @@ export function FileViewer({
       );
       return res;
     },
-    [agentCwd, agentDeviceId, agentKey, inferredAgentDeviceId, localStreamUrl, tab.absPath, tab.path],
+    [agentCwd, agentDeviceId, agentKey, effectiveRemoteDeviceId, inferredAgentDeviceId, localStreamUrl, tab.absPath, tab.path],
   );
 
   useEffect(() => {
@@ -3756,7 +3953,7 @@ export function FileViewer({
         ctrl.abort();
       };
     }
-    if (!agentKey && !(isLocalOwner && tab.absPath)) {
+    if (!agentKey && !effectiveRemoteDeviceId && !(isLocalOwner && tab.absPath)) {
       const msg = "这个文件所在的 Agent 已经不在了。";
       logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: inferredAgentDeviceId, error: msg });
       setError(msg);
@@ -3765,14 +3962,14 @@ export function FileViewer({
     read(ctrl.signal).catch((e) => {
       if (!ctrl.signal.aborted && !isAbortError(e)) {
         const msg = fileError(e);
-        logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: agentDeviceId, error: msg });
+        logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: effectiveRemoteDeviceId, error: msg });
         setError(msg);
       }
     });
     return () => {
       ctrl.abort();
     };
-  }, [agentDeviceId, agentKey, deferSource, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
+  }, [agentDeviceId, agentKey, deferSource, effectiveRemoteDeviceId, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
 
   const localDirectWritePath = data?.resolvedPath || localTargetPath;
   const canLocalDirectWrite = Boolean(native.available() && isLocalOwner && Boolean(localDirectWritePath?.trim()));
@@ -4348,14 +4545,15 @@ export function FileViewer({
       setTimeout(() => URL.revokeObjectURL(obj), 10_000);
       return;
     }
-    if (agent) {
-      void rpcCall(agent.deviceId, "portal.fileTicket", {
-        agent: agent.key,
-        path: tab.absPath || tab.path,
-        ...(agent.cwd ? { cwd: agent.cwd } : {}),
+    if (effectiveRemoteDeviceId) {
+      const targetPath = tab.absPath || tab.path;
+      void rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", {
+        ...(agentKey ? { agent: agentKey } : {}),
+        path: targetPath,
+        ...(agentCwd ? { cwd: agentCwd } : {}),
       })
         .then(async (ticket) => {
-          const p2p = await fetchPortalFileP2p(agent.deviceId, ticket);
+          const p2p = await fetchPortalFileP2p(effectiveRemoteDeviceId, ticket);
           if (p2p) {
             const obj = URL.createObjectURL(p2p.blob);
             triggerUrl(obj);
@@ -4363,8 +4561,12 @@ export function FileViewer({
             return;
           }
           const file = await receiveRelayFile(ticket, (offset, length) =>
-            rpcCall(agent.deviceId, "files.readChunk", {
-              agent: agent.key, path: tab.absPath || tab.path, cwd: agent.cwd, offset, length,
+            rpcCall(effectiveRemoteDeviceId, "files.readChunk", {
+              ...(agentKey ? { agent: agentKey } : {}),
+              path: targetPath,
+              ...(agentCwd ? { cwd: agentCwd } : {}),
+              offset,
+              length,
             }),
           );
           const obj = URL.createObjectURL(file);
@@ -4390,7 +4592,7 @@ export function FileViewer({
         <span>{platform === "macos" ? "访达" : "目录"}</span>
       </PocketButton>
     </>
-  ) : agent ? (
+  ) : effectiveRemoteDeviceId ? (
     <>
       {isHtml && activeHtmlUrl ? (
         <PocketButton

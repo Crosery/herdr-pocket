@@ -571,8 +571,31 @@ export async function bundleHtmlForRelay(
 
   checkBundleSize(Buffer.byteLength(html));
   const titleMatch = /<title>([^<]+)<\/title>/i.exec(html);
-  const title = titleMatch?.[1]?.trim() || basename(resolved.real);
+  const title = sanitizeBundledHtmlTitle(titleMatch?.[1], basename(resolved.real));
   return { html, title };
+}
+
+/** ASCII control characters (`0x00–0x1F`, `0x7F`, including `\r`, `\n`, `\t`, `\0`) stripped from HTML titles. */
+const HTML_TITLE_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+
+/**
+ * Sanitizes an extracted `<title>` or fallback filename so multiline / control-character titles
+ * never inject `\r`, `\n`, `\t`, NUL, or path separators into capability preview URLs.
+ */
+export function sanitizeBundledHtmlTitle(rawTitle: string | undefined, fallbackName: string): string {
+  const clean = (value: string | undefined): string =>
+    typeof value === "string"
+      ? value
+          .replace(HTML_TITLE_CONTROL_CHARS_RE, " ")
+          .replace(/[/\\]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : "";
+  const primary = clean(rawTitle);
+  if (primary && primary !== "." && primary !== "..") return primary;
+  const fallback = clean(fallbackName);
+  if (fallback && fallback !== "." && fallback !== "..") return fallback;
+  return "preview.html";
 }
 
 export async function listDirectoryForPortal(opts: {
