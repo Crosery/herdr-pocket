@@ -1189,6 +1189,18 @@ export async function readEntryMetadata(full: string, entry: FileEntry): Promise
   return entry;
 }
 
+let listFilesScanCount = 0;
+
+/** Exposes disk directory-scan count for deterministic single-flight stress tests. */
+export function getListFilesScanCountForTest(): number {
+  return listFilesScanCount;
+}
+
+/** Resets disk directory-scan count for deterministic single-flight stress tests. */
+export function resetListFilesScanCountForTest(): void {
+  listFilesScanCount = 0;
+}
+
 export async function listFiles(
   root: string | undefined,
   p: { path?: string; hidden?: boolean; all?: boolean; limit?: number },
@@ -1199,6 +1211,7 @@ export async function listFiles(
   if (!st.isDirectory()) throw new FilesError("bad_request", "这不是一个目录");
   const limit = clamp(p.limit, 1, FILES_LIMITS.listMax, FILES_LIMITS.list);
   let dirents;
+  listFilesScanCount += 1;
   try {
     dirents = await readdir(real, { withFileTypes: true });
   } catch (e) {

@@ -1430,6 +1430,7 @@ pub fn run() {
             commands::pick_file,
             commands::pick_files,
             commands::stage_local_attachment,
+            commands::local_list_files,
             commands::local_read_file,
             commands::local_write_file,
             commands::local_search_files,
@@ -1477,12 +1478,12 @@ pub fn run() {
 }
 
 pub use commands::{
-    issue_local_preview_url, issue_mem_html_preview_url, local_search_content_sync,
-    local_search_files_sync, mem_html_preview_stats, read_local_file_sync,
-    resolve_safe_local_file, resolve_safe_local_reveal_target, stage_local_attachment_to_dir,
-    trim_mem_html_previews, LocalDirEntry, LocalFileSlice, LocalSearchContentHit,
-    LocalSearchFileHit, LocalSearchResult, ResolvedLocalFile, MEM_HTML_PRESSURE_MAX_BYTES,
-    MEM_HTML_TOTAL_MAX_BYTES,
+    issue_local_preview_url, issue_mem_html_preview_url, local_list_files_sync,
+    local_search_content_sync, local_search_files_sync, mem_html_preview_stats,
+    read_local_file_sync, resolve_safe_local_file, resolve_safe_local_reveal_target,
+    stage_local_attachment_to_dir, trim_mem_html_previews, LocalDirEntry, LocalFileListEntry,
+    LocalFileListResult, LocalFileSlice, LocalSearchContentHit, LocalSearchFileHit,
+    LocalSearchResult, ResolvedLocalFile, MEM_HTML_PRESSURE_MAX_BYTES, MEM_HTML_TOTAL_MAX_BYTES,
 };
 #[cfg(target_os = "macos")]
 pub use config::MacosConfigWatcher;

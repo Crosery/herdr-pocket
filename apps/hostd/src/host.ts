@@ -40,11 +40,12 @@ import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  FILES_LIMITS,
   SILENT_USAGE_SAMPLE_LIMIT,
   SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
@@ -98,6 +99,7 @@ import {
   type RpcError,
   type RpcMethod,
   type RpcMethods,
+  type RpcResult,
   type ServerFrame,
   type StreamKind,
   type TerminalDataEvent,
@@ -1285,6 +1287,8 @@ export class Host {
   private coUpgradeChain: Promise<void> = Promise.resolve();
   /** Single-flight hc terminal refresh used when `files.list` races a freshly split local terminal. */
   private filesListHcRefreshInFlight: Promise<void> | null = null;
+  /** Single-flight coalescing map for concurrent identical `files.list` directory scans. */
+  private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -5776,6 +5780,31 @@ export class Host {
     }
   }
 
+  /** Coalesces concurrent identical `files.list` scans into 1 disk read to prevent multi-pane thundering herds. */
+  private listFilesSingleFlight(
+    scope: "host" | "agent",
+    resolvedRoot: string | undefined,
+    p: { path?: string; hidden?: boolean; all?: boolean; limit?: number },
+    opts: Parameters<typeof listFiles>[2],
+  ): Promise<RpcResult<"files.list">> {
+    const normRoot = resolvedRoot ? resolve(resolvedRoot) : "";
+    const normPath = typeof p.path === "string" ? p.path : "";
+    const normLimit =
+      typeof p.limit === "number" && Number.isFinite(p.limit)
+        ? Math.min(FILES_LIMITS.listMax, Math.max(1, Math.floor(p.limit)))
+        : FILES_LIMITS.list;
+    const key = `${scope}\0${normRoot}\0${normPath}\0${p.hidden ? 1 : 0}\0${p.all ? 1 : 0}\0${normLimit}`;
+    const existing = this.filesListInFlight.get(key);
+    if (existing) return existing;
+    const task = this.files(() => listFiles(resolvedRoot, p, opts)).finally(() => {
+      if (this.filesListInFlight.get(key) === task) {
+        this.filesListInFlight.delete(key);
+      }
+    });
+    this.filesListInFlight.set(key, task);
+    return task;
+  }
+
   /** herdr's and Uniflo's versions for host.info (hc's comes with its adapter). Missing programs stay out. */
   private async lookUpTools(): Promise<void> {
     const generation = this.upstreamGeneration;
@@ -7108,7 +7137,7 @@ export class Host {
         const safeRoot = cwdRaw
           ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real
           : homedir();
-        const r = await this.files(() => listFiles(safeRoot, p, { privateDirs, extraRoots }));
+        const r = await this.listFilesSingleFlight("host", safeRoot, p, { privateDirs, extraRoots });
         this.note("debug", "files", `files.list host "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`);
         return r;
       }
@@ -7137,7 +7166,7 @@ export class Host {
           throw e;
         }
       }
-      const r = await this.files(() => listFiles(a.cwd, p, { privateDirs: this.privateDirs }));
+      const r = await this.listFilesSingleFlight("agent", a.cwd, p, { privateDirs: this.privateDirs });
       this.note("debug", "files", `files.list ${a.localId} "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`, { agent: a.key });
       return r;
     },

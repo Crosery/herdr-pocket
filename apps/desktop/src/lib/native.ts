@@ -1281,6 +1281,44 @@ export const native = {
       throw new Error(typeof err === "string" ? err : (err as Error)?.message || String(err));
     }
   },
+  localListFiles: async (params: {
+    cwd: string;
+    path?: string;
+    hidden?: boolean;
+    all?: boolean;
+    limit?: number;
+  }): Promise<RpcResult<"files.list"> | null> => {
+    if (!inTauri()) return null;
+    try {
+      return await invoke<RpcResult<"files.list">>("local_list_files", {
+        cwd: params.cwd,
+        path: params.path ?? null,
+        hidden: params.hidden ?? null,
+        all: params.all ?? null,
+        limit: params.limit ?? null,
+      });
+    } catch (err) {
+      const raw = typeof err === "string" ? err : (err as Error)?.message || String(err);
+      const codedPrefixes: Array<[string, string]> = [
+        ["FORBIDDEN:", "forbidden"],
+        ["NOT_FOUND:", "not_found"],
+        ["BAD_REQUEST:", "bad_request"],
+      ];
+      for (const [prefix, code] of codedPrefixes) {
+        if (raw.startsWith(prefix)) {
+          const coded = new Error(raw.slice(prefix.length).trim() || raw) as Error & { code?: string };
+          coded.code = code;
+          throw coded;
+        }
+      }
+      if (/command\s+local_list_files\s+not\s+found|unknown\s+command/i.test(raw)) {
+        const unsupported = new Error(raw) as Error & { code?: string };
+        unsupported.code = "unsupported";
+        throw unsupported;
+      }
+      throw new Error(raw);
+    }
+  },
   localReadFile: async (params: {
     cwd?: string;
     path: string;

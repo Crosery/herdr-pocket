@@ -5278,6 +5278,383 @@ pub fn local_search_content_sync(
     })
 }
 
+const LOCAL_LIST_DEFAULT_LIMIT: usize = 500;
+const LOCAL_LIST_MAX_LIMIT: usize = 2000;
+const LOCAL_LIST_MAX_PATH_LEN: usize = 4096;
+
+/// Exact parity with `FILES_IGNORED` in `packages/protocol/src/index.ts`.
+fn is_files_list_ignored_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "node_modules"
+            | ".pnpm-store"
+            | "bower_components"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".cache"
+            | ".gradle"
+            | ".idea"
+            | "Pods"
+            | "DerivedData"
+            | "coverage"
+    )
+}
+
+/// Natural numeric case-insensitive filename comparison matching
+/// `Intl.Collator("en", { numeric: true, sensitivity: "base" })` + code-point tie-breaker.
+fn compare_file_names_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < ab.len() && bi < bb.len() {
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_digits = &ab[a_start..ai];
+            let b_digits = &bb[b_start..bi];
+            let a_trim = a_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map(|i| &a_digits[i..])
+                .unwrap_or(&b"0"[..]);
+            let b_trim = b_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map(|i| &b_digits[i..])
+                .unwrap_or(&b"0"[..]);
+            match a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim)) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+        let ac = a[ai..].chars().next().unwrap();
+        let bc = b[bi..].chars().next().unwrap();
+        ai += ac.len_utf8();
+        bi += bc.len_utf8();
+        let cmp = ac.to_lowercase().cmp(bc.to_lowercase());
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileListEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileListResult {
+    pub root: String,
+    pub path: String,
+    pub entries: Vec<LocalFileListEntry>,
+    pub truncated: bool,
+}
+
+pub(crate) fn local_list_files_sync_with_roots(
+    cwd: Option<&str>,
+    path: Option<&str>,
+    hidden: Option<bool>,
+    all: Option<bool>,
+    limit: Option<usize>,
+    cfg_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    extra_private_dirs: &[&Path],
+) -> Result<LocalFileListResult, String> {
+    let cwd_raw = cwd.map(str::trim).unwrap_or("");
+    if cwd_raw.is_empty() {
+        return Err("NOT_FOUND:这个 agent 没有工作目录".into());
+    }
+    let expanded_root = expand_home_path(cwd_raw).map_err(|e| format!("NOT_FOUND:{e}"))?;
+    if !expanded_root.is_absolute() {
+        return Err("NOT_FOUND:这个 agent 没有工作目录".into());
+    }
+    let real_root = fs::canonicalize(&expanded_root)
+        .map_err(|_| "NOT_FOUND:agent 的工作目录已经不在了".to_string())?;
+
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    let mut protected_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home_dir {
+        for sub in [
+            home.join(".agents").join("credentials"),
+            home.join("Library").join("Keychains"),
+        ] {
+            protected_dirs.push(fs::canonicalize(&sub).unwrap_or(sub));
+        }
+    }
+    for dir in extra_private_dirs {
+        protected_dirs.push(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    }
+
+    let check_protected_target = |candidate: &Path| -> Result<(), String> {
+        if is_private_agent_credentials_path(candidate) {
+            return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+        }
+        if let Some(ref cfg) = real_cfg {
+            if candidate.starts_with(cfg) {
+                return Err("FORBIDDEN:这是 herdr-pocket 自己的设置目录，不在这里显示".into());
+            }
+        }
+        for pdir in &protected_dirs {
+            if candidate.starts_with(pdir) {
+                return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+            }
+        }
+        Ok(())
+    };
+
+    // Guard the workspace root itself against sensitive/protected directories.
+    for comp in real_root.components() {
+        if let Component::Normal(seg) = comp {
+            if is_private_local_component(&seg.to_string_lossy()) {
+                return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+            }
+        }
+    }
+    check_protected_target(&real_root)?;
+
+    let raw = path.unwrap_or("").replace('\\', "/");
+    if raw.len() > LOCAL_LIST_MAX_PATH_LEN || raw.contains('\0') {
+        return Err("BAD_REQUEST:路径不对".into());
+    }
+    let looks_abs_or_home = raw.starts_with('/')
+        || raw == "~"
+        || raw.starts_with("~/")
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':');
+    if looks_abs_or_home {
+        return Err("BAD_REQUEST:路径要相对于 agent 的工作目录".into());
+    }
+
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return Err("FORBIDDEN:不能看工作目录以外的文件".into());
+    }
+    if parts.iter().any(|p| is_private_local_component(p))
+        || is_private_agent_credentials_path(&PathBuf::from(parts.join("/")))
+    {
+        return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+    }
+
+    let target_joined = parts.iter().fold(real_root.clone(), |acc, p| acc.join(p));
+    let real = fs::canonicalize(&target_joined)
+        .map_err(|_| "NOT_FOUND:没有这个文件或目录".to_string())?;
+    if !real.starts_with(&real_root) {
+        return Err("FORBIDDEN:这个链接指向工作目录以外，不能打开".into());
+    }
+    if let Ok(rel_from_root) = real.strip_prefix(&real_root) {
+        for comp in rel_from_root.components() {
+            if let Component::Normal(seg) = comp {
+                if is_private_local_component(&seg.to_string_lossy()) {
+                    return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+                }
+            }
+        }
+    }
+    if real != real_root
+        && real
+            .file_name()
+            .is_some_and(|n| is_private_local_component(&n.to_string_lossy()))
+    {
+        return Err("FORBIDDEN:这个文件可能存有密钥，不在这里显示".into());
+    }
+    check_protected_target(&real)?;
+
+    let target_meta = fs::metadata(&real).map_err(|_| "NOT_FOUND:没有这个文件或目录".to_string())?;
+    if !target_meta.is_dir() {
+        return Err("BAD_REQUEST:这不是一个目录".into());
+    }
+
+    let rel = parts.join("/");
+    let capped_limit = limit
+        .unwrap_or(LOCAL_LIST_DEFAULT_LIMIT)
+        .clamp(1, LOCAL_LIST_MAX_LIMIT);
+    let show_hidden = hidden.unwrap_or(false);
+    let show_all = all.unwrap_or(false);
+
+    let rd = fs::read_dir(&real).map_err(|e| format!("FORBIDDEN:读不了这个目录（{e}）"))?;
+
+    struct RawDirent {
+        name: String,
+        is_dir: bool,
+        is_symlink: bool,
+        ignored: bool,
+        hidden: bool,
+    }
+
+    let mut shown: Vec<RawDirent> = Vec::new();
+    for entry_res in rd {
+        let Ok(entry) = entry_res else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
+        if !(ft.is_file() || ft.is_dir() || ft.is_symlink()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let ignored = is_files_list_ignored_name(&name);
+        let is_hidden = name.starts_with('.');
+        // Heavy folders follow `all`, whatever their name; other dot files follow `hidden`.
+        let keep = if ignored {
+            show_all
+        } else {
+            !is_hidden || show_hidden
+        };
+        if !keep {
+            continue;
+        }
+        shown.push(RawDirent {
+            name,
+            is_dir: ft.is_dir(),
+            is_symlink: ft.is_symlink(),
+            ignored,
+            hidden: is_hidden,
+        });
+    }
+
+    shown.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| compare_file_names_natural(&a.name, &b.name))
+    });
+
+    let truncated = shown.len() > capped_limit;
+    let mut entries = Vec::with_capacity(shown.len().min(capped_limit));
+
+    for item in shown.into_iter().take(capped_limit) {
+        let entry_path = if rel.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{rel}/{}", item.name)
+        };
+        let full = real.join(&item.name);
+        let is_private =
+            is_private_local_component(&item.name) || is_private_agent_credentials_path(&full);
+
+        let mut e = LocalFileListEntry {
+            name: item.name,
+            path: entry_path,
+            kind: if item.is_dir { "dir" } else { "file" }.to_string(),
+            size: None,
+            mtime: None,
+            symlink: None,
+            hidden: if item.hidden { Some(true) } else { None },
+            ignored: if item.ignored { Some(true) } else { None },
+            private: if is_private { Some(true) } else { None },
+        };
+
+        if item.is_symlink {
+            match fs::canonicalize(&full) {
+                Ok(target) if target.starts_with(&real_root) => {
+                    e.symlink = Some(true);
+                }
+                _ => {
+                    e.kind = "link".to_string();
+                    entries.push(e);
+                    continue;
+                }
+            }
+        }
+
+        if let Ok(info) = fs::metadata(&full) {
+            if info.is_dir() {
+                e.kind = "dir".to_string();
+            } else {
+                e.kind = "file".to_string();
+                e.size = Some(info.len());
+            }
+            e.mtime = Some(file_mtime_ms(&info));
+        }
+
+        entries.push(e);
+    }
+
+    Ok(LocalFileListResult {
+        root: real_root.to_string_lossy().into_owned(),
+        path: rel,
+        entries,
+        truncated,
+    })
+}
+
+pub fn local_list_files_sync(
+    cwd: Option<&str>,
+    path: Option<&str>,
+    hidden: Option<bool>,
+    all: Option<bool>,
+    limit: Option<usize>,
+) -> Result<LocalFileListResult, String> {
+    let cfg_dir = crate::hostd_config_dir();
+    let home_dir = crate::home_dir();
+    local_list_files_sync_with_roots(
+        cwd,
+        path,
+        hidden,
+        all,
+        limit,
+        cfg_dir.as_deref(),
+        home_dir.as_deref(),
+        &[],
+    )
+}
+
+#[tauri::command]
+pub async fn local_list_files(
+    cwd: Option<String>,
+    path: Option<String>,
+    hidden: Option<bool>,
+    all: Option<bool>,
+    limit: Option<usize>,
+) -> Result<LocalFileListResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        local_list_files_sync(cwd.as_deref(), path.as_deref(), hidden, all, limit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn local_search_files(
     root: String,
@@ -7644,5 +8021,267 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_list_files_sync_matches_hostd_sorting_filtering_security_symlinks_and_speed() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let outer = std::env::temp_dir().join(format!("herdr-pocket-local-list-{stamp}"));
+        let ws = outer.join("project");
+        let outside = outer.join("outside");
+        let fake_cfg = ws.join("pocket-cfg");
+        let fake_home = outer.join("fake-home");
+        let creds_dir = ws.join(".agents").join("demo").join("credentials");
+        let keychains_dir = fake_home.join("Library").join("Keychains");
+        std::fs::create_dir_all(ws.join("src").join("deep")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules").join("pkg")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&fake_cfg).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::create_dir_all(&keychains_dir).unwrap();
+
+        std::fs::write(ws.join("README.md"), "# hi\n").unwrap();
+        std::fs::write(ws.join("b10.txt"), "ten").unwrap();
+        std::fs::write(ws.join("b9.txt"), "nine").unwrap();
+        std::fs::write(ws.join(".hidden"), "h").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(ws.join(".env.example"), "SECRET=").unwrap();
+        std::fs::write(ws.join("tls.pem"), "PEM").unwrap();
+        std::fs::write(ws.join("src").join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+        std::fs::write(fake_cfg.join("hostd.json"), "{\"token\":\"hp_x\"}").unwrap();
+        std::fs::write(creds_dir.join("vault.json"), "{\"k\":\"v\"}").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("out-link")).unwrap();
+            std::os::unix::fs::symlink(ws.join("src"), ws.join("src-link")).unwrap();
+            std::os::unix::fs::symlink(outer.join("nowhere"), ws.join("dangling")).unwrap();
+        }
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let home_str = fake_home.to_string_lossy().into_owned();
+
+        // 1. Default listing: folders first, natural numeric order (b9 < b10), hides dotfiles & FILES_IGNORED
+        let def = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            None,
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(def.path, "");
+        assert!(!def.truncated);
+        let names: Vec<&str> = def.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(&names[..2], &["pocket-cfg", "src"]);
+        let idx_b9 = names.iter().position(|&n| n == "b9.txt").unwrap();
+        let idx_b10 = names.iter().position(|&n| n == "b10.txt").unwrap();
+        assert!(idx_b9 < idx_b10, "b9.txt must sort before b10.txt: {names:?}");
+        assert!(!names.contains(&"node_modules"));
+        assert!(!names.contains(&".git"));
+        assert!(!names.contains(&".hidden"));
+        assert!(!names.contains(&".env"));
+        let readme = def.entries.iter().find(|e| e.name == "README.md").unwrap();
+        assert_eq!(readme.kind, "file");
+        assert_eq!(readme.size, Some(5));
+        assert_eq!(readme.path, "README.md");
+        assert!(readme.mtime.unwrap_or(0) > 0);
+        let pem = def.entries.iter().find(|e| e.name == "tls.pem").unwrap();
+        assert_eq!(pem.private, Some(true));
+
+        // 2. hidden=true & all=true: flags hidden, ignored, and private entries accurately
+        let full = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            None,
+            Some(true),
+            Some(true),
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap();
+        let nm = full.entries.iter().find(|e| e.name == "node_modules").unwrap();
+        assert_eq!(nm.kind, "dir");
+        assert_eq!(nm.ignored, Some(true));
+        assert_eq!(
+            full.entries.iter().find(|e| e.name == ".git").and_then(|e| e.ignored),
+            Some(true)
+        );
+        assert_eq!(
+            full.entries.iter().find(|e| e.name == ".hidden").and_then(|e| e.hidden),
+            Some(true)
+        );
+        assert_eq!(
+            full.entries.iter().find(|e| e.name == ".env").and_then(|e| e.private),
+            Some(true)
+        );
+        assert_eq!(
+            full.entries.iter().find(|e| e.name == ".env.example").and_then(|e| e.private),
+            None
+        );
+
+        // 3. Subdirectory listing + limit truncation
+        let sub = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            Some("src"),
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(sub.path, "src");
+        assert_eq!(sub.entries[0].path, "src/deep");
+        assert_eq!(sub.entries[1].path, "src/a.ts");
+
+        let limited = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            None,
+            None,
+            None,
+            Some(2),
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(limited.entries.len(), 2);
+        assert!(limited.truncated);
+
+        // 4. Security boundaries: `..` escape, absolute path, protected/config/credentials/keychains rejected
+        for bad in ["../outside", "src/../../outside"] {
+            let err = super::local_list_files_sync_with_roots(
+                Some(&ws_str),
+                Some(bad),
+                None,
+                None,
+                None,
+                Some(&fake_cfg),
+                Some(&fake_home),
+                &[],
+            )
+            .unwrap_err();
+            assert!(err.starts_with("FORBIDDEN:"), "expected FORBIDDEN for {bad}, got {err}");
+        }
+        let abs_err = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            Some("/etc"),
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap_err();
+        assert!(abs_err.starts_with("BAD_REQUEST:"));
+
+        let cfg_err = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            Some("pocket-cfg"),
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap_err();
+        assert!(cfg_err.starts_with("FORBIDDEN:"));
+
+        let creds_err = super::local_list_files_sync_with_roots(
+            Some(&ws_str),
+            Some(".agents/demo/credentials"),
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap_err();
+        assert!(creds_err.starts_with("FORBIDDEN:"));
+
+        let kc_err = super::local_list_files_sync_with_roots(
+            Some(&home_str),
+            Some("Library/Keychains"),
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap_err();
+        assert!(kc_err.starts_with("FORBIDDEN:"));
+
+        // 5. Symlinks: escaping and dangling shown as `kind: "link"` (never followed), internal followed with `symlink: Some(true)`
+        #[cfg(unix)]
+        {
+            let out_link = def.entries.iter().find(|e| e.name == "out-link").unwrap();
+            assert_eq!(out_link.kind, "link");
+            assert_eq!(out_link.symlink, None);
+
+            let dangling = def.entries.iter().find(|e| e.name == "dangling").unwrap();
+            assert_eq!(dangling.kind, "link");
+            assert_eq!(dangling.symlink, None);
+
+            let src_link = def.entries.iter().find(|e| e.name == "src-link").unwrap();
+            assert_eq!(src_link.kind, "dir");
+            assert_eq!(src_link.symlink, Some(true));
+
+            let escape_err = super::local_list_files_sync_with_roots(
+                Some(&ws_str),
+                Some("out-link"),
+                None,
+                None,
+                None,
+                Some(&fake_cfg),
+                Some(&fake_home),
+                &[],
+            )
+            .unwrap_err();
+            assert!(escape_err.starts_with("FORBIDDEN:"));
+        }
+
+        // 6. 250-file directory latency check: millisecond native listing without hostd/relay
+        let big = outer.join("big-250");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..250 {
+            std::fs::write(big.join(format!("item-{i:03}.txt")), "x").unwrap();
+        }
+        let big_str = big.to_string_lossy().into_owned();
+        let t0 = std::time::Instant::now();
+        let big_res = super::local_list_files_sync_with_roots(
+            Some(&big_str),
+            None,
+            None,
+            None,
+            None,
+            Some(&fake_cfg),
+            Some(&fake_home),
+            &[],
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(big_res.entries.len(), 250);
+        assert!(!big_res.truncated);
+        assert!(
+            elapsed_ms < 500,
+            "250-file native local_list_files_sync should complete quickly, took {elapsed_ms}ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&outer);
     }
 }

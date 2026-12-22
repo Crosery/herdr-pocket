@@ -135,6 +135,7 @@ import {
   revealInFolderShortLabel,
   revealLocalFile,
 } from "../lib/localFileActions";
+import { isMockServer } from "../lib/mock";
 import { native } from "../lib/native";
 import { autoCookieSync } from "../lib/autoCookieSync";
 import {
@@ -156,7 +157,7 @@ import {
   resolveMediaBlobUrlFromBytes,
 } from "../lib/chunkedMediaFetch";
 import { buildPortalP2pUrl, fetchPortalFileP2p, requestDesktopRelayPortalStreamUrl } from "../lib/portalClient";
-import { getActiveToken, getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
+import { getActiveToken, getDirectEndpoint, getDirectLink, readCoalescer, rpcCall, RelayError } from "../lib/relay";
 import {
   getOptimisticAgentsVersion,
   isOptimisticAgentKey,
@@ -257,7 +258,10 @@ function fileError(e: unknown): string {
   if (err?.code === "not_found") return "找不到了：可能已被删除或改名，刷新文件树再试。";
   if (err?.code === "conflict") return err.message || "文件已被外部修改，请先重新加载或选择覆盖保存。";
   if (err?.code === "bad_request") return err.message || "这个路径不能这样操作。";
-  if (err?.code === "offline" || err?.code === "timeout") return `${err.message}：那台电脑可能离线了。`;
+  if (err?.code === "offline" || err?.code === "timeout") {
+    const base = err.message?.trim() || (err.code === "timeout" ? "请求超时" : "电脑当前离线");
+    return /那台电脑可能离线了/.test(base) ? base : `${base}：那台电脑可能离线了。`;
+  }
   return (e as Error)?.message || "操作失败";
 }
 
@@ -970,6 +974,65 @@ export type FileTreeSlot = Listing | { error: string } | "loading";
 export interface FileTreeStateSnapshot {
   lists: Record<string, FileTreeSlot>;
   open: Set<string>;
+  /** Non-destructive refresh/timeout errors kept alongside preserved SWR cached listings. */
+  refreshErrors?: Record<string, string>;
+}
+
+export interface FetchFileTreeListingDeps {
+  isTauri: () => boolean;
+  isMockMode: () => boolean;
+  getLocalHostId: () => Promise<string | null> | string | null;
+  localListFiles: (params: {
+    cwd: string;
+    path?: string;
+    hidden?: boolean;
+    all?: boolean;
+    limit?: number;
+  }) => Promise<Listing | null>;
+  rpcListFiles: (
+    deviceId: string,
+    params: { agent: string; path: string; hidden: boolean; all: boolean },
+  ) => Promise<Listing>;
+  onWarn?: (message: string) => void;
+}
+
+/**
+ * Resolves a directory listing using Tauri's millisecond native `local_list_files` fast path
+ * whenever the target belongs to this computer (`isTauri() && deviceId === localHostId && cwd && !mock`),
+ * falling back to `rpcCall(deviceId, "files.list")` ONLY when native returns `null` or is unsupported.
+ */
+export async function fetchFileTreeListing(
+  deviceId: string,
+  agentCwd: string | undefined,
+  params: { agent: string; path: string; hidden: boolean; all: boolean },
+  deps: FetchFileTreeListingDeps,
+): Promise<Listing> {
+  const cwd = agentCwd?.trim();
+  if (deps.isTauri() && cwd && !deps.isMockMode()) {
+    const localHostId = await deps.getLocalHostId();
+    if (localHostId && deviceId === localHostId) {
+      try {
+        const localRes = await deps.localListFiles({
+          cwd,
+          path: params.path,
+          hidden: params.hidden,
+          all: params.all,
+        });
+        if (localRes) return localRes;
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isUnsupported =
+          code === "unsupported" ||
+          /command\s+local_list_files\s+not\s+found|unknown\s+command|not\s+supported|仅桌面端支持/i.test(msg);
+        if (!isUnsupported) {
+          throw err;
+        }
+        deps.onWarn?.(`local_list_files unsupported, falling back to rpc: ${msg}`);
+      }
+    }
+  }
+  return deps.rpcListFiles(deviceId, params);
 }
 
 export interface FileTreeLoadOptions {
@@ -1170,10 +1233,19 @@ export function createFileTreeLoadController(
 
   let lists: Record<string, FileTreeSlot> = {};
   let open = new Set<string>([""]);
+  let refreshErrors: Record<string, string> = {};
 
   const emit = () => {
     if (disposed) return;
-    deps.onStateChange({ lists, open });
+    deps.onStateChange({ lists, open, refreshErrors });
+  };
+
+  const clearRefreshError = (path: string): boolean => {
+    if (!(path in refreshErrors)) return false;
+    const next = { ...refreshErrors };
+    delete next[path];
+    refreshErrors = next;
+    return true;
   };
 
   const cancelRetry = (path: string) => {
@@ -1206,12 +1278,18 @@ export function createFileTreeLoadController(
       ? makeFileTreeSwrKey(reqAgent, path, reqShowHidden, reqShowIgnored)
       : null;
 
-    if (!isLoadedFileTreeListing(lists[path])) {
+    if (isLoadedFileTreeListing(lists[path])) {
+      if (clearRefreshError(path)) {
+        emit();
+      }
+    } else {
       const swrHit = swrKey ? deps.swrCache!.get(swrKey, now()) : undefined;
       if (swrHit) {
+        clearRefreshError(path);
         lists = { ...lists, [path]: swrHit };
         emit();
       } else if (!opts?.silent) {
+        clearRefreshError(path);
         lists = { ...lists, [path]: "loading" };
         emit();
       }
@@ -1229,6 +1307,7 @@ export function createFileTreeLoadController(
       if (swrKey) {
         deps.swrCache!.set(swrKey, res, now());
       }
+      clearRefreshError(path);
       lists = { ...lists, [path]: res };
       emit();
     } catch (e) {
@@ -1287,10 +1366,20 @@ export function createFileTreeLoadController(
         }
       }
 
+      const formattedErr = fileError(e);
       if (swrKey && isFsMissingErr) {
         deps.swrCache!.delete(swrKey);
       }
-      lists = { ...lists, [path]: { error: fileError(e) } };
+      // Preserve an existing SWR cached listing during remote timeout/offline/transient errors
+      // while surfacing a non-blocking retry banner so users never lose visibility of loaded files.
+      if (isLoadedFileTreeListing(existing) && !isFsMissingErr && errCode !== "forbidden") {
+        refreshErrors = { ...refreshErrors, [path]: formattedErr };
+        emit();
+        deps.onWarn?.(`files.list ${path || "/"} on ${reqAgent.deviceId}: ${errMsg}`);
+        return;
+      }
+      clearRefreshError(path);
+      lists = { ...lists, [path]: { error: formattedErr } };
       emit();
       deps.onWarn?.(`files.list ${path || "/"} on ${reqAgent.deviceId}: ${errMsg}`);
     }
@@ -1336,6 +1425,7 @@ export function createFileTreeLoadController(
         : undefined;
       lists = swrRoot ? { "": swrRoot } : {};
       open = new Set([""]);
+      refreshErrors = {};
       emit();
       if (!disposed) void load("", swrRoot ? { silent: true } : undefined);
       return;
@@ -1426,9 +1516,13 @@ export function createFileTreeLoadController(
       if (item !== dirPath && !item.startsWith(prefix)) nextOpen.add(item);
     }
     const nextLists: Record<string, FileTreeSlot> = {};
+    const nextRefreshErrors: Record<string, string> = {};
     for (const [k, v] of Object.entries(lists)) {
       if (k !== dirPath && !k.startsWith(prefix)) nextLists[k] = v;
       else cancelRetry(k);
+    }
+    for (const [k, v] of Object.entries(refreshErrors)) {
+      if (k !== dirPath && !k.startsWith(prefix)) nextRefreshErrors[k] = v;
     }
     if (deps.swrCache) {
       deps.swrCache.invalidateWorkspacePath(agent.deviceId, agent.cwd, dirPath, { includeDescendants: true });
@@ -1436,6 +1530,7 @@ export function createFileTreeLoadController(
     }
     open = nextOpen;
     lists = nextLists;
+    refreshErrors = nextRefreshErrors;
     emit();
   };
 
@@ -1447,7 +1542,7 @@ export function createFileTreeLoadController(
   };
 
   return {
-    getState: () => ({ lists, open }),
+    getState: () => ({ lists, open, refreshErrors }),
     getWorkspaceGen: () => workspaceGen,
     getPathReqGen: (path) => pathReqGen.get(path) ?? 0,
     getPendingRetryCount: () => retryTimers.size,
@@ -1523,6 +1618,7 @@ export function FileTree({
   agentRef.current = agent;
   const [lists, setLists] = useState<Record<string, FileTreeSlot>>({});
   const [open, setOpen] = useState<Set<string>>(() => new Set([""]));
+  const [refreshErrors, setRefreshErrors] = useState<Record<string, string>>({});
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; name: string; absPath?: string; isDir: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -1541,12 +1637,21 @@ export function FileTree({
   if (!controllerRef.current) {
     controllerRef.current = createFileTreeLoadController(agent, files.showHidden, files.showIgnored, {
       callFilesList: (deviceId, params) =>
-        withPriorityFolderRead(deviceId, () => rpcCall(deviceId, "files.list", params)),
+        fetchFileTreeListing(deviceId, agentRef.current.cwd, params, {
+          isTauri,
+          isMockMode: () => isMockServer(settingsStore.get().server),
+          getLocalHostId: () => localHostIdStore.get() ?? ensureLocalHostDeviceId(),
+          localListFiles: native.localListFiles,
+          rpcListFiles: (targetDeviceId, rpcParams) =>
+            withPriorityFolderRead(targetDeviceId, () => rpcCall(targetDeviceId, "files.list", rpcParams)),
+          onWarn: (msg) => logger.warn("files", msg),
+        }),
       isOptimistic: isOptimisticAgentKey,
       swrCache: sharedFileTreeSwrCache,
       onStateChange: (snapshot) => {
         setLists(snapshot.lists);
         setOpen(snapshot.open);
+        setRefreshErrors(snapshot.refreshErrors ?? {});
       },
       onWarn: (msg) => logger.warn("files", msg),
     });
@@ -1584,6 +1689,11 @@ export function FileTree({
   }, [ctxMenu]);
 
   const load = useCallback(async (path: string, opts?: FileTreeLoadOptions) => {
+    await controllerRef.current!.load(path, opts);
+  }, []);
+
+  const manualRetryLoad = useCallback(async (path: string, opts?: FileTreeLoadOptions) => {
+    readCoalescer.clearMethod(agentRef.current.deviceId, "files.list");
     await controllerRef.current!.load(path, opts);
   }, []);
 
@@ -1663,14 +1773,45 @@ export function FileTree({
     if (!l || l === "loading") return <div className="tree-note" style={{ paddingLeft: 10 + depth * 14 }}>读取中…</div>;
     if ("error" in l) {
       return (
-        <div className="tree-note err" style={{ paddingLeft: 10 + depth * 14 }}>
-          {l.error}
-          <button className="link-btn" onClick={() => void load(path)}>重试</button>
+        <div
+          className="tree-note err"
+          role="alert"
+          data-testid={path === "" ? "file-tree-error" : `file-tree-error-${path}`}
+          style={{ paddingLeft: 10 + depth * 14, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+        >
+          <span>{l.error}</span>
+          <button
+            type="button"
+            className="link-btn"
+            data-testid={path === "" ? "file-tree-retry-btn" : `file-tree-retry-btn-${path}`}
+            onClick={() => void manualRetryLoad(path)}
+          >
+            重新加载
+          </button>
         </div>
       );
     }
+    const refreshErr = refreshErrors[path];
     return (
       <>
+        {refreshErr ? (
+          <div
+            className="tree-note err"
+            role="status"
+            data-testid={path === "" ? "file-tree-stale-error" : `file-tree-stale-error-${path}`}
+            style={{ paddingLeft: 10 + depth * 14, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+          >
+            <span>刷新失败，已保留上次列表：{refreshErr}</span>
+            <button
+              type="button"
+              className="link-btn"
+              data-testid={path === "" ? "file-tree-retry-btn" : `file-tree-retry-btn-${path}`}
+              onClick={() => void manualRetryLoad(path, { silent: true })}
+            >
+              重新加载
+            </button>
+          </div>
+        ) : null}
         {l.entries.map((e: FileEntry) => {
           const isDir = e.kind === "dir";
           const expanded = open.has(e.path);
@@ -1750,6 +1891,7 @@ export function FileTree({
   };
 
   const refreshAll = useCallback(() => {
+    readCoalescer.clearMethod(agentRef.current.deviceId, "files.list");
     controllerRef.current!.refreshAll();
   }, []);
 
@@ -3242,11 +3384,22 @@ export function FileViewer({
 
       const listDirAsReadResult = async (dirPath: string): Promise<ReadResult> => {
         if (!curAgent) throw new Error("这个目录所在的 Agent 已经不在了。");
-        const listed = await rpcCall(curAgent.deviceId, "files.list", {
-          agent: curAgent.key,
-          path: dirPath,
-          ...(curAgent.cwd ? { cwd: curAgent.cwd } : {}),
-        });
+        const listed = await fetchFileTreeListing(
+          curAgent.deviceId,
+          curAgent.cwd,
+          { agent: curAgent.key, path: dirPath, hidden: false, all: false },
+          {
+            isTauri,
+            isMockMode: () => isMockServer(settingsStore.get().server),
+            getLocalHostId: () => localHostId,
+            localListFiles: native.localListFiles,
+            rpcListFiles: (targetDeviceId, rpcParams) =>
+              rpcCall(targetDeviceId, "files.list", {
+                ...rpcParams,
+                ...(curAgent.cwd ? { cwd: curAgent.cwd } : {}),
+              }),
+          },
+        );
         return {
           path: listed.path || dirPath,
           resolvedPath: listed.root ? `${listed.root.replace(/[\\/]+$/, "")}${listed.path ? `/${listed.path}` : ""}` : undefined,

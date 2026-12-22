@@ -153,9 +153,19 @@ export function createReadCoalescer(now: () => number = Date.now) {
     if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
   }
 
+  /** Clears cool-down for `(host, method)` so explicit user-clicked retries fire immediately. */
+  function clearMethod(to: string, method: string): void {
+    const prefix = `${to}\u0000${method}\u0000`;
+    for (const k of cooldown.keys()) {
+      if (k.startsWith(prefix)) cooldown.delete(k);
+    }
+    if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
+  }
+
   return {
     run,
     resetHost,
+    clearMethod,
     inflightCount: () => inflight.size,
     cooldownCount: () => cooldown.size,
     reset: () => {

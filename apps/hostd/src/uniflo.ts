@@ -91,6 +91,27 @@ const MAX_WATERMARK_SESSIONS = 512;
 const UNIFLO_GET_TIMEOUT_MS = 8_000;
 /** Default timeout for Uniflo harness SVG icon requests. */
 const UNIFLO_ICON_TIMEOUT_MS = 5_000;
+/** Consecutive 5xx / timeout failures on a session's `/events` endpoint before activating cooldown backoff. */
+export const EVENTS_FAILURE_COOLDOWN_THRESHOLD = 2;
+/** Base cooldown window (ms) after consecutive `/events` 5xx/timeout failures on the same sessionKey. */
+export const EVENTS_FAILURE_COOLDOWN_BASE_MS = 3_000;
+/** Maximum exponential cooldown window (ms) for a persistently failing session's `/events` endpoint. */
+export const EVENTS_FAILURE_COOLDOWN_MAX_MS = 30_000;
+/** Maximum distinct failing sessions tracked in the per-session `/events` failure backoff map. */
+const EVENTS_FAILURE_STATE_MAX = 256;
+
+function isEventsStormFailure(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (e.name === "TimeoutError") return true;
+  if (e.code === "ECONNRESET" || e.code === "ECONNREFUSED" || e.code === "EPIPE" || e.code === "ETIMEDOUT") {
+    return true;
+  }
+  const msg = typeof e.message === "string" ? e.message : String(err);
+  if (/:\s*5\d\d(?:\b|$)/.test(msg)) return true;
+  if (/timed out|socket hang up|fetch failed/i.test(msg)) return true;
+  return false;
+}
 
 /** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
 const NATIVE_FETCH = globalThis.fetch;
@@ -1928,9 +1949,23 @@ export class UnifloAdapter {
     }
   >();
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
+  /** Per-`sessionKey` head single-flight coordinator preventing concurrent limit-mismatch storms on failing sessions. */
+  private eventsSessionInflight = new Map<
+    string,
+    { limit: number; promise: Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> }
+  >();
+  /** Bounded per-`sessionKey` consecutive 5xx/timeout failure cooldown backoff preventing retry storms. */
+  private eventsFailureState = new Map<
+    string,
+    { consecutive: number; cooldownUntil: number; lastError: string }
+  >();
   /** Separate LRU cache & single-flight map for immutable `before` history pages (survives live SSE head ticks). */
   private historyEventsCache = new Map<string, { events: ConvEvent[]; more: boolean; nextBefore: string | null }>();
   private historyEventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
+  /** Configurable request timeout (ms) for Uniflo JSON GET calls (defaults to `UNIFLO_GET_TIMEOUT_MS`). */
+  requestTimeoutMs = UNIFLO_GET_TIMEOUT_MS;
+  /** Configurable base cooldown (ms) after consecutive `/events` 5xx/timeout failures. */
+  eventsFailureCooldownBaseMs = EVENTS_FAILURE_COOLDOWN_BASE_MS;
   private eventsEpoch = new Map<string, number>();
   private nextEventsEpoch = 0;
   private evictedEventsEpochFloor = 0;
@@ -2049,6 +2084,8 @@ export class UnifloAdapter {
     this.workerIdentities.clear();
     this.eventsCache.clear();
     this.eventsInflight.clear();
+    this.eventsSessionInflight.clear();
+    this.eventsFailureState.clear();
     this.historyEventsCache.clear();
     this.historyEventsInflight.clear();
     this.globalEventsEpoch = ++this.nextEventsEpoch;
@@ -2246,6 +2283,8 @@ export class UnifloAdapter {
     for (const k of [...this.eventsInflight.keys()]) {
       if (k.startsWith(prefix)) this.eventsInflight.delete(k);
     }
+    this.eventsSessionInflight.delete(sessionKey);
+    this.eventsFailureState.delete(sessionKey);
   }
 
   /** Calls `fn` with each new event of `sessionKey` while the live stream is up; returns the way to stop. */
@@ -2375,6 +2414,8 @@ export class UnifloAdapter {
       this.globalEventsEpoch = ++this.nextEventsEpoch;
       this.eventsCache.clear();
       this.eventsInflight.clear();
+      this.eventsSessionInflight.clear();
+      this.eventsFailureState.clear();
       this.historyEventsCache.clear();
       this.historyEventsInflight.clear();
       this.lastSubRefreshAt = 0;
@@ -2830,11 +2871,44 @@ export class UnifloAdapter {
   private async get(path: string, priority: "interactive" | "background" = "interactive"): Promise<any> {
     const res = await this.requestText(this.base + path, {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      timeoutMs: UNIFLO_GET_TIMEOUT_MS,
+      timeoutMs: this.requestTimeoutMs,
       priority,
     });
     if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
     return JSON.parse(res.body);
+  }
+
+  private setEventsFailureState(
+    sessionKey: string,
+    state: { consecutive: number; cooldownUntil: number; lastError: string },
+  ): void {
+    if (this.eventsFailureState.has(sessionKey)) {
+      this.eventsFailureState.delete(sessionKey);
+    } else if (this.eventsFailureState.size >= EVENTS_FAILURE_STATE_MAX) {
+      const oldest = this.eventsFailureState.keys().next().value;
+      if (oldest !== undefined) this.eventsFailureState.delete(oldest);
+    }
+    this.eventsFailureState.set(sessionKey, state);
+  }
+
+  private recordEventsFailure(sessionKey: string, err: unknown): void {
+    if (!isEventsStormFailure(err)) return;
+    const prev = this.eventsFailureState.get(sessionKey);
+    const consecutive = (prev?.consecutive ?? 0) + 1;
+    let cooldownUntil = prev?.cooldownUntil ?? 0;
+    if (consecutive >= EVENTS_FAILURE_COOLDOWN_THRESHOLD) {
+      const shift = Math.min(consecutive - EVENTS_FAILURE_COOLDOWN_THRESHOLD, 4);
+      const backoffMs = Math.min(
+        EVENTS_FAILURE_COOLDOWN_MAX_MS,
+        this.eventsFailureCooldownBaseMs * (1 << shift),
+      );
+      cooldownUntil = Date.now() + backoffMs;
+    }
+    this.setEventsFailureState(sessionKey, {
+      consecutive,
+      cooldownUntil,
+      lastError: err instanceof Error ? err.message : String(err),
+    });
   }
 
   /** Exact key lookup first, falling back to short-ID prefix match (never crossing `:` subagent boundaries). */
@@ -4086,10 +4160,9 @@ export class UnifloAdapter {
           return cachedHistory;
         }
       }
-      if (useHistoryCache) {
-        const inflightHistory = this.historyEventsInflight.get(cacheKey);
-        if (inflightHistory) return inflightHistory;
-      }
+      // Single-flight deduplicate ALL paginated requests (interactive & background) for the same page.
+      const inflightHistory = this.historyEventsInflight.get(cacheKey);
+      if (inflightHistory) return inflightHistory;
     }
     // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
     // on every new chat event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
@@ -4097,6 +4170,35 @@ export class UnifloAdapter {
     const EVENTS_CACHE_TTL_LIVE_MS = 15_000;
     const EVENTS_CACHE_TTL_POLL_MS = 2_000;
     const cacheTtlMs = this.live ? EVENTS_CACHE_TTL_LIVE_MS : EVENTS_CACHE_TTL_POLL_MS;
+    const sliceCachedPage = (
+      pageResult: { events: ConvEvent[]; more: boolean; nextBefore: string | null },
+      targetLimit: number,
+    ): { events: ConvEvent[]; more: boolean; nextBefore: string | null } => {
+      const all = pageResult.events;
+      if (all.length <= targetLimit) {
+        return pageResult;
+      }
+      let start = all.length - targetLimit;
+      const boundaryPos = typeof all[start]?.pos === "string" ? all[start]!.pos!.trim() : "";
+      if (boundaryPos && typeof all[start - 1]?.pos === "string" && all[start - 1]!.pos!.trim() === boundaryPos) {
+        let forward = start;
+        while (forward < all.length && (all[forward]?.pos ?? "").trim() === boundaryPos) forward += 1;
+        if (forward < all.length) {
+          start = forward;
+        } else {
+          let backward = start;
+          while (backward > 0 && (all[backward - 1]?.pos ?? "").trim() === boundaryPos) backward -= 1;
+          start = backward;
+        }
+      }
+      const sliced = all.slice(start);
+      const firstPos = typeof sliced[0]?.pos === "string" && sliced[0]!.pos!.trim() ? sliced[0]!.pos!.trim() : null;
+      return {
+        events: sliced,
+        more: start > 0 || pageResult.more,
+        nextBefore: start > 0 ? (firstPos ?? pageResult.nextBefore) : pageResult.nextBefore,
+      };
+    };
     if (cacheable && !bypassCache) {
       const now = Date.now();
       const cached = this.eventsCache.get(cacheKey);
@@ -4106,35 +4208,6 @@ export class UnifloAdapter {
       // Reuse a fresh superset page (e.g. cached limit=200 serving a limit=80 or limit=120 request)
       // or a complete page (`more === false`) serving a larger limit (e.g. readTodos limit=300)
       // without hitting HTTP or re-hydrating Antigravity transcripts from disk.
-      const sliceCachedPage = (
-        pageResult: { events: ConvEvent[]; more: boolean; nextBefore: string | null },
-        targetLimit: number,
-      ): { events: ConvEvent[]; more: boolean; nextBefore: string | null } => {
-        const all = pageResult.events;
-        if (all.length <= targetLimit) {
-          return pageResult;
-        }
-        let start = all.length - targetLimit;
-        const boundaryPos = typeof all[start]?.pos === "string" ? all[start]!.pos!.trim() : "";
-        if (boundaryPos && typeof all[start - 1]?.pos === "string" && all[start - 1]!.pos!.trim() === boundaryPos) {
-          let forward = start;
-          while (forward < all.length && (all[forward]?.pos ?? "").trim() === boundaryPos) forward += 1;
-          if (forward < all.length) {
-            start = forward;
-          } else {
-            let backward = start;
-            while (backward > 0 && (all[backward - 1]?.pos ?? "").trim() === boundaryPos) backward -= 1;
-            start = backward;
-          }
-        }
-        const sliced = all.slice(start);
-        const firstPos = typeof sliced[0]?.pos === "string" && sliced[0]!.pos!.trim() ? sliced[0]!.pos!.trim() : null;
-        return {
-          events: sliced,
-          more: start > 0 || pageResult.more,
-          nextBefore: start > 0 ? (firstPos ?? pageResult.nextBefore) : pageResult.nextBefore,
-        };
-      };
       const prefix = `${sessionKey}\0`;
       for (const [k, entry] of this.eventsCache) {
         if (!k.startsWith(prefix) || now - entry.at >= cacheTtlMs) continue;
@@ -4156,13 +4229,40 @@ export class UnifloAdapter {
     if (cacheable) {
       const inflight = this.eventsInflight.get(cacheKey);
       if (inflight) return inflight;
+      // Per-session single-flight guard: even when concurrent callers request different limits or bypassCache,
+      // wait on the active head request for this sessionKey first so failing/500/timing-out sessions never fan out.
+      const sessionFlight = this.eventsSessionInflight.get(sessionKey);
+      if (sessionFlight) {
+        if (sessionFlight.limit >= clampedLimit) {
+          return sessionFlight.promise.then((res) => sliceCachedPage(res, clampedLimit));
+        }
+        const firstRes = await sessionFlight.promise;
+        if (!firstRes.more) {
+          return firstRes;
+        }
+        // Only issue a larger-limit fetch if the smaller head fetch succeeded cleanly and reported `more: true`.
+        return this.events(sessionKey, clampedLimit, before, opts);
+      }
+    }
+
+    // Short cooldown backoff after consecutive HTTP 500 / timeout failures on the same sessionKey.
+    const failState = this.eventsFailureState.get(sessionKey);
+    if (failState && failState.cooldownUntil > Date.now()) {
+      throw new Error(`uniflo events cooldown (${failState.consecutive} failures): ${failState.lastError}`);
     }
 
     const startEpoch = this.nextEventsEpoch;
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
-      const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
+      let r: { events?: unknown; next_before?: unknown };
+      try {
+        r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
+      } catch (err) {
+        this.recordEventsFailure(sessionKey, err);
+        throw err;
+      }
+      this.eventsFailureState.delete(sessionKey);
       let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
       if (
         sessionKey.startsWith("antigravity:") &&
@@ -4232,9 +4332,6 @@ export class UnifloAdapter {
     };
 
     if (!cacheable) {
-      if (!useHistoryCache) {
-        return fetchPage();
-      }
       const p = fetchPage().finally(() => {
         if (this.historyEventsInflight.get(cacheKey) === p) {
           this.historyEventsInflight.delete(cacheKey);
@@ -4248,8 +4345,12 @@ export class UnifloAdapter {
       if (this.eventsInflight.get(cacheKey) === p) {
         this.eventsInflight.delete(cacheKey);
       }
+      if (this.eventsSessionInflight.get(sessionKey)?.promise === p) {
+        this.eventsSessionInflight.delete(sessionKey);
+      }
     });
     this.eventsInflight.set(cacheKey, p);
+    this.eventsSessionInflight.set(sessionKey, { limit: clampedLimit, promise: p });
     return p;
   }
 }
