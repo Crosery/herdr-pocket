@@ -1028,6 +1028,11 @@ export function resolveTurnRoundBudget(opts: {
   return TEXT_TOOL_ROUNDS;
 }
 
+const SERVER_SHUTDOWN_INTERRUPTED_REPLY =
+  "服务刚才重启，这轮处理在执行到一半时被中断了，需要继续的话再发我一句即可。";
+
+type ForegroundStopReason = "user_stopped" | "user_steered" | "thread_cleared" | "server_shutdown";
+
 /** One tool result as a call keeps it when the model wrote no notes. */
 const NOTE_CHARS = 200;
 /** Said after the last round's results: answer now from what was found. */
@@ -1310,7 +1315,7 @@ export class Assistant {
     controller: AbortController;
     kind: "chat" | "channel";
     draftId: string;
-    stopReason?: "user_stopped" | "user_steered" | "thread_cleared";
+    stopReason?: ForegroundStopReason;
   } | null = null;
   private queuedTurnCancelled = false;
   private foregroundExclusiveBusy = false;
@@ -1384,6 +1389,7 @@ export class Assistant {
     this.connectors = opts.connectors ?? [];
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
+    this.healInterruptedStreamingItems();
     this.reminders = this.store.listReminders<Reminder>();
     this.handoffCheckpoint = sanitizePersistedHandoffCheckpoint(
       this.store.getSetting(HANDOFF_CHECKPOINT_SETTING_KEY),
@@ -2304,8 +2310,13 @@ export class Assistant {
   }
 
   close(): void {
+    const active = this.activeForegroundTurn;
+    this.stopActiveTurn("server_shutdown");
+    if (active) {
+      this.finalizeAbortedForegroundDraft(active.draftId, "server_shutdown");
+    }
+    this.healInterruptedStreamingItems();
     this.closed = true;
-    this.stopActiveTurn("user_stopped");
     for (const fn of this.foregroundIdleWaiters.splice(0)) {
       fn();
     }
@@ -3436,12 +3447,12 @@ export class Assistant {
    * (`actionChain.cancel`), and aborts waiting on `cu.act`/`browser.act` WITHOUT calling `cu.stop`
    * so OpenCU's `stoppedPermanent` latch is never poisoned.
    */
-  stopActiveTurn(reason: "user_stopped" | "user_steered" | "thread_cleared" = "user_stopped"): {
+  stopActiveTurn(reason: ForegroundStopReason = "user_stopped"): {
     stopped: boolean;
     hadActiveTurn: boolean;
   } {
     const active = this.activeForegroundTurn;
-    const isHardStop = reason === "user_stopped" || reason === "thread_cleared";
+    const isHardStop = reason === "user_stopped" || reason === "thread_cleared" || reason === "server_shutdown";
     if (isHardStop && this.queued) {
       this.queuedTurnCancelled = true;
     }
@@ -3467,19 +3478,69 @@ export class Assistant {
     return { stopped: true, hadActiveTurn: true };
   }
 
+  /**
+   * Idempotently settles any persisted assistant drafts left stuck in a live streaming
+   * or running-step state (e.g. after a Relay restart, OOM kill, or SIGKILL).
+   */
+  private healInterruptedStreamingItems(): number {
+    let healedCount = 0;
+    for (let i = 0; i < this.items.length; i += 1) {
+      const item = this.items[i]!;
+      const hasRunningStep =
+        Array.isArray(item.traceSteps) && item.traceSteps.some((step) => step.status === "running");
+      if (item.streaming !== true && item.thinkingStreaming !== true && !hasRunningStep) {
+        continue;
+      }
+      const finalizedTraceSteps = item.traceSteps?.map((step) =>
+        step.status === "running" ? { ...step, status: "done" as const } : step,
+      );
+      const settledText = item.text?.trim() ? item.text : SERVER_SHUTDOWN_INTERRUPTED_REPLY;
+      const healed: AssistantItem = {
+        ...item,
+        text: settledText,
+        ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
+        thinkingStreaming: false,
+        streaming: false,
+      };
+      this.items[i] = healed;
+      this.persist(healed);
+      healedCount += 1;
+    }
+    return healedCount;
+  }
+
   /** Cleanly settles an aborted foreground draft bubble so no viewer stays stuck in streaming state. */
   private finalizeAbortedForegroundDraft(
     draftId: string,
-    reason: "user_stopped" | "user_steered" | "thread_cleared",
+    reason: ForegroundStopReason,
     turnClearSeq?: number,
   ): string {
     if (reason === "thread_cleared" || (turnClearSeq !== undefined && this.clearSeq !== turnClearSeq)) {
       return "";
     }
     const existing = this.items.find((x) => x.id === draftId);
+    if (this.closed) {
+      return existing?.text ?? "";
+    }
     const finalizedTraceSteps = existing?.traceSteps?.map((step) =>
       step.status === "running" ? { ...step, status: "done" as const } : step,
     );
+    if (reason === "server_shutdown") {
+      if (!existing) return "";
+      const settledText = existing.text?.trim() ? existing.text : SERVER_SHUTDOWN_INTERRUPTED_REPLY;
+      this.put({
+        ...existing,
+        id: draftId,
+        ts: existing.ts,
+        role: "assistant",
+        text: settledText,
+        ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
+        thinkingStreaming: false,
+        streaming: false,
+        via: existing.via ?? "text",
+      });
+      return settledText;
+    }
     if (reason === "user_steered") {
       if (!existing) return "";
       const settledText = existing.text?.trim() ? existing.text : "已按新指令切换处理。";
@@ -3943,7 +4004,7 @@ export class Assistant {
             at: this.now(),
           },
           onDraft: (draftText, steps, meta) => {
-            if (controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
+            if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
             this.put({
               id: draftId,
               ts: this.now(),
@@ -3960,7 +4021,7 @@ export class Assistant {
             });
           },
         });
-        if (this.clearSeq !== turnClearSeq) return "";
+        if (this.closed || this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
           return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         }
@@ -4011,7 +4072,7 @@ export class Assistant {
         });
         return said;
       } catch (e) {
-        if (this.clearSeq !== turnClearSeq) return "";
+        if (this.closed || this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
           return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         }
@@ -4213,7 +4274,7 @@ export class Assistant {
           at: this.now(),
         },
         onDraft: (text, steps, meta) => {
-          if (controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
+          if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
           this.put({
             id: draftId,
             ts: this.now(),
@@ -4228,7 +4289,7 @@ export class Assistant {
           });
         },
       });
-      if (this.clearSeq !== turnClearSeq) return;
+      if (this.closed || this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
         this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         return;
@@ -4277,7 +4338,7 @@ export class Assistant {
         toolNames: run.tools,
       });
     } catch (e) {
-      if (this.clearSeq !== turnClearSeq) return;
+      if (this.closed || this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
         this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
         return;
