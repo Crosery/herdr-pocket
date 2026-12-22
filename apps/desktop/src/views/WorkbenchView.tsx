@@ -3854,12 +3854,12 @@ export function FileViewer({
 
   const fileLoadKey = `${agentKey ?? "local"}\u0000${tab.absPath || tab.path}\u0000${data?.resolvedPath ?? data?.path ?? ""}\u0000${retryRev}`;
 
-  // Prewarm the Monaco engine as soon as a readable/editable text or code file opens so entering Edit mode is instant.
-  const isLikelyTextOrCodeFile = !isDirectStreamMedia && !isDirectFetchBinary && !isDocExt && !isDirView && !data?.binary;
+  // Prewarm the Monaco engine as soon as a readable/editable text or code file opens (skipping HTML preview mode so out-of-process rendering isn't contended).
+  const isLikelyTextOrCodeFile = !isDirectStreamMedia && !isDirectFetchBinary && !isDocExt && !isDirView && !data?.binary && !deferSource;
   useEffect(() => {
-    if (!isLikelyTextOrCodeFile && !canEdit) return;
+    if (deferSource || (!isLikelyTextOrCodeFile && !canEdit)) return;
     void prewarmMonacoEngine();
-  }, [canEdit, isLikelyTextOrCodeFile]);
+  }, [canEdit, deferSource, isLikelyTextOrCodeFile]);
 
   // Zero-click direct edit: auto-enter Monaco editor once an editable non-previewable text/code file finishes loading.
   useEffect(() => {

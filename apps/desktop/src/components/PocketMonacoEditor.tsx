@@ -1156,9 +1156,12 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       const isLangChange = mountedLangIdRef.current !== null && mountedLangIdRef.current !== detectedLangId;
 
       if (!monaco || !editor) {
-        // Editor is still initializing (cold path); keep local UI state synced with latest props.
+        // Editor is still initializing (cold path); keep local UI state and refs synced with latest props.
+        const nextMinimap = !largeProfileRef.current.disableMinimap;
+        wordWrapRef.current = false;
+        minimapRef.current = nextMinimap;
         setLanguageId(detectedLangId);
-        setMinimapEnabled(!largeProfileRef.current.disableMinimap);
+        setMinimapEnabled(nextMinimap);
         setWordWrap(false);
         setOpenMenu(null);
         setMenuPlacement(null);
