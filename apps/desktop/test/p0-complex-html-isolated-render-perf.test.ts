@@ -25,6 +25,7 @@ import { assertProperty, makeGen } from "../../../tests/_pbt.ts";
 import {
   analyzeHtmlPreviewComplexity,
   HARD_BLOCK_INLINE_HTML_IFRAME_BYTES,
+  hashHtmlPreviewSource,
   HTML_COMPLEX_SCORE_THRESHOLD,
   INLINE_HTML_IFRAME_MAX_BYTES,
   isIsolatedNativeHtmlPreviewUrl,
@@ -249,7 +250,7 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
       );
     }
 
-    // Rejected schemes & malformed URLs
+    // Rejected schemes, traversal, CRLF, credentials, port bypasses & malformed URLs
     for (const badUrl of [
       "",
       "   ",
@@ -260,7 +261,18 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
       "javascript:alert(1)",
       "file:///workspace/demo/report.html",
       "pocket-local://localhost/file?path=/workspace/demo/report.html",
+      "pocket-local://localhost/cap/../../etc/passwd",
+      "pocket-local://localhost/cap/%2e%2e/%2e%2e/etc/passwd",
+      "pocket-local://localhost/cap/a/..%2f..%2fetc/passwd",
+      "pocket-local://localhost/cap/mem-1\r\nX-Injected: 1",
+      "https://pocket.example.com/preview.html\r\nX-Injected: 1",
+      "pocket-local://user:pass@localhost/cap/mem-1",
+      "https://user:pass@pocket.example.com/preview.html",
+      "pocket-local://localhost:9999/cap/mem-1",
+      "http://pocket-local.localhost:9999/cap/mem-1",
+      "pocket-local://localhost/cap/mem-1\\..\\secret.html",
       "http://pocket-local.localhost/file?path=/workspace/demo/report.html",
+      "http://pocket-local.localhost/cap/../../etc/passwd",
       "http://tauri.localhost/index.html",
       "http://ipc.localhost/cmd",
       "http://asset.localhost/a.png",
@@ -348,6 +360,35 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
     );
   });
 
+  test("hashHtmlPreviewSource distinguishes equal-length middle-of-document edits (ASCII & CJK) deterministically", () => {
+    const prefix = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blueprint</title></head><body>";
+    const suffix = "<footer>end-of-document-sentinel-0123456789abcdef0123456789abcdef</footer></body></html>";
+    assert.ok(prefix.length > 64 && suffix.length > 64);
+
+    const middleA = `${"a".repeat(512)}X${"b".repeat(512)}`;
+    const middleB = `${"a".repeat(512)}Y${"b".repeat(512)}`;
+    const docA = `${prefix}${middleA}${suffix}`;
+    const docB = `${prefix}${middleB}${suffix}`;
+    assert.equal(docA.length, docB.length);
+    assert.equal(docA.slice(0, 64), docB.slice(0, 64));
+    assert.equal(docA.slice(-64), docB.slice(-64));
+
+    const hashA = hashHtmlPreviewSource(docA);
+    const hashB = hashHtmlPreviewSource(docB);
+    assert.equal(hashA, hashHtmlPreviewSource(docA), "hashHtmlPreviewSource must be deterministic");
+    assert.notEqual(hashA, hashB, "Equal-length 1-char middle edit MUST produce a distinct signature");
+
+    // Multi-byte UTF-16 (CJK) 1-char middle edit sharing low/high structure
+    const cjkA = `${prefix}${"测".repeat(256)}甲${"试".repeat(256)}${suffix}`;
+    const cjkB = `${prefix}${"测".repeat(256)}乙${"试".repeat(256)}${suffix}`;
+    assert.equal(cjkA.length, cjkB.length);
+    assert.notEqual(
+      hashHtmlPreviewSource(cjkA),
+      hashHtmlPreviewSource(cjkB),
+      "Equal-length CJK middle edit MUST produce a distinct signature",
+    );
+  });
+
   test("native.issueMemHtmlPreviewUrl bridges to Rust register_mem_html_preview command cleanly", async () => {
     assert.equal(await native.issueMemHtmlPreviewUrl("<h1>no-tauri</h1>", "demo.html"), null);
 
@@ -431,7 +472,7 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
       }
 
       function Harness() {
-        const [mode, setMode] = useState<"desktop" | "web" | "unmounted">("desktop");
+        const [mode, setMode] = useState<"desktop" | "desktop-fixed" | "desktop-hidden-open" | "web" | "unmounted">("desktop");
         const [stageW, setStageW] = useState(820);
         const [stageH, setStageH] = useState(520);
         const [memUrl, setMemUrl] = useState<string | null>(null);
@@ -442,7 +483,7 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
           setStageH(nextH);
         };
 
-        const browserSupported = mode === "desktop";
+        const browserSupported = mode === "desktop" || mode === "desktop-fixed" || mode === "desktop-hidden-open";
         const complexity = useMemo(
           () => analyzeHtmlPreviewComplexity(COMPLEX_HTML, COMPLEX_BYTES),
           [],
@@ -478,6 +519,12 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
             browserOpen: async (id: string, url: string, bounds: unknown) => {
               assertRustLabel(id);
               calls.push({ op: "open", id, detail: { url, bounds } });
+              if (w.__DEFER_NEXT_OPEN__) {
+                w.__DEFER_NEXT_OPEN__ = false;
+                await new Promise<void>((resolve) => {
+                  w.__RESOLVE_DEFERRED_OPEN__ = resolve;
+                });
+              }
             },
             browserNavigate: async (id: string, opts: { url: string }) => {
               assertRustLabel(id);
@@ -507,10 +554,67 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
         });
 
         const surfaceId = formatIsolatedHtmlSurfaceId(
-          7,
+          mode === "desktop-fixed" ? 8 : mode === "desktop-hidden-open" ? 9 : 7,
           "dev-local-mac",
           "/workspace/demo/docs/design/herdr-pocket-features-blueprint.html",
         );
+
+        if (mode === "desktop-fixed" && useIsolated && memUrl) {
+          return (
+            <div
+              data-testid="fixed-stage-host"
+              style={{
+                position: "fixed",
+                top: 40,
+                left: 40,
+                width: 600,
+                height: 300,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }}
+            >
+              <IsolatedHtmlPreviewStage
+                surfaceId={surfaceId}
+                url={memUrl}
+                title="fixed-top-split.html"
+                byteSize={COMPLEX_BYTES}
+                active={true}
+                hidden={false}
+                onViewSource={() => {}}
+                nativeAdapter={adapter}
+              />
+            </div>
+          );
+        }
+
+        if (mode === "desktop-hidden-open" && useIsolated && memUrl) {
+          return (
+            <div
+              style={{
+                position: "fixed",
+                top: 40,
+                left: 40,
+                width: 600,
+                height: 300,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }}
+            >
+              <IsolatedHtmlPreviewStage
+                surfaceId={surfaceId}
+                url={memUrl}
+                title="hidden-during-open.html"
+                byteSize={COMPLEX_BYTES}
+                active={true}
+                hidden={false}
+                onViewSource={() => {}}
+                nativeAdapter={adapter}
+              />
+            </div>
+          );
+        }
 
         return (
           <div style={{ width: "100vw", height: "100vh", padding: 12, boxSizing: "border-box", background: "var(--page)" }}>
@@ -741,6 +845,74 @@ describe("TICK-B8-2: Complex HTML out-of-process isolated rendering & IPC dedupl
       assert.equal(lifecycle.shownAfterOverlayClose, true, "Closing modal overlay MUST re-show child WebView");
       assert.ok(lifecycle.boundsAfterHideShow >= 3, "Hide->show MUST reset bounds cache and re-sync cleanly");
       assert.equal(lifecycle.closeCount, 1, "Unmount MUST close native WebView strictly once");
+
+      // 4b) P1-1 regression: fixed-geometry stage (identical CSS {x,y,w,h}) MUST re-emit browserSetBounds when ONLY viewport height changes (macOS AppKit parent_h flip)
+      await cdp.setViewport(1280, 720);
+      await cdp.evalJson(`(() => {
+        window.__IPC_CALLS__.length = 0;
+        window.__SET_MODE__('desktop-fixed');
+      })()`);
+      await cdp.waitFor("window.__IPC_CALLS__.some(c => c.op === 'bounds')");
+      const beforeVhResize = await cdp.evalJson<{
+        boundsCount: number;
+        rect: { x: number; y: number; width: number; height: number } | null;
+      }>(`(() => {
+        const b = window.__IPC_CALLS__.filter(c => c.op === 'bounds');
+        return { boundsCount: b.length, rect: b.length ? b[b.length - 1].detail : null };
+      })()`);
+      assert.equal(beforeVhResize.boundsCount, 1);
+
+      // Change ONLY viewport height (720 -> 900); fixed CSS box rect stays strictly identical!
+      await cdp.setViewport(1280, 900);
+      await cdp.waitFor("window.__IPC_CALLS__.filter(c => c.op === 'bounds').length >= 2");
+      const afterVhResize = await cdp.evalJson<{
+        boundsCount: number;
+        rect: { x: number; y: number; width: number; height: number } | null;
+      }>(`(() => {
+        const b = window.__IPC_CALLS__.filter(c => c.op === 'bounds');
+        return { boundsCount: b.length, rect: b.length ? b[b.length - 1].detail : null };
+      })()`);
+      assert.equal(
+        afterVhResize.boundsCount,
+        2,
+        `Viewport-height-only resize (720->900) MUST re-emit browserSetBounds for AppKit parent_h flip, got ${afterVhResize.boundsCount}`,
+      );
+      assert.deepEqual(
+        afterVhResize.rect,
+        beforeVhResize.rect,
+        "Fixed stage CSS rect stayed identical while viewport height changed",
+      );
+
+      // 4c) P1-1 regression: if overlay opens while browserOpen is in-flight, resolving open hides immediately with 0 wasted browserSetBounds
+      const hiddenDuringOpen = await cdp.evalJson<{
+        boundsWhileHidden: number;
+        visibleFalseSent: boolean;
+        boundsAfterOverlayCloses: number;
+      }>(`(async () => {
+        window.__SET_MODE__('unmounted');
+        await new Promise((r) => setTimeout(r, 30));
+        window.__IPC_CALLS__.length = 0;
+        window.__DEFER_NEXT_OPEN__ = true;
+        window.__SET_MODE__('desktop-hidden-open');
+        await new Promise((r) => setTimeout(r, 60));
+        window.__OVERLAY_STORE__.set({ open: 1 });
+        await new Promise((r) => setTimeout(r, 20));
+        window.__RESOLVE_DEFERRED_OPEN__();
+        await new Promise((r) => setTimeout(r, 50));
+        const boundsWhileHidden = window.__IPC_CALLS__.filter(c => c.op === 'bounds').length;
+        const visibleFalseSent = window.__IPC_CALLS__.some(c => c.op === 'visible' && c.detail === false);
+        window.__OVERLAY_STORE__.set({ open: 0 });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const boundsAfterOverlayCloses = window.__IPC_CALLS__.filter(c => c.op === 'bounds').length;
+        window.__SET_MODE__('unmounted');
+        await new Promise((r) => setTimeout(r, 30));
+        return { boundsWhileHidden, visibleFalseSent, boundsAfterOverlayCloses };
+      })()`);
+      assert.equal(hiddenDuringOpen.boundsWhileHidden, 0, "Resolving browserOpen while hidden MUST skip wasted browserSetBounds");
+      assert.equal(hiddenDuringOpen.visibleFalseSent, true, "Resolving browserOpen while hidden MUST call browserSetVisible(false)");
+      assert.equal(hiddenDuringOpen.boundsAfterOverlayCloses, 1, "Closing overlay afterwards MUST cleanly sync bounds once");
+
+      await cdp.setViewport(1280, 800);
 
       // 5) Web/H5 fallback (`browserSupported: false`): contain: strict + isolation: isolate + non-blocking hint in Light & Dark
       for (const theme of ["light", "dark"] as const) {

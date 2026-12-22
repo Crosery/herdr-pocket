@@ -98,6 +98,7 @@ import {
 import {
   analyzeHtmlPreviewComplexity,
   DIRECT_PREVIEW_TIMEOUT_MS,
+  hashHtmlPreviewSource,
   isWebHtmlPreview,
   resolveHtmlPreview,
   resolveInlineHtmlPreviewDecision,
@@ -107,8 +108,6 @@ import {
   type HtmlPreviewComplexityAnalysis,
 } from "../lib/htmlPreview";
 
-/** Bound per-viewer in-memory HTML capability URL cache to stay well under Rust's 32-slot LRU registry. */
-const MEM_HTML_PREVIEW_URL_CACHE_MAX = 16;
 /** Delay before revoking a temporary Blob URL opened in a new browser tab so the target tab finishes loading. */
 const WEB_HTML_NEWTAB_BLOB_REVOKE_MS = 60_000;
 import {
@@ -3195,10 +3194,13 @@ export function FileViewer({
       ? resolvedHtmlSrcDoc ??
         resolveHtmlSrcDoc({ bundledHtml: activeHtml?.srcDoc ?? null, text, textComplete })
       : null;
-  const memHtmlUpgradeSig = memUpgradeSourceHtml
-    ? `${htmlKey ?? tab.path}\0${memUpgradeSourceHtml.length}\0${memUpgradeSourceHtml.slice(0, 64)}\0${memUpgradeSourceHtml.slice(-64)}`
-    : null;
-  const memHtmlUrlCacheRef = useRef<Map<string, string | null>>(new Map());
+  const memHtmlUpgradeSig = useMemo(
+    () =>
+      memUpgradeSourceHtml
+        ? `${htmlKey ?? tab.path}\0${hashHtmlPreviewSource(memUpgradeSourceHtml)}:${retryRev}:${saveRev}`
+        : null,
+    [htmlKey, memUpgradeSourceHtml, retryRev, saveRev, tab.path],
+  );
   const [memIsolatedHtmlState, setMemIsolatedHtmlState] = useState<{
     sig: string;
     url: string | null;
@@ -3206,27 +3208,16 @@ export function FileViewer({
 
   useEffect(() => {
     if (!memHtmlUpgradeSig || !memUpgradeSourceHtml || !native.browserSupported()) {
+      setMemIsolatedHtmlState(null);
       return;
     }
-    const cached = memHtmlUrlCacheRef.current.get(memHtmlUpgradeSig);
-    if (cached !== undefined) {
-      setMemIsolatedHtmlState((prev) =>
-        prev?.sig === memHtmlUpgradeSig && prev.url === cached
-          ? prev
-          : { sig: memHtmlUpgradeSig, url: cached },
-      );
-      return;
-    }
+    // Delegate dedup and LRU eviction exclusively to Rust `MemHtmlPreviewRegistry` so JS never serves a stale evicted token.
     let alive = true;
     void native
       .issueMemHtmlPreviewUrl(memUpgradeSourceHtml, tab.title || tab.path)
       .then((url) => {
         if (!alive) return;
         const normalized = url && !/^blob:/i.test(url) ? url : null;
-        if (memHtmlUrlCacheRef.current.size >= MEM_HTML_PREVIEW_URL_CACHE_MAX) {
-          memHtmlUrlCacheRef.current.clear();
-        }
-        memHtmlUrlCacheRef.current.set(memHtmlUpgradeSig, normalized);
         setMemIsolatedHtmlState({ sig: memHtmlUpgradeSig, url: normalized });
       })
       .catch((err: unknown) => {

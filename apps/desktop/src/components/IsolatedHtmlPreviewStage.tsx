@@ -43,16 +43,34 @@ export interface IsolatedHtmlBounds {
   height: number;
 }
 
+/**
+ * Full coordinate signature cached in `lastSentBoundsRef`.
+ * Includes `viewportHeight` and `dpr` because on macOS AppKit `appkit_y = parent_h - y - height`:
+ * a vertical window resize or cross-display DPI move shifts native coordinates even when the stage's
+ * CSS `{ x, y, width, height }` stays identical.
+ */
+export interface IsolatedHtmlBoundsSyncKey extends IsolatedHtmlBounds {
+  viewportHeight: number;
+  dpr: number;
+}
+
 /** Minimum visible stage edge (CSS px) before attaching or syncing a native child WebView surface. */
 export const ISOLATED_HTML_MIN_STAGE_PX = 64;
 
-/** Strict rounded-rect equality check preventing redundant `browserSetBounds` IPC calls. */
+/** Strict coordinate equality check preventing redundant `browserSetBounds` IPC calls while catching window-height/DPI shifts. */
 export function areIsolatedHtmlBoundsEqual(
-  a: IsolatedHtmlBounds | null,
-  b: IsolatedHtmlBounds | null,
+  a: (IsolatedHtmlBounds & { viewportHeight?: number; dpr?: number }) | null,
+  b: (IsolatedHtmlBounds & { viewportHeight?: number; dpr?: number }) | null,
 ): boolean {
   if (!a || !b) return false;
-  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.viewportHeight === b.viewportHeight &&
+    a.dpr === b.dpr
+  );
 }
 
 /** Pure visibility predicate ensuring native child WebViews NEVER occlude modals, popovers, background tabs, or hidden windows. */
@@ -105,7 +123,7 @@ export function IsolatedHtmlPreviewStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<"idle" | "opening" | "open" | "closed">("idle");
   const closedOnceRef = useRef(false);
-  const lastSentBoundsRef = useRef<IsolatedHtmlBounds | null>(null);
+  const lastSentBoundsRef = useRef<IsolatedHtmlBoundsSyncKey | null>(null);
   const latestUrlRef = useRef(url);
   latestUrlRef.current = url;
   const openedUrlRef = useRef<string | null>(null);
@@ -147,14 +165,21 @@ export function IsolatedHtmlPreviewStage({
       };
     };
 
+    const buildBoundsSyncKey = (bounds: IsolatedHtmlBounds): IsolatedHtmlBoundsSyncKey => ({
+      ...bounds,
+      viewportHeight: Math.round(window.innerHeight),
+      dpr: Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1,
+    });
+
     const sendBoundsIfChanged = (bounds: IsolatedHtmlBounds) => {
       if (bounds.width < ISOLATED_HTML_MIN_STAGE_PX || bounds.height < ISOLATED_HTML_MIN_STAGE_PX) {
         return;
       }
-      if (areIsolatedHtmlBoundsEqual(lastSentBoundsRef.current, bounds)) {
+      const nextKey = buildBoundsSyncKey(bounds);
+      if (areIsolatedHtmlBoundsEqual(lastSentBoundsRef.current, nextKey)) {
         return;
       }
-      lastSentBoundsRef.current = bounds;
+      lastSentBoundsRef.current = nextKey;
       void nativeAdapter.browserSetBounds(effectiveSurfaceId, bounds);
     };
 
@@ -179,9 +204,14 @@ export function IsolatedHtmlPreviewStage({
               }
               phaseRef.current = "open";
               openedUrlRef.current = openUrl;
-              const liveBounds = computeBounds();
-              sendBoundsIfChanged(liveBounds);
-              void nativeAdapter.browserSetVisible(effectiveSurfaceId, shouldShowRef.current);
+              if (!shouldShowRef.current) {
+                lastSentBoundsRef.current = null;
+                void nativeAdapter.browserSetVisible(effectiveSurfaceId, false);
+              } else {
+                const liveBounds = computeBounds();
+                sendBoundsIfChanged(liveBounds);
+                void nativeAdapter.browserSetVisible(effectiveSurfaceId, true);
+              }
               // Apply any URL update that arrived while `browserOpen` was in flight.
               if (latestUrlRef.current !== openUrl) {
                 openedUrlRef.current = latestUrlRef.current;

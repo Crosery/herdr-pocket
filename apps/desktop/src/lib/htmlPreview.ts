@@ -273,30 +273,111 @@ export function analyzeHtmlPreviewComplexity(
   };
 }
 
+/** ASCII control characters (`0x00–0x1F`, `0x7F`, including CR/LF/NUL/TAB) rejected before URL parsing. */
+const URL_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/** Dual-lane 32-bit FNV-1a parameters for zero-copy full-content HTML preview fingerprinting. */
+const FNV1A_32_OFFSET_A = 0x811c9dc5;
+const FNV1A_32_PRIME_A = 0x01000193;
+const FNV1A_32_OFFSET_B = 0x9e3779b9;
+const FNV1A_32_PRIME_B = 0x85ebca6b;
+const FNV1A_LANE_B_MIX_LO = 31;
+const FNV1A_LANE_B_MIX_HI = 37;
+
+/**
+ * Pure O(N) full-content dual-lane 64-bit FNV-1a fingerprint (plus exact UTF-16 length)
+ * for in-memory HTML preview content. Covers every character so equal-length middle-of-document
+ * edits always produce a distinct signature without copying multi-megabyte strings.
+ */
+export function hashHtmlPreviewSource(text: string): string {
+  let h1 = FNV1A_32_OFFSET_A;
+  let h2 = FNV1A_32_OFFSET_B;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const lo = code & 0xff;
+    const hi = code >>> 8;
+    h1 ^= lo;
+    h1 = Math.imul(h1, FNV1A_32_PRIME_A) >>> 0;
+    h2 ^= lo ^ ((i & 0xff) * FNV1A_LANE_B_MIX_LO);
+    h2 = Math.imul(h2, FNV1A_32_PRIME_B) >>> 0;
+    if (hi !== 0) {
+      h1 ^= hi;
+      h1 = Math.imul(h1, FNV1A_32_PRIME_A) >>> 0;
+      h2 ^= hi ^ (((i + 1) & 0xff) * FNV1A_LANE_B_MIX_HI);
+      h2 = Math.imul(h2, FNV1A_32_PRIME_B) >>> 0;
+    }
+  }
+  return `${text.length.toString(16)}:${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function isSafeCapabilityPathname(pathname: string): boolean {
+  if (!pathname.startsWith("/cap/") || pathname.length <= "/cap/".length) {
+    return false;
+  }
+  if (pathname.includes("\\") || /%5c/i.test(pathname)) {
+    return false;
+  }
+  const rawSegments = pathname.split("/");
+  for (const seg of rawSegments) {
+    if (seg === "." || seg === "..") return false;
+    if (!seg) continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return false;
+    }
+    if (URL_CONTROL_CHARS_RE.test(decoded) || decoded.includes("/") || decoded.includes("\\")) {
+      return false;
+    }
+    if (decoded === "." || decoded === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Returns true when `url` is a valid non-`blob:` preview URL permitted inside a child native WebView:
- * - `http://` and `https://` (excluding internal Tauri app origins and non-`/cap/` `pocket-local.localhost`)
- * - `pocket-local://localhost/cap/...` (macOS/Linux scoped HTML capability scheme from `register_local_preview_token` / `register_mem_html_preview`)
+ * - `http://` and `https://` (excluding credentials, control chars, internal Tauri app origins, and unsafe/non-`/cap/` `pocket-local.localhost`)
+ * - `pocket-local://localhost/cap/...` (macOS/Linux scoped HTML capability scheme, strictly `localhost`, no credentials/port/traversal)
  */
 export function isIsolatedNativeHtmlPreviewUrl(url: string | null | undefined): boolean {
   if (typeof url !== "string") return false;
+  if (URL_CONTROL_CHARS_RE.test(url)) return false;
   const trimmed = url.trim();
   if (!trimmed || /^blob:/i.test(trimmed)) return false;
-  if (/^pocket-local:\/\/localhost\/cap\//i.test(trimmed)) return true;
-  if (!/^https?:\/\//i.test(trimmed)) return false;
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    if (host === "tauri.localhost" || host === "ipc.localhost" || host === "asset.localhost") {
-      return false;
-    }
-    if (host === "pocket-local.localhost") {
-      return parsed.protocol === "http:" && parsed.pathname.startsWith("/cap/");
-    }
-    return true;
+    parsed = new URL(trimmed);
   } catch {
     return false;
   }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+  if (parsed.protocol === "pocket-local:") {
+    return (
+      parsed.hostname.toLowerCase() === "localhost" &&
+      !parsed.port &&
+      isSafeCapabilityPathname(parsed.pathname)
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "tauri.localhost" || host === "ipc.localhost" || host === "asset.localhost") {
+    return false;
+  }
+  if (host === "pocket-local.localhost") {
+    return (
+      parsed.protocol === "http:" &&
+      !parsed.port &&
+      isSafeCapabilityPathname(parsed.pathname)
+    );
+  }
+  return true;
 }
 
 export interface ShouldUseIsolatedNativeHtmlPreviewOptions {
