@@ -759,3 +759,128 @@ export function readPocketEditorTypography(): { fontSize: number; lineHeight: nu
   const fontFamily = style.getPropertyValue("--font-mono").trim() || defaultFontFamily;
   return { fontSize, lineHeight, fontFamily };
 }
+
+export interface MonacoThemeEditorApi {
+  editor: {
+    defineTheme(themeName: string, themeData: MonacoEditorNs.IStandaloneThemeData): void;
+    setTheme(themeName: string): void;
+  };
+}
+
+export interface MonacoPrewarmEditorApi extends MonacoThemeEditorApi {
+  editor: MonacoThemeEditorApi["editor"] & {
+    createModel(value: string, language?: string): { dispose(): void };
+  };
+}
+
+interface ThemeSyncMemo {
+  lastDefinedPaletteSig: string | null;
+  lastAppliedThemeName: string | null;
+}
+
+const themeSyncMemoByMonaco = new WeakMap<object, ThemeSyncMemo>();
+const prewarmedMonacoInstances = new WeakSet<object>();
+
+function computePocketPaletteSignature(activeScheme: "light" | "dark", vars: PocketThemeCssVars): string {
+  return [
+    activeScheme,
+    vars.surface ?? "",
+    vars.surface2 ?? "",
+    vars.surface3 ?? "",
+    vars.ink ?? "",
+    vars.muted ?? "",
+    vars.faint ?? "",
+    vars.divider ?? "",
+    vars.accentText ?? "",
+    vars.accentSoft ?? "",
+    vars.warnSoft ?? "",
+    vars.warnText ?? "",
+    vars.skySoft ?? "",
+    vars.blushText ?? "",
+    vars.synComment ?? "",
+    vars.synKeyword ?? "",
+    vars.synString ?? "",
+    vars.synNumber ?? "",
+    vars.synType ?? "",
+    vars.synFn ?? "",
+    vars.synProp ?? "",
+    vars.synOperator ?? "",
+    vars.synTag ?? "",
+    vars.synAttr ?? "",
+    vars.synVar ?? "",
+    vars.synPunct ?? "",
+  ].join("|");
+}
+
+function detectDocumentColorScheme(): "light" | "dark" {
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+/**
+ * Registers or refreshes `pocket-light` and `pocket-dark` Monaco themes from current CSS variables.
+ * Memoized per Monaco instance by active CSS palette signature + theme name so identical calls skip
+ * redundant `defineTheme()` / `setTheme()` work while custom preset and light/dark switches update immediately.
+ */
+export function syncPocketMonacoThemes(
+  monaco: MonacoThemeEditorApi,
+  activeScheme: "light" | "dark",
+  varsOverride?: PocketThemeCssVars,
+): string {
+  const liveVars = varsOverride ?? readPocketThemeCssVars();
+  const paletteSig = computePocketPaletteSignature(activeScheme, liveVars);
+  const themeName = activeScheme === "dark" ? MONACO_POCKET_THEME_DARK : MONACO_POCKET_THEME_LIGHT;
+  const cacheKey = monaco as unknown as object;
+  let memo = themeSyncMemoByMonaco.get(cacheKey);
+  if (!memo) {
+    memo = { lastDefinedPaletteSig: null, lastAppliedThemeName: null };
+    themeSyncMemoByMonaco.set(cacheKey, memo);
+  }
+
+  let redefined = false;
+  if (memo.lastDefinedPaletteSig !== paletteSig) {
+    monaco.editor.defineTheme(
+      MONACO_POCKET_THEME_LIGHT,
+      buildPocketMonacoThemeData("light", activeScheme === "light" ? liveVars : {}),
+    );
+    monaco.editor.defineTheme(
+      MONACO_POCKET_THEME_DARK,
+      buildPocketMonacoThemeData("dark", activeScheme === "dark" ? liveVars : {}),
+    );
+    memo.lastDefinedPaletteSig = paletteSig;
+    redefined = true;
+  }
+
+  if (redefined || memo.lastAppliedThemeName !== themeName) {
+    monaco.editor.setTheme(themeName);
+    memo.lastAppliedThemeName = themeName;
+  }
+  return themeName;
+}
+
+/**
+ * Idempotently prewarms Pocket themes and Monaco's core model creation/disposal hot path during idle time.
+ * Always disposes the temporary scratch model in `finally` so zero models leak.
+ */
+export function prewarmMonacoWorkersAndThemes(monaco: MonacoPrewarmEditorApi): void {
+  const cacheKey = monaco as unknown as object;
+  if (prewarmedMonacoInstances.has(cacheKey)) return;
+  prewarmedMonacoInstances.add(cacheKey);
+
+  syncPocketMonacoThemes(monaco, detectDocumentColorScheme());
+
+  let scratchModel: { dispose(): void } | null = null;
+  try {
+    scratchModel = monaco.editor.createModel("", "plaintext");
+  } catch {
+    // Ignore best-effort warm-up errors in restricted environments.
+  } finally {
+    if (scratchModel) {
+      try {
+        scratchModel.dispose();
+      } catch {
+        // Ignore disposal errors on partially initialized models.
+      }
+    }
+  }
+}

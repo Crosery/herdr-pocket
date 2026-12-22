@@ -5,10 +5,8 @@ import JsonWorker from "monaco-editor/language/json/json.worker.js?worker";
 import TsWorker from "monaco-editor/language/typescript/ts.worker.js?worker";
 import type * as MonacoNs from "monaco-editor";
 import {
-  buildPocketMonacoThemeData,
-  MONACO_POCKET_THEME_DARK,
-  MONACO_POCKET_THEME_LIGHT,
-  readPocketThemeCssVars,
+  prewarmMonacoWorkersAndThemes,
+  syncPocketMonacoThemes,
 } from "./monacoSetup";
 
 type MonacoModule = typeof MonacoNs;
@@ -20,6 +18,7 @@ interface MonacoGlobalScope {
 }
 
 let cachedMonacoPromise: Promise<MonacoModule> | null = null;
+let cachedMonacoSync: MonacoModule | null = null;
 let environmentConfigured = false;
 let workerFallbackTriggered = false;
 
@@ -75,22 +74,16 @@ function ensureMonacoEnvironment(): void {
   }
 }
 
-/** Registers or refreshes `pocket-light` and `pocket-dark` Monaco themes from current CSS variables. */
-export function syncPocketMonacoThemes(monaco: MonacoModule, activeScheme: "light" | "dark"): string {
-  const liveVars = readPocketThemeCssVars();
-  // Read live vars for the active scheme and neutral Pocket defaults for the sibling scheme,
-  // re-defining on every theme toggle so both themes stay pixel-accurate with custom presets.
-  monaco.editor.defineTheme(
-    MONACO_POCKET_THEME_LIGHT,
-    buildPocketMonacoThemeData("light", activeScheme === "light" ? liveVars : {}),
-  );
-  monaco.editor.defineTheme(
-    MONACO_POCKET_THEME_DARK,
-    buildPocketMonacoThemeData("dark", activeScheme === "dark" ? liveVars : {}),
-  );
-  const themeName = activeScheme === "dark" ? MONACO_POCKET_THEME_DARK : MONACO_POCKET_THEME_LIGHT;
-  monaco.editor.setTheme(themeName);
-  return themeName;
+export { prewarmMonacoWorkersAndThemes, syncPocketMonacoThemes };
+
+/** Synchronously returns the cached Monaco module once loaded, or null before load completes. */
+export function getLoadedMonacoEngineSync(): MonacoModule | null {
+  return cachedMonacoSync;
+}
+
+/** Returns true once the bundled Monaco module has finished loading into memory. */
+export function isMonacoEngineLoaded(): boolean {
+  return cachedMonacoSync !== null;
 }
 
 /**
@@ -124,6 +117,7 @@ export function loadMonacoEngine(): Promise<MonacoModule> {
         } catch {
           // ignore if language worker API shape varies
         }
+        cachedMonacoSync = mod;
         return mod;
       })
       .catch((err) => {
