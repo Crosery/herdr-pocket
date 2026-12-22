@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  BitstreamReader,
   BitstreamWriter,
   H264_MAX_SAFE_LOG2_MV_LENGTH,
   PORTAL_G1_BUDGETS,
@@ -631,7 +632,136 @@ describe("P0 Wave 0+1: Binary Portal Video Codec (`PKV2`/`PKB2`), SPS Zero-Reord
     assert.equal(report.steadyFrames, 120);
     assert.ok(report.g2gMs.p50 <= PORTAL_G1_BUDGETS.lan.p50Ms);
     assert.ok(report.g2gMs.p95 <= PORTAL_G1_BUDGETS.lan.p95Ms);
+    assert.ok(report.g2gMs.p99 <= PORTAL_G1_BUDGETS.lan.p99Ms);
     assert.ok(report.effectiveFps >= PORTAL_G1_BUDGETS.cadence120Hz.minFps);
     assert.ok(report.marginalDecodeMs.p95 <= PORTAL_G1_BUDGETS.cadence120Hz.marginalDecodeP95Ms);
+  });
+
+  test("QA P1-1: BitstreamReader.readUE throws on EOF and 12-byte malicious H.264 SPS / HEVC VPS+SPS reject in < 2ms with zero OOM", () => {
+    // 1. BitstreamReader.readUE MUST strictly throw RangeError on EOF / runaway zero prefix (never silently return 0)
+    assert.throws(() => new BitstreamReader(new Uint8Array(0)).readUE(), RangeError);
+    assert.throws(() => new BitstreamReader(new Uint8Array([0x00])).readUE(), RangeError);
+    assert.throws(() => new BitstreamReader(new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x01])).readUE(), RangeError);
+
+    // 2. Malicious 12-byte H.264 SPS with poc_type = 1 + massive num_ref_frames_in_pic_order_cnt_cycle (0x7fffffff)
+    const malH264PocW = new BitstreamWriter();
+    malH264PocW.writeBits(66, 8); // Baseline
+    malH264PocW.writeBits(0, 8);
+    malH264PocW.writeBits(40, 8);
+    malH264PocW.writeUE(0); // sps_id
+    malH264PocW.writeUE(0); // log2_max_frame_num_minus4
+    malH264PocW.writeUE(1); // pic_order_cnt_type = 1
+    malH264PocW.writeBit(0); // delta_pic_order_always_zero_flag
+    malH264PocW.writeSE(0); // offset_for_non_ref_pic
+    malH264PocW.writeSE(0); // offset_for_top_to_bottom_field
+    malH264PocW.writeUE(0x7fffffff); // malicious 2^31 - 1 loop count!
+    const malH264PocEsc = addEmulationPrevention(malH264PocW.finishRbsp());
+    const malH264Poc = new Uint8Array(1 + malH264PocEsc.length);
+    malH264Poc[0] = 0x67;
+    malH264Poc.set(malH264PocEsc, 1);
+
+    // 3. Malicious 12-byte H.264 SPS raw fuzz payload with all-zero tail after poc_type=1
+    const malH264Raw12 = Uint8Array.from([0x67, 0x42, 0x00, 0x1e, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+    // 4. Malicious H.264 SPS with huge VUI HRD cpb_cnt_minus1
+    const malH264HrdW = new BitstreamWriter();
+    malH264HrdW.writeBits(66, 8);
+    malH264HrdW.writeBits(0, 8);
+    malH264HrdW.writeBits(40, 8);
+    malH264HrdW.writeUE(0);
+    malH264HrdW.writeUE(0);
+    malH264HrdW.writeUE(2); // poc_type = 2
+    malH264HrdW.writeUE(1); // max_num_ref_frames
+    malH264HrdW.writeBit(0);
+    malH264HrdW.writeUE(15);
+    malH264HrdW.writeUE(15);
+    malH264HrdW.writeBit(1);
+    malH264HrdW.writeBit(1);
+    malH264HrdW.writeBit(0);
+    malH264HrdW.writeBit(1); // vui_present
+    malH264HrdW.writeBit(0); // aspect
+    malH264HrdW.writeBit(0); // overscan
+    malH264HrdW.writeBit(0); // video_signal
+    malH264HrdW.writeBit(0); // chroma
+    malH264HrdW.writeBit(0); // timing
+    malH264HrdW.writeBit(1); // nal_hrd_present
+    malH264HrdW.writeUE(0x7fffffff); // malicious cpb_cnt_minus1!
+    const malH264HrdEsc = addEmulationPrevention(malH264HrdW.finishRbsp());
+    const malH264Hrd = new Uint8Array(1 + malH264HrdEsc.length);
+    malH264Hrd[0] = 0x67;
+    malH264Hrd.set(malH264HrdEsc, 1);
+
+    // 5. Malicious compact HEVC VPS with huge vps_num_layer_sets_minus1
+    const malHevcVpsW = new BitstreamWriter();
+    malHevcVpsW.writeBits(0, 4);
+    malHevcVpsW.writeBits(3, 2);
+    malHevcVpsW.writeBits(0, 6);
+    malHevcVpsW.writeBits(0, 3);
+    malHevcVpsW.writeBit(1);
+    malHevcVpsW.writeBits(0xffff, 16);
+    for (let i = 0; i < 12; i++) malHevcVpsW.writeBits(0, 8); // PTL 12B
+    malHevcVpsW.writeBit(0); // sub_layer_ordering
+    malHevcVpsW.writeUE(1);
+    malHevcVpsW.writeUE(0);
+    malHevcVpsW.writeUE(0);
+    malHevcVpsW.writeBits(0, 6); // max_layer_id
+    malHevcVpsW.writeUE(0x7fffffff); // malicious vps_num_layer_sets_minus1!
+    const malHevcVpsEsc = addEmulationPrevention(malHevcVpsW.finishRbsp());
+    const malHevcVps = new Uint8Array(2 + malHevcVpsEsc.length);
+    malHevcVps[0] = (32 << 1) & 0x7e;
+    malHevcVps[1] = 0x01;
+    malHevcVps.set(malHevcVpsEsc, 2);
+
+    // 6. Malicious compact HEVC SPS with huge num_short_term_ref_pic_sets
+    const malHevcSpsW = new BitstreamWriter();
+    malHevcSpsW.writeBits(0, 4);
+    malHevcSpsW.writeBits(0, 3);
+    malHevcSpsW.writeBit(1);
+    for (let i = 0; i < 12; i++) malHevcSpsW.writeBits(0, 8); // PTL 12B
+    malHevcSpsW.writeUE(0); // sps_id
+    malHevcSpsW.writeUE(1); // chroma
+    malHevcSpsW.writeUE(640);
+    malHevcSpsW.writeUE(360);
+    malHevcSpsW.writeBit(0); // conformance
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(4); // log2_max_poc_lsb_minus4
+    malHevcSpsW.writeBit(0);
+    malHevcSpsW.writeUE(1);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeUE(0);
+    malHevcSpsW.writeBit(0); // scaling_list
+    malHevcSpsW.writeBit(0); // amp
+    malHevcSpsW.writeBit(0); // sao
+    malHevcSpsW.writeBit(0); // pcm
+    malHevcSpsW.writeUE(0x7fffffff); // malicious num_short_term_ref_pic_sets!
+    const malHevcSpsEsc = addEmulationPrevention(malHevcSpsW.finishRbsp());
+    const malHevcSps = new Uint8Array(2 + malHevcSpsEsc.length);
+    malHevcSps[0] = (33 << 1) & 0x7e;
+    malHevcSps[1] = 0x01;
+    malHevcSps.set(malHevcSpsEsc, 2);
+
+    const t0 = performance.now();
+    const outH264Poc = rewriteH264SpsForZeroReorder(malH264Poc, { forceSrgbVui: true });
+    const outH264Raw = rewriteH264SpsForZeroReorder(malH264Raw12, { forceSrgbVui: true });
+    const outH264Hrd = rewriteH264SpsForZeroReorder(malH264Hrd, { forceSrgbVui: true });
+    const sumMal = parseH264SpsSummary(malH264Poc);
+    const outHevcVps = normalizeHevcStructuralParamSet(32, malHevcVps);
+    const outHevcSps = normalizeHevcStructuralParamSet(33, malHevcSps);
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(elapsedMs < 2.0, `malicious SPS/VPS rejection took ${elapsedMs.toFixed(3)}ms (must be < 2ms)`);
+    assert.deepEqual(outH264Poc, malH264Poc, "malicious H.264 poc_type=1 SPS must safely return original bytes");
+    assert.deepEqual(outH264Raw, malH264Raw12, "truncated 12-byte H.264 SPS must safely return original bytes");
+    assert.deepEqual(outH264Hrd, malH264Hrd, "malicious H.264 HRD SPS must safely return original bytes");
+    assert.equal(sumMal, null, "parseH264SpsSummary must reject out-of-range SPS");
+    assert.deepEqual(outHevcVps, malHevcVps, "malicious HEVC VPS must safely return original bytes");
+    assert.deepEqual(outHevcSps, malHevcSps, "malicious HEVC SPS must safely return original bytes");
   });
 });

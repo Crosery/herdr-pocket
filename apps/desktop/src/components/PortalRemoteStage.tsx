@@ -135,12 +135,19 @@ export function PortalRemoteStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const forceDirect2dRef = useRef(false);
   const rendererRef = useRef<PortalCrispRenderer | null>(null);
   const videoDecoderRef = useRef<PortalWebCodecsDecoder | null>(null);
   const devicePixelSizeRef = useRef<{ width?: number; height?: number }>({});
   const latestSourceRef = useRef<PortalDrawableSource | null>(null);
+  const latestVideoIncomingRef = useRef<PortalFramePayload | null>(null);
   const onSendInputRef = useRef(onSendInput);
   onSendInputRef.current = onSendInput;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef(pan);
+  panRef.current = pan;
   const liveFrameRef = useRef<PortalFramePayload | undefined>(frame);
   const [hasLiveFrame, setHasLiveFrame] = useState(Boolean(frame));
   const [frameCursorVisible, setFrameCursorVisible] = useState(Boolean(frame?.cursorVisible));
@@ -211,11 +218,29 @@ export function PortalRemoteStage({
 
   const imgW = liveDims.w || frame?.width || item.width || 1280;
   const imgH = liveDims.h || frame?.height || item.height || 820;
+  const imgDimsRef = useRef({ w: imgW, h: imgH });
+  imgDimsRef.current = { w: imgW, h: imgH };
+
+  const ensureRenderer = useCallback((canvas: HTMLCanvasElement): PortalCrispRenderer => {
+    if (!rendererRef.current) {
+      rendererRef.current = new PortalCrispRenderer({
+        preferDirect2d: forceDirect2dRef.current,
+        onRequireCanvasRemount: () => {
+          forceDirect2dRef.current = true;
+          rendererRef.current?.dispose();
+          rendererRef.current = null;
+          setCanvasEpoch((e) => e + 1);
+        },
+      });
+    }
+    rendererRef.current.attach(canvas);
+    return rendererRef.current;
+  }, []);
 
   const drawCurrentFrame = useCallback(() => {
     const canvas = canvasRef.current;
+    if (!canvas) return;
     const src = latestSourceRef.current;
-    if (!canvas || !src) return;
     // ResizeObserver owns layout. Decoding another frame must not force a layout pass.
     const { width: w, height: h } = stageSizeRef.current;
     const contentW = liveDimsRef.current.w || imgW;
@@ -235,11 +260,7 @@ export function PortalRemoteStage({
       typeof window !== "undefined" && stageRef.current
         ? getComputedStyle(stageRef.current).backgroundColor
         : "";
-    if (!rendererRef.current) {
-      rendererRef.current = new PortalCrispRenderer();
-    }
-    rendererRef.current.attach(canvas);
-    rendererRef.current.present(src, {
+    const layout = {
       stageWidth: w,
       stageHeight: h,
       dpr,
@@ -248,8 +269,15 @@ export function PortalRemoteStage({
       frameRect,
       zoom,
       backgroundColor: pageBg,
-    });
-  }, [imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom]);
+    };
+    const renderer = ensureRenderer(canvas);
+    if (src) {
+      renderer.present(src, layout);
+    } else if (renderer.hasResidentFrame()) {
+      // Immediately re-project retained WebGL2 video texture on zoom, pan, resize, or theme change.
+      renderer.redrawWithLayout(layout);
+    }
+  }, [ensureRenderer, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
@@ -420,16 +448,23 @@ export function PortalRemoteStage({
         incoming.rawBytes &&
         incoming.rawBytes.byteLength > 0
       ) {
+        latestVideoIncomingRef.current = incoming;
         const videoCodec = incoming.mime === "video/hevc" ? "hevc" : "h264";
         if (!videoDecoderRef.current) {
           videoDecoderRef.current = new PortalWebCodecsDecoder({
             onFrame: (vf, meta) => {
               const canvas = canvasRef.current;
               if (!canvas) return;
+              // Always read live refs (never stale initial-mount closure values!) for zoom, pan, dims & theme bg.
+              const curIncoming = latestVideoIncomingRef.current;
               const layoutW =
-                incoming.logicalWidth && incoming.logicalWidth > 0 ? Math.round(incoming.logicalWidth) : meta.width || incoming.width;
+                curIncoming?.logicalWidth && curIncoming.logicalWidth > 0
+                  ? Math.round(curIncoming.logicalWidth)
+                  : meta.width || curIncoming?.width || imgDimsRef.current.w;
               const layoutH =
-                incoming.logicalHeight && incoming.logicalHeight > 0 ? Math.round(incoming.logicalHeight) : meta.height || incoming.height;
+                curIncoming?.logicalHeight && curIncoming.logicalHeight > 0
+                  ? Math.round(curIncoming.logicalHeight)
+                  : meta.height || curIncoming?.height || imgDimsRef.current.h;
               if (
                 layoutW > 0 &&
                 layoutH > 0 &&
@@ -449,28 +484,34 @@ export function PortalRemoteStage({
                   recovered: true,
                 });
               }
-              if (!rendererRef.current) rendererRef.current = new PortalCrispRenderer();
-              rendererRef.current.attach(canvas);
+              const renderer = ensureRenderer(canvas);
               const { width: w, height: h } = stageSizeRef.current;
               const dpr = typeof window !== "undefined" ? Math.min(3, window.devicePixelRatio || 1) : 1;
+              const liveZoom = zoomRef.current;
+              const livePan = panRef.current;
+              const pageBg =
+                typeof window !== "undefined" && stageRef.current
+                  ? getComputedStyle(stageRef.current).backgroundColor
+                  : "";
               const frameRect = computePortalFrameRect({
                 stageWidth: w,
                 stageHeight: h,
-                contentWidth: liveDimsRef.current.w || layoutW || imgW,
-                contentHeight: liveDimsRef.current.h || layoutH || imgH,
-                zoom,
-                panX: pan.x,
-                panY: pan.y,
+                contentWidth: liveDimsRef.current.w || layoutW || imgDimsRef.current.w,
+                contentHeight: liveDimsRef.current.h || layoutH || imgDimsRef.current.h,
+                zoom: liveZoom,
+                panX: livePan.x,
+                panY: livePan.y,
               });
               // Present synchronously while `vf` is alive; PortalWebCodecsDecoder closes `vf` in `finally`.
-              rendererRef.current.present(vf as unknown as VideoFrame, {
+              renderer.present(vf as unknown as VideoFrame, {
                 stageWidth: w,
                 stageHeight: h,
                 dpr,
                 devicePixelWidth: devicePixelSizeRef.current.width,
                 devicePixelHeight: devicePixelSizeRef.current.height,
                 frameRect,
-                zoom,
+                zoom: liveZoom,
+                backgroundColor: pageBg,
               });
             },
             onRequestKeyframe: () => {
@@ -646,16 +687,23 @@ export function PortalRemoteStage({
     lastSeqRef.current = -1;
 
     if (switchedPortal) {
-      // Save 0ms handoff snapshot of the outgoing portal before clearing canvas.
+      // Save non-black 0ms handoff snapshot of the outgoing portal before clearing canvas.
       const outCanvas = canvasRef.current;
       if (outCanvas && prevPortalKey && hasLiveFrameRef.current) {
-        const snap = captureCanvasHandoffSnapshot(
-          prevPortalKey,
-          outCanvas,
-          liveDimsRef.current.w,
-          liveDimsRef.current.h,
-          lastSeqRef.current,
-        );
+        const snap =
+          rendererRef.current?.captureHandoffSnapshot(
+            prevPortalKey,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          ) ??
+          captureCanvasHandoffSnapshot(
+            prevPortalKey,
+            outCanvas,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          );
         if (snap) portalSnapshotHandoff.save(snap);
       }
       stageWheel.clear();
@@ -728,13 +776,20 @@ export function PortalRemoteStage({
       unsubDirect();
       const outCanvas = canvasRef.current;
       if (outCanvas && hasLiveFrameRef.current) {
-        const snap = captureCanvasHandoffSnapshot(
-          portalKey,
-          outCanvas,
-          liveDimsRef.current.w,
-          liveDimsRef.current.h,
-          lastSeqRef.current,
-        );
+        const snap =
+          rendererRef.current?.captureHandoffSnapshot(
+            portalKey,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          ) ??
+          captureCanvasHandoffSnapshot(
+            portalKey,
+            outCanvas,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          );
         if (snap) portalSnapshotHandoff.save(snap);
       }
       // Reconnect race guard: only tear down decoder if no newer attachment owns this portalKey.
@@ -1281,7 +1336,7 @@ export function PortalRemoteStage({
         }}
       />
       {hasLiveFrame ? (
-        <canvas ref={canvasRef} className="portal-stage-canvas" />
+        <canvas key={canvasEpoch} ref={canvasRef} className="portal-stage-canvas" />
       ) : (
         placeholder
       )}

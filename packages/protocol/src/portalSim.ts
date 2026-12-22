@@ -423,3 +423,76 @@ export interface PerfScenarioRecord {
 export function formatPerfResultLine(record: PerfScenarioRecord): string {
   return `${PORTAL_PERF_RESULT_MARKER}${JSON.stringify(record)}`;
 }
+
+// ============================================================================
+// Post-IDR / Post-Motion Low-QP Sharpening & 0 B/s Idle-Silence Cadence Engine
+// ============================================================================
+
+export const PORTAL_CADENCE_POST_IDR_SHARPEN_FRAMES = 2;
+export const PORTAL_CADENCE_POST_MOTION_SHARPEN_FRAMES = 1;
+export const PORTAL_CADENCE_SHARPEN_MAX_QP = 22;
+export const PORTAL_CADENCE_NORMAL_MAX_QP = 34;
+
+export type PortalIdleSilenceDecision =
+  | { action: "emit"; forceKeyframe: boolean; maxQp: number; refinementPass: number }
+  | { action: "skip_idle" };
+
+/**
+ * Deterministic cadence engine matching the native VideoToolbox encoder:
+ * emits 2 Post-IDR and 1 Post-Motion low-QP (`<= 22`) text-sharpening P-frames,
+ * then suppresses unchanged frames to `0 B/s` until dirty pixels arrive.
+ */
+export class PortalIdleSilenceController {
+  private postIdrRefineLeft = 0;
+  private postMotionRefineLeft = 0;
+  private hasEmittedFirst = false;
+  private idleSilent = false;
+  private emittedFrames = 0;
+  private suppressedIdleFrames = 0;
+
+  isIdleSilent(): boolean {
+    return this.idleSilent;
+  }
+
+  stats(): { emittedFrames: number; suppressedIdleFrames: number; idleSilent: boolean } {
+    return {
+      emittedFrames: this.emittedFrames,
+      suppressedIdleFrames: this.suppressedIdleFrames,
+      idleSilent: this.idleSilent,
+    };
+  }
+
+  step(hasDirtyPixels: boolean, forceIdr = false): PortalIdleSilenceDecision {
+    if (forceIdr || !this.hasEmittedFirst) {
+      this.hasEmittedFirst = true;
+      this.postIdrRefineLeft = PORTAL_CADENCE_POST_IDR_SHARPEN_FRAMES;
+      this.postMotionRefineLeft = 0;
+      this.idleSilent = false;
+      this.emittedFrames += 1;
+      return { action: "emit", forceKeyframe: true, maxQp: PORTAL_CADENCE_NORMAL_MAX_QP, refinementPass: 0 };
+    }
+    if (hasDirtyPixels) {
+      this.postMotionRefineLeft = PORTAL_CADENCE_POST_MOTION_SHARPEN_FRAMES;
+      this.idleSilent = false;
+      this.emittedFrames += 1;
+      return { action: "emit", forceKeyframe: false, maxQp: PORTAL_CADENCE_NORMAL_MAX_QP, refinementPass: 0 };
+    }
+    if (this.postIdrRefineLeft > 0) {
+      const pass = PORTAL_CADENCE_POST_IDR_SHARPEN_FRAMES - this.postIdrRefineLeft + 1;
+      this.postIdrRefineLeft -= 1;
+      this.idleSilent = false;
+      this.emittedFrames += 1;
+      return { action: "emit", forceKeyframe: false, maxQp: PORTAL_CADENCE_SHARPEN_MAX_QP, refinementPass: pass };
+    }
+    if (this.postMotionRefineLeft > 0) {
+      const pass = PORTAL_CADENCE_POST_MOTION_SHARPEN_FRAMES - this.postMotionRefineLeft + 1;
+      this.postMotionRefineLeft -= 1;
+      this.idleSilent = false;
+      this.emittedFrames += 1;
+      return { action: "emit", forceKeyframe: false, maxQp: PORTAL_CADENCE_SHARPEN_MAX_QP, refinementPass: pass };
+    }
+    this.idleSilent = true;
+    this.suppressedIdleFrames += 1;
+    return { action: "skip_idle" };
+  }
+}

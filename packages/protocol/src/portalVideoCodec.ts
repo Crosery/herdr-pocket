@@ -430,6 +430,22 @@ export const VUI_TRANSFER_SRGB = 13;
 export const VUI_MATRIX_BT709 = 1;
 /** Maximum log2 MV length accepted safely by all GPU hardware decoders (prevents 16-bit DXVA2 overflow). */
 export const H264_MAX_SAFE_LOG2_MV_LENGTH = 15;
+/** ITU-T H.264 spec upper bound on `num_ref_frames_in_pic_order_cnt_cycle`. */
+export const H264_MAX_REF_FRAMES_IN_POC_CYCLE = 255;
+/** ITU-T H.264 / H.265 spec upper bound on `cpb_cnt_minus1`. */
+export const H264_MAX_CPB_CNT_MINUS1 = 31;
+/** ITU-T H.265 spec upper bound on `vps_num_layer_sets_minus1`. */
+export const HEVC_MAX_LAYER_SETS_MINUS1 = 1023;
+/** ITU-T H.265 spec upper bound on `num_short_term_ref_pic_sets`. */
+export const HEVC_MAX_SHORT_TERM_RPS = 64;
+/** ITU-T H.265 spec upper bound on `num_long_term_ref_pics_sps`. */
+export const HEVC_MAX_LONG_TERM_REF_PICS = 32;
+/** ITU-T H.265 spec upper bound on `num_negative_pics` / `num_positive_pics` per RPS. */
+export const HEVC_MAX_RPS_DELTA_POCS = 64;
+/** ITU-T H.265 spec upper bound on `max_sub_layers_minus1`. */
+export const HEVC_MAX_SUB_LAYERS_MINUS1 = 6;
+/** ITU-T H.265 spec upper bound on `log2_max_pic_order_cnt_lsb_minus4`. */
+export const HEVC_MAX_LOG2_POC_LSB_MINUS4 = 12;
 
 export class BitstreamReader {
   private readonly data: Uint8Array;
@@ -469,7 +485,9 @@ export class BitstreamReader {
 
   readUE(): number {
     let zeros = 0;
-    while (this.bitPos < this.maxBits && this.readBit() === 0) {
+    while (true) {
+      if (this.bitPos >= this.maxBits) throw new RangeError("bitstream_eof");
+      if (this.readBit() === 1) break;
       zeros += 1;
       if (zeros > 31) throw new RangeError("exp_golomb_overflow");
     }
@@ -639,6 +657,7 @@ function copyH264ScalingList(r: BitstreamReader, w: BitstreamWriter, size: numbe
 
 function copyH264Hrd(r: BitstreamReader, w: BitstreamWriter, zeroBitrates: boolean): void {
   const cpbCntMinus1 = copyUE(r, w);
+  if (cpbCntMinus1 > H264_MAX_CPB_CNT_MINUS1) throw new RangeError("h264_cpb_cnt_out_of_range");
   if (zeroBitrates) {
     r.readBits(4);
     r.readBits(4);
@@ -746,6 +765,9 @@ export function rewriteH264SpsForZeroReorder(
       copySE(r, w); // offset_for_non_ref_pic
       copySE(r, w); // offset_for_top_to_bottom_field
       const numRefInCycle = copyUE(r, w);
+      if (numRefInCycle > H264_MAX_REF_FRAMES_IN_POC_CYCLE) {
+        throw new RangeError("h264_poc_cycle_out_of_range");
+      }
       for (let i = 0; i < numRefInCycle; i++) copySE(r, w);
     }
 
@@ -939,6 +961,7 @@ export function parseH264SpsSummary(spsNal: Uint8Array): H264SpsSummary | null {
       r.readSE();
       r.readSE();
       const n = r.readUE();
+      if (n > H264_MAX_REF_FRAMES_IN_POC_CYCLE) throw new RangeError("h264_poc_cycle_out_of_range");
       for (let i = 0; i < n; i++) r.readSE();
     }
 
@@ -1002,6 +1025,7 @@ export function parseH264SpsSummary(spsNal: Uint8Array): H264SpsSummary | null {
       }
       const skipHrd = () => {
         const cnt = r.readUE();
+        if (cnt > H264_MAX_CPB_CNT_MINUS1) throw new RangeError("h264_cpb_cnt_out_of_range");
         r.readBits(8);
         for (let i = 0; i <= cnt; i++) {
           r.readUE();
@@ -1176,6 +1200,7 @@ function copyHevcProfileTierLevel(
 }
 
 function skipHevcSubLayerHrd(r: BitstreamReader, cpbCnt: number, subPicHrd: boolean): void {
+  if (cpbCnt > H264_MAX_CPB_CNT_MINUS1) throw new RangeError("hevc_cpb_cnt_out_of_range");
   for (let i = 0; i <= cpbCnt; i++) {
     r.readUE(); // bit_rate_value_minus1
     r.readUE(); // cpb_size_value_minus1
@@ -1246,6 +1271,7 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
       copyBits(r, w, 2); // vps_base_layer flags
       copyBits(r, w, 6); // vps_max_layers_minus1
       const maxSubLayersMinus1 = copyBits(r, w, 3);
+      if (maxSubLayersMinus1 > HEVC_MAX_SUB_LAYERS_MINUS1) throw new RangeError("hevc_sublayers_out_of_range");
       copyBits(r, w, 1); // vps_temporal_id_nesting_flag
       copyBits(r, w, 16); // vps_reserved_0xffff_16bits
       copyHevcProfileTierLevel(r, w, true, maxSubLayersMinus1, true);
@@ -1257,6 +1283,9 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
       }
       const maxLayerId = copyBits(r, w, 6);
       const numLayerSetsMinus1 = copyUE(r, w);
+      if (numLayerSetsMinus1 > HEVC_MAX_LAYER_SETS_MINUS1) {
+        throw new RangeError("hevc_layer_sets_out_of_range");
+      }
       for (let i = 1; i <= numLayerSetsMinus1; i++) {
         for (let j = 0; j <= maxLayerId; j++) copyBits(r, w, 1);
       }
@@ -1267,6 +1296,7 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
       // HEVC SPS
       copyBits(r, w, 4); // sps_video_parameter_set_id
       const maxSubLayersMinus1 = copyBits(r, w, 3);
+      if (maxSubLayersMinus1 > HEVC_MAX_SUB_LAYERS_MINUS1) throw new RangeError("hevc_sublayers_out_of_range");
       copyBits(r, w, 1); // sps_temporal_id_nesting_flag
       copyHevcProfileTierLevel(r, w, true, maxSubLayersMinus1, true);
       copyUE(r, w); // sps_seq_parameter_set_id
@@ -1284,6 +1314,9 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
       copyUE(r, w); // bit_depth_luma_minus8
       copyUE(r, w); // bit_depth_chroma_minus8
       const log2MaxPocLsbMinus4 = copyUE(r, w);
+      if (log2MaxPocLsbMinus4 > HEVC_MAX_LOG2_POC_LSB_MINUS4) {
+        throw new RangeError("hevc_poc_lsb_out_of_range");
+      }
       const subLayerOrdering = copyBits(r, w, 1);
       for (let i = subLayerOrdering ? 0 : maxSubLayersMinus1; i <= maxSubLayersMinus1; i++) {
         copyUE(r, w);
@@ -1325,6 +1358,9 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
         copyBits(r, w, 1);
       }
       const numShortTermRps = copyUE(r, w);
+      if (numShortTermRps > HEVC_MAX_SHORT_TERM_RPS) {
+        throw new RangeError("hevc_short_term_rps_out_of_range");
+      }
       const numDeltaPocs: number[] = [];
       for (let stIdx = 0; stIdx < numShortTermRps; stIdx++) {
         const interPredict = stIdx !== 0 ? copyBits(r, w, 1) : 0;
@@ -1343,6 +1379,9 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
         } else {
           const numNeg = copyUE(r, w);
           const numPos = copyUE(r, w);
+          if (numNeg > HEVC_MAX_RPS_DELTA_POCS || numPos > HEVC_MAX_RPS_DELTA_POCS || numNeg + numPos > HEVC_MAX_RPS_DELTA_POCS) {
+            throw new RangeError("hevc_rps_delta_pocs_out_of_range");
+          }
           for (let j = 0; j < numNeg; j++) {
             copyUE(r, w);
             copyBits(r, w, 1);
@@ -1357,6 +1396,9 @@ export function normalizeHevcStructuralParamSet(nalType: 32 | 33, rawNal: Uint8A
       if (copyBits(r, w, 1)) {
         // long_term_ref_pics_present_flag
         const numLt = copyUE(r, w);
+        if (numLt > HEVC_MAX_LONG_TERM_REF_PICS) {
+          throw new RangeError("hevc_long_term_ref_pics_out_of_range");
+        }
         for (let i = 0; i < numLt; i++) {
           copyBits(r, w, log2MaxPocLsbMinus4 + 4);
           copyBits(r, w, 1);

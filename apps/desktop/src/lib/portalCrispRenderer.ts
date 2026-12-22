@@ -189,9 +189,56 @@ function sourceDimensions(src: PortalDrawableSource): { width: number; height: n
   return { width: 0, height: 0 };
 }
 
+export interface PortalPresentLayout {
+  stageWidth: number;
+  stageHeight: number;
+  dpr: number;
+  devicePixelWidth?: number;
+  devicePixelHeight?: number;
+  frameRect: PortalRenderRect;
+  zoom: number;
+  backgroundColor?: string;
+}
+
+const DEFAULT_DARK_STAGE_GL_RGBA: readonly [number, number, number, number] = [24 / 255, 18 / 255, 30 / 255, 1.0];
+
+/** Parses CSS `rgb(...)`, `rgba(...)`, or `#rgb`/`#rrggbb` into normalized WebGL clearColor floats. */
+export function parseCssColorToGlRgba(color?: string): [number, number, number, number] {
+  if (!color) return [...DEFAULT_DARK_STAGE_GL_RGBA];
+  const trimmed = color.trim().toLowerCase();
+  if (!trimmed || trimmed === "transparent" || trimmed === "rgba(0, 0, 0, 0)") {
+    return [...DEFAULT_DARK_STAGE_GL_RGBA];
+  }
+  const rgbMatch = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/.exec(trimmed);
+  if (rgbMatch) {
+    const a = rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1;
+    if (!Number.isFinite(a) || a <= 0.001) return [...DEFAULT_DARK_STAGE_GL_RGBA];
+    const r = Math.max(0, Math.min(255, Number(rgbMatch[1]))) / 255;
+    const g = Math.max(0, Math.min(255, Number(rgbMatch[2]))) / 255;
+    const b = Math.max(0, Math.min(255, Number(rgbMatch[3]))) / 255;
+    return [r, g, b, 1.0];
+  }
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(trimmed);
+  if (hexMatch) {
+    const hex = hexMatch[1]!;
+    if (hex.length === 3) {
+      const r = parseInt(hex[0]! + hex[0]!, 16) / 255;
+      const g = parseInt(hex[1]! + hex[1]!, 16) / 255;
+      const b = parseInt(hex[2]! + hex[2]!, 16) / 255;
+      return [r, g, b, 1.0];
+    }
+    const r = parseInt(hex.slice(0, 2), 16) / 255;
+    const g = parseInt(hex.slice(2, 4), 16) / 255;
+    const b = parseInt(hex.slice(4, 6), 16) / 255;
+    return [r, g, b, 1.0];
+  }
+  return [...DEFAULT_DARK_STAGE_GL_RGBA];
+}
+
 /**
  * Dual-backend crisp renderer preferring WebGL2 5-tap CAS sharpening on capable platforms
- * with automatic Direct-2D (`alpha: false`) Canvas fallback.
+ * with safe Direct-2D (`alpha: false`) fallback via canvas remount (respecting the HTML5
+ * single-context-type-per-canvas rule) and zero-overhead non-black WebGL2 snapshot handoff.
  */
 export class PortalCrispRenderer {
   private canvas: HTMLCanvasElement | null = null;
@@ -205,11 +252,21 @@ export class PortalCrispRenderer {
   private ctx2d: CanvasRenderingContext2D | null = null;
   private backend: PortalRenderBackend = "uninitialized";
   private preferDirect2d: boolean;
+  private onRequireCanvasRemount?: (reason: string) => void;
   private contextLost = false;
+  private webglTainted = false;
+  private remountRequested = false;
   private lastSharpenUsed = 0;
+  private hasUploadedTexture = false;
+  private lastSrcW = 0;
+  private lastSrcH = 0;
+  private lastLayout: PortalPresentLayout | null = null;
+  private lastClearRgba: [number, number, number, number] = [...DEFAULT_DARK_STAGE_GL_RGBA];
+  private contextLostListener: ((ev: Event) => void) | null = null;
 
-  constructor(opts?: { preferDirect2d?: boolean }) {
+  constructor(opts?: { preferDirect2d?: boolean; onRequireCanvasRemount?: (reason: string) => void }) {
     this.preferDirect2d = Boolean(opts?.preferDirect2d);
+    this.onRequireCanvasRemount = opts?.onRequireCanvasRemount;
   }
 
   getBackend(): PortalRenderBackend {
@@ -220,14 +277,30 @@ export class PortalCrispRenderer {
     return this.lastSharpenUsed;
   }
 
+  getLastClearRgba(): readonly [number, number, number, number] {
+    return this.lastClearRgba;
+  }
+
+  hasResidentFrame(): boolean {
+    return this.backend === "webgl2-cas" && this.hasUploadedTexture && !this.contextLost && Boolean(this.gl && this.texture);
+  }
+
+  needsCanvasRemount(): boolean {
+    return this.webglTainted && this.contextLost && !this.ctx2d;
+  }
+
   attach(canvas: HTMLCanvasElement): PortalRenderBackend {
     if (this.canvas === canvas && this.backend !== "uninitialized" && !this.contextLost) {
       return this.backend;
     }
+    this.detachContextLostListener();
     this.disposeGlOnly();
     this.canvas = canvas;
     this.ctx2d = null;
     this.contextLost = false;
+    this.webglTainted = false;
+    this.remountRequested = false;
+    this.hasUploadedTexture = false;
 
     if (!this.preferDirect2d) {
       try {
@@ -239,14 +312,30 @@ export class PortalCrispRenderer {
           preserveDrawingBuffer: false,
           powerPreference: "high-performance",
         });
-        if (gl && this.initWebGL2Program(gl)) {
-          this.gl = gl;
-          this.backend = "webgl2-cas";
+        if (gl) {
+          this.webglTainted = true;
+          if (this.initWebGL2Program(gl)) {
+            this.gl = gl;
+            this.backend = "webgl2-cas";
+            this.attachContextLostListener(canvas);
+            return this.backend;
+          }
+          // Canvas is permanently tainted with WebGL2; request a fresh untainted <canvas> for Direct-2D.
+          this.contextLost = true;
+          this.backend = "uninitialized";
+          this.notifyRequireCanvasRemount("webgl2_program_init_failed");
           return this.backend;
         }
       } catch {
-        // fall through to Direct-2D
+        // fall through to Direct-2D only if canvas was NOT tainted by WebGL2
       }
+    }
+
+    if (this.webglTainted) {
+      this.contextLost = true;
+      this.backend = "uninitialized";
+      this.notifyRequireCanvasRemount("webgl2_canvas_tainted");
+      return this.backend;
     }
 
     const ctx2d = canvas.getContext("2d", { alpha: false });
@@ -262,20 +351,11 @@ export class PortalCrispRenderer {
 
   /**
    * Renders a frame source onto the attached canvas with DPR physical snapping and CAS sharpening.
-   * When `closeVideoFrame` is true and `source` has `.close()`, unconditionally closes it in `finally`.
+   * When `closeSourceAfter` is true and `source` has `.close()`, unconditionally closes it in `finally`.
    */
   present(
     source: PortalDrawableSource,
-    layout: {
-      stageWidth: number;
-      stageHeight: number;
-      dpr: number;
-      devicePixelWidth?: number;
-      devicePixelHeight?: number;
-      frameRect: PortalRenderRect;
-      zoom: number;
-      backgroundColor?: string;
-    },
+    layout: PortalPresentLayout,
     closeSourceAfter = false,
   ): boolean {
     try {
@@ -299,31 +379,31 @@ export class PortalCrispRenderer {
       const integerScale =
         isIntegerPhysicalScale(srcW, srcH, destPxW, destPxH) && Math.abs(layout.zoom - 1) <= 0.005;
 
+      this.lastSrcW = srcW;
+      this.lastSrcH = srcH;
+      this.lastLayout = {
+        ...layout,
+        frameRect: { ...layout.frameRect },
+      };
+
       if (this.backend === "webgl2-cas" && this.gl && this.program && this.texture) {
         try {
-          this.drawWebGL2(
-            this.gl,
-            source,
-            srcW,
-            srcH,
-            snapped,
-            layout.stageWidth,
-            layout.stageHeight,
-            layout.frameRect,
-            destPxW,
-            destPxH,
-            integerScale,
-          );
+          if (this.gl.isContextLost?.()) {
+            throw new Error("webgl2_context_lost");
+          }
+          this.uploadWebGL2Texture(this.gl, source, integerScale);
+          this.hasUploadedTexture = true;
+          this.renderBoundWebGL2Texture(this.gl, snapped, layout, srcW, srcH, destPxW, destPxH, integerScale);
           return true;
         } catch {
-          // Graceful runtime fallback to Direct-2D on WebGL upload error
+          // Per HTML5 Canvas spec, a WebGL-tainted <canvas> CANNOT switch to `getContext("2d")`.
+          // Signal the host component to remount a fresh <canvas key={canvasEpoch} /> in Direct-2D mode.
           this.contextLost = true;
+          this.hasUploadedTexture = false;
           this.disposeGlOnly();
-          const ctx2d = canvas.getContext("2d", { alpha: false });
-          if (ctx2d) {
-            this.ctx2d = ctx2d;
-            this.backend = "direct-2d";
-          }
+          this.backend = "uninitialized";
+          this.notifyRequireCanvasRemount("webgl2_present_failed");
+          return false;
         }
       }
 
@@ -348,11 +428,118 @@ export class PortalCrispRenderer {
     }
   }
 
+  /**
+   * Synchronously redraws the retained GPU texture with an updated viewport layout (zoom, pan,
+   * resize, or Light/Dark theme background) without waiting for the next decoded video frame.
+   */
+  redrawWithLayout(layout: PortalPresentLayout): boolean {
+    const canvas = this.canvas;
+    if (!canvas || this.backend !== "webgl2-cas" || !this.gl || !this.program || !this.texture || !this.hasUploadedTexture) {
+      return false;
+    }
+    if (this.gl.isContextLost?.()) {
+      this.contextLost = true;
+      this.hasUploadedTexture = false;
+      this.disposeGlOnly();
+      this.backend = "uninitialized";
+      this.notifyRequireCanvasRemount("webgl2_redraw_context_lost");
+      return false;
+    }
+    const snapped = snapStageBackingDimensions({
+      cssWidth: layout.stageWidth,
+      cssHeight: layout.stageHeight,
+      dpr: layout.dpr,
+      devicePixelWidth: layout.devicePixelWidth,
+      devicePixelHeight: layout.devicePixelHeight,
+    });
+    if (canvas.width !== snapped.backingWidth || canvas.height !== snapped.backingHeight) {
+      canvas.width = snapped.backingWidth;
+      canvas.height = snapped.backingHeight;
+    }
+    const srcW = Math.max(1, this.lastSrcW);
+    const srcH = Math.max(1, this.lastSrcH);
+    const destPxW = Math.max(1, Math.round(layout.frameRect.width * snapped.effectiveDpr));
+    const destPxH = Math.max(1, Math.round(layout.frameRect.height * snapped.effectiveDpr));
+    const integerScale =
+      isIntegerPhysicalScale(srcW, srcH, destPxW, destPxH) && Math.abs(layout.zoom - 1) <= 0.005;
+    this.lastLayout = { ...layout, frameRect: { ...layout.frameRect } };
+    try {
+      const filter = integerScale ? this.gl.NEAREST : this.gl.LINEAR;
+      this.gl.activeTexture(this.gl.TEXTURE0);
+      this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
+      this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, filter);
+      this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, filter);
+      this.renderBoundWebGL2Texture(this.gl, snapped, layout, srcW, srcH, destPxW, destPxH, integerScale);
+      return true;
+    } catch {
+      this.contextLost = true;
+      this.hasUploadedTexture = false;
+      this.disposeGlOnly();
+      this.backend = "uninitialized";
+      this.notifyRequireCanvasRemount("webgl2_redraw_failed");
+      return false;
+    }
+  }
+
+  /**
+   * Captures a non-black 0ms PiP <-> Fullscreen handoff snapshot.
+   * For WebGL2 (`preserveDrawingBuffer: false`), synchronously re-renders the retained GPU
+   * texture into the drawing buffer immediately before copying to the 2D snapshot canvas so
+   * snapshots taken after 2+ rAFs never capture a cleared black `[0,0,0,255]` framebuffer.
+   */
+  captureHandoffSnapshot(
+    key: string,
+    width: number,
+    height: number,
+    seq: number,
+  ): PortalHandoffSnapshot | null {
+    const canvas = this.canvas;
+    if (!canvas) return null;
+    if (this.backend === "webgl2-cas" && this.gl && this.hasUploadedTexture && this.lastLayout) {
+      const redrawn = this.redrawWithLayout(this.lastLayout);
+      if (!redrawn) return null;
+      this.gl.finish();
+    }
+    return captureCanvasHandoffSnapshot(key, canvas, width, height, seq);
+  }
+
   dispose(): void {
+    this.detachContextLostListener();
     this.disposeGlOnly();
     this.ctx2d = null;
     this.canvas = null;
     this.backend = "uninitialized";
+    this.hasUploadedTexture = false;
+    this.lastLayout = null;
+  }
+
+  private attachContextLostListener(canvas: HTMLCanvasElement): void {
+    if (typeof canvas.addEventListener !== "function") return;
+    const handler = (ev: Event) => {
+      if (typeof (ev as { preventDefault?: () => void }).preventDefault === "function") {
+        (ev as { preventDefault: () => void }).preventDefault();
+      }
+      this.contextLost = true;
+      this.hasUploadedTexture = false;
+      this.disposeGlOnly();
+      this.backend = "uninitialized";
+      this.notifyRequireCanvasRemount("webglcontextlost");
+    };
+    this.contextLostListener = handler;
+    canvas.addEventListener("webglcontextlost", handler);
+  }
+
+  private detachContextLostListener(): void {
+    if (this.canvas && this.contextLostListener && typeof this.canvas.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this.contextLostListener);
+    }
+    this.contextLostListener = null;
+  }
+
+  private notifyRequireCanvasRemount(reason: string): void {
+    if (this.remountRequested) return;
+    this.remountRequested = true;
+    this.onRequireCanvasRemount?.(reason);
   }
 
   private initWebGL2Program(gl: WebGL2RenderingContext): boolean {
@@ -406,24 +593,11 @@ export class PortalCrispRenderer {
     return true;
   }
 
-  private drawWebGL2(
+  private uploadWebGL2Texture(
     gl: WebGL2RenderingContext,
     source: PortalDrawableSource,
-    srcW: number,
-    srcH: number,
-    snapped: SnappedBackingMetrics,
-    stageW: number,
-    stageH: number,
-    frameRect: PortalRenderRect,
-    destPxW: number,
-    destPxH: number,
     integerScale: boolean,
   ): void {
-    gl.viewport(0, 0, snapped.backingWidth, snapped.backingHeight);
-    gl.clearColor(0.094, 0.071, 0.118, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
-    gl.useProgram(this.program);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     const filter = integerScale ? gl.NEAREST : gl.LINEAR;
@@ -437,13 +611,34 @@ export class PortalCrispRenderer {
       gl.UNSIGNED_BYTE,
       source as TexImageSource,
     );
+  }
 
-    const safeStageW = Math.max(1, stageW);
-    const safeStageH = Math.max(1, stageH);
-    const x0 = (frameRect.left / safeStageW) * 2 - 1;
-    const x1 = ((frameRect.left + frameRect.width) / safeStageW) * 2 - 1;
-    const y1 = 1 - (frameRect.top / safeStageH) * 2;
-    const y0 = 1 - ((frameRect.top + frameRect.height) / safeStageH) * 2;
+  private renderBoundWebGL2Texture(
+    gl: WebGL2RenderingContext,
+    snapped: SnappedBackingMetrics,
+    layout: PortalPresentLayout,
+    srcW: number,
+    srcH: number,
+    destPxW: number,
+    destPxH: number,
+    integerScale: boolean,
+  ): void {
+    const [cr, cg, cb, ca] = parseCssColorToGlRgba(layout.backgroundColor);
+    this.lastClearRgba = [cr, cg, cb, ca];
+    gl.viewport(0, 0, snapped.backingWidth, snapped.backingHeight);
+    gl.clearColor(cr, cg, cb, ca);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(this.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+
+    const safeStageW = Math.max(1, layout.stageWidth);
+    const safeStageH = Math.max(1, layout.stageHeight);
+    const x0 = (layout.frameRect.left / safeStageW) * 2 - 1;
+    const x1 = ((layout.frameRect.left + layout.frameRect.width) / safeStageW) * 2 - 1;
+    const y1 = 1 - (layout.frameRect.top / safeStageH) * 2;
+    const y0 = 1 - ((layout.frameRect.top + layout.frameRect.height) / safeStageH) * 2;
 
     const downscaleX = srcW > 0 ? srcW / destPxW : 1;
     const downscaleY = srcH > 0 ? srcH / destPxH : 1;

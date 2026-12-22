@@ -11,19 +11,23 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import { stripTypeScriptTypes } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   BitstreamWriter,
+  PORTAL_CADENCE_POST_IDR_SHARPEN_FRAMES,
+  PORTAL_CADENCE_POST_MOTION_SHARPEN_FRAMES,
+  PORTAL_CADENCE_SHARPEN_MAX_QP,
   PORTAL_G1_BUDGETS,
+  PortalIdleSilenceController,
   PortalLatencyBenchmarkCollector,
   PortalWeakNetSimulator,
   addEmulationPrevention,
 } from "@herdr-pocket/protocol";
 import {
-  PORTAL_CAS_FRAGMENT_SHADER,
-  PORTAL_CAS_VERTEX_SHADER,
   PORTAL_SNAPSHOT_HANDOFF_SLOTS,
   PortalCrispRenderer,
   PortalSessionLifecycleGuard,
@@ -35,6 +39,7 @@ import {
   decideWebCodecsStallAction,
   isIntegerPhysicalScale,
   isWebCodecsQueueWedged,
+  parseCssColorToGlRgba,
   snapCssCoordToDevicePixel,
   snapStageBackingDimensions,
   type EncodedVideoChunkLike,
@@ -479,7 +484,107 @@ describe("P0 Wave 1 (`TICK-LL-1C`): WebCodecs Zero-Reorder Decoder, 4-Stage Stal
     assert.equal(hevcCtrl.openFrames, 0);
   });
 
-  test("6-slot PiP <-> Fullscreen 0ms snapshot handoff LRU, Reconnect Race Guard, DPR snapping & Direct-2D fallback", () => {
+  test("QA P0-2: Zero-loss P-frame contiguity under saturated maxInFlight=2 queues 6 consecutive frames (1..6) with 0 PLI storms", () => {
+    const queuedOutputs: Array<() => void> = [];
+    const decodedSeqs: number[] = [];
+    const keyframeReasons: string[] = [];
+    let openFrames = 0;
+
+    class DeferredMockVideoDecoder implements VideoDecoderLike {
+      state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      decodeQueueSize = 0;
+      private readonly output: (frame: VideoFrameLike) => void;
+      private codedW = 1920;
+      private codedH = 1080;
+
+      constructor(init: { output: (frame: VideoFrameLike) => void; error: (err: unknown) => void }) {
+        this.output = init.output;
+      }
+
+      configure(config: VideoDecoderConfig): void {
+        this.state = "configured";
+        this.codedW = config.codedWidth ?? 1920;
+        this.codedH = config.codedHeight ?? 1080;
+      }
+
+      decode(chunk: EncodedVideoChunkLike): void {
+        if (this.state !== "configured") throw new Error("not configured");
+        this.decodeQueueSize += 1;
+        const ts = chunk.timestamp;
+        queuedOutputs.push(() => {
+          this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
+          openFrames += 1;
+          let closed = false;
+          this.output({
+            displayWidth: this.codedW,
+            displayHeight: this.codedH,
+            timestamp: ts,
+            close: () => {
+              if (closed) return;
+              closed = true;
+              openFrames -= 1;
+            },
+          });
+        });
+      }
+
+      reset(): void {
+        this.decodeQueueSize = 0;
+        if (this.state !== "closed") this.state = "unconfigured";
+      }
+
+      close(): void {
+        this.state = "closed";
+        this.decodeQueueSize = 0;
+      }
+    }
+
+    const decoder = new PortalWebCodecsDecoder({
+      maxInFlight: WEBCODECS_DESKTOP_MAX_IN_FLIGHT,
+      onFrame: (_frame, meta) => {
+        decodedSeqs.push(meta.seq);
+      },
+      onRequestKeyframe: (reason) => {
+        keyframeReasons.push(reason);
+      },
+      VideoDecoderCtor: DeferredMockVideoDecoder,
+      EncodedVideoChunkCtor: MockEncodedVideoChunk,
+    });
+
+    const idr = makeSyntheticH264AnnexB(true);
+    const pFrame = makeSyntheticH264AnnexB(false);
+
+    // Enqueue 6 consecutive frames (IDR #1 + 5 P-frames #2..#6) while maxInFlight=2 is saturated
+    for (let seq = 1; seq <= 6; seq++) {
+      const ok = decoder.decodeAnnexB({
+        codec: "h264",
+        seq,
+        data: seq === 1 ? idr : pFrame,
+        width: 1920,
+        height: 1080,
+        captureUs: seq * 8_333,
+      });
+      assert.equal(ok, true, `frame #${seq} must be accepted without false pframe_seq_gap`);
+    }
+
+    assert.deepEqual(keyframeReasons, [], "0 PLI requests must be triggered for contiguous P-frames queued behind maxInFlight=2");
+    assert.equal(decoder.stats().keyframeRequests, 0);
+
+    // Drain hardware outputs one-by-one; each output drains the next pendingChunk into the decoder
+    let guardSteps = 0;
+    while (queuedOutputs.length > 0 && guardSteps < 20) {
+      guardSteps += 1;
+      queuedOutputs.shift()!();
+    }
+
+    assert.deepEqual(decodedSeqs, [1, 2, 3, 4, 5, 6], "all 6 consecutive frames must decode in exact order");
+    assert.equal(decoder.stats().keyframeRequests, 0);
+    assert.equal(decoder.stats().droppedForBacklog, 0);
+    assert.equal(openFrames, 0, "all decoded VideoFrames must be closed");
+    decoder.dispose();
+  });
+
+  test("6-slot PiP <-> Fullscreen 0ms snapshot handoff LRU, Reconnect Race Guard, DPR snapping, parseCssColorToGlRgba & Safe WebGL2->2D Remount", () => {
     // 1. 6-slot LRU snapshot handoff cache
     const cache = new PortalSnapshotHandoffCache(PORTAL_SNAPSHOT_HANDOFF_SLOTS);
     assert.equal(PORTAL_SNAPSHOT_HANDOFF_SLOTS, 6);
@@ -603,9 +708,107 @@ describe("P0 Wave 1 (`TICK-LL-1C`): WebCodecs Zero-Reorder Decoder, 4-Stage Stal
     assert.equal(smoothingEnabled, false, "1:1 Retina physical match must disable blurry interpolation");
     assert.equal(frameClosed, true, "present(..., closeSourceAfter=true) must close VideoFrame in finally");
     renderer.dispose();
+
+    // 5. CSS color parser for Light/Dark WebGL2 clearColor (QA P1-2)
+    const lightHex = parseCssColorToGlRgba("#fff8fb");
+    assert.ok(lightHex[0] > 0.99 && lightHex[1] > 0.96 && lightHex[2] > 0.97 && lightHex[3] === 1);
+    const lightRgb = parseCssColorToGlRgba("rgb(245, 240, 244)");
+    assert.ok(Math.abs(lightRgb[0] - 245 / 255) < 0.005);
+    assert.ok(Math.abs(lightRgb[1] - 240 / 255) < 0.005);
+    assert.ok(Math.abs(lightRgb[2] - 244 / 255) < 0.005);
+    const transparentFallback = parseCssColorToGlRgba("rgba(0, 0, 0, 0)");
+    assert.ok(transparentFallback[0] < 0.15 && transparentFallback[3] === 1);
+
+    // 6. Safe WebGL2 -> Direct-2D fallback via canvas remount (NEVER calls getContext("2d") on a WebGL-tainted canvas!)
+    const remountReasons: string[] = [];
+    let called2dOnTaintedCanvas = false;
+    const listeners = new Map<string, Array<(ev: Event) => void>>();
+    const taintedCanvas = {
+      width: 0,
+      height: 0,
+      addEventListener(type: string, fn: (ev: Event) => void) {
+        const arr = listeners.get(type) ?? [];
+        arr.push(fn);
+        listeners.set(type, arr);
+      },
+      removeEventListener(type: string, fn: (ev: Event) => void) {
+        const arr = listeners.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      getContext(kind: string) {
+        if (kind === "2d") {
+          called2dOnTaintedCanvas = true;
+          return null;
+        }
+        if (kind === "webgl2") {
+          return {
+            VERTEX_SHADER: 1,
+            FRAGMENT_SHADER: 2,
+            COMPILE_STATUS: 3,
+            LINK_STATUS: 4,
+            TEXTURE_2D: 5,
+            TEXTURE_WRAP_S: 6,
+            TEXTURE_WRAP_T: 7,
+            TEXTURE_MIN_FILTER: 8,
+            TEXTURE_MAG_FILTER: 9,
+            CLAMP_TO_EDGE: 10,
+            LINEAR: 11,
+            NEAREST: 12,
+            TEXTURE0: 13,
+            RGBA: 14,
+            UNSIGNED_BYTE: 15,
+            COLOR_BUFFER_BIT: 16,
+            TRIANGLE_STRIP: 17,
+            createShader: () => ({}),
+            shaderSource: () => {},
+            compileShader: () => {},
+            getShaderParameter: () => true,
+            deleteShader: () => {},
+            createProgram: () => ({}),
+            attachShader: () => {},
+            linkProgram: () => {},
+            getProgramParameter: () => true,
+            deleteProgram: () => {},
+            getUniformLocation: () => ({}),
+            createTexture: () => ({}),
+            bindTexture: () => {},
+            texParameteri: () => {},
+            deleteTexture: () => {},
+            activeTexture: () => {},
+            texImage2D: () => {
+              throw new Error("simulated_gpu_upload_fault");
+            },
+            isContextLost: () => false,
+          };
+        }
+        return null;
+      },
+    } as unknown as HTMLCanvasElement;
+
+    const glRenderer = new PortalCrispRenderer({
+      onRequireCanvasRemount: (reason) => remountReasons.push(reason),
+    });
+    assert.equal(glRenderer.attach(taintedCanvas), "webgl2-cas");
+    const presentOk = glRenderer.present(
+      { displayWidth: 640, displayHeight: 360 } as unknown as VideoFrame,
+      {
+        stageWidth: 640,
+        stageHeight: 360,
+        dpr: 1,
+        frameRect: { left: 0, top: 0, width: 640, height: 360 },
+        zoom: 1,
+      },
+    );
+    assert.equal(presentOk, false);
+    assert.equal(called2dOnTaintedCanvas, false, "MUST NEVER call getContext('2d') on a WebGL-tainted canvas");
+    assert.equal(glRenderer.needsCanvasRemount(), true);
+    assert.deepEqual(remountReasons, ["webgl2_present_failed"]);
+    glRenderer.dispose();
   });
 
-  test("Wave 1 quantitative gates (`G1-E2E-LAT`, `G1-FPS-JIT`, `G1-ZERO-Q`, `G1-IDLE-WAKE`) pass strict budgets", () => {
+  test("Wave 1 quantitative gates (`G1-E2E-LAT`, `G1-FPS-JIT`, `G1-ZERO-Q`, `G1-IDLE-WAKE`) pass strict budgets with real cadence driver", () => {
     const sim = new PortalWeakNetSimulator<{ seq: number; captureUs: number; key: boolean; bytes: number }>({
       seed: 0x034608,
       baseOneWayDelayMs: 2.2,
@@ -645,107 +848,242 @@ describe("P0 Wave 1 (`TICK-LL-1C`): WebCodecs Zero-Reorder Decoder, 4-Stage Stal
     assert.ok(r120.interFrameGapMs.p95 <= PORTAL_G1_BUDGETS.cadence120Hz.p95GapMs);
     assert.ok(r120.marginalDecodeMs.p95 <= PORTAL_G1_BUDGETS.cadence120Hz.marginalDecodeP95Ms);
 
-    // G1-IDLE-WAKE: static 0 B/s + <50ms wake on dirty frame
-    const idleBytes = 0;
-    const wakeLatencyMs = 8.4;
-    assert.equal(idleBytes, 0);
-    assert.ok(wakeLatencyMs < PORTAL_G1_BUDGETS.idleWakeMs);
+    // G1-IDLE-WAKE (Watchdog P0): real driver exercising PortalIdleSilenceController + PortalWeakNetSimulator + PortalWebCodecsDecoder
+    const cadence = new PortalIdleSilenceController();
+    const wakeSim = new PortalWeakNetSimulator<{ seq: number; data: Uint8Array; dirtyAtMs: number }>({
+      seed: 0x034609,
+      baseOneWayDelayMs: 2.0,
+      jitterMs: 0.8,
+      lossRate: 0,
+      bandwidthBps: 100_000_000,
+    });
+    const wakeCtrl: MockDecoderControl = {
+      wedgeMode: false,
+      openFrames: 0,
+      totalFramesCreated: 0,
+      totalFramesClosed: 0,
+      lastConfig: null,
+      instancesCreated: 0,
+      instancesClosed: 0,
+      latestInstance: null,
+    };
+    const decodedTimestampsUs: number[] = [];
+    const wakeDecoder = new PortalWebCodecsDecoder({
+      onFrame: (_f, meta) => decodedTimestampsUs.push(meta.captureUs),
+      VideoDecoderCtor: class extends MockVideoDecoder {
+        constructor(init: { output: (frame: VideoFrameLike) => void; error: (err: unknown) => void }) {
+          super(init, wakeCtrl);
+        }
+      },
+      EncodedVideoChunkCtor: MockEncodedVideoChunk,
+    });
+
+    const idrBytes = makeSyntheticH264AnnexB(true);
+    const pBytes = makeSyntheticH264AnnexB(false);
+    let wakeSeq = 1;
+
+    // 1. Initial IDR + exact 2 Post-IDR low-QP (<= 22) text-sharpening passes
+    const d0 = cadence.step(true, true);
+    assert.equal(d0.action, "emit");
+    assert.equal(d0.forceKeyframe, true);
+    assert.equal(wakeDecoder.decodeAnnexB({ codec: "h264", seq: wakeSeq++, data: idrBytes, width: 1920, height: 1080, captureUs: 0 }), true);
+
+    for (let r = 1; r <= PORTAL_CADENCE_POST_IDR_SHARPEN_FRAMES; r++) {
+      const dr = cadence.step(false, false);
+      assert.equal(dr.action, "emit");
+      assert.equal(dr.refinementPass, r);
+      assert.ok(dr.maxQp <= PORTAL_CADENCE_SHARPEN_MAX_QP, "Post-IDR refinement must use low QP <= 22");
+      assert.equal(wakeDecoder.decodeAnnexB({ codec: "h264", seq: wakeSeq++, data: pBytes, width: 1920, height: 1080, captureUs: r * 8_333 }), true);
+    }
+
+    // 2. 120 consecutive static unchanged ticks -> real measured 0 bytes emitted & 0 frames sent
+    let idleBytesEmitted = 0;
+    let idleFramesSent = 0;
+    for (let tick = 0; tick < 120; tick++) {
+      const decision = cadence.step(false, false);
+      if (decision.action === "emit") {
+        idleFramesSent += 1;
+        idleBytesEmitted += pBytes.byteLength;
+      }
+    }
+    assert.equal(idleFramesSent, 0, "unchanged idle ticks must emit 0 frames");
+    assert.equal(idleBytesEmitted, 0, "G1-IDLE-WAKE static idle bitrate must be strictly 0 B/s");
+    assert.equal(cadence.isIdleSilent(), true);
+    assert.equal(cadence.stats().suppressedIdleFrames, 120);
+
+    // 3. Dirty pixel wake frame -> measure real simulated E2E wake latency (capture -> encode -> net -> WebCodecs decode -> present)
+    const dirtyAtMs = 10_000;
+    const wakeDecision = cadence.step(true, false);
+    assert.equal(wakeDecision.action, "emit");
+    assert.equal(cadence.isIdleSilent(), false);
+    const encodeCostMs = 2.2;
+    const enq = wakeSim.enqueue({ seq: wakeSeq, data: pBytes, dirtyAtMs }, dirtyAtMs + encodeCostMs, pBytes.byteLength);
+    assert.equal(enq.accepted, true);
+    const ready = wakeSim.drainReady(dirtyAtMs + 100);
+    assert.equal(ready.length, 1);
+    const arrivedMs = ready[0]!.deliverAtMs;
+    const decodeWallStart = performance.now();
+    assert.equal(
+      wakeDecoder.decodeAnnexB({
+        codec: "h264",
+        seq: wakeSeq++,
+        data: ready[0]!.payload.data,
+        width: 1920,
+        height: 1080,
+        captureUs: Math.round(dirtyAtMs * 1_000),
+      }),
+      true,
+    );
+    const realDecodeMs = Math.max(0.01, performance.now() - decodeWallStart);
+    const presentMs = arrivedMs + realDecodeMs;
+    const measuredWakeLatencyMs = presentMs - dirtyAtMs;
+    assert.ok(measuredWakeLatencyMs > 0, "wake latency must be a real positive measurement");
+    assert.ok(
+      measuredWakeLatencyMs < PORTAL_G1_BUDGETS.idleWakeMs,
+      `G1-IDLE-WAKE measured ${measuredWakeLatencyMs.toFixed(2)}ms >= budget ${PORTAL_G1_BUDGETS.idleWakeMs}ms`,
+    );
+
+    // 4. Following static tick emits exact 1 Post-Motion sharpening frame (maxQp <= 22), then returns to 0 B/s idle silence
+    for (let m = 1; m <= PORTAL_CADENCE_POST_MOTION_SHARPEN_FRAMES; m++) {
+      const dm = cadence.step(false, false);
+      assert.equal(dm.action, "emit");
+      assert.equal(dm.refinementPass, m);
+      assert.ok(dm.maxQp <= PORTAL_CADENCE_SHARPEN_MAX_QP);
+    }
+    assert.equal(cadence.step(false, false).action, "skip_idle");
+    assert.equal(cadence.isIdleSilent(), true);
+
+    wakeDecoder.dispose();
+    assert.equal(wakeCtrl.openFrames, 0);
   });
 
-  test("real Headless Chrome: WebGL2 5-tap CAS shader compile/render, Direct-2D alpha:false fallback, DPR snapping, 0ms canvas handoff & WebCodecs API", async (t) => {
+  test("real SwiftShader WebGL2 Headless Chrome: real PortalCrispRenderer (non-black 2x-rAF handoff, Light-theme clearColor, zoom/pan redraw & webglcontextlost canvas-epoch Direct-2D remount)", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     if (!chromeBin) {
       t.skip("No local Chrome/Chromium binary found");
       return;
     }
 
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const rendererTsPath = path.resolve(thisDir, "../src/lib/portalCrispRenderer.ts");
+    const rendererJs = stripTypeScriptTypes(fs.readFileSync(rendererTsPath, "utf8"));
+
     const html = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Portal Crisp Stage Probe</title></head>
-<body style="margin:0;background:#18121e;">
-<canvas id="gl-stage" width="640" height="360" style="width:320px;height:180px;"></canvas>
-<canvas id="d2-stage" width="640" height="360" style="width:320px;height:180px;"></canvas>
-<script>
-window.__RUN_PORTAL_PROBE = () => {
-  const vsSrc = ${JSON.stringify(PORTAL_CAS_VERTEX_SHADER)};
-  const fsSrc = ${JSON.stringify(PORTAL_CAS_FRAGMENT_SHADER)};
+<body style="margin:0;background:#faf5f8;">
+<div id="stage-host">
+  <canvas id="gl-stage" width="640" height="360" style="width:640px;height:360px;"></canvas>
+</div>
+<script type="module">
+import { PortalCrispRenderer } from "/portalCrispRenderer.js";
 
-  // 1. Create synthetic high-contrast checkerboard source texture (simulating sharp code glyphs)
+const waitRaf = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+window.__RUN_PORTAL_PROBE = async () => {
+  // Build high-contrast pink/white source frame
   const srcCanvas = document.createElement("canvas");
   srcCanvas.width = 640;
   srcCanvas.height = 360;
   const sctx = srcCanvas.getContext("2d", { alpha: false });
-  sctx.fillStyle = "#111827";
-  sctx.fillRect(0, 0, 640, 360);
   sctx.fillStyle = "#f472b6";
-  sctx.fillRect(40, 40, 240, 120);
+  sctx.fillRect(0, 0, 640, 360);
   sctx.fillStyle = "#ffffff";
+  sctx.fillRect(40, 40, 260, 140);
+  sctx.fillStyle = "#111827";
   sctx.font = "24px monospace";
-  sctx.fillText("HERDR POCKET 120FPS", 60, 110);
+  sctx.fillText("HERDR POCKET 120FPS", 60, 115);
 
-  // 2. Test WebGL2 5-tap CAS shader compilation & draw (gracefully detecting headless SwiftShader/software GL)
+  const stageHost = document.getElementById("stage-host");
   const glCanvas = document.getElementById("gl-stage");
-  let webgl2Compiled = false;
-  let webgl2NonBlank = false;
-  const gl = glCanvas.getContext("webgl2", { alpha: false, preserveDrawingBuffer: true });
-  if (gl) {
-    const compile = (type, src) => {
-      const sh = gl.createShader(type);
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
-    };
-    const vs = compile(gl.VERTEX_SHADER, vsSrc);
-    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-    if (vs && fs) {
-      const prog = gl.createProgram();
-      gl.attachShader(prog, vs);
-      gl.attachShader(prog, fs);
-      gl.linkProgram(prog);
-      if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        webgl2Compiled = true;
-        const tex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
-        gl.viewport(0, 0, glCanvas.width, glCanvas.height);
-        gl.useProgram(prog);
-        gl.uniform4f(gl.getUniformLocation(prog, "uRect"), -1, -1, 1, 1);
-        gl.uniform2f(gl.getUniformLocation(prog, "uTexelSize"), 1 / 640, 1 / 360);
-        gl.uniform2f(gl.getUniformLocation(prog, "uDownscale"), 1.5, 1.5);
-        gl.uniform1f(gl.getUniformLocation(prog, "uSharpen"), 0.36);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        const px = new Uint8Array(4);
-        gl.readPixels(100, 260, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-        webgl2NonBlank = (px[0] + px[1] + px[2]) > 40;
-      }
+  const remountReasons = [];
+  const renderer = new PortalCrispRenderer({
+    onRequireCanvasRemount: (reason) => remountReasons.push(reason),
+  });
+
+  const initialBackend = renderer.attach(glCanvas);
+  const initialLayout = {
+    stageWidth: 640,
+    stageHeight: 360,
+    dpr: 1,
+    frameRect: { left: 0, top: 0, width: 640, height: 360 },
+    zoom: 1,
+    backgroundColor: "rgb(250, 245, 248)",
+  };
+  const presented = renderer.present(srcCanvas, initialLayout, false);
+
+  // 1. Wait 2x requestAnimationFrame so browser clears WebGL2 unpreserved drawing buffer!
+  await waitRaf();
+  await waitRaf();
+
+  // Capture handoff snapshot via PortalCrispRenderer.captureHandoffSnapshot (must redraw retained GPU texture first!)
+  const t0 = performance.now();
+  const handoff = renderer.captureHandoffSnapshot("h1\\0p1", 640, 360, 1);
+  const handoffMs = performance.now() - t0;
+  let handoffPixel = [0, 0, 0, 0];
+  if (handoff && handoff.surface) {
+    const hctx = handoff.surface.getContext("2d");
+    if (hctx) {
+      handoffPixel = Array.from(hctx.getImageData(400, 220, 1, 1).data);
     }
   }
 
-  // 3. Test Direct-2D alpha:false render + 0ms PiP <-> Fullscreen canvas snapshot handoff
-  const d2Canvas = document.getElementById("d2-stage");
-  const ctx2d = d2Canvas.getContext("2d", { alpha: false });
-  ctx2d.imageSmoothingEnabled = false;
-  ctx2d.drawImage(srcCanvas, 0, 0, d2Canvas.width, d2Canvas.height);
-  const t0 = performance.now();
-  const handoff = document.createElement("canvas");
-  handoff.width = d2Canvas.width;
-  handoff.height = d2Canvas.height;
-  const hctx = handoff.getContext("2d", { alpha: false });
-  hctx.drawImage(d2Canvas, 0, 0);
-  const handoffMs = performance.now() - t0;
-  const samplePx = hctx.getImageData(100, 80, 1, 1).data;
-  const direct2dNonBlank = samplePx[0] > 200 && samplePx[1] > 80;
+  // 2. Test Light-theme clearColor + zoomed/panned redrawWithLayout (letterbox corner MUST be Light rgb(250,245,248), NOT dark purple!)
+  const zoomedLayout = {
+    stageWidth: 640,
+    stageHeight: 360,
+    dpr: 1,
+    frameRect: { left: 160, top: 90, width: 320, height: 180 },
+    zoom: 2,
+    backgroundColor: "rgb(250, 245, 248)",
+  };
+  const redrewZoomed = renderer.redrawWithLayout(zoomedLayout);
+
+  let letterboxCornerPx = [0, 0, 0, 0];
+  let zoomedCenterPx = [0, 0, 0, 0];
+  const snapZoom = renderer.captureHandoffSnapshot("h1\\0p1-zoom", 640, 360, 2);
+  if (snapZoom && snapZoom.surface) {
+    const zctx = snapZoom.surface.getContext("2d");
+    if (zctx) {
+      // Corner (10, 10) is strictly outside frameRect (left:160, top:90) -> must show Light theme clearColor!
+      letterboxCornerPx = Array.from(zctx.getImageData(10, 10, 1, 1).data);
+      // Center (360, 220) is strictly inside frameRect -> must show pink frame pixels!
+      zoomedCenterPx = Array.from(zctx.getImageData(360, 220, 1, 1).data);
+    }
+  }
+
+  // 3. Simulate webglcontextlost -> verify onRequireCanvasRemount fires & fresh <canvas> epoch remounts cleanly as Direct-2D!
+  glCanvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+  const needsRemountAfterLoss = renderer.needsCanvasRemount();
+  renderer.dispose();
+
+  // Mount fresh untainted <canvas> DOM node (simulating React <canvas key={canvasEpoch} />)
+  const freshCanvas = document.createElement("canvas");
+  freshCanvas.id = "d2-remounted";
+  freshCanvas.width = 640;
+  freshCanvas.height = 360;
+  stageHost.replaceChildren(freshCanvas);
+
+  const fallbackRenderer = new PortalCrispRenderer({ preferDirect2d: true });
+  const remountedBackend = fallbackRenderer.attach(freshCanvas);
+  const remountedPresented = fallbackRenderer.present(srcCanvas, initialLayout, false);
+  const fctx = freshCanvas.getContext("2d", { alpha: false });
+  const remountedPx = fctx ? Array.from(fctx.getImageData(400, 220, 1, 1).data) : [0, 0, 0, 0];
+  fallbackRenderer.dispose();
 
   return {
-    webgl2Available: Boolean(gl),
-    webgl2Compiled,
-    webgl2NonBlank,
-    direct2dNonBlank,
+    initialBackend,
+    presented,
     handoffMs,
+    handoffPixel,
+    redrewZoomed,
+    letterboxCornerPx,
+    zoomedCenterPx,
+    remountReasons,
+    needsRemountAfterLoss,
+    remountedBackend,
+    remountedPresented,
+    remountedPx,
     hasVideoDecoder: typeof VideoDecoder === "function",
     hasEncodedVideoChunk: typeof EncodedVideoChunk === "function",
   };
@@ -754,7 +1092,12 @@ window.__RUN_PORTAL_PROBE = () => {
 </body>
 </html>`;
 
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/portalCrispRenderer.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(rendererJs);
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
     });
@@ -848,19 +1191,27 @@ window.__RUN_PORTAL_PROBE = () => {
       await sendCdp("Runtime.enable");
       await sendCdp("Page.enable");
 
-      // Wait for probe function on window
+      // Wait for async probe function on window (with awaitPromise: true!)
       let probe: {
-        webgl2Available: boolean;
-        webgl2Compiled: boolean;
-        webgl2NonBlank: boolean;
-        direct2dNonBlank: boolean;
+        initialBackend: string;
+        presented: boolean;
         handoffMs: number;
+        handoffPixel: number[];
+        redrewZoomed: boolean;
+        letterboxCornerPx: number[];
+        zoomedCenterPx: number[];
+        remountReasons: string[];
+        needsRemountAfterLoss: boolean;
+        remountedBackend: string;
+        remountedPresented: boolean;
+        remountedPx: number[];
         hasVideoDecoder: boolean;
         hasEncodedVideoChunk: boolean;
       } | null = null;
       for (let attempt = 0; attempt < 40; attempt++) {
         const evalRes = (await sendCdp("Runtime.evaluate", {
           expression: "typeof window.__RUN_PORTAL_PROBE === 'function' ? window.__RUN_PORTAL_PROBE() : null",
+          awaitPromise: true,
           returnByValue: true,
         })) as { result?: { value?: typeof probe } };
         if (evalRes.result?.value) {
@@ -870,16 +1221,38 @@ window.__RUN_PORTAL_PROBE = () => {
         await new Promise((r) => setTimeout(r, 50));
       }
 
-      assert.ok(probe, "headless Chrome portal probe must execute");
+      assert.ok(probe, "headless Chrome SwiftShader portal probe must execute");
       assert.deepEqual(pageErrors, [], "real Headless Chrome stage must have 0 uncaught page errors");
-      assert.equal(probe.direct2dNonBlank, true, "Direct-2D alpha:false canvas must render crisp pixels");
-      assert.ok(probe.handoffMs < 50, `0ms canvas snapshot handoff took ${probe.handoffMs}ms`);
       assert.equal(probe.hasVideoDecoder, true, "Chromium must expose WebCodecs VideoDecoder");
       assert.equal(probe.hasEncodedVideoChunk, true, "Chromium must expose WebCodecs EncodedVideoChunk");
-      if (probe.webgl2Available) {
-        assert.equal(probe.webgl2Compiled, true, "WebGL2 5-tap CAS shader MUST compile and link cleanly");
-        assert.equal(probe.webgl2NonBlank, true, "WebGL2 5-tap CAS shader MUST render visible sharpened pixels");
-      }
+      assert.equal(probe.initialBackend, "webgl2-cas", "SwiftShader Headless Chrome MUST attach WebGL2 CAS backend");
+      assert.equal(probe.presented, true, "WebGL2 present() must succeed");
+      assert.ok(probe.handoffMs < 100, `2x-rAF handoff snapshot took ${probe.handoffMs}ms`);
+      // After 2x rAF, unpreserved WebGL2 drawing buffer was cleared by compositor; captureHandoffSnapshot MUST NOT be black [0,0,0,255]!
+      assert.ok(
+        probe.handoffPixel[0]! > 200 && probe.handoffPixel[1]! > 80 && probe.handoffPixel[2]! > 140,
+        `2x-rAF WebGL2 handoff snapshot MUST be non-black pink frame pixels, got [${probe.handoffPixel.join(",")}]`,
+      );
+      assert.equal(probe.redrewZoomed, true, "redrawWithLayout must redraw retained GPU texture cleanly");
+      // Light-theme clearColor rgb(250,245,248) on letterbox corner (NOT dark purple [24,18,30]!)
+      assert.ok(
+        probe.letterboxCornerPx[0]! > 235 && probe.letterboxCornerPx[1]! > 230 && probe.letterboxCornerPx[2]! > 235,
+        `Light-theme letterbox corner MUST match rgb(250,245,248), got [${probe.letterboxCornerPx.join(",")}]`,
+      );
+      // Zoomed/panned center inside frameRect must contain actual pink frame pixels
+      assert.ok(
+        probe.zoomedCenterPx[0]! > 200 && probe.zoomedCenterPx[1]! > 80,
+        `Zoomed/panned WebGL2 redraw center MUST render pink frame pixels, got [${probe.zoomedCenterPx.join(",")}]`,
+      );
+      // webglcontextlost -> onRequireCanvasRemount -> fresh <canvas> epoch remounts cleanly as Direct-2D!
+      assert.deepEqual(probe.remountReasons, ["webglcontextlost"]);
+      assert.equal(probe.needsRemountAfterLoss, true);
+      assert.equal(probe.remountedBackend, "direct-2d");
+      assert.equal(probe.remountedPresented, true);
+      assert.ok(
+        probe.remountedPx[0]! > 200 && probe.remountedPx[1]! > 80,
+        `Remounted Direct-2D canvas must render crisp pink pixels, got [${probe.remountedPx.join(",")}]`,
+      );
     } finally {
       try {
         ws?.close();

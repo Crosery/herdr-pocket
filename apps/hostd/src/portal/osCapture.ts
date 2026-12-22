@@ -2453,13 +2453,100 @@ export interface CaptureWindowOptions {
 }
 
 /** Persistent keep-alive Unix domain socket client that degrades cleanly on one-shot mock servers. */
-class PersistBridgeSocket {
+export class PersistBridgeSocket {
   private sock: Socket | null = null;
   private currentPath = "";
   private rxChunks: Buffer[] = [];
-  private active: { finish: (res: CaptureExecResult | null) => void } | null = null;
+  private active: {
+    finish: (res: CaptureExecResult | null, dropSocket?: boolean, ok?: boolean) => void;
+    reused: boolean;
+  } | null = null;
   private chain: Promise<void> = Promise.resolve();
   private disposed = false;
+
+  private deliverJsonLine(parsed: {
+    code?: number;
+    stdoutBase64?: string;
+    stderr?: string;
+    keepAlive?: boolean;
+  }): void {
+    const cur = this.active;
+    if (!cur) return;
+    if (!parsed.keepAlive) this.resetSocket();
+    if (typeof parsed.code === "number" && parsed.stderr !== "helper_missing") {
+      cur.finish(
+        {
+          code: parsed.code,
+          stdout: Buffer.from(parsed.stdoutBase64 || "", "base64"),
+          stderr: parsed.stderr || "",
+        },
+        !parsed.keepAlive,
+        true,
+      );
+    } else {
+      cur.finish(null, !parsed.keepAlive, true);
+    }
+  }
+
+  private drainIncoming(): void {
+    if (this.rxChunks.length === 0) return;
+    const merged = this.rxChunks.length === 1 ? this.rxChunks[0]! : Buffer.concat(this.rxChunks);
+    let offset = 0;
+    while (offset < merged.length && this.active) {
+      // Binary HPB2 zero-Base64 frame:
+      // [4B "HPB2"][4B code][1B codec][1B flags][2B w][2B h][4B seq][8B tsUs][4B metaLen][4B outLen][meta][payload]
+      if (
+        merged.length - offset >= 4 &&
+        merged[offset] === 0x48 &&
+        merged[offset + 1] === 0x50 &&
+        merged[offset + 2] === 0x42 &&
+        merged[offset + 3] === 0x32
+      ) {
+        if (merged.length - offset < 34) break;
+        const code = merged.readInt32BE(offset + 4);
+        const metaLen = merged.readUInt32BE(offset + 26);
+        const outLen = merged.readUInt32BE(offset + 30);
+        if (metaLen > 1024 * 1024 || outLen > 64 * 1024 * 1024) {
+          const cur = this.active;
+          this.resetSocket();
+          cur?.finish(null, true, false);
+          return;
+        }
+        const totalLen = 34 + metaLen + outLen;
+        if (merged.length - offset < totalLen) break;
+        const stderr = metaLen > 0 ? merged.toString("utf8", offset + 34, offset + 34 + metaLen) : "";
+        const stdout =
+          outLen > 0
+            ? Buffer.from(merged.subarray(offset + 34 + metaLen, offset + totalLen))
+            : Buffer.alloc(0);
+        offset += totalLen;
+        const cur = this.active;
+        if (stderr !== "helper_missing") {
+          cur?.finish({ code, stdout, stderr }, false, true);
+        } else {
+          cur?.finish(null, false, true);
+        }
+        continue;
+      }
+      const nl = merged.indexOf(0x0a, offset);
+      if (nl < 0) break;
+      const line = merged.toString("utf8", offset, nl).trim();
+      offset = nl + 1;
+      if (!line || !this.active) continue;
+      try {
+        const parsed = JSON.parse(line) as {
+          code?: number;
+          stdoutBase64?: string;
+          stderr?: string;
+          keepAlive?: boolean;
+        };
+        this.deliverJsonLine(parsed);
+      } catch {
+        this.active?.finish(null, true, false);
+      }
+    }
+    this.rxChunks = offset < merged.length ? [merged.subarray(offset)] : [];
+  }
 
   request(
     sockPath: string,
@@ -2478,66 +2565,6 @@ class PersistBridgeSocket {
       const attempt = (allowReuse: boolean): Promise<{ ok: boolean; res: CaptureExecResult | null }> =>
         new Promise((resolve) => {
           let done = false;
-          let entry: { finish: (res: CaptureExecResult | null) => void } | null = null;
-          let reused = false;
-          let delivered = false;
-          const finish = (res: CaptureExecResult | null, dropSocket = false, ok = res !== null) => {
-            if (done) return;
-            done = true;
-            clearTimeout(connectTimer);
-            clearTimeout(totalTimer);
-            if (entry && this.active === entry) this.active = null;
-            if (dropSocket) this.resetSocket();
-            resolve({ ok, res });
-          };
-
-          entry = {
-            finish: (r) => {
-              delivered = true;
-              finish(r, false, true);
-            },
-          };
-          const handleParsed = (parsed: {
-            code?: number;
-            stdoutBase64?: string;
-            stderr?: string;
-            keepAlive?: boolean;
-          }) => {
-            if (!parsed.keepAlive) this.resetSocket();
-            if (typeof parsed.code === "number" && parsed.stderr !== "helper_missing") {
-              delivered = true;
-              finish(
-                {
-                  code: parsed.code,
-                  stdout: Buffer.from(parsed.stdoutBase64 || "", "base64"),
-                  stderr: parsed.stderr || "",
-                },
-                !parsed.keepAlive,
-                true,
-              );
-            } else {
-              delivered = true;
-              finish(null, !parsed.keepAlive, true);
-            }
-          };
-          this.active = entry;
-          const connectTimer = setTimeout(() => {
-            finish(null, true, false);
-          }, 250);
-          const totalTimer = setTimeout(() => {
-            finish(null, true, false);
-          }, Math.max(450, timeoutMs));
-
-          const writeReq = (s: Socket) => {
-            clearTimeout(connectTimer);
-            try {
-              const payload = binaryResponse ? { args, timeoutMs, binaryResponse: true } : { args, timeoutMs };
-              s.write(`${JSON.stringify(payload)}\n`);
-            } catch {
-              finish(null, true, false);
-            }
-          };
-
           const canReuse = Boolean(
             allowReuse &&
               this.sock &&
@@ -2546,8 +2573,37 @@ class PersistBridgeSocket {
               this.sock.writable &&
               !this.sock.readableEnded,
           );
+          const entry = {
+            reused: canReuse,
+            finish: (res: CaptureExecResult | null, dropSocket = false, ok = res !== null) => {
+              if (done) return;
+              done = true;
+              clearTimeout(connectTimer);
+              clearTimeout(totalTimer);
+              if (this.active === entry) this.active = null;
+              if (dropSocket) this.resetSocket();
+              resolve({ ok, res });
+            },
+          };
+          this.active = entry;
+          const connectTimer = setTimeout(() => {
+            entry.finish(null, true, false);
+          }, 250);
+          const totalTimer = setTimeout(() => {
+            entry.finish(null, true, false);
+          }, Math.max(450, timeoutMs));
+
+          const writeReq = (s: Socket) => {
+            clearTimeout(connectTimer);
+            try {
+              const payload = binaryResponse ? { args, timeoutMs, binaryResponse: true } : { args, timeoutMs };
+              s.write(`${JSON.stringify(payload)}\n`);
+            } catch {
+              entry.finish(null, true, false);
+            }
+          };
+
           if (canReuse && this.sock) {
-            reused = true;
             writeReq(this.sock);
             return;
           }
@@ -2559,78 +2615,19 @@ class PersistBridgeSocket {
           this.sock = sock;
           this.rxChunks = [];
 
-          const drainIncoming = () => {
-            if (this.rxChunks.length === 0) return;
-            const merged = this.rxChunks.length === 1 ? this.rxChunks[0]! : Buffer.concat(this.rxChunks);
-            let offset = 0;
-            while (offset < merged.length && this.active) {
-              // Binary HPB2 zero-Base64 frame:
-              // [4B "HPB2"][4B code][1B codec][1B flags][2B w][2B h][4B seq][8B tsUs][4B metaLen][4B outLen][meta][payload]
-              if (
-                merged.length - offset >= 4 &&
-                merged[offset] === 0x48 &&
-                merged[offset + 1] === 0x50 &&
-                merged[offset + 2] === 0x42 &&
-                merged[offset + 3] === 0x32
-              ) {
-                if (merged.length - offset < 34) break;
-                const code = merged.readInt32BE(offset + 4);
-                const metaLen = merged.readUInt32BE(offset + 26);
-                const outLen = merged.readUInt32BE(offset + 30);
-                if (metaLen > 1024 * 1024 || outLen > 64 * 1024 * 1024) {
-                  this.resetSocket();
-                  this.active.finish(null);
-                  return;
-                }
-                const totalLen = 34 + metaLen + outLen;
-                if (merged.length - offset < totalLen) break;
-                const stderr = metaLen > 0 ? merged.toString("utf8", offset + 34, offset + 34 + metaLen) : "";
-                const stdout =
-                  outLen > 0
-                    ? Buffer.from(merged.subarray(offset + 34 + metaLen, offset + totalLen))
-                    : Buffer.alloc(0);
-                offset += totalLen;
-                if (stderr !== "helper_missing") {
-                  delivered = true;
-                  finish({ code, stdout, stderr }, false, true);
-                } else {
-                  delivered = true;
-                  finish(null, false, true);
-                }
-                continue;
-              }
-              const nl = merged.indexOf(0x0a, offset);
-              if (nl < 0) break;
-              const line = merged.toString("utf8", offset, nl).trim();
-              offset = nl + 1;
-              if (!line || !this.active) continue;
-              try {
-                const parsed = JSON.parse(line) as {
-                  code?: number;
-                  stdoutBase64?: string;
-                  stderr?: string;
-                  keepAlive?: boolean;
-                };
-                handleParsed(parsed);
-              } catch {
-                this.active.finish(null);
-              }
-            }
-            this.rxChunks = offset < merged.length ? [merged.subarray(offset)] : [];
-          };
-
+          // All socket listeners ALWAYS dispatch to `this.active` (never a stale per-request closure).
           sock.on("data", (chunk: Buffer | string) => {
             if (this.sock !== sock) return;
             const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
             this.rxChunks.push(b);
-            drainIncoming();
+            this.drainIncoming();
           });
 
           sock.once("end", () => {
             if (this.sock !== sock) return;
             const trimmed = this.rxChunks.length ? Buffer.concat(this.rxChunks).toString("utf8").trim() : "";
             this.rxChunks = [];
-            if (trimmed && this.active === entry && entry) {
+            if (trimmed && this.active) {
               try {
                 const parsed = JSON.parse(trimmed) as {
                   code?: number;
@@ -2638,20 +2635,22 @@ class PersistBridgeSocket {
                   stderr?: string;
                   keepAlive?: boolean;
                 };
-                handleParsed(parsed);
+                this.deliverJsonLine(parsed);
                 return;
               } catch {
                 // fall through
               }
             }
+            const cur = this.active;
             this.resetSocket();
-            if (!delivered) finish(null, false, !reused);
+            if (cur) cur.finish(null, false, !cur.reused);
           });
 
           sock.once("error", () => {
             if (this.sock !== sock) return;
+            const cur = this.active;
             this.resetSocket();
-            if (!delivered) finish(null, false, !reused);
+            if (cur) cur.finish(null, false, !cur.reused);
           });
 
           sock.once("close", () => {
@@ -2659,9 +2658,8 @@ class PersistBridgeSocket {
               this.sock = null;
               this.rxChunks = [];
             }
-            if (!delivered && entry && this.active === entry) {
-              finish(null, false, !reused);
-            }
+            const cur = this.active;
+            if (cur) cur.finish(null, false, !cur.reused);
           });
 
           sock.once("connect", () => {
@@ -2697,7 +2695,7 @@ class PersistBridgeSocket {
     this.disposed = true;
     const cur = this.active;
     this.active = null;
-    cur?.finish(null);
+    cur?.finish(null, false, false);
     this.resetSocket();
   }
 }

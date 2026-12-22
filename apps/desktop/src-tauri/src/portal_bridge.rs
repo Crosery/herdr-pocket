@@ -9,36 +9,52 @@
 use tauri::AppHandle;
 
 /// Minimum portal capture FPS supported by the local execution bridge.
+#[allow(dead_code)]
 pub const PORTAL_MIN_FPS: u32 = 1;
 /// Maximum portal capture FPS unlocked for ProMotion / high-refresh displays (was 60).
+#[allow(dead_code)]
 pub const PORTAL_MAX_FPS: u32 = 120;
 /// Number of low-QP static refinement P-frames emitted immediately after an IDR keyframe.
+#[allow(dead_code)]
 pub const PORTAL_POST_IDR_SHARPEN_FRAMES: u8 = 2;
 /// Number of low-QP static refinement P-frames emitted immediately after motion stops.
+#[allow(dead_code)]
 pub const PORTAL_POST_MOTION_SHARPEN_FRAMES: u8 = 1;
 /// Maximum frame QP during Post-IDR / Post-Motion text sharpening passes (<= 22 for crisp text).
+#[allow(dead_code)]
 pub const PORTAL_SHARPEN_MAX_QP: u8 = 22;
 /// Default motion-frame QP ceiling under normal streaming load.
+#[allow(dead_code)]
 pub const PORTAL_NORMAL_MAX_QP: u8 = 34;
 /// Binary local bridge frame magic `"HPB2"` (eliminates `stdoutBase64` on `desktop-portal.sock`).
+#[allow(dead_code)]
 pub const PORTAL_BRIDGE_BIN_MAGIC: [u8; 4] = *b"HPB2";
 /// Fixed header size of an `"HPB2"` binary local bridge frame (bytes).
+#[allow(dead_code)]
 pub const PORTAL_BRIDGE_BIN_HEADER_LEN: usize = 34;
 /// Maximum metadata length permitted inside an `"HPB2"` packet (1 MiB).
+#[allow(dead_code)]
 pub const PORTAL_BRIDGE_MAX_META_LEN: usize = 1024 * 1024;
 /// Maximum media payload length permitted inside an `"HPB2"` packet (64 MiB).
+#[allow(dead_code)]
 pub const PORTAL_BRIDGE_MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 
+#[allow(dead_code)]
 pub const PORTAL_LOCAL_FLAG_KEYFRAME: u8 = 0x01;
+#[allow(dead_code)]
 pub const PORTAL_LOCAL_FLAG_UNCHANGED: u8 = 0x02;
+#[allow(dead_code)]
 pub const PORTAL_LOCAL_FLAG_SRGB: u8 = 0x04;
+#[allow(dead_code)]
 pub const PORTAL_LOCAL_FLAG_REFINEMENT: u8 = 0x08;
 
 /// Clamps requested capture FPS into the unlocked `[PORTAL_MIN_FPS, PORTAL_MAX_FPS]` (`1..=120`) range.
+#[allow(dead_code)]
 pub fn clamp_portal_fps(fps: u32) -> u32 {
     fps.clamp(PORTAL_MIN_FPS, PORTAL_MAX_FPS)
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PortalLocalCodec {
@@ -49,6 +65,7 @@ pub enum PortalLocalCodec {
     Hevc = 4,
 }
 
+#[allow(dead_code)]
 impl PortalLocalCodec {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -77,6 +94,7 @@ impl PortalLocalCodec {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeBinaryFrame {
     pub code: i32,
@@ -92,6 +110,7 @@ pub struct BridgeBinaryFrame {
 
 /// Encodes a zero-Base64 `"HPB2"` binary local bridge response frame:
 /// `[4B "HPB2"][4B code i32BE][1B codec][1B flags][2B width][2B height][4B seq][8B timestamp_us][4B meta_len][4B payload_len][meta][payload]`.
+#[allow(dead_code)]
 pub fn encode_bridge_binary_frame(
     code: i32,
     codec: PortalLocalCodec,
@@ -123,6 +142,7 @@ pub fn encode_bridge_binary_frame(
 }
 
 /// Decodes an `"HPB2"` binary local bridge response frame.
+#[allow(dead_code)]
 pub fn decode_bridge_binary_frame(buf: &[u8]) -> Option<BridgeBinaryFrame> {
     if buf.len() < PORTAL_BRIDGE_BIN_HEADER_LEN || buf[..4] != PORTAL_BRIDGE_BIN_MAGIC {
         return None;
@@ -165,6 +185,7 @@ pub fn decode_bridge_binary_frame(buf: &[u8]) -> Option<BridgeBinaryFrame> {
 }
 
 /// Decision produced by `PortalEncoderCadenceState` for each capture tick.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalEncodeDecision {
     /// Encode and emit a frame with the given keyframe flag, max QP ceiling, and refinement pass index.
@@ -179,6 +200,7 @@ pub enum PortalEncodeDecision {
 
 /// Deterministic Post-IDR (2-frame) + Post-Motion (1-frame) low-QP (`<= 22`) text sharpening
 /// and `0 B/s` idle-silence cadence controller.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct PortalEncoderCadenceState {
     post_idr_refine_left: u8,
@@ -195,6 +217,7 @@ impl Default for PortalEncoderCadenceState {
     }
 }
 
+#[allow(dead_code)]
 impl PortalEncoderCadenceState {
     pub fn new() -> Self {
         Self {
@@ -275,6 +298,7 @@ impl PortalEncoderCadenceState {
 }
 
 /// Output produced by the hardware video encoder for one encoded frame.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VtEncodedAccessUnit {
     pub codec: PortalLocalCodec,
@@ -288,6 +312,7 @@ pub struct VtEncodedAccessUnit {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub mod mac_vt {
     use super::{
         clamp_portal_fps, PortalEncodeDecision, PortalEncoderCadenceState, PortalLocalCodec,
@@ -917,6 +942,7 @@ pub mod mac_vt {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub mod mac_vt {
     use super::{PortalLocalCodec, VtEncodedAccessUnit};
 
@@ -2038,6 +2064,29 @@ mod tests {
         assert_eq!(enc.cadence().frames_emitted(), 1);
         assert!(idr.annex_b.starts_with(&[0, 0, 0, 1]));
         assert!(idr.annex_b.len() > 16);
+
+        // Parse Annex-B NAL units and prove real VideoToolbox emitted SPS (7), PPS (8), and IDR (5).
+        let mut nal_types = Vec::new();
+        let bytes = &idr.annex_b;
+        let mut i = 0usize;
+        while i + 4 <= bytes.len() {
+            let sc_len = if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                4
+            } else if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                3
+            } else {
+                0
+            };
+            if sc_len > 0 && i + sc_len < bytes.len() {
+                nal_types.push(bytes[i + sc_len] & 0x1f);
+                i += sc_len;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(nal_types.contains(&7), "VideoToolbox H.264 IDR must contain SPS (NAL 7), got {nal_types:?}");
+        assert!(nal_types.contains(&8), "VideoToolbox H.264 IDR must contain PPS (NAL 8), got {nal_types:?}");
+        assert!(nal_types.contains(&5), "VideoToolbox H.264 IDR must contain IDR slice (NAL 5), got {nal_types:?}");
 
         // Static frames 2 & 3: Post-IDR 2-frame low-QP (<= 22) text sharpening passes
         let ref1 = enc

@@ -2063,7 +2063,6 @@ export class PortalManager {
       const isCaptureStale = () => this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen;
       const preferredVideoCodec = w.binaryFrames && w.videoCodecs?.length ? w.videoCodecs[0] : undefined;
       const wantForceKey = Boolean(preferredVideoCodec && (w.pendingKeyframe || w.lastSentSeq === 0));
-      if (wantForceKey) w.pendingKeyframe = false;
       void this.captureFrame(
         portalId,
         {
@@ -2085,6 +2084,13 @@ export class PortalManager {
           }
           if (frame) {
             if (nativeSeq) w.lastNativeSeq = nativeSeq;
+            // Only clear `pendingKeyframe` AFTER an actual keyframe (or independent image fallback) is emitted.
+            if (
+              wantForceKey &&
+              (frame.keyframe === true || (frame.mime !== "video/h264" && frame.mime !== "video/hevc"))
+            ) {
+              w.pendingKeyframe = false;
+            }
             this.sendFrameToWatcher(w, frame, true);
           } else {
             lastErrCapAt = Date.now();

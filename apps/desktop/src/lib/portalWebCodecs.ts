@@ -428,7 +428,14 @@ export class PortalWebCodecsDecoder {
       return false;
     }
 
-    if (entry.seq === this.lastFedSeq && !entry.isKey) {
+    // Compare contiguous sequence against the tail of `pendingChunks` when hardware slots are full
+    // so consecutive P-frames queued behind `maxInFlight = 2` never false-trigger `pframe_seq_gap`.
+    const expectedPrevSeq =
+      this.pendingChunks.length > 0
+        ? this.pendingChunks[this.pendingChunks.length - 1]!.seq
+        : this.lastFedSeq;
+
+    if (entry.seq === expectedPrevSeq && !entry.isKey) {
       return true;
     }
 
@@ -438,7 +445,7 @@ export class PortalWebCodecsDecoder {
         return false;
       }
       this.waitingForKey = false;
-    } else if (!entry.isKey && this.lastFedSeq > 0 && entry.seq !== ((this.lastFedSeq + 1) >>> 0)) {
+    } else if (!entry.isKey && expectedPrevSeq > 0 && entry.seq !== ((expectedPrevSeq + 1) >>> 0)) {
       // Reference gap detected: never feed broken P-frame; wait cleanly for fresh IDR.
       this.waitingForKey = true;
       this.pendingChunks.length = 0;
