@@ -3087,15 +3087,15 @@ export function FileViewer({
       };
     }
 
-    const probeCtrl = new AbortController();
-    const onParentAbort = () => probeCtrl.abort();
+    const ticketCtrl = new AbortController();
+    const onParentAbort = () => ticketCtrl.abort();
     ctrl.signal.addEventListener("abort", onParentAbort, { once: true });
     const link = getDirectLink(effectiveRemoteDeviceId);
     const hasHealthyWebRtc = Boolean(
       link?.open && link.transportKind === "webrtc" && !link.isDegradedForFileTransfer(),
     );
     const ticketTimeoutMs = hasHealthyWebRtc ? WEBRTC_FILE_TICKET_TIMEOUT_MS : DIRECT_PREVIEW_TIMEOUT_MS;
-    const timeout = window.setTimeout(() => probeCtrl.abort(), ticketTimeoutMs);
+    const timeout = window.setTimeout(() => ticketCtrl.abort(), ticketTimeoutMs);
     const ticketRequest = rpcCall(
       effectiveRemoteDeviceId,
       "portal.fileTicket",
@@ -3106,16 +3106,16 @@ export function FileViewer({
       },
       ticketTimeoutMs,
     );
-    void waitForDirectTicket(ticketRequest, probeCtrl.signal)
+    void waitForDirectTicket(ticketRequest, ticketCtrl.signal)
       .then(async (ticket) => {
         if (!alive) return;
         if (!ticket.isDir) setFetchedSize(ticket.size);
-        // Reset LAN HTTP HEAD probe timeout strictly to DIRECT_PREVIEW_TIMEOUT_MS while keeping ctrl alive for WebRTC hp-get.
+        // Reset LAN HTTP HEAD probe timeout strictly to DIRECT_PREVIEW_TIMEOUT_MS while keeping ctrl alive for WebRTC hp-get & Relay stream.
         window.clearTimeout(timeout);
-        const lanProbeCtrl = new AbortController();
-        const onLanParentAbort = () => lanProbeCtrl.abort();
+        const probeCtrl = new AbortController();
+        const onLanParentAbort = () => probeCtrl.abort();
         ctrl.signal.addEventListener("abort", onLanParentAbort, { once: true });
-        const lanTimer = window.setTimeout(() => lanProbeCtrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
+        const lanTimer = window.setTimeout(() => probeCtrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
         try {
           const liveLink = getDirectLink(effectiveRemoteDeviceId);
           const resolved = await resolveRemoteP2pFilePreview({
@@ -3129,9 +3129,14 @@ export function FileViewer({
             hasHealthyWebRtc: Boolean(
               liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
             ),
-            probeSignal: lanProbeCtrl.signal,
+            probeSignal: probeCtrl.signal,
             signal: ctrl.signal,
             buildLanHttpUrl: () => buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
+            probeLanHttpUrl: (url) =>
+              fetch(url, { method: "HEAD", signal: probeCtrl.signal }).then(
+                (r) => r.ok,
+                () => false,
+              ),
             fetchWebRtcFile: (tkt, sig) =>
               fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, {
                 signal: sig,
@@ -3139,7 +3144,18 @@ export function FileViewer({
                   if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
                 },
               }),
-            requestRelayStreamUrl: requestRelayStream,
+            requestRelayStreamUrl: () => {
+              const relayServer = settingsStore.get().server;
+              return requestDesktopRelayPortalStreamUrl({
+                server: relayServer,
+                token: getActiveToken(relayServer),
+                deviceId: effectiveRemoteDeviceId,
+                ...(agentKey ? { agent: agentKey } : {}),
+                path: targetPath,
+                ...(agentCwd ? { cwd: agentCwd } : {}),
+                signal: ctrl.signal,
+              });
+            },
           });
           if (!alive) return;
           if (isHtml && htmlAttemptScopeKey) {
@@ -3194,7 +3210,7 @@ export function FileViewer({
       alive = false;
       window.clearTimeout(timeout);
       ctrl.signal.removeEventListener("abort", onParentAbort);
-      probeCtrl.abort();
+      ticketCtrl.abort();
       ctrl.abort();
     };
   }, [agentCwd, agentKey, effectiveRemoteDeviceId, hasDirectRoute, htmlAttemptScopeKey, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);

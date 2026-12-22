@@ -97,6 +97,7 @@ export interface ResolveRemoteP2pFilePreviewOptions {
   probeSignal?: AbortSignal;
   signal?: AbortSignal;
   buildLanHttpUrl: () => string | null;
+  probeLanHttpUrl?: (url: string) => Promise<boolean>;
   fetchFn?: typeof fetch;
   fetchWebRtcFile: (
     ticket: PortalFileTicket,
@@ -126,12 +127,14 @@ export async function resolveRemoteP2pFilePreview(
   // Priority 1: LAN/VPN direct HTTP (0-copy)
   const candidateUrl = ticket ? opts.buildLanHttpUrl() : null;
   if (candidateUrl && ticket) {
-    const headOk = await fetchFn(candidateUrl, {
-      method: "HEAD",
-      ...(opts.probeSignal ? { signal: opts.probeSignal } : {}),
-    })
-      .then((r) => r.ok)
-      .catch(() => false);
+    const headOk = opts.probeLanHttpUrl
+      ? await opts.probeLanHttpUrl(candidateUrl).catch(() => false)
+      : await fetchFn(candidateUrl, {
+          method: "HEAD",
+          ...(opts.probeSignal ? { signal: opts.probeSignal } : {}),
+        })
+          .then((r) => r.ok)
+          .catch(() => false);
     if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
     if (headOk) {
       if (opts.isHtml && !opts.nativeAvailable && isCrossOriginHttpUrl(candidateUrl, opts.currentOrigin)) {
