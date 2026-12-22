@@ -654,7 +654,7 @@ export function FileIconThemeStorePanel({
               <div className="mkt-card-body">
                 <div className="mkt-card-title-row">
                   <h4 className="mkt-card-title">
-                    <button type="button" className="mkt-card-open-hit" onClick={onPrimaryHit}>
+                    <button type="button" className="mkt-card-open-hit" disabled={isBusy} onClick={onPrimaryHit}>
                       {card.nameZh}
                     </button>
                   </h4>
@@ -1080,7 +1080,7 @@ export function ThemeStorePanel({
               <div className="mkt-card-body">
                 <div className="mkt-card-title-row">
                   <h4 className="mkt-card-title">
-                    <button type="button" className="mkt-card-open-hit" onClick={onPrimaryHit}>
+                    <button type="button" className="mkt-card-open-hit" disabled={isBusy} onClick={onPrimaryHit}>
                       {card.nameZh}
                     </button>
                   </h4>

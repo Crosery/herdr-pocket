@@ -58,6 +58,7 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
       import { assistantStore } from "./src/lib/assistant";
       import { settingsStore } from "./src/lib/store";
       import { installBuiltInPluginPack } from "./src/lib/extensions";
+      import { OFFICIAL_SOURCE_ID, refreshThemeSource } from "./src/lib/themes";
       import { ACTION_CHAIN_PLUGIN_PACK } from "@herdr-pocket/protocol";
 
       class DummySocket {
@@ -91,10 +92,35 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
           );
         }
         if (url.includes("raw.githubusercontent.com") || url.includes("cdn.jsdelivr.net") || url.includes("gh-proxy")) {
-          return new Response(JSON.stringify({ schemaVersion: 1, themes: [], iconThemes: [], plugins: [] }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              store: { id: "official", name: "Official" },
+              updatedAt: "2026-12-22T00:00:00Z",
+              themes: [],
+              iconThemes: [],
+              plugins: [
+                {
+                  id: "feishu-group-bot",
+                  kind: "plugin",
+                  name: "Feishu Group Bot",
+                  nameZh: "飞书群机器人",
+                  version: "2.0.0",
+                  author: { name: "Herdr Pocket" },
+                  license: "MIT",
+                  category: "webhook",
+                  icon: "bell",
+                  description: "Push assistant alerts to Feishu group chats.",
+                  descriptionZh: "推送进度与提醒到飞书工作群",
+                  tags: ["feishu", "webhook"],
+                  platforms: ["desktop", "mobile"],
+                  path: "plugins/feishu-group-bot/plugin.json",
+                  sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
         }
         if (url.includes("/v1/assistant/settings")) {
           if ((method === "POST" || method === "PUT" || method === "PATCH") && init?.body) {
@@ -222,6 +248,31 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
         installBuiltInPluginPack(pack, true);
       }
 
+      // Install a third-party command pack (no dedicated detail view) to verify zero dead "管理" button.
+      installBuiltInPluginPack(
+        {
+          schemaVersion: 1 as const,
+          kind: "plugin" as const,
+          id: "custom-thirdparty-pack",
+          name: "Custom Slash Pack",
+          nameZh: "自定义命令包",
+          version: "1.0.0",
+          author: { name: "Community" },
+          license: "MIT" as const,
+          category: "commands" as const,
+          icon: "code" as const,
+          description: "Custom slash commands without dedicated detail view.",
+          descriptionZh: "自定义快捷指令集合",
+          tags: ["commands"],
+          platforms: ["desktop" as const],
+          commands: [{ name: "/ping", description: "快速探活", template: "请快速探活并汇报当前主机状态" }],
+        },
+        true,
+      );
+
+      // Populate official catalog through the real refreshThemeSource pipeline so feishu-group-bot v2.0.0 updateAvailable activates.
+      void refreshThemeSource(OFFICIAL_SOURCE_ID, { staggerMs: 0, freshnessWindowMs: 0 });
+
       openSettingsFrame("plugins");
 
       function Beta7Harness() {
@@ -312,7 +363,7 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
     await cdp.setViewport(1440, 900);
     await cdp.goto(`http://127.0.0.1:${port}/__beta7_gallery_craft_harness.html`);
     await cdp.waitFor(
-      "window.__BETA7_READY__ === true && document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15",
+      "window.__BETA7_READY__ === true && document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15 && Boolean(document.querySelector('[data-testid=\"ext-plugin-update-btn-feishu-group-bot\"]'))",
     );
     await cdp.evalJson("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
@@ -514,7 +565,45 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
     );
     assert.equal(stayedInDetail, true, "Alt+ArrowLeft while focused inside <input> must NOT exit detail view");
 
-    // Blur input & press Alt+ArrowLeft -> returns to gallery list AND restores focus to sticker-studio card!
+    // P1-1a: When SettingsFrame is suspended by a higher modal ([data-modal-suspended="true"]), capture-phase shortcuts MUST NOT close detail view
+    await cdp.evalJson(`(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      const frame = document.querySelector('.settings-frame');
+      frame?.setAttribute('data-modal-suspended', 'true');
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', metaKey: true, bubbles: true, cancelable: true }));
+      frame?.removeAttribute('data-modal-suspended');
+    })()`);
+    const stayedWhileSuspended = await cdp.evalJson<boolean>(
+      `Boolean(document.querySelector('[data-testid="sdk-plugin-detail-page"]'))`,
+    );
+    assert.equal(stayedWhileSuspended, true, "Shortcuts must be ignored while SettingsFrame has data-modal-suspended='true'");
+
+    // P1-1b: When a nested popup/dropdown is open inside detail view, Alt+ArrowLeft & Meta+[ MUST NOT close detail view
+    await cdp.evalJson(`(() => {
+      const selectBtn = document.querySelector('[data-testid="sdk-plugin-detail-page"] [role="combobox"]');
+      if (selectBtn instanceof HTMLElement) selectBtn.click();
+    })()`);
+    await cdp.waitFor(`Boolean(document.querySelector('[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"]'))`);
+    await cdp.evalJson(`(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    const stayedWhilePopupOpen = await cdp.evalJson<boolean>(
+      `Boolean(document.querySelector('[data-testid="sdk-plugin-detail-page"]'))`,
+    );
+    assert.equal(stayedWhilePopupOpen, true, "Alt+ArrowLeft and Meta+[ must NOT close detail view while a nested Radix dropdown is open");
+    // Close the Radix dropdown via Escape first (detail view must still stay open because popup was open!)
+    await cdp.evalJson(`(() => {
+      const selectBtn = document.querySelector('[data-testid="sdk-plugin-detail-page"] [role="combobox"]');
+      if (selectBtn instanceof HTMLElement) {
+        selectBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+    })()`);
+    await cdp.waitFor(`!document.querySelector('[data-radix-popper-content-wrapper]')`);
+
+    // Blur & press Alt+ArrowLeft -> returns to gallery list AND restores focus to sticker-studio card!
     await cdp.evalJson(`(() => {
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }));
@@ -563,6 +652,66 @@ describe("P0 Beta.7: Extension Marketplace Minimalist Visual Cover Gallery Craft
       return Boolean(active && active.closest('[data-testid="ext-plugin-card-computer-use"]'));
     })()`);
     assert.equal(cuFocusRestored, true, "Returning via Meta+[ must restore focus to the OpenCU card");
+
+    // 2d. P1-2: Verify 3-tier pack anatomy + updateAvailable button + Webhook template auto-apply/expand + third-party no dead 管理
+    const packTierAudit = await cdp.evalJson<{
+      hasUpdateBtn: boolean;
+      updateTitle: string;
+      hasWebhookUseBtn: boolean;
+      thirdPartyHasManageBtn: boolean;
+      thirdPartyHasOpenHit: boolean;
+      installedBadgeCount: number;
+    }>(`(() => {
+      const updateBtn = document.querySelector('[data-testid="ext-plugin-update-btn-feishu-group-bot"]');
+      const useBtn = document.querySelector('[data-testid="webhook-template-use-btn-feishu-group-bot"]');
+      const thirdCard = document.querySelector('[data-testid="ext-plugin-card-custom-thirdparty-pack"]');
+      const thirdManage = [...(thirdCard?.querySelectorAll('button') || [])].some((b) => (b.textContent || '').trim() === '管理');
+      const installedTab = [...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '已安装');
+      return {
+        hasUpdateBtn: Boolean(updateBtn),
+        updateTitle: updateBtn?.getAttribute('title') || '',
+        hasWebhookUseBtn: Boolean(useBtn),
+        thirdPartyHasManageBtn: thirdManage,
+        thirdPartyHasOpenHit: Boolean(thirdCard?.querySelector('.mkt-card-open-hit')),
+        installedBadgeCount: Number(installedTab?.getAttribute('data-count') || '0'),
+      };
+    })()`);
+    assert.equal(packTierAudit.hasUpdateBtn, true, "Installed pack with newer store version must render compact update icon button");
+    assert.match(packTierAudit.updateTitle, /2\.0\.0/, "Update icon button title must show target version");
+    assert.equal(packTierAudit.hasWebhookUseBtn, true, "Installed webhook template must render 使用模板 button");
+    assert.equal(packTierAudit.thirdPartyHasManageBtn, false, "Third-party pack without dedicated detail page must NOT render a dead 管理 button");
+    assert.equal(packTierAudit.thirdPartyHasOpenHit, false, "Third-party pack without dedicated detail page must NOT attach dead full-card trigger");
+
+    // P2-1: Verify 已安装 tab corner badge count strictly matches rendered card count inside 已安装 tab!
+    await cdp.evalJson(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '已安装'))?.click()`);
+    await cdp.waitFor(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '已安装'))?.getAttribute('aria-selected') === 'true'`);
+    await cdp.evalJson("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const installedCardCount = await cdp.evalJson<number>(`document.querySelectorAll('.mkt-card').length`);
+    assert.equal(
+      packTierAudit.installedBadgeCount,
+      installedCardCount,
+      `已安装 tab badge (${packTierAudit.installedBadgeCount}) must match rendered card count (${installedCardCount})`,
+    );
+
+    // Return to tab="all" and click Webhook template 使用模板 -> switches to plugins tab, opens webhook form prefilled with 飞书群机器人!
+    await cdp.evalJson(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '全部'))?.click()`);
+    await cdp.waitFor(`Boolean(document.querySelector('[data-testid="webhook-template-use-btn-feishu-group-bot"]'))`);
+    await cdp.evalJson(`document.querySelector('[data-testid="webhook-template-use-btn-feishu-group-bot"]')?.click()`);
+    await cdp.waitFor(`Boolean(document.querySelector('[data-testid="marketplace-webhook-form"]'))`);
+    const webhookFormAudit = await cdp.evalJson<{ pluginsTabActive: boolean; nameValue: string }>(`(() => {
+      const pluginsTab = [...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '插件');
+      const nameInput = document.querySelector('[data-testid="marketplace-webhook-name-input"]');
+      return {
+        pluginsTabActive: pluginsTab?.getAttribute('aria-selected') === 'true',
+        nameValue: nameInput instanceof HTMLInputElement ? nameInput.value : '',
+      };
+    })()`);
+    assert.equal(webhookFormAudit.pluginsTabActive, true, "Clicking webhook 使用模板 must switch to 插件 tab");
+    assert.equal(webhookFormAudit.nameValue, "飞书群机器人", "Clicking webhook 使用模板 must prefill preset name in expanded webhook form");
+
+    // Return to tab="all" for subsequent viewport & theme audits
+    await cdp.evalJson(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find((b) => (b.textContent || '').trim() === '全部'))?.click()`);
+    await cdp.waitFor(`document.querySelectorAll('[data-testid^="sdk-plugin-card-"]').length === 15`);
 
     // 3. Narrow 960x780 check: 2-3 cols + Row 2 search wraps cleanly to its own row + 0 overflow
     await cdp.setViewport(960, 780);

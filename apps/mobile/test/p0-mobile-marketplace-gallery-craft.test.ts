@@ -37,8 +37,10 @@ import {
 
 const HOST_KEY = "__HP_BETA7_MOBILE_GALLERY_HOST__";
 const PLUGINS_KEY = "__HP_BETA7_MOBILE_GALLERY_PLUGINS__";
+const ACTIVATED_THEMES_KEY = "__HP_BETA7_MOBILE_GALLERY_ACTIVATED_THEMES__";
 const host = createInteractiveReactHost();
 (globalThis as Record<string, unknown>)[HOST_KEY] = host;
+(globalThis as Record<string, unknown>)[ACTIVATED_THEMES_KEY] = [] as string[];
 (globalThis as Record<string, unknown>)[PLUGINS_KEY] = {
   herdr: true,
   uniflo: true,
@@ -217,6 +219,23 @@ installMobileTsxHooks({
           },
           source: "builtin",
         },
+        {
+          pack: {
+            id: "pink-sakura",
+            name: "Sakura Pink",
+            nameZh: "柔和樱粉",
+            version: "1.0.0",
+            descriptionZh: "温和低饱和粉调外观，适配明暗双主题",
+            modes: ["light", "dark"],
+            defaultMode: "light",
+            preview: {
+              light: { page: "#FFF8FA", surface: "#FFFFFF", primary: "#E11D48", ink: "#1F1621", accent: "#BE185D" },
+              dark: { page: "#161116", surface: "#1F171F", primary: "#FDA4AF", ink: "#F8F1F4", accent: "#FB7185" },
+            },
+            tags: ["pink"],
+          },
+          source: "builtin",
+        },
       ];
       export const getMobilePluginWebhookPresets = () => [];
       export const getMobileStoreThemes = () => [];
@@ -238,7 +257,9 @@ installMobileTsxHooks({
         catalogs: { official: { status: "ready" } },
         plugins: { aiBrowser: false, computerUse: false },
         refreshAllSources: async () => {},
-        setActiveTheme: () => {},
+        setActiveTheme: (id) => {
+          globalThis.${ACTIVATED_THEMES_KEY}.push(String(id));
+        },
         setPluginEnabled: () => {},
         setPocketPluginEnabled: () => {},
         installPlugin: async () => ({ nameZh: "ok", version: "1.0.0" }),
@@ -363,7 +384,7 @@ test("resolveMobileCoverSpec & MobilePluginCoverArt cover every SDK plugin, capa
   }
 });
 
-test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snake_case tools, and navigates card tap -> detail (cover + metadata) -> dep jump -> back", () => {
+test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snake_case tools, aligns needs_config warn badge, and navigates card tap -> detail -> dep jump -> back", () => {
   for (const dark of [false, true]) {
     host.reset();
     host.setDark(dark);
@@ -371,6 +392,7 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
     const enabledMap: Record<string, boolean> = {
       "sticker-studio": true,
       "image-gen": false,
+      "video-gen": true,
       "diagram-craft": true,
       herdr: true,
     };
@@ -395,6 +417,58 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
       assert.ok(cover, `dark=${dark}: gallery card ${entry.id} must render MobilePluginCoverArt`);
       assert.equal(flattenStyle(cover.props?.style).height, MOBILE_COVER_DEFAULT_HEIGHT);
     }
+
+    // 2b. P1-4: Enabled plugin in needs_config state (video-gen with no API config) renders "待设置" + warn dot (NEVER "已启用" / accentText!)
+    const videoCard = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-card-video-gen")[0];
+    assert.ok(videoCard, `dark=${dark}: missing video-gen card`);
+    const videoBadge = findNodes([videoCard], (n) => n.props?.testID === "mobile-plugin-cover-badge-video-gen")[0];
+    assert.ok(videoBadge, `dark=${dark}: needs_config enabled card must render cover badge`);
+    assert.equal(collectText([videoBadge]), "待设置", `dark=${dark}: needs_config cover badge must say 待设置, never 已启用`);
+    const videoDot = findNodes([videoBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-video-gen")[0];
+    assert.ok(videoDot, `dark=${dark}: missing cover badge dot for video-gen`);
+    assert.equal(flattenStyle(videoDot.props?.style).backgroundColor, palette.warn, `dark=${dark}: needs_config cover badge dot must use warn tone`);
+    assert.notEqual(flattenStyle(videoDot.props?.style).backgroundColor, palette.accentText);
+    assert.ok(collectText([videoCard]).includes("官方 · 待设置"));
+    assert.ok(collectText([videoCard]).includes("参数设置"));
+
+    // Ready enabled plugin (diagram-craft) renders "已启用" + accentText dot; disabled plugin (image-gen) renders no badge
+    const diagramBadge = findNodes(tree, (n) => n.props?.testID === "mobile-plugin-cover-badge-diagram-craft")[0];
+    assert.ok(diagramBadge, `dark=${dark}: ready enabled plugin must render cover badge`);
+    assert.equal(collectText([diagramBadge]), "已启用");
+    const diagramDot = findNodes([diagramBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-diagram-craft")[0];
+    assert.equal(flattenStyle(diagramDot?.props?.style).backgroundColor, palette.accentText);
+    assert.equal(
+      findNodes(tree, (n) => n.props?.testID === "mobile-plugin-cover-badge-image-gen").length,
+      0,
+      `dark=${dark}: disabled plugin must not render cover badge`,
+    );
+
+    // 2c. P1-4 on MobileSdkPluginDetailPage hero banner: tapping video-gen shows matching "待设置" + warn dot
+    const videoBtn = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-params-btn-video-gen")[0];
+    assert.ok(videoBtn && typeof videoBtn.props?.onPress === "function");
+    videoBtn.props.onPress();
+    tree = host.render(MobileSdkPluginCenter, {
+      palette,
+      plugins: enabledMap,
+      layout: "gallery" as const,
+      onTogglePlugin: () => {},
+    });
+    const videoDetailCover = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-cover-video-gen")[0];
+    assert.ok(videoDetailCover, `dark=${dark}: detail page must render video-gen hero cover`);
+    const videoDetailBadge = findNodes([videoDetailCover], (n) => n.props?.testID === "mobile-plugin-cover-badge-video-gen")[0];
+    assert.ok(videoDetailBadge);
+    assert.equal(collectText([videoDetailBadge]), "待设置");
+    const videoDetailDot = findNodes([videoDetailBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-video-gen")[0];
+    assert.equal(flattenStyle(videoDetailDot?.props?.style).backgroundColor, palette.warn);
+    const backFromVideo = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-back")[0];
+    assert.ok(backFromVideo && typeof backFromVideo.props?.onPress === "function");
+    backFromVideo.props.onPress();
+    tree = host.render(MobileSdkPluginCenter, {
+      palette,
+      plugins: enabledMap,
+      layout: "gallery" as const,
+      onTogglePlugin: () => {},
+    });
 
     // 3. Collapsed gallery cards have 0 bare snake_case tool names, 0 SDK v1, 0 retired copy, 0 emoji, 0 banned green hexes
     const galleryText = collectText(tree);
@@ -557,5 +631,24 @@ test("PluginsScreen renders full gallery marketplace across SDK, shared packs, n
     tree = host.render(PluginsScreen);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-page").length, 0);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-card-image-gen").length, 1);
+
+    // 7. P2-2: Tapping an installed non-active theme cover switches theme AND shows toast feedback; tapping active theme is a no-op
+    const activated = (globalThis as Record<string, unknown>)[ACTIVATED_THEMES_KEY] as string[];
+    activated.length = 0;
+    const activeThemeCover = findNodes(tree, (n) => n.props?.testID === "mobile-theme-cover-press-minimal-white")[0];
+    assert.ok(activeThemeCover && typeof activeThemeCover.props?.onPress === "function");
+    activeThemeCover.props.onPress();
+    tree = host.render(PluginsScreen);
+    assert.deepEqual(activated, [], `dark=${dark}: tapping already-active theme cover must not re-switch`);
+
+    const sakuraCover = findNodes(tree, (n) => n.props?.testID === "mobile-theme-cover-press-pink-sakura")[0];
+    assert.ok(sakuraCover && typeof sakuraCover.props?.onPress === "function");
+    sakuraCover.props.onPress();
+    tree = host.render(PluginsScreen);
+    assert.deepEqual(activated, ["pink-sakura"], `dark=${dark}: tapping installed inactive theme cover must activate it`);
+    assert.ok(
+      collectText(tree).includes("已切换为「柔和樱粉」"),
+      `dark=${dark}: tapping installed inactive theme cover must display toast feedback`,
+    );
   }
 });

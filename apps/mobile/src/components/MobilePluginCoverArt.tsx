@@ -49,6 +49,7 @@ export type MobileCoverVariant =
   | "icon-grid";
 
 export type MobileCoverTone = "rose" | "indigo" | "sky" | "amber" | "slate";
+export type MobileCoverBadgeTone = "active" | "warn" | "muted";
 
 export interface MobileCoverPalette {
   dark?: boolean;
@@ -60,6 +61,7 @@ export interface MobileCoverPalette {
   faint?: string;
   primary: string;
   accentText: string;
+  warn?: string;
 }
 
 export interface MobileCoverSwatchSet {
@@ -334,6 +336,7 @@ export interface MobilePluginCoverArtProps {
   height?: number;
   badgeLabel?: string;
   badgeActive?: boolean;
+  badgeTone?: MobileCoverBadgeTone;
   themePreview?: MobileThemePreviewPair;
   testID?: string;
 }
@@ -1007,6 +1010,7 @@ export function MobilePluginCoverArt({
   height = MOBILE_COVER_DEFAULT_HEIGHT,
   badgeLabel,
   badgeActive = false,
+  badgeTone,
   themePreview,
   testID,
 }: MobilePluginCoverArtProps) {
@@ -1017,6 +1021,13 @@ export function MobilePluginCoverArt({
   const accent = isDark ? spec.accentDark : spec.accentLight;
   const accentSoft = isDark ? spec.accentSoftDark : spec.accentSoftLight;
   const compact = height <= MOBILE_COVER_DEFAULT_HEIGHT;
+  const resolvedBadgeTone: MobileCoverBadgeTone = badgeTone ?? (badgeActive ? "active" : "muted");
+  const badgeDotColor =
+    resolvedBadgeTone === "warn"
+      ? (p.warn ?? (isDark ? TONE_TOKENS.amber.accentDark : TONE_TOKENS.amber.accentLight))
+      : resolvedBadgeTone === "active"
+        ? p.accentText
+        : (p.faint ?? p.muted);
 
   return (
     <View
@@ -1064,11 +1075,12 @@ export function MobilePluginCoverArt({
           }}
         >
           <View
+            testID={`mobile-plugin-cover-badge-dot-${spec.pluginId}`}
             style={{
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: badgeActive ? p.accentText : (p.faint ?? p.muted),
+              backgroundColor: badgeDotColor,
             }}
           />
           <Text style={{ fontSize: 10.5, fontWeight: "600", color: p.ink }}>{badgeLabel}</Text>

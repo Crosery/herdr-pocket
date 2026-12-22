@@ -109,7 +109,9 @@ import { isMockServer } from "../../lib/mock";
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, settingsStore } from "../../lib/store";
-import { refreshAllThemeSources, themeStore } from "../../lib/themes";
+import { availableAgentIconThemes, agentIconThemeStore } from "../../lib/agentIconThemes";
+import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconThemes";
+import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
 import {
@@ -442,6 +444,8 @@ export function PluginsPane({
   const server = settingsStore.use((s) => s.server);
   const assistantSettings = assistantStore.use((s) => s.settings);
   const ts = themeStore.use((s) => s);
+  const agentIconState = agentIconThemeStore.use((s) => s);
+  const fileIconState = fileIconThemeStore.use((s) => s);
   const ps = pluginStore.use((s) => s);
   const devices = liveStore.use((s) => s.devices);
   const localHostId = localHostIdStore.use((s) => s);
@@ -471,7 +475,9 @@ export function PluginsPane({
   const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const lastOpenedTriggerSelectorRef = useRef<string | null>(null);
+  const lastOpenedTriggerKeyRef = useRef<string | null>(null);
+  const webhookSectionRef = useRef<HTMLDivElement>(null);
+  const webhookFormRef = useRef<HTMLDivElement>(null);
   const cuStatusSeqRef = useRef(0);
   const prevCuNeedsSetupRef = useRef(false);
   const [addingHook, setAddingHook] = useState(false);
@@ -1396,24 +1402,49 @@ export function PluginsPane({
   );
   const openSdkPluginDetail = useCallback(
     (id: AssistantPluginId) => {
-      lastOpenedTriggerSelectorRef.current = `[data-card-trigger="sdk:${id}"]`;
+      lastOpenedTriggerKeyRef.current = `sdk:${id}`;
       sdkController.resetDraft(id);
       setActiveSdkPluginId(id);
     },
     [sdkController],
   );
   const openPackDetail = useCallback((item: PluginMarketplaceItem) => {
-    lastOpenedTriggerSelectorRef.current = `[data-card-trigger="ext:${item.id}"]`;
+    lastOpenedTriggerKeyRef.current = `ext:${item.id}`;
     if (isActionChainPlugin(item)) {
       setActionChainModalOpen(true);
     } else if (isComputerUsePlugin(item)) {
       setCuModalOpen(true);
     } else if (isAiBrowserPlugin(item)) {
       setCliModalOpen(true);
-    } else {
-      setTab("plugins");
     }
   }, []);
+  const openWebhookTemplate = useCallback(
+    (item: PluginMarketplaceItem) => {
+      if (!server) {
+        toast("请先连接中继以创建 Webhook 通知", true);
+        return;
+      }
+      const presetName = item.webhookPreset?.defaultName || item.nameZh;
+      const presetDesc = item.webhookPreset?.description || item.descriptionZh;
+      setTab("plugins");
+      setAudienceFilter((cur) => (cur === "all" || cur === "assistant" ? cur : "assistant"));
+      setHookName(presetName);
+      setHookDesc(presetDesc);
+      setHookUrl("");
+      setHookSecret("");
+      setAddingHook(true);
+      toast(`已套用「${presetName}」模板`);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const targetEl = webhookFormRef.current ?? webhookSectionRef.current;
+          if (targetEl && typeof targetEl.scrollIntoView === "function") {
+            targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        });
+      });
+    },
+    [server, toast],
+  );
   const activeDetail: "computer-use" | "ai-browser" | "action-chain" | "sdk-plugin" | null = actionChainModalOpen
     ? "action-chain"
     : cuModalOpen
@@ -1429,10 +1460,17 @@ export function PluginsPane({
     setCliModalOpen(false);
     setActionChainModalOpen(false);
     setActiveSdkPluginId(null);
-    if (restoreFocus && lastOpenedTriggerSelectorRef.current) {
-      const selector = lastOpenedTriggerSelectorRef.current;
+    if (restoreFocus && lastOpenedTriggerKeyRef.current) {
+      const targetKey = lastOpenedTriggerKeyRef.current;
       requestAnimationFrame(() => {
-        rootRef.current?.querySelector<HTMLElement>(selector)?.focus();
+        const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
+        if (!triggers) return;
+        for (const el of triggers) {
+          if (el.dataset.cardTrigger === targetKey) {
+            el.focus();
+            break;
+          }
+        }
       });
     }
   }, []);
@@ -1455,20 +1493,19 @@ export function PluginsPane({
   useEffect(() => {
     if (!activeDetail) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!rootRef.current?.isConnected || rootRef.current.closest('[data-modal-suspended="true"]')) return;
       if (e.defaultPrevented || e.isComposing) return;
       const isEsc = e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey;
       const isCmdBracket = e.metaKey && !e.ctrlKey && !e.altKey && e.key === "[";
       const isAltLeft = e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowLeft";
       if (!isEsc && !isCmdBracket && !isAltLeft) return;
       if (isEditableEventTarget(e.target) || isEditableEventTarget(document.activeElement)) return;
-      if (isEsc) {
-        const hasOpenNestedPopup = Boolean(
-          document.querySelector(
-            '[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"], [role="menu"][data-state="open"], .ext-detail-stage [aria-expanded="true"][aria-haspopup="listbox"], .sdk-detail-page [aria-expanded="true"][aria-haspopup="listbox"]',
-          ),
-        );
-        if (hasOpenNestedPopup) return;
-      }
+      const hasOpenNestedPopup = Boolean(
+        document.querySelector(
+          '[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"], [role="menu"][data-state="open"], .ext-detail-stage [aria-expanded="true"][aria-haspopup="listbox"], .sdk-detail-page [aria-expanded="true"][aria-haspopup="listbox"]',
+        ),
+      );
+      if (hasOpenNestedPopup) return;
       e.stopPropagation();
       e.preventDefault();
       closeDetailView(true);
@@ -1479,22 +1516,38 @@ export function PluginsPane({
 
   const installedTabCount = useMemo(() => {
     const enabledSdk = OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => plugins[entry.id] === true).length;
-    const installedPacks =
-      (cfg.plugins.aiBrowser ? 1 : 0) +
-      (cfg.plugins.computerUse ? 1 : 0) +
-      (actionChainState.installed ? 1 : 0) +
-      ps.installed.filter(
-        (p) =>
-          !BUILT_IN_XIAOYANG_IDS.has(p.pack.id) &&
-          p.pack.id !== "ai-browser" &&
-          p.pack.id !== "computer-use" &&
-          p.pack.id !== ACTION_CHAIN_PLUGIN_ID,
-      ).length;
+    const installedPackIds = new Set<string>();
+    for (const p of ps.installed) {
+      if (!BUILT_IN_XIAOYANG_IDS.has(p.pack.id)) installedPackIds.add(p.pack.id);
+    }
+    if (cfg.plugins.aiBrowser) installedPackIds.add("ai-browser");
+    if (cfg.plugins.computerUse) installedPackIds.add("computer-use");
+    if (actionChainState.installed) installedPackIds.add(ACTION_CHAIN_PLUGIN_ID);
     const enabledWorkflows = AGENT_WORKFLOW_PLUGINS.filter(
       (item) => (workflowPluginState[item.id] ?? item.defaultOn) === true,
     ).length;
-    return enabledSdk + installedPacks + enabledWorkflows;
-  }, [actionChainState.installed, cfg.plugins.aiBrowser, cfg.plugins.computerUse, plugins, ps.installed, workflowPluginState]);
+    const installedThemes = availableThemes(ts).length;
+    const installedAgentIcons = availableAgentIconThemes(agentIconState).length;
+    const installedFileIcons = availableFileIconThemes(fileIconState).length;
+    return (
+      enabledSdk +
+      installedPackIds.size +
+      enabledWorkflows +
+      installedThemes +
+      installedAgentIcons +
+      installedFileIcons
+    );
+  }, [
+    actionChainState.installed,
+    agentIconState,
+    cfg.plugins.aiBrowser,
+    cfg.plugins.computerUse,
+    fileIconState,
+    plugins,
+    ps.installed,
+    ts,
+    workflowPluginState,
+  ]);
 
   const renderDetailBar = () => (
     <div className="ext-detail-bar">
@@ -1582,8 +1635,11 @@ export function PluginsPane({
     categoryChip: { label: string; Icon: typeof Blocks },
   ) =>
     items.map((item) => {
+      const isAiBrowser = isAiBrowserPlugin(item);
       const isActionChain = isActionChainPlugin(item);
       const isComputerUse = isComputerUsePlugin(item);
+      const hasDedicatedDetail = isActionChain || isComputerUse || isAiBrowser;
+      const isWebhookTemplate = item.category === "webhook";
       const upstream = resolvePluginUpstream(item);
       const busy = busyIds.has(item.id);
       const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
@@ -1594,6 +1650,11 @@ export function PluginsPane({
       const coverBadge = item.installed ? (item.enabled ? "已启用" : "已安装") : null;
       const coverBadgeTone: "active" | "warn" | "neutral" =
         statusBadge?.tone === "warn" ? "warn" : item.enabled ? "active" : "neutral";
+      const cardClickAction = hasDedicatedDetail
+        ? () => openPackDetail(item)
+        : isWebhookTemplate && item.installed
+          ? () => openWebhookTemplate(item)
+          : null;
 
       return (
         <article
@@ -1612,14 +1673,18 @@ export function PluginsPane({
           <div className="mkt-card-body">
             <div className="mkt-card-title-row">
               <h4 className="mkt-card-title">
-                <button
-                  type="button"
-                  className="mkt-card-open-hit"
-                  data-card-trigger={`ext:${item.id}`}
-                  onClick={() => openPackDetail(item)}
-                >
-                  {item.nameZh}
-                </button>
+                {cardClickAction ? (
+                  <button
+                    type="button"
+                    className="mkt-card-open-hit"
+                    data-card-trigger={`ext:${item.id}`}
+                    onClick={cardClickAction}
+                  >
+                    {item.nameZh}
+                  </button>
+                ) : (
+                  <span className="truncate">{item.nameZh}</span>
+                )}
               </h4>
               {item.source !== "local" ? (
                 <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
@@ -1639,14 +1704,38 @@ export function PluginsPane({
               <div className="mkt-card-actions">
                 {item.installed ? (
                   <>
-                    <button
-                      type="button"
-                      className="mkt-card-btn is-compact"
-                      data-testid={isActionChain ? "action-chain-card-config-btn" : undefined}
-                      onClick={() => openPackDetail(item)}
-                    >
-                      管理
-                    </button>
+                    {hasDedicatedDetail ? (
+                      <button
+                        type="button"
+                        className="mkt-card-btn is-compact"
+                        data-testid={isActionChain ? "action-chain-card-config-btn" : undefined}
+                        onClick={() => openPackDetail(item)}
+                      >
+                        管理
+                      </button>
+                    ) : isWebhookTemplate ? (
+                      <button
+                        type="button"
+                        className="mkt-card-btn is-compact"
+                        data-testid={`webhook-template-use-btn-${item.id}`}
+                        onClick={() => openWebhookTemplate(item)}
+                      >
+                        使用模板
+                      </button>
+                    ) : null}
+                    {item.updateAvailable ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn"
+                        data-testid={`ext-plugin-update-btn-${item.id}`}
+                        title={`更新至 v${item.updateAvailable.version}`}
+                        aria-label={`更新 ${item.nameZh} 至 v${item.updateAvailable.version}`}
+                        disabled={busy}
+                        onClick={() => void handleInstallPlugin(item)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="mkt-card-icon-btn is-danger"
@@ -2027,8 +2116,12 @@ export function PluginsPane({
 
             {showPlugins && tab !== "all" && showAssistantSlice ? (
               <>
-                {(plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0) && server ? (
-                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}>
+                {(plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0 || addingHook) && server ? (
+                  <div
+                    ref={webhookSectionRef}
+                    data-testid="marketplace-webhook-section"
+                    style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}
+                  >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
                         Webhook（{webhooks.length}/16）
@@ -2064,37 +2157,39 @@ export function PluginsPane({
                     ) : null}
 
                     {addingHook ? (
-                      <PocketCard>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <PocketInput value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="名称" />
-                          <PocketInput value={hookDesc} onChange={(e) => setHookDesc(e.target.value)} placeholder="说明（可选）" />
-                          <PocketInput
-                            value={hookUrl}
-                            onChange={(e) => setHookUrl(e.target.value)}
-                            placeholder="https://hooks.example.com/trigger"
-                            spellCheck={false}
-                          />
-                          <PocketInput
-                            value={hookSecret}
-                            onChange={(e) => setHookSecret(e.target.value)}
-                            placeholder="X-Webhook-Secret（可选）"
-                            spellCheck={false}
-                          />
-                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                            <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
-                              取消
-                            </PocketButton>
-                            <PocketButton
-                              size="sm"
-                              variant="primary"
-                              disabled={savingKey === "webhooks"}
-                              onClick={() => void addWebhook()}
-                            >
-                              保存
-                            </PocketButton>
+                      <div ref={webhookFormRef} data-testid="marketplace-webhook-form">
+                        <PocketCard>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <PocketInput data-testid="marketplace-webhook-name-input" value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="名称" />
+                            <PocketInput value={hookDesc} onChange={(e) => setHookDesc(e.target.value)} placeholder="说明（可选）" />
+                            <PocketInput
+                              value={hookUrl}
+                              onChange={(e) => setHookUrl(e.target.value)}
+                              placeholder="https://hooks.example.com/trigger"
+                              spellCheck={false}
+                            />
+                            <PocketInput
+                              value={hookSecret}
+                              onChange={(e) => setHookSecret(e.target.value)}
+                              placeholder="X-Webhook-Secret（可选）"
+                              spellCheck={false}
+                            />
+                            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                              <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
+                                取消
+                              </PocketButton>
+                              <PocketButton
+                                size="sm"
+                                variant="primary"
+                                disabled={savingKey === "webhooks"}
+                                onClick={() => void addWebhook()}
+                              >
+                                保存
+                              </PocketButton>
+                            </div>
                           </div>
-                        </div>
-                      </PocketCard>
+                        </PocketCard>
+                      </div>
                     ) : null}
 
                     {webhooks.map((w) => (

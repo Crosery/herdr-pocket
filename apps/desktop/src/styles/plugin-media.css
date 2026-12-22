@@ -1664,7 +1664,7 @@
   align-items: center;
   gap: 4px;
   height: 20px;
-  padding: 0 6px;
+  padding: 0 5px;
   border-radius: 4px;
   border: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
   background: var(--surface-2);
@@ -1689,7 +1689,7 @@
   z-index: 2;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex: none;
 }
 
@@ -1716,7 +1716,7 @@
 
 .mkt-card-btn.is-compact {
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 6px;
   font-size: calc(11.5px * var(--ts, 1));
 }
 

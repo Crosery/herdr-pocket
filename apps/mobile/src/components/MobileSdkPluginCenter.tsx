@@ -18,6 +18,7 @@ import {
   MOBILE_COVER_DEFAULT_HEIGHT,
   MOBILE_COVER_DETAIL_HEIGHT,
   MobilePluginCoverArt,
+  type MobileCoverBadgeTone,
 } from "./MobilePluginCoverArt";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
@@ -51,6 +52,7 @@ export interface MobileSdkPluginPalette {
   surface2: string;
   accentText: string;
   accentContainer?: string;
+  warn?: string;
 }
 
 export interface MobileSdkPluginCenterUi {
@@ -166,6 +168,15 @@ function galleryActionLabel(
   return "管理";
 }
 
+function resolveSdkCoverBadge(
+  enabled: boolean,
+  readiness: PluginReadiness,
+): { label?: string; active: boolean; tone: MobileCoverBadgeTone } {
+  if (!enabled) return { label: undefined, active: false, tone: "muted" };
+  if (readiness.state === "needs_config") return { label: "待设置", active: false, tone: "warn" };
+  return { label: "已启用", active: true, tone: "active" };
+}
+
 function iconTintColors(audience: string, p: MobileSdkPluginPalette): { bg: string; fg: string } {
   const isDark = p.dark ?? /^#[0123]/i.test(p.surface.trim());
   if (audience === "shared") {
@@ -231,6 +242,7 @@ export function MobileSdkPluginDetailPage({
       ? { values: {}, secrets: {}, health: healthById[entry.id] }
       : undefined;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
+  const detailCoverBadge = resolveSdkCoverBadge(enabled, readiness);
   const iconColors = iconTintColors(entry.audience, p);
   const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
   const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
@@ -382,8 +394,9 @@ export function MobileSdkPluginDetailPage({
           kind="sdk"
           palette={p}
           height={MOBILE_COVER_DETAIL_HEIGHT}
-          badgeLabel={enabled ? "已启用" : undefined}
-          badgeActive={enabled}
+          badgeLabel={detailCoverBadge.label}
+          badgeActive={detailCoverBadge.active}
+          badgeTone={detailCoverBadge.tone}
           testID={`mobile-sdk-detail-cover-${entry.id}`}
         />
         <View style={{ padding: 16, gap: 12 }}>
@@ -819,6 +832,7 @@ export function MobileSdkPluginCenter({
           const enabled = plugins[entry.id] === true;
           const savedCfg = pluginConfigs?.[entry.id];
           const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+          const coverBadge = resolveSdkCoverBadge(enabled, readiness);
           const metaLine = galleryMetaLine(entry, enabled, readiness, plugins);
           const actionLabel = galleryActionLabel(enabled, readiness);
           const cat = galleryCategoryChip(entry);
@@ -847,8 +861,9 @@ export function MobileSdkPluginCenter({
                   kind="sdk"
                   palette={p}
                   height={MOBILE_COVER_DEFAULT_HEIGHT}
-                  badgeLabel={enabled ? "已启用" : undefined}
-                  badgeActive={enabled}
+                  badgeLabel={coverBadge.label}
+                  badgeActive={coverBadge.active}
+                  badgeTone={coverBadge.tone}
                 />
                 <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 4 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>

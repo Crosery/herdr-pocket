@@ -1599,6 +1599,11 @@ export default function PluginsScreen() {
                   const themeMeta = `${card.source === "builtin" ? "官方内置" : "社区扩展"} · v${card.version} · ${
                     active ? "使用中" : card.local ? "已安装" : "未安装"
                   }`;
+                  const handleActivateTheme = () => {
+                    if (!card.local || active) return;
+                    ext.setActiveTheme(card.id);
+                    setToast(`已切换为「${card.nameZh}」`);
+                  };
                   return (
                     <View
                       key={card.id}
@@ -1611,7 +1616,13 @@ export default function PluginsScreen() {
                         overflow: "hidden",
                       }}
                     >
-                      <Pressable onPress={() => (card.local ? ext.setActiveTheme(card.id) : undefined)}>
+                      <Pressable
+                        testID={`mobile-theme-cover-press-${card.id}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={card.local && !active ? `切换主题 ${card.nameZh}` : card.nameZh}
+                        onPress={handleActivateTheme}
+                        style={({ pressed }) => ({ opacity: card.local && !active && pressed ? 0.92 : 1 })}
+                      >
                         <MobilePluginCoverArt
                           pluginId={card.id}
                           kind="theme"
@@ -1621,22 +1632,24 @@ export default function PluginsScreen() {
                           badgeLabel={active ? "使用中" : card.local ? (card.source === "builtin" ? "内置" : "已安装") : undefined}
                           badgeActive={active}
                         />
-                      </Pressable>
-                      <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 4 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, flexShrink: 1 }}>
-                            {card.nameZh}
+                        <View style={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4, gap: 4 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, flexShrink: 1 }}>
+                              {card.nameZh}
+                            </Text>
+                            {card.source === "builtin" ? (
+                              <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.faint ?? p.muted} />
+                            ) : null}
+                          </View>
+                          <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
+                            {themeMeta}
                           </Text>
-                          {card.source === "builtin" ? (
-                            <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.faint ?? p.muted} />
-                          ) : null}
+                          <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.muted, lineHeight: 18, minHeight: 36, marginTop: 2 }}>
+                            {card.descriptionZh}
+                          </Text>
                         </View>
-                        <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
-                          {themeMeta}
-                        </Text>
-                        <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.muted, lineHeight: 18, minHeight: 36, marginTop: 2 }}>
-                          {card.descriptionZh}
-                        </Text>
+                      </Pressable>
+                      <View style={{ paddingHorizontal: 14, paddingBottom: 12 }}>
                         <View
                           style={{
                             flexDirection: "row",
@@ -1683,10 +1696,7 @@ export default function PluginsScreen() {
                               ) : (
                                 <Pressable
                                   accessibilityRole="button"
-                                  onPress={() => {
-                                    ext.setActiveTheme(card.id);
-                                    setToast(`已切换为「${card.nameZh}」`);
-                                  }}
+                                  onPress={handleActivateTheme}
                                   style={{
                                     height: 28,
                                     paddingHorizontal: 11,
