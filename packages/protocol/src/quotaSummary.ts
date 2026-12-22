@@ -814,6 +814,7 @@ function isAntigravityGroupBar(bar: AgentQuotaBar): boolean {
 }
 
 const CLAUDE_GPT_SECONDARY_LABEL_RE = /claude\s*(?:\/|&|\band\b)\s*gpt/i;
+const THIRD_PARTY_SECONDARY_TOKEN_RE = /(?:^|[^a-z0-9])(?:3p|third[\s_-]?party)(?:$|[^a-z0-9])/i;
 const ANTIGRAVITY_SOURCE_RE = /^(?:agy|antigravity)(?:$|[/:_-])/i;
 const ANTIGRAVITY_PROVIDER_RE = /(?:^|[-_/:])(?:agy|antigravity)(?:$|[-_/:])/i;
 const ANTIGRAVITY_SECONDARY_TOKEN_RE = /(?:^|[^a-z0-9])(?:claude|gpt|anthropic|openai|3p|third[\s_-]?party)(?:$|[^a-z0-9])/i;
@@ -878,8 +879,11 @@ function isLegacySecondaryAntigravityBar(
       return true;
     }
   }
+  if (label && !GEMINI_LABEL_RE.test(label) && THIRD_PARTY_SECONDARY_TOKEN_RE.test(label)) {
+    return true;
+  }
   if ((isAgySourceOrOrigin || isAgyProvider) && noteLow && !GEMINI_LABEL_RE.test(label)) {
-    if (CLAUDE_GPT_SECONDARY_LABEL_RE.test(noteLow) || /(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])/i.test(noteLow)) {
+    if (CLAUDE_GPT_SECONDARY_LABEL_RE.test(noteLow) || THIRD_PARTY_SECONDARY_TOKEN_RE.test(noteLow)) {
       return true;
     }
   }
@@ -3550,6 +3554,63 @@ function shouldPreferTighterWindowBar(
   return false;
 }
 
+function isThirdPartyChipBar(bar: HostQuotaGroupBar): boolean {
+  const label = (bar.label ?? "").trim();
+  const note = (bar.note ?? "").trim();
+  if (label && !GEMINI_LABEL_RE.test(label) && THIRD_PARTY_SECONDARY_TOKEN_RE.test(label)) {
+    return true;
+  }
+  if (note && !GEMINI_LABEL_RE.test(label) && THIRD_PARTY_SECONDARY_TOKEN_RE.test(note)) {
+    return true;
+  }
+  return false;
+}
+
+function isGeminiChipBar(bar: HostQuotaGroupBar): boolean {
+  if (bar.focusTier === "secondary") return false;
+  const label = (bar.label ?? "").trim();
+  return Boolean(label && GEMINI_LABEL_RE.test(label) && !isThirdPartyChipBar(bar));
+}
+
+function isSecondaryPoolChipBar(bar: HostQuotaGroupBar): boolean {
+  if (bar.focusTier === "secondary") return true;
+  if (isThirdPartyChipBar(bar)) return true;
+  const label = (bar.label ?? "").trim();
+  if (!label || GEMINI_LABEL_RE.test(label)) return false;
+  return CLAUDE_GPT_SECONDARY_LABEL_RE.test(label) || ANTIGRAVITY_SECONDARY_TOKEN_RE.test(label);
+}
+
+function filterStatusChipBucketBars(
+  entries: ReadonlyArray<{ tag: string; bar: HostQuotaGroupBar }>,
+): ReadonlyArray<{ tag: string; bar: HostQuotaGroupBar }> {
+  if (entries.length <= 1) return entries;
+
+  // 1. When a bucket has explicit primary bars, never let explicit secondary bars override them.
+  const hasExplicitPrimary = entries.some((e) => e.bar.focusTier === "primary");
+  const afterFocusTier = hasExplicitPrimary
+    ? entries.filter((e) => e.bar.focusTier !== "secondary")
+    : entries;
+
+  // 2. When a distinct healthy/live Gemini bucket exists (e.g. `5h · Gemini` > 0%),
+  //    never let an exhausted or third-party/3P secondary bucket silently poison it.
+  const hasHealthyGemini = afterFocusTier.some(
+    (e) =>
+      isGeminiChipBar(e.bar) &&
+      !isStalePostResetGroupBar(e.bar) &&
+      e.bar.remainPct > PCT_MIN,
+  );
+  if (!hasHealthyGemini) return afterFocusTier;
+
+  const protectedPrimary = afterFocusTier.filter((e) => {
+    if (isThirdPartyChipBar(e.bar)) return false;
+    if (isSecondaryPoolChipBar(e.bar) && e.bar.remainPct < TONE_WARN_MIN_REMAIN_PCT) {
+      return false;
+    }
+    return true;
+  });
+  return protectedPrimary.length > 0 ? protectedPrimary : afterFocusTier;
+}
+
 /**
  * Pure deterministic window selector for the bottom-left status quota chip.
  *
@@ -3559,7 +3620,8 @@ function shouldPreferTighterWindowBar(
  *   both `5h` and `周` side-by-side;
  * - Providers with ONLY a weekly window (e.g. Codex Pro weekly-only) surface `周` explicitly
  *   instead of an ambiguous percentage that looks like a 5h limit;
- * - Providers with ONLY a 5h / daily / monthly window surface that exact window tag.
+ * - Providers with ONLY a 5h / daily / monthly window surface that exact window tag;
+ * - Third-party / secondary pool exhaustion never silently poisons a distinct healthy Gemini bucket.
  */
 export function selectStatusChipWindows(
   group: Pick<HostQuotaProviderGroup, "bars" | "minRemainPct" | "maxUsedPct" | "tone" | "alertSeverity" | "primaryResetText"> | null | undefined,
@@ -3585,13 +3647,24 @@ export function selectStatusChipWindows(
     ];
   }
 
-  const bestByKind = new Map<StatusChipWindowKind, { tag: string; bar: HostQuotaGroupBar }>();
+  const bucketByKind = new Map<StatusChipWindowKind, Array<{ tag: string; bar: HostQuotaGroupBar }>>();
   for (const bar of bars) {
     const { kind, tag } = classifyStatusChipWindowKind(bar);
-    const prev = bestByKind.get(kind);
-    if (!prev || shouldPreferTighterWindowBar(prev.bar, bar)) {
-      bestByKind.set(kind, { tag, bar });
+    const list = bucketByKind.get(kind);
+    if (list) list.push({ tag, bar });
+    else bucketByKind.set(kind, [{ tag, bar }]);
+  }
+
+  const bestByKind = new Map<StatusChipWindowKind, { tag: string; bar: HostQuotaGroupBar }>();
+  for (const [kind, bucketEntries] of bucketByKind.entries()) {
+    const eligible = filterStatusChipBucketBars(bucketEntries);
+    let best: { tag: string; bar: HostQuotaGroupBar } | undefined;
+    for (const candidate of eligible) {
+      if (!best || shouldPreferTighterWindowBar(best.bar, candidate.bar)) {
+        best = candidate;
+      }
     }
+    if (best) bestByKind.set(kind, best);
   }
 
   const orderedKinds = [...bestByKind.entries()].sort(

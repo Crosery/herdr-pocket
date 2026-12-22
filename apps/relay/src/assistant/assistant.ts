@@ -27,6 +27,7 @@ import {
   channelDisplayLabel,
   formatUserModelDisplayName,
   isOpaqueProtocolSender,
+  isPrimaryQuotaBar,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
@@ -11467,7 +11468,13 @@ export class Assistant {
           g.barMap.set(barKey, { bar, hosts: new Set([barHost]), updatedAt });
         } else {
           existing.hosts.add(barHost);
-          const incomingBetter = (!bar.stale && existing.bar.stale) || (Boolean(bar.stale) === Boolean(existing.bar.stale) && updatedAt > existing.updatedAt);
+          const incomingPrimary = isPrimaryQuotaBar(bar);
+          const existingPrimary = isPrimaryQuotaBar(existing.bar);
+          const incomingBetter =
+            (incomingPrimary && !existingPrimary) ||
+            (incomingPrimary === existingPrimary &&
+              ((!bar.stale && existing.bar.stale) ||
+                (Boolean(bar.stale) === Boolean(existing.bar.stale) && updatedAt > existing.updatedAt)));
           if (incomingBetter) {
             existing.bar = bar;
             existing.updatedAt = updatedAt;
@@ -11487,7 +11494,9 @@ export class Assistant {
         balanceText: g.balanceText,
         stale: g.stale,
         hosts: g.hosts,
-        bars: [...g.barMap.values()],
+        bars: [...g.barMap.values()].sort(
+          (a, b) => Number(isPrimaryQuotaBar(b.bar)) - Number(isPrimaryQuotaBar(a.bar)),
+        ),
       })),
       allSources: [...allSources],
     };
@@ -11530,7 +11539,8 @@ export class Assistant {
           const remaining = 100 - used;
           const label = formatQuotaWindowLabel(bar.label, bar.windowMinutes);
           const resetStr = formatResetAt(bar.resetAt, now);
-          const alertTag = formatQuotaAlertTag(remaining);
+          const isPrimary = isPrimaryQuotaBar(bar);
+          const alertTag = isPrimary ? formatQuotaAlertTag(remaining) : "[次要模型池]";
           const hostNote = hosts.size > 0 && hosts.size < g.hosts.size ? `（${[...hosts].join("、")}）` : "";
           const staleTag = bar.stale ? " [缓存旧值]" : "";
           const noteStr = bar.note ? `（${clip(oneLine(bar.note), 80)}）` : "";
@@ -11616,8 +11626,18 @@ export class Assistant {
             quotaAlerts.push(`- ${who}：${label}${g.statusNote ? `（${clip(oneLine(g.statusNote), 80)}）` : ""}`);
           }
           for (const { bar } of g.bars) {
+            if (!isPrimaryQuotaBar(bar)) continue;
             const used = clampPct(bar.usedPct);
             const remaining = 100 - used;
+            if (
+              remaining === 0 &&
+              typeof bar.resetAt === "number" &&
+              Number.isFinite(bar.resetAt) &&
+              bar.resetAt > 0 &&
+              bar.resetAt <= now
+            ) {
+              continue;
+            }
             const noteAlert = Boolean(bar.note && QUOTA_NOTE_ALERT_RE.test(bar.note));
             if (remaining <= QUOTA_LOW_REMAINING_PCT || noteAlert) {
               const sev =

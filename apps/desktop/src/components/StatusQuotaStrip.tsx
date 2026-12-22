@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -470,6 +471,65 @@ function resolveBarTone(bar: HostQuotaGroupBar): "ok" | "warn" | "bad" {
     return "warn";
   }
   return "ok";
+}
+
+function resolveStatusChipWindowSegmentStyle(
+  tone: InlineQuotaTone,
+  isolatedSegmentTint: boolean,
+): CSSProperties | undefined {
+  if (!isolatedSegmentTint) return undefined;
+  if (tone === "bad") {
+    return {
+      color: "var(--blush-text)",
+      backgroundColor: "color-mix(in srgb, var(--blush-soft) 84%, transparent)",
+      padding: "0 5px",
+      height: "16px",
+      borderRadius: "var(--r-pill)",
+    };
+  }
+  if (tone === "warn") {
+    return {
+      color: "var(--warn-text)",
+      backgroundColor: "color-mix(in srgb, var(--warn-soft) 84%, transparent)",
+      padding: "0 5px",
+      height: "16px",
+      borderRadius: "var(--r-pill)",
+    };
+  }
+  return {
+    color: "var(--ink)",
+    backgroundColor: "transparent",
+  };
+}
+
+function resolveStatusChipWindowTagStyle(
+  tone: InlineQuotaTone,
+  isolatedSegmentTint: boolean,
+): CSSProperties | undefined {
+  if (!isolatedSegmentTint) return undefined;
+  if (tone === "bad") return { color: "var(--blush-text)" };
+  if (tone === "warn") return { color: "var(--warn-text)" };
+  return { color: "var(--muted)" };
+}
+
+function resolveStatusChipWindowPctStyle(
+  tone: InlineQuotaTone,
+  isolatedSegmentTint: boolean,
+): CSSProperties | undefined {
+  if (!isolatedSegmentTint) return undefined;
+  if (tone === "bad") return { color: "var(--blush-text)" };
+  if (tone === "warn") return { color: "var(--warn-text)" };
+  return { color: "var(--ink)" };
+}
+
+function resolveAlertIconStyle(
+  severity: QuotaAlertSeverity | null,
+  isolatedSegmentTint: boolean,
+): CSSProperties | undefined {
+  if (!isolatedSegmentTint || !severity) return undefined;
+  return {
+    color: severity === "warn" ? "var(--warn-text)" : "var(--blush-text)",
+  };
 }
 
 function isAttentionAccountStatus(status: HostSubscriptionAccountStatus): boolean {
@@ -1751,16 +1811,34 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 return `${winPrefix}${pctText}${reset}`;
               })
               .join(" · ");
+            const distinctVisibleTones = new Set(visibleWindows.map((w) => w.tone));
+            const hasMixedWindowTones =
+              visibleWindows.length > 1 && distinctVisibleTones.size > 1;
+            const chipSurfaceTone: InlineQuotaTone = hasMixedWindowTones
+              ? "ok"
+              : (visibleWindows[0]?.tone ?? g.tone);
+            const chipSurfaceAlertSeverity: QuotaAlertSeverity | null = hasMixedWindowTones
+              ? null
+              : visibleWindows.reduce<QuotaAlertSeverity | null>((worst, w) => {
+                  if (!w.alertSeverity) return worst;
+                  if (!worst || ALERT_RANK[w.alertSeverity] > ALERT_RANK[worst]) {
+                    return w.alertSeverity;
+                  }
+                  return worst;
+                }, null) ?? (chipSurfaceTone === "ok" ? null : g.alertSeverity);
             return (
               <button
                 key={g.id}
                 type="button"
-                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${visibleWindows.length > 1 ? " is-multi-window" : ""}${g.stale ? " is-stale" : ""}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
+                className={`v3-status-btn v3-quota-chip mono tone-${chipSurfaceTone} is-${chipSurfaceTone}${visibleWindows.length > 1 ? " is-multi-window" : ""}${hasMixedWindowTones ? " is-mixed-window-tones" : ""}${g.stale ? " is-stale" : ""}${chipSurfaceAlertSeverity ? ` alert-${chipSurfaceAlertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={g.id}
                 data-stale={g.stale ? "true" : undefined}
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 data-window-count={String(visibleWindows.length)}
+                data-chip-tone={chipSurfaceTone}
+                data-group-tone={g.tone}
+                data-mixed-window-tones={hasMixedWindowTones ? "true" : undefined}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
                 title={`${contextPrefix}${g.title} · ${tooltipLines}${staleTooltipNote}${hostTooltipNote}\n${overviewHint}`}
                 onMouseEnter={(e) => openChipHover(e.currentTarget)}
@@ -1782,26 +1860,52 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                         ? `剩 ${remainRounded}%`
                         : `${remainRounded}%`;
                     return (
-                      <span
-                        key={`${win.kind}-${idx}`}
-                        className={`v3-quota-win-seg tone-${win.tone}`}
-                        data-window-kind={win.kind}
-                      >
-                        {idx > 0 ? <span className="v3-quota-win-sep" aria-hidden="true" /> : null}
-                        <QuotaMicroRing
-                          remainPct={win.remainPct}
-                          tone={win.tone}
-                          exhausted={win.exhausted}
-                        />
-                        {win.tag ? <span className="v3-quota-win-tag">{win.tag}</span> : null}
-                        <span className={`v3-quota-chip-pct num tone-${win.tone}`}>{pctLabel}</span>
-                      </span>
+                      <Fragment key={`${win.kind}-${idx}`}>
+                        {idx > 0 ? (
+                          <span
+                            className="v3-quota-win-sep"
+                            style={hasMixedWindowTones ? { marginRight: 0 } : undefined}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                        <span
+                          className={`v3-quota-win-seg tone-${win.tone}`}
+                          data-window-kind={win.kind}
+                          data-window-tone={win.tone}
+                          style={resolveStatusChipWindowSegmentStyle(win.tone, hasMixedWindowTones)}
+                        >
+                          <QuotaMicroRing
+                            remainPct={win.remainPct}
+                            tone={win.tone}
+                            exhausted={win.exhausted}
+                          />
+                          {win.tag ? (
+                            <span
+                              className="v3-quota-win-tag"
+                              style={resolveStatusChipWindowTagStyle(win.tone, hasMixedWindowTones)}
+                            >
+                              {win.tag}
+                            </span>
+                          ) : null}
+                          <span
+                            className={`v3-quota-chip-pct num tone-${win.tone}`}
+                            style={resolveStatusChipWindowPctStyle(win.tone, hasMixedWindowTones)}
+                          >
+                            {pctLabel}
+                          </span>
+                        </span>
+                      </Fragment>
                     );
                   })}
                 </span>
                 {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
                 {g.alertSeverity ? (
-                  <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
+                  <AlertTriangle
+                    size={11}
+                    className="v3-quota-alert-ic"
+                    style={resolveAlertIconStyle(g.alertSeverity, hasMixedWindowTones)}
+                    aria-hidden="true"
+                  />
                 ) : null}
                 {hiddenAlert}
               </button>
